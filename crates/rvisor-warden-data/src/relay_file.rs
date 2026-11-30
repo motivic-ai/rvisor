@@ -7,6 +7,23 @@
 //! [`WardenDataClient`] session over `SCM_RIGHTS` + `rvisor_ring::RingPair`, executing same-worker
 //! `Ring` and `Queue` RPCs directly over shared memory with zero TCP/network hops and zero wake
 //! thread hops.
+//!
+//! ## Worker-Local `RVDT` v1 Behavioral Differences
+//!
+//! Compared to the regional `rvisor-infra-data` server, the worker-local shared-memory fast path
+//! has the following intentional behavioral differences:
+//!
+//! - **`wait_ms` is ignored**: `RingFetch` and `QueueGet` execute synchronously against local
+//!   shared memory and never long-poll; `wait_ms` is parsed for wire compatibility and ignored.
+//! - **`FLAG_CANCEL` is ignored**: `FLAG_CANCEL` is accepted in the `RVDT` v1 flag mask for wire
+//!   compatibility, but because local shared-memory RPCs complete immediately without in-flight
+//!   server waits, it has no effect.
+//! - **Per-sandbox `created` bit**: `CreateOrOpenObject`'s `created` response bit indicates
+//!   whether *this sandbox* had not yet opened the object (per-sandbox grant tracking), rather
+//!   than whether `WorkerDataDaemon` newly created the object across all sandboxes.
+//! - **`from_seq > tail_seq` returns `InvalidArgument`**: `RingFetch` with an explicit `from_seq`
+//!   (`from_seq != u64::MAX`) performs `SeekTarget::Exact(from_seq)` before reading; seeking past
+//!   `tail_seq` returns `STATUS_INVALID_ARGUMENT` rather than returning an empty batch or waiting.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -163,10 +180,9 @@ impl RelayConnState {
         if self.readable() {
             ev |= PollEvents::IN;
         }
-        if self.client.is_some()
-            && !matches!(self.tx, TxPhase::Poisoned)
-            && self.rx_pending() < MAX_RX_QUEUE_BYTES
-        {
+        if matches!(self.tx, TxPhase::Poisoned) {
+            ev |= PollEvents::ERR | PollEvents::HUP;
+        } else if self.client.is_some() && self.rx_pending() < MAX_RX_QUEUE_BYTES {
             ev |= PollEvents::OUT;
         }
         ev
@@ -272,7 +288,7 @@ impl RelayConn {
         if data.is_empty() {
             return Ok(0);
         }
-        let mut notify_in = false;
+        let mut notify_events = PollEvents::EMPTY;
         let res = {
             let mut st = self.state();
             if st.client.is_none() || matches!(st.tx, TxPhase::Poisoned) {
@@ -283,9 +299,9 @@ impl RelayConn {
                 if st.rx_pending() >= MAX_RX_QUEUE_BYTES {
                     st.write_backpressure = true;
                     return if consumed > 0 {
-                        if notify_in {
+                        if notify_events != PollEvents::EMPTY {
                             drop(st);
-                            shared.notify(self, PollEvents::IN, thread);
+                            shared.notify(self, notify_events, thread);
                         }
                         Ok(consumed)
                     } else {
@@ -296,9 +312,9 @@ impl RelayConn {
                 match &mut st.tx {
                     TxPhase::Poisoned => {
                         return if consumed > 0 {
-                            if notify_in {
+                            if notify_events != PollEvents::EMPTY {
                                 drop(st);
-                                shared.notify(self, PollEvents::IN, thread);
+                                shared.notify(self, notify_events, thread);
                             }
                             Ok(consumed)
                         } else {
@@ -347,7 +363,9 @@ impl RelayConn {
                                 "invalid RVDT frame magic",
                             );
                             st.tx = TxPhase::Poisoned;
-                            notify_in = true;
+                            st.eof = true;
+                            st.write_backpressure = false;
+                            notify_events |= PollEvents::IN | PollEvents::ERR | PollEvents::HUP;
                             break;
                         }
                         if payload_len > MAX_DATA_FRAME_LEN {
@@ -358,7 +376,9 @@ impl RelayConn {
                                 "RVDT payload length exceeds maximum 16 MiB",
                             );
                             st.tx = TxPhase::Poisoned;
-                            notify_in = true;
+                            st.eof = true;
+                            st.write_backpressure = false;
+                            notify_events |= PollEvents::IN | PollEvents::ERR | PollEvents::HUP;
                             break;
                         }
                         let payload_len = payload_len as usize;
@@ -390,7 +410,7 @@ impl RelayConn {
                             );
                             if payload_len == 0 {
                                 st.rx.extend_from_slice(&reply);
-                                notify_in = true;
+                                notify_events |= PollEvents::IN;
                             } else {
                                 st.tx = TxPhase::Discard {
                                     remaining: payload_len,
@@ -412,7 +432,7 @@ impl RelayConn {
                             );
                             if payload_len == 0 {
                                 st.rx.extend_from_slice(&reply);
-                                notify_in = true;
+                                notify_events |= PollEvents::IN;
                             } else {
                                 st.tx = TxPhase::Discard {
                                     remaining: payload_len,
@@ -429,7 +449,7 @@ impl RelayConn {
                         };
                         if payload_len == 0 {
                             dispatch_frame(&mut st, shared, hdr, &[]);
-                            notify_in = true;
+                            notify_events |= PollEvents::IN;
                         } else {
                             st.tx = TxPhase::Body {
                                 hdr,
@@ -451,7 +471,7 @@ impl RelayConn {
                                 len: 0,
                             };
                             dispatch_frame(&mut st, shared, hdr, &payload);
-                            notify_in = true;
+                            notify_events |= PollEvents::IN;
                         }
                     }
                     TxPhase::Discard { remaining, reply } => {
@@ -461,7 +481,7 @@ impl RelayConn {
                         if *remaining == 0 {
                             if let Some(reply_bytes) = reply.take() {
                                 st.rx.extend_from_slice(&reply_bytes);
-                                notify_in = true;
+                                notify_events |= PollEvents::IN;
                             }
                             st.tx = TxPhase::Header {
                                 buf: [0u8; FRAME_HEADER_LEN],
@@ -473,8 +493,8 @@ impl RelayConn {
             }
             Ok(consumed)
         };
-        if notify_in {
-            shared.notify(self, PollEvents::IN, thread);
+        if notify_events != PollEvents::EMPTY {
+            shared.notify(self, notify_events, thread);
         }
         res
     }
@@ -1328,8 +1348,21 @@ fn handle_ring_fetch(
 
     match fetch_res {
         Ok(meta) => {
-            let body_len = (st.rx.len() - body_start) as u32;
-            st.rx[frame_start + 20..frame_start + 24].copy_from_slice(&body_len.to_le_bytes());
+            let body_len = st.rx.len() - body_start;
+            if body_len > MAX_DATA_FRAME_LEN as usize {
+                st.rx.truncate(frame_start);
+                st.push_error_frame(
+                    hdr.opcode,
+                    hdr.stream_id,
+                    STATUS_INVALID_ARGUMENT,
+                    &format!(
+                        "ring fetch response length {body_len} exceeds maximum RVDT frame size {MAX_DATA_FRAME_LEN}"
+                    ),
+                );
+                return;
+            }
+            st.rx[frame_start + 20..frame_start + 24]
+                .copy_from_slice(&(body_len as u32).to_le_bytes());
             st.rx[body_start..body_start + 8].copy_from_slice(&meta.next_seq.to_le_bytes());
             st.rx[body_start + 8..body_start + 16].copy_from_slice(&meta.tail_seq.to_le_bytes());
             st.rx[body_start + 16..body_start + 20]
@@ -1644,6 +1677,16 @@ fn handle_queue_nack(
     hdr: ParsedHeader,
     payload: &[u8],
 ) {
+    if (hdr.flags & FLAG_DURABLE) != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
     let (object_id, ids) = match parse_delivery_id_req(payload) {
         Ok(v) => v,
         Err((code, msg)) => {

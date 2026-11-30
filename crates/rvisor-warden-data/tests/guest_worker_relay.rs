@@ -1234,6 +1234,163 @@ fn wire_compatibility_with_infra_data_codecs() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 5: Poisoned TX reports EOF after draining InvalidFrame and POLLERR|POLLHUP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
+    let dir = TempDir::new("poisoned-tx");
+    let sock = dir.0.join("worker-data.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
+    let _handle = daemon.start_unix(&sock).expect("start_unix");
+
+    let sbx = RelaySandbox::new(&sock, 55, Some("poison"));
+
+    // Case A: Bad magic poisons the connection.
+    let fd_magic = sbx.open();
+    let bad_magic = RawFrameHeader {
+        magic: *b"NOPE",
+        version: 1,
+        flags: 0,
+        opcode: Opcode::Ping as u16,
+        status: 0,
+        stream_id: 501,
+        payload_len: 0,
+    };
+    sbx.write_all(fd_magic, &bad_magic.encode());
+
+    let ev_before = sbx
+        .vfs
+        .poll_readiness(&sbx.thread, &sbx.fds, fd_magic)
+        .unwrap();
+    assert!(ev_before.contains(PollEvents::IN | PollEvents::ERR | PollEvents::HUP));
+    assert!(!ev_before.contains(PollEvents::OUT));
+
+    let (hdr, _) = sbx.read_frame(fd_magic);
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::InvalidFrame);
+
+    // Subsequent read returns EOF (Ok(0)), not EAGAIN.
+    let mut tail = [0u8; 16];
+    assert_eq!(
+        sbx.vfs.read(&sbx.thread, &sbx.fds, fd_magic, &mut tail),
+        Ok(0)
+    );
+    let ev_after = sbx
+        .vfs
+        .poll_readiness(&sbx.thread, &sbx.fds, fd_magic)
+        .unwrap();
+    assert!(ev_after.contains(PollEvents::ERR | PollEvents::HUP));
+    assert!(!ev_after.contains(PollEvents::OUT));
+    assert_eq!(
+        sbx.vfs.write(&sbx.thread, &sbx.fds, fd_magic, b"x"),
+        Err(Errno::EPIPE)
+    );
+    sbx.close(fd_magic);
+
+    // Case B: Oversized payload_len (> 16 MiB) also poisons the connection with EOF + POLLERR|POLLHUP.
+    let fd_huge = sbx.open();
+    let huge = RawFrameHeader {
+        magic: *b"RVDT",
+        version: 1,
+        flags: 0,
+        opcode: Opcode::Ping as u16,
+        status: 0,
+        stream_id: 502,
+        payload_len: 100 * 1024 * 1024,
+    };
+    sbx.write_all(fd_huge, &huge.encode());
+
+    let (hdr, _) = sbx.read_frame(fd_huge);
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::InvalidFrame);
+    assert_eq!(
+        sbx.vfs.read(&sbx.thread, &sbx.fds, fd_huge, &mut tail),
+        Ok(0)
+    );
+    let ev_huge = sbx
+        .vfs
+        .poll_readiness(&sbx.thread, &sbx.fds, fd_huge)
+        .unwrap();
+    assert!(ev_huge.contains(PollEvents::ERR | PollEvents::HUP));
+    assert!(!ev_huge.contains(PollEvents::OUT));
+    assert_eq!(
+        sbx.vfs.write(&sbx.thread, &sbx.fds, fd_huge, b"x"),
+        Err(Errno::EPIPE)
+    );
+    sbx.close(fd_huge);
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: QueueNack rejects FLAG_DURABLE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn queue_nack_rejects_flag_durable() {
+    let dir = TempDir::new("nack-durable");
+    let sock = dir.0.join("worker-data.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
+    let _handle = daemon.start_unix(&sock).expect("start_unix");
+
+    let sbx = RelaySandbox::new(&sock, 56, Some("nack-ns"));
+    let fd = sbx.open();
+
+    let q_req = CreateOrOpenReq::named(ObjectKind::Queue, "nack-ns", "jobs");
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        1,
+        &encode_create_payload(&q_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let queue_id = decode_create_resp(&body).object_id;
+
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        2,
+        &encode_queue_put_payload(queue_id, &[b"job-durable"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueGet as u16,
+        0,
+        3,
+        &encode_queue_get_payload(queue_id, "c1", 1, 0, 5_000, false),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let dels = decode_queue_get_resp(&body);
+    assert_eq!(dels.len(), 1);
+    let delivery_id = dels[0].delivery_id;
+
+    // QueueNack with FLAG_DURABLE must be rejected with InvalidArgument.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueueNack as u16,
+        FLAG_DURABLE,
+        4,
+        &encode_queue_ids_payload(queue_id, &[delivery_id]),
+    );
+    assert_eq!(
+        hdr.validate(true).unwrap().status,
+        StatusCode::InvalidArgument
+    );
+
+    // Without FLAG_DURABLE, the same delivery is still in-flight and can be nacked cleanly.
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueNack as u16,
+        0,
+        5,
+        &encode_queue_ids_payload(queue_id, &[delivery_id]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_u32_resp(&body), 1);
+}
+
+// ---------------------------------------------------------------------------
 // Same-run benchmark: WorkerRelayDataFile (RingPair shm) vs DataFile (Unix socket)
 // ---------------------------------------------------------------------------
 
