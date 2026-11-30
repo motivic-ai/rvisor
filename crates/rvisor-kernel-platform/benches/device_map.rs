@@ -1,9 +1,12 @@
-//! Cost of `MapSource::Device` on the x86-64 `PtracePlatform`, and of the two
-//! ways a device descriptor can reach the process that maps it.
+//! Cost of `MapSource::Device` on the x86-64 `PtracePlatform` and
+//! `SeccompTrapPlatform`, and of the two ways a device descriptor can reach the
+//! process that maps it.
 //!
 //! One optimized invocation on one host measures:
 //! 1. `Platform::map` + `Platform::unmap` of a registered device descriptor
-//!    against an extent run of the same size (both untouched shared `memfd`s).
+//!    against an extent run of the same size (both untouched shared `memfd`s),
+//!    on each backend. On systrap the extent's descriptor is cached in the stub
+//!    after its first map; the device's is passed with every map.
 //! 2. `BackingRegistry::register_device` / `unregister_device` on `/dev/zero`.
 //! 3. A model of the descriptor hand-off, in a helper process that serves
 //!    `mmap` / `munmap` requests over a `SOCK_SEQPACKET` pair as a stub does:
@@ -40,9 +43,10 @@ mod bench {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::{
-        CacheMode, DeviceRange, ExtentRun, GuestRange, Host, MapSource, Platform, Prot,
+        CacheMode, DeviceRange, ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError,
+        Prot,
     };
-    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
+    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform, SeccompTrapPlatform};
 
     pub const MODEL_STUB_ENV: &str = "RVISOR_DEVICE_MAP_MODEL_STUB";
 
@@ -341,13 +345,16 @@ mod bench {
         );
     }
 
-    fn bench_platform() {
+    fn bench_platform<P: Platform>(
+        name: &str,
+        new: impl FnOnce(Arc<BackingRegistry>) -> Result<P, PlatformError>,
+    ) {
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
-        let plat = PtracePlatform::with_registry(Arc::clone(&registry)).expect("PtracePlatform");
+        let plat = new(Arc::clone(&registry)).expect(name);
         let space = plat.new_address_space().expect("new_address_space");
 
-        header("PtracePlatform map + unmap, untouched shared memfd");
+        header(&format!("{name} map + unmap, untouched shared memfd"));
         for (name, len) in SIZES {
             let at = GuestRange::new(ADDR, len);
             let region = host.alloc_backing(len as usize).expect("alloc_backing");
@@ -454,7 +461,8 @@ mod bench {
     }
 
     pub fn run() {
-        bench_platform();
+        bench_platform("PtracePlatform", PtracePlatform::with_registry);
+        bench_platform("SeccompTrapPlatform", SeccompTrapPlatform::with_registry);
         bench_registry();
         bench_model();
     }

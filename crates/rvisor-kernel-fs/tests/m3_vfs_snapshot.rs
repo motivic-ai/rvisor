@@ -1,0 +1,1439 @@
+#![forbid(unsafe_code)]
+
+//! Comprehensive round-trip tests for M2/M3 VFS state snapshot capture, `RVFS0001`
+//! binary codec, and restore (`rvisor_kernel_fs::snapshot`).
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+use rvisor_kernel_fs::{
+    DirChildSnapshot, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLLIN, EpollEvent,
+    EpollWaitOutcome, FD_CLOEXEC, FdTable, FileKind, InodePayload, InodeSnapshot, MountFlags,
+    MountFsKind, MountSnapshot, O_NONBLOCK, OpenFileSnapshot, OpenFileTarget, OpenFlags,
+    PipeSnapshot, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, SeekFrom, StandaloneFileContentHost, TmpFs,
+    TmpFsConfig, UtimeSpec, VFS_SNAPSHOT_MAGIC, VFS_SNAPSHOT_VERSION, Vfs, VfsSnapshot,
+    VfsSnapshotError,
+};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
+use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet, TaskTables};
+
+// ---------------------------------------------------------------------------
+// Minimal 100% safe Rule-H1 TestHost
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct AlignedPage([u8; 4096]);
+
+struct SnapTestHost {
+    next_id: AtomicU64,
+    regions: Mutex<HashMap<RegionId, Box<[AlignedPage]>>>,
+    start: Instant,
+}
+
+impl SnapTestHost {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Host for SnapTestHost {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let pages = len.div_ceil(4096);
+        let actual_len = pages * 4096;
+        let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
+        let base = backing.as_ptr() as usize;
+        let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.regions.lock().unwrap().insert(id, backing);
+        Ok(HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .ok_or(HostError::NotFound)?;
+        Ok(())
+    }
+
+    fn discard_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+        _bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ 0x5A) as u8) | 1;
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_760_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+fn ensure_host() {
+    static HOST: OnceLock<SnapTestHost> = OnceLock::new();
+    let h = HOST.get_or_init(SnapTestHost::new);
+    let _ = init_host(h);
+}
+
+fn new_vfs_with_root_tmpfs() -> (Arc<Vfs>, RegisteredThread, Handle<FsContext>) {
+    ensure_host();
+    let q = QuiescenceDomain::new();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+    let vfs = Vfs::with_tasks(tasks).unwrap();
+    let thread = q.register();
+    let root_tmpfs = TmpFs::new(
+        Arc::clone(&q),
+        &thread,
+        TmpFsConfig::default(),
+        Arc::clone(vfs.mem_store()),
+    )
+    .unwrap();
+    vfs.mount_root(&thread, root_tmpfs.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+    (vfs, thread, fs_ctx)
+}
+
+fn read_all_fd(vfs: &Vfs, thread: &RegisteredThread, fd_table: &FdTable, fd: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = vfs.read(thread, fd_table, fd, &mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Multi-mount TmpFs tree, hard links, symlinks, metadata, unlinked-open
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_multi_mount_tmpfs_tree_hardlinks_symlinks_unlinked_open() {
+    let (vfs, thread, fs_ctx) = new_vfs_with_root_tmpfs();
+    let fds = FdTable::with_default_limit();
+
+    // Create mountpoints and mount `/tmp` (with explicit quotas), `/dev/shm`, and `/dev`.
+    vfs.mkdir(&thread, fs_ctx, b"/tmp", 0o755).unwrap();
+    vfs.mkdir(&thread, fs_ctx, b"/dev", 0o755).unwrap();
+    let _dev = vfs.mount_devfs(&thread, fs_ctx, b"/dev").unwrap();
+    vfs.mkdir(&thread, fs_ctx, b"/shm", 0o755).unwrap();
+
+    let tmp_cfg = TmpFsConfig {
+        max_bytes: Some(1024 * 1024),
+        max_inodes: Some(128),
+        root_mode: 0o1777,
+    };
+    let _tmpfs = vfs.mount_tmpfs(&thread, fs_ctx, b"/tmp", tmp_cfg).unwrap();
+    let _shm = vfs
+        .mount_tmpfs(
+            &thread,
+            fs_ctx,
+            b"/shm",
+            TmpFsConfig::with_limits(Some(512 * 1024), Some(64)),
+        )
+        .unwrap();
+
+    // Nested dirs + inline regular file + custom mode/uid/gid/timestamps.
+    vfs.mkdir(&thread, fs_ctx, b"/tmp/dir", 0o750).unwrap();
+    let fd_a = vfs
+        .open(
+            &thread,
+            fs_ctx,
+            &fds,
+            b"/tmp/dir/link_a",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            0o640,
+        )
+        .unwrap();
+    vfs.write(&thread, &fds, fd_a, b"initial-hardlink-data")
+        .unwrap();
+    vfs.close(&thread, &fds, fd_a).unwrap();
+
+    // Hard link `/tmp/dir/link_b` -> `/tmp/dir/link_a`.
+    vfs.link(&thread, fs_ctx, b"/tmp/dir/link_a", b"/tmp/dir/link_b")
+        .unwrap();
+    vfs.chmod(&thread, fs_ctx, b"/tmp/dir/link_a", 0o644)
+        .unwrap();
+    vfs.chown(
+        &thread,
+        fs_ctx,
+        b"/tmp/dir/link_a",
+        Some(1000),
+        Some(1001),
+        true,
+    )
+    .unwrap();
+    vfs.utimens(
+        &thread,
+        fs_ctx,
+        b"/tmp/dir/link_a",
+        UtimeSpec::Set(1_700_000_000_000_000_111),
+        UtimeSpec::Set(1_700_000_000_000_000_222),
+        true,
+    )
+    .unwrap();
+    let st_before = vfs.stat(&thread, fs_ctx, b"/tmp/dir/link_a").unwrap();
+    assert_eq!(st_before.nlink, 2);
+
+    // Symlink in `/shm`.
+    vfs.symlink(&thread, fs_ctx, b"/tmp/dir/link_a", b"/shm/sym_a")
+        .unwrap();
+
+    // Unlinked-but-open regular file in `/tmp`.
+    let fd_unlinked = vfs
+        .open(
+            &thread,
+            fs_ctx,
+            &fds,
+            b"/tmp/ephemeral.bin",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            0o600,
+        )
+        .unwrap();
+    vfs.write(&thread, &fds, fd_unlinked, b"ghost-payload-12345")
+        .unwrap();
+    vfs.lseek(&thread, &fds, fd_unlinked, SeekFrom::Start(6))
+        .unwrap();
+    vfs.unlink(&thread, fs_ctx, b"/tmp/ephemeral.bin").unwrap();
+    assert_eq!(vfs.fstat(&thread, &fds, fd_unlinked).unwrap().nlink, 0);
+
+    // Also open `/dev/null` to verify standard char device round-trip.
+    let fd_null = vfs
+        .open(&thread, fs_ctx, &fds, b"/dev/null", OpenFlags::RDWR, 0)
+        .unwrap();
+
+    // Capture -> encode -> decode -> restore into a fresh Vfs.
+    assert_eq!(held_lock_count(), 0);
+    let snap = VfsSnapshot::capture(&vfs, &thread, &[(1, fs_ctx)], &[(1, &fds)]).unwrap();
+    let encoded = snap.encode();
+    assert_eq!(&encoded[..8], &VFS_SNAPSHOT_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+        VFS_SNAPSHOT_VERSION
+    );
+    let decoded = VfsSnapshot::decode(&encoded).unwrap();
+    assert_eq!(snap, decoded);
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    assert_eq!(held_lock_count(), 0);
+
+    let ctx2 = restored.fs_contexts[&1];
+    let fds2 = &restored.fd_tables[&1];
+
+    // Verify metadata, timestamps, uid/gid, and hard link nlink == 2.
+    let st_a = vfs2.stat(&thread2, ctx2, b"/tmp/dir/link_a").unwrap();
+    let st_b = vfs2.stat(&thread2, ctx2, b"/tmp/dir/link_b").unwrap();
+    assert_eq!(st_a.ino, st_b.ino);
+    assert_eq!(st_a.nlink, 2);
+    assert_eq!(st_a.mode & 0o7777, 0o644);
+    assert_eq!(st_a.uid, 1000);
+    assert_eq!(st_a.gid, 1001);
+    assert_eq!(st_a.atime_ns, 1_700_000_000_000_000_111);
+    assert_eq!(st_a.mtime_ns, 1_700_000_000_000_000_222);
+
+    // Mutate via link A, verify immediately visible through link B!
+    let wfd = vfs2
+        .open(
+            &thread2,
+            ctx2,
+            fds2,
+            b"/tmp/dir/link_a",
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0,
+        )
+        .unwrap();
+    vfs2.write(&thread2, fds2, wfd, b"+mutated").unwrap();
+    vfs2.close(&thread2, fds2, wfd).unwrap();
+
+    let rfd = vfs2
+        .open(
+            &thread2,
+            ctx2,
+            fds2,
+            b"/tmp/dir/link_b",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        read_all_fd(&vfs2, &thread2, fds2, rfd),
+        b"initial-hardlink-data+mutated"
+    );
+    vfs2.close(&thread2, fds2, rfd).unwrap();
+
+    // Verify symlink target and resolution.
+    assert_eq!(
+        vfs2.readlink(&thread2, ctx2, b"/shm/sym_a").unwrap(),
+        b"/tmp/dir/link_a"
+    );
+
+    // Verify unlinked-but-open regular file: nlink == 0, offset preserved at 6, freed on close.
+    assert_eq!(
+        vfs2.stat(&thread2, ctx2, b"/tmp/ephemeral.bin")
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+    let st_u = vfs2.fstat(&thread2, fds2, fd_unlinked).unwrap();
+    assert_eq!(st_u.nlink, 0);
+    assert_eq!(st_u.size, b"ghost-payload-12345".len() as u64);
+    assert_eq!(
+        read_all_fd(&vfs2, &thread2, fds2, fd_unlinked),
+        b"payload-12345"
+    );
+    vfs2.lseek(&thread2, fds2, fd_unlinked, SeekFrom::Start(0))
+        .unwrap();
+    assert_eq!(
+        read_all_fd(&vfs2, &thread2, fds2, fd_unlinked),
+        b"ghost-payload-12345"
+    );
+    vfs2.close(&thread2, fds2, fd_unlinked).unwrap();
+
+    // Verify `/dev/null` FD works after restore.
+    assert_eq!(vfs2.write(&thread2, fds2, fd_null, b"discard").unwrap(), 7);
+    let mut b = [0u8; 16];
+    assert_eq!(vfs2.read(&thread2, fds2, fd_null, &mut b).unwrap(), 0);
+
+    // Cleanup.
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, ctx2);
+    vfs.close_all_fds(&thread, &fds);
+    vfs.unpin_fs_context(&thread, fs_ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: F3 FileContent-backed paged TmpFs file round-trip + zero leaked frames
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_f3_paged_tmpfs_file_roundtrip_zero_frame_leaks() {
+    ensure_host();
+    let q1 = QuiescenceDomain::new();
+    let pool1 = Arc::new(ExtentPool::new());
+    let host1 = StandaloneFileContentHost::new(Arc::clone(&pool1));
+    let vfs1 =
+        Vfs::with_content_host(Arc::new(TaskTables::new(Arc::clone(&q1)).unwrap()), host1).unwrap();
+    let thread1 = q1.register();
+
+    let root1 = TmpFs::new(
+        Arc::clone(&q1),
+        &thread1,
+        TmpFsConfig::default(),
+        Arc::clone(vfs1.mem_store()),
+    )
+    .unwrap();
+    vfs1.mount_root(&thread1, root1.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let ctx1 = vfs1.create_root_fs_context(&thread1, 0).unwrap();
+    let fds1 = FdTable::with_default_limit();
+
+    // Create a multi-page file with holes/offsets and promote it to F3 FileContent.
+    let fd = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/paged.dat",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            0o644,
+        )
+        .unwrap();
+    let head = b"PAGE0-HEADER-BYTES";
+    let tail_off = (3 * PAGE_SIZE + 17) as u64;
+    let tail = b"PAGE3-TAIL-AFTER-HOLE";
+    vfs1.pwrite(&thread1, &fds1, fd, 0, head).unwrap();
+    vfs1.pwrite(&thread1, &fds1, fd, tail_off, tail).unwrap();
+
+    // Promote to F3 FileContent (as mmap would).
+    let fc = vfs1.file_content_for_fd(&thread1, &fds1, fd).unwrap();
+    assert!(fc.is_some());
+    assert!(vfs1.mem_store().ever_paged());
+    assert!(pool1.live_frames() > 0);
+
+    // Mutate one byte on page 2 after promotion to exercise paged writes too.
+    let mid_off = (2 * PAGE_SIZE + 5) as u64;
+    vfs1.pwrite(&thread1, &fds1, fd, mid_off, b"MID!").unwrap();
+
+    let expected_len = tail_off as usize + tail.len();
+    let mut expected = vec![0u8; expected_len];
+    expected[..head.len()].copy_from_slice(head);
+    expected[mid_off as usize..mid_off as usize + 4].copy_from_slice(b"MID!");
+    expected[tail_off as usize..tail_off as usize + tail.len()].copy_from_slice(tail);
+
+    // Capture -> encode -> decode -> restore into fresh Vfs + fresh ExtentPool.
+    let snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+    let wire = snap.encode();
+    let decoded = VfsSnapshot::decode(&wire).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let pool2 = Arc::new(ExtentPool::new());
+    let host2 = StandaloneFileContentHost::new(Arc::clone(&pool2));
+    let vfs2 =
+        Vfs::with_content_host(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap()), host2).unwrap();
+    let thread2 = q2.register();
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    let ctx2 = restored.fs_contexts[&1];
+    let fds2 = &restored.fd_tables[&1];
+
+    // Restored file should be promoted to paged F3 FileContent and byte-exact.
+    assert!(vfs2.mem_store().ever_paged());
+    assert!(pool2.live_frames() > 0);
+
+    let got = read_all_fd(&vfs2, &thread2, fds2, fd);
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(got, expected);
+
+    // Teardown both Vfs instances and verify ZERO leaked frames in both ExtentPools.
+    vfs1.close_all_fds(&thread1, &fds1);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    vfs1.release_file_contents(&thread1);
+    assert_eq!(pool1.live_frames(), 0, "source ExtentPool leaked frames");
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, ctx2);
+    vfs2.release_file_contents(&thread2);
+    assert_eq!(pool2.live_frames(), 0, "restored ExtentPool leaked frames");
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Multi-process FsContext (cwd, umask) + shared OpenFileDescription
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_multi_process_fs_context_and_shared_ofd() {
+    let (vfs, thread, ctx_a) = new_vfs_with_root_tmpfs();
+    vfs.mkdir(&thread, ctx_a, b"/work", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx_a, b"/work/a", 0o755).unwrap();
+    vfs.mkdir(&thread, ctx_a, b"/work/b", 0o755).unwrap();
+
+    // Process A: cwd = /work/a, umask = 0o027
+    vfs.chdir(&thread, ctx_a, b"/work/a").unwrap();
+    vfs.fs_contexts().set_umask(ctx_a, 0o027).unwrap();
+
+    // Process B: cloned FsContext, cwd = /work/b, umask = 0o077
+    let ctx_b = vfs
+        .fs_contexts()
+        .clone_context(&thread, vfs.mounts(), ctx_a)
+        .unwrap();
+    vfs.chdir(&thread, ctx_b, b"/work/b").unwrap();
+    vfs.fs_contexts().set_umask(ctx_b, 0o077).unwrap();
+
+    let fds_a = FdTable::with_default_limit();
+    let fd_shared = vfs
+        .open(
+            &thread,
+            ctx_a,
+            &fds_a,
+            b"/work/shared.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            0o666,
+        )
+        .unwrap();
+    vfs.write(&thread, &fds_a, fd_shared, b"0123456789ABCDEF")
+        .unwrap();
+    vfs.lseek(&thread, &fds_a, fd_shared, SeekFrom::Start(4))
+        .unwrap();
+
+    // dup inside proc A with FD_CLOEXEC set ONLY on the dup'd FD!
+    let fd_dup = vfs.dup(&thread, &fds_a, fd_shared).unwrap();
+    fds_a.set_fd_flags(fd_dup, FD_CLOEXEC).unwrap();
+    assert_eq!(fds_a.get_fd_flags(fd_shared).unwrap(), 0);
+    assert_eq!(fds_a.get_fd_flags(fd_dup).unwrap(), FD_CLOEXEC);
+
+    // Simulated fork(): clone FdTable for proc B sharing the same OpenFileDescription!
+    let fds_b = vfs.clone_fd_table(&thread, &fds_a).unwrap();
+    // Clear FD_CLOEXEC on proc B's fd_dup to prove per-FD independence across tables too.
+    fds_b.set_fd_flags(fd_dup, 0).unwrap();
+
+    // Capture both processes -> encode -> decode -> restore.
+    let snap = VfsSnapshot::capture(
+        &vfs,
+        &thread,
+        &[(10, ctx_a), (20, ctx_b)],
+        &[(10, &fds_a), (20, &fds_b)],
+    )
+    .unwrap();
+    assert_eq!(snap.open_files.len(), 1, "shared OFD must be deduplicated");
+    let wire = snap.encode();
+    let decoded = VfsSnapshot::decode(&wire).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+
+    let ctx_a2 = restored.fs_contexts[&10];
+    let ctx_b2 = restored.fs_contexts[&20];
+    let fds_a2 = &restored.fd_tables[&10];
+    let fds_b2 = &restored.fd_tables[&20];
+
+    // Check umasks and cwds via relative file creation.
+    assert_eq!(vfs2.fs_contexts().umask(ctx_a2).unwrap(), 0o027);
+    assert_eq!(vfs2.fs_contexts().umask(ctx_b2).unwrap(), 0o077);
+    let fa_rel = vfs2
+        .open(
+            &thread2,
+            ctx_a2,
+            fds_a2,
+            b"from_a",
+            OpenFlags::WRONLY | OpenFlags::CREAT,
+            0o666,
+        )
+        .unwrap();
+    vfs2.close(&thread2, fds_a2, fa_rel).unwrap();
+    assert_eq!(
+        vfs2.stat(&thread2, ctx_a2, b"/work/a/from_a").unwrap().mode & 0o777,
+        0o640
+    );
+
+    let fb_rel = vfs2
+        .open(
+            &thread2,
+            ctx_b2,
+            fds_b2,
+            b"from_b",
+            OpenFlags::WRONLY | OpenFlags::CREAT,
+            0o666,
+        )
+        .unwrap();
+    vfs2.close(&thread2, fds_b2, fb_rel).unwrap();
+    assert_eq!(
+        vfs2.stat(&thread2, ctx_b2, b"/work/b/from_b").unwrap().mode & 0o777,
+        0o600
+    );
+
+    // Check per-FD FD_CLOEXEC preservation.
+    assert_eq!(fds_a2.get_fd_flags(fd_shared).unwrap(), 0);
+    assert_eq!(fds_a2.get_fd_flags(fd_dup).unwrap(), FD_CLOEXEC);
+    assert_eq!(fds_b2.get_fd_flags(fd_shared).unwrap(), 0);
+    assert_eq!(fds_b2.get_fd_flags(fd_dup).unwrap(), 0);
+
+    // Check shared offset across proc A (fd_shared), proc A (fd_dup), and proc B (fd_shared):
+    // Initial offset was 4 -> reading 4 bytes on proc A yields "4567" and advances offset to 8.
+    let mut buf = [0u8; 4];
+    assert_eq!(vfs2.read(&thread2, fds_a2, fd_shared, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"4567");
+
+    // Reading 4 bytes on proc B's FD sees the advanced offset (8) -> "89AB", advancing to 12.
+    assert_eq!(vfs2.read(&thread2, fds_b2, fd_shared, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"89AB");
+
+    // Reading 4 bytes on proc A's dup'd FD sees offset 12 -> "CDEF".
+    assert_eq!(vfs2.read(&thread2, fds_a2, fd_dup, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"CDEF");
+
+    vfs2.close_all_fds(&thread2, fds_a2);
+    vfs2.close_all_fds(&thread2, fds_b2);
+    vfs2.unpin_fs_context(&thread2, ctx_a2);
+    vfs2.unpin_fs_context(&thread2, ctx_b2);
+
+    vfs.close_all_fds(&thread, &fds_a);
+    vfs.close_all_fds(&thread, &fds_b);
+    vfs.unpin_fs_context(&thread, ctx_a);
+    vfs.unpin_fs_context(&thread, ctx_b);
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: IPC round-trip (anonymous pipe, named FIFO, EventFd, Epoll)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_ipc_pipe_fifo_eventfd_epoll_roundtrip() {
+    let (vfs, thread, ctx) = new_vfs_with_root_tmpfs();
+    let fds = FdTable::with_default_limit();
+
+    // 1. Anonymous pipe with O_NONBLOCK, custom capacity, and wrapped ring-buffer bytes.
+    let (rfd, wfd) = vfs.create_pipe(&thread, &fds, O_NONBLOCK).unwrap();
+    let new_cap = vfs.pipe_set_size(&thread, &fds, wfd, 16 * 1024).unwrap();
+    // Advance ring head partway so unread bytes wrap around the circular buffer.
+    let pad = vec![b'x'; 12 * 1024];
+    vfs.write(&thread, &fds, wfd, &pad).unwrap();
+    let mut drain = vec![0u8; 12 * 1024];
+    vfs.read(&thread, &fds, rfd, &mut drain).unwrap();
+    let wrapped_msg: Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
+    vfs.write(&thread, &fds, wfd, &wrapped_msg).unwrap();
+
+    // 2. Named FIFO on root TmpFs with unread bytes.
+    vfs.mknod(&thread, ctx, b"/myfifo", S_IFIFO | 0o600, 0)
+        .unwrap();
+    let fifo_r = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/myfifo",
+            OpenFlags::RDONLY | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let fifo_w = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/myfifo",
+            OpenFlags::WRONLY | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    vfs.write(&thread, &fds, fifo_w, b"fifo-bytes-ok").unwrap();
+
+    // 3. EventFd with 64-bit counter (> u32::MAX) + EFD_SEMAPHORE | EFD_NONBLOCK.
+    let efd = vfs
+        .create_eventfd(&thread, &fds, 5, EFD_SEMAPHORE | EFD_NONBLOCK)
+        .unwrap();
+    let big_add: u64 = (1u64 << 33) + 7;
+    vfs.write(&thread, &fds, efd, &big_add.to_le_bytes())
+        .unwrap();
+
+    // 4. Epoll watching anonymous pipe read end and EventFd.
+    let epfd = vfs.epoll_create1(&thread, &fds, 0).unwrap();
+    vfs.epoll_ctl(
+        &thread,
+        &fds,
+        epfd,
+        EPOLL_CTL_ADD,
+        rfd,
+        Some(EpollEvent {
+            events: EPOLLIN,
+            data: 0x1111_2222,
+        }),
+    )
+    .unwrap();
+    vfs.epoll_ctl(
+        &thread,
+        &fds,
+        epfd,
+        EPOLL_CTL_ADD,
+        efd,
+        Some(EpollEvent {
+            events: EPOLLIN,
+            data: 0x3333_4444,
+        }),
+    )
+    .unwrap();
+
+    // Capture -> encode -> decode -> restore into fresh Vfs.
+    let snap = VfsSnapshot::capture(&vfs, &thread, &[(1, ctx)], &[(1, &fds)]).unwrap();
+    let wire = snap.encode();
+    let decoded = VfsSnapshot::decode(&wire).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let tasks2 = Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap());
+    let vfs2 = Vfs::with_tasks(Arc::clone(&tasks2)).unwrap();
+    let mut thread2 = q2.register();
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    let ctx2 = restored.fs_contexts[&1];
+    let fds2 = &restored.fd_tables[&1];
+
+    // Spawn a dummy task owner for epoll_wait with immediate deadline.
+    let spawned = tasks2
+        .spawn_init_process(&thread2, TaskHandleSet::default())
+        .unwrap();
+    let mut events = [EpollEvent::default(); 4];
+    let outcome = vfs2
+        .epoll_wait(
+            fds2,
+            epfd,
+            &mut events,
+            Some(Deadline::new(ClockId::Monotonic, 0)),
+            &spawned.owner,
+            &mut thread2,
+        )
+        .unwrap();
+    assert_eq!(outcome, EpollWaitOutcome::Ready(2));
+    let mut got_data: Vec<u64> = events[..2].iter().map(|e| e.data).collect();
+    got_data.sort_unstable();
+    assert_eq!(got_data, vec![0x1111_2222, 0x3333_4444]);
+
+    // Verify anonymous pipe capacity, exact wrapped unread bytes, further writes, and EOF on close.
+    assert_eq!(vfs2.pipe_get_size(&thread2, fds2, rfd).unwrap(), new_cap);
+    let mut got_pipe = vec![0u8; wrapped_msg.len()];
+    assert_eq!(
+        vfs2.read(&thread2, fds2, rfd, &mut got_pipe).unwrap(),
+        wrapped_msg.len()
+    );
+    assert_eq!(got_pipe, wrapped_msg);
+    // Empty nonblock pipe -> EAGAIN.
+    let mut one = [0u8; 8];
+    assert_eq!(
+        vfs2.read(&thread2, fds2, rfd, &mut one).unwrap_err(),
+        Errno::EAGAIN
+    );
+    // Write more bytes, read them back, close writer -> EOF.
+    vfs2.write(&thread2, fds2, wfd, b"after-restore").unwrap();
+    let mut more = [0u8; 32];
+    let n = vfs2.read(&thread2, fds2, rfd, &mut more).unwrap();
+    assert_eq!(&more[..n], b"after-restore");
+    vfs2.close(&thread2, fds2, wfd).unwrap();
+    assert_eq!(vfs2.read(&thread2, fds2, rfd, &mut more).unwrap(), 0);
+
+    // Verify named FIFO unread bytes.
+    let mut fbuf = [0u8; 32];
+    let fn_bytes = vfs2.read(&thread2, fds2, fifo_r, &mut fbuf).unwrap();
+    assert_eq!(&fbuf[..fn_bytes], b"fifo-bytes-ok");
+
+    // Verify EventFd 64-bit counter + semaphore semantics.
+    let mut ebuf = [0u8; 8];
+    assert_eq!(vfs2.read(&thread2, fds2, efd, &mut ebuf).unwrap(), 8);
+    assert_eq!(u64::from_le_bytes(ebuf), 1);
+    assert_eq!(vfs2.read(&thread2, fds2, efd, &mut ebuf).unwrap(), 8);
+    assert_eq!(u64::from_le_bytes(ebuf), 1);
+    // Remaining counter should be 5 + big_add - 2.
+    let efd_id = {
+        let pin = thread2.pin();
+        let pf = fds2.get_and_pin(&thread2, vfs2.file_table(), efd).unwrap();
+        let id = vfs2
+            .file_table()
+            .meta_lockfree(&pin, pf.handle())
+            .unwrap()
+            .backend_id;
+        vfs2.unpin_file(&thread2, pf);
+        id
+    };
+    assert_eq!(
+        vfs2.eventfd_store().get(efd_id).unwrap().counter(),
+        5 + big_add - 2
+    );
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, ctx2);
+    vfs.close_all_fds(&thread, &fds);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Fail-closed UnsupportedFileKind & Corrupt RVFS0001 buffers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_fail_closed_unsupported_and_corrupt_buffers() {
+    let (vfs, thread, ctx) = new_vfs_with_root_tmpfs();
+    let fds = FdTable::with_default_limit();
+
+    // Install an unsupported FileKind (UNIX_SOCKET) into the FdTable.
+    let sock_fd = vfs
+        .create_anon_fd(&thread, &fds, FileKind::UNIX_SOCKET, OpenFlags::RDWR, 99, 0)
+        .unwrap();
+
+    let err = VfsSnapshot::capture(&vfs, &thread, &[(1, ctx)], &[(1, &fds)]).unwrap_err();
+    match err {
+        VfsSnapshotError::UnsupportedFileKind { kind, fd, .. } => {
+            assert_eq!(kind, FileKind::UNIX_SOCKET);
+            assert_eq!(fd, Some(sock_fd));
+        }
+        other => panic!("expected UnsupportedFileKind, got {other:?}"),
+    }
+    vfs.close(&thread, &fds, sock_fd).unwrap();
+
+    // Build a valid encoded snapshot for truncation/corruption fuzzing.
+    let fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/hello",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    vfs.write(&thread, &fds, fd, b"hello world").unwrap();
+    let snap = VfsSnapshot::capture(&vfs, &thread, &[(1, ctx)], &[(1, &fds)]).unwrap();
+    let valid = snap.encode();
+
+    // 1. Every truncated prefix must return Err(Corrupt) without panicking.
+    for len in 0..valid.len() {
+        assert!(
+            matches!(
+                VfsSnapshot::decode(&valid[..len]),
+                Err(VfsSnapshotError::Corrupt(_))
+            ),
+            "prefix len {len} should fail as Corrupt"
+        );
+    }
+
+    // 2. Trailing garbage bytes must return Err(Corrupt).
+    let mut with_trailing = valid.clone();
+    with_trailing.push(0xFF);
+    assert!(matches!(
+        VfsSnapshot::decode(&with_trailing),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 3. Bad magic & bad version must return Err(Corrupt).
+    let mut bad_magic = valid.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(matches!(
+        VfsSnapshot::decode(&bad_magic),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    let mut bad_ver = valid.clone();
+    bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    assert!(matches!(
+        VfsSnapshot::decode(&bad_ver),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 4. Oversized count in header must return Err(Corrupt) without OOM/panic.
+    let mut huge_count = Vec::new();
+    huge_count.extend_from_slice(&VFS_SNAPSHOT_MAGIC);
+    huge_count.extend_from_slice(&VFS_SNAPSHOT_VERSION.to_le_bytes());
+    huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        VfsSnapshot::decode(&huge_count),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    vfs.close_all_fds(&thread, &fds);
+    vfs.unpin_fs_context(&thread, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for constructing synthetic VfsSnapshot test cases
+// ---------------------------------------------------------------------------
+
+fn synth_dir_inode(ino: u64, children: Vec<DirChildSnapshot>) -> InodeSnapshot {
+    InodeSnapshot {
+        ino,
+        mode: S_IFDIR | 0o755,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        payload: InodePayload::Directory { children },
+    }
+}
+
+fn synth_reg_inode(ino: u64, data: Vec<u8>) -> InodeSnapshot {
+    InodeSnapshot {
+        ino,
+        mode: S_IFREG | 0o644,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        payload: InodePayload::Regular { data, paged: false },
+    }
+}
+
+fn synth_fifo_inode(ino: u64) -> InodeSnapshot {
+    InodeSnapshot {
+        ino,
+        mode: S_IFIFO | 0o600,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        payload: InodePayload::Fifo,
+    }
+}
+
+fn synth_snapshot_with_inodes(inodes: Vec<InodeSnapshot>) -> VfsSnapshot {
+    VfsSnapshot {
+        mounts: vec![MountSnapshot {
+            mountpoint: "/".to_owned(),
+            fs_kind: MountFsKind::TmpFs,
+            mount_flags: 0,
+            max_bytes: None,
+            max_inodes: None,
+            root_ino: 1,
+            inodes,
+        }],
+        fs_contexts: Vec::new(),
+        pipes: Vec::new(),
+        eventfds: Vec::new(),
+        epolls: Vec::new(),
+        open_files: Vec::new(),
+        fd_tables: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Directory cycle & hard-linked directory rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_rejects_dir_cycles_and_hardlinked_dirs() {
+    // 1. Disconnected 2-node directory cycle: dir(2) -> dir(3) -> dir(2), unreachable from root(1).
+    let disconnected_cycle = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(1, vec![]),
+        synth_dir_inode(
+            2,
+            vec![DirChildSnapshot {
+                name: b"b".to_vec(),
+                ino: 3,
+            }],
+        ),
+        synth_dir_inode(
+            3,
+            vec![DirChildSnapshot {
+                name: b"a".to_vec(),
+                ino: 2,
+            }],
+        ),
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&disconnected_cycle.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 2. Reachable directory cycle back to root: root(1) -> dir(2) -> root(1).
+    let root_cycle = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![DirChildSnapshot {
+                name: b"sub".to_vec(),
+                ino: 2,
+            }],
+        ),
+        synth_dir_inode(
+            2,
+            vec![DirChildSnapshot {
+                name: b"back".to_vec(),
+                ino: 1,
+            }],
+        ),
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&root_cycle.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 3. Self-loop directory: root(1) -> dir(2) -> dir(2).
+    let self_loop = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![DirChildSnapshot {
+                name: b"sub".to_vec(),
+                ino: 2,
+            }],
+        ),
+        synth_dir_inode(
+            2,
+            vec![DirChildSnapshot {
+                name: b"self".to_vec(),
+                ino: 2,
+            }],
+        ),
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&self_loop.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 4. Hard-linked directory: root(1) has two entries ("a", "b") targeting dir(2).
+    let hardlinked_dir = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![
+                DirChildSnapshot {
+                    name: b"a".to_vec(),
+                    ino: 2,
+                },
+                DirChildSnapshot {
+                    name: b"b".to_vec(),
+                    ino: 2,
+                },
+            ],
+        ),
+        synth_dir_inode(2, vec![]),
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&hardlinked_dir.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 5. Non-empty unreachable (unlinked) directory must be rejected.
+    let nonempty_orphan_dir = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(1, vec![]),
+        synth_dir_inode(
+            2,
+            vec![DirChildSnapshot {
+                name: b"file".to_vec(),
+                ino: 3,
+            }],
+        ),
+        synth_reg_inode(3, b"x".to_vec()),
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&nonempty_orphan_dir.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 6. Dirent name containing NUL byte must be rejected.
+    let nul_name = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![DirChildSnapshot {
+                name: b"bad\0name".to_vec(),
+                ino: 2,
+            }],
+        ),
+        synth_reg_inode(2, vec![]),
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&nul_name.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Unlinked-but-open directory round-trip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_unlinked_open_directory_roundtrip() {
+    let (vfs, thread, ctx) = new_vfs_with_root_tmpfs();
+    let fds = FdTable::with_default_limit();
+
+    vfs.mkdir(&thread, ctx, b"/ghost_dir", 0o700).unwrap();
+    let dir_fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/ghost_dir",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+        )
+        .unwrap();
+    vfs.rmdir(&thread, ctx, b"/ghost_dir").unwrap();
+    assert_eq!(
+        vfs.stat(&thread, ctx, b"/ghost_dir").unwrap_err(),
+        Errno::ENOENT
+    );
+    assert_eq!(vfs.fstat(&thread, &fds, dir_fd).unwrap().nlink, 0);
+
+    // Capture -> encode -> decode -> restore into a fresh Vfs.
+    let snap = VfsSnapshot::capture(&vfs, &thread, &[(1, ctx)], &[(1, &fds)]).unwrap();
+    let wire = snap.encode();
+    let decoded = VfsSnapshot::decode(&wire).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    assert_eq!(held_lock_count(), 0);
+
+    let ctx2 = restored.fs_contexts[&1];
+    let fds2 = &restored.fd_tables[&1];
+
+    // `/ghost_dir` must still be ENOENT and NO `.__rvfs_unlinked_*` entry may remain in `/`.
+    assert_eq!(
+        vfs2.stat(&thread2, ctx2, b"/ghost_dir").unwrap_err(),
+        Errno::ENOENT
+    );
+    let root_fd = vfs2
+        .open(
+            &thread2,
+            ctx2,
+            fds2,
+            b"/",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+        )
+        .unwrap();
+    let entries = vfs2.readdir(&thread2, fds2, root_fd, 64).unwrap();
+    for ent in &entries {
+        assert!(
+            !ent.name.starts_with(b".__rvfs_unlinked_"),
+            "leaked temporary entry {:?} in root directory",
+            String::from_utf8_lossy(&ent.name)
+        );
+    }
+    vfs2.close(&thread2, fds2, root_fd).unwrap();
+
+    // Restored unlinked directory FD remains valid with nlink == 0 and S_IFDIR mode.
+    let st = vfs2.fstat(&thread2, fds2, dir_fd).unwrap();
+    assert_eq!(st.nlink, 0);
+    assert_eq!(st.mode & S_IFMT, S_IFDIR);
+    assert_eq!(st.mode & 0o777, 0o700);
+
+    // Closing cleans up cleanly with zero locks held.
+    vfs2.close(&thread2, fds2, dir_fd).unwrap();
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, ctx2);
+    vfs.close_all_fds(&thread, &fds);
+    vfs.unpin_fs_context(&thread, ctx);
+    assert_eq!(held_lock_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Cross-store type confusion rejection in VfsSnapshot::validate()
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_rejects_cross_store_type_confusion() {
+    // 1. MountInode targeting a regular file with FileKind::PIPE / FileKind::EPOLL.
+    for bad_kind in [
+        FileKind::PIPE,
+        FileKind::EPOLL,
+        FileKind::EVENTFD,
+        FileKind::UNIX_SOCKET,
+        FileKind::DIRECTORY,
+    ] {
+        let mut snap = synth_snapshot_with_inodes(vec![
+            synth_dir_inode(
+                1,
+                vec![DirChildSnapshot {
+                    name: b"f".to_vec(),
+                    ino: 2,
+                }],
+            ),
+            synth_reg_inode(2, b"abc".to_vec()),
+        ]);
+        snap.open_files.push(OpenFileSnapshot {
+            status_flags: 0,
+            offset: 0,
+            target: OpenFileTarget::MountInode {
+                mount_idx: 0,
+                ino: 2,
+                file_kind: bad_kind.raw(),
+            },
+        });
+        assert!(
+            matches!(
+                VfsSnapshot::decode(&snap.encode()),
+                Err(VfsSnapshotError::Corrupt(_))
+            ),
+            "MountInode with mismatched FileKind {:?} must fail validation",
+            bad_kind
+        );
+    }
+
+    // 2. InodeSnapshot with mismatched mode & S_IFMT vs InodePayload.
+    let bad_mode_special = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![DirChildSnapshot {
+                name: b"s".to_vec(),
+                ino: 2,
+            }],
+        ),
+        InodeSnapshot {
+            ino: 2,
+            mode: S_IFREG | 0o644, // mismatches InodePayload::Special
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            payload: InodePayload::Special,
+        },
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&bad_mode_special.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    let bad_mode_reg = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![DirChildSnapshot {
+                name: b"r".to_vec(),
+                ino: 2,
+            }],
+        ),
+        InodeSnapshot {
+            ino: 2,
+            mode: S_IFDIR | 0o755, // mismatches InodePayload::Regular
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            payload: InodePayload::Regular {
+                data: vec![],
+                paged: false,
+            },
+        },
+    ]);
+    assert!(matches!(
+        VfsSnapshot::decode(&bad_mode_reg.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 3. Invalid Pipe backend_aux end tag (3 > PIPE_END_BOTH).
+    let mut bad_pipe_aux = synth_snapshot_with_inodes(vec![synth_dir_inode(1, vec![])]);
+    bad_pipe_aux.pipes.push(PipeSnapshot {
+        capacity: 4096,
+        data: vec![],
+        fifo_target: None,
+        r_counter: 1,
+        w_counter: 1,
+    });
+    bad_pipe_aux.open_files.push(OpenFileSnapshot {
+        status_flags: 0,
+        offset: 0,
+        target: OpenFileTarget::Pipe {
+            pipe_idx: 0,
+            backend_aux: 3, // invalid end tag
+            fifo_mount_inode: None,
+        },
+    });
+    assert!(matches!(
+        VfsSnapshot::decode(&bad_pipe_aux.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // 4. Duplicate PipeSnapshot.fifo_target across two pipes.
+    let mut dup_fifo = synth_snapshot_with_inodes(vec![
+        synth_dir_inode(
+            1,
+            vec![DirChildSnapshot {
+                name: b"p".to_vec(),
+                ino: 2,
+            }],
+        ),
+        synth_fifo_inode(2),
+    ]);
+    dup_fifo.pipes.push(PipeSnapshot {
+        capacity: 4096,
+        data: vec![],
+        fifo_target: Some((0, 2)),
+        r_counter: 1,
+        w_counter: 1,
+    });
+    dup_fifo.pipes.push(PipeSnapshot {
+        capacity: 4096,
+        data: vec![],
+        fifo_target: Some((0, 2)),
+        r_counter: 1,
+        w_counter: 1,
+    });
+    assert!(matches!(
+        VfsSnapshot::decode(&dup_fifo.encode()),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Mid-restore failure rollback with zero F3 frame leaks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m3_vfs_snapshot_mid_restore_failure_rolls_back_zero_f3_frame_leaks() {
+    ensure_host();
+    let q1 = QuiescenceDomain::new();
+    let pool1 = Arc::new(ExtentPool::new());
+    let host1 = StandaloneFileContentHost::new(Arc::clone(&pool1));
+    let vfs1 =
+        Vfs::with_content_host(Arc::new(TaskTables::new(Arc::clone(&q1)).unwrap()), host1).unwrap();
+    let thread1 = q1.register();
+
+    let root1 = TmpFs::new(
+        Arc::clone(&q1),
+        &thread1,
+        TmpFsConfig::default(),
+        Arc::clone(vfs1.mem_store()),
+    )
+    .unwrap();
+    vfs1.mount_root(&thread1, root1.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let ctx1 = vfs1.create_root_fs_context(&thread1, 0).unwrap();
+    let fds1 = FdTable::with_default_limit();
+
+    // Create an F3 FileContent-backed paged file + live pipe + eventfd + epoll.
+    let fd = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/paged_rollback.dat",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            0o644,
+        )
+        .unwrap();
+    vfs1.pwrite(&thread1, &fds1, fd, 0, b"FRAME-0-DATA")
+        .unwrap();
+    vfs1.pwrite(&thread1, &fds1, fd, (2 * PAGE_SIZE) as u64, b"FRAME-2-DATA")
+        .unwrap();
+    assert!(
+        vfs1.file_content_for_fd(&thread1, &fds1, fd)
+            .unwrap()
+            .is_some()
+    );
+    assert!(pool1.live_frames() > 0);
+
+    let (rfd, wfd) = vfs1.create_pipe(&thread1, &fds1, O_NONBLOCK).unwrap();
+    vfs1.write(&thread1, &fds1, wfd, b"in-flight").unwrap();
+    let _efd = vfs1
+        .create_eventfd(&thread1, &fds1, 7, EFD_NONBLOCK)
+        .unwrap();
+    let epfd = vfs1.epoll_create1(&thread1, &fds1, 0).unwrap();
+    vfs1.epoll_ctl(
+        &thread1,
+        &fds1,
+        epfd,
+        EPOLL_CTL_ADD,
+        rfd,
+        Some(EpollEvent {
+            events: EPOLLIN,
+            data: 42,
+        }),
+    )
+    .unwrap();
+
+    let base_snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+
+    // Failure Case A: Fails in step 10 (FsContext lookup of missing cwd_path) AFTER
+    // mount 0 (F3 paged file), pipes, eventfds, epolls, OFDs, and FdTables are restored.
+    {
+        let mut snap_fail_ctx = base_snap.clone();
+        snap_fail_ctx.fs_contexts[0].cwd_path = "/nonexistent_dir_triggers_rollback".to_owned();
+
+        let q2 = QuiescenceDomain::new();
+        let pool2 = Arc::new(ExtentPool::new());
+        let host2 = StandaloneFileContentHost::new(Arc::clone(&pool2));
+        let vfs2 =
+            Vfs::with_content_host(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap()), host2)
+                .unwrap();
+        let thread2 = q2.register();
+
+        let err = snap_fail_ctx.restore(&vfs2, &thread2);
+        assert!(
+            err.is_err(),
+            "expected mid-restore error on missing cwd_path"
+        );
+        assert_eq!(held_lock_count(), 0);
+        assert_eq!(
+            pool2.live_frames(),
+            0,
+            "mid-restore FsContext failure leaked F3 ExtentPool frames"
+        );
+        assert_eq!(
+            vfs2.pipe_store().active_count(),
+            0,
+            "mid-restore FsContext failure leaked PipeStore entries"
+        );
+    }
+
+    // Failure Case B: Fails in step 1 (restore_mount_fs quota exceeded ENOSPC) on a second
+    // mount AFTER mount 0 (F3 paged file) has already been allocated and mounted.
+    {
+        let mut snap_fail_quota = base_snap.clone();
+        snap_fail_quota.mounts.push(MountSnapshot {
+            mountpoint: "/tight".to_owned(),
+            fs_kind: MountFsKind::TmpFs,
+            mount_flags: 0,
+            max_bytes: Some(8),
+            max_inodes: Some(16),
+            root_ino: 1,
+            inodes: vec![
+                synth_dir_inode(
+                    1,
+                    vec![DirChildSnapshot {
+                        name: b"too_big".to_vec(),
+                        ino: 2,
+                    }],
+                ),
+                synth_reg_inode(2, vec![b'Z'; 64]),
+            ],
+        });
+
+        let q3 = QuiescenceDomain::new();
+        let pool3 = Arc::new(ExtentPool::new());
+        let host3 = StandaloneFileContentHost::new(Arc::clone(&pool3));
+        let vfs3 =
+            Vfs::with_content_host(Arc::new(TaskTables::new(Arc::clone(&q3)).unwrap()), host3)
+                .unwrap();
+        let thread3 = q3.register();
+
+        let err = snap_fail_quota.restore(&vfs3, &thread3).err();
+        assert_eq!(
+            err,
+            Some(VfsSnapshotError::Errno(Errno::ENOSPC)),
+            "expected ENOSPC on quota-exceeded second mount, got {err:?}"
+        );
+        assert_eq!(held_lock_count(), 0);
+        assert_eq!(
+            pool3.live_frames(),
+            0,
+            "mid-restore second-mount ENOSPC failure leaked F3 ExtentPool frames"
+        );
+    }
+
+    // Teardown source Vfs and verify zero leaked frames there too.
+    vfs1.close_all_fds(&thread1, &fds1);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    vfs1.release_file_contents(&thread1);
+    assert_eq!(pool1.live_frames(), 0);
+}

@@ -1664,6 +1664,25 @@ pub fn build_tls_client_hello(sni: &str, key_share_padding_bytes: usize) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cidr_from_str() {
+        use std::str::FromStr;
+        assert_eq!(
+            IpCidr::from_str("10.1.0.0/16"),
+            Ok(IpCidr::v4(Ipv4Addr::new(10, 1, 0, 0), 16))
+        );
+        assert_eq!(
+            IpCidr::from_str("127.0.0.1"),
+            Ok(IpCidr::v4(Ipv4Addr::LOCALHOST, 32))
+        );
+        assert_eq!(
+            IpCidr::from_str("fd00::/8"),
+            Ok(IpCidr::v6("fd00::".parse().unwrap(), 8))
+        );
+        assert!(IpCidr::from_str("10.0.0.0/33").is_err());
+        assert!(IpCidr::from_str("example.com").is_err());
+    }
+
     use super::*;
     use crate::address::{build_ipv4_tcp_packet, parse_ip_packet};
 

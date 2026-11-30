@@ -4,7 +4,8 @@
 //!
 //! Wire contract aligns byte-for-byte with `rvisor-infra-edge::api_client`:
 //! - `GET /v1/internal/aliases?network_id=<u64>&alias=<name>` (Admin-only)
-//! - `POST /v1/internal/ingress/wakeup` (Admin-only, pluggable [`IngressWakeupHandler`])
+//! - `POST /v1/internal/ingress/wakeup` (Admin or scoped service router token, pluggable
+//!   [`IngressWakeupHandler`])
 //! - `POST /v1/internal/ingress/certs/fetch` (Admin or dedicated `ingress_signer_token`,
 //!   backed by [`CertificateKeySource::fetch_for_sni_signer`] with strict tenant &
 //!   hostname ownership verification)
@@ -624,6 +625,10 @@ pub(crate) fn dispatch_internal_admin(
         return handle_internal_alias_lookup(req, state);
     }
 
+    if req.path == "/v1/internal/triggers/cron" {
+        return crate::cron::dispatch_internal_cron_triggers(req, state);
+    }
+
     if req.path == "/v1/internal/ingress/wakeup" {
         if req.method != "POST" {
             return HttpResponse::error(
@@ -635,11 +640,15 @@ pub(crate) fn dispatch_internal_admin(
             )
             .with_header("Allow", "POST");
         }
-        return handle_internal_ingress_wakeup(req, state);
+        return handle_internal_ingress_wakeup(req, state, None);
     }
 
     if req.path.starts_with("/v1/internal/services/") {
         return dispatch_internal_router_tokens(req, auth, state);
+    }
+
+    if req.path == "/v1/internal/functions" {
+        return crate::functions::handle_internal_list_functions(req, state);
     }
 
     if req.path == "/v1/internal/workflows" {
@@ -653,6 +662,25 @@ pub(crate) fn dispatch_internal_admin(
         "not_found",
         "unknown internal route",
     )
+}
+
+/// Dispatch `POST /v1/internal/ingress/wakeup` for an authenticated scoped router token.
+pub(crate) fn dispatch_scoped_ingress_wakeup(
+    req: &HttpRequest,
+    scope: &RouterTokenScope,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.method != "POST" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use POST",
+        )
+        .with_header("Allow", "POST");
+    }
+    handle_internal_ingress_wakeup(req, state, Some(scope))
 }
 
 enum InternalSignerAuth {
@@ -866,7 +894,11 @@ fn handle_internal_alias_lookup(req: &HttpRequest, state: &ApiState) -> HttpResp
 // Endpoint 2: `POST /v1/internal/ingress/wakeup`
 // ----------------------------------------------------------------------------
 
-fn handle_internal_ingress_wakeup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+fn handle_internal_ingress_wakeup(
+    req: &HttpRequest,
+    state: &ApiState,
+    scope: Option<&RouterTokenScope>,
+) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -926,6 +958,23 @@ fn handle_internal_ingress_wakeup(req: &HttpRequest, state: &ApiState) -> HttpRe
         },
         None => None,
     };
+
+    if let Some(scope) = scope {
+        if service_id != scope.service_id {
+            return router_scope_forbidden(Some(dir_ver));
+        }
+        match state.ingress.service_auth(service_id) {
+            Some((owner_tid, _, _)) if owner_tid == scope.tenant_id => {}
+            Some((_, _, cur_ver)) => return router_scope_forbidden(Some(cur_ver)),
+            None => return router_scope_forbidden(Some(state.ingress.directory_version())),
+        }
+        if let Some(ref host) = hostname {
+            match state.ingress.lookup(host) {
+                IngressLookupOutcome::Resolved(ref rec) if scope.allows_lookup(rec) => {}
+                _ => return router_scope_forbidden(Some(state.ingress.directory_version())),
+            }
+        }
+    }
 
     let wakeup_req = IngressWakeupRequest {
         service_id: service_id.to_owned(),
