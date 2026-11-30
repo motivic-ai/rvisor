@@ -37,6 +37,7 @@ use crate::proxy_tier::{
 use crate::service_router::{
     HashedServiceAuth, HashedServiceToken, ServiceAuthConfig, ServiceAuthSnapshot,
 };
+use crate::svid_mtls::{DEFAULT_INTERNAL_SNI, SvidMtlsClient};
 
 /// Maximum HTTP response header section size accepted from the API server (64 KiB).
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -58,6 +59,10 @@ pub struct ApiClientConfig {
     pub signer_token: Option<String>,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    /// Optional per-connection mTLS 1.3 X.509-SVID client configuration (`rvisor-infra-svid`).
+    ///
+    /// When `None`, connects over plaintext TCP (backward-compatible default).
+    pub svid_mtls: Option<SvidMtlsClient>,
 }
 
 impl ApiClientConfig {
@@ -69,6 +74,7 @@ impl ApiClientConfig {
             signer_token: None,
             connect_timeout: Duration::from_secs(2),
             io_timeout: Duration::from_secs(5),
+            svid_mtls: None,
         }
     }
 
@@ -92,6 +98,22 @@ impl ApiClientConfig {
         self.io_timeout = io_timeout;
         self
     }
+
+    /// Enable per-connection mTLS 1.3 X.509-SVID authentication for requests to `rvisor-infra-api`.
+    pub fn with_svid_mtls(mut self, client: SvidMtlsClient) -> Self {
+        self.svid_mtls = Some(client);
+        self
+    }
+
+    /// Enable per-connection mTLS 1.3 X.509-SVID authentication using a pre-built
+    /// `rustls::ClientConfig` (for example from `rvisor_infra_svid::build_mtls_client_config`).
+    pub fn with_svid_client_config(mut self, client_config: Arc<rustls::ClientConfig>) -> Self {
+        self.svid_mtls = Some(SvidMtlsClient::from_config(
+            client_config,
+            DEFAULT_INTERNAL_SNI,
+        ));
+        self
+    }
 }
 
 impl fmt::Debug for ApiClientConfig {
@@ -108,6 +130,7 @@ impl fmt::Debug for ApiClientConfig {
             )
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
+            .field("svid_mtls", &self.svid_mtls.is_some())
             .finish()
     }
 }
@@ -274,6 +297,12 @@ impl ApiIngressDirectoryConfig {
     pub fn with_ttls(mut self, positive_ttl: Duration, negative_ttl: Duration) -> Self {
         self.positive_ttl = positive_ttl;
         self.negative_ttl = negative_ttl;
+        self
+    }
+
+    /// Enable per-connection mTLS 1.3 X.509-SVID authentication for API directory queries.
+    pub fn with_svid_mtls(mut self, client: SvidMtlsClient) -> Self {
+        self.client = self.client.with_svid_mtls(client);
         self
     }
 }
@@ -2405,19 +2434,6 @@ impl HttpApiClient {
             ));
         }
 
-        let mut stream =
-            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
-                .map_err(|e| {
-                    ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
-                })?;
-        let _ = stream.set_nodelay(true);
-        stream
-            .set_read_timeout(Some(io_timeout))
-            .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
-        stream
-            .set_write_timeout(Some(io_timeout))
-            .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
-
         let mut req_head = String::with_capacity(256);
         let _ = write!(
             req_head,
@@ -2436,23 +2452,57 @@ impl HttpApiClient {
         }
         req_head.push_str("\r\n");
 
-        stream
-            .write_all(req_head.as_bytes())
-            .map_err(|e| ApiClientError::Io(format!("write request headers: {e}")))?;
-        if let Some(b) = body {
+        if let Some(mtls) = &self.config.svid_mtls {
+            let (mut tls_stream, _peer_svid) = mtls
+                .connect(
+                    self.config.base_addr,
+                    self.config.connect_timeout,
+                    io_timeout,
+                )
+                .map_err(|e| {
+                    ApiClientError::Io(format!("mTLS connect {}: {e}", self.config.base_addr))
+                })?;
+            write_http_request(&mut tls_stream, &req_head, body)?;
+            read_http_response(&mut tls_stream)
+        } else {
+            let mut stream =
+                TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
+                    .map_err(|e| {
+                        ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
+                    })?;
+            let _ = stream.set_nodelay(true);
             stream
-                .write_all(b)
-                .map_err(|e| ApiClientError::Io(format!("write request body: {e}")))?;
+                .set_read_timeout(Some(io_timeout))
+                .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
+            stream
+                .set_write_timeout(Some(io_timeout))
+                .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+            write_http_request(&mut stream, &req_head, body)?;
+            read_http_response(&mut stream)
         }
-        stream
-            .flush()
-            .map_err(|e| ApiClientError::Io(format!("flush request: {e}")))?;
-
-        read_http_response(&mut stream)
     }
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, ApiClientError> {
+fn write_http_request<W: Write>(
+    stream: &mut W,
+    req_head: &str,
+    body: Option<&[u8]>,
+) -> Result<(), ApiClientError> {
+    stream
+        .write_all(req_head.as_bytes())
+        .map_err(|e| ApiClientError::Io(format!("write request headers: {e}")))?;
+    if let Some(b) = body {
+        stream
+            .write_all(b)
+            .map_err(|e| ApiClientError::Io(format!("write request body: {e}")))?;
+    }
+    stream
+        .flush()
+        .map_err(|e| ApiClientError::Io(format!("flush request: {e}")))?;
+    Ok(())
+}
+
+fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClientError> {
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
@@ -2607,15 +2657,15 @@ fn parse_http_status_line(line: &str) -> Result<u16, ApiClientError> {
     Ok(code)
 }
 
-fn decode_chunked_body(
-    stream: &mut TcpStream,
+fn decode_chunked_body<R: Read>(
+    stream: &mut R,
     buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, ApiClientError> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     let mut tmp = [0u8; 4096];
 
-    let mut fill_until = |stream: &mut TcpStream,
+    let mut fill_until = |stream: &mut R,
                           buf: &mut Vec<u8>,
                           cursor: usize,
                           needed_end: usize|

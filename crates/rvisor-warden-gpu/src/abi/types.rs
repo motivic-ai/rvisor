@@ -499,18 +499,55 @@ pub enum HandlerKind {
     UvmMmInitialize,
 }
 
+/// A name in the generated tables' string blob: an offset and a length, so the tables hold no
+/// pointers and need no load-time relocations. A length of 0 is no name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NameRef {
+    off: u16,
+    len: u16,
+}
+
+impl NameRef {
+    pub(crate) const NONE: Self = Self { off: 0, len: 0 };
+
+    pub(crate) const fn new(off: u16, len: u16) -> Self {
+        Self { off, len }
+    }
+
+    fn get(self) -> Option<&'static str> {
+        let (off, len) = (self.off as usize, self.len as usize);
+        (len != 0).then(|| &super::versions::names()[off..off + len])
+    }
+}
+
+impl fmt::Debug for NameRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Specification for a frontend `/dev/nvidia*` ioctl escape (`IOC_NR(cmd)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IoctlSpec {
     pub nr: u32,
-    pub name: &'static str,
-    pub struct_name: Option<&'static str>,
+    pub(crate) name_ref: NameRef,
+    pub(crate) struct_name_ref: NameRef,
     pub kind: IoctlKind,
     pub required_caps: DriverCapabilities,
     pub max_payload: u32,
 }
 
 impl IoctlSpec {
+    /// The command's NVIDIA name.
+    pub fn name(&self) -> &'static str {
+        self.name_ref.get().unwrap_or_default()
+    }
+
+    /// The C parameter struct's name, if the command has one.
+    pub fn struct_name(&self) -> Option<&'static str> {
+        self.struct_name_ref.get()
+    }
+
     /// Returns `true` if `enabled_caps` satisfies this command's capability requirement.
     pub const fn is_allowed(&self, enabled_caps: DriverCapabilities) -> bool {
         self.required_caps.is_empty() || enabled_caps.intersects(self.required_caps)
@@ -521,14 +558,24 @@ impl IoctlSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RmControlSpec {
     pub cmd: u32,
-    pub name: &'static str,
-    pub struct_name: Option<&'static str>,
+    pub(crate) name_ref: NameRef,
+    pub(crate) struct_name_ref: NameRef,
     pub kind: IoctlKind,
     pub required_caps: DriverCapabilities,
     pub max_payload: u32,
 }
 
 impl RmControlSpec {
+    /// The command's NVIDIA name.
+    pub fn name(&self) -> &'static str {
+        self.name_ref.get().unwrap_or_default()
+    }
+
+    /// The C parameter struct's name, if the command has one.
+    pub fn struct_name(&self) -> Option<&'static str> {
+        self.struct_name_ref.get()
+    }
+
     /// Returns `true` if `enabled_caps` satisfies this control's capability requirement.
     pub const fn is_allowed(&self, enabled_caps: DriverCapabilities) -> bool {
         self.required_caps.is_empty() || enabled_caps.intersects(self.required_caps)
@@ -539,14 +586,24 @@ impl RmControlSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RmAllocSpec {
     pub class_id: ClassId,
-    pub name: &'static str,
-    pub struct_name: Option<&'static str>,
+    pub(crate) name_ref: NameRef,
+    pub(crate) struct_name_ref: NameRef,
     pub kind: IoctlKind,
     pub required_caps: DriverCapabilities,
     pub max_payload: u32,
 }
 
 impl RmAllocSpec {
+    /// The command's NVIDIA name.
+    pub fn name(&self) -> &'static str {
+        self.name_ref.get().unwrap_or_default()
+    }
+
+    /// The C parameter struct's name, if the command has one.
+    pub fn struct_name(&self) -> Option<&'static str> {
+        self.struct_name_ref.get()
+    }
+
     /// Returns `true` if `enabled_caps` satisfies this allocation class's capability requirement.
     pub const fn is_allowed(&self, enabled_caps: DriverCapabilities) -> bool {
         self.required_caps.is_empty() || enabled_caps.intersects(self.required_caps)
@@ -557,14 +614,24 @@ impl RmAllocSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UvmIoctlSpec {
     pub cmd: u32,
-    pub name: &'static str,
-    pub struct_name: Option<&'static str>,
+    pub(crate) name_ref: NameRef,
+    pub(crate) struct_name_ref: NameRef,
     pub kind: IoctlKind,
     pub required_caps: DriverCapabilities,
     pub max_payload: u32,
 }
 
 impl UvmIoctlSpec {
+    /// The command's NVIDIA name.
+    pub fn name(&self) -> &'static str {
+        self.name_ref.get().unwrap_or_default()
+    }
+
+    /// The C parameter struct's name, if the command has one.
+    pub fn struct_name(&self) -> Option<&'static str> {
+        self.struct_name_ref.get()
+    }
+
     /// Returns `true` if `enabled_caps` satisfies this UVM ioctl's capability requirement.
     pub const fn is_allowed(&self, enabled_caps: DriverCapabilities) -> bool {
         self.required_caps.is_empty() || enabled_caps.intersects(self.required_caps)

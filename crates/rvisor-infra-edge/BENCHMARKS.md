@@ -10158,3 +10158,362 @@ step=edge-15-gso+gro+egso exit=0
 ```
 
 </details>
+
+---
+
+## `guest_tcp_3col` Two-Host Real-NIC Mode (`RVISOR_NET_ROLE=peer|guest|multihost_smoke`)
+
+`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` supports a 2-host real-NIC mode alongside the single-host 3-column and `rvisor-warden` Layer 2 modes. It splits the peer side (`RemoteTcpEchoGuard` for native Linux / `runsc` + `EdgeUdpNode` + resettable `RemoteNetStackPeerGuard` at `198.51.100.10:9090` for rvisor) onto a second host so all 3 columns traverse a real network hop.
+
+- **Roles (`RVISOR_NET_ROLE`)**:
+  - `peer`: binds `RVISOR_LISTEN=<peer_ip>:<port>`, hosts the native TCP echo server, `EdgeUdpNode` (RVTN v2 HMAC-SHA256), and `RemoteNetStackPeerGuard`, resetting peer `NetStack` state and advancing `PlacementEpoch` on each `NEXT_TRIAL`.
+  - `guest`: connects to `RVISOR_NET_PEER_ADDR=<peer_ip>:<port>`, runs interleaved trials across `native Linux`, `gVisor runsc` (controlled by `RVISOR_RUNSC_NETWORK=sandbox|host|unavailable`), and `rvisor Layer 4` (`SeccompTrapPlatform`, plus `KvmPlatform` when `/dev/kvm` is available), and prints the 3-column summary table.
+  - `multihost_smoke`: self-contained 1-trial loopback smoke (`127.0.0.1:0`, 20 warmup + 100 measured 64 B RTTs, `32 x 16 KiB = 512 KiB` bulk echo) exercising the full control protocol and dataplane in one process.
+- **Note on `rvisor-warden` binary rows**: multihost runs rvisor Layer 4 HMAC-SHA256 in-process; `rvisor-warden` binary rows remain single-host Layer 2 until `rvisor-warden` accepts egress port blocks.
+
+### Exact Commands for Rented 2-Host Hardware Runs (`#229`)
+
+Run on Host A (peer / edge host):
+
+```bash
+RVISOR_NET_ROLE=peer RVISOR_LISTEN=<peer_ip>:<port> \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Run on Host B (guest / worker host):
+
+```bash
+RVISOR_NET_ROLE=guest RVISOR_NET_PEER_ADDR=<peer_ip>:<port> \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Optional environment variables on the guest host:
+- `RVISOR_RUNSC_NETWORK=sandbox|host|unavailable` (unset leaves the `runsc` column empty with a reason because `--network=sandbox` requires root/netns routing to the remote NIC)
+- `RVISOR_TRIALS` (default `3`), `RVISOR_RTT_WARMUP` (default `20`), `RVISOR_RTT_ITERS` (default `200`, max `2048`), `RVISOR_BULK_CHUNKS` (default `128`), `RVISOR_BULK_CHUNK_BYTES` (default `16384`), `GUEST_TCP_3COL_SNDBUF` (default `0`)
+
+### Local Loopback Functional Smoke (NOT a Real 2-Host NIC Measurement)
+
+> [!NOTE]
+> The numbers below were collected on a single WSL2 host over `127.0.0.1` loopback solely to verify protocol, dataplane, drop-free operation, and clean teardown of `multihost_smoke` and separate `peer`/`guest` processes. Single-host WSL2 loopback is **not** a real 2-host NIC measurement; real 2-host hardware numbers belong to the rented-host run (`#229`).
+
+- **Base commit**: `f4c61889` (`main`) + this branch's `guest_tcp_3col.rs` multihost commit
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile**: `bench` (`--release` / optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads), `/dev/kvm` available, `runsc version release-20261123.2 | spec: 1.2.1`
+- **Not verified here**: real 2-host NIC RTT/goodput, `runsc --network=sandbox` over a routed remote NIC
+
+#### 1. `multihost_smoke` (1-process loopback)
+
+Command:
+
+```bash
+RVISOR_NET_ROLE=multihost_smoke cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Verbatim output (exit `0`):
+
+```text
+role=peer waiting up to 900s for guest
+=== Two-Host 3-Column Live Guest TCP Benchmark (native Linux | gVisor runsc | rvisor Layer 4 HMAC) ===
+mode=multihost_smoke (loopback) trials=1
+workload: rtt_warmup=20 rtt_iters=100 (64 B echo), bulk=32x16384 B (512 KiB sent + echoed), rvisor SO_SNDBUF request=0
+rvisor_tcp_config: TcpConfig::default() (mtu=1500, rcvbuf=262144->4194304, sndbuf=262144->4194304, autotuning=true)
+udp_socket_buffers: requested=4194304 B effective=(rcv=8388608 B, snd=8388608 B)
+runsc_version: runsc version release-20261123.2 | spec: 1.2.1
+kvm_available: true
+role=guest connecting to peer control listener (deadline 600s)
+role=peer handshake: trials=1 rtt_warmup=20 rtt_iters=100 bulk=32x16384B
+role=peer socket buffers rcv/snd bytes: edge=8388608/8388608 peer_udp=8388608/8388608
+
+=== Per-Trial Raw Output (multihost_smoke (loopback)) ===
+  trial 1 | native Linux (remote TCP echo)                           | rtt p50=   20.76 us p99=   70.74 us avg=   24.56 us | bulk=  8329.4 Mbps ( 992.9 MiB/s,    0.50 ms) | mss=65483 retrans=0/-
+  trial 1 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  530.00 us p99=  743.01 us avg=  547.11 us | bulk=   392.5 Mbps (  46.8 MiB/s,   10.69 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, RVTN v2 HMAC remote)             | rtt p50=  400.85 us p99=  797.94 us avg=  422.16 us | bulk=   377.3 Mbps (  45.0 MiB/s,   11.12 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+
+=== Summary Table — Two-Host 3-Column (multihost_smoke (loopback), 1-Trial Median [min–max]) ===
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 512 KiB Echo Goodput (Mbps) | 512 KiB Echo Goodput (MiB/s) | Total Retrans (`guest/peer`) |
+|---|---:|---:|---:|---:|---:|
+| native Linux (remote TCP echo) | **20.76 us** `[20.76–20.76]` | **70.74 us** `[70.74–70.74]` | **8329.4 Mbps** `[8329.4–8329.4]` | **992.9 MiB/s** `[992.9–992.9]` | `0 / —` |
+| runsc (`--platform=systrap --network=sandbox`) | — (requires root/netns routing to remote NIC for --network=sandbox (set RVISOR_RUNSC_NETWORK=sandbox when configured, or RVISOR_RUNSC_NETWORK=host for hostinet reference)) | — | — | — | — |
+| rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256) | **530.00 us** `[530.00–530.00]` | **743.01 us** `[743.01–743.01]` | **392.5 Mbps** `[392.5–392.5]` | **46.8 MiB/s** `[46.8–46.8]` | `0 / —` |
+| rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256) | **400.85 us** `[400.85–400.85]` | **797.94 us** `[797.94–797.94]` | **377.3 Mbps** `[377.3–377.3]` | **45.0 MiB/s** `[45.0–45.0]` | `0 / —` |
+edge_tunnel_packets: rx=1135 tx=1348
+role=guest done
+role=peer done
+```
+
+#### 2. Live 2-Process Loopback (`peer` + `guest`)
+
+Commands (using an ephemeral loopback port):
+
+```bash
+# Process 1 (peer)
+RVISOR_NET_ROLE=peer RVISOR_LISTEN=127.0.0.1:<ephemeral_port> \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+
+# Process 2 (guest)
+RVISOR_NET_ROLE=guest RVISOR_NET_PEER_ADDR=127.0.0.1:<ephemeral_port> \
+  RVISOR_TRIALS=1 RVISOR_RTT_WARMUP=20 RVISOR_RTT_ITERS=100 RVISOR_BULK_CHUNKS=32 \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Verbatim output (both processes exited `0`, zero drops, zero retransmits):
+
+```text
+=== Per-Trial Raw Output (multi-host real hop) ===
+  trial 1 | native Linux (remote TCP echo)                           | rtt p50=   19.24 us p99=   47.12 us avg=   22.76 us | bulk=  9249.2 Mbps (1102.6 MiB/s,    0.45 ms) | mss=65483 retrans=0/-
+  trial 1 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  164.37 us p99=  320.12 us avg=  175.53 us | bulk=   238.4 Mbps (  28.4 MiB/s,   17.59 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, RVTN v2 HMAC remote)             | rtt p50=  184.94 us p99=  727.51 us avg=  211.43 us | bulk=   273.6 Mbps (  32.6 MiB/s,   15.33 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+
+=== Summary Table — Two-Host 3-Column (multi-host real hop, 1-Trial Median [min–max]) ===
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 512 KiB Echo Goodput (Mbps) | 512 KiB Echo Goodput (MiB/s) | Total Retrans (`guest/peer`) |
+|---|---:|---:|---:|---:|---:|
+| native Linux (remote TCP echo) | **19.24 us** `[19.24–19.24]` | **47.12 us** `[47.12–47.12]` | **9249.2 Mbps** `[9249.2–9249.2]` | **1102.6 MiB/s** `[1102.6–1102.6]` | `0 / —` |
+| runsc (`--platform=systrap --network=sandbox`) | — (requires root/netns routing to remote NIC for --network=sandbox (set RVISOR_RUNSC_NETWORK=sandbox when configured, or RVISOR_RUNSC_NETWORK=host for hostinet reference)) | — | — | — | — |
+| rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256) | **164.37 us** `[164.37–164.37]` | **320.12 us** `[320.12–320.12]` | **238.4 Mbps** `[238.4–238.4]` | **28.4 MiB/s** `[28.4–28.4]` | `0 / —` |
+| rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256) | **184.94 us** `[184.94–184.94]` | **727.51 us** `[727.51–727.51]` | **273.6 Mbps** `[273.6–273.6]` | **32.6 MiB/s** `[32.6–32.6]` | `0 / —` |
+edge_tunnel_packets: rx=1124 tx=1356
+role=guest done
+role=peer done
+```
+
+---
+
+## 15. Rented-Hardware 2-Host Real-NIC `guest_tcp_3col` Run (Issue `#930`)
+
+First real 2-host real-NIC run of `guest_tcp_3col` (`RVISOR_NET_ROLE=peer|guest`, landed in PR `#887`), executed unattended by the orchestrator on two AWS EC2 `c7i.xlarge` VMs in the same availability zone (`us-east-1c`) and posted on issue `#930` (part of `#229` / Phase 2 Step 3).
+
+### Environment & Reproduction
+
+- **Commit**: `9e836b298f7eef66c37b7a42cda7a875550dcbff` (`main`)
+- **Commands** (from a clean checkout of `main`):
+  ```bash
+  # Build once on both hosts
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col --no-run
+
+  # Host 1 (peer / edge host)
+  timeout 900 env RVISOR_NET_ROLE=peer RVISOR_LISTEN=0.0.0.0:19100 \
+    cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+
+  # Host 2 (guest / worker host)
+  timeout 900 env RVISOR_NET_ROLE=guest RVISOR_NET_PEER_ADDR=<PEER_IP>:19100 \
+    RVISOR_TRIALS=3 \
+    cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+  ```
+- **Exit status**: `0` on both hosts (`step=peer exit=0`, `step=guest exit=0`)
+- **Toolchain / Profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machines**: 2× EC2 `c7i.xlarge` spot (4 vCPUs, Intel Xeon Platinum 8488C, 8 GiB RAM, Ubuntu 24.04.5 LTS, Linux `7.0.0-1018-aws` `x86_64`, no `/dev/kvm`, `runsc` not installed)
+- **Network**: Single AZ (`us-east-1c`), single VPC private subnet (ENA jumbo MTU 9001 on host NIC; rvisor guest `TcpConfig::default()` MTU 1500 / MSS 1448), inter-VM ICMP ping RTT `0.511 / 0.865 / 2.190 ms` (`0.511–0.561 ms` steady after initial ARP), `4 MiB` requested `SO_RCVBUF`/`SO_SNDBUF` (`8,388,608 B` effective)
+- **Repetitions**: 3 interleaved trials in a single run (`RVISOR_TRIALS=3`); median and `[min–max]` spread reported
+
+### Summary (3 Interleaved Trials over Real VPC NIC at `9e836b29`)
+
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 2048 KiB Echo Goodput (Mbps) | 2048 KiB Echo Goodput (MiB/s) | MSS | Total Retrans / Drops |
+|---|---:|---:|---:|---:|---:|---:|
+| native Linux (remote TCP echo, ENA jumbo MTU) | **438.83 us** `[377.47–613.13]` | **644.69 us** `[593.35–767.64]` | **3,256.8 Mbps** `[2,767.1–3,778.7]` | **388.2 MiB/s** `[329.9–450.5]` | `8949` | `0` retrans |
+| `runsc` (`--platform=systrap --network=sandbox`) | — (`runsc` not installed on host) | — | — | — | — | — |
+| rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256) | **467.34 us** `[381.26–554.77]` | **1,274.12 us** `[1,082.76–1,303.91]` | **933.9 Mbps** `[892.6–1,401.1]` | **111.3 MiB/s** `[106.4–167.0]` | `1448` | `0` retrans, `0` shm_drops, `0` udp_drops |
+| rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256) | — (`/dev/kvm` unavailable on `c7i.xlarge`) | — | — | — | — | — |
+
+### What This Run Establishes
+
+1. **Real-NIC 64 B echo latency is within 28.5 us (+6.5%) of native Linux at p50 (`467.34 us` vs `438.83 us`), with overlapping trial ranges (`[381.26–554.77]` vs `[377.47–613.13]`)**: Over a real ~0.5 ms AWS VPC ENA hop, the full 4-layer rvisor production stack (static guest ELF -> `SeccompTrapPlatform` -> `rvisor-kernel-sys` -> `rvisor-kernel-net` TCP + NAT -> `rvisor-ring` SHM NIC -> `Switch` -> `RVTN` v2 HMAC-SHA256 UDP tunnel -> remote `EdgeUdpNode` -> peer `NetStack`) adds only tens of microseconds on top of the physical network hop.
+2. **Real-NIC bulk echo sustains `933.9 Mbps` (`[892.6–1,401.1] Mbps`, ~1.87 Gbps bidirectional payload) with `0` retransmits, `0` SHM drops, and `0` UDP drops across all 3 trials**: `edge_tunnel_packets: rx=6717 tx=7815`, clean exit `0` on both hosts. Note that native Linux here ran at ENA jumbo `MSS = 8949` (MTU 9001) while rvisor ran at `TcpConfig::default()` `MSS = 1448` (MTU 1500, `gso_enabled = false`) with per-datagram HMAC-SHA256.
+3. **p99 tail (`1,274.12 us` vs native `644.69 us`) is the next real-NIC latency target**: Roughly `+630 us` p99 gap on a 4-vCPU VM reflects `SeccompTrap` + `WardenShmNicPump` `eventfd` wakeup + `Switch`/`EdgeUdpNode` scheduling jitter; measuring on a bare-metal / nested-KVM host (`KvmPlatform`) and evaluating `runsc` side by side remain open.
+
+### What Was Not Measured Here
+
+- `gVisor runsc` (`runsc` was not installed on the rented `c7i.xlarge` hosts).
+- `KvmPlatform` (`/dev/kvm` is unavailable on non-metal `c7i.xlarge`).
+- Matching native MTU 1500 (AWS ENA defaulted to MTU 9001, giving native Linux `MSS = 8949` vs rvisor `MSS = 1448`).
+- `rvisor-warden` standalone binary rows (multihost mode currently runs Layer 4 in-process until `rvisor-warden` receives egress port blocks).
+
+### Raw Output (Verbatim from Issue `#930`, cargo build log omitted)
+
+<details>
+<summary>Guest host output at <code>9e836b298f7eef66c37b7a42cda7a875550dcbff</code></summary>
+
+```text
+role: guest
+commit: 9e836b298f7eef66c37b7a42cda7a875550dcbff
+Linux 7.0.0-1018-aws x86_64 GNU/Linux
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+=== BUILD guest_tcp_3col ===
+[... cargo crates.io download & compile lines omitted; Finished `bench` profile [optimized] target(s) in 1m 11s ...]
+step=build exit=0
+=== inter-VM ping RTT ===
+PING <PEER_IP> (<PEER_IP>) 56(84) bytes of data.
+64 bytes from <PEER_IP>: icmp_seq=1 ttl=64 time=2.19 ms
+64 bytes from <PEER_IP>: icmp_seq=2 ttl=64 time=0.522 ms
+64 bytes from <PEER_IP>: icmp_seq=3 ttl=64 time=0.542 ms
+64 bytes from <PEER_IP>: icmp_seq=4 ttl=64 time=0.511 ms
+64 bytes from <PEER_IP>: icmp_seq=5 ttl=64 time=0.561 ms
+
+--- <PEER_IP> ping statistics ---
+5 packets transmitted, 5 received, 0% packet loss, time 4096ms
+rtt min/avg/max/mdev = 0.511/0.865/2.190/0.662 ms
+=== RUN guest ===
+=== Two-Host 3-Column Live Guest TCP Benchmark (native Linux | gVisor runsc | rvisor Layer 4 HMAC) ===
+mode=multi-host real hop trials=3
+workload: rtt_warmup=20 rtt_iters=200 (64 B echo), bulk=128x16384 B (2048 KiB sent + echoed), rvisor SO_SNDBUF request=0
+rvisor_tcp_config: TcpConfig::default() (mtu=1500, rcvbuf=262144->4194304, sndbuf=262144->4194304, autotuning=true)
+udp_socket_buffers: requested=4194304 B effective=(rcv=8388608 B, snd=8388608 B)
+runsc_version: unavailable (not found in PATH)
+kvm_available: false
+role=guest connecting to peer control listener (deadline 600s)
+
+=== Per-Trial Raw Output (multi-host real hop) ===
+  trial 1 | native Linux (remote TCP echo)                           | rtt p50=  613.13 us p99=  767.64 us avg=  593.28 us | bulk=  2767.1 Mbps ( 329.9 MiB/s,    6.06 ms) | mss= 8949 retrans=0/-
+  trial 1 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  467.34 us p99= 1274.12 us avg=  551.26 us | bulk=   933.9 Mbps ( 111.3 MiB/s,   17.97 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+  trial 2 | native Linux (remote TCP echo)                           | rtt p50=  377.47 us p99=  593.35 us avg=  384.62 us | bulk=  3778.7 Mbps ( 450.5 MiB/s,    4.44 ms) | mss= 8949 retrans=0/-
+  trial 2 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  554.77 us p99= 1303.91 us avg=  622.50 us | bulk=  1401.1 Mbps ( 167.0 MiB/s,   11.97 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+  trial 3 | native Linux (remote TCP echo)                           | rtt p50=  438.83 us p99=  644.69 us avg=  410.94 us | bulk=  3256.8 Mbps ( 388.2 MiB/s,    5.15 ms) | mss= 8949 retrans=0/-
+  trial 3 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  381.26 us p99= 1082.76 us avg=  434.26 us | bulk=   892.6 Mbps ( 106.4 MiB/s,   18.80 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+
+=== Summary Table — Two-Host 3-Column (multi-host real hop, 3-Trial Median [min–max]) ===
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 2048 KiB Echo Goodput (Mbps) | 2048 KiB Echo Goodput (MiB/s) | Total Retrans (`guest/peer`) |
+|---|---:|---:|---:|---:|---:|
+| native Linux (remote TCP echo) | **438.83 us** `[377.47–613.13]` | **644.69 us** `[593.35–767.64]` | **3256.8 Mbps** `[2767.1–3778.7]` | **388.2 MiB/s** `[329.9–450.5]` | `0 / —` |
+| runsc (`--platform=systrap --network=sandbox`) | — (runsc not found in PATH) | — | — | — | — |
+| rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256) | **467.34 us** `[381.26–554.77]` | **1274.12 us** `[1082.76–1303.91]` | **933.9 Mbps** `[892.6–1401.1]` | **111.3 MiB/s** `[106.4–167.0]` | `0 / —` |
+| rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256) | — (/dev/kvm unavailable) | — | — | — | — |
+edge_tunnel_packets: rx=6717 tx=7815
+role=guest done
+step=guest exit=0
+```
+
+</details>
+
+<details>
+<summary>Peer host output at <code>9e836b298f7eef66c37b7a42cda7a875550dcbff</code></summary>
+
+```text
+role: peer
+commit: 9e836b298f7eef66c37b7a42cda7a875550dcbff
+Linux 7.0.0-1018-aws x86_64 GNU/Linux
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+=== BUILD guest_tcp_3col ===
+[... cargo crates.io download & compile lines omitted; Finished `bench` profile [optimized] target(s) in 1m 11s ...]
+step=build exit=0
+=== RUN peer ===
+role=peer waiting up to 900s for guest
+role=peer handshake: trials=3 rtt_warmup=20 rtt_iters=200 bulk=128x16384B
+role=peer socket buffers rcv/snd bytes: edge=8388608/8388608 peer_udp=8388608/8388608
+role=peer done
+step=peer exit=0
+```
+
+</details>
+
+---
+
+## 16. Rented-Hardware 3-Host Real-NIC Raft `port_block_failover` Run (Issue `#931`)
+
+First real 3-host run of `ReplicatedPortBlockGroup` over `rvisor-infra-log`'s Raft (`crates/rvisor-infra-edge/benches/port_block_failover.rs`, PR `#666`), measuring initial leader election, steady-state port-block allocation latency (`200` durable Raft commits across 3 VMs), hard `SIGKILL` leader failover, post-failover commits (`50` ops), zero double-allocation invariant, and idempotent `RequestId` retry safety. Executed unattended by the orchestrator on three AWS EC2 `c7i.large` VMs and posted on issue `#931` (part of `#229` / Phase 2 Step 3).
+
+### Environment & Reproduction
+
+- **Commit**: `9e836b298f7eef66c37b7a42cda7a875550dcbff` (`main`)
+- **Commands** (from a clean checkout of `main`):
+  ```bash
+  # Build once on all 3 hosts
+  cargo bench -p rvisor-infra-edge --bench port_block_failover --no-run
+
+  # Host 1, 2, 3 (one node per VM, IDs 1..3, ports 9101..9103 and 9201..9203)
+  timeout 600 env RVISOR_NET_ROLE=node RVISOR_NODE_ID=<id> \
+    RVISOR_LISTEN=0.0.0.0:910<id> RVISOR_RAFT_LISTEN=0.0.0.0:920<id> \
+    cargo bench -p rvisor-infra-edge --bench port_block_failover
+
+  # Driver (run on Host 1 once all 3 nodes are listening)
+  timeout 600 env RVISOR_NET_ROLE=driver \
+    RVISOR_NET_PEERS=<H1>:9101,<H2>:9102,<H3>:9103 \
+    cargo bench -p rvisor-infra-edge --bench port_block_failover
+  ```
+- **Exit status**: `step=driver exit=0` (`node 1` was elected initial leader and killed via `SIGKILL` during failover, `step=node1_bg exit=137`)
+- **Toolchain / Profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machines**: 3× EC2 `c7i.large` on-demand (2 vCPUs, Intel Xeon Platinum 8488C, 4 GiB RAM, 24 GiB `gp3` EBS root disk, Ubuntu 24.04.5 LTS, Linux `7.0.0-1018-aws` `x86_64`)
+- **Network**: Single AZ (`us-east-1c`), single VPC private subnet, intra-SG TCP open, zero external ingress
+- **Repetitions**: 1 trial (`trials=1`, `steady_ops=200`, `post_ops=50`)
+
+### Summary (3-Host Real-NIC Raft Failover at `9e836b29`)
+
+| Metric | 3-Host EC2 `c7i.large` (`gp3` EBS, `trials=1`) |
+|---|---:|
+| Initial leader election (`election_ms`) | **200.35 ms** |
+| Steady-state port-block alloc throughput (`steady_ops_s`, `200` ops) | **271.60 ops/s** |
+| Steady-state durable Raft commit p50 (`commit_p50_ms`) | **3.70 ms** |
+| Steady-state durable Raft commit p95 (`commit_p95_ms`) | **3.95 ms** |
+| Steady-state durable Raft commit p99 (`commit_p99_ms`) | **4.08 ms** |
+| Hard `SIGKILL` leader failover (`failover_ms`) | **158.80 ms** |
+| Post-failover commit p50 (`post_failover_p50_ms`, `50` ops) | **4.09 ms** |
+| Post-failover commit p99 (`post_failover_p99_ms`, `50` ops) | **4.58 ms** |
+| Double allocations (`double_alloc_count`) | **0** |
+| Idempotent `RequestId` retry (`idempotent_ok`) | **`true`** |
+| Leader rejoin (`rejoin_ms`) | `n/a` (not exercised by `3-host-peers` mode) |
+
+### What This Run Establishes
+
+1. **Sub-200 ms real-network Raft leader failover with zero double allocations**: Killing the active leader process with `SIGKILL` across 3 separate VMs triggers re-election and resumes durable port-block commits in **158.80 ms** (`double_alloc_count = 0`, `idempotent_ok = true`).
+2. **Tight 3.70–4.08 ms commit latency on EBS `gp3` validates `Leased-Chunk+Detach` (Decision 4)**: Sequential durable Raft allocation sustains **271.6 ops/s** (`3.70 ms` p50, `4.08 ms` p99, flat `4.09 / 4.58 ms` post-failover). Combined with `Leased-Chunk+Detach` (which reduces Raft writes from `5,000` to `112.9 writes/s` at `50k creates/s` — §3 above), a 3-node `gp3` Raft group has >2× headroom even on sequential commits without batching.
+
+### What Was Not Measured Here
+
+- Multi-trial spread (`trials=1` in this run).
+- `rejoin_ms` (remote peer mode kills the leader process without restarting it; local multi-process mode tests rejoin).
+- Multi-AZ WAN RTT or local NVMe `fsync` latency (this run used single-AZ `us-east-1c` `gp3` EBS).
+
+### Raw Output (Verbatim from Issue `#931`, cargo build log omitted)
+
+<details>
+<summary>Driver + Host 1 output at <code>9e836b298f7eef66c37b7a42cda7a875550dcbff</code></summary>
+
+```text
+node: 1
+commit: 9e836b298f7eef66c37b7a42cda7a875550dcbff
+Linux 7.0.0-1018-aws x86_64 GNU/Linux
+Ubuntu 24.04.5 LTS
+CPU(s):                                  2
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               3           0           2           0           1           3
+NAME    MODEL                       SIZE ROTA
+loop0                              28.4M    0
+loop1                                74M    0
+loop2                              32.5M    0
+nvme0n1 Amazon Elastic Block Store   24G    0
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+=== BUILD port_block_failover ===
+[... cargo crates.io download & compile lines omitted; Finished `bench` profile [optimized] target(s) in 2m 40s ...]
+step=build exit=0
+=== START node 1 (background) ===
+=== RUN driver ===
+port_block_failover: mode=3-host-peers trials=1 steady_ops=200 post_ops=50
+trial=1 election_ms=200.35 steady_ops=200 steady_ops_s=271.6 commit_p50_ms=3.70 commit_p95_ms=3.95 commit_p99_ms=4.08 failover_ms=158.80 post_failover_p50_ms=4.09 post_failover_p99_ms=4.58 rejoin_ms=n/a double_alloc_count=0 idempotent_ok=true
+=== summary over 1 trials: median [min-max] ===
+  election_ms          200.35 [200.35-200.35]
+  steady_ops_s         271.60 [271.60-271.60]
+  commit_p50_ms        3.70 [3.70-3.70]
+  commit_p95_ms        3.95 [3.95-3.95]
+  commit_p99_ms        4.08 [4.08-4.08]
+  failover_ms          158.80 [158.80-158.80]
+  post_failover_p50_ms 4.09 [4.09-4.09]
+  post_failover_p99_ms 4.58 [4.58-4.58]
+  rejoin_ms            n/a
+  double_alloc_count   0
+  idempotent_ok        true
+step=driver exit=0
+step=node1_bg exit=137
+```
+
+</details>

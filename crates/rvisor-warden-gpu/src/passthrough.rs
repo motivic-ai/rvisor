@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -528,6 +528,13 @@ pub trait BrokerTransport: Send + Sync {
     /// Export a broker descriptor token to the warden or stub.
     fn export_fd(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
 
+    /// A duplicate of the broker's descriptor `fd` for the platform to map into a guest
+    /// (`MapSource::Device`); brokers that cannot hand one out refuse.
+    #[cfg(unix)]
+    fn export_device_fd(&self, fd: BrokerFdId) -> Result<std::os::fd::OwnedFd, PassthroughError> {
+        Err(PassthroughError::UnknownBrokerFd(fd))
+    }
+
     /// Mirror an extent into the broker's address space for the duration of a pin ioctl.
     fn map_transient(
         &self,
@@ -916,14 +923,20 @@ impl Drop for ArenaLease<'_> {
     }
 }
 
+/// Bitmask bits for [`InFlightTracker::fence_bits`].
+const LEASE_FENCE_BIT: u8 = 1 << 0;
+const UPGRADE_FENCE_BIT: u8 = 1 << 1;
+
 /// Tracks in-flight host driver ioctls and distinguishes:
 /// - **Quiesced snapshot drain**: waits for in-flight non-restartable ioctls to finish.
 /// - **Urgent lease-deadline fence**: wakes all waiters immediately and refuses new ioctls.
+/// - **Blue-green upgrade quiesce fence**: independently fences new ioctls during warden
+///   handover without ever clearing a concurrent lease-deadline fence.
 #[derive(Debug)]
 pub struct InFlightTracker {
     state: Mutex<InFlightState>,
     cv: Condvar,
-    fenced: AtomicBool,
+    fence_bits: AtomicU8,
 }
 
 #[derive(Debug, Default)]
@@ -942,13 +955,24 @@ impl InFlightTracker {
         Self {
             state: Mutex::new(InFlightState { in_flight: 0 }),
             cv: Condvar::new(),
-            fenced: AtomicBool::new(false),
+            fence_bits: AtomicU8::new(0),
         }
     }
 
-    /// Returns `true` if a lease-deadline fence has fired.
+    /// Returns `true` if either a lease-deadline fence or an upgrade quiesce
+    /// fence is currently active.
     pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::Acquire)
+        self.fence_bits.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns `true` if a lease-deadline fence is currently active.
+    pub fn is_lease_fenced(&self) -> bool {
+        (self.fence_bits.load(Ordering::Acquire) & LEASE_FENCE_BIT) != 0
+    }
+
+    /// Returns `true` if an upgrade quiesce fence is currently active.
+    pub fn is_upgrade_fenced(&self) -> bool {
+        (self.fence_bits.load(Ordering::Acquire) & UPGRADE_FENCE_BIT) != 0
     }
 
     /// Number of host ioctls currently in flight inside the broker.
@@ -961,23 +985,33 @@ impl InFlightTracker {
 
     /// Trigger an urgent lease-deadline fence.
     ///
-    /// Never waits for blocked driver ioctls: flips the fence immediately,
-    /// rejects subsequent ioctls, and wakes any thread waiting for drain.
+    /// Never waits for blocked driver ioctls: flips the lease fence bit
+    /// immediately, rejects subsequent ioctls, and wakes any thread waiting
+    /// for drain (including snapshot or upgrade drains).
     pub fn trigger_lease_fence(&self) {
-        self.fenced.store(true, Ordering::Release);
+        self.fence_bits.fetch_or(LEASE_FENCE_BIT, Ordering::Release);
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
-    /// Clear a previous fence after the control plane confirms a fresh lease.
+    /// Clear a previous lease-deadline fence after the control plane confirms a
+    /// fresh lease. Does not disturb an active upgrade quiesce fence.
     pub fn clear_fence(&self) {
-        self.fenced.store(false, Ordering::Release);
+        self.fence_bits
+            .fetch_and(!LEASE_FENCE_BIT, Ordering::Release);
+    }
+
+    /// Clear a previous blue-green upgrade quiesce fence (for example after an
+    /// aborted handover). Never clears a concurrent lease-deadline fence.
+    pub fn clear_upgrade_fence(&self) {
+        self.fence_bits
+            .fetch_and(!UPGRADE_FENCE_BIT, Ordering::Release);
     }
 
     /// Enter an in-flight ioctl section; returns an RAII guard that decrements on drop.
     pub fn enter(&self) -> Result<InFlightGuard<'_>, PassthroughError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.fenced.load(Ordering::Acquire) {
+        if self.is_fenced() {
             return Err(PassthroughError::Fenced);
         }
         state.in_flight += 1;
@@ -985,12 +1019,12 @@ impl InFlightTracker {
     }
 
     /// Wait for all in-flight host ioctls to complete (quiesced snapshot freeze),
-    /// aborting immediately if a lease-deadline fence fires or `timeout` elapses.
+    /// aborting immediately if a fence fires or `timeout` elapses.
     pub fn wait_quiesced_drain(&self, timeout: Duration) -> Result<(), PassthroughError> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.in_flight > 0 {
-            if self.fenced.load(Ordering::Acquire) {
+            if self.is_fenced() {
                 return Err(PassthroughError::Fenced);
             }
             let now = Instant::now();
@@ -1004,7 +1038,7 @@ impl InFlightTracker {
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             state = new_state;
-            if self.fenced.load(Ordering::Acquire) {
+            if self.is_fenced() {
                 return Err(PassthroughError::Fenced);
             }
             if wait_res.timed_out() && state.in_flight > 0 {
@@ -1013,7 +1047,76 @@ impl InFlightTracker {
                 });
             }
         }
-        if self.fenced.load(Ordering::Acquire) {
+        if self.is_fenced() {
+            return Err(PassthroughError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// Atomically arm the upgrade quiesce fence so no new operations may enter,
+    /// then wait up to `timeout` for all already-in-flight operations to drain
+    /// to zero.
+    ///
+    /// Used by blue-green warden handover (`quiesce_and_export_upgrade_state`)
+    /// to establish a race-free quiesced boundary. Unlike
+    /// [`Self::wait_quiesced_drain`] (which aborts when any fence fires during
+    /// snapshot drain), this method sets `UPGRADE_FENCE_BIT` itself and drains
+    /// existing callers behind it while still aborting immediately if a
+    /// concurrent `LEASE_FENCE_BIT` fires.
+    ///
+    /// Returns [`PassthroughError::Fenced`] without clearing any existing
+    /// lease fence if a fence was already armed or if a lease fence fires
+    /// during drain. If draining times out, clears only `UPGRADE_FENCE_BIT`
+    /// (preserving any concurrent lease fence) and returns
+    /// [`PassthroughError::DrainTimedOut`].
+    pub fn fence_and_drain(&self, timeout: Duration) -> Result<(), PassthroughError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_fenced() {
+            return Err(PassthroughError::Fenced);
+        }
+        self.fence_bits
+            .fetch_or(UPGRADE_FENCE_BIT, Ordering::Release);
+        // Wake any concurrent `wait_quiesced_drain` waiter so it sees the fence.
+        self.cv.notify_all();
+        while state.in_flight > 0 {
+            if self.is_lease_fenced() {
+                self.clear_upgrade_fence();
+                return Err(PassthroughError::Fenced);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let lease_fired = self.is_lease_fenced();
+                self.clear_upgrade_fence();
+                if lease_fired {
+                    return Err(PassthroughError::Fenced);
+                }
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: state.in_flight,
+                });
+            }
+            let (new_state, wait_res) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = new_state;
+            if self.is_lease_fenced() {
+                self.clear_upgrade_fence();
+                return Err(PassthroughError::Fenced);
+            }
+            if wait_res.timed_out() && state.in_flight > 0 {
+                let lease_fired = self.is_lease_fenced();
+                self.clear_upgrade_fence();
+                if lease_fired {
+                    return Err(PassthroughError::Fenced);
+                }
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: state.in_flight,
+                });
+            }
+        }
+        if self.is_lease_fenced() {
+            self.clear_upgrade_fence();
             return Err(PassthroughError::Fenced);
         }
         Ok(())
@@ -1125,6 +1228,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         non_savable: bool,
     ) -> Result<PassthroughFd, PassthroughError> {
         self.ensure_active("open_device")?;
+        let _in_flight = self.in_flight.enter()?;
         let broker_fd = self.broker.open_device(host_path, flags)?;
         let guest_fd = GuestFd(self.next_guest_fd.fetch_add(1, Ordering::Relaxed));
         let entry = PassthroughFd {
@@ -1173,6 +1277,52 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         entry
     }
 
+    /// Restore exact guest-to-broker FD side-table entries on a freshly
+    /// constructed device during a blue-green warden handover.
+    ///
+    /// Rejects duplicate `GuestFd`s, duplicate `BrokerFdId`s, non-empty tables,
+    /// or `GuestFd(u32::MAX)` (which cannot advance `next_guest_fd`).
+    pub fn restore_fds(&self, fds: Vec<PassthroughFd>) -> Result<(), PassthroughError> {
+        let mut table = self.fds.write().unwrap_or_else(|e| e.into_inner());
+        if !table.is_empty() {
+            return Err(PassthroughError::InvalidArgument(
+                "cannot restore_fds into a non-empty PassthroughDevice".into(),
+            ));
+        }
+        let mut seen_broker_fds = std::collections::BTreeSet::new();
+        let mut max_guest_fd = 99u32;
+        for entry in &fds {
+            if !seen_broker_fds.insert(entry.broker_fd) {
+                return Err(PassthroughError::InvalidArgument(format!(
+                    "duplicate broker_fd {} in upgrade state",
+                    entry.broker_fd.0
+                )));
+            }
+            if entry.guest_fd.0 == u32::MAX {
+                return Err(PassthroughError::InvalidArgument(
+                    "guest_fd u32::MAX cannot advance allocator".into(),
+                ));
+            }
+            if entry.guest_fd.0 > max_guest_fd {
+                max_guest_fd = entry.guest_fd.0;
+            }
+        }
+        for entry in fds {
+            if table.insert(entry.guest_fd, entry.clone()).is_some() {
+                table.clear();
+                return Err(PassthroughError::InvalidArgument(format!(
+                    "duplicate guest_fd {} in upgrade state",
+                    entry.guest_fd.0
+                )));
+            }
+        }
+        let next = max_guest_fd.checked_add(1).ok_or_else(|| {
+            PassthroughError::InvalidArgument("guest_fd allocator overflow".into())
+        })?;
+        self.next_guest_fd.store(next.max(100), Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Look up a guest FD in the side table.
     pub fn lookup_fd(&self, guest_fd: GuestFd) -> Option<PassthroughFd> {
         self.fds
@@ -1195,6 +1345,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
     /// Close a guest FD and its underlying broker FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         self.ensure_active("close_fd")?;
+        let _in_flight = self.in_flight.enter()?;
         let removed = self
             .fds
             .write()

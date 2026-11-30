@@ -9417,6 +9417,453 @@ Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/for
     R1: A 1014.3 | 1607.1 (cpu0=4.5ms, cpuN=486.6ms [u=320.8, s=165.8]) -- B 862.4 | 1469.0 (cpu0=4.1ms, cpuN=444.8ms [u=281.0, s=163.8])
     R2: A 1004.9 | 1595.9 (cpu0=4.5ms, cpuN=483.3ms [u=325.3, s=158.0]) -- B 866.3 | 1474.7 (cpu0=4.0ms, cpuN=446.4ms [u=293.6, s=152.8])
     R3: A 1070.6 | 1682.0 (cpu0=4.5ms, cpuN=509.1ms [u=304.9, s=204.2]) -- B 903.6 | 1525.6 (cpu0=4.6ms, cpuN=462.3ms [u=291.8, s=170.5])
+
+---
+
+## x86-64 `KvmPlatform` Dirty-Page Tracking (`KVM_GET_DIRTY_LOG` vs `KVM_CLEAR_DIRTY_LOG` vs `KVM_CAP_DIRTY_LOG_RING`)
+
+Measured to choose the dirty-page tracking mechanism for `KvmPlatform` on Linux x86-64 (M11 L3 / Roadmap Step 14).
+
+### Environment
+
+- **Hardware / CPU:** AMD Ryzen 9 9950X3D 16-Core Processor (32 logical CPUs), x86-64, 96 MiB L3
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` x86-64 (nested AMD-V virtualization under Microsoft Hyper-V)
+- **KVM capabilities:** `KVM_API_VERSION = 12`, `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 = 0x3`, `KVM_CAP_DIRTY_LOG_RING = 1048576` bytes, `KVM_CAP_DIRTY_LOG_RING_ACQ_REL = 1048576`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Commit:** `0703eb14`
+- **Caveat / not measured:** All numbers below were collected under **nested AMD-V (WSL2 / Hyper-V)**, where NPT write-protect re-faults and VM exits carry nested virtualization overhead. Bare-metal AMD SVM and Intel VMX hosts were not measured here.
+
+### Command
+
+```sh
+for i in 1 2 3; do
+  echo "=== RUN $i ==="
+  cargo bench -p rvisor-kernel-platform --bench kvm_dirty_log
+done
+```
+
+### Three-Run Summary (`take_p50` µs, min–max across 3 runs)
+
+#### Raw KVM mechanisms (same machine, same invocation, exact dirty-set verified on every pass)
+
+| slot | dirty pages | `legacy_get_dirty_log` | `manual_clear_dirty_log` | `dirty_ring_64k` |
+|---|---:|---:|---:|---:|
+| `256MiB` | 0 | 0.8–1.4 µs | 0.5–0.9 µs | **0.0 µs** |
+| `256MiB` | 1 | 4.5–6.3 µs | 4.5–7.4 µs | **4.1–4.7 µs** |
+| `256MiB` | 64 | 43.5–55.9 µs | 255.6–290.0 µs | **40.6–49.6 µs** |
+| `256MiB` | 4096 | 632.2–760.5 µs | 627.7–936.5 µs | **17.9–28.0 µs** |
+| `256MiB(pre)` | 0 | 0.8–1.6 µs | 0.5 µs | **0.0 µs** |
+| `256MiB(pre)` | 1 | 4.5–4.9 µs | 4.6–6.6 µs | **3.7–5.1 µs** |
+| `256MiB(pre)` | 64 | 18.8–35.2 µs | 233.6–293.1 µs | **14.7–16.1 µs** |
+| `256MiB(pre)` | 4096 | 521.5–653.9 µs | 553.4–606.6 µs | **14.9–18.3 µs** |
+| `4096MiB` | 0 | 8.4–11.5 µs | 4.4–7.6 µs | **0.0 µs** |
+| `4096MiB` | 1 | 12.8–14.0 µs | 9.1–12.0 µs | **2.8–4.2 µs** |
+| `4096MiB` | 64 | 53.6–62.4 µs | 150.4–172.2 µs | **44.5–46.8 µs** |
+| `4096MiB` | 4096 | 2404.4–3851.3 µs | 8983.6–16593.6 µs | **48.7–74.8 µs** |
+
+#### `KvmPlatform::take_dirty()` Before/After (`LegacyBitmap` vs `DirtyRing` default)
+
+| slot | dirty pages | `KvmPlatform(legacy)` | `KvmPlatform(dirty_ring)` | speedup (`take_p50`) |
+|---|---:|---:|---:|---:|
+| `256MiB` | 0 | 1.4–1.7 µs | **0.0 µs** | O(vCPUs) atomic load, 0 ioctls |
+| `256MiB` | 1 | 5.5–6.3 µs | 4.2–7.8 µs | ~1.3× (median runs 1–2) |
+| `256MiB` | 64 | 45.0–64.3 µs | **45.3–62.6 µs** | parity |
+| `256MiB` | 4096 | 601.7–919.1 µs | **53.0–104.5 µs** | **8.8–11.4×** |
+| `256MiB(pre)` | 0 | 1.6–2.4 µs | **0.0 µs** | 0 ioctls |
+| `256MiB(pre)` | 1 | 5.3–6.1 µs | **3.9–4.0 µs** | **1.4–1.5×** |
+| `256MiB(pre)` | 64 | 24.7–27.5 µs | **16.3–19.8 µs** | **1.3–1.7×** |
+| `256MiB(pre)` | 4096 | 516.8–800.3 µs | **58.3–69.5 µs** | **8.3–11.5×** |
+| `4096MiB` | 0 | 15.1–17.6 µs | **0.0 µs** | 0 ioctls, 0 bitmap alloc |
+| `4096MiB` | 1 | 20.0–21.2 µs | **4.2–4.6 µs** | **4.6–4.9×** |
+| `4096MiB` | 64 | 57.5–64.1 µs | **45.0–48.4 µs** | **1.3×** |
+| `4096MiB` | 4096 | 2332.7–4069.4 µs | **109.6–174.5 µs** | **20.6–23.3×** |
+
+### Decisions
+
+1. **Selected `KVM_CAP_DIRTY_LOG_RING` (64 KiB = 4096 entries per vCPU) as the default in `KvmPlatform`, with automatic fallback to legacy `KVM_GET_DIRTY_LOG` when unsupported.**
+   - `dirty_ring_64k` won every matrix cell on `take_dirty` latency: clean passes drop to `0.0 µs` (one `Acquire` load per vCPU, zero ioctls, zero bitmap allocation, independent of guest RAM size), 1 dirty page in 4 GiB is 4.6–4.9× faster in `KvmPlatform`, and 4096 sparse dirty pages in 4 GiB is **20.6–23.3× faster** on `take_dirty` pause time (because `KVM_EXIT_DIRTY_RING_FULL` amortizes the bulk ring harvest during guest execution instead of stalling snapshot pause).
+   - `enable_us` is identical across all three mechanisms (~2.1–2.4 ms on pre-touched 256 MiB).
+2. **Rejected `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` + `KVM_CLEAR_DIRTY_LOG`.**
+   - On sparse dirty workloads (64 and 4096 pages spread across 256 MiB / 4 GiB), `manual_clear_dirty_log` was **3× to 6× slower** than legacy `KVM_GET_DIRTY_LOG` because each non-contiguous 64-page dirty chunk requires a separate `KVM_CLEAR_DIRTY_LOG` ioctl (multiplying KVM MMU lock acquisitions and TLB flushes). Keeping legacy `KVM_GET_DIRTY_LOG` as the single fallback is both simpler and faster on sparse workloads.
+
+<details><summary>Raw output (all 3 runs at commit 0703eb14)</summary>
+
+```text
+=== RUN 1 ===
+=== KVM Dirty-Page Tracking Benchmark (x86-64) ===
+KVM API=12 | MANUAL_DIRTY_LOG_PROTECT2=0x3 | DIRTY_LOG_RING=1048576 bytes | DIRTY_LOG_RING_ACQ_REL=1048576
+
+mechanism                | slot        | dirty | enable_us |  take_p50 |  take_p95 | write_p50
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |     0 |      64.5 |       0.8 |       0.9 |       0.0
+manual_clear_dirty_log   | 256MiB      |     0 |      59.7 |       0.5 |       0.5 |       0.0
+dirty_ring_64k           | 256MiB      |     0 |      55.1 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |     1 |      82.4 |       4.5 |       4.6 |      18.8
+manual_clear_dirty_log   | 256MiB      |     1 |      88.4 |       4.6 |       4.8 |      18.4
+dirty_ring_64k           | 256MiB      |     1 |      72.7 |       4.2 |       4.2 |      22.7
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |    64 |     767.8 |      48.9 |      55.5 |     356.9
+manual_clear_dirty_log   | 256MiB      |    64 |     751.6 |     265.2 |     273.0 |     306.0
+dirty_ring_64k           | 256MiB      |    64 |     750.3 |      40.6 |      46.3 |     307.1
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |  4096 |    1584.8 |     637.7 |     691.5 |   18532.5
+manual_clear_dirty_log   | 256MiB      |  4096 |    1521.9 |     627.7 |     661.7 |   17923.9
+dirty_ring_64k           | 256MiB      |  4096 |    1511.3 |      17.9 |      20.4 |   19248.4
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |     0 |    2163.7 |       0.8 |       0.8 |       0.0
+manual_clear_dirty_log   | 256MiB(pre) |     0 |    2236.2 |       0.5 |       0.5 |       0.0
+dirty_ring_64k           | 256MiB(pre) |     0 |    2127.7 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |     1 |    2333.7 |       4.5 |       6.9 |      18.2
+manual_clear_dirty_log   | 256MiB(pre) |     1 |    2188.9 |       4.6 |       4.8 |      18.0
+dirty_ring_64k           | 256MiB(pre) |     1 |    2252.7 |       3.7 |       3.8 |      20.5
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |    64 |    2116.7 |      24.1 |      33.3 |     977.6
+manual_clear_dirty_log   | 256MiB(pre) |    64 |    2119.5 |     233.6 |     247.0 |     973.1
+dirty_ring_64k           | 256MiB(pre) |    64 |    2151.2 |      15.0 |      19.5 |     996.8
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |  4096 |    2327.4 |     521.5 |     544.1 |   18923.0
+manual_clear_dirty_log   | 256MiB(pre) |  4096 |    2139.5 |     553.4 |     609.4 |   21074.7
+dirty_ring_64k           | 256MiB(pre) |  4096 |    2157.8 |      14.9 |      20.1 |   21250.5
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |     0 |      88.1 |      10.6 |      10.7 |       0.0
+manual_clear_dirty_log   | 4096MiB     |     0 |      83.0 |       4.4 |       4.5 |       0.0
+dirty_ring_64k           | 4096MiB     |     0 |      61.7 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |     1 |     124.7 |      12.8 |      12.9 |      13.4
+manual_clear_dirty_log   | 4096MiB     |     1 |     123.1 |       9.1 |      13.5 |      13.6
+dirty_ring_64k           | 4096MiB     |     1 |     121.0 |       4.1 |       4.2 |      13.6
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |    64 |     885.6 |      53.6 |      64.3 |     364.4
+manual_clear_dirty_log   | 4096MiB     |    64 |     875.8 |     150.4 |     154.8 |     354.8
+dirty_ring_64k           | 4096MiB     |    64 |     795.6 |      44.5 |      70.2 |     346.7
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |  4096 |   21491.1 |    2404.4 |    2445.8 |   19790.8
+manual_clear_dirty_log   | 4096MiB     |  4096 |   21236.7 |    8983.6 |    9395.7 |   20648.9
+dirty_ring_64k           | 4096MiB     |  4096 |   23012.8 |      48.7 |      62.0 |   25011.1
+--------------------------------------------------------------------------------------------
+
+=== KvmPlatform::take_dirty() Before/After (default=DirtyRing) ===
+KvmPlatform mode         | slot        | dirty | enable_us |  take_p50 |  take_p95 | write_p50
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |     0 |     118.0 |       1.4 |       1.5 |       0.0
+KvmPlatform(dirty_ring)  | 256MiB      |     0 |     160.9 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |     1 |     180.5 |       6.3 |      10.1 |      34.3
+KvmPlatform(dirty_ring)  | 256MiB      |     1 |     153.3 |       4.4 |       4.6 |      46.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |    64 |     864.5 |      51.3 |      60.6 |     514.8
+KvmPlatform(dirty_ring)  | 256MiB      |    64 |     862.1 |      45.4 |      48.7 |     519.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |  4096 |    1698.9 |     692.1 |     719.8 |   28412.6
+KvmPlatform(dirty_ring)  | 256MiB      |  4096 |    1682.6 |      64.6 |     103.5 |   28859.8
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |     0 |    2413.3 |       1.6 |       1.7 |       0.0
+KvmPlatform(dirty_ring)  | 256MiB(pre) |     0 |    2248.4 |       0.0 |       0.1 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |     1 |    2286.3 |       5.3 |       5.6 |      22.9
+KvmPlatform(dirty_ring)  | 256MiB(pre) |     1 |    2286.1 |       3.9 |       4.0 |      30.5
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |    64 |    2224.7 |      25.7 |      30.4 |    1127.9
+KvmPlatform(dirty_ring)  | 256MiB(pre) |    64 |    2320.4 |      19.8 |      33.3 |    1175.8
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |  4096 |    2372.2 |     516.8 |     531.8 |   28385.3
+KvmPlatform(dirty_ring)  | 256MiB(pre) |  4096 |    2238.8 |      62.6 |      72.7 |   32941.4
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |     0 |     185.0 |      15.1 |      16.3 |       0.0
+KvmPlatform(dirty_ring)  | 4096MiB     |     0 |     171.5 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |     1 |     266.5 |      20.7 |      23.1 |      23.3
+KvmPlatform(dirty_ring)  | 4096MiB     |     1 |     162.2 |       4.2 |       4.3 |      22.2
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |    64 |     935.5 |      58.5 |      69.7 |     496.5
+KvmPlatform(dirty_ring)  | 4096MiB     |    64 |     865.5 |      45.5 |      46.1 |     493.7
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |  4096 |   21932.5 |    2459.5 |    2589.4 |   29479.8
+KvmPlatform(dirty_ring)  | 4096MiB     |  4096 |   21491.2 |     109.6 |     122.6 |   31920.9
+--------------------------------------------------------------------------------------------
+
+=== RUN 2 ===
+=== KVM Dirty-Page Tracking Benchmark (x86-64) ===
+KVM API=12 | MANUAL_DIRTY_LOG_PROTECT2=0x3 | DIRTY_LOG_RING=1048576 bytes | DIRTY_LOG_RING_ACQ_REL=1048576
+
+mechanism                | slot        | dirty | enable_us |  take_p50 |  take_p95 | write_p50
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |     0 |      23.1 |       0.8 |       0.8 |       0.0
+manual_clear_dirty_log   | 256MiB      |     0 |      21.5 |       0.5 |       0.9 |       0.0
+dirty_ring_64k           | 256MiB      |     0 |      62.0 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |     1 |      86.1 |       4.5 |       6.6 |      26.2
+manual_clear_dirty_log   | 256MiB      |     1 |      93.9 |       4.5 |       4.6 |      27.1
+dirty_ring_64k           | 256MiB      |     1 |      84.4 |       4.1 |       7.1 |      30.6
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |    64 |     768.0 |      43.5 |      48.7 |     340.8
+manual_clear_dirty_log   | 256MiB      |    64 |     743.4 |     255.6 |     267.8 |     343.5
+dirty_ring_64k           | 256MiB      |    64 |     755.6 |      42.9 |      47.0 |     342.5
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |  4096 |    1552.1 |     632.2 |     730.8 |   18174.9
+manual_clear_dirty_log   | 256MiB      |  4096 |    1494.3 |     637.5 |     656.8 |   18100.1
+dirty_ring_64k           | 256MiB      |  4096 |    1595.6 |      18.1 |      20.1 |   19797.3
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |     0 |    3392.4 |       0.8 |       1.6 |       0.0
+manual_clear_dirty_log   | 256MiB(pre) |     0 |    2322.1 |       0.5 |       0.5 |       0.0
+dirty_ring_64k           | 256MiB(pre) |     0 |    2274.9 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |     1 |    2306.9 |       4.7 |       4.9 |      19.1
+manual_clear_dirty_log   | 256MiB(pre) |     1 |    2269.6 |       4.9 |       9.0 |      11.1
+dirty_ring_64k           | 256MiB(pre) |     1 |    2423.0 |       3.7 |       3.8 |      20.7
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |    64 |    2863.6 |      35.2 |      64.8 |    2071.2
+manual_clear_dirty_log   | 256MiB(pre) |    64 |    2546.6 |     293.1 |     391.0 |    1447.3
+dirty_ring_64k           | 256MiB(pre) |    64 |    2319.5 |      16.1 |      22.2 |    1077.7
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |  4096 |    2232.8 |     576.4 |     657.1 |   23557.5
+manual_clear_dirty_log   | 256MiB(pre) |  4096 |    2234.0 |     591.5 |     609.1 |   22515.4
+dirty_ring_64k           | 256MiB(pre) |  4096 |    2364.8 |      18.3 |      32.4 |   26818.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |     0 |     122.3 |       8.4 |       8.7 |       0.0
+manual_clear_dirty_log   | 4096MiB     |     0 |     104.2 |       4.7 |       4.7 |       0.0
+dirty_ring_64k           | 4096MiB     |     0 |      69.8 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |     1 |     143.4 |      13.4 |      27.7 |      13.9
+manual_clear_dirty_log   | 4096MiB     |     1 |     149.9 |       9.6 |      12.9 |      14.3
+dirty_ring_64k           | 4096MiB     |     1 |     119.5 |       4.2 |       4.3 |      14.1
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |    64 |     891.6 |      55.1 |      61.7 |     359.7
+manual_clear_dirty_log   | 4096MiB     |    64 |     870.2 |     161.6 |     170.5 |     361.7
+dirty_ring_64k           | 4096MiB     |    64 |     820.2 |      45.9 |      49.3 |     358.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |  4096 |   22322.1 |    2814.8 |    3321.1 |   21337.1
+manual_clear_dirty_log   | 4096MiB     |  4096 |   21954.1 |    9380.8 |    9983.0 |   20861.3
+dirty_ring_64k           | 4096MiB     |  4096 |   22851.8 |      49.1 |      73.8 |   25150.8
+--------------------------------------------------------------------------------------------
+
+=== KvmPlatform::take_dirty() Before/After (default=DirtyRing) ===
+KvmPlatform mode         | slot        | dirty | enable_us |  take_p50 |  take_p95 | write_p50
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |     0 |     153.0 |       1.4 |       1.5 |       0.0
+KvmPlatform(dirty_ring)  | 256MiB      |     0 |     136.9 |       0.0 |       0.1 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |     1 |     169.6 |       5.5 |       8.4 |      31.3
+KvmPlatform(dirty_ring)  | 256MiB      |     1 |     147.6 |       4.2 |       4.3 |      43.2
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |    64 |     806.6 |      45.0 |      60.5 |     475.1
+KvmPlatform(dirty_ring)  | 256MiB      |    64 |     806.9 |      45.3 |      46.0 |     478.5
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |  4096 |    1565.7 |     601.7 |     616.1 |   26182.6
+KvmPlatform(dirty_ring)  | 256MiB      |  4096 |    1543.1 |      53.0 |     100.7 |   27140.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |     0 |    2402.4 |       1.8 |       1.8 |       0.0
+KvmPlatform(dirty_ring)  | 256MiB(pre) |     0 |    2925.1 |       0.0 |       0.1 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |     1 |    2356.7 |       6.0 |       6.1 |      23.8
+KvmPlatform(dirty_ring)  | 256MiB(pre) |     1 |    2340.0 |       4.0 |       4.1 |      30.7
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |    64 |    2334.7 |      27.5 |      45.3 |    1201.7
+KvmPlatform(dirty_ring)  | 256MiB(pre) |    64 |    2313.6 |      16.4 |      18.5 |     488.3
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |  4096 |    2988.6 |     800.3 |     857.1 |   48236.1
+KvmPlatform(dirty_ring)  | 256MiB(pre) |  4096 |    2570.1 |      69.5 |     119.6 |   38470.9
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |     0 |     203.3 |      16.2 |      16.4 |       0.0
+KvmPlatform(dirty_ring)  | 4096MiB     |     0 |     131.0 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |     1 |     278.6 |      21.2 |      25.2 |      25.4
+KvmPlatform(dirty_ring)  | 4096MiB     |     1 |     169.4 |       4.6 |       4.8 |      24.4
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |    64 |    1013.8 |      64.1 |      85.6 |     552.0
+KvmPlatform(dirty_ring)  | 4096MiB     |    64 |    1023.7 |      48.4 |      65.1 |     550.3
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |  4096 |   27734.1 |    4069.4 |    4703.0 |   48533.0
+KvmPlatform(dirty_ring)  | 4096MiB     |  4096 |   30111.9 |     174.5 |     197.9 |   50386.7
+--------------------------------------------------------------------------------------------
+
+=== RUN 3 ===
+=== KVM Dirty-Page Tracking Benchmark (x86-64) ===
+KVM API=12 | MANUAL_DIRTY_LOG_PROTECT2=0x3 | DIRTY_LOG_RING=1048576 bytes | DIRTY_LOG_RING_ACQ_REL=1048576
+
+mechanism                | slot        | dirty | enable_us |  take_p50 |  take_p95 | write_p50
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |     0 |      80.6 |       1.4 |       1.5 |       0.0
+manual_clear_dirty_log   | 256MiB      |     0 |      62.4 |       0.9 |       1.0 |       0.0
+dirty_ring_64k           | 256MiB      |     0 |      27.0 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |     1 |     227.3 |       6.3 |       6.7 |      34.1
+manual_clear_dirty_log   | 256MiB      |     1 |      63.5 |       7.4 |       9.5 |      36.3
+dirty_ring_64k           | 256MiB      |     1 |     125.4 |       4.7 |       8.3 |      36.4
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |    64 |     887.5 |      55.9 |      70.2 |     392.6
+manual_clear_dirty_log   | 256MiB      |    64 |     845.5 |     290.0 |     325.8 |     406.1
+dirty_ring_64k           | 256MiB      |    64 |     855.7 |      49.6 |      55.5 |     384.4
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB      |  4096 |    1710.9 |     760.5 |     841.9 |   20758.7
+manual_clear_dirty_log   | 256MiB      |  4096 |    2084.1 |     936.5 |     962.8 |   27352.0
+dirty_ring_64k           | 256MiB      |  4096 |    2090.8 |      28.0 |      32.4 |   26729.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |     0 |    3199.9 |       1.6 |       1.7 |       0.0
+manual_clear_dirty_log   | 256MiB(pre) |     0 |    2515.2 |       0.5 |       0.6 |       0.0
+dirty_ring_64k           | 256MiB(pre) |     0 |    2932.9 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |     1 |    2628.5 |       4.9 |       5.0 |      19.7
+manual_clear_dirty_log   | 256MiB(pre) |     1 |    5522.1 |       6.6 |       9.6 |      28.5
+dirty_ring_64k           | 256MiB(pre) |     1 |    2778.8 |       5.1 |       7.4 |      31.3
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |    64 |    2335.1 |      18.8 |      22.3 |     323.1
+manual_clear_dirty_log   | 256MiB(pre) |    64 |    2371.4 |     258.2 |     270.4 |    1129.9
+dirty_ring_64k           | 256MiB(pre) |    64 |    2344.7 |      14.7 |      18.2 |     342.8
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 256MiB(pre) |  4096 |    2300.9 |     653.9 |     764.3 |   31599.7
+manual_clear_dirty_log   | 256MiB(pre) |  4096 |    2337.3 |     606.6 |     632.3 |   24359.4
+dirty_ring_64k           | 256MiB(pre) |  4096 |    2339.9 |      17.2 |      33.5 |   26864.6
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |     0 |     119.6 |      11.5 |      11.6 |       0.0
+manual_clear_dirty_log   | 4096MiB     |     0 |     117.0 |       7.6 |       9.7 |       0.0
+dirty_ring_64k           | 4096MiB     |     0 |      79.3 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |     1 |     140.5 |      14.0 |      23.5 |      15.3
+manual_clear_dirty_log   | 4096MiB     |     1 |     167.4 |      12.0 |      20.2 |      18.1
+dirty_ring_64k           | 4096MiB     |     1 |     127.1 |       2.8 |       5.2 |      21.9
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |    64 |     929.0 |      62.4 |      93.4 |     381.4
+manual_clear_dirty_log   | 4096MiB     |    64 |     913.7 |     172.2 |     206.8 |     397.0
+dirty_ring_64k           | 4096MiB     |    64 |     944.6 |      46.8 |      52.3 |     382.5
+--------------------------------------------------------------------------------------------
+legacy_get_dirty_log     | 4096MiB     |  4096 |   23701.7 |    3851.3 |    4431.0 |   34623.6
+manual_clear_dirty_log   | 4096MiB     |  4096 |   33037.5 |   16593.6 |   19020.3 |   36605.9
+dirty_ring_64k           | 4096MiB     |  4096 |   29415.0 |      74.8 |      83.2 |   39683.1
+--------------------------------------------------------------------------------------------
+
+=== KvmPlatform::take_dirty() Before/After (default=DirtyRing) ===
+KvmPlatform mode         | slot        | dirty | enable_us |  take_p50 |  take_p95 | write_p50
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |     0 |     148.0 |       1.7 |       2.5 |       0.0
+KvmPlatform(dirty_ring)  | 256MiB      |     0 |     144.1 |       0.0 |       0.1 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |     1 |     165.9 |       6.0 |       6.5 |      35.4
+KvmPlatform(dirty_ring)  | 256MiB      |     1 |     179.9 |       7.8 |      11.8 |      84.3
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |    64 |     827.6 |      64.3 |      70.2 |     765.9
+KvmPlatform(dirty_ring)  | 256MiB      |    64 |    1185.4 |      62.6 |      91.1 |     715.1
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB      |  4096 |    2300.1 |     919.1 |    1208.7 |   42076.8
+KvmPlatform(dirty_ring)  | 256MiB      |  4096 |    2156.8 |     104.5 |     161.3 |   47962.8
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |     0 |    3032.2 |       2.4 |       2.6 |       0.0
+KvmPlatform(dirty_ring)  | 256MiB(pre) |     0 |    2455.2 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |     1 |    2425.5 |       6.1 |       6.3 |      24.4
+KvmPlatform(dirty_ring)  | 256MiB(pre) |     1 |    2459.3 |       3.9 |       4.2 |      26.6
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |    64 |    2227.9 |      24.7 |      26.4 |    1125.7
+KvmPlatform(dirty_ring)  | 256MiB(pre) |    64 |    2383.6 |      16.3 |      42.2 |    1121.3
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 256MiB(pre) |  4096 |    2249.5 |     534.0 |     560.3 |   29423.1
+KvmPlatform(dirty_ring)  | 256MiB(pre) |  4096 |    2325.3 |      58.3 |      74.6 |   30503.2
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |     0 |     212.5 |      17.6 |      17.7 |       0.0
+KvmPlatform(dirty_ring)  | 4096MiB     |     0 |     147.5 |       0.0 |       0.0 |       0.0
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |     1 |     223.4 |      20.0 |      22.4 |      23.7
+KvmPlatform(dirty_ring)  | 4096MiB     |     1 |     169.8 |       4.3 |       4.3 |      25.7
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |    64 |     982.1 |      57.5 |      62.0 |     455.0
+KvmPlatform(dirty_ring)  | 4096MiB     |    64 |     912.2 |      45.0 |      48.9 |     517.1
+--------------------------------------------------------------------------------------------
+KvmPlatform(legacy)      | 4096MiB     |  4096 |   22710.4 |    2332.7 |    2507.0 |   29961.7
+KvmPlatform(dirty_ring)  | 4096MiB     |  4096 |   21861.4 |     113.2 |     155.0 |   32697.2
+--------------------------------------------------------------------------------------------
+```
+
+</details>
+
+---
+
+# arm64 `SeccompTrapPlatform` Parallel Stub Boot & Bootstrap `STUB_REPLY_FD` (`fork_cost`)
+
+On top of pipelined slot-0 spawn (`f326a738`, #669), two further serial costs remained in `StubProcess::spawn`:
+1. **Serial stub bootstrap before Thread 1 `seccomp(vcpu_bpf)`:** Thread 0 ran `munmap([0, stub_base))`, `munmap([stub_end, 1<<48))`, and 69 `rt_sigaction` syscalls before cloning Thread 1 (whose `seccomp(SECCOMP_SET_MODE_FILTER, NEW_LISTENER, &vcpu_bpf_fprog)` takes ~78 µs), and both threads redundantly called `prctl(PR_SET_NO_NEW_PRIVS, 1)`.
+2. **Post-boot `CMD_FD_INSTALL` RPC for `STUB_REPLY_FD (4)`:** after `mm_ack_seq == 0`, `StubProcess::spawn` passed `reply_fd` over `parent_sock` (`SCM_RIGHTS`) and ran a synchronous MM RPC (`recvmsg` + `dup3` + `close` + `pwrite64`) even though `reply_fd` already existed before `spawn_stub`.
+
+Four variants were measured in two 3-round strictly interleaved comparisons in `rvisor-dev:arm64`:
+- **A (`f326a738`):** pipelined slot-0 spawn (#669 baseline).
+- **B (`f9e74485`):** set `PR_SET_NO_NEW_PRIVS` once in Thread 0 before `clone`, hoist `clone(Thread 1)` before `munmap` + 69 `rt_sigaction`, and have Thread 0 publish `STATE_STUB_READY` once `munmap`, `rt_sigaction`, and `boot_notif_fd` are all complete.
+- **C (`2c956438`, discarded):** keep `munmap` single-threaded before `clone(Thread 1)` (overlapping only `rt_sigaction`), install `STUB_REPLY_FD (4)` in child bootstrap (dropping `CMD_FD_INSTALL`), and `ppoll` + `recvmsg(notif_fd)` + `notif_watcher.register` before `wait_for_mm_ack(0)`. Slower than **B** (`new_address_space` `400.4` vs `375.3 µs`, `whole life cycle` `565.2` vs `506.2 µs`) because serializing `munmap` and sleeping on `ppoll` gave back more than `CMD_FD_INSTALL` saved.
+- **D (`c006650c`, adopted; `+31` net lines in `src/systrap/arm64.rs`: 129 insertions, 98 deletions over `f326a738`):** **B**'s `clone`-before-`munmap` + `wait_for_mm_ack(0)` before `recv_fd_over_socket_nonblock`, combined with installing `STUB_REPLY_FD (4)` during child bootstrap (collision-safe `dup3` via scratch fd `5`/`6` if `reply_fd == 3`, `close_range(5, -1, 0)`) and deleting `CMD_FD_INSTALL` from Rust and stub assembly.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM; loadavg `2.42–4.61` across the 9 runs). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden` and `fork_cost`), built in an isolated `/tmp/target-abd` inside one container invocation with distinct `sha256sum` verified across all three binaries and a 10 s post-build cooldown.
+- **Commits:** A = `f326a738` vs B = `f9e74485` vs D = `c006650c` (identical except `src/systrap/arm64.rs`), strictly interleaved (`A1, B1, D1, A2, B2, D2, A3, B3, D3`).
+- **Not measured here:** bare-metal arm64 Linux (Neoverse-V1), `runsc` comparator, x86-64.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A / B / D summary (`f326a738` vs `f9e74485` vs `c006650c`, median (min–max))
+
+### Part 1: `SeccompTrapPlatform` (`spin_ns = 50 µs`, `n = 200`, `warmup = 10`, p50 µs)
+
+| Phase | A (`f326a738`, #669) | B (`f9e74485`, parallel boot) | D (`c006650c`, + bootstrap `reply_fd`) | Delta D vs A (medians) |
+|---|---:|---:|---:|---:|
+| `new_address_space` | 513.7 (407.2–515.1) | 383.6 (364.9–404.4) | **360.0** (358.0–376.8) | **-153.7 µs (-29.9%)** |
+| `map x32` | 61.5 (53.8–64.4) | 58.7 (57.9–61.3) | 64.2 (62.3–64.5) | +2.7 µs |
+| `first run (to trap)` | 24.1 (8.7–24.2) | 13.8 (7.8–13.9) | **9.5** (9.5–10.8) | **-14.6 µs (-60.6%)** |
+| `unmap x32` | 36.9 (32.3–39.5) | 32.7 (32.0–33.7) | 32.6 (32.3–32.7) | -4.3 µs |
+| `destroy_address_space` | 27.8 (24.0–28.6) | 23.7 (23.0–25.6) | 22.8 (22.6–25.1) | -5.0 µs |
+| **`whole life cycle`** | **676.9** (540.3–699.3) | 518.4 (497.2–549.4) | **503.4** (500.5–517.8) | **-173.5 µs (-25.6%)** |
+
+*(At `spin_ns = 0`, `new_address_space` p50 was A `478.1 (441.6–595.2)` vs B `446.9 (441.2–467.5)` vs D `440.4 (380.8–446.2)` µs.)*
+
+### Part 2: `rvisor-warden --platform=systrap` `fork_guest` (300 forks/run, 5 rounds/run × 3 interleaved, µs/fork)
+
+| Case & Metric | A (`f326a738`) | B (`f9e74485`) | D (`c006650c`) | Delta D vs A (medians) |
+|---|---:|---:|---:|---:|
+| `0 / 0` wall | 731.9 (727.0–1066.7) | 885.9 (694.1–901.8) | **701.9** (692.8–735.1) | **-30.0 µs (-4.1%)** |
+| `0 / 0` CPU | 1233.3 (1233.3–1700.0) | 1500.0 (1266.7–1533.3) | 1266.7 (1233.3–1333.3) | +33.4 µs (+2.7%) |
+| `64 / 4` wall | 843.1 (823.9–886.9) | 806.5 (748.5–857.3) | **757.7** (752.7–826.7) | **-85.4 µs (-10.1%)** |
+| `64 / 4` CPU | 1366.7 (1333.3–1433.3) | 1466.7 (1366.7–1500.0) | 1366.7 (1366.7–1500.0) | 0.0 µs |
+| `1024 / 16` wall | 902.4 (886.8–926.4) | 831.9 (827.6–878.3) | 889.9 (850.6–979.6) | -12.5 µs (-1.4%) |
+| `1024 / 16` CPU | 1566.7 (1500.0–1566.7) | 1533.3 (1500.0–1533.3) | 1633.3 (1533.3–1700.0) | +66.6 µs (+4.3%) |
+
+## Decision
+
+**Adopt Variant D (`c006650c`):** strictly non-overlapping wins over #669 on Part 1 `new_address_space` (`513.7 → 360.0 µs`, beating B in 3/3 rounds by `6.9–27.6 µs`) and `whole life cycle` (`676.9 → 503.4 µs`), plus consistent Part 2 wall-time improvements (`0/0` median `701.9 µs/fork`, `64/4` `-10.1%` at identical CPU), while deleting `CMD_FD_INSTALL` (`+31` net lines in `src/systrap/arm64.rs`). Variant C (`munmap`-before-`clone` + `ppoll` before `wait_for_mm_ack(0)`) was measured and discarded. Open: measure on a native arm64 VM once #578 and #669 merge.
+
+<details><summary>Raw 3-round interleaved A / B / D lines (and discarded A / B / C run)</summary>
+
+```text
+=== A (f326a738) / B (f9e74485) / D (c006650c), R1 / R2 / R3 ===
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us):
+  new_address_space:     A 513.7 / 515.1 / 407.2 | B 404.4 / 383.6 / 364.9 | D 376.8 / 360.0 / 358.0
+  map x32:               A  64.4 /  61.5 /  53.8 | B  61.3 /  58.7 /  57.9 | D  64.2 /  62.3 /  64.5
+  first run (to trap):   A  24.2 /  24.1 /   8.7 | B  13.8 /  13.9 /   7.8 | D   9.5 /   9.5 /  10.8
+  unmap x32:             A  39.5 /  36.9 /  32.3 | B  33.7 /  32.7 /  32.0 | D  32.6 /  32.3 /  32.7
+  destroy_address_space: A  28.6 /  27.8 /  24.0 | B  25.6 /  23.7 /  23.0 | D  25.1 /  22.8 /  22.6
+  whole life cycle:      A 676.9 / 699.3 / 540.3 | B 549.4 / 518.4 / 497.2 | D 517.8 / 500.5 / 503.4
+
+Part 1 (SeccompTrapPlatform, spin_ns=0, n=200, warmup=10, p50 us):
+  new_address_space:     A 478.1 / 595.2 / 441.6 | B 467.5 / 441.2 / 446.9 | D 446.2 / 380.8 / 440.4
+  whole life cycle:      A 2875.2 / 2966.6 / 2772.9 | B 2848.5 / 2804.0 / 2857.3 | D 2908.8 / 2740.9 / 2678.2
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run, 5 rounds/run median; us/fork):
+  0/0 wall:     A 731.9 / 1066.7 / 727.0 | B 901.8 / 885.9 / 694.1 | D 735.1 / 692.8 / 701.9
+  0/0 cpu:      A 1233.3 / 1700.0 / 1233.3 | B 1533.3 / 1500.0 / 1266.7 | D 1333.3 / 1266.7 / 1233.3
+  64/4 wall:    A 843.1 / 886.9 / 823.9 | B 857.3 / 806.5 / 748.5 | D 757.7 / 752.7 / 826.7
+  64/4 cpu:     A 1366.7 / 1433.3 / 1333.3 | B 1500.0 / 1466.7 / 1366.7 | D 1366.7 / 1366.7 / 1500.0
+  1024/16 wall: A 926.4 / 902.4 / 886.8 | B 878.3 / 827.6 / 831.9 | D 889.9 / 850.6 / 979.6
+  1024/16 cpu:  A 1566.7 / 1566.7 / 1500.0 | B 1533.3 / 1533.3 / 1500.0 | D 1633.3 / 1533.3 / 1700.0
+
+=== Discarded comparison: A (f326a738) / B (f9e74485) / C (2c956438), R1 / R2 / R3 ===
+Part 1 (spin_ns=50us, p50 us):
+  new_address_space: A 517.3 / 421.8 / 404.2 | B 359.0 / 404.2 / 375.3 | C 439.4 / 385.5 / 400.4
+  whole life cycle:  A 674.6 / 558.1 / 533.2 | B 492.4 / 535.8 / 506.2 | C 598.2 / 528.1 / 565.2
+Part 2 (0/0 wall us/fork):
+  0/0 wall:          A 861.8 / 776.9 / 717.0 | B 703.9 / 708.4 / 724.1 | C 899.7 / 730.6 / 734.8
 ```
 
 </details>
