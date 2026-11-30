@@ -1176,6 +1176,185 @@ fn run_burst_section() {
     println!();
 }
 
+// ============================================================================
+// 9. Slow-Start Overshoot Comparison (Phase 2 Step 9)
+// ============================================================================
+
+fn run_slowstart_section() {
+    const RATE_MBPS: u64 = 2_000;
+    const RING_BYTES: u64 = 512 * 1024;
+    const TOTAL: usize = 32 << 20;
+    const INTERLEAVED_ROUNDS: usize = 20;
+
+    #[derive(Copy, Clone)]
+    struct Variant {
+        name: &'static str,
+        max_sndbuf: u32,
+        hystart_min_rtt_thresh_us: u32,
+    }
+
+    let variants = [
+        Variant {
+            name: "A: today (4 MiB, off)",
+            max_sndbuf: 4 * 1024 * 1024,
+            hystart_min_rtt_thresh_us: 0,
+        },
+        Variant {
+            name: "B: HyStart++ RFC9406 (4ms)",
+            max_sndbuf: 4 * 1024 * 1024,
+            hystart_min_rtt_thresh_us: 4_000,
+        },
+        Variant {
+            name: "C1: HyStart++ low (500us)",
+            max_sndbuf: 4 * 1024 * 1024,
+            hystart_min_rtt_thresh_us: 500,
+        },
+        Variant {
+            name: "C2: HyStart++ low (250us)",
+            max_sndbuf: 4 * 1024 * 1024,
+            hystart_min_rtt_thresh_us: 250,
+        },
+        Variant {
+            name: "D1: 1 MiB max_sndbuf (off)",
+            max_sndbuf: 1024 * 1024,
+            hystart_min_rtt_thresh_us: 0,
+        },
+        Variant {
+            name: "D2: 1 MiB + HyStart++ 250us",
+            max_sndbuf: 1024 * 1024,
+            hystart_min_rtt_thresh_us: 250,
+        },
+    ];
+
+    let run_case = |v: Variant,
+                    rtt_us: u64,
+                    rate_mbps: u64,
+                    queue_bytes: u64,
+                    so_sndbuf: Option<u32>,
+                    total: usize| {
+        let link = TwoNodeLink::new(TcpConfig {
+            checksum: ChecksumMode::Offloaded,
+            max_sndbuf: v.max_sndbuf,
+            hystart_min_rtt_thresh_us: v.hystart_min_rtt_thresh_us,
+            ..TcpConfig::default()
+        });
+        let path = |q| PathSpec {
+            delay_us: rtt_us / 2,
+            rate_mbps,
+            queue_bytes: q,
+            outage_us: None,
+        };
+        link.bulk_over_path(path(queue_bytes), path(0), so_sndbuf, total)
+    };
+
+    for (mode_label, so_sndbuf) in [
+        ("Autotuned send buffer (no SO_SNDBUF)", None),
+        (
+            "Explicit SO_SNDBUF = 2 MiB (4 MiB doubled, burst workload)",
+            Some(2 << 20),
+        ),
+    ] {
+        println!(
+            "## 9. Slow-Start Comparison — {mode_label} ({RATE_MBPS} Mbps, 512 KiB drop-tail queue, 32 MiB, virtual time)"
+        );
+        println!(
+            "| RTT | Variant | Goodput (Mbps) | Time (ms) | Drops | Retrans | FastRec | RTOs |"
+        );
+        println!("|---:|---|---:|---:|---:|---:|---:|---:|");
+        for rtt_us in [50u64, 200, 1_000, 5_000, 10_000, 20_000] {
+            for &v in &variants {
+                let run = run_case(v, rtt_us, RATE_MBPS, RING_BYTES, so_sndbuf, TOTAL);
+                println!(
+                    "| {rtt_us} us | {} | {:.0} | {:.1} | {} | {} | {} | {} |",
+                    v.name,
+                    run.goodput_mbps(),
+                    run.elapsed_us as f64 / 1e3,
+                    run.dropped,
+                    run.retransmits,
+                    run.recovery.fast_recoveries,
+                    run.recovery.rtos,
+                );
+            }
+        }
+        println!();
+    }
+
+    println!(
+        "## 9b. Lossless High-BDP Check (10 Gbps bottleneck, unbounded queue, 64 MiB, autotuned, virtual time)"
+    );
+    println!("| RTT | Variant | Goodput (Gbps) | Time (ms) | Retrans |");
+    println!("|---:|---|---:|---:|---:|");
+    for rtt_us in [1_000u64, 10_000] {
+        for &v in &variants {
+            let run = run_case(v, rtt_us, 10_000, 0, None, 64 << 20);
+            println!(
+                "| {} ms | {} | {:.3} | {:.1} | {} |",
+                rtt_us / 1_000,
+                v.name,
+                run.goodput_mbps() / 1_000.0,
+                run.elapsed_us as f64 / 1e3,
+                run.retransmits,
+            );
+        }
+    }
+    println!();
+
+    // 20 interleaved rounds measuring wall-clock cost + confirming 0-variance virtual-time metrics
+    // across rotating variant order on 1 ms RTT 512 KiB bounded queue (8 MiB per trial).
+    println!(
+        "## 9c. {INTERLEAVED_ROUNDS} Interleaved Rounds (1 ms RTT, 2 Gbps, 512 KiB queue, 8 MiB, autotuned — median [min–max])"
+    );
+    let mut wall_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(INTERLEAVED_ROUNDS); variants.len()];
+    let mut drops: Vec<Vec<usize>> = vec![Vec::with_capacity(INTERLEAVED_ROUNDS); variants.len()];
+    let mut retrans: Vec<Vec<u32>> = vec![Vec::with_capacity(INTERLEAVED_ROUNDS); variants.len()];
+    let mut goodput: Vec<Vec<f64>> = vec![Vec::with_capacity(INTERLEAVED_ROUNDS); variants.len()];
+
+    for round in 0..INTERLEAVED_ROUNDS {
+        for offset in 0..variants.len() {
+            let idx = (round + offset) % variants.len();
+            let v = variants[idx];
+            let t0 = Instant::now();
+            let run = run_case(v, 1_000, RATE_MBPS, RING_BYTES, None, 8 << 20);
+            wall_ms[idx].push(t0.elapsed().as_secs_f64() * 1e3);
+            drops[idx].push(run.dropped);
+            retrans[idx].push(run.retransmits);
+            goodput[idx].push(run.goodput_mbps());
+        }
+    }
+
+    println!(
+        "| Variant | Goodput (Mbps) | Drops [min–max] | Retrans [min–max] | Wall time (ms) median [min–max] |"
+    );
+    println!("|---|---:|---:|---:|---:|");
+    for (idx, v) in variants.iter().enumerate() {
+        let mut w = wall_ms[idx].clone();
+        w.sort_by(f64::total_cmp);
+        let w_med = w[w.len() / 2];
+        let mut g = goodput[idx].clone();
+        g.sort_by(f64::total_cmp);
+        let g_med = g[g.len() / 2];
+        let mut d = drops[idx].clone();
+        d.sort_unstable();
+        let mut r = retrans[idx].clone();
+        r.sort_unstable();
+        println!(
+            "| {} | {:.0} | {} [{}–{}] | {} [{}–{}] | {:.2} [{:.2}–{:.2}] |",
+            v.name,
+            g_med,
+            d[d.len() / 2],
+            d[0],
+            d[d.len() - 1],
+            r[r.len() / 2],
+            r[0],
+            r[r.len() - 1],
+            w_med,
+            w[0],
+            w[w.len() - 1],
+        );
+    }
+    println!();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "bdp") {
@@ -1184,6 +1363,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "burst") {
         run_burst_section();
+        return;
+    }
+    if args.iter().any(|a| a == "slowstart") {
+        run_slowstart_section();
         return;
     }
     if args.len() == 3 && args[1] == "--snapshot-child" {
