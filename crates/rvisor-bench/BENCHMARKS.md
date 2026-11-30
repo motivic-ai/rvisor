@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
 - **Settled 3-column in-sandbox loopback TCP scoreboard on `main`:** `d1fab880` (`main` with `#265` warden `NetSubsystem`, `#334`, and `#534` idle TCP timer fix; 3 back-to-back runs in §0b-2)
 - **Storage harnesses in one command (`bench storage`):** `e5b8bfb` (`devex-bench-storage`, on `main` `e0866d8` with #436's `Cargo.toml`)
 - **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
@@ -569,7 +570,104 @@ the prompt and echo round trips, on the same fixture. The two benches differ in 
 The rows here exist so the busybox, churn and file rows and the bash rows run in one command; for
 bash start-up numbers, cite theirs.
 
-### Measurement
+### Measurement on main (post-#430 Ubuntu userland & #515 adaptive spin)
+
+- Commit `9e836b29` (`origin/main`, including `#430` stock Ubuntu 24.04 dynamic ELF userland under `rvisor-warden` and `#515` x86-64 systrap adaptive spin by default), `rustc 1.100.0 (0ef1bc386 2026-11-09)`.
+  `--release` profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
+  `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap`.
+- Machine: x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, Ubuntu 24.04 under WSL2, ext4. Shared host: the 1-minute load average was 6.45–10.10 during these runs (start and end of each run below).
+- Command, three times back to back (the `==` and `exit` lines in the raw output are this loop's):
+
+```sh
+cargo xtask fixtures --ubuntu
+cargo build --release -p rvisor-bench -p rvisor-warden
+for r in 1 2 3; do
+  echo "== run $r $(date -u +%H:%M:%SZ) loadavg $(cut -d' ' -f1-3 /proc/loadavg)"
+  timeout 600 target/release/rvisor-bench workloads --iters 10 --warden-bin target/release/rvisor-warden
+  echo "exit $?"
+done
+```
+
+p50 per run, in ms (run 1 / run 2 / run 3):
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| `bash -lc true` (Ubuntu root) | 2.94 / 2.47 / 2.48 | 73.93 / 69.04 / 72.40 | 146.15 / 147.81 / 143.82 |
+| `busybox sh -c true` (busybox root) | 0.88 / 0.85 / 0.93 | 35.79 / 36.93 / 34.01 | 8.49 / 7.84 / 7.73 |
+| `busybox sh -c true` (Ubuntu root) | 0.88 / 0.84 / 0.81 | 36.67 / 38.57 / 35.31 | 122.54 / 121.89 / 119.83 |
+| process churn, 200 x `/bin/true` | 53.43 / 54.20 / 55.40 | 678.06 / 679.98 / 749.15 | 575.34 / 609.01 / 889.90 |
+| file tree, 3000 files: create, `tar`, `rm` | 141.68 / 179.66 / 254.48 | 349.92 / 349.97 / 488.23 | 149.91 / 156.56 / 169.48 |
+| glibc `/usr/bin/true` (Ubuntu root) | 0.94 / 1.01 / 1.03 | 35.20 / 37.68 / 41.96 | 116.13 / 120.13 / 141.59 |
+| `bash` to first prompt (pty) | 4.26 / 7.94 / 4.55 | 65.85 / 107.41 / 79.83 | empty: `rvisor-warden: unexpected argument --tty` (exit 2) |
+
+What changed and what the spreads allow (on this shared WSL2 host):
+
+- **Dynamic ELF / Ubuntu userland rows now pass on `main`:** `bash -lc true` (Ubuntu root) and `glibc /usr/bin/true` (dynamic) both succeed in the `rvisor` column (previously empty with `ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader` before `#430`).
+- **Ubuntu root start-up rows (settled direction, dominated by `--rootfs` copy):** across all three runs, `rvisor` is slower than `runsc` on `busybox sh -c true` (Ubuntu root: 119.83–122.54 ms vs 35.31–38.57 ms), `glibc /usr/bin/true` (116.13–141.59 ms vs 35.20–41.96 ms), and `bash -lc true` (143.82–147.81 ms vs 69.04–73.93 ms). The gap between `busybox sh -c true` on the busybox root (7.73–8.49 ms) and the Ubuntu root (119.83–122.54 ms) is ~112–114 ms, reflecting the per-start host-directory copy of `--rootfs` into memory; above that copy cost, `bash -lc true` adds ~24–26 ms over `busybox sh -c true` on the same Ubuntu root.
+- **Busybox start-up on the busybox root (settled):** `rvisor` 7.73–8.49 ms vs `runsc` 34.01–36.93 ms (~4.3–4.6x faster across all three runs).
+- **File tree, 3000 files (settled vs `runsc`):** `rvisor` 149.91–169.48 ms vs `runsc` 349.92–488.23 ms (~2.1–2.9x faster across all three runs). `rvisor` writes to memory here, so this is not a like-for-like comparison with native's disk-backed copy.
+- **Process churn, 200 x `/bin/true` (overlapping, undecided):** `rvisor` (575.34–889.90 ms) was faster than `runsc` (678.06–749.15 ms) in runs 1 and 2 (575.34 vs 678.06 ms, 609.01 vs 679.98 ms) but spiked to 889.90 ms in run 3 as host 1-minute load rose from 6.45 to 10.10. Because the 3-run ranges overlap, nothing is decided.
+- **`bash` to first prompt (pty):** still empty in `rvisor`; `rvisor-warden` exits with status 2 (`unexpected argument --tty`) until `--tty` lands (kernel PR `#422`).
+- **Native** is a reference; its spread reflects host load.
+
+Not run here:
+
+- arm64: the rows are not in CI.
+- `--platform kvm`: `/dev/kvm` on this WSL2 host is nested virtualisation.
+- `bash` to first prompt (pty) under `rvisor`: blocked on `--tty` (kernel PR `#422`).
+- A quiet, dedicated bare-metal host (load average 6.45–10.10 on this shared WSL2 host).
+
+Raw output, all three runs (each exit 0):
+
+```text
+== run 1 11:11:53Z loadavg 9.68 7.12 6.51
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 9.68 7.12 6.51 end 7.30 6.81 6.43 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.94 ms (2.58-4.09) | 73.93 ms (68.09-83.59) | 146.15 ms (139.27-151.90) |
+| busybox sh -c true | 0.88 ms (0.80-0.96) | 35.79 ms (35.55-36.88) | 8.49 ms (7.65-9.34) |
+| busybox sh -c true (Ubuntu root) | 0.88 ms (0.84-1.08) | 36.67 ms (34.76-37.78) | 122.54 ms (116.97-127.88) |
+| process churn (200 x /bin/true) | 53.43 ms (52.09-56.49) | 678.06 ms (647.40-724.85) | 575.34 ms (566.66-599.25) |
+| file tree (3000 files: create, tar, rm) | 141.68 ms (138.06-171.11) | 349.92 ms (327.57-404.10) | 149.91 ms (144.55-154.94) |
+| glibc /usr/bin/true (dynamic) | 0.94 ms (0.92-1.02) | 35.20 ms (34.26-37.52) | 116.13 ms (113.06-117.32) |
+| bash to first prompt (pty) | 4.26 ms (3.90-5.86) | 65.85 ms (62.61-73.04) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+== run 2 11:12:24Z loadavg 7.30 6.81 6.43
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 7.30 6.81 6.43 end 6.45 6.67 6.40 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.47 ms (2.34-2.76) | 69.04 ms (67.06-80.93) | 147.81 ms (139.27-156.11) |
+| busybox sh -c true | 0.85 ms (0.81-0.89) | 36.93 ms (32.23-40.38) | 7.84 ms (7.44-8.02) |
+| busybox sh -c true (Ubuntu root) | 0.84 ms (0.79-0.86) | 38.57 ms (34.37-41.52) | 121.89 ms (116.44-131.01) |
+| process churn (200 x /bin/true) | 54.20 ms (52.94-58.66) | 679.98 ms (651.51-730.00) | 609.01 ms (590.32-647.57) |
+| file tree (3000 files: create, tar, rm) | 179.66 ms (163.12-211.85) | 349.97 ms (343.46-366.48) | 156.56 ms (152.12-167.51) |
+| glibc /usr/bin/true (dynamic) | 1.01 ms (0.94-1.07) | 37.68 ms (35.64-37.97) | 120.13 ms (116.01-217.32) |
+| bash to first prompt (pty) | 7.94 ms (5.15-13.31) | 107.41 ms (87.77-117.01) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+== run 3 11:12:56Z loadavg 6.45 6.67 6.40
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 6.45 6.67 6.40 end 10.10 7.46 6.67 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.48 ms (2.33-2.54) | 72.40 ms (66.93-79.77) | 143.82 ms (137.23-147.02) |
+| busybox sh -c true | 0.93 ms (0.80-0.95) | 34.01 ms (31.22-327.57) | 7.73 ms (7.38-8.17) |
+| busybox sh -c true (Ubuntu root) | 0.81 ms (0.79-0.95) | 35.31 ms (33.06-38.25) | 119.83 ms (113.11-130.61) |
+| process churn (200 x /bin/true) | 55.40 ms (53.28-56.90) | 749.15 ms (714.90-809.00) | 889.90 ms (834.38-2173.48) |
+| file tree (3000 files: create, tar, rm) | 254.48 ms (196.25-296.31) | 488.23 ms (419.75-505.06) | 169.48 ms (160.02-177.89) |
+| glibc /usr/bin/true (dynamic) | 1.03 ms (0.96-1.18) | 41.96 ms (39.06-43.88) | 141.59 ms (121.16-195.11) |
+| bash to first prompt (pty) | 4.55 ms (4.00-7.04) | 79.83 ms (75.40-81.75) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+```
+
+### Historical baseline (pre-#430, commit `f87932b`)
 
 - Commit `f87932b` (branch `devex-workload-rows`, with `main` `1b8be57` merged), `rustc 1.100.0`.
   Release profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
