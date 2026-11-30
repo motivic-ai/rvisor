@@ -24,9 +24,10 @@ use rvisor_protocol::{
     ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest, LeaderTerm,
     LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse,
+    SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TenantId,
+    TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
+    is_supported_version,
 };
 
 use crate::bare;
@@ -673,6 +674,12 @@ impl WorkerShared {
         self.net.as_ref()
     }
 
+    /// The tenant the spawn push names, on a control-plane session new enough to carry one.
+    pub(crate) fn pushed_tenant(&self, item: &SpawnItem) -> Option<TenantId> {
+        (self.negotiated_protocol_version >= SPAWN_TENANT_PROTOCOL_VERSION)
+            .then_some(item.tenant_id)
+    }
+
     /// Persist the current state snapshot into `--journal-dir` atomically while
     /// holding `state` so journal writes are strictly linearizable.
     fn persist_locked(&self, state: &WorkerState) -> io::Result<()> {
@@ -906,9 +913,10 @@ impl WorkerShared {
             console
         };
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
+        // Before the failure report reaches the control plane, mirroring `record_sandbox_exit`.
+        self.detach_net(job_id);
         let _ = reply_writer.send(&failed_event, correlation_id);
         self.outbox_cv.notify_all();
-        self.detach_net(job_id);
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
@@ -1423,6 +1431,12 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         }
     }
 
+    if config.net.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
+        eprintln!(
+            "rvisor-worker: protocol {negotiated_protocol_version} names no tenant per job; \
+             every sandbox on this worker shares --net-tenant's network"
+        );
+    }
     let net = match &config.net {
         Some(cfg) => Some(WorkerNet::start(
             cfg,

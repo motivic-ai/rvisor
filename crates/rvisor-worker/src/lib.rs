@@ -82,7 +82,7 @@ pub use live_upgrade::{
 };
 #[cfg(unix)]
 pub use live_upgrade::{recv_handover, send_handover, send_handover_ack};
-pub use net::NetConfig;
+pub use net::{EgressUplinkMode, NetConfig};
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{
