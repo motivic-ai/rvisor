@@ -8,11 +8,11 @@ use rvisor_protocol::{
     JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
     MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
     PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
-    SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
-    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
-    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
-    deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
+    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
+    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
+    WorkerMessage, deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
     negotiate_protocol_version,
 };
 
@@ -445,6 +445,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         mode: SpawnMode::Clone,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
+        tenant_id: 0,
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -484,6 +485,43 @@ fn spawn_source_bare_has_its_own_wire_tag() {
             value: 3
         })
     );
+}
+
+#[test]
+fn spawn_item_tenant_is_on_the_wire_from_version_3() {
+    let item = SpawnItem {
+        request_id: [4; 16],
+        job_id: JobId::new(1, 2),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
+        mode: SpawnMode::Clone,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 1,
+        tenant_id: 0x0123_4567_89AB_CDEF,
+    };
+    let batch = |tenant_id| {
+        WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![SpawnItem { tenant_id, ..item }],
+        })
+    };
+    assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, 3);
+    let v3 = batch(item.tenant_id)
+        .encode_frame_with_version(3, 1)
+        .unwrap();
+    let v2 = batch(item.tenant_id)
+        .encode_frame_with_version(2, 1)
+        .unwrap();
+    assert_eq!(v3.len(), v2.len() + 8);
+    assert_eq!(&v3[v3.len() - 8..], &item.tenant_id.to_le_bytes());
+    assert_eq!(
+        WorkerMessage::decode_frame(&v3).unwrap().1,
+        batch(item.tenant_id)
+    );
+    // A version 2 frame has no tenant: it decodes as tenant 0, byte for byte as before.
+    assert_eq!(WorkerMessage::decode_frame(&v2).unwrap().1, batch(0));
 }
 
 #[test]
@@ -540,6 +578,7 @@ fn worker_and_warden_messages_roundtrip() {
                         memory_mib: 256,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
+                    tenant_id: 0x0123_4567_89AB_CDEF,
                 },
                 SpawnItem {
                     request_id: [2; 16],
@@ -556,6 +595,7 @@ fn worker_and_warden_messages_roundtrip() {
                         memory_mib: 1024,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
+                    tenant_id: 0,
                 },
                 SpawnItem {
                     request_id: [3; 16],
@@ -571,6 +611,7 @@ fn worker_and_warden_messages_roundtrip() {
                         memory_mib: 128,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
+                    tenant_id: 9,
                 },
             ],
         }),
