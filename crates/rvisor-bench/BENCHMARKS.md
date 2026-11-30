@@ -2906,3 +2906,112 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapsho
 ```
 
 </details>
+
+
+## Live-worker upgrade cutover benchmark (`cargo xtask bench cutover`, Phase 2 Step 15)
+
+Hermetic, single-binary comparison of two live-worker binary-cutover mechanisms in 100% safe Rust (`#![forbid(unsafe_code)]`, zero external binaries):
+
+1. **Side-by-side spawn + `AF_UNIX` `SCM_RIGHTS` handover:** Blue spawns a fresh Green child (`_cutover-scm-green`), waits for Green `READY` while Blue remains live, then freezes writes on `N` active sandbox control sockets, transfers all `N` FDs in safe `SCM_RIGHTS` batches (`rvisor_ring::send_all_fds`, chunked at `MAX_FDS_PER_MSG=128` safely below Linux `SCM_MAX_FD=253`) together with the serialized worker state envelope (`26 + 64*N` bytes, FNV-1a checksummed), verifies Green immediately exchanges a live ping-pong byte on all `N` sockets, and waits for Green's `ACK`. Blue stays alive until `ACK`, enabling instant lossless rollback if Green fails before `ACK`.
+2. **In-place `execve` + inherited FDs + `memfd` state envelope:** A Blue worker helper (`_cutover-exec-blue`) holding `N` live sandbox control sockets freezes writes, writes the identical serialized state envelope into a `memfd` (`rvisor_ring::MemfdRegion`), clears `FD_CLOEXEC` on the `memfd`, sync socket, and all `N` control sockets (`rustix::io::fcntl_setfd`), and replaces itself in-place via `std::os::unix::process::CommandExt::exec` into `_cutover-exec-green`. Green safely adopts inherited FDs on Linux via `pidfd_open(self) + pidfd_getfd`, reads and verifies the state envelope via `MemfdRegion::read_at_private`, and immediately exchanges a live ping-pong byte on all `N` sockets. Because Blue is replaced before Green starts, the entire `execve` + ELF load + state parse + FD adoption window is part of `quiesce_pause_us`, and no rollback is available if Green fails after `execve`.
+
+- **Command (3 back-to-back runs):** `cargo xtask bench cutover --fds 1,16,64,256 --iters 10` (default `--warmup 1`; interleaved per-iteration `SCM_RIGHTS` and `execve + memfd` measurements on the same monotonic clock)
+- **Commit:** `ec8e617de6642eca8c3b7197f404449ff901cf89` (branch `devex-bench-worker-cutover`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo xtask bench` (`--release` profile)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`; shared host 1-minute load average `2.06 .. 2.26` across the 3 trials.
+
+### Spread across 3 back-to-back trials (p50 `min .. max` across trials; `n=10` measured iters per trial after 1 warm-up)
+
+| FDs | SCM batches | State | Mechanism | `total_cutover_ms` p50 spread | `quiesce_pause_us` p50 spread | Quiesce ratio (`execve / SCM`) | Rollback |
+|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | 1 | 90 B | `SCM_RIGHTS` (side-by-side) | `0.70 .. 0.73 ms` | **`70.4 .. 77.0 us`** | `8.09x .. 8.73x` | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | `execve + memfd` (in-place) | `0.64 .. 0.67 ms` | `594.2 .. 622.9 us` | — | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | `SCM_RIGHTS` (side-by-side) | `0.77 .. 0.79 ms` | **`88.1 .. 109.3 us`** | `5.74x .. 6.95x` | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | `execve + memfd` (in-place) | `0.67 .. 0.71 ms` | `600.6 .. 627.1 us` | — | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | `SCM_RIGHTS` (side-by-side) | `0.91 .. 0.95 ms` | **`197.6 .. 205.0 us`** | `3.47x .. 3.67x` | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | `execve + memfd` (in-place) | `0.81 .. 0.82 ms` | `712.4 .. 729.2 us` | — | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | `SCM_RIGHTS` (side-by-side) | `1.35 .. 1.42 ms` | **`473.4 .. 483.2 us`** | `2.14x .. 2.24x` | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | `execve + memfd` (in-place) | `1.27 .. 1.30 ms` | `1034.2 .. 1078.7 us` | — | none (Blue replaced before Green starts) |
+
+### What Was Decided
+
+- **Decided: use side-by-side spawn + `AF_UNIX` `SCM_RIGHTS` handover (chunked via `rvisor-ring`) for live `rvisor-worker` upgrades.**
+  - Across all 4 FD counts (`1, 16, 64, 256`), `SCM_RIGHTS` delivers a **2.1x–8.7x shorter quiesce blackout pause** than in-place `execve + memfd` with zero range overlap across 3 trials (`70.4–483.2 us` vs `594.2–1078.7 us`). Moving process spawn + ELF load + runtime initialization ahead of the freeze keeps the blackout window below **0.5 ms** even at 256 active sandboxes.
+  - Although `execve + memfd` saves `0.06–0.12 ms` in total cutover wall time (`0.64–1.30 ms` vs `0.70–1.42 ms`) by avoiding `fork` + Unix socket accept/handshake, it forces the entire `execve` + ELF load into the blackout window and destroys Blue before Green starts, eliminating instant rollback on Green startup failure.
+  - Note on safe FD adoption: to preserve `#![forbid(unsafe_code)]`, `_cutover-exec-green` adopts inherited FDs via Linux `pidfd_open(self) + pidfd_getfd`. An `unsafe` worker calling `OwnedFd::from_raw_fd` directly would avoid those `N` syscalls (~0.3–1 us/FD), but the fixed ~550–600 us kernel `execve` + ELF load blackout floor (visible at `N=1`: `594.2–622.9 us`) still dominates and still provides no rollback.
+
+### Not Measured Here
+
+- **`systemd FDSTORE` (`NOTIFY_SOCKET` / `SD_LISTEN_FDS`):** requires systemd PID 1 and `NOTIFY_SOCKET`, which is absent in this WSL2 container environment.
+- **`arm64` Linux and bare-metal Linux:** measured on x86-64 under WSL2 only.
+- **Real `rvisor-worker` control-plane / journal reconnect and `N > 256` sandboxes:** this benchmark is hermetic and isolates the OS cutover transport (FD transfer + state envelope + socket liveness); scaling beyond ~480 FDs on hosts with default `ulimit -n 1024` requires raising `RLIMIT_NOFILE`.
+
+<details>
+<summary>Verbatim raw output from 3 back-to-back trials (commit ec8e617d, click to expand)</summary>
+
+```text
+================ TRIAL 1 / 3 (loadavg 2.26 1.65 3.05) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.69 / 0.71 / 0.78 / 0.78 | 65.8 / 72.8 / 81.7 / 81.7 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.62 / 0.64 / 0.73 / 0.73 | 579.5 / 594.2 / 690.1 / 690.1 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.73 / 0.77 / 0.83 / 0.83 | 82.0 / 96.3 / 111.3 / 111.3 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.65 / 0.67 / 0.76 / 0.76 | 586.5 / 600.6 / 660.9 / 660.9 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.85 / 0.95 / 1.42 / 1.42 | 182.2 / 205.0 / 271.6 / 271.6 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.76 / 0.81 / 0.83 / 0.83 | 668.2 / 712.4 / 730.3 / 730.3 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.28 / 1.37 / 2.03 / 2.03 | 463.7 / 473.4 / 520.0 / 520.0 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.22 / 1.27 / 1.47 / 1.47 | 1015.0 / 1054.7 / 1246.5 / 1246.5 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   72.8 us | execve_quiesce_p50=  594.2 us | ratio=8.16x
+  fds=16   scm_quiesce_p50=   96.3 us | execve_quiesce_p50=  600.6 us | ratio=6.24x
+  fds=64   scm_quiesce_p50=  205.0 us | execve_quiesce_p50=  712.4 us | ratio=3.47x
+  fds=256  scm_quiesce_p50=  473.4 us | execve_quiesce_p50= 1054.7 us | ratio=2.23x
+
+================ TRIAL 2 / 3 (loadavg 2.06 1.63 3.02) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.71 / 0.73 / 0.89 / 0.89 | 62.0 / 77.0 / 112.0 / 112.0 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.63 / 0.67 / 0.76 / 0.76 | 594.3 / 622.9 / 718.8 / 718.8 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.74 / 0.79 / 1.35 / 1.35 | 84.1 / 109.3 / 162.2 / 162.2 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.66 / 0.71 / 0.77 / 0.77 | 598.4 / 627.1 / 699.3 / 699.3 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.88 / 0.91 / 0.98 / 0.98 | 190.4 / 199.0 / 243.6 / 243.6 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.77 / 0.82 / 0.91 / 0.91 | 680.3 / 729.2 / 816.8 / 816.8 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.28 / 1.35 / 1.84 / 1.84 | 464.4 / 483.2 / 699.3 / 699.3 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.22 / 1.27 / 1.48 / 1.48 | 1014.0 / 1034.2 / 1158.4 / 1158.4 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   77.0 us | execve_quiesce_p50=  622.9 us | ratio=8.09x
+  fds=16   scm_quiesce_p50=  109.3 us | execve_quiesce_p50=  627.1 us | ratio=5.74x
+  fds=64   scm_quiesce_p50=  199.0 us | execve_quiesce_p50=  729.2 us | ratio=3.67x
+  fds=256  scm_quiesce_p50=  483.2 us | execve_quiesce_p50= 1034.2 us | ratio=2.14x
+
+================ TRIAL 3 / 3 (loadavg 2.06 1.63 3.02) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.66 / 0.70 / 0.76 / 0.76 | 60.3 / 70.4 / 96.7 / 96.7 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.61 / 0.66 / 0.69 / 0.69 | 575.5 / 614.7 / 630.0 / 630.0 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.72 / 0.77 / 0.95 / 0.95 | 72.7 / 88.1 / 167.0 / 167.0 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.65 / 0.69 / 0.81 / 0.81 | 581.4 / 612.3 / 743.4 / 743.4 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.87 / 0.93 / 1.29 / 1.29 | 190.8 / 197.6 / 210.2 / 210.2 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.76 / 0.82 / 0.93 / 0.93 | 671.6 / 723.0 / 827.6 / 827.6 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.32 / 1.42 / 2.30 / 2.30 | 473.8 / 480.9 / 1474.3 / 1474.3 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.24 / 1.30 / 1.60 / 1.60 | 1030.7 / 1078.7 / 1382.5 / 1382.5 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   70.4 us | execve_quiesce_p50=  614.7 us | ratio=8.73x
+  fds=16   scm_quiesce_p50=   88.1 us | execve_quiesce_p50=  612.3 us | ratio=6.95x
+  fds=64   scm_quiesce_p50=  197.6 us | execve_quiesce_p50=  723.0 us | ratio=3.66x
+  fds=256  scm_quiesce_p50=  480.9 us | execve_quiesce_p50= 1078.7 us | ratio=2.24x
+```
+
+</details>
