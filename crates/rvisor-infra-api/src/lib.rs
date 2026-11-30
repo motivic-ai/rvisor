@@ -16,6 +16,7 @@
 //! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
 
 mod backend;
+pub mod cron;
 pub mod directory;
 pub mod functions;
 mod http;
@@ -40,6 +41,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use backend::{ApiBackend, BackendError, probe_remote_log};
+pub use cron::{
+    CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
+    MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
+    MAX_TRIGGER_NAME_LEN, PlannedCronFiring,
+};
 pub use directory::{
     AcmeHttp01Challenge, AliasBinding, BalancingPolicy, CertificateKeySource, CertificateMaterial,
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
@@ -136,6 +142,8 @@ pub struct ApiConfig {
     pub service_tokens: ServiceTokenStore,
     /// Revocable router credentials scoped to one `(tenant_id, service_id)` (issue #433).
     pub router_tokens: RouterTokenStore,
+    /// Tenant-scoped 5-field UTC cron triggers (Roadmap Step 4).
+    pub cron_triggers: CronTriggerStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -182,6 +190,7 @@ impl fmt::Debug for ApiConfig {
             .field("certs", &self.certs)
             .field("service_tokens", &self.service_tokens)
             .field("router_tokens", &self.router_tokens)
+            .field("cron_triggers", &self.cron_triggers)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -219,6 +228,7 @@ impl ApiConfig {
             certs: CertificateKeySource::new(),
             service_tokens: ServiceTokenStore::new(),
             router_tokens: RouterTokenStore::new(),
+            cron_triggers: CronTriggerStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -463,6 +473,7 @@ impl ApiServer {
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
+            cron_triggers: config.cron_triggers,
             membership: config.membership,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
@@ -609,6 +620,11 @@ impl ApiServer {
     /// Access the server's live [`IngressDirectory`].
     pub fn ingress(&self) -> &IngressDirectory {
         &self.state.ingress
+    }
+
+    /// Access the server's live [`CronTriggerStore`].
+    pub fn cron_triggers(&self) -> &CronTriggerStore {
+        &self.state.cron_triggers
     }
 
     /// Access the server's live [`CertificateKeySource`].
