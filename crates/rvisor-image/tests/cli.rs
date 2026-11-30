@@ -423,3 +423,124 @@ fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8(out.stdout).unwrap().starts_with("Usage:"));
 }
+
+#[test]
+fn import_budget_flags_enforce_limits_and_reject_bad_values() {
+    let tmp = TempDir::new("import-budgets");
+    let root = tmp.path().join("root");
+    tree(&root);
+    let tar_path = tmp.path().join("rootfs.tar");
+    rootfs_tar(
+        &tar_path,
+        &[
+            ("a.txt", tar::EntryType::Regular, "hello"),
+            ("b.txt", tar::EntryType::Regular, "world"),
+            ("c.txt", tar::EntryType::Regular, "12345"),
+        ],
+    );
+    let blobs = tmp.path().join("blobs");
+    let (root_s, tar_s, blobs_s) = (
+        root.to_str().unwrap(),
+        tar_path.to_str().unwrap(),
+        blobs.to_str().unwrap(),
+    );
+
+    // Invalid budget values exit 2 (bad command line).
+    for bad in [
+        &[
+            "import",
+            root_s,
+            "--blob-dir",
+            blobs_s,
+            "--max-total-inodes",
+            "0",
+        ][..],
+        &[
+            "import",
+            root_s,
+            "--blob-dir",
+            blobs_s,
+            "--max-archive-bytes",
+            "notanumber",
+        ],
+        &[
+            "import",
+            root_s,
+            "--blob-dir",
+            blobs_s,
+            "--max-layer-entries",
+            "0",
+        ],
+    ] {
+        let out = run(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+        assert!(out.stdout.is_empty());
+    }
+
+    // Exceeding `--max-total-inodes` on a directory import exits 1 with a clear error.
+    let out = run(&[
+        "import",
+        root_s,
+        "--blob-dir",
+        blobs_s,
+        "--max-total-inodes",
+        "3",
+        "--",
+        "/bin/sh",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("max_total_inodes"), "{stderr}");
+
+    // Exceeding `--max-layer-entries` on a rootfs tarball import exits 1.
+    let out = run(&[
+        "import",
+        tar_s,
+        "--format",
+        "rootfs",
+        "--blob-dir",
+        blobs_s,
+        "--max-layer-entries",
+        "2",
+        "--",
+        "/a.txt",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("max_layer_entries"), "{stderr}");
+
+    // Exceeding `--max-archive-bytes` on a rootfs tarball import exits 1.
+    let out = run(&[
+        "import",
+        tar_s,
+        "--format",
+        "rootfs",
+        "--blob-dir",
+        blobs_s,
+        "--max-archive-bytes",
+        "128",
+        "--",
+        "/a.txt",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("max_archive_bytes"), "{stderr}");
+
+    // Generous budget succeeds.
+    let kv = key_values(&run(&[
+        "import",
+        tar_s,
+        "--format",
+        "rootfs",
+        "--blob-dir",
+        blobs_s,
+        "--max-total-inodes",
+        "10",
+        "--max-layer-entries",
+        "10",
+        "--",
+        "/a.txt",
+    ]));
+    assert!(kv.contains_key("image_id"));
+}

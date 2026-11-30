@@ -2937,3 +2937,107 @@ fn r4_step_cache_key_covers_every_input_that_changes_a_step() {
         "the warm builds used the cache: {hits}"
     );
 }
+
+#[test]
+fn overlay_many_small_patches_scaling_buffered_and_base_extents() {
+    use std::time::{Duration, Instant};
+
+    const FILE_LEN: usize = 16 * 1024 * 1024;
+    const BLOB_CAP: usize = 2 * 1024 * 1024;
+    const PATCH_COUNT: usize = 1_000;
+    const PATCH_LEN: usize = 4096;
+    const STRIDE: usize = 8192; // covers [0, 8 MiB), leaving [8 MiB, 16 MiB) untouched
+
+    let opts = IngestOptions::default().with_blob_cap(BLOB_CAP);
+    let base_bytes = deterministic_bytes(FILE_LEN, 0x42);
+
+    let mut expected = base_bytes.clone();
+    let mut patch_payloads: Vec<(u64, Vec<u8>)> = Vec::with_capacity(PATCH_COUNT);
+    for i in 0..PATCH_COUNT {
+        let off = i * STRIDE;
+        let payload = deterministic_bytes(PATCH_LEN, (i & 0xFF) as u8 ^ 0xA5);
+        expected[off..off + PATCH_LEN].copy_from_slice(&payload);
+        patch_payloads.push((off as u64, payload));
+    }
+
+    // (a) 1,000 small patches into a large buffered `NewBytes` write (16 MiB).
+    let mem_a = MemoryStore::new();
+    let mut ov_a = ImageOverlay::new();
+    ov_a.write_file("/buffered.bin", base_bytes.clone())
+        .unwrap();
+    for (off, payload) in &patch_payloads {
+        ov_a.patch_file_extents(
+            "/buffered.bin",
+            FILE_LEN as u64,
+            vec![OverlayExtentPatch::bytes(*off, payload.clone())],
+        )
+        .unwrap();
+    }
+
+    let t0 = Instant::now();
+    let res_a =
+        apply_overlay_to_image(&mem_a, None, &ov_a, &opts).expect("commit buffered overlay");
+    let elapsed_a = t0.elapsed();
+    assert!(
+        elapsed_a < Duration::from_secs(15),
+        "1,000 small patches into 16 MiB buffered write took {elapsed_a:?} (regression to O(N*size) copying?)"
+    );
+    let ino_a = res_a.reader.resolve_path("/buffered.bin").unwrap().unwrap();
+    assert_eq!(res_a.reader.read_file(&mem_a, ino_a).unwrap(), expected);
+
+    // (b) 1,000 small patches into a large base-extent file (16 MiB = 8 x 2 MiB extents).
+    let mem_b = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov.write_file("/base.bin", base_bytes).unwrap();
+    let base_commit =
+        apply_overlay_to_image(&mem_b, None, &base_ov, &opts).expect("commit base image");
+    let base_ino = base_commit
+        .reader
+        .resolve_path("/base.bin")
+        .unwrap()
+        .unwrap();
+    let base_exts = base_commit.reader.file_extents(base_ino).unwrap();
+    assert_eq!(base_exts.len(), FILE_LEN / BLOB_CAP);
+
+    let mut ov_b = ImageOverlay::new();
+    for (off, payload) in &patch_payloads {
+        ov_b.patch_file_extents(
+            "/base.bin",
+            FILE_LEN as u64,
+            vec![OverlayExtentPatch::bytes(*off, payload.clone())],
+        )
+        .unwrap();
+    }
+
+    let t1 = Instant::now();
+    let res_b = apply_overlay_to_image(&mem_b, Some(&base_commit.reader), &ov_b, &opts)
+        .expect("commit base-extent overlay");
+    let elapsed_b = t1.elapsed();
+    assert!(
+        elapsed_b < Duration::from_secs(15),
+        "1,000 small patches into 16 MiB base-extent file took {elapsed_b:?}"
+    );
+
+    // Only the 1,000 patched 4 KiB slices (4 MiB) are written; untouched base extents are reused.
+    assert!(
+        res_b.data_bytes_written <= (PATCH_COUNT * PATCH_LEN) as u64,
+        "expected <= {} newly written bytes, got {}",
+        PATCH_COUNT * PATCH_LEN,
+        res_b.data_bytes_written
+    );
+    assert!(
+        res_b.reused_base_extents >= PATCH_COUNT + 4,
+        "expected >= {} reused base extents (interleaved slices + 4 untouched tail extents), got {}",
+        PATCH_COUNT + 4,
+        res_b.reused_base_extents
+    );
+
+    let ino_b = res_b.reader.resolve_path("/base.bin").unwrap().unwrap();
+    let new_exts = res_b.reader.file_extents(ino_b).unwrap();
+    // The 4 untouched trailing 2 MiB extents (8..16 MiB) must reuse their exact base BlobIds.
+    let tail_exts = &new_exts[new_exts.len() - 4..];
+    for (got, want) in tail_exts.iter().zip(&base_exts[4..]) {
+        assert_eq!(got, want, "untouched tail extent must be reused verbatim");
+    }
+    assert_eq!(res_b.reader.read_file(&mem_b, ino_b).unwrap(), expected);
+}

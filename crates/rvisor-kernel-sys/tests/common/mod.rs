@@ -1284,6 +1284,7 @@ impl<P: Platform> TestKernelEnv<P> {
             syscall_nr: 0,
             orig_arg0: 0,
             fp_restored: false,
+            fp_xstate: None,
             vfs: None,
             fd_table: None,
             fs_ctx: None,
