@@ -2720,6 +2720,12 @@ fn wave1_unix_shutdown_readiness_tiocoutq_and_dgram_sndbuf() {
             &bigger.to_ne_bytes(),
         )
         .unwrap();
+    assert!(
+        sb.vfs
+            .poll_readiness(&sb.thread, &sb.fds, da)
+            .unwrap()
+            .contains(PollEvents::OUT)
+    );
     assert_eq!(
         sb.net
             .sendto(
@@ -2944,4 +2950,180 @@ fn wave1_udp_shutdown_reuseaddr_and_netlink_uevent_sockopts() {
 
     sb.vfs.close(&sb.thread, &sb.fds, nl).unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, u).unwrap();
+}
+
+#[test]
+fn wave1_unix_unlinked_pathname_connect_sendto_and_rebind_einval() {
+    let sb = TestSandbox::new(806);
+    sb.vfs.mkdir(&sb.thread, sb.fs_ctx, b"/tmp", 0o777).unwrap();
+
+    // 1. Stream pathname socket: unlink -> connect returns ENOENT; replace with unbound
+    //    S_IFSOCK -> ECONNREFUSED; replace with regular file -> ECONNREFUSED; rebind -> connects
+    //    to new listener.
+    let stream_path = b"/tmp/unlink-stream.sock";
+    let stream_addr = LinuxSockAddr::Unix(UnixAddr::Pathname(stream_path.to_vec()));
+
+    let srv1 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, srv1, &stream_addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, srv1, 4)
+        .unwrap();
+
+    // Unlink while srv1 is still open and listening.
+    sb.vfs.unlink(&sb.thread, sb.fs_ctx, stream_path).unwrap();
+
+    let cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &stream_addr),
+        Err(Errno::ENOENT)
+    );
+
+    // Unbound S_IFSOCK at the same path (different inode) returns ECONNREFUSED.
+    sb.vfs
+        .mknod(&sb.thread, sb.fs_ctx, stream_path, S_IFSOCK | 0o777, 0)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &stream_addr),
+        Err(net_errno::ECONNREFUSED)
+    );
+    sb.vfs.unlink(&sb.thread, sb.fs_ctx, stream_path).unwrap();
+
+    // Regular file at the same path returns ECONNREFUSED.
+    let reg = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &sb.fds,
+            stream_path,
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, reg).unwrap();
+    assert_eq!(
+        sb.net
+            .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &stream_addr),
+        Err(net_errno::ECONNREFUSED)
+    );
+    sb.vfs.unlink(&sb.thread, sb.fs_ctx, stream_path).unwrap();
+
+    // Re-binding the same path to a new listener succeeds and connect reaches srv2.
+    let srv2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, srv2, &stream_addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, srv2, 4)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &stream_addr)
+        .unwrap();
+    let (acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv2, 0)
+        .unwrap();
+    assert_eq!(
+        sb.net.accept4(&sb.vfs, &sb.thread, &sb.fds, srv1, 0),
+        Err(Errno::EAGAIN)
+    );
+
+    // 2. DGRAM pathname socket: unlink -> sendto returns ENOENT; re-binding reaches new receiver.
+    let dgram_path = b"/tmp/unlink-dgram.sock";
+    let dgram_addr = LinuxSockAddr::Unix(UnixAddr::Pathname(dgram_path.to_vec()));
+    let d_srv1 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, d_srv1, &dgram_addr)
+        .unwrap();
+    sb.vfs.unlink(&sb.thread, sb.fs_ctx, dgram_path).unwrap();
+
+    let d_cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    assert_eq!(
+        sb.net.sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            d_cli,
+            b"ping",
+            MsgFlags::EMPTY,
+            Some(&dgram_addr),
+        ),
+        Err(Errno::ENOENT)
+    );
+    let d_srv2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, d_srv2, &dgram_addr)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                d_cli,
+                b"pong",
+                MsgFlags::EMPTY,
+                Some(&dgram_addr),
+            )
+            .unwrap(),
+        4
+    );
+    let mut rbuf = [0u8; 16];
+    let (n, _, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            d_srv2,
+            &mut rbuf,
+            MsgFlags::EMPTY,
+        )
+        .unwrap();
+    assert_eq!(&rbuf[..n], b"pong");
+
+    // 3. Re-binding an already-bound socket returns EINVAL (never EADDRINUSE) and does not
+    //    create a VFS node on a new path.
+    assert_eq!(
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, srv2, &stream_addr),
+        Err(Errno::EINVAL)
+    );
+    let unused_path = b"/tmp/should-not-exist.sock";
+    let unused_addr = LinuxSockAddr::Unix(UnixAddr::Pathname(unused_path.to_vec()));
+    assert_eq!(
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, srv2, &unused_addr),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.fs_ctx, unused_path),
+        Err(Errno::ENOENT)
+    );
+
+    for fd in [srv1, srv2, cli, acc, d_srv1, d_srv2, d_cli] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
 }

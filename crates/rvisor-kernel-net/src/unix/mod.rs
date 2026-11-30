@@ -170,6 +170,9 @@ pub const fn should_raise_sigpipe(err: Errno, flags: MsgFlags) -> bool {
     err.0 == Errno::EPIPE.0 && !flags.contains(MsgFlags::NOSIGNAL)
 }
 
+/// Bound filesystem pathname entry: `(endpoint_id, optional_vfs_inode)`.
+pub(crate) type PathBinding = (EndpointId, Option<u64>);
+
 /// Per-network-namespace table of Unix domain socket endpoints.
 pub struct UnixTable {
     pub(crate) sandbox_epoch: SandboxEpoch,
@@ -177,7 +180,7 @@ pub struct UnixTable {
     pub(crate) slots: RwLock<Vec<Arc<Mutex<Slot>>>>,
     pub(crate) free_list: Mutex<Vec<u32>>,
     pub(crate) abstract_ns: Mutex<BTreeMap<Vec<u8>, EndpointId>>,
-    pub(crate) path_ns: Mutex<BTreeMap<Vec<u8>, EndpointId>>,
+    pub(crate) path_ns: Mutex<BTreeMap<Vec<u8>, PathBinding>>,
     pub(crate) path_hook: Option<Arc<dyn UnixPathHook>>,
 }
 
@@ -505,7 +508,7 @@ impl UnixTable {
                         hook.unbind_path(&path, item.id);
                     } else {
                         let mut ns = self.path_ns.lock().expect("path_ns poisoned");
-                        if ns.get(&path) == Some(&item.id) {
+                        if ns.get(&path).map(|(id, _)| *id) == Some(item.id) {
                             ns.remove(&path);
                         }
                     }
@@ -642,17 +645,40 @@ impl UnixTable {
                         return Err(Errno::EINVAL);
                     }
                     ep.local_addr = UnixAddr::Pathname(path.clone());
-                    ns.insert(path, id);
+                    ns.insert(path, (id, None));
                     Ok(())
                 }
             }
         }
     }
 
+    /// Pre-validate a pathname `bind(2)` before creating any VFS `S_IFSOCK` node.
+    ///
+    /// Verifies that `path` is non-empty, `< UNIX_PATH_MAX`, contains no embedded NULs,
+    /// and that `id` is a live, currently unbound endpoint (`EINVAL` otherwise).
+    pub fn validate_pathname_bind(&self, id: EndpointId, path: &[u8]) -> Result<(), Errno> {
+        if path.is_empty() || path.len() >= types::UNIX_PATH_MAX || path.contains(&0) {
+            return Err(Errno::EINVAL);
+        }
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let arc = self.slot_arc(id.index)?;
+        let guard = arc.lock().expect("slot lock poisoned");
+        let ep = guard.live_ref(id)?;
+        if !ep.local_addr.is_unbound() {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
     /// Bind an unbound Unix socket to a filesystem pathname whose VFS socket inode
     /// was just freshly created via `mknod(S_IFSOCK)`. Replaces any stale `path_ns`
     /// entry whose previous VFS node was unlinked while its socket remained open.
-    pub fn bind_pathname_vfs(&self, id: EndpointId, path: Vec<u8>) -> Result<(), Errno> {
+    pub fn bind_pathname_vfs(
+        &self,
+        id: EndpointId,
+        path: Vec<u8>,
+        vfs_ino: Option<u64>,
+    ) -> Result<(), Errno> {
         if path.is_empty() || path.len() >= types::UNIX_PATH_MAX || path.contains(&0) {
             return Err(Errno::EINVAL);
         }
@@ -668,8 +694,35 @@ impl UnixTable {
             return Err(Errno::EINVAL);
         }
         ep.local_addr = UnixAddr::Pathname(path.clone());
-        ns.insert(path, id);
+        ns.insert(path, (id, vfs_ino));
         Ok(())
+    }
+
+    /// Verify that a VFS-resolved socket inode `vfs_ino` matches the currently bound
+    /// `path_ns` entry for `path`. Returns `Err(ECONNREFUSED)` if no socket is bound
+    /// at `path` or if the bound entry recorded a different VFS inode number.
+    pub fn verify_pathname_vfs_ino(&self, path: &[u8], vfs_ino: u64) -> Result<(), Errno> {
+        if self.path_hook.is_some() {
+            return Ok(());
+        }
+        let ns = self.path_ns.lock().expect("path_ns poisoned");
+        match ns.get(path) {
+            Some(&(_, Some(bound_ino))) if bound_ino != vfs_ino => Err(net_errno::ECONNREFUSED),
+            Some(_) => Ok(()),
+            None => Err(net_errno::ECONNREFUSED),
+        }
+    }
+
+    /// Returns `true` if `id` is a live `SOCK_DGRAM` endpoint.
+    pub fn is_dgram(&self, id: EndpointId) -> bool {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let Ok(arc) = self.slot_arc(id.index) else {
+            return false;
+        };
+        let guard = arc.lock().expect("slot lock poisoned");
+        guard
+            .live_ref(id)
+            .is_ok_and(|ep| ep.sock_type == UnixSockType::Dgram)
     }
 
     /// Put a bound `SOCK_STREAM` or `SOCK_SEQPACKET` socket into listening state.
@@ -727,7 +780,7 @@ impl UnixTable {
                     hook.lookup_path(path)
                 } else {
                     let ns = self.path_ns.lock().expect("path_ns poisoned");
-                    ns.get(path).copied().ok_or(Errno::ENOENT)
+                    ns.get(path).map(|(id, _)| *id).ok_or(Errno::ENOENT)
                 }
             }
         }
@@ -1489,17 +1542,18 @@ impl UnixTable {
                         && let Some(peer_ep) = &mut peer_slot.endpoint
                         && peer_ep.connected_peer() == Some(id)
                     {
+                        let peer_conn = peer_ep.sock_type.is_connection_oriented();
                         let mut wake = Readiness::EMPTY;
                         if how.shuts_write() {
                             peer_ep.peer_shut_wr = true;
                             wake |= Readiness::IN | Readiness::RDHUP;
-                            if peer_ep.shut_wr || local_both_shut {
+                            if peer_ep.shut_wr || (peer_conn && local_both_shut) {
                                 wake |= Readiness::HUP;
                             }
                         }
                         if how.shuts_read() {
                             wake |= Readiness::OUT;
-                            if peer_ep.peer_shut_wr || local_both_shut {
+                            if peer_conn && local_both_shut {
                                 wake |= Readiness::HUP;
                             }
                         }
@@ -1768,7 +1822,17 @@ fn compute_connected_readiness(ep: &UnixEndpoint, peer: Option<&UnixEndpoint>) -
 
     if !ep.shut_wr || ep.sock_type == UnixSockType::Dgram {
         let writable = match peer {
-            Some(p) => p.shut_rd || p.has_recv_space(),
+            Some(p) => {
+                if p.shut_rd {
+                    true
+                } else if ep.sock_type == UnixSockType::Stream {
+                    p.has_recv_space()
+                } else {
+                    let limit = p.recv_buf_limit().max(ep.options.sndbuf as usize);
+                    (p.sock_type != UnixSockType::Dgram || p.recv_queue.len() < UNIX_MAX_DGRAM_QLEN)
+                        && p.recv_bytes < limit
+                }
+            }
             None => true, // Peer dead: Linux reports POLLOUT (+ POLLHUP/POLLERR) so write fails with EPIPE.
         };
         if writable {

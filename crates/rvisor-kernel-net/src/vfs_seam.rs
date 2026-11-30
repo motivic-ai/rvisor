@@ -22,7 +22,8 @@ use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitQueue};
 use rvisor_kernel_fs::{
     AttrOps, AttrReadMode, AttrTree, EpollRegistry, FdTable, FileDescDropAction, FileKind,
     FileOpContext, FileOps, GuestMemoryIo, IoctlFileContext, MountFlags, O_NONBLOCK, OpenFlags,
-    PinnedFile, PollEvents, ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFSOCK, Stat, Vfs,
+    PinnedFile, PollEvents, ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFMT, S_IFSOCK, Stat,
+    Vfs,
 };
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -1377,25 +1378,31 @@ impl NetSubsystem {
                 let LinuxSockAddr::Unix(uaddr) = addr else {
                     return Err(Errno::EINVAL);
                 };
-                if let UnixAddr::Pathname(path) = uaddr
-                    && path.starts_with(b"/")
-                    && !path.contains(&0)
-                    && let Ok(fs_ctx) = vfs.create_root_fs_context(thread, 0)
-                {
-                    let mknod_res = vfs.mknod(thread, fs_ctx, path, S_IFSOCK | 0o777, 0);
-                    let res = match mknod_res {
-                        Ok(()) => match self.unix.bind_pathname_vfs(ep, path.clone()) {
-                            Ok(()) => Ok(()),
-                            Err(e) => {
-                                let _ = vfs.unlink(thread, fs_ctx, path);
-                                Err(e)
+                if let UnixAddr::Pathname(path) = uaddr {
+                    // Validate endpoint state and path length/NUL before creating any VFS node.
+                    self.unix.validate_pathname_bind(ep, path)?;
+                    if path.starts_with(b"/")
+                        && let Ok(fs_ctx) = vfs.create_root_fs_context(thread, 0)
+                    {
+                        let mknod_res = vfs.mknod(thread, fs_ctx, path, S_IFSOCK | 0o777, 0);
+                        let res = match mknod_res {
+                            Ok(()) => {
+                                let bound_ino =
+                                    vfs.lstat(thread, fs_ctx, path).ok().map(|st| st.ino);
+                                match self.unix.bind_pathname_vfs(ep, path.clone(), bound_ino) {
+                                    Ok(()) => Ok(()),
+                                    Err(e) => {
+                                        let _ = vfs.unlink(thread, fs_ctx, path);
+                                        Err(e)
+                                    }
+                                }
                             }
-                        },
-                        Err(Errno::EEXIST) => Err(net_errno::EADDRINUSE),
-                        Err(e) => Err(e),
-                    };
-                    vfs.unpin_fs_context(thread, fs_ctx);
-                    return res;
+                            Err(Errno::EEXIST) => Err(net_errno::EADDRINUSE),
+                            Err(e) => Err(e),
+                        };
+                        vfs.unpin_fs_context(thread, fs_ctx);
+                        return res;
+                    }
                 }
                 self.unix.bind(ep, uaddr.clone())
             }
@@ -1545,6 +1552,27 @@ impl NetSubsystem {
         }
     }
 
+    fn validate_unix_pathname_target(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        path: &[u8],
+    ) -> Result<(), Errno> {
+        if !path.starts_with(b"/") || path.contains(&0) {
+            return Ok(());
+        }
+        let Ok(fs_ctx) = vfs.create_root_fs_context(thread, 0) else {
+            return Ok(());
+        };
+        let stat_res = vfs.stat(thread, fs_ctx, path);
+        vfs.unpin_fs_context(thread, fs_ctx);
+        let st = stat_res?;
+        if (st.mode & S_IFMT) != S_IFSOCK {
+            return Err(net_errno::ECONNREFUSED);
+        }
+        self.unix.verify_pathname_vfs_ino(path, st.ino)
+    }
+
     /// Connect socket `fd` to `addr` (`connect(2)`).
     ///
     /// For loopback TCP connections, the 3-way handshake completes synchronously and
@@ -1625,6 +1653,9 @@ impl NetSubsystem {
                     LinuxSockAddr::Unspec => UnixAddr::Unbound,
                     _ => return Err(Errno::EINVAL),
                 };
+                if let UnixAddr::Pathname(path) = &uaddr {
+                    self.validate_unix_pathname_target(vfs, thread, path)?;
+                }
                 let mut deferred = DeferredActions::new();
                 self.unix.connect(ep, &uaddr, creds, &mut deferred)?;
                 self.execute_deferred(deferred, Some(vfs), Some(thread));
@@ -1828,6 +1859,11 @@ impl NetSubsystem {
                     Some(LinuxSockAddr::Unix(u)) => Some(u),
                     Some(_) => return Err(Errno::EINVAL),
                 };
+                if let Some(UnixAddr::Pathname(path)) = udest
+                    && self.unix.is_dgram(ep)
+                {
+                    self.validate_unix_pathname_target(vfs, thread, path)?;
+                }
                 let mut deferred = DeferredActions::new();
                 let n = self.unix.sendmsg(
                     ep,
@@ -1990,6 +2026,11 @@ impl NetSubsystem {
             Some(LinuxSockAddr::Unix(u)) => Some(u),
             Some(_) => return Err(Errno::EINVAL),
         };
+        if let Some(UnixAddr::Pathname(path)) = udest
+            && self.unix.is_dgram(ep)
+        {
+            self.validate_unix_pathname_target(vfs, thread, path)?;
+        }
 
         // Step 1: Resolve & pin every guest FD in `SCM_RIGHTS`.
         let mut pinned_rights: Vec<PinnedFile> = Vec::with_capacity(control.rights_fds.len());

@@ -150,7 +150,7 @@ impl UnixTable {
             .lock()
             .expect("path_ns poisoned")
             .iter()
-            .map(|(k, &v)| (k.clone(), v))
+            .map(|(k, &(v, _))| (k.clone(), v))
             .collect();
 
         UnixTableSnapshot {
@@ -239,7 +239,11 @@ impl UnixTable {
 
         let abstract_ns: BTreeMap<Vec<u8>, EndpointId> =
             snap.abstract_bindings.iter().cloned().collect();
-        let path_ns: BTreeMap<Vec<u8>, EndpointId> = snap.path_bindings.iter().cloned().collect();
+        let path_ns: BTreeMap<Vec<u8>, crate::unix::PathBinding> = snap
+            .path_bindings
+            .iter()
+            .map(|(k, id)| (k.clone(), (*id, None)))
+            .collect();
 
         Self {
             sandbox_epoch: epoch,
