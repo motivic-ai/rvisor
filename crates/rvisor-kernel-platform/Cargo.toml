@@ -74,3 +74,7 @@ harness = false
 [[bench]]
 name = "kvm_dirty_log"
 harness = false
+
+[[bench]]
+name = "live_handover"
+harness = false
