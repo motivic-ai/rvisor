@@ -1866,3 +1866,80 @@ fn link_records_unsupported_without_corrupting_mappings() {
     assert_eq!(sb.read_all(rfd), b"original-payload");
     sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Test 9: Distinct VolumeFsRegistry on same Vfs returns EEXIST cleanly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn distinct_registry_on_same_vfs_returns_eexist() {
+    let server_a = SharedMockVolumeServer::new(901);
+    let server_b = SharedMockVolumeServer::new(902);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol_a", 0o755).unwrap();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol_b", 0o755).unwrap();
+
+    let reg_a = VolumeFsRegistry::new();
+    let reg_b = VolumeFsRegistry::new();
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(901, JobId::new(9, 1), PlacementEpoch(1)),
+            MockTransport { server: server_a },
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(902, JobId::new(9, 2), PlacementEpoch(1)),
+            MockTransport { server: server_b },
+            Arc::clone(&blobs),
+            blobs,
+        )
+        .unwrap(),
+    );
+
+    let _h_a = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol_a",
+        mount_a,
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        Arc::clone(&reg_a),
+    )
+    .expect("first mount with reg_a must succeed");
+
+    // Re-mounting with a different VolumeFsRegistry on the same Vfs must fail with EEXIST
+    // rather than panicking or silently dispatching to the wrong registry.
+    let err = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol_b",
+        Arc::clone(&mount_b),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg_b,
+    )
+    .err()
+    .expect("distinct registry on same Vfs must fail");
+    assert_eq!(err, Errno::EEXIST);
+
+    // Mounting the second volume with the SAME registry succeeds cleanly.
+    let _h_b = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol_b",
+        mount_b,
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg_a,
+    )
+    .expect("second mount sharing reg_a must succeed");
+}

@@ -44,7 +44,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
@@ -724,6 +724,7 @@ impl OpenVolumeFile {
 pub struct VolumeFsRegistry {
     mounts: RwLock<HashMap<u32, Arc<VolumeFsState>>>,
     opens: RwLock<HashMap<u64, Arc<OpenVolumeFile>>>,
+    registered_vfs: Mutex<Vec<Weak<Vfs>>>,
     next_open_token: AtomicU64,
 }
 
@@ -733,6 +734,7 @@ impl VolumeFsRegistry {
         Arc::new(Self {
             mounts: RwLock::new(HashMap::new()),
             opens: RwLock::new(HashMap::new()),
+            registered_vfs: Mutex::new(Vec::new()),
             next_open_token: AtomicU64::new(1),
         })
     }
@@ -740,14 +742,36 @@ impl VolumeFsRegistry {
     /// Return the process-wide default [`VolumeFsRegistry`].
     ///
     /// Sharing this registry across [`VolumeFs::mount_at`] calls allows mounting multiple
-    /// shared volumes into the same [`Vfs`] without overwriting earlier [`FileOps`]
-    /// registrations.
+    /// shared volumes into the same [`Vfs`] without colliding on [`VOLUME_FILE_KIND`].
     pub fn global() -> Arc<Self> {
         static GLOBAL: OnceLock<Arc<VolumeFsRegistry>> = OnceLock::new();
         Arc::clone(GLOBAL.get_or_init(Self::new))
     }
 
     /// Register this dispatcher on `vfs` under [`VOLUME_FILE_KIND`].
+    ///
+    /// Returns `Ok(())` if `self` is already registered on `vfs`, or `Err(Errno::EEXIST)`
+    /// if a different [`FileOps`] handler already occupies [`VOLUME_FILE_KIND`] on `vfs`.
+    pub fn try_register_with_vfs(self: &Arc<Self>, vfs: &Arc<Vfs>) -> Result<(), Errno> {
+        let mut reg = self
+            .registered_vfs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        let target = Arc::as_ptr(vfs);
+        if reg.iter().any(|w| std::ptr::eq(w.as_ptr(), target)) {
+            return Ok(());
+        }
+        vfs.try_register_file_ops(VOLUME_FILE_KIND, Arc::clone(self) as Arc<dyn FileOps>)?;
+        reg.push(Arc::downgrade(vfs));
+        Ok(())
+    }
+
+    /// Register this dispatcher on `vfs` under [`VOLUME_FILE_KIND`].
+    ///
+    /// Prefer [`Self::try_register_with_vfs`] when mounting multiple volumes onto the same
+    /// [`Vfs`] (so re-registration with the same registry is idempotent and collisions with a
+    /// distinct dispatcher fail cleanly with `Errno::EEXIST`).
     pub fn register_with_vfs(self: &Arc<Self>, vfs: &Vfs) {
         vfs.register_file_ops(VOLUME_FILE_KIND, Arc::clone(self) as Arc<dyn FileOps>);
     }
@@ -1829,6 +1853,7 @@ impl VolumeFs {
         U: BlobUploader + 'static,
         R: BlobReader + 'static,
     {
+        registry.try_register_with_vfs(vfs)?;
         let volume_fs = Self::new_with_options(
             Arc::clone(vfs.quiescence()),
             thread,
@@ -1836,7 +1861,6 @@ impl VolumeFs {
             config,
             registry,
         )?;
-        volume_fs.register_with_vfs(vfs);
         let mount_handle =
             vfs.mount_at(thread, fs_ctx, mount_path, volume_fs.filesystem(), flags)?;
         Ok(VolumeFsHandle {
