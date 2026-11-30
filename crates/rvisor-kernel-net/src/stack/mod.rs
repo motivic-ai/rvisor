@@ -433,6 +433,10 @@ impl NetStack {
         self.tcp.tcp_inq_enabled(sock)
     }
 
+    pub fn tcp_timestamp_enabled(&self, sock: TcpSocketId) -> bool {
+        self.tcp.tcp_timestamp_enabled(sock)
+    }
+
     // ========================================================================
     // UDP & ICMP Socket API
     // ========================================================================
