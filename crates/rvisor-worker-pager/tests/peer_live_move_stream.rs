@@ -4,7 +4,7 @@
 //! (`PeerStreamServer` / `PeerStreamClient`).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -418,6 +418,287 @@ fn peer_stream_concurrent_pulls_and_clean_drop() {
     assert!(
         drop_elapsed < Duration::from_secs(2),
         "PeerStreamServer drop took too long: {drop_elapsed:?}"
+    );
+}
+
+#[test]
+fn peer_stream_rejects_zero_io_timeout() {
+    let registry = Arc::new(PeerRegistry::new());
+
+    // Server rejects io_timeout == Duration::ZERO at bind time.
+    let err = match PeerStreamServer::bind_with_config(
+        localhost_ephemeral(),
+        Arc::clone(&registry),
+        PeerStreamConfig {
+            io_timeout: Duration::ZERO,
+            max_concurrent_conns: 4,
+        },
+    ) {
+        Ok(_) => panic!("zero io_timeout must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, PagerError::InvalidRequest(_)),
+        "expected InvalidRequest for zero server io_timeout, got {err:?}"
+    );
+
+    // Client rejects timeout == Duration::ZERO on both pull and release before connecting.
+    let server =
+        PeerStreamServer::bind(localhost_ephemeral(), Arc::clone(&registry)).expect("bind server");
+    let zero_client = PeerStreamClient::new(server.local_addr()).with_timeout(Duration::ZERO);
+    let dst = MemfdRegion::create("peer-dst-zero-timeout", PAGE_SIZE).expect("dst memfd");
+    let token = test_token(11);
+
+    let pull_err = zero_client
+        .pull_ranges_into_memfd(
+            1,
+            "any-key",
+            &token,
+            &[DirtyExtentRange::same_offset(0, PAGE_SIZE as u64)],
+            &dst,
+        )
+        .expect_err("zero client timeout must be rejected on pull");
+    assert!(
+        matches!(pull_err, PagerError::InvalidRequest(_)),
+        "expected InvalidRequest for zero client timeout on pull, got {pull_err:?}"
+    );
+
+    let release_err = zero_client
+        .release(1, "any-key", &token)
+        .expect_err("zero client timeout must be rejected on release");
+    assert!(
+        matches!(release_err, PagerError::InvalidRequest(_)),
+        "expected InvalidRequest for zero client timeout on release, got {release_err:?}"
+    );
+}
+
+#[test]
+fn peer_stream_max_concurrent_conns_saturation_and_recovery() {
+    let tenant: TenantId = 55;
+    let job_id = JobId::new(1, 550);
+    let transfer_key = "move-saturation";
+    let token = test_token(12);
+
+    let src = MemfdRegion::create("peer-src-sat", PAGE_SIZE).expect("src memfd");
+    fill_pattern(&src, &[0], 0x44);
+    let expected = src.read_at_private(0, PAGE_SIZE).expect("read src");
+
+    let registry = Arc::new(PeerRegistry::new());
+    registry
+        .serve_remote(
+            job_id,
+            tenant,
+            transfer_key.into(),
+            token,
+            src.into_fd(),
+            PAGE_SIZE as u64,
+        )
+        .expect("serve_remote");
+
+    let server = PeerStreamServer::bind_with_config(
+        localhost_ephemeral(),
+        Arc::clone(&registry),
+        PeerStreamConfig {
+            io_timeout: Duration::from_secs(5),
+            max_concurrent_conns: 1,
+        },
+    )
+    .expect("bind server");
+    let addr = server.local_addr();
+    let client = PeerStreamClient::new(addr).with_timeout(Duration::from_secs(5));
+    let dst = MemfdRegion::create("peer-dst-sat", PAGE_SIZE).expect("dst memfd");
+    let ranges = [DirtyExtentRange::same_offset(0, PAGE_SIZE as u64)];
+
+    // Hold the single connection permit open with an idle TCP connection.
+    let blocker = TcpStream::connect(addr).expect("connect blocker");
+
+    // Second concurrent connection must be rejected cleanly with QuotaExceeded.
+    let sat_err = client
+        .pull_ranges_into_memfd(tenant, transfer_key, &token, &ranges, &dst)
+        .expect_err("excess concurrent connection must be rejected");
+    assert!(
+        matches!(sat_err, PagerError::QuotaExceeded(_)),
+        "expected QuotaExceeded when saturated, got {sat_err:?}"
+    );
+
+    // Release the blocking connection and verify the server recovers cleanly.
+    drop(blocker);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let stats = loop {
+        match client.pull_ranges_into_memfd(tenant, transfer_key, &token, &ranges, &dst) {
+            Ok(stats) => break stats,
+            Err(PagerError::QuotaExceeded(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("expected server recovery after blocker drop, got {err:?}"),
+        }
+    };
+    assert_eq!(stats.ranges_transferred, 1);
+    assert_eq!(stats.bytes_transferred, PAGE_SIZE as u64);
+    assert_eq!(
+        dst.read_at_private(0, PAGE_SIZE).expect("read dst"),
+        expected
+    );
+}
+
+#[test]
+fn peer_stream_unauthorized_release_preserves_entries() {
+    let tenant_a: TenantId = 301;
+    let tenant_b: TenantId = 302;
+    let job_a = JobId::new(1, 301);
+    let token_good = test_token(21);
+    let token_bad = test_token(22);
+    let remote_key = "move-release-auth-remote";
+    let local_key = "move-release-auth-local";
+
+    let remote_src = MemfdRegion::create("peer-src-rel-remote", PAGE_SIZE).expect("remote memfd");
+    fill_pattern(&remote_src, &[0], 0x2A);
+    let remote_expected = remote_src.read_at_private(0, PAGE_SIZE).expect("read");
+
+    let local_src = MemfdRegion::create("peer-src-rel-local", PAGE_SIZE).expect("local memfd");
+    fill_pattern(&local_src, &[0], 0x5B);
+    let local_expected = local_src.read_at_private(0, PAGE_SIZE).expect("read");
+
+    let registry = Arc::new(PeerRegistry::new());
+    registry
+        .serve_remote(
+            job_a,
+            tenant_a,
+            remote_key.into(),
+            token_good,
+            remote_src.into_fd(),
+            PAGE_SIZE as u64,
+        )
+        .expect("serve_remote");
+    registry
+        .serve(
+            job_a,
+            tenant_a,
+            local_key.into(),
+            local_src.into_fd(),
+            PAGE_SIZE as u64,
+        )
+        .expect("serve local-only");
+    assert_eq!(registry.len(), 2);
+
+    let server =
+        PeerStreamServer::bind(localhost_ephemeral(), Arc::clone(&registry)).expect("bind server");
+    let client = PeerStreamClient::new(server.local_addr());
+
+    // Wrong token must fail and keep the remote entry.
+    let err = client
+        .release(tenant_a, remote_key, &token_bad)
+        .expect_err("release with wrong token must fail");
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    // Wrong tenant must fail and keep the remote entry.
+    let err = client
+        .release(tenant_b, remote_key, &token_good)
+        .expect_err("release with wrong tenant must fail");
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    // Local-only key must fail and remain in the registry.
+    let err = client
+        .release(tenant_a, local_key, &token_good)
+        .expect_err("remote release of local-only key must fail");
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    assert_eq!(
+        registry.len(),
+        2,
+        "unauthorized OP_RELEASE calls must not remove any entry"
+    );
+
+    // Both entries remain readable via their authorized paths.
+    let dst_remote = MemfdRegion::create("peer-dst-rel-remote", PAGE_SIZE).expect("dst remote");
+    client
+        .pull_ranges_into_memfd(
+            tenant_a,
+            remote_key,
+            &token_good,
+            &[DirtyExtentRange::same_offset(0, PAGE_SIZE as u64)],
+            &dst_remote,
+        )
+        .expect("remote entry must still be pullable");
+    assert_eq!(
+        dst_remote.read_at_private(0, PAGE_SIZE).expect("read"),
+        remote_expected
+    );
+
+    let dst_local = MemfdRegion::create("peer-dst-rel-local", PAGE_SIZE).expect("dst local");
+    registry
+        .pull(
+            tenant_a,
+            local_key,
+            0,
+            dst_local.try_clone_fd().expect("clone dst fd"),
+            0,
+            PAGE_SIZE as u64,
+        )
+        .expect("local entry must still be pullable");
+    assert_eq!(
+        dst_local.read_at_private(0, PAGE_SIZE).expect("read"),
+        local_expected
+    );
+
+    // Authorized release removes only the remote entry.
+    client
+        .release(tenant_a, remote_key, &token_good)
+        .expect("authorized release must succeed");
+    assert_eq!(registry.len(), 1);
+}
+
+#[test]
+fn peer_stream_zero_range_and_zero_length_extent_succeed() {
+    let tenant: TenantId = 404;
+    let job_id = JobId::new(1, 404);
+    let transfer_key = "move-zero-len";
+    let token = test_token(31);
+
+    let src = MemfdRegion::create("peer-src-zero", PAGE_SIZE).expect("src memfd");
+    fill_pattern(&src, &[0], 0x99);
+
+    let registry = Arc::new(PeerRegistry::new());
+    registry
+        .serve_remote(
+            job_id,
+            tenant,
+            transfer_key.into(),
+            token,
+            src.into_fd(),
+            PAGE_SIZE as u64,
+        )
+        .expect("serve_remote");
+
+    let server =
+        PeerStreamServer::bind(localhost_ephemeral(), Arc::clone(&registry)).expect("bind server");
+    let client = PeerStreamClient::new(server.local_addr());
+    let dst = MemfdRegion::create("peer-dst-zero", PAGE_SIZE).expect("dst memfd");
+
+    // Empty range list (&[]) succeeds with 0 ranges and 0 bytes transferred.
+    let empty_stats = client
+        .pull_ranges_into_memfd(tenant, transfer_key, &token, &[], &dst)
+        .expect("empty range pull must succeed");
+    assert_eq!(empty_stats.ranges_transferred, 0);
+    assert_eq!(empty_stats.bytes_transferred, 0);
+
+    // Zero-length extent succeeds with 1 range and 0 bytes transferred.
+    let zero_extent_stats = client
+        .pull_ranges_into_memfd(
+            tenant,
+            transfer_key,
+            &token,
+            &[DirtyExtentRange::same_offset(0, 0)],
+            &dst,
+        )
+        .expect("zero-length extent pull must succeed");
+    assert_eq!(zero_extent_stats.ranges_transferred, 1);
+    assert_eq!(zero_extent_stats.bytes_transferred, 0);
+
+    // Destination remains untouched (all zeros).
+    assert_eq!(
+        dst.read_at_private(0, PAGE_SIZE).expect("read dst"),
+        vec![0u8; PAGE_SIZE]
     );
 }
 

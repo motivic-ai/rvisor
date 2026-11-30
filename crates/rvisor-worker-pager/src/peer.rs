@@ -496,6 +496,11 @@ impl PeerStreamServer {
         registry: Arc<PeerRegistry>,
         config: PeerStreamConfig,
     ) -> Result<Self, PagerError> {
+        if config.io_timeout.is_zero() {
+            return Err(PagerError::InvalidRequest(
+                "io_timeout must be non-zero".into(),
+            ));
+        }
         if config.max_concurrent_conns == 0 {
             return Err(PagerError::InvalidConfig(
                 "max_concurrent_conns must be greater than zero".into(),
@@ -574,6 +579,9 @@ impl PeerStreamClient {
     }
 
     /// Override the connect, read, and write timeout for requests made by this client.
+    ///
+    /// A zero duration is rejected with [`PagerError::InvalidRequest`] when connecting so
+    /// timeouts are never silently disabled.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -588,6 +596,15 @@ impl PeerStreamClient {
     /// per-range CRC-32 checksum on every extent.
     ///
     /// Never writes bytes to disk or caches them in the blob cache.
+    ///
+    /// # Streaming write-before-CRC-32 semantics
+    ///
+    /// To keep client RAM bounded at 256 KiB regardless of extent size, each chunk is streamed
+    /// directly into `dst` as it arrives from the socket, before the range's trailing CRC-32
+    /// checksum is verified. If this call returns [`PagerError::VerificationFailed`] (or any
+    /// mid-stream I/O error), `dst` may already contain partially written or corrupted bytes;
+    /// the caller must discard `dst` (or overwrite the failed extents) and must not resume a
+    /// sandbox from it.
     pub fn pull_ranges_into_memfd(
         &self,
         tenant_id: TenantId,
@@ -734,6 +751,11 @@ impl PeerStreamClient {
     }
 
     fn connect(&self) -> Result<TcpStream, PagerError> {
+        if self.timeout.is_zero() {
+            return Err(PagerError::InvalidRequest(
+                "peer stream client timeout must be non-zero".into(),
+            ));
+        }
         let stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.timeout))?;
@@ -798,10 +820,22 @@ fn accept_loop(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
+                match err.kind() {
+                    io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut => continue,
+                    _ => {
+                        // Back off briefly on resource-exhaustion / transient OS errors
+                        // (e.g. EMFILE/ENFILE) instead of permanently killing the accept thread.
+                        thread::sleep(Duration::from_millis(10));
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
                 }
-                break;
             }
         };
 
@@ -813,12 +847,16 @@ fn accept_loop(
 
         let Some(permit) = ConnPermit::try_acquire(&active_conns, config.max_concurrent_conns)
         else {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            let err = PagerError::QuotaExceeded(format!(
-                "peer stream server reached max_concurrent_conns ({})",
-                config.max_concurrent_conns
-            ));
-            let _ = write_error_response(&mut stream, &err);
+            if stream
+                .set_write_timeout(Some(Duration::from_millis(500)))
+                .is_ok()
+            {
+                let err = PagerError::QuotaExceeded(format!(
+                    "peer stream server reached max_concurrent_conns ({})",
+                    config.max_concurrent_conns
+                ));
+                let _ = write_error_response(&mut stream, &err);
+            }
             continue;
         };
 
@@ -862,12 +900,20 @@ fn reap_finished_handles(conn_handles: &Mutex<Vec<JoinHandle<()>>>) {
 }
 
 fn handle_connection(mut stream: TcpStream, registry: &PeerRegistry, timeout: Duration) {
+    let _ = handle_connection_inner(&mut stream, registry, timeout);
+}
+
+fn handle_connection_inner(
+    stream: &mut TcpStream,
+    registry: &PeerRegistry,
+    timeout: Duration,
+) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
 
     let result = {
-        let mut reader = BufReader::with_capacity(64 * 1024, &stream);
+        let mut reader = BufReader::with_capacity(64 * 1024, &*stream);
         read_and_validate_request(&mut reader, registry)
     };
 
@@ -877,22 +923,23 @@ fn handle_connection(mut stream: TcpStream, registry: &PeerRegistry, timeout: Du
             ranges,
             max_range_len,
         }) => {
-            let mut writer = BufWriter::with_capacity(64 * 1024, &mut stream);
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut *stream);
             if stream_ranges_response(&mut writer, &entry, &ranges, max_range_len).is_ok() {
                 let _ = writer.flush();
             }
         }
         Ok(PeerServerAction::Release) => {
-            let mut writer = BufWriter::with_capacity(128, &mut stream);
+            let mut writer = BufWriter::with_capacity(128, &mut *stream);
             if write_ok_header(&mut writer).is_ok() {
                 let _ = writer.flush();
             }
         }
         Err(PeerRequestReadError::CleanEof) => {}
         Err(PeerRequestReadError::Pager(err)) => {
-            let _ = write_error_response(&mut stream, &err);
+            let _ = write_error_response(stream, &err);
         }
     }
+    Ok(())
 }
 
 enum PeerServerAction {
@@ -971,6 +1018,10 @@ fn read_and_validate_request<R: Read>(
 
     match op {
         OP_PULL_RANGES => {
+            // Authenticate before reading/allocating the caller-supplied range list so
+            // unauthenticated peers cannot trigger range vector allocations.
+            let entry = registry.get_remote_entry(tenant_id, &transfer_key, &auth_token)?;
+
             let range_count = read_u32_le(reader)? as usize;
             if range_count > MAX_RANGES_PER_PULL {
                 return Err(PagerError::InvalidRequest(format!(
@@ -985,8 +1036,6 @@ fn read_and_validate_request<R: Read>(
                 let len = read_u64_le(reader)?;
                 ranges.push((src_offset, len));
             }
-
-            let entry = registry.get_remote_entry(tenant_id, &transfer_key, &auth_token)?;
 
             let mut total_bytes: u64 = 0;
             let mut max_range_len: u64 = 0;
