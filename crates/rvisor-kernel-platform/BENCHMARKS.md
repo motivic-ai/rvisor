@@ -6356,6 +6356,187 @@ step=run-5-keys_off exit=0
 
 ---
 
+# arm64 `SeccompTrapPlatform` Fork & Address-Space Lifecycle (`fork_cost`)
+
+Profiling `SeccompTrapPlatform` on arm64 (`fork_cost`, commit `7dd207b5`) showed that 85% of a fork-and-exit address-space lifecycle (873 µs in a single-run profile) sat in three places: `new_address_space` (~407 µs), spawning slot 0 lazily inside `first run` (~157 µs), and synchronous `wait4` inside `destroy_address_space` (~181 µs).
+
+`bb672646` (from `4eff70b6`) makes three changes in `src/systrap/arm64.rs`:
+1. **Eager slot 0 in `StubProcess::spawn`:** pre-spawns vCPU slot 0 before any guest code has ever run (using `pidfd_open` + `STATE_STUB_READY` without `/proc/<tid>/status`; slots spawned after guest code may have run keep full `/proc` verification).
+2. **Synchronous guest-memory revocation + deferred reap:** `destroy_address_space` unmaps `[0, stub_base)` on Thread 0 (flushing TLBs across all CPUs), sends `SIGKILL` to every vCPU process and the stub, and hands `wait4` reaping to a background keeper thread (falling back to synchronous `terminate_and_reap` whenever `Arc::strong_count > 1` or revocation/kill fails). `Drop for SeccompTrapPlatform` drains the keeper synchronously.
+3. **Single-thread `StubKeeper` with one pristine spare stub:** activates only on the second `new_address_space()` (zero overhead for single-space sandboxes), keeps at most one never-used spare stub (with slot 0 parked), waits if a spare is already in flight instead of double-spawning, and reaps an idle spare after 2 s.
+
+An alternative two-thread design (splitting `wait4` reaping onto a separate reaper thread) was also measured and discarded: it was slower in the same VM (Part 1 whole lifecycle 621.6 vs 570.8 µs; Part 2 `fork_guest` 731.7/758.6/799.4 vs 705.3/745.6/774.8 µs) due to kernel lock contention across concurrent `clone` and `wait4`, while adding a second thread.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden`) and `bench` profile (`fork_cost`).
+- **Commits:** baseline `7dd207b5` vs `bb672646` (identical outside `src/systrap/arm64.rs`), built into separate binaries and run interleaved over 3 rounds in one container.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && FORK_COST_ITERS=100 FORK_COST_ROUNDS=3 FORK_COST_FORKS=200 cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A/B summary (`7dd207b5` vs `bb672646`, median (min–max) in µs)
+
+| Row | baseline (`7dd207b5`) | eager slot 0 + `StubKeeper` (`bb672646`) | Delta (medians) |
+|---|---:|---:|---:|
+| Part 1: `new_address_space` p50 | 335.5 (334.8–347.0) | 413.7 (390.8–417.9) | +23% (now includes eager slot 0 when tight loop outruns 1 spare; 0.2–0.3 µs on spare hit) |
+| Part 1: `first run (to trap)` p50 | 149.2 (149.1–152.0) | 22.4 (19.2–22.8) | **6.7x faster** |
+| Part 1: `destroy_address_space` p50 | 158.7 (157.7–162.5) | 11.0 (11.0–11.1) | **14.4x faster** |
+| Part 1: `whole life cycle` p50 | 747.2 (742.2–757.8) | 578.1 (550.0–581.8) | **-22.6%** |
+| Part 2: `rvisor-warden systrap` (0 dirty) | 895.4 (895.2–914.1) | 700.4 (694.9–703.0) | **-21.8%** |
+| Part 2: `rvisor-warden systrap` (64 dirty) | 931.1 (929.7–939.2) | 728.8 (724.0–737.4) | **-21.7%** |
+| Part 2: `rvisor-warden systrap` (1024 dirty) | 998.1 (997.1–1012.4) | 768.5 (763.8–776.9) | **-23.0%** |
+| Part 2: native Linux (0 / 64 / 1024 dirty) | 61.5 / 70.9 / 85.4 | 62.1 / 70.3 / 85.3 | — |
+
+## Decision
+
+**Adopt eager `/proc`-free slot 0 + non-blocking `DyingStubs` reap sweep (`4e7ee901`), dropping `StubKeeper` and its background thread / spare stub:**
+
+1. **Baseline vs eager slot 0 + deferred reap (`7dd207b5` vs `bb672646`, above):** cuts end-to-end `rvisor-warden systrap` fork cost by 22–23% with non-overlapping spreads across all 3 interleaved rounds.
+2. **Follow-up 3-round interleaved A/B: `StubKeeper` (`45b45427`) vs `DyingStubs` (`4e7ee901`, matching x86-64 `23f7c459`):** `DyingStubs` drops the per-platform background keeper thread, `Condvar`, and 2 s idle spare stub (~175 fewer net lines; ~205 fewer in `src/systrap/arm64.rs`) and sweeps already-exited stubs without blocking on each `new_address_space` / `destroy_address_space` (capped at `MAX_DYING_STUBS = 8`, drained synchronously on `Drop`). Measured strictly interleaved (A1, B1, A2, B2, A3, B3) in `rvisor-dev:arm64` (`n=200`, `warmup=10` for Part 1; 300 forks/run for Part 2; CPU time via `wait4` `rusage` `ru_utime + ru_stime` minus a 0-fork baseline of the same command):
+
+| Row | `StubKeeper` (`45b45427`) | `DyingStubs` (`4e7ee901`) | Delta (`DyingStubs` vs `StubKeeper`) |
+|---|---:|---:|---:|
+| Part 1: `new_address_space` p50 (µs) | 409.2 (405.8–413.6) | 411.4 (401.5–413.4) | +2.2 µs (overlapping) |
+| Part 1: `map x32` p50 (µs) | 84.0 (82.2–84.7) | 82.0 (81.8–83.5) | -2.0 µs (overlapping) |
+| Part 1: `first run (to trap)` p50 (µs) | 23.5 (22.8–24.2) | 24.5 (24.0–24.7) | +1.0 µs (overlapping) |
+| Part 1: `unmap x32` p50 (µs) | 34.5 (34.2–34.7) | 34.5 (34.1–34.8) | 0.0 µs (dead heat) |
+| Part 1: `destroy_address_space` p50 (µs) | 11.1 (10.8–12.1) | 12.0 (11.0–12.3) | +0.9 µs (overlapping) |
+| Part 1: `whole life cycle` p50 (µs) | 567.1 (566.4–590.7) | 571.3 (565.6–588.5) | +4.2 µs (overlapping) |
+| Part 2: `0 / 0` wall (µs/fork) | 705.9 (697.1–745.7) | 713.3 (691.8–740.4) | +7.4 µs (+1.0%, overlapping) |
+| Part 2: `0 / 0` CPU (µs/fork) | 1673.0 (1657.3–1739.4) | 1681.0 (1657.3–1709.0) | +8.0 µs (+0.5%, overlapping) |
+| Part 2: `64 / 4` wall (µs/fork) | 730.1 (729.2–739.5) | 732.0 (731.0–736.1) | +1.9 µs (+0.3%, overlapping) |
+| Part 2: `64 / 4` CPU (µs/fork) | 1796.8 (1777.2–1814.4) | 1795.9 (1793.3–1804.3) | -0.9 µs (-0.05%, dead heat) |
+| Part 2: `1024 / 16` wall (µs/fork) | 821.8 (781.2–823.1) | 789.6 (784.3–793.9) | **-32.2 µs (-3.9%)** |
+| Part 2: `1024 / 16` CPU (µs/fork) | 2087.7 (2002.3–2109.6) | 2009.9 (2005.2–2043.4) | **-77.8 µs (-3.7%)** |
+
+`StubKeeper` gives no wall-time or CPU-time win on arm64 (dead heat on `0/0` and `64/4`; `DyingStubs` is 3.9% faster wall and 3.7% lower CPU at `1024/16` with tighter spread) while costing a background thread, an idle spare stub process, and ~205 extra lines in `arm64.rs`. Open: measure with `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw 3-round interleaved A/B lines: <code>StubKeeper</code> (<code>45b45427</code>) vs <code>DyingStubs</code> (<code>4e7ee901</code>)</summary>
+
+```text
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us, R1 / R2 / R3):
+  new_address_space:     A 413.6 / 409.2 / 405.8 | B 401.5 / 411.4 / 413.4
+  map x32:               A  84.7 /  82.2 /  84.0 | B  82.0 /  81.8 /  83.5
+  first run (to trap):   A  24.2 /  23.5 /  22.8 | B  24.7 /  24.5 /  24.0
+  unmap x32:             A  34.7 /  34.2 /  34.5 | B  34.1 /  34.5 /  34.8
+  destroy_address_space: A  12.1 /  10.8 /  11.1 | B  12.0 /  11.0 /  12.3
+  whole life cycle:      A 590.7 / 566.4 / 567.1 | B 565.6 / 571.3 / 588.5
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/fork | cpu us/fork):
+  dirty=0, touch=0:
+    R1: A 705.9 | 1673.0 (cpu0=4.1ms, cpuN=506.0ms [u=294.9, s=211.0]) -- B 740.4 | 1709.0 (cpu0=4.1ms, cpuN=516.8ms [u=301.3, s=215.5])
+    R2: A 697.1 | 1657.3 (cpu0=3.2ms, cpuN=500.4ms [u=291.2, s=209.2]) -- B 691.8 | 1657.3 (cpu0=3.2ms, cpuN=500.4ms [u=297.6, s=202.9])
+    R3: A 745.7 | 1739.4 (cpu0=3.2ms, cpuN=525.0ms [u=293.0, s=232.0]) -- B 713.3 | 1681.0 (cpu0=3.3ms, cpuN=507.6ms [u=307.3, s=200.3])
+  dirty=64, touch=4:
+    R1: A 739.5 | 1814.4 (cpu0=3.3ms, cpuN=547.6ms [u=358.9, s=188.7]) -- B 736.1 | 1804.3 (cpu0=3.3ms, cpuN=544.6ms [u=328.5, s=216.0])
+    R2: A 729.2 | 1796.8 (cpu0=3.4ms, cpuN=542.4ms [u=321.5, s=221.0]) -- B 731.0 | 1795.9 (cpu0=3.4ms, cpuN=542.2ms [u=326.0, s=216.2])
+    R3: A 730.1 | 1777.2 (cpu0=3.3ms, cpuN=536.5ms [u=329.9, s=206.6]) -- B 732.0 | 1793.3 (cpu0=3.8ms, cpuN=541.8ms [u=329.0, s=212.8])
+  dirty=1024, touch=16:
+    R1: A 781.2 | 2002.3 (cpu0=4.3ms, cpuN=604.9ms [u=376.0, s=229.0]) -- B 784.3 | 2005.2 (cpu0=4.2ms, cpuN=605.7ms [u=373.7, s=232.1])
+    R2: A 821.8 | 2109.6 (cpu0=4.1ms, cpuN=637.0ms [u=410.7, s=226.3]) -- B 789.6 | 2043.4 (cpu0=4.1ms, cpuN=617.1ms [u=395.1, s=222.0])
+    R3: A 823.1 | 2087.7 (cpu0=5.1ms, cpuN=631.4ms [u=406.1, s=225.3]) -- B 793.9 | 2009.9 (cpu0=4.6ms, cpuN=607.5ms [u=395.3, s=212.2])
+```
+
+</details>
+
+<details><summary>Raw interleaved A/B summary lines, 3 rounds (<code>7dd207b5</code> vs <code>bb672646</code>)</summary>
+
+```text
+=== ROUND 1 base ===
+new_address_space        | p50=    347.0 us | p10=    323.0 | p90=    376.8 | min=    286.0 | max=    415.4
+first run (to trap)      | p50=    149.1 us | p10=    136.5 | p90=    169.2 | min=    104.7 | max=    194.1
+destroy_address_space    | p50=    157.7 us | p10=     78.2 | p90=    200.0 | min=     63.9 | max=    263.1
+whole life cycle         | p50=    757.8 us | p10=    672.2 | p90=    816.5 | min=    575.9 | max=    942.9
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.5 | min=     55.6 | max=     62.4 | n=3
+rvisor-warden systrap      | median=    895.4 | min=    886.1 | max=    897.4 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.9 | min=     70.8 | max=     71.6 | n=3
+rvisor-warden systrap      | median=    931.1 | min=    930.1 | max=    932.2 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.4 | min=     85.4 | max=     86.4 | n=3
+rvisor-warden systrap      | median=   1012.4 | min=    995.4 | max=   1017.6 | n=3
+=== ROUND 1 keeper ===
+new_address_space        | p50=    390.8 us | p10=    324.4 | p90=    477.2 | min=    271.2 | max=    548.2
+first run (to trap)      | p50=     19.2 us | p10=     15.1 | p90=     26.0 | min=     13.2 | max=    113.9
+destroy_address_space    | p50=     11.0 us | p10=      9.6 | p90=     23.8 | min=      6.8 | max=     72.2
+whole life cycle         | p50=    550.0 us | p10=    462.8 | p90=    638.6 | min=    410.1 | max=    699.1
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.7 | min=     57.4 | max=     62.5 | n=3
+rvisor-warden systrap      | median=    694.9 | min=    694.8 | max=    695.8 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     69.7 | min=     69.5 | max=     70.6 | n=3
+rvisor-warden systrap      | median=    724.0 | min=    723.6 | max=    741.1 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.3 | min=     85.1 | max=     85.3 | n=3
+rvisor-warden systrap      | median=    768.5 | min=    765.9 | max=    793.7 | n=3
+=== ROUND 2 base ===
+new_address_space        | p50=    334.8 us | p10=    318.4 | p90=    371.3 | min=    304.5 | max=    402.5
+first run (to trap)      | p50=    149.2 us | p10=    135.5 | p90=    164.8 | min=    123.5 | max=    192.9
+destroy_address_space    | p50=    162.5 us | p10=     89.5 | p90=    194.4 | min=     62.5 | max=    214.9
+whole life cycle         | p50=    742.2 us | p10=    677.4 | p90=    790.5 | min=    637.0 | max=    844.4
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.8 | min=     62.1 | max=     63.1 | n=3
+rvisor-warden systrap      | median=    895.2 | min=    894.4 | max=    896.1 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.1 | min=     69.9 | max=     70.6 | n=3
+rvisor-warden systrap      | median=    929.7 | min=    925.6 | max=    930.3 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.0 | min=     81.2 | max=     85.5 | n=3
+rvisor-warden systrap      | median=    998.1 | min=    988.0 | max=   1067.7 | n=3
+=== ROUND 2 keeper ===
+new_address_space        | p50=    417.9 us | p10=    374.0 | p90=    496.8 | min=    308.2 | max=    600.5
+first run (to trap)      | p50=     22.4 us | p10=     19.3 | p90=     27.1 | min=     15.9 | max=    129.0
+destroy_address_space    | p50=     11.0 us | p10=      9.7 | p90=     24.0 | min=      7.8 | max=    106.5
+whole life cycle         | p50=    581.8 us | p10=    530.5 | p90=    659.0 | min=    454.7 | max=    783.2
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.3 | min=     58.7 | max=     62.4 | n=3
+rvisor-warden systrap      | median=    703.0 | min=    691.6 | max=    703.3 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.3 | min=     70.2 | max=     70.5 | n=3
+rvisor-warden systrap      | median=    737.4 | min=    733.6 | max=    741.7 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.8 | min=     85.1 | max=     86.0 | n=3
+rvisor-warden systrap      | median=    776.9 | min=    767.1 | max=    777.4 | n=3
+=== ROUND 3 base ===
+new_address_space        | p50=    335.5 us | p10=    322.2 | p90=    365.0 | min=    308.9 | max=    401.2
+first run (to trap)      | p50=    152.0 us | p10=    133.5 | p90=    172.1 | min=    128.5 | max=    203.7
+destroy_address_space    | p50=    158.7 us | p10=     71.1 | p90=    193.4 | min=     62.2 | max=    231.9
+whole life cycle         | p50=    747.2 us | p10=    668.9 | p90=    795.7 | min=    633.3 | max=    844.1
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.4 | min=     56.8 | max=     61.7 | n=3
+rvisor-warden systrap      | median=    914.1 | min=    897.3 | max=    920.6 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     71.0 | min=     70.5 | max=     71.8 | n=3
+rvisor-warden systrap      | median=    939.2 | min=    932.4 | max=    943.0 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.7 | min=     85.2 | max=     87.2 | n=3
+rvisor-warden systrap      | median=    997.1 | min=    993.8 | max=    998.6 | n=3
+=== ROUND 3 keeper ===
+new_address_space        | p50=    413.7 us | p10=    360.9 | p90=    497.6 | min=    329.4 | max=    610.5
+first run (to trap)      | p50=     22.8 us | p10=     18.3 | p90=     28.8 | min=     15.6 | max=     55.4
+destroy_address_space    | p50=     11.1 us | p10=      9.6 | p90=     23.8 | min=      7.5 | max=     86.1
+whole life cycle         | p50=    578.1 us | p10=    517.7 | p90=    661.5 | min=    487.8 | max=    782.5
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.1 | min=     42.0 | max=     64.2 | n=3
+rvisor-warden systrap      | median=    700.4 | min=    700.1 | max=    704.8 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.5 | min=     65.0 | max=     70.8 | n=3
+rvisor-warden systrap      | median=    728.8 | min=    726.6 | max=    740.6 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     84.7 | min=     84.7 | max=     85.6 | n=3
+rvisor-warden systrap      | median=    763.8 | min=    762.1 | max=    767.9 | n=3
+```
+
+</details>
+
+---
+
 ## arm64 `SeccompTrapPlatform::run` hot-path cut (`trap_cost`, `systrap_smp`)
 
 Why: native Neoverse-V1 `trap_split` (`7847a909`) showed `436.2 ns` (`17.4 %` of `F1`) in `Platform::run` bookkeeping (`F1 - K4 - H1`). Disassembly of `SeccompTrapPlatform::run_in_slot` at `6ff75263` revealed: (1) an unconditional 528-byte `FpState` `memcpy@plt` + two `vcpu_state.inner` locks on every `run()`, bloating `run_in_slot`'s stack frame to 1,808 bytes (`sub sp, sp, #0x710`); (2) 5 `kick_mu` locks and 2 `notif_mu` locks per `run()`; (3) double/triple 288-byte `Regs` `memcpy@plt` stack bounces in `write_resume_cmd` and `read_exit_state`; and (4) global `RwLock<HashMap>` (SipHash) contention on `spaces` and `vcpus` across concurrent vCPUs.

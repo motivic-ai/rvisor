@@ -20,8 +20,8 @@ use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, CrashInjector, CrashPoint, ExtentPayloadDescriptor,
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, HANDOVER_MAGIC,
     HANDOVER_PROTOCOL_VERSION, HandoverEnvelope, HandoverError, HandoverMessage, HandoverMetadata,
-    HandoverPhase, HandoverStateMachine, InMemoryFd, InMemoryHandoverTransport, LeaseFence,
-    MAX_HANDOVER_ENVELOPE_BYTES, MigrationRowView, MultiHopSchemaStep, SchemaRegistry,
+    HandoverPhase, HandoverStateMachine, HandoverTransport, InMemoryFd, InMemoryHandoverTransport,
+    LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MigrationRowView, MultiHopSchemaStep, SchemaRegistry,
     SnapshotTableTarget, TableImageDescriptor, TableTarget, load_handover_tables,
     run_blue_handover, run_green_handover, table_schema_digest,
 };
@@ -204,6 +204,7 @@ fn u1_envelope_roundtrip_and_strict_bounds_validation() {
             handover_id: 777,
             placement_epoch: PlacementEpoch(5),
         },
+        HandoverMessage::CommitReceived { handover_id: 777 },
         HandoverMessage::CommitAck { handover_id: 777 },
         HandoverMessage::Abort {
             handover_id: 777,
@@ -601,6 +602,178 @@ fn u3_happy_path_and_all_11_crash_points_zero_split_brain() {
             assert!(!resumed.load(Ordering::SeqCst));
         }
     }
+}
+
+#[test]
+fn u3_green_after_ready_before_commit_stress_zero_orphan_zero_split_brain() {
+    // Regression stress test for #780: repeatedly hammer the commit-boundary crash
+    // points across varied scheduling interleavings so Blue's `send(Commit)` races
+    // both before and after Green's crash/close at `GreenAfterReadyBeforeCommit`.
+    for iter in 0..64u64 {
+        for &point in &[
+            CrashPoint::GreenAfterReadyBeforeCommit,
+            CrashPoint::GreenAfterCommitBeforeAck,
+            CrashPoint::BlueAfterCommitBeforeExit,
+        ] {
+            let (mut blue_tx, mut green_tx) = InMemoryHandoverTransport::pair();
+            let thaw_calls = Arc::new(AtomicUsize::new(0));
+            let exit_calls = Arc::new(AtomicUsize::new(0));
+            let staged = Arc::new(AtomicBool::new(false));
+            let resumed = Arc::new(AtomicBool::new(false));
+            let aborted = Arc::new(AtomicBool::new(false));
+
+            let shared_injector = CrashInjector::at(point);
+            let green_inj = shared_injector.clone();
+            let g_staged = Arc::clone(&staged);
+            let g_resumed = Arc::clone(&resumed);
+            let g_aborted = Arc::clone(&aborted);
+            let hold_green_tx_after_return = iter % 2 == 1;
+
+            let green_handle = thread::spawn(move || {
+                if iter % 3 == 0 {
+                    thread::yield_now();
+                }
+                let mut fence = LeaseFence::new(PlacementEpoch(30));
+                let mut cb = SimpleGreen {
+                    staged: g_staged,
+                    resumed: g_resumed,
+                    aborted: g_aborted,
+                };
+                let out = run_green_handover(&mut green_tx, 11, &mut fence, &green_inj, &mut cb);
+                if hold_green_tx_after_return {
+                    // Deliberately delay dropping `green_tx` so Blue must observe EOF via
+                    // `transport.close()` / `CommitReceived` rather than relying on drop timing.
+                    thread::yield_now();
+                }
+                drop(green_tx);
+                out
+            });
+
+            if iter % 3 == 1 {
+                thread::yield_now();
+            }
+            let mut blue_fence = LeaseFence::new(PlacementEpoch(30));
+            let mut blue_cb = SimpleBlue {
+                handover_id: 30_000 + iter * 4 + point as u64,
+                epoch: 30,
+                thaw_calls: Arc::clone(&thaw_calls),
+                exit_calls: Arc::clone(&exit_calls),
+            };
+            let blue_out = run_blue_handover(
+                &mut blue_tx,
+                &mut blue_fence,
+                &shared_injector,
+                &mut blue_cb,
+            );
+            drop(blue_tx);
+            let green_out = green_handle.join().expect("green thread");
+
+            assert_eq!(shared_injector.triggered(), vec![point]);
+            assert!(
+                blue_out.guest_owned_by_blue ^ green_out.guest_owned_by_green,
+                "iter={iter} SPLIT-BRAIN OR ORPHAN at {point:?}: blue_owns={}, green_owns={}",
+                blue_out.guest_owned_by_blue,
+                green_out.guest_owned_by_green
+            );
+            if point.is_post_commit() {
+                assert!(!blue_out.guest_owned_by_blue && blue_out.commit_sent);
+                assert_eq!(thaw_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
+                assert!(green_out.guest_owned_by_green && green_out.resumed);
+                assert!(resumed.load(Ordering::SeqCst));
+            } else {
+                assert!(blue_out.guest_owned_by_blue && !blue_out.commit_sent);
+                assert!(blue_out.rolled_back);
+                assert_eq!(thaw_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+                assert!(!green_out.guest_owned_by_green && !green_out.resumed);
+                assert!(!resumed.load(Ordering::SeqCst));
+            }
+        }
+    }
+}
+
+#[test]
+fn u3_green_commit_received_send_failure_aborts_green_and_rolls_back_blue() {
+    struct FailOnCommitReceived {
+        inner: InMemoryHandoverTransport,
+    }
+
+    impl HandoverTransport for FailOnCommitReceived {
+        type Fd = InMemoryFd;
+
+        fn send_frame(&mut self, payload: &[u8], fds: &[Self::Fd]) -> Result<(), HandoverError> {
+            if matches!(
+                HandoverMessage::decode(payload),
+                Ok(HandoverMessage::CommitReceived { .. })
+            ) {
+                return Err(HandoverError::Transport(
+                    "injected CommitReceived send failure".into(),
+                ));
+            }
+            self.inner.send_frame(payload, fds)
+        }
+
+        fn recv_frame(&mut self) -> Result<(Vec<u8>, Vec<Self::Fd>), HandoverError> {
+            self.inner.recv_frame()
+        }
+
+        fn close(&mut self) {
+            self.inner.close();
+        }
+    }
+
+    let (mut blue_tx, green_inner) = InMemoryHandoverTransport::pair();
+    let mut green_tx = FailOnCommitReceived { inner: green_inner };
+
+    let thaw_calls = Arc::new(AtomicUsize::new(0));
+    let exit_calls = Arc::new(AtomicUsize::new(0));
+    let staged = Arc::new(AtomicBool::new(false));
+    let resumed = Arc::new(AtomicBool::new(false));
+    let aborted = Arc::new(AtomicBool::new(false));
+
+    let g_staged = Arc::clone(&staged);
+    let g_resumed = Arc::clone(&resumed);
+    let g_aborted = Arc::clone(&aborted);
+    let green_handle = thread::spawn(move || {
+        let mut fence = LeaseFence::new(PlacementEpoch(40));
+        let inj = CrashInjector::none();
+        let mut cb = SimpleGreen {
+            staged: g_staged,
+            resumed: g_resumed,
+            aborted: g_aborted,
+        };
+        let out = run_green_handover(&mut green_tx, 11, &mut fence, &inj, &mut cb);
+        (out, fence.min_placement_epoch())
+    });
+
+    let mut blue_fence = LeaseFence::new(PlacementEpoch(40));
+    let mut blue_cb = SimpleBlue {
+        handover_id: 40_001,
+        epoch: 40,
+        thaw_calls: Arc::clone(&thaw_calls),
+        exit_calls: Arc::clone(&exit_calls),
+    };
+    let blue_out = run_blue_handover(
+        &mut blue_tx,
+        &mut blue_fence,
+        &CrashInjector::none(),
+        &mut blue_cb,
+    );
+    let (green_out, green_min_epoch) = green_handle.join().expect("green thread");
+
+    assert!(blue_out.guest_owned_by_blue ^ green_out.guest_owned_by_green);
+    assert!(blue_out.guest_owned_by_blue && blue_out.rolled_back && !blue_out.commit_sent);
+    assert_eq!(thaw_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(blue_fence.min_placement_epoch(), PlacementEpoch(40));
+
+    assert!(!green_out.guest_owned_by_green && !green_out.resumed);
+    assert_eq!(green_out.final_phase, HandoverPhase::RolledBack);
+    assert!(staged.load(Ordering::SeqCst));
+    assert!(!resumed.load(Ordering::SeqCst));
+    assert!(aborted.load(Ordering::SeqCst));
+    assert_eq!(green_min_epoch, PlacementEpoch(40));
 }
 
 // ===========================================================================
