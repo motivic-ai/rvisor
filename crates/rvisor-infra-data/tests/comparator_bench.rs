@@ -34,7 +34,7 @@ use rvisor_infra_data::proto::{
 use rvisor_infra_data::{
     BoundAddress, CommitStats, Consistency, CreateOrOpenReq, DataClient, DataServer, DataService,
     DataServiceConfig, DurabilityMode, FLAG_DURABLE, ListenEndpoint, LocalWalDataLog, LockMode,
-    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, StatusCode, SystemClock, WalCommitter,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, StatusCode, SystemClock,
 };
 
 use nats::{NatsClient, NatsFrame};
@@ -152,8 +152,6 @@ enum RvisorMode {
     Memory,
     Buffered,
     Fdatasync,
-    /// `fdatasync` with the group committer named in `RVISOR_DATA_WAL_COMMIT`.
-    FdatasyncWith(WalCommitter),
 }
 
 impl RvisorMode {
@@ -161,7 +159,7 @@ impl RvisorMode {
         match self {
             Self::Memory => "memory",
             Self::Buffered => "buffered",
-            Self::Fdatasync | Self::FdatasyncWith(_) => "fdatasync",
+            Self::Fdatasync => "fdatasync",
         }
     }
 }
@@ -194,10 +192,6 @@ impl RvisorServerGuard {
             fs::create_dir_all(&state_dir).expect("create rvisor state dir");
             cmd.args(["--state-dir", state_dir.to_str().expect("utf8 state dir")]);
         }
-        match mode {
-            RvisorMode::FdatasyncWith(c) => cmd.env("RVISOR_DATA_WAL_COMMIT", c.name()),
-            _ => cmd.env_remove("RVISOR_DATA_WAL_COMMIT"),
-        };
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
         let mut child = ChildGuard::new(cmd.spawn().expect("spawn rvisor"));
@@ -3129,8 +3123,8 @@ fn bench_5_valkey_row(
     }
 }
 
-/// Every durable write row, with each WAL group committer (`RVISOR_DATA_WAL_COMMIT`) in its
-/// own server process, against Valkey `appendfsync=always`.
+/// Every durable write row: `rvisor WAL buffered` and `rvisor fsync` (group commit) in separate
+/// server processes against Valkey `appendfsync=always`.
 #[test]
 #[ignore = "benchmark: requires valkey-server"]
 fn bench_5_durable_writes() {
@@ -3140,16 +3134,16 @@ fn bench_5_durable_writes() {
         );
         return;
     };
-    let mut rvisor = vec![(
-        "rvisor WAL buffered".to_string(),
-        RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
-    )];
-    for c in WalCommitter::ALL {
-        rvisor.push((
-            format!("rvisor fsync {}", c.name()),
-            RvisorServerGuard::spawn(&format!("c5-{}", c.name()), RvisorMode::FdatasyncWith(c)),
-        ));
-    }
+    let rvisor = [
+        (
+            "rvisor WAL buffered",
+            RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
+        ),
+        (
+            "rvisor fsync",
+            RvisorServerGuard::spawn("c5-fsync", RvisorMode::Fdatasync),
+        ),
+    ];
     let vk = ValkeyServerGuard::spawn(&valkey_bin, "c5-aof", ValkeyMode::AofAlways);
     let ids: Vec<(u64, u64)> = rvisor
         .iter()
@@ -3161,7 +3155,7 @@ fn bench_5_durable_writes() {
     let mut row_index = 0;
 
     println!(
-        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ==="
+        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync vs Valkey appendfsync=always ==="
     );
     println!(
         "(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL={trial})"
@@ -3177,7 +3171,7 @@ fn bench_5_durable_writes() {
                         let tag = format!("c5-{i}-{conns}c");
                         let (name, unit, res, lat) =
                             bench_5_rvisor_row(row, conns, srv.addr(), ids[i], &tag);
-                        (name, unit, res, lat, label.as_str())
+                        (name, unit, res, lat, *label)
                     }
                     None => {
                         let (name, unit, res, lat) = bench_5_valkey_row(row, conns, vk.addr());
@@ -3190,9 +3184,9 @@ fn bench_5_durable_writes() {
     }
 }
 
-/// Group-commit counters per committer and bench 5 row. Each committer runs in an in-process
-/// server (client and server threads share the process, unlike `bench_5_durable_writes`), so
-/// read the throughput columns there and the counters here. Counts include each row's warm-up.
+/// Group-commit counters per bench 5 row. Runs in an in-process server (client and server threads
+/// share the process, unlike `bench_5_durable_writes`), so read the throughput columns there and
+/// the counters here. Counts include each row's warm-up.
 #[test]
 #[ignore = "benchmark: group-commit counters"]
 fn bench_5_commit_counters() {
@@ -3200,46 +3194,31 @@ fn bench_5_commit_counters() {
         .ok()
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
-    let servers: Vec<_> = WalCommitter::ALL
-        .into_iter()
-        .map(|c| {
-            let tmp = TempDirGuard::new(&format!("c5-counters-{}", c.name()));
-            let log = Arc::new(
-                LocalWalDataLog::open_with_committer(
-                    tmp.path(),
-                    DurabilityMode::WalFdatasyncGroupCommit,
-                    c,
-                )
-                .expect("open WAL"),
-            );
-            log.set_bench_sync_delay(Duration::from_micros(extra_sync_us));
-            let svc = Arc::new(
-                DataService::open(
-                    DataServiceConfig::default(),
-                    log.clone(),
-                    Arc::new(MemoryStore::new()),
-                    Arc::new(SystemClock::new()),
-                )
-                .expect("open service"),
-            );
-            let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
-                .expect("bind server")
-                .spawn();
-            let BoundAddress::Tcp(addr) = handle.bound_addr() else {
-                unreachable!("bound a TCP listener")
-            };
-            let addr = *addr;
-            let ids = create_bench_5_objects(addr);
-            (c, log, handle, addr, ids, tmp)
-        })
-        .collect();
-    let trial = bench_5_trial();
-    let mut row_index = 0;
-    println!(
-        "\n=== [5] Group-commit counters per committer (in-process servers, RVISOR_BENCH_SYNC_DELAY_US={extra_sync_us} after each fdatasync) ==="
+    let tmp = TempDirGuard::new("c5-counters");
+    let log = Arc::new(
+        LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit)
+            .expect("open WAL"),
     );
+    log.set_bench_sync_delay(Duration::from_micros(extra_sync_us));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log.clone(),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open service"),
+    );
+    let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .expect("bind server")
+        .spawn();
+    let BoundAddress::Tcp(addr) = handle.bound_addr() else {
+        unreachable!("bound a TCP listener")
+    };
+    let addr = *addr;
+    let ids = create_bench_5_objects(addr);
     println!(
-        "(row r of trial k runs committers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL={trial})"
+        "\n=== [5] Group-commit counters (in-process server, RVISOR_BENCH_SYNC_DELAY_US={extra_sync_us} after each fdatasync) ==="
     );
     println!(
         "(syncs per second of the whole row, warm-up included; per sync: records, writers, write+fdatasync us; coalesce: share of syncs that waited, mean wait; gap: share of syncs that found records queued at the previous completion, mean time to start; wake: mean time from a sync's completion to each waiter it covered running)"
@@ -3247,21 +3226,18 @@ fn bench_5_commit_counters() {
     for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
         for row in 0..BENCH_5_ROWS {
-            let order = bench_5_order(servers.len(), trial, row_index);
-            row_index += 1;
-            for i in order {
-                let (c, log, _, addr, ids, _) = &servers[i];
-                let before = log.commit_stats().expect("group commit");
-                let t0 = Instant::now();
-                let tag = format!("c5-{conns}c-{row}");
-                let (name, unit, res, lat) = bench_5_rvisor_row(row, conns, *addr, *ids, &tag);
-                let secs = t0.elapsed().as_secs_f64();
-                let st = log.commit_stats().expect("group commit");
-                print_kv_row(&format!("{name}  {}", c.name()), unit, res, lat);
-                print_commit_counters(&before, &st, secs);
-            }
+            let before = log.commit_stats().expect("group commit");
+            let t0 = Instant::now();
+            let tag = format!("c5-{conns}c-{row}");
+            let (name, unit, res, lat) = bench_5_rvisor_row(row, conns, addr, ids, &tag);
+            let secs = t0.elapsed().as_secs_f64();
+            let st = log.commit_stats().expect("group commit");
+            print_kv_row(&format!("{name}  fsync"), unit, res, lat);
+            print_commit_counters(&before, &st, secs);
         }
     }
+    drop(handle);
+    drop(tmp);
 }
 
 fn print_commit_counters(before: &CommitStats, after: &CommitStats, secs: f64) {
