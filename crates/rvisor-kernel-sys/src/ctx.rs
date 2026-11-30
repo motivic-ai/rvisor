@@ -628,6 +628,20 @@ impl SyscallCtx<'_> {
             .map_err(MmError::to_errno)
     }
 
+    /// Copy up to `dst.len()` bytes from guest virtual memory into `dst`, returning the
+    /// number of bytes copied before a fault (`Ok(n)` with `n > 0` on a partial copy
+    /// before `Fault`/`BusError`, or `Err(errno)` if 0 bytes could be copied).
+    #[inline]
+    pub fn copy_in_partial(&self, guest_addr: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        match self.mm.copy_in(self.address_space, guest_addr, dst) {
+            Ok(()) => Ok(dst.len()),
+            Err(MmError::Fault { copied, .. } | MmError::BusError { copied, .. }) if copied > 0 => {
+                Ok(copied)
+            }
+            Err(err) => Err(err.to_errno()),
+        }
+    }
+
     /// Copy bytes from `src` into guest virtual memory (marking R2 dirty pages),
     /// mapping `MmError` to [`Errno`].
     #[inline]
