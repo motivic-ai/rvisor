@@ -261,6 +261,13 @@ pub struct NlAddrChange {
     pub prefix_route: Option<(RouteEntry, bool)>,
 }
 
+/// Per-interface cap on guest-added `NETLINK_ROUTE` addresses (`RTM_NEWADDR`).
+pub const MAX_NL_ADDRS_PER_IFACE: usize = 256;
+/// Per-sandbox cap on `NETLINK_ROUTE` routing table entries (`RTM_NEWROUTE` / implied prefix routes).
+pub const MAX_NL_ROUTES: usize = 4096;
+/// Per-sandbox cap on `NETLINK_ROUTE` FIB policy rules (`RTM_NEWRULE`).
+pub const MAX_NL_RULES: usize = 256;
+
 /// Interior-mutable `NETLINK_ROUTE` state overlay so `&InterfaceTable` callers can perform
 /// link/address/route/rule mutations without altering the fast-path `&[Interface]`/`&[RouteEntry]` API.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -308,11 +315,43 @@ impl fmt::Debug for InterfaceTable {
 
 impl PartialEq for InterfaceTable {
     fn eq(&self, other: &Self) -> bool {
-        self.identity == other.identity
-            && self.interfaces == other.interfaces
-            && self.routes == other.routes
-            && self.next_ifindex == other.next_ifindex
-            && self.generation == other.generation
+        if core::ptr::eq(self, other) {
+            return true;
+        }
+        if self.identity != other.identity
+            || self.next_ifindex != other.next_ifindex
+            || self.generation != other.generation
+        {
+            return false;
+        }
+        // Acquire both `rt_state` read guards in canonical address order to avoid AB-BA deadlock.
+        let (a_guard, b_guard) = if (self as *const Self as usize) < (other as *const Self as usize)
+        {
+            let a = self.rt_state.read().unwrap();
+            let b = other.rt_state.read().unwrap();
+            (a, b)
+        } else {
+            let b = other.rt_state.read().unwrap();
+            let a = self.rt_state.read().unwrap();
+            (a, b)
+        };
+        let (a_ifaces, a_routes) = match a_guard.as_ref() {
+            Some(st) => (&st.interfaces, &st.routes),
+            None => (&self.interfaces, &self.routes),
+        };
+        let (b_ifaces, b_routes) = match b_guard.as_ref() {
+            Some(st) => (&st.interfaces, &st.routes),
+            None => (&other.interfaces, &other.routes),
+        };
+        if a_ifaces != b_ifaces || a_routes != b_routes {
+            return false;
+        }
+        match (a_guard.as_ref(), b_guard.as_ref()) {
+            (Some(a), Some(b)) => a.rules == b.rules,
+            (Some(a), None) => a.rules == default_fib_rules(),
+            (None, Some(b)) => default_fib_rules() == b.rules,
+            (None, None) => true,
+        }
     }
 }
 
@@ -531,8 +570,29 @@ impl InterfaceTable {
         self.interfaces.iter().find(|iface| iface.name == name)
     }
 
-    fn clear_rt_state(&mut self) {
-        *self.rt_state.get_mut().unwrap() = None;
+    /// Materialize any `NETLINK_ROUTE` overlay into `self.interfaces` / `self.routes` before
+    /// running an `&mut self` mutation, preserving any non-default FIB rules afterward.
+    fn with_materialized_mut<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved_rules = if let Some(st) = self.rt_state.get_mut().unwrap().take() {
+            self.interfaces = st.interfaces;
+            self.routes = st.routes;
+            if st.rules != default_fib_rules() {
+                Some(st.rules)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let out = f(self);
+        if let Some(rules) = saved_rules {
+            *self.rt_state.get_mut().unwrap() = Some(RtNetlinkState {
+                interfaces: self.interfaces.clone(),
+                routes: self.routes.clone(),
+                rules,
+            });
+        }
+        out
     }
 
     /// Add a new interface and return its assigned interface index.
@@ -546,73 +606,77 @@ impl InterfaceTable {
         broadcast: [u8; 6],
     ) -> Result<u32, Errno> {
         let name = name.into();
-        if name.is_empty() || name.len() > MAX_IFNAME_LEN || name.contains('\0') {
-            return Err(Errno::EINVAL);
-        }
-        if self.get_by_name(&name).is_some() {
-            return Err(Errno::EEXIST);
-        }
-        let index = self.next_ifindex;
-        self.next_ifindex = self.next_ifindex.checked_add(1).ok_or(Errno::ENOSPC)?;
-        self.interfaces.push(Interface {
-            index,
-            name,
-            mtu,
-            flags,
-            arp_type,
-            mac,
-            broadcast,
-            operstate: if (flags & IFF_UP) != 0 {
-                IF_OPER_UP
-            } else {
-                IF_OPER_DOWN
-            },
-            txqlen: DEFAULT_TXQLEN,
-            addrs: Vec::new(),
-        });
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(index)
+        self.with_materialized_mut(|this| {
+            if name.is_empty() || name.len() > MAX_IFNAME_LEN || name.contains('\0') {
+                return Err(Errno::EINVAL);
+            }
+            if this.get_by_name(&name).is_some() {
+                return Err(Errno::EEXIST);
+            }
+            let index = this.next_ifindex;
+            this.next_ifindex = this.next_ifindex.checked_add(1).ok_or(Errno::ENOSPC)?;
+            this.interfaces.push(Interface {
+                index,
+                name,
+                mtu,
+                flags,
+                arp_type,
+                mac,
+                broadcast,
+                operstate: if (flags & IFF_UP) != 0 {
+                    IF_OPER_UP
+                } else {
+                    IF_OPER_DOWN
+                },
+                txqlen: DEFAULT_TXQLEN,
+                addrs: Vec::new(),
+            });
+            this.generation += 1;
+            Ok(index)
+        })
     }
 
     /// Remove an interface and any routes pointing to it.
     pub fn remove_interface(&mut self, index: u32) -> Result<Interface, Errno> {
-        let pos = self
-            .interfaces
-            .iter()
-            .position(|iface| iface.index == index)
-            .ok_or(Errno::ENODEV)?;
-        let removed = self.interfaces.remove(pos);
-        self.routes.retain(|r| r.oif != index);
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(removed)
+        self.with_materialized_mut(|this| {
+            let pos = this
+                .interfaces
+                .iter()
+                .position(|iface| iface.index == index)
+                .ok_or(Errno::ENODEV)?;
+            let removed = this.interfaces.remove(pos);
+            this.routes.retain(|r| r.oif != index);
+            this.generation += 1;
+            Ok(removed)
+        })
     }
 
     pub fn set_mtu(&mut self, index: u32, mtu: u32) -> Result<(), Errno> {
         if mtu < 68 {
             return Err(Errno::EINVAL);
         }
-        let iface = self.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
-        iface.mtu = mtu;
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(())
+        self.with_materialized_mut(|this| {
+            let iface = this.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
+            iface.mtu = mtu;
+            this.generation += 1;
+            Ok(())
+        })
     }
 
     pub fn set_flags(&mut self, index: u32, flags: u32) -> Result<(), Errno> {
-        let iface = self.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
-        iface.flags = flags;
-        if (flags & IFF_LOOPBACK) == 0 {
-            iface.operstate = if (flags & IFF_UP) != 0 {
-                IF_OPER_UP
-            } else {
-                IF_OPER_DOWN
-            };
-        }
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(())
+        self.with_materialized_mut(|this| {
+            let iface = this.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
+            iface.flags = flags;
+            if (flags & IFF_LOOPBACK) == 0 {
+                iface.operstate = if (flags & IFF_UP) != 0 {
+                    IF_OPER_UP
+                } else {
+                    IF_OPER_DOWN
+                };
+            }
+            this.generation += 1;
+            Ok(())
+        })
     }
 
     pub fn add_addr(&mut self, index: u32, addr: InterfaceAddr) -> Result<(), Errno> {
@@ -623,31 +687,33 @@ impl InterfaceTable {
         if addr.prefix_len > max_prefix {
             return Err(Errno::EINVAL);
         }
-        let iface = self.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
-        if iface
-            .addrs
-            .iter()
-            .any(|a| a.addr == addr.addr && a.prefix_len == addr.prefix_len)
-        {
-            return Err(Errno::EEXIST);
-        }
-        iface.addrs.push(addr);
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(())
+        self.with_materialized_mut(|this| {
+            let iface = this.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
+            if iface
+                .addrs
+                .iter()
+                .any(|a| a.addr == addr.addr && a.prefix_len == addr.prefix_len)
+            {
+                return Err(Errno::EEXIST);
+            }
+            iface.addrs.push(addr);
+            this.generation += 1;
+            Ok(())
+        })
     }
 
     pub fn remove_addr(&mut self, index: u32, addr: IpAddr, prefix_len: u8) -> Result<(), Errno> {
-        let iface = self.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
-        let pos = iface
-            .addrs
-            .iter()
-            .position(|a| a.addr == addr && a.prefix_len == prefix_len)
-            .ok_or(Errno::ENOENT)?;
-        iface.addrs.remove(pos);
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(())
+        self.with_materialized_mut(|this| {
+            let iface = this.get_by_index_mut(index).ok_or(Errno::ENODEV)?;
+            let pos = iface
+                .addrs
+                .iter()
+                .position(|a| a.addr == addr && a.prefix_len == prefix_len)
+                .ok_or(Errno::ENOENT)?;
+            iface.addrs.remove(pos);
+            this.generation += 1;
+            Ok(())
+        })
     }
 
     /// Iterate `(ifindex, &InterfaceAddr)` filtered by `family` (`AF_UNSPEC` matches all).
@@ -690,30 +756,31 @@ impl InterfaceTable {
     }
 
     pub fn add_route(&mut self, route: RouteEntry) -> Result<(), Errno> {
-        if self.get_by_index(route.oif).is_none() {
-            return Err(Errno::ENODEV);
-        }
-        let max_len = match route.family as u16 {
-            AF_INET => 32,
-            AF_INET6 => 128,
-            _ => return Err(Errno::EINVAL),
-        };
-        if route.dst_len > max_len {
-            return Err(Errno::EINVAL);
-        }
-        if self.routes.iter().any(|r| {
-            r.family == route.family
-                && r.dst == route.dst
-                && r.dst_len == route.dst_len
-                && r.table == route.table
-                && r.priority == route.priority
-        }) {
-            return Err(Errno::EEXIST);
-        }
-        self.routes.push(route);
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(())
+        self.with_materialized_mut(|this| {
+            if this.get_by_index(route.oif).is_none() {
+                return Err(Errno::ENODEV);
+            }
+            let max_len = match route.family as u16 {
+                AF_INET => 32,
+                AF_INET6 => 128,
+                _ => return Err(Errno::EINVAL),
+            };
+            if route.dst_len > max_len {
+                return Err(Errno::EINVAL);
+            }
+            if this.routes.iter().any(|r| {
+                r.family == route.family
+                    && r.dst == route.dst
+                    && r.dst_len == route.dst_len
+                    && r.table == route.table
+                    && r.priority == route.priority
+            }) {
+                return Err(Errno::EEXIST);
+            }
+            this.routes.push(route);
+            this.generation += 1;
+            Ok(())
+        })
     }
 
     pub fn remove_route(
@@ -723,27 +790,29 @@ impl InterfaceTable {
         dst_len: u8,
         table: u32,
     ) -> Result<(), Errno> {
-        let pos = self
-            .routes
-            .iter()
-            .position(|r| {
-                r.family == family && r.dst == dst && r.dst_len == dst_len && r.table == table
-            })
-            .ok_or(Errno::ESRCH)?;
-        self.routes.remove(pos);
-        self.generation += 1;
-        self.clear_rt_state();
-        Ok(())
+        self.with_materialized_mut(|this| {
+            let pos = this
+                .routes
+                .iter()
+                .position(|r| {
+                    r.family == family && r.dst == dst && r.dst_len == dst_len && r.table == table
+                })
+                .ok_or(Errno::ESRCH)?;
+            this.routes.remove(pos);
+            this.generation += 1;
+            Ok(())
+        })
     }
 
     /// Remove every route in `table` that leaves through interface `oif`.
     pub fn remove_routes_via(&mut self, oif: u32, table: u32) {
-        let before = self.routes.len();
-        self.routes.retain(|r| !(r.oif == oif && r.table == table));
-        if self.routes.len() != before {
-            self.generation += 1;
-            self.clear_rt_state();
-        }
+        self.with_materialized_mut(|this| {
+            let before = this.routes.len();
+            this.routes.retain(|r| !(r.oif == oif && r.table == table));
+            if this.routes.len() != before {
+                this.generation += 1;
+            }
+        });
     }
 
     /// Longest-prefix match route lookup (prefers `RT_TABLE_LOCAL` over `RT_TABLE_MAIN`,
@@ -765,40 +834,46 @@ impl InterfaceTable {
     /// Renumber `eth0` and routing table entries for a cloned sandbox.
     ///
     /// Updates `eth0`'s sandbox IPv6 address and MAC address to match `new_sandbox_id`,
-    /// rewrites IPv6 routes referencing the old sandbox IPv6 address, preserves loopback
-    /// and the fixed local IPv4 address, and bumps the sandbox epoch.
+    /// rewrites IPv6 routes referencing the old sandbox IPv6 address, preserves loopback,
+    /// fixed local IPv4, and any netlink-configured addresses/routes/rules, and bumps the
+    /// sandbox epoch.
     pub fn renumber_for_clone(&mut self, new_sandbox_id: SandboxId) {
-        let old_ipv6 = self.identity.ipv6_addr;
-        self.identity.renumber_for_clone(new_sandbox_id);
-        let new_ipv6 = self.identity.ipv6_addr;
-        let new_mac = self.identity.mac;
+        self.with_materialized_mut(|this| {
+            let old_ipv6 = this.identity.ipv6_addr;
+            this.identity.renumber_for_clone(new_sandbox_id);
+            let new_ipv6 = this.identity.ipv6_addr;
+            let new_mac = this.identity.mac;
 
-        if let Some(eth0) = self.get_by_index_mut(ETH0_IFINDEX) {
-            eth0.mac = new_mac;
-            for addr in &mut eth0.addrs {
-                if addr.addr == IpAddr::V6(old_ipv6) {
-                    addr.addr = IpAddr::V6(new_ipv6);
+            if let Some(eth0) = this.get_by_index_mut(ETH0_IFINDEX) {
+                eth0.mac = new_mac;
+                for addr in &mut eth0.addrs {
+                    if addr.addr == IpAddr::V6(old_ipv6) {
+                        addr.addr = IpAddr::V6(new_ipv6);
+                    }
+                    if addr.local == Some(IpAddr::V6(old_ipv6)) {
+                        addr.local = Some(IpAddr::V6(new_ipv6));
+                    }
                 }
-                if addr.local == Some(IpAddr::V6(old_ipv6)) {
-                    addr.local = Some(IpAddr::V6(new_ipv6));
+            }
+
+            for route in &mut this.routes {
+                if route.prefsrc == Some(IpAddr::V6(old_ipv6)) {
+                    route.prefsrc = Some(IpAddr::V6(new_ipv6));
+                }
+                if route.dst == Some(IpAddr::V6(old_ipv6)) {
+                    route.dst = Some(IpAddr::V6(new_ipv6));
                 }
             }
-        }
 
-        for route in &mut self.routes {
-            if route.prefsrc == Some(IpAddr::V6(old_ipv6)) {
-                route.prefsrc = Some(IpAddr::V6(new_ipv6));
-            }
-            if route.dst == Some(IpAddr::V6(old_ipv6)) {
-                route.dst = Some(IpAddr::V6(new_ipv6));
-            }
-        }
-
-        self.generation += 1;
-        self.clear_rt_state();
+            this.generation += 1;
+        });
     }
 
     /// Capture a plain-data snapshot of the interface and routing table.
+    ///
+    /// Netlink-mutated interfaces, addresses, and routes are included in the snapshot;
+    /// custom FIB policy rules (`RTM_NEWRULE`) are transient and reset to the default
+    /// rule set on restore.
     pub fn snapshot(&self) -> InterfaceTableSnapshot {
         let guard = self.rt_state.read().unwrap();
         let (interfaces, routes) = match guard.as_ref() {
@@ -1082,49 +1157,61 @@ impl InterfaceTable {
             return Err(Errno::EEXIST);
         }
 
-        iface.addrs.push(addr.clone());
+        if iface.addrs.len() >= MAX_NL_ADDRS_PER_IFACE {
+            return Err(Errno::ENOSPC);
+        }
 
-        // Install implied kernel prefix route if prefix_len > 0 and not already present on this link.
-        let mut prefix_route = None;
-        if addr.prefix_len > 0 {
-            let family = addr.family();
+        // Check implied kernel prefix route capacity atomically before mutating `iface.addrs`.
+        let family = addr.family();
+        let needs_prefix_route = if addr.prefix_len > 0 {
             let prefix = mask_ip_prefix(addr.addr, addr.prefix_len);
-            let exists_on_link = st.routes.iter().any(|r| {
+            !st.routes.iter().any(|r| {
                 r.family == family
                     && r.dst == Some(prefix)
                     && r.dst_len == addr.prefix_len
                     && r.oif == ifindex
                     && r.table == RT_TABLE_MAIN
+            })
+        } else {
+            false
+        };
+        if needs_prefix_route && st.routes.len() >= MAX_NL_ROUTES {
+            return Err(Errno::ENOSPC);
+        }
+
+        iface.addrs.push(addr.clone());
+
+        // Install implied kernel prefix route if prefix_len > 0 and not already present on this link.
+        let mut prefix_route = None;
+        if needs_prefix_route {
+            let prefix = mask_ip_prefix(addr.addr, addr.prefix_len);
+            let had_other = st.routes.iter().any(|r| {
+                r.family == family
+                    && r.dst == Some(prefix)
+                    && r.dst_len == addr.prefix_len
+                    && r.table == RT_TABLE_MAIN
             });
-            if !exists_on_link {
-                let had_other = st.routes.iter().any(|r| {
-                    r.family == family
-                        && r.dst == Some(prefix)
-                        && r.dst_len == addr.prefix_len
-                        && r.table == RT_TABLE_MAIN
-                });
-                let is_v4 = matches!(addr.addr, IpAddr::V4(_));
-                let route = RouteEntry {
-                    family,
-                    dst: Some(prefix),
-                    dst_len: addr.prefix_len,
-                    gateway: None,
-                    prefsrc: if is_v4 { Some(addr.addr) } else { None },
-                    oif: ifindex,
-                    table: RT_TABLE_MAIN,
-                    protocol: RTPROT_KERNEL,
-                    scope: if is_v4 {
-                        RT_SCOPE_LINK
-                    } else {
-                        RT_SCOPE_UNIVERSE
-                    },
-                    route_type: RTN_UNICAST,
-                    priority: if is_v4 { 0 } else { 256 },
-                    flags: 0,
-                };
-                st.routes.push(route.clone());
-                prefix_route = Some((route, had_other));
-            }
+            let is_v4 = matches!(addr.addr, IpAddr::V4(_));
+            let route = RouteEntry {
+                family,
+                dst: Some(prefix),
+                dst_len: addr.prefix_len,
+                gateway: None,
+                prefsrc: if is_v4 { Some(addr.addr) } else { None },
+                oif: ifindex,
+                table: RT_TABLE_MAIN,
+                protocol: RTPROT_KERNEL,
+                scope: if is_v4 {
+                    RT_SCOPE_LINK
+                } else {
+                    RT_SCOPE_UNIVERSE
+                },
+                route_type: RTN_UNICAST,
+                priority: if is_v4 { 0 } else { 256 },
+                flags: 0,
+            };
+            st.routes.push(route.clone());
+            prefix_route = Some((route, had_other));
         }
 
         Ok(NlAddrChange {
@@ -1261,6 +1348,9 @@ impl InterfaceTable {
             return Ok((route, true, true));
         }
 
+        if st.routes.len() >= MAX_NL_ROUTES {
+            return Err(Errno::ENOSPC);
+        }
         let had_same_dst = st.routes.iter().any(|r| {
             r.family == route.family
                 && r.dst == route.dst
@@ -1331,6 +1421,9 @@ impl InterfaceTable {
                 return Err(Errno::EEXIST);
             }
             return Ok(());
+        }
+        if st.rules.len() >= MAX_NL_RULES {
+            return Err(Errno::ENOSPC);
         }
         st.rules.push(rule);
         st.rules.sort_by_key(|r| (r.family, r.priority));

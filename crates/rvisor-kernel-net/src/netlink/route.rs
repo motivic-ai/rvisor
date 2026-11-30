@@ -6,8 +6,8 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, net_errno};
 use crate::iface::{
-    FibRuleEntry, IFA_F_PERMANENT, Interface, InterfaceAddr, InterfaceTable, RT_SCOPE_UNIVERSE,
-    RT_TABLE_MAIN, RTPROT_BOOT, RouteEntry, mask_ip_prefix,
+    FibRuleEntry, IFA_F_PERMANENT, Interface, InterfaceAddr, InterfaceTable, MAX_IFNAME_LEN,
+    RT_SCOPE_UNIVERSE, RT_TABLE_MAIN, RTPROT_BOOT, RouteEntry, mask_ip_prefix,
 };
 use crate::netlink::wire::{
     FR_ACT_TO_TBL, FRA_DST, FRA_PRIORITY, FRA_SRC, FRA_TABLE, IFA_ADDRESS, IFA_FLAGS, IFA_LABEL,
@@ -401,11 +401,21 @@ fn handle_newaddr(
             },
             IFA_LABEL => {
                 let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
-                if let Ok(s) = core::str::from_utf8(raw) {
-                    label_attr = Some(s.to_string());
+                let Ok(s) = core::str::from_utf8(raw) else {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                };
+                if s.len() > MAX_IFNAME_LEN {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
                 }
+                label_attr = Some(s.to_string());
             }
-            IFA_FLAGS if attr.value.len() >= 4 => {
+            IFA_FLAGS => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
                 flags = u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -682,7 +692,11 @@ fn handle_newroute(
                 }
                 oif = raw as u32;
             }
-            RTA_PRIORITY if attr.value.len() >= 4 => {
+            RTA_PRIORITY => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
                 priority = u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -690,7 +704,11 @@ fn handle_newroute(
                     attr.value[3],
                 ]);
             }
-            RTA_TABLE if attr.value.len() >= 4 => {
+            RTA_TABLE => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
                 table = u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -838,7 +856,11 @@ fn handle_delroute(
                     return;
                 }
             },
-            RTA_OIF if attr.value.len() >= 4 => {
+            RTA_OIF => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
                 let raw = i32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -849,7 +871,11 @@ fn handle_delroute(
                     oif = Some(raw as u32);
                 }
             }
-            RTA_PRIORITY if attr.value.len() >= 4 => {
+            RTA_PRIORITY => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
                 priority = Some(u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -857,7 +883,11 @@ fn handle_delroute(
                     attr.value[3],
                 ]));
             }
-            RTA_TABLE if attr.value.len() >= 4 => {
+            RTA_TABLE => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
                 table = u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -926,7 +956,7 @@ fn handle_getrule_dump(
     responses.push(build_done_msg(req.nlmsg_seq, port_id));
 }
 
-fn parse_fib_rule(payload: &[u8]) -> Result<FibRuleEntry, Errno> {
+fn parse_fib_rule(payload: &[u8], is_delete: bool) -> Result<FibRuleEntry, Errno> {
     let hdr = RtMsg::from_bytes(payload)?;
     if hdr.rtm_family != AF_INET as u8 && hdr.rtm_family != AF_INET6 as u8 {
         return Err(net_errno::EOPNOTSUPP);
@@ -939,7 +969,10 @@ fn parse_fib_rule(payload: &[u8]) -> Result<FibRuleEntry, Errno> {
 
     for attr in attrs {
         match attr.rta_type {
-            FRA_TABLE if attr.value.len() >= 4 => {
+            FRA_TABLE => {
+                if attr.value.len() < 4 {
+                    return Err(Errno::EINVAL);
+                }
                 table = u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -947,7 +980,10 @@ fn parse_fib_rule(payload: &[u8]) -> Result<FibRuleEntry, Errno> {
                     attr.value[3],
                 ]);
             }
-            FRA_PRIORITY if attr.value.len() >= 4 => {
+            FRA_PRIORITY => {
+                if attr.value.len() < 4 {
+                    return Err(Errno::EINVAL);
+                }
                 priority = u32::from_ne_bytes([
                     attr.value[0],
                     attr.value[1],
@@ -970,7 +1006,7 @@ fn parse_fib_rule(payload: &[u8]) -> Result<FibRuleEntry, Errno> {
         dst_len: hdr.rtm_dst_len,
         src_len: hdr.rtm_src_len,
         table,
-        action: if hdr.rtm_type != 0 {
+        action: if hdr.rtm_type != 0 || is_delete {
             hdr.rtm_type
         } else {
             FR_ACT_TO_TBL
@@ -988,7 +1024,7 @@ fn handle_newrule(
     ifaces: &InterfaceTable,
     responses: &mut Vec<Vec<u8>>,
 ) {
-    let rule = match parse_fib_rule(payload) {
+    let rule = match parse_fib_rule(payload, false) {
         Ok(r) => r,
         Err(err) => {
             responses.push(build_error_msg(req, port_id, -err.raw()));
@@ -1015,7 +1051,7 @@ fn handle_delrule(
     ifaces: &InterfaceTable,
     responses: &mut Vec<Vec<u8>>,
 ) {
-    let rule = match parse_fib_rule(payload) {
+    let rule = match parse_fib_rule(payload, true) {
         Ok(r) => r,
         Err(err) => {
             responses.push(build_error_msg(req, port_id, -err.raw()));

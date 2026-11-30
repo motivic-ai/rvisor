@@ -683,3 +683,162 @@ fn setlink_noop_suppresses_broadcast_and_mtu_change_emits_broadcast() {
     let mtu = attrs.iter().find(|a| a.rta_type == IFLA_MTU).unwrap();
     assert_eq!(u32::from_ne_bytes(mtu.value.try_into().unwrap()), 65546);
 }
+
+#[test]
+fn oversized_ifa_label_and_truncated_u32_attrs_return_einval() {
+    use rvisor_kernel_net::iface::MAX_IFNAME_LEN;
+    use rvisor_kernel_net::netlink::wire::{IFA_FLAGS, IFA_LABEL};
+
+    let ifaces = test_ifaces();
+    let mut tbl = NetlinkTable::new();
+    let ctrl = tbl.create(SOCK_DGRAM, NETLINK_ROUTE).unwrap();
+    tbl.bind(ctrl, NetlinkAddr::default()).unwrap();
+    let mut deferred = DeferredActions::new();
+
+    // Oversized IFA_LABEL (> MAX_IFNAME_LEN) must be rejected with EINVAL.
+    let mut b = NetlinkMsgBuilder::new(RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK, 1, 0);
+    b.push_payload(
+        &IfAddrMsg {
+            ifa_family: AF_INET as u8,
+            ifa_prefixlen: 32,
+            ifa_flags: 0,
+            ifa_scope: 0,
+            ifa_index: LO_IFINDEX,
+        }
+        .to_bytes(),
+    );
+    let ip = Ipv4Addr::new(10, 44, 0, 1).octets();
+    b.push_attr(IFA_ADDRESS, &ip);
+    b.push_attr(IFA_LOCAL, &ip);
+    let long_label = "a".repeat(MAX_IFNAME_LEN + 1);
+    b.push_attr(IFA_LABEL, long_label.as_bytes());
+    tbl.send(ctrl, &b.finish(), &ifaces, &mut deferred).unwrap();
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::EINVAL.raw());
+
+    // Truncated IFA_FLAGS (< 4 bytes) must also return EINVAL.
+    let mut b2 = NetlinkMsgBuilder::new(RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK, 2, 0);
+    b2.push_payload(
+        &IfAddrMsg {
+            ifa_family: AF_INET as u8,
+            ifa_prefixlen: 32,
+            ifa_flags: 0,
+            ifa_scope: 0,
+            ifa_index: LO_IFINDEX,
+        }
+        .to_bytes(),
+    );
+    b2.push_attr(IFA_ADDRESS, &ip);
+    b2.push_attr(IFA_LOCAL, &ip);
+    b2.push_attr(IFA_FLAGS, &[1u8, 2u8]);
+    tbl.send(ctrl, &b2.finish(), &ifaces, &mut deferred)
+        .unwrap();
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::EINVAL.raw());
+}
+
+#[test]
+fn netlink_overlay_enforces_capacity_caps_and_survives_clone_and_partial_eq() {
+    use rvisor_kernel_net::iface::{MAX_NL_ADDRS_PER_IFACE, MAX_NL_RULES};
+
+    let mut ifaces = test_ifaces();
+    let baseline = ifaces.clone();
+    assert_eq!(ifaces, baseline);
+
+    let mut tbl = NetlinkTable::new();
+    let ctrl = tbl.create(SOCK_DGRAM, NETLINK_ROUTE).unwrap();
+    tbl.bind(ctrl, NetlinkAddr::default()).unwrap();
+    let mut deferred = DeferredActions::new();
+
+    // Mutating via RTM_NEWADDR makes `ifaces != baseline` and survives `renumber_for_clone`.
+    let custom_ip = Ipv4Addr::new(10, 77, 1, 1);
+    let add = build_addr_req(
+        RTM_NEWADDR,
+        NLM_F_REQUEST | NLM_F_ACK,
+        1,
+        AF_INET as u8,
+        24,
+        LO_IFINDEX,
+        &custom_ip.octets(),
+    );
+    tbl.send(ctrl, &add, &ifaces, &mut deferred).unwrap();
+    assert_eq!(recv_error_code(&mut tbl, ctrl), 0);
+    assert_ne!(ifaces, baseline);
+    assert_eq!(InterfaceTable::restore_resume(&ifaces.snapshot()), ifaces);
+
+    ifaces.renumber_for_clone(SandboxId::new(2, 99));
+    assert!(
+        ifaces
+            .nl_addrs(AF_INET as u8)
+            .iter()
+            .any(|(idx, a)| *idx == LO_IFINDEX && a.addr == std::net::IpAddr::V4(custom_ip)),
+        "netlink-added address must survive renumber_for_clone"
+    );
+
+    // Filling addresses on `lo` past MAX_NL_ADDRS_PER_IFACE returns ENOSPC.
+    let cap_ifaces = test_ifaces();
+    let existing = cap_ifaces
+        .nl_addrs(AF_UNSPEC as u8)
+        .iter()
+        .filter(|(idx, _)| *idx == LO_IFINDEX)
+        .count();
+    for i in 0..(MAX_NL_ADDRS_PER_IFACE - existing) {
+        let ip = Ipv4Addr::new(10, 120, (i / 250) as u8, ((i % 250) + 1) as u8).octets();
+        let req = build_addr_req(
+            RTM_NEWADDR,
+            NLM_F_REQUEST | NLM_F_ACK,
+            10 + i as u32,
+            AF_INET as u8,
+            32,
+            LO_IFINDEX,
+            &ip,
+        );
+        tbl.send(ctrl, &req, &cap_ifaces, &mut deferred).unwrap();
+        assert_eq!(recv_error_code(&mut tbl, ctrl), 0);
+    }
+    let overflow_ip = Ipv4Addr::new(10, 121, 0, 1).octets();
+    let overflow_req = build_addr_req(
+        RTM_NEWADDR,
+        NLM_F_REQUEST | NLM_F_ACK,
+        9999,
+        AF_INET as u8,
+        32,
+        LO_IFINDEX,
+        &overflow_ip,
+    );
+    tbl.send(ctrl, &overflow_req, &cap_ifaces, &mut deferred)
+        .unwrap();
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::ENOSPC.raw());
+
+    // Filling FIB rules past MAX_NL_RULES returns ENOSPC.
+    let existing_rules = cap_ifaces.nl_rules(AF_UNSPEC as u8).len();
+    for i in 0..(MAX_NL_RULES - existing_rules) {
+        let mut r =
+            NetlinkMsgBuilder::new(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK, 2000 + i as u32, 0);
+        r.push_payload(
+            &RtMsg {
+                rtm_family: AF_INET as u8,
+                rtm_table: 100,
+                rtm_type: 1,
+                ..RtMsg::default()
+            }
+            .to_bytes(),
+        );
+        r.push_attr_u32(FRA_PRIORITY, 1000 + i as u32);
+        tbl.send(ctrl, &r.finish(), &cap_ifaces, &mut deferred)
+            .unwrap();
+        assert_eq!(recv_error_code(&mut tbl, ctrl), 0);
+    }
+    let mut overflow_rule = NetlinkMsgBuilder::new(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK, 9998, 0);
+    overflow_rule.push_payload(
+        &RtMsg {
+            rtm_family: AF_INET as u8,
+            rtm_table: 100,
+            rtm_type: 1,
+            ..RtMsg::default()
+        }
+        .to_bytes(),
+    );
+    overflow_rule.push_attr_u32(FRA_PRIORITY, 9999);
+    tbl.send(ctrl, &overflow_rule.finish(), &cap_ifaces, &mut deferred)
+        .unwrap();
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::ENOSPC.raw());
+}
