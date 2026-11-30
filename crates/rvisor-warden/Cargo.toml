@@ -26,6 +26,7 @@ rvisor-warden-data = { workspace = true }
 rvisor-warden-guestfs = { workspace = true }
 rvisor-warden-snapshot = { workspace = true }
 rvisor-worker-pager = { workspace = true }
+rustix = { workspace = true }
 signal-hook = { workspace = true }
 
 [dev-dependencies]
@@ -43,4 +44,8 @@ harness = false
 
 [[bench]]
 name = "signal_cost"
+harness = false
+
+[[bench]]
+name = "warden_spawn_vs_pool"
 harness = false

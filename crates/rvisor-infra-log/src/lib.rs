@@ -14,13 +14,14 @@ mod wal;
 
 pub use error::LogError;
 pub use log::{
-    CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, JobEntry, JobState, LiveJobRoot,
-    PlacementOutcome, ShardLog, ShardLogConfig, route_shard,
+    CURRENT_SHARD_SM_VERSION, CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, JobEntry,
+    JobState, LiveJobRoot, PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2,
+    ShardCapabilities, ShardLog, ShardLogConfig, ShardStateMachineVersion, route_shard,
 };
 pub use server::{
     JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,
     MAX_POLL_PENDING_BATCH, PendingCreatesBatch, ReadyReport, SharedShardLog,
-    handle_control_stream,
+    handle_control_stream, probe_shard_capabilities,
 };
 pub use util::{FastBuildHasher, FastHasher};
 pub use wal::SyncMode;

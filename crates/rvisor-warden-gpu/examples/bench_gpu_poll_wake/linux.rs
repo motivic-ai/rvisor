@@ -32,6 +32,8 @@ fn gpu() -> HostGpuConfig {
         uuid: GpuUuid::from_bytes([7; 16]),
         total_vram_bytes: 32 << 30,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     }
 }
 

@@ -21,6 +21,7 @@ pub mod error;
 pub mod guardian;
 pub mod guest_file;
 pub mod proto;
+pub mod scope;
 pub mod snapshot;
 
 pub use client::{
@@ -43,6 +44,7 @@ pub use proto::{
 };
 pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
+pub use scope::DataScope;
 pub use snapshot::{
     DATA_SNAPSHOT_MAGIC, DataSessionSnapshot, MIN_WARDEN_DATA_SNAPSHOT_VERSION, RestoreMode,
     RestoredDataSession, SnapshotHeldLease, SnapshotQueueClaim, SnapshotRingCursor,

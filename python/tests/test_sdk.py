@@ -13,6 +13,7 @@ import json
 import os
 import select
 import socket
+import tempfile
 import threading
 import time
 from typing import Any
@@ -1050,6 +1051,23 @@ class TestTypesAndConfig(unittest.TestCase):
         with self.assertRaises(rvisor.ConfigurationError):
             resolve_api_url(None, env)
 
+    def test_api_key_file_after_api_key(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-sdk-key-") as tmp:
+            good = os.path.join(tmp, "good.key")
+            bad = os.path.join(tmp, "bad.key")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("file-key\n")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("two keys\n")
+            self.assertEqual(resolve_api_key(None, {"RVISOR_API_KEY_FILE": good}), "file-key")
+            self.assertEqual(
+                resolve_api_key(None, {"RVISOR_API_KEY_FILE": good, "RVISOR_API_KEY": "env-key"}),
+                "env-key",
+            )
+            for path in (bad, os.path.join(tmp, "missing.key")):
+                with self.assertRaises(rvisor.ConfigurationError):
+                    resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
+
     def test_types_aliases_and_kv_parser(self) -> None:
         sb = SandboxInfo.from_dict({"sandbox_id": "2:99", "state": "running", "tier": "spot"})
         self.assertEqual(sb.id, "2:99")
@@ -1875,6 +1893,69 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertIn("simulated bench boom", res_fail["rvisor_bench_error"])
             self.assertIn("simulated bench boom", res_fail["rvisor"]["reason"])
             self.assertIn("simulated bench boom", mod._format_runtime_table(res_fail))
+
+    def test_inline_spec_create_argv_env_tty(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        class _CaptureHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append(body)
+                resp = json.dumps(
+                    {
+                        "job_id": "0:9",
+                        "state": "running",
+                        "image": body.get("image"),
+                        "spec_digest": "cd" * 32,
+                    }
+                ).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with rvisor.Client(url=url) as client:
+                info = client.create_sandbox(
+                    image="ubuntu",
+                    argv=["/bin/bash", "-i"],
+                    env={"TERM": "xterm-256color"},
+                    tty=True,
+                    wait_ready=True,
+                )
+                self.assertEqual(info.job_id, "0:9")
+                self.assertEqual(info.image, "ubuntu")
+                self.assertEqual(info.spec_digest, "cd" * 32)
+                self.assertEqual(captured[-1]["image"], "ubuntu")
+                self.assertEqual(captured[-1]["argv"], ["/bin/bash", "-i"])
+                self.assertEqual(captured[-1]["env"], {"TERM": "xterm-256color"})
+                self.assertIs(captured[-1]["tty"], True)
+
+                sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait_ready=True)
+                self.assertEqual(sb.id, "0:9")
+                self.assertIs(captured[-1]["tty"], False)
+
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", spec_digest="ab" * 32, tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", argv="/bin/bash")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":
