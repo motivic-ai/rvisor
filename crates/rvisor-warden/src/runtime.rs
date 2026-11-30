@@ -551,6 +551,10 @@ impl RunningSandbox {
         mut fs_config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
+        let guest_cpu = boot_guest_cpu();
+        let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
+        fs_config.arm64_hwcap = hwcap;
+        fs_config.arm64_hwcap2 = hwcap2;
         let image = boot.rootfs.take();
         if let Some(image) = &image {
             fs_config.root = RootSource::Image(Arc::clone(image) as _);
@@ -607,6 +611,7 @@ impl RunningSandbox {
         let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
         let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
         elf_spec.execfn = Some(&boot.execfn);
+        (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
         if let Some(h) = try_host() {
             let mut random = [0u8; 16];
             if h.fill_random(&mut random).is_ok() {
@@ -650,6 +655,7 @@ impl RunningSandbox {
             tasks,
             mm,
             fs,
+            guest_cpu,
             setup_thread,
             as_handle,
             1,
@@ -726,12 +732,19 @@ impl RunningSandbox {
             )));
         };
 
+        // TODO(#457): restore recorded `guest_cpu` from snapshot manifest once #467 merges,
+        // verify `host_cpu_features().is_superset_of(&recorded)`, and refuse when
+        // `!rvisor_kernel_platform::guest_pac_keys_disabled()`.
+        let guest_cpu = boot_guest_cpu();
+        let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
         // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
         // sandbox metadata is carried in the snapshot manifest.
         let fs_cfg = SandboxFsConfig {
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
+            arm64_hwcap: hwcap,
+            arm64_hwcap2: hwcap2,
             ..SandboxFsConfig::default()
         };
         let fs = match SandboxFs::build(
@@ -876,6 +889,7 @@ impl RunningSandbox {
             tasks,
             mm,
             fs,
+            guest_cpu,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -901,6 +915,7 @@ impl RunningSandbox {
         tasks: Arc<TaskTables>,
         mm: Arc<MmManager<P>>,
         fs: SandboxFs,
+        guest_cpu: rvisor_kernel_arch::CpuFeatures,
         setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -948,6 +963,7 @@ impl RunningSandbox {
             vfs: Some(Arc::clone(fs.vfs())),
             net: None,
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+            guest_cpu,
         });
         let vcpus = Arc::clone(kernel.vcpus());
         guestfs.set_signal_sink(Some(WardenGuestSignalSink::new(
@@ -1654,4 +1670,27 @@ impl<P: Platform> Drop for VcpuCleanupGuard<P> {
     fn drop(&mut self) {
         let _ = self.platform.destroy_vcpu(self.vcpu);
     }
+}
+
+/// Guest-visible CPU feature descriptor for a newly booted sandbox.
+fn boot_guest_cpu() -> rvisor_kernel_arch::CpuFeatures {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        rvisor_kernel_platform::host_cpu_features().guest_view()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        rvisor_kernel_arch::CpuFeatures::default()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+const fn guest_hwcap_pair(cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    let view = cpu.guest_view();
+    (view.hwcap, view.hwcap2)
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    (0, 0)
 }
