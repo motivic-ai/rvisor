@@ -3,6 +3,7 @@
 //! ELF64 loading, live STW snapshot & lazy restore, `run_task_loop` execution,
 //! and guaranteed leak-free teardown.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
@@ -15,14 +16,20 @@ use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_fs::VfsSnapshot;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
     SyscallTrace, TaskControl, TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
 };
-use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
-use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
+use rvisor_kernel_table::{
+    DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableConfig,
+};
+use rvisor_kernel_task::{
+    SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskResourceIds, TaskTables,
+    TaskTreeSnapshot, ThreadGroupLifecycleSnapshot,
+};
 use rvisor_protocol::{HostArch, JobId, JobTier};
 use rvisor_warden_control::LeaseFence;
 use rvisor_warden_data::{DeadlineBreachEvent, LeaseGuardian, LeaseWatchdogHandle};
@@ -31,11 +38,14 @@ use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_callin
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, GuestCpuFeatures,
     PassPolicy, RestoreInput, RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine,
-    SnapshotError, SnapshotLineage,
+    SnapshotError, SnapshotLineage, TableImageIndex,
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost};
+use crate::fs_mount::{
+    CONSOLE_FDS_KIND, ConsoleFdSnapshot, PROC_META_KIND, ProcMetaSnapshot, RVFS_FS_KIND,
+    RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost,
+};
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
     format_blob_id_hex,
@@ -777,6 +787,8 @@ impl RunningSandbox {
             owner,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             SnapshotLineage::default(),
             None,
             Vec::new(),
@@ -885,7 +897,7 @@ impl RunningSandbox {
                 }
             };
 
-        let Some(&(as_oid, as_handle)) = restored.restored_spaces.first() else {
+        let Some(&(first_as_oid, first_as_handle)) = restored.restored_spaces.first() else {
             destroy_file_contents(
                 mm.as_ref(),
                 &restored.lazy_backing_files,
@@ -898,6 +910,18 @@ impl RunningSandbox {
             )));
         };
 
+        let cleanup_spaces_and_files = |mm: &MmManager<P>, thread: &RegisteredThread| {
+            for &(_, h) in &restored.restored_spaces {
+                let _ = mm.destroy_address_space(thread, h);
+            }
+            destroy_file_contents(
+                mm,
+                &restored.lazy_backing_files,
+                &restored.restored_files,
+                thread,
+            );
+        };
+
         // Preserve the manifest's recorded boot-time `guest_cpu` when present so the
         // restored sandbox keeps showing and re-recording the original CPU feature view
         // rather than recomputing it from the new host (Issue #457 / #960). Fall back
@@ -906,9 +930,6 @@ impl RunningSandbox {
             recorded_guest_cpu.or_else(crate::cpu_snapshot::capture_host_guest_cpu);
         let guest_cpu = active_arch_guest_cpu(sandbox_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
-        // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
-        // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
-        // sandbox metadata is carried in the snapshot manifest.
         let nic = fs_override.nic;
         let fs_cfg = SandboxFsConfig {
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
@@ -922,25 +943,406 @@ impl RunningSandbox {
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             ..SandboxFsConfig::default()
         };
-        let fs = match SandboxFs::build(
-            &setup_thread,
-            &tasks,
-            Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-            fs_cfg,
-        ) {
-            Ok(fs) => fs,
-            Err(err) => {
-                let _ = mm.destroy_address_space(&setup_thread, as_handle);
-                destroy_file_contents(
+
+        let space_by_raw_id: HashMap<u32, Handle<AddressSpace>> = restored
+            .restored_spaces
+            .iter()
+            .map(|&(oid, h)| ((oid & OBJECT_ID_RAW_MASK) as u32, h))
+            .collect();
+
+        // 1. Restore task/process tree: prefer `RVPT0001` in `manifest.table_entries`,
+        //    falling back to legacy single-task `manifest.live_tasks` for backwards compatibility.
+        struct ExtraTaskSpec {
+            tid: u32,
+            owner: PrivateOwner<Task>,
+            thread_group: Handle<ThreadGroup>,
+            address_space: Handle<AddressSpace>,
+            resources: TaskResourceIds,
+        }
+
+        let (
+            tasks,
+            as_handle,
+            as_raw_id,
+            thread_group,
+            owner,
+            tgid,
+            init_resources,
+            init_nofile,
+            live_tgs,
+            extra_task_specs,
+        ) = if let Some(rvpt_entry) = restored.manifest.table_entry(RVPT_TABLE_NAME) {
+            let rvpt_idx = match TableImageIndex::load_from(store.as_ref(), &rvpt_entry.image_blob)
+                .and_then(|idx| idx.load_base_bytes(store.as_ref()))
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(WardenError::Snapshot(err));
+                }
+            };
+            let task_tree = match TaskTreeSnapshot::decode(&rvpt_idx) {
+                Ok(tree) => tree,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                        format!("invalid RVPT0001 task tree snapshot: {err}"),
+                    )));
+                }
+            };
+            let restored_tree = match TaskTables::restore_task_tree_snapshot(
+                Arc::clone(&quiescence),
+                TableConfig::default(),
+                &setup_thread,
+                &task_tree,
+                |_tid, res| TaskHandleSet {
+                    address_space: space_by_raw_id
+                        .get(&res.address_space_id)
+                        .copied()
+                        .unwrap_or(first_as_handle),
+                    ..TaskHandleSet::default()
+                },
+            ) {
+                Ok(tree) => tree,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                        format!("RVPT0001 task tree restore failed: {err}"),
+                    )));
+                }
+            };
+            restored_tree
+                .tables
+                .clock_rebase()
+                .rebase_from_snapshot(restored.manifest.saved_clocks.into());
+            restored_tree
+                .tables
+                .sync_sandbox_epoch(restored.sandbox_epoch);
+
+            // Share each restored AddressSpace across every additional live task referencing it.
+            let mut as_use_counts: HashMap<Handle<AddressSpace>, usize> = HashMap::new();
+            for ts in &task_tree.tasks {
+                let ash = space_by_raw_id
+                    .get(&ts.resources.address_space_id)
+                    .copied()
+                    .unwrap_or(first_as_handle);
+                let count = as_use_counts.entry(ash).or_insert(0);
+                *count += 1;
+                if *count > 1
+                    && let Err(err) = mm.get_address_space(ash)
+                {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(WardenError::Mm(err));
+                }
+            }
+
+            let init_tgid = task_tree.init_tgid;
+            let Some(&init_tg_handle) = restored_tree.thread_groups.get(&init_tgid) else {
+                cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "RVPT0001 snapshot missing init thread group".into(),
+                )));
+            };
+            let init_tg_snap = task_tree
+                .thread_groups
+                .iter()
+                .find(|tg| tg.tgid == init_tgid)
+                .unwrap();
+            let init_tid = if init_tg_snap.member_tids.contains(&init_tgid) {
+                init_tgid
+            } else {
+                init_tg_snap.member_tids[0]
+            };
+
+            let mut restored_tasks_map = restored_tree.tasks;
+            let Some((_, init_owner)) = restored_tasks_map.remove(&init_tid) else {
+                cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "RVPT0001 snapshot missing init task".into(),
+                )));
+            };
+            let init_task_snap = task_tree.tasks.iter().find(|t| t.tid == init_tid).unwrap();
+            let init_as_handle = space_by_raw_id
+                .get(&init_task_snap.resources.address_space_id)
+                .copied()
+                .unwrap_or(first_as_handle);
+            let init_as_raw_id = u64::from(init_task_snap.resources.address_space_id)
+                .max(first_as_oid & OBJECT_ID_RAW_MASK);
+            let init_nofile =
+                init_tg_snap.limits[rvisor_kernel_task::resources::RLIMIT_NOFILE as usize]
+                    .cur
+                    .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+
+            let live_tgs: Vec<(u32, Handle<ThreadGroup>)> = task_tree
+                .thread_groups
+                .iter()
+                .filter(|tg| matches!(tg.lifecycle, ThreadGroupLifecycleSnapshot::Alive))
+                .filter_map(|tg| {
+                    restored_tree
+                        .thread_groups
+                        .get(&tg.tgid)
+                        .map(|&h| (tg.tgid, h))
+                })
+                .collect();
+
+            let mut extra_specs = Vec::with_capacity(task_tree.tasks.len().saturating_sub(1));
+            for ts in &task_tree.tasks {
+                if ts.tid == init_tid {
+                    continue;
+                }
+                let Some((_, extra_owner)) = restored_tasks_map.remove(&ts.tid) else {
+                    continue;
+                };
+                let Some(&tg_h) = restored_tree.thread_groups.get(&ts.tgid) else {
+                    continue;
+                };
+                let ash = space_by_raw_id
+                    .get(&ts.resources.address_space_id)
+                    .copied()
+                    .unwrap_or(first_as_handle);
+                extra_specs.push(ExtraTaskSpec {
+                    tid: ts.tid,
+                    owner: extra_owner,
+                    thread_group: tg_h,
+                    address_space: ash,
+                    resources: ts.resources,
+                });
+            }
+
+            (
+                restored_tree.tables,
+                init_as_handle,
+                init_as_raw_id,
+                init_tg_handle,
+                init_owner,
+                init_tgid,
+                init_task_snap.resources,
+                init_nofile,
+                live_tgs,
+                extra_specs,
+            )
+        } else {
+            let task_state = match restored.manifest.live_tasks.as_slice() {
+                [one] => Some(one.clone()),
+                _ => None,
+            };
+            let Some(task_state) = task_state else {
+                cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "snapshot manifest must hold RVPT0001 or exactly one live task".into(),
+                )));
+            };
+
+            let SpawnedTask {
+                task: _,
+                thread_group,
+                mut owner,
+                tid: _,
+                tgid,
+            } = match tasks.spawn_init_process(
+                &setup_thread,
+                TaskHandleSet {
+                    address_space: first_as_handle,
+                    ..TaskHandleSet::default()
+                },
+            ) {
+                Ok(spawned) => spawned,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(WardenError::Host(err));
+                }
+            };
+
+            // Install the exact captured GPRs, FP/FXSAVE state, RestartRecord, and
+            // signal/TLS private fields onto the restored live task before first entry.
+            *tasks.general_regs_mut(&mut owner) = task_state.general_regs;
+            *tasks.fp_state_mut(&mut owner) = task_state.fp_state;
+            *tasks.restart_record_mut(&mut owner) = task_state.restart_record;
+            {
+                let dst = tasks.private_state_mut(&mut owner);
+                dst.clear_child_tid = task_state.private_state.clear_child_tid;
+                dst.set_child_tid = task_state.private_state.set_child_tid;
+                dst.robust_list_head = task_state.private_state.robust_list_head;
+                dst.robust_list_len = task_state.private_state.robust_list_len;
+                dst.sigaltstack_sp = task_state.private_state.sigaltstack_sp;
+                dst.sigaltstack_size = task_state.private_state.sigaltstack_size;
+                dst.saved_sigmask = task_state.private_state.saved_sigmask;
+                dst.sigaltstack_flags = task_state.private_state.sigaltstack_flags;
+                dst.has_saved_sigmask = task_state.private_state.has_saved_sigmask;
+            }
+            tasks.set_blocked_mask(
+                &mut owner,
+                rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
+            );
+            if let Err(errno) =
+                tasks.restore_process_snapshot_state(&owner, &setup_thread, &task_state.process)
+            {
+                teardown_task_and_mm(
+                    &tasks,
                     mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    first_as_handle,
                     &restored.lazy_backing_files,
                     &restored.restored_files,
                     &setup_thread,
                 );
                 drop(mm);
-                return Err(err);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    format!("restoring the live task's signal state failed: {errno:?}"),
+                )));
             }
+            let nofile =
+                task_state.process.limits[rvisor_kernel_task::resources::RLIMIT_NOFILE as usize]
+                    .cur
+                    .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+            (
+                tasks,
+                first_as_handle,
+                first_as_oid & OBJECT_ID_RAW_MASK,
+                thread_group,
+                owner,
+                tgid,
+                TaskResourceIds {
+                    address_space_id: 1,
+                    fs_context_id: 1,
+                    fd_table_id: 1,
+                },
+                nofile,
+                vec![(tgid, thread_group)],
+                Vec::new(),
+            )
         };
+
+        // 2. Load optional `/proc` metadata and `console_fds_v1` blobs from `manifest.fs_roots`.
+        let proc_meta = match restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == PROC_META_KIND)
+        {
+            Some(r) => {
+                let bytes = store
+                    .get_verified(&r.root_blob)
+                    .map_err(SnapshotError::from)?;
+                Some(ProcMetaSnapshot::decode(&bytes)?)
+            }
+            None => None,
+        };
+        let console_fds = match restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == CONSOLE_FDS_KIND)
+        {
+            Some(r) => {
+                let bytes = store
+                    .get_verified(&r.root_blob)
+                    .map_err(SnapshotError::from)?;
+                Some(ConsoleFdSnapshot::decode(&bytes)?)
+            }
+            None => None,
+        };
+
+        // 3. Build SandboxFs: restore `RVFS0001` if present in `manifest.fs_roots`,
+        //    otherwise fall back to a clean empty SandboxFs (legacy manifests).
+        let (fs, extra_tasks) = if let Some(rvfs_ref) = restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == RVFS_FS_KIND)
+        {
+            let rvfs_bytes = store
+                .get_verified(&rvfs_ref.root_blob)
+                .map_err(SnapshotError::from)?;
+            let vfs_snap = VfsSnapshot::decode(&rvfs_bytes).map_err(|err| {
+                WardenError::Snapshot(SnapshotError::InvalidManifest(format!(
+                    "invalid RVFS0001 VFS snapshot: {err}"
+                )))
+            })?;
+            let (fs, restored_vfs) = SandboxFs::build_from_vfs_snapshot(
+                &setup_thread,
+                &tasks,
+                Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+                fs_cfg,
+                &vfs_snap,
+                init_resources.fs_context_id.max(1),
+                init_resources.fd_table_id.max(1),
+                console_fds.as_ref(),
+            )?;
+
+            // Wire each extra live task's restored FdTable and FsContext (sharing pins).
+            let mut extra_tasks = Vec::with_capacity(extra_task_specs.len());
+            for spec in extra_task_specs {
+                let _ = spec.tid;
+                let files = restored_vfs
+                    .fd_tables
+                    .get(&spec.resources.fd_table_id)
+                    .cloned()
+                    .or_else(|| Some(Arc::clone(fs.fd_table())));
+                let fs_ctx = restored_vfs
+                    .fs_contexts
+                    .get(&spec.resources.fs_context_id)
+                    .copied()
+                    .and_then(|c| fs.vfs().fs_contexts().share(&setup_thread, c).ok())
+                    .or_else(|| {
+                        fs.vfs()
+                            .fs_contexts()
+                            .share(&setup_thread, fs.fs_ctx())
+                            .ok()
+                    });
+                extra_tasks.push(NewTask {
+                    owner: spec.owner,
+                    thread_group: spec.thread_group,
+                    address_space: spec.address_space,
+                    files,
+                    fs_ctx,
+                });
+            }
+
+            // Release the builder's initial refcount on every restored FsContext now that
+            // `SandboxFs` and every live task hold their own pins.
+            for (_, ctx_h) in restored_vfs.fs_contexts {
+                fs.vfs().unpin_fs_context(&setup_thread, ctx_h);
+            }
+            (fs, extra_tasks)
+        } else {
+            let fs = match SandboxFs::build(
+                &setup_thread,
+                &tasks,
+                Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+                fs_cfg,
+            ) {
+                Ok(fs) => fs,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(err);
+                }
+            };
+            let mut extra_tasks = Vec::with_capacity(extra_task_specs.len());
+            for spec in extra_task_specs {
+                let (files, fs_ctx) = fs.init_task_files(&setup_thread);
+                extra_tasks.push(NewTask {
+                    owner: spec.owner,
+                    thread_group: spec.thread_group,
+                    address_space: spec.address_space,
+                    files: Some(files),
+                    fs_ctx,
+                });
+            }
+            (fs, extra_tasks)
+        };
+
         let manifest_hex = format_blob_id_hex(&restored.manifest_id);
         let restore_event = if is_clone {
             RestoreGuestfsEvent::Clone {
@@ -954,100 +1356,6 @@ impl RunningSandbox {
                 manifest_hex,
             }
         };
-
-        let task_state = match restored.manifest.live_tasks.as_slice() {
-            [one] => Some(one.clone()),
-            _ => None,
-        };
-        let Some(task_state) = task_state else {
-            let _ = mm.destroy_address_space(&setup_thread, as_handle);
-            destroy_file_contents(
-                mm.as_ref(),
-                &restored.lazy_backing_files,
-                &restored.restored_files,
-                &setup_thread,
-            );
-            drop(mm);
-            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "snapshot manifest must hold exactly one live task (multi-task restore is M3 work)"
-                    .into(),
-            )));
-        };
-
-        let SpawnedTask {
-            task: _,
-            thread_group,
-            mut owner,
-            tid: _,
-            tgid,
-        } = match tasks.spawn_init_process(
-            &setup_thread,
-            TaskHandleSet {
-                address_space: as_handle,
-                ..TaskHandleSet::default()
-            },
-        ) {
-            Ok(spawned) => spawned,
-            Err(err) => {
-                let _ = mm.destroy_address_space(&setup_thread, as_handle);
-                destroy_file_contents(
-                    mm.as_ref(),
-                    &restored.lazy_backing_files,
-                    &restored.restored_files,
-                    &setup_thread,
-                );
-                drop(mm);
-                return Err(WardenError::Host(err));
-            }
-        };
-
-        // Install the exact captured GPRs, FP/FXSAVE state, RestartRecord, and
-        // signal/TLS private fields onto the restored live task before first entry.
-        *tasks.general_regs_mut(&mut owner) = task_state.general_regs;
-        *tasks.fp_state_mut(&mut owner) = task_state.fp_state;
-        *tasks.restart_record_mut(&mut owner) = task_state.restart_record;
-        {
-            let dst = tasks.private_state_mut(&mut owner);
-            dst.clear_child_tid = task_state.private_state.clear_child_tid;
-            dst.set_child_tid = task_state.private_state.set_child_tid;
-            dst.robust_list_head = task_state.private_state.robust_list_head;
-            dst.robust_list_len = task_state.private_state.robust_list_len;
-            dst.sigaltstack_sp = task_state.private_state.sigaltstack_sp;
-            dst.sigaltstack_size = task_state.private_state.sigaltstack_size;
-            dst.saved_sigmask = task_state.private_state.saved_sigmask;
-            dst.sigaltstack_flags = task_state.private_state.sigaltstack_flags;
-            dst.has_saved_sigmask = task_state.private_state.has_saved_sigmask;
-        }
-        // Keep `task_private.blocked_mask` and `task_atomics.blocked_mask` in sync
-        // and strip uncatchable `SIGKILL`/`SIGSTOP` bits.
-        tasks.set_blocked_mask(
-            &mut owner,
-            rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
-        );
-        if let Err(errno) =
-            tasks.restore_process_snapshot_state(&owner, &setup_thread, &task_state.process)
-        {
-            teardown_task_and_mm(
-                &tasks,
-                mm.as_ref(),
-                Some(owner),
-                0,
-                thread_group,
-                as_handle,
-                &restored.lazy_backing_files,
-                &restored.restored_files,
-                &setup_thread,
-            );
-            drop(mm);
-            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                format!("restoring the live task's signal state failed: {errno:?}"),
-            )));
-        }
-        let nofile =
-            task_state.process.limits[rvisor_kernel_task::resources::RLIMIT_NOFILE as usize];
-        let nofile = nofile
-            .cur
-            .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
 
         // Restore `/run/rvisor/*` open FDs, signal registrations, active holds, and
         // pending transaction state BEFORE applying a potentially lowered `RLIMIT_NOFILE`
@@ -1075,7 +1383,7 @@ impl RunningSandbox {
                 return Err(WardenError::Snapshot(err));
             }
         }
-        let _ = fs.fd_table().set_nofile_limit(nofile);
+        let _ = fs.fd_table().set_nofile_limit(init_nofile);
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,
@@ -1086,8 +1394,11 @@ impl RunningSandbox {
             reseeded_rng_seed: restored.reseeded_rng_seed,
             preload_report: restored.preload_report,
         };
-        let as_raw_id = as_oid & OBJECT_ID_RAW_MASK;
-        fs.register_init_process(tgid, None, Vec::new());
+        fs.register_restored_processes(tgid, &live_tgs, proc_meta.as_ref());
+        let extra_tgs: Vec<Handle<ThreadGroup>> = live_tgs
+            .iter()
+            .filter_map(|&(id, tg)| (id != tgid).then_some(tg))
+            .collect();
 
         let sandbox = Self::spawn_runner(
             platform,
@@ -1103,6 +1414,8 @@ impl RunningSandbox {
             as_raw_id,
             thread_group,
             owner,
+            extra_tasks,
+            extra_tgs,
             restored.lazy_backing_files,
             restored.restored_files,
             restored.lineage,
@@ -1131,6 +1444,8 @@ impl RunningSandbox {
         as_raw_id: u64,
         thread_group: Handle<ThreadGroup>,
         owner: PrivateOwner<Task>,
+        extra_tasks: Vec<NewTask>,
+        extra_tgs: Vec<Handle<ThreadGroup>>,
         lazy_backing_files: Vec<Handle<FileContent>>,
         restored_files: Vec<(u64, Handle<FileContent>)>,
         lineage: SnapshotLineage,
@@ -1200,6 +1515,10 @@ impl RunningSandbox {
             guest_cpu,
         });
         kernel.watch_itimers(thread_group);
+        for tg in extra_tgs {
+            kernel.watch_itimers(tg);
+        }
+        let runner_kernel_weak = Arc::downgrade(&kernel);
         if let Some(trace) = syscall_trace_from_env() {
             kernel.set_syscall_trace(trace);
         }
@@ -1272,6 +1591,7 @@ impl RunningSandbox {
                 owner,
                 thread_group,
                 as_handle,
+                extra_tasks,
                 lazy_backing_files,
                 restored_files,
             }),
@@ -1295,6 +1615,7 @@ impl RunningSandbox {
                         owner,
                         thread_group,
                         as_handle,
+                        extra_tasks,
                         lazy_backing_files,
                         restored_files,
                     } = spawn_guard.take();
@@ -1311,6 +1632,9 @@ impl RunningSandbox {
                         Ok(v) => v,
                         Err(err) => {
                             runner_exited.store(true, Ordering::Release);
+                            for extra in extra_tasks {
+                                kernel.discard_task(extra, &thread);
+                            }
                             drop(kernel);
                             drop(runner_vdso);
                             thread.while_offline(|| net.shutdown());
@@ -1352,6 +1676,13 @@ impl RunningSandbox {
                         files: Some(init_files),
                         fs_ctx: init_fs_ctx,
                     };
+                    // Spawn all additional restored threads/processes (from `RVPT0001`)
+                    // right before entering init's run loop.
+                    for extra in extra_tasks {
+                        if let Err(t) = kernel.spawn(extra) {
+                            kernel.discard_task(t, &thread);
+                        }
+                    }
                     // Bind calling thread-group context for `/run/rvisor/signal` writes.
                     // Note: only the init task's runner is wrapped here; non-init tasks
                     // spawned via `WardenSpawner` currently receive `ESRCH` on `/run/rvisor/signal`.
@@ -1435,6 +1766,7 @@ impl RunningSandbox {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
             mm: runner_mm_weak,
+            kernel: runner_kernel_weak,
             as_raw_id,
             vcpus,
             stw: StopTheWorldCoordinator::new(),
@@ -1942,6 +2274,7 @@ struct PreSpawnState<P: Platform + 'static> {
     owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     as_handle: Handle<AddressSpace>,
+    extra_tasks: Vec<NewTask>,
     lazy_backing_files: Vec<Handle<FileContent>>,
     restored_files: Vec<(u64, Handle<FileContent>)>,
 }
@@ -1959,10 +2292,13 @@ impl<P: Platform + 'static> PreSpawnCleanupGuard<P> {
 impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
     fn drop(&mut self) {
         if let Some(state) = self.inner.take() {
+            let thread = state.quiescence.register();
+            for extra in state.extra_tasks {
+                state.kernel.discard_task(extra, &thread);
+            }
             drop(state.kernel);
             drop(state.spawner);
             state.net.shutdown();
-            let thread = state.quiescence.register();
             teardown_task_and_mm(
                 &state.tasks,
                 state.mm.as_ref(),

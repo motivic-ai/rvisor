@@ -215,6 +215,8 @@ pub struct Kernel {
     itimers: Arc<ItimerTicker>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
+    /// Live task -> weak reference to its active [`FdTable`] (used by live VFS snapshot capture).
+    task_fd_tables: Mutex<HashMap<Handle<Task>, Weak<FdTable>>>,
     /// Thread group -> the thread running `execve` in it. Every other thread of
     /// that group, including one cloned during the exec, is being killed.
     execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
@@ -281,6 +283,7 @@ impl Kernel {
             vcpus,
             itimers,
             vforks: Mutex::new(HashMap::new()),
+            task_fd_tables: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
@@ -312,6 +315,15 @@ impl Kernel {
 
     pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
         &self.vcpus
+    }
+
+    /// Active [`FdTable`] for a currently running task, if any.
+    pub fn task_fd_table(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
+        self.task_fd_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&task)
+            .and_then(Weak::upgrade)
     }
 
     /// `tg` armed an interval timer: have the ticker fire it.
@@ -669,6 +681,13 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    if let Some(ref ft) = files {
+        kernel
+            .task_fd_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, Arc::downgrade(ft));
+    }
     if let Some(fc) = fs_ctx {
         let _ = kernel.tasks.swap_fs_context(handle, fc);
     }
@@ -688,6 +707,11 @@ pub fn run_guest_task(
         Ok(s) => s,
         Err(_) => {
             kernel.vcpus.remove(handle);
+            kernel
+                .task_fd_tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle);
             kernel.finish_task(
                 owner,
                 thread_group,
@@ -729,6 +753,11 @@ pub fn run_guest_task(
         services,
     );
     kernel.vcpus.remove(handle);
+    kernel
+        .task_fd_tables
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
     match res {
         Ok(outcome) => {
             kernel.add_stats(outcome.stats);
