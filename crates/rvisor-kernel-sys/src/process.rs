@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
@@ -21,7 +21,7 @@ use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
 use rvisor_kernel_fs::{
     FdTable, LookupFlags, MountFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath,
-    ProcProcessProvider, Vfs,
+    ProcProcessProvider, PtySignalEvent, PtySignalSink, Vfs,
 };
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
@@ -165,6 +165,17 @@ impl VcpuRegistry {
     }
 }
 
+/// A terminal queued a signal: kick the vCPUs so tasks running guest code take it.
+struct PtyKick(Weak<VcpuRegistry>);
+
+impl PtySignalSink for PtyKick {
+    fn on_signal(&self, _event: PtySignalEvent) {
+        if let Some(vcpus) = self.0.upgrade() {
+            vcpus.kick_all();
+        }
+    }
+}
+
 /// Construction parameters for [`Kernel`].
 pub struct KernelConfig {
     pub platform: Arc<dyn Platform>,
@@ -242,6 +253,8 @@ impl Kernel {
     pub fn new(cfg: KernelConfig) -> Arc<Self> {
         let vcpus = VcpuRegistry::new(Arc::clone(&cfg.platform));
         if let Some(vfs) = &cfg.vfs {
+            let kick = Arc::new(PtyKick(Arc::downgrade(&vcpus)));
+            vfs.pty_registry().set_signal_sink(Some(kick));
             vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::downgrade(&cfg.mm))));
         }
         let itimers = Arc::<ItimerTicker>::default();
@@ -349,6 +362,17 @@ impl Kernel {
             }
         }
         self.vcpus.kick_all();
+    }
+
+    /// The group stop of `tg` began: kick its vCPUs so running threads stop, and
+    /// its parent's so it sees `SIGCHLD`.
+    pub(crate) fn group_stop_started(&self, tg: Handle<ThreadGroup>) {
+        self.vcpus.kick_thread_group(&self.tasks, tg);
+        if let Some((parent, _)) = self.tasks.thread_group_tree_info(tg)
+            && parent.is_valid()
+        {
+            self.vcpus.kick_thread_group(&self.tasks, parent);
+        }
     }
 
     /// `task` must exit because another thread of `tg` is in `execve`.
@@ -532,13 +556,27 @@ impl Kernel {
             },
         };
         let is_init = thread_group == tasks.init_thread_group();
+        let session = tasks
+            .thread_group_pgid_sid(thread_group)
+            .map(|(_, sid)| sid);
+        let tgid = tasks.task_meta(thread, task).map(|m| m.tgid);
         let res = tasks.exit_task_with_status(owner, status, thread);
+        if !res.was_last_in_group && !tasks.is_group_exiting(thread_group) {
+            tasks.exit_group_stop(thread_group, thread);
+        }
         if res.was_last_in_group {
             if let Some(vfs) = &self.vfs {
                 vfs.unregister_proc_process(res.tgid);
             }
             if parent.is_valid() {
                 self.vcpus.kick_thread_group(tasks, parent);
+            }
+            // A session leader takes its controlling terminal with it.
+            if let (Some(vfs), Some(sid)) = (&self.vfs, session)
+                && tgid == Some(sid)
+                && let Some(pty) = vfs.pty_registry().session_tty(sid)
+            {
+                vfs.pty_registry().disassociate(pty, true, thread);
             }
             if is_init {
                 *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
