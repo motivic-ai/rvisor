@@ -208,6 +208,33 @@ impl BackingRegistry {
             .map(|stored| (stored.entry, stored.fd_guard.clone()))
     }
 
+    /// Duplicate the underlying backing file descriptor for `region` with
+    /// `F_DUPFD_CLOEXEC`, returning `(dup_fd, fd_offset)`.
+    ///
+    /// Returns `None` if `region` is not registered, is [`RegionKind::PrivateAnon`],
+    /// has a negative file descriptor, or if `fcntl(F_DUPFD_CLOEXEC)` fails.
+    /// The registry read lock is held across duplication so any `OwnedFd` guard
+    /// remains alive while duplicating.
+    #[cfg(target_os = "linux")]
+    pub fn dup_backing_fd(&self, region: RegionId) -> Option<(std::os::fd::OwnedFd, u64)> {
+        use std::os::fd::FromRawFd;
+
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let stored = guard.get(&region)?;
+        match stored.entry.kind {
+            RegionKind::SharedMemfd | RegionKind::PrivateFile => {}
+            RegionKind::PrivateAnon => return None,
+        }
+        if stored.entry.fd < 0 {
+            return None;
+        }
+        let dup = crate::sys::fcntl_dupfd_cloexec(stored.entry.fd).ok()?;
+        // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a fresh, valid, owned file descriptor
+        // while `guard` kept `stored.fd_guard` alive across the duplication.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
+        Some((owned, stored.entry.fd_offset))
+    }
+
     /// Take ownership of a host character-device descriptor and return the
     /// non-zero `device_id` that names it in
     /// [`MapSource::Device`](rvisor_kernel_core::MapSource::Device).
@@ -368,5 +395,173 @@ pub(crate) fn clear_bitmap_range(bitmap_out: &mut [u64], page_count: usize) {
     if rem_bits != 0 {
         let mask = (1u64 << rem_bits) - 1;
         bitmap_out[full_words] &= !mask;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+
+    use rvisor_kernel_core::Host;
+
+    const F_GETFD: usize = 1;
+    const FD_CLOEXEC: usize = 1;
+
+    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let pid = std::process::id();
+            let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
+            fs::create_dir_all(&path).expect("create unique temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn fcntl_getfd(fd: i32) -> usize {
+        // SAFETY: `F_GETFD` takes no pointer argument and reads only descriptor flags.
+        let ret =
+            unsafe { crate::sys::syscall2(crate::sys::SYS_FCNTL, fd as isize as usize, F_GETFD) };
+        assert!(ret >= 0, "fcntl(F_GETFD) failed with errno {}", -ret);
+        ret as usize
+    }
+
+    #[test]
+    fn dup_backing_fd_shared_memfd() {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let ps = host.page_size();
+
+        let region = host.alloc_backing(ps).expect("alloc_backing");
+        let (dup_fd, offset) = registry
+            .dup_backing_fd(region.id)
+            .expect("dup_backing_fd for SharedMemfd");
+        assert_eq!(offset, 0);
+        assert_ne!(
+            fcntl_getfd(dup_fd.as_raw_fd()) & FD_CLOEXEC,
+            0,
+            "duplicated backing fd must have FD_CLOEXEC set"
+        );
+
+        let payload = b"rvisor-dup-backing-fd-shared-memfd";
+        // SAFETY: `region.base` points to `ps` writable bytes while `region` is live.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), region.base as *mut u8, payload.len());
+        }
+
+        let file = File::from(dup_fd);
+        let mut buf = vec![0u8; payload.len()];
+        file.read_exact_at(&mut buf, 0)
+            .expect("read from dup_fd before release");
+        assert_eq!(&buf, payload);
+
+        // Releasing the region must close the host's copy, not our duplicated fd.
+        host.release_region(region.id).expect("release_region");
+        assert!(registry.dup_backing_fd(region.id).is_none());
+
+        let mut after_release = vec![0u8; payload.len()];
+        file.read_exact_at(&mut after_release, 0)
+            .expect("dup_fd must remain valid after host.release_region");
+        assert_eq!(&after_release, payload);
+    }
+
+    #[test]
+    fn dup_backing_fd_private_file_nonzero_offset() {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let ps = host.page_size();
+
+        let tmp = TempDir::new("dup-backing-private-file");
+        let path = tmp.path().join("backing.bin");
+        let mut content = vec![0x11u8; ps * 2];
+        let marker = b"rvisor-private-file-page1-payload";
+        content[ps..ps + marker.len()].copy_from_slice(marker);
+        fs::write(&path, &content).expect("write temp file");
+
+        let src = host
+            .register_readonly_path(&path)
+            .expect("register_readonly_path");
+        let file_offset = ps as u64;
+        let region = host
+            .map_readonly_private(src, file_offset, ps)
+            .expect("map_readonly_private");
+
+        let (dup_fd, returned_offset) = registry
+            .dup_backing_fd(region.id)
+            .expect("dup_backing_fd for PrivateFile");
+        assert_eq!(returned_offset, file_offset);
+        assert_ne!(
+            fcntl_getfd(dup_fd.as_raw_fd()) & FD_CLOEXEC,
+            0,
+            "duplicated PrivateFile fd must have FD_CLOEXEC set"
+        );
+
+        let file = File::from(dup_fd);
+        let mut buf = vec![0u8; marker.len()];
+        file.read_exact_at(&mut buf, returned_offset)
+            .expect("read PrivateFile dup_fd at returned offset");
+        assert_eq!(&buf, marker);
+
+        host.release_region(region.id).expect("release_region");
+        host.unregister_source(src).expect("unregister_source");
+    }
+
+    #[test]
+    fn dup_backing_fd_rejects_private_anon() {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let ps = host.page_size();
+
+        let region = host.alloc_region(ps).expect("alloc_region");
+        assert!(registry.dup_backing_fd(region.id).is_none());
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn dup_backing_fd_rejects_unknown_and_negative_fd() {
+        let registry = BackingRegistry::new();
+        assert!(registry.dup_backing_fd(RegionId(u64::MAX)).is_none());
+
+        for (raw_id, kind, fd) in [
+            (BackingRegistry::next_id(), RegionKind::SharedMemfd, -1),
+            (BackingRegistry::next_id(), RegionKind::PrivateFile, -1),
+            (BackingRegistry::next_id(), RegionKind::SharedMemfd, -42),
+        ] {
+            let id = RegionId(raw_id);
+            registry.register(
+                id,
+                BackingEntry {
+                    fd,
+                    fd_offset: 0,
+                    base: 0,
+                    len: 4096,
+                    kind,
+                },
+            );
+            assert!(
+                registry.dup_backing_fd(id).is_none(),
+                "negative fd {fd} ({kind:?}) must be rejected"
+            );
+            registry.unregister(id);
+        }
     }
 }
