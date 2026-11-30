@@ -2,7 +2,7 @@
 
 **Status:** measurement and feasibility note for open decision 4 in `docs/roadmap/platform-arm64.md`. Nothing here is built into `SeccompTrapPlatform`.
 **Owner swath:** `platform` (arm64).
-**Companion benchmark:** `crates/rvisor-kernel-platform/benches/trap_split.rs` (`cargo bench -p rvisor-kernel-platform --bench trap_split`). Results: `crates/rvisor-kernel-platform/BENCHMARKS.md`, section "arm64 trap-cost split and syscall-site patching ceiling". Every number below is from that section: an Apple M3 Pro running Linux 6.12 in Docker, a shared and busy VM. Native numbers are owed.
+**Companion benchmark:** `crates/rvisor-kernel-platform/benches/trap_split.rs` (`cargo bench -p rvisor-kernel-platform --bench trap_split`). Results: `crates/rvisor-kernel-platform/BENCHMARKS.md`, sections "arm64 trap-cost split and syscall-site patching ceiling" (Apple M3 Pro in Docker, `71937fa`) and "Native arm64 (Neoverse-V1) post-#485 & #322" (native Neoverse-V1 with SVE, `7847a909`, issue #526).
 
 ---
 
@@ -22,7 +22,21 @@ Five-run medians, ns per `getpid` round trip, spinning hand-off (`spin_ns = 50 u
 
 K4 and H1 each copy the 272-byte register block, which F1 copies once, so the "rest" row is understated by about one copy (a few ns). The seccomp filter (14 ns, a second one 2 ns) and live NEON state (10 ns) are inside the spread. The `SIGSYS` frame here holds one 528-byte `fpsimd` record and nothing else, guest FP writes or not; this CPU has no SVE, so whether an SVE host adds an `sve` record with register payload is open (the bench's K0s/K3s rows run only on SVE hosts).
 
-So about 56 % of the trap (536 of 950 ns) is the kernel's signal round trip, the part patching removes; the hand-off and the rest of `run()` stay.
+So about 56 % of the trap (536 of 950 ns) is the kernel's signal round trip on the Docker VM, the part patching removes; the hand-off and the rest of `run()` stay.
+
+**Native Neoverse-V1 (issue #526, `7847a909`, Linux 7.0, SVE present, idle, 5-run medians):**
+
+| Part | ns | Share of `F1` |
+|---|---:|---:|
+| Trap and `SIGSYS` delivery to the stub handler (`K3 - K5`) | 1,055.0 (1,043.5–1,071.4) | 42.0 % |
+| `rt_sigreturn` (`K5`) | 644.7 (644.2–653.0) | 25.6 % |
+| Stub handler's register work (`K4 - K3`) | 27.0 (8.7–34.5) | 1.1 % |
+| Hand-off between stub and warden processes (`H1`) | 352.8 (251.7–366.5) | 14.0 % |
+| Rest of `Platform::run` and noise (`F1 - K4 - H1`) | 436.2 (379.6–566.0) | 17.4 % |
+| **Whole `SeccompTrapPlatform::run` (`F1`)** | **2,513.8 (2,468.4–2,631.1)** | |
+| Native `svc` (`K0`) | 217.6 (216.5–218.0) | |
+
+On native Neoverse-V1, the kernel signal round trip (`K3` = 1,702.8 ns) is **67.7 %** of `F1` (larger than the 56 % on the Docker VM), and the vCPU-shaped filter adds 91.0 ns on a native `svc` (`K2 - K0`, second filter +59.1 ns). **SVE question settled:** across all 5 runs and all rows (`K3`, `K3n`, `K3s`, `K4`, `K5`), the `SIGSYS` frame carries `fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes` — only a 16-byte header-only `sve` record with **no SVE register payload**, even when the guest just wrote `z0-z31` (`K3s`), because the arm64 syscall ABI discards SVE state above 128 bits on syscall entry. Live SVE writes (`K3s` = 1,968.2 ns, `K0s` = 239.0 ns) do add **+233.2 ns** (229.6–259.0) of kernel trap/clear overhead (`(K3s - K0s) - (K3 - K0)`), whereas live NEON writes (−8.7 ns) remain inside the spread.
 
 ## 2. The ceiling, and what the prototype is and is not
 
@@ -45,7 +59,7 @@ What it is not:
 7. **No FP path.** The stub's `CMD_GET_FP` / `CMD_SET_FP` read and write the `fpsimd` record of the signal frame; a patched exit has no frame, so `get_fp_state` / `set_fp_state` (and with them guest signal delivery and snapshots) need a path that reads and writes `v0`-`v31` live, and `CMD_DRAIN_KICK` the same.
 8. **Slow path not exercised.** Every call matches the trampoline's `x8`; the slow path (an `svc` issued inside the trampoline) never runs, and its pc needs the fix-up of 3.4.
 
-With one filtered `gettid` for the lookup (about K2 = 159 ns here) and the `run()` bookkeeping, a real patched site would be about 560 ns, 41 % under F1 on this VM. That is an estimate from parts, not a measurement.
+With one filtered `gettid` for the lookup (about K2 = 159 ns here) and the `run()` bookkeeping, a real patched site would be about 560 ns, 41 % under F1 on this VM. On native Neoverse-V1 (`7847a909`, issue #526), `P1` measures **403.1 ns** (319.6–419.2) against `F1` = **2,513.8 ns** (2,468.4–2,631.1): a 6.2× loose ceiling (2,119.6 ns saved), **3.0×** (~839 ns) once `run()`'s bookkeeping (436.2 ns) stays, and roughly **1,148 ns** (~**2.2×**, ~54 % under `F1`) with one filtered `gettid` lookup (`K2` = 308.6 ns). Those are estimates from parts, not a full-implementation measurement.
 
 ## 3. Feasibility, checked
 
@@ -99,12 +113,15 @@ In google/gvisor at `bed29d1f9a74a74d98c112c3f0308177a522621c`, `pkg/sentry/plat
 
 ## 4. Recommendation
 
-**Do not build it now.** The ceiling is real (668 ns of 950 saved at the platform layer on this VM by the loose bound, about 548 ns once `run()`'s bookkeeping stays, an estimated 390 ns with a robust per-thread lookup), but the arm64 version needs a `[contract]` layout change, a per-thread lookup that costs a syscall or fails for Go, a private-text remap in the stub, trampoline-aware signal handling, a slow-path pc fix-up, a frame-less FP path, a slot table under contention, and a second exit path for syscalls that change the pc. That is far more than the x86-64 version, for a win of uncertain size end to end.
+**Do not build it now — holds after native Neoverse-V1 measurement (issue #526).** On native Neoverse-V1 the kernel signal round trip is indeed a larger share of the trap than in Docker (67.7 % vs 56 %: `K3` = 1,703 of 2,514 ns), giving a 6.2× loose ceiling (2,120 ns saved), 3.0× keeping `run()` bookkeeping, and an estimated ~2.2× (~1,148 ns, 54 % under `F1`) with a `gettid` lookup. Even so, the recommendation stands:
 
-What would have to be true first:
+- `SeccompTrapPlatform` on native Neoverse-V1 is *already* 1.5× faster than `runsc --platform=systrap` on `getpid` (2.49 µs vs 3.78 µs in `runsc_scoreboard`, and 2.61 µs through the full `rvisor-warden` in `cargo xtask bench runtime`), so syscall-trap latency is not losing to `runsc`.
+- All arm64-specific architectural costs remain unchanged: a `[contract]` layout change (`ARM64_LAYOUT` trampoline windows), a per-thread lookup that costs a syscall (`gettid`) or fails for Go, a `MAP_PRIVATE` text remap in the stub, trampoline-aware kick handling, a slow-path pc fix-up, a frame-less FP path, a slot table under contention, and a second exit path for syscalls that change the pc.
 
-1. **Native split.** `trap_split` on native arm64 (requested on GitHub) shows the kernel part still dominating there. The rented Neoverse-V1 machine had a 230 ns native `svc` and a 2.36 µs trap, so the split there may look different.
-2. **It matters end to end.** A warden-level profile (`cargo xtask bench runtime` on `SeccompTrapPlatform`) shows the platform trap is a large share of a syscall-heavy guest's cost once the warden's own dispatch is counted.
-3. **The lookup is designed against the multi-vCPU stub of #322** (now on `main`): per-slot shared memory, vCPU threads as separate thread groups in one `mm`.
+What would have to be true to revisit:
+
+1. **Native split (answered in #526):** `trap_split` on native Neoverse-V1 confirmed the kernel part dominates (67.7 %, `K3` = 1,703 of 2,514 ns) and SVE adds no register payload to the `SIGSYS` frame (16-byte header only).
+2. **It matters end to end:** real syscall-heavy workloads under `rvisor-warden` show the ~2.5–2.6 µs platform trap dominating total runtime once the warden's own dispatch is counted.
+3. **The lookup is designed against the multi-vCPU stub of #322** (on `main`): per-slot shared memory, vCPU threads as separate thread groups in one `mm`.
 
 If those hold, the smallest production shape is: patch only `svc #0` to `b` for hot sites (warden-chosen after N traps, never on request from guest memory) whose page lies in a new fixed trampoline window of `ARM64_LAYOUT`; per-site trampoline with `x8` specialisation; `swpal` scratch slot; `gettid` lookup in stub code in the vCPU filter's window; return by `br` to the per-site epilogue `mov x8, #nr; b site + 4`; a slow path (unknown `x8`, all slots held) that puts `x8` back and issues `svc`, with the warden mapping its pc to site + 4; live `v0`-`v31` reads and writes for the FP commands; `rt_sigreturn` from a stub-built frame (K5, about 239 ns here) when the warden changes the pc; private remap of patched pages; everything else stays on `SIGSYS`. Start with static non-PIE guests, where the text is a few MiB from a low window.
