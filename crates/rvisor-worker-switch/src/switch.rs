@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mio::unix::SourceFd;
@@ -146,6 +146,39 @@ impl EgressSink for CaptureEgressSink {
     fn on_egress(&self, pkt: EgressPacket) {
         self.packets.lock().unwrap().push(pkt);
     }
+}
+
+// ============================================================================
+// Egress Uplink (where internet-bound packets leave when no edge carries them)
+// ============================================================================
+
+/// Takes the packets a sandbox sends to the internet, in place of the tunnel to an edge.
+/// Replies come back through [`Switch::deliver_egress_return`].
+pub trait EgressUplink: Send + Sync {
+    /// One frame from `job_id` of `tenant_id` that passed source validation and egress
+    /// policy. It may be a TCP GSO frame. Called on the dataplane thread with the switch's
+    /// state lock held: it must not block or call back into the switch.
+    fn send(&self, job_id: JobId, tenant_id: TenantId, frame: NicFrame);
+
+    /// `job_id` left this switch (unregistered or moved out). Same calling rules as `send`;
+    /// no `send` for `job_id` follows unless it registers again.
+    fn sandbox_removed(&self, job_id: JobId);
+}
+
+/// The return half of an [`EgressUplink`], implemented by [`Switch`].
+pub trait EgressReturn: Send + Sync {
+    /// Put `frame` on `job_id`'s NIC. A frame dropped by the receive rate limit is `Ok`.
+    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError>;
+}
+
+/// Why [`EgressReturn::deliver`] did not put a frame on a NIC.
+#[derive(Debug)]
+pub enum ReturnError {
+    /// The NIC is full: the frame, to be offered again.
+    Full(NicFrame),
+    /// The sandbox is not registered here or its lease has expired: the uplink drops (and
+    /// resets) its flows, since it may already run elsewhere.
+    Gone,
 }
 
 // ============================================================================
@@ -391,6 +424,12 @@ pub struct SwitchStats {
     pub gso_segments_emitted: u64,
     pub gro_frames_delivered: u64,
     pub egress_forwarded_datagrams: u64,
+    /// Frames handed to the [`EgressUplink`].
+    pub egress_uplink_frames: u64,
+    /// Frames the uplink returned that reached a sandbox's NIC.
+    pub egress_return_frames: u64,
+    /// Frames the uplink returned for a sandbox that is not registered.
+    pub egress_return_drops: u64,
     pub dns_queries_handled: u64,
     pub control_endpoint_delivered: u64,
     pub control_prefix_drops: u64,
@@ -526,6 +565,7 @@ pub struct Switch {
     upstream_dns: Arc<dyn UpstreamResolver>,
     clock: Arc<dyn MonotonicClock>,
     egress_sink: Option<Arc<dyn EgressSink>>,
+    egress_uplink: OnceLock<Arc<dyn EgressUplink>>,
     nonce_gen: NonceGenerator,
     state: Mutex<SwitchState>,
     poll: Mutex<Poll>,
@@ -574,6 +614,7 @@ impl Switch {
             upstream_dns,
             clock,
             egress_sink,
+            egress_uplink: OnceLock::new(),
             nonce_gen,
             state: Mutex::new(SwitchState {
                 sandboxes: HashMap::new(),
@@ -594,6 +635,48 @@ impl Switch {
             tunnel_tx: Mutex::new(TunnelTxRun::default()),
             tunnel_rx_buf: Mutex::new(vec![0u8; 65_536]),
         })
+    }
+
+    /// Send internet-bound packets to `uplink` from now on, instead of tunnelling them to an
+    /// edge. Set once, before sandboxes send.
+    pub fn set_egress_uplink(&self, uplink: Arc<dyn EgressUplink>) -> Result<(), SwitchError> {
+        self.egress_uplink
+            .set(uplink)
+            .map_err(|_| SwitchError::InvalidConfig("egress uplink already set"))
+    }
+
+    /// Deliver a frame an [`EgressUplink`] produced to `job_id`'s NIC, under the same lease
+    /// fence and receive rate limit as tunnelled traffic. See [`EgressReturn::deliver`].
+    pub fn deliver_egress_return(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError> {
+        let now = self.clock.now_ms();
+        let bytes = frame.payload.len() as u64;
+        let mut st = self.state.lock().unwrap();
+        let Some(sb) = st.sandboxes.get_mut(&job_id) else {
+            st.stats.egress_return_drops += 1;
+            return Err(ReturnError::Gone);
+        };
+        if now >= sb.lease_deadline_ms {
+            st.stats.lease_fenced_drops += 1;
+            return Err(ReturnError::Gone);
+        }
+        if !sb.rx_limiter.allow(bytes, 1, now) {
+            st.stats.rate_limited_drops += 1;
+            return Ok(());
+        }
+        if sb.nic.rx_enqueue_batch(std::slice::from_ref(&frame)) == 0 {
+            sb.rx_limiter.refund(bytes, 1);
+            return Err(ReturnError::Full(frame));
+        }
+        st.stats.egress_return_frames += 1;
+        Ok(())
+    }
+
+    /// Called with the state lock held, as is [`EgressUplink::send`], so an uplink never sees a
+    /// frame for a sandbox after its removal.
+    fn uplink_sandbox_removed(&self, job_id: JobId) {
+        if let Some(uplink) = self.egress_uplink.get() {
+            uplink.sandbox_removed(job_id);
+        }
     }
 
     /// Local bound UDP tunnel address of this switch.
@@ -739,6 +822,7 @@ impl Switch {
 
     fn remove_sandbox(&self, st: &mut SwitchState, id: JobId) -> Option<LocalSandbox> {
         let sb = st.sandboxes.remove(&id)?;
+        self.uplink_sandbox_removed(id);
         if let Some(token) = sb.token {
             st.tokens.remove(&token);
             if let Some(fd) = sb.nic.tx_wake_fd() {
@@ -755,6 +839,7 @@ impl Switch {
         let now = self.clock.now_ms();
         let mut st = self.state.lock().unwrap();
         let sb = self.remove_sandbox(&mut st, job_id)?;
+        drop(st);
         Some(
             sb.policy_engine
                 .export_state(sb.job_id, sb.tenant_id, sb.network_id, now),
@@ -1682,12 +1767,30 @@ impl Switch {
                 }
             };
 
-            let epoch = sb.epoch;
+            let (epoch, tenant_id) = (sb.epoch, sb.tenant_id);
             let decision = sb
                 .policy_engine
                 .evaluate_egress(parsed, frame.payload.clone(), now);
             match decision {
-                EgressDecision::Allow(pkts) => (target_region, epoch, pkts),
+                EgressDecision::Allow(pkts) => {
+                    if let Some(uplink) = self.egress_uplink.get() {
+                        st.stats.egress_uplink_frames += pkts.len() as u64;
+                        for pkt in pkts {
+                            let mut header = frame.header;
+                            header.payload_len = pkt.len() as u32;
+                            uplink.send(
+                                src_id,
+                                tenant_id,
+                                NicFrame {
+                                    header,
+                                    payload: pkt,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    (target_region, epoch, pkts)
+                }
                 EgressDecision::Hold => return,
                 EgressDecision::Deny(_) => {
                     st.stats.egress_policy_drops += 1;
@@ -2104,6 +2207,110 @@ impl Switch {
         Ok(())
     }
 
+    // ------------------------------------------------------------------------
+    // Internal Live-Upgrade Handover Hooks (M8, consumed by `crate::upgrade`)
+    // ------------------------------------------------------------------------
+
+    pub(crate) fn policy_token_key(&self) -> &[u8; 32] {
+        &self.config.policy_token_key
+    }
+
+    pub(crate) fn clock_now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub(crate) fn snapshot_for_upgrade(&self) -> UpgradePrepareSnapshot {
+        let now = self.clock.now_ms();
+        let st = self.state.lock().unwrap();
+        let mut sandboxes: Vec<UpgradeSandboxSnapshot> = st
+            .sandboxes
+            .values()
+            .map(|sb| {
+                let exported =
+                    sb.policy_engine
+                        .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
+                let sealed_state_token =
+                    seal_sandbox_state(&exported, &self.config.policy_token_key);
+                let shm_nic = sb.nic.as_shm_nic().map(|_| Arc::clone(&sb.nic));
+                UpgradeSandboxSnapshot {
+                    job_id: sb.job_id,
+                    tenant_id: sb.tenant_id,
+                    network_id: sb.network_id,
+                    epoch: sb.epoch,
+                    remaining_lease_ms: sb.lease_deadline_ms.saturating_sub(now),
+                    egress_blocks: sb.egress_blocks.clone(),
+                    dedicated_ingress_ips: sb.dedicated_ingress_ips.clone(),
+                    egress_policy: sb.policy_engine.policy.clone(),
+                    rate_limits: sb.tx_limiter.limits(),
+                    sealed_state_token,
+                    shm_nic,
+                }
+            })
+            .collect();
+        sandboxes.sort_by_key(|s| (s.job_id.shard, s.job_id.sequence));
+        let location_entries = st.location_cache.export_fresh(now);
+        UpgradePrepareSnapshot {
+            sandboxes,
+            location_entries,
+        }
+    }
+
+    pub(crate) fn retire_for_upgrade_commit(
+        &self,
+    ) -> Result<UpgradeCommitSnapshot, crate::shm_nic::ShmNicError> {
+        let now = self.clock.now_ms();
+        let mut st = self.state.lock().unwrap();
+        let mut ids: Vec<JobId> = st.sandboxes.keys().copied().collect();
+        ids.sort_by_key(|id| (id.shard, id.sequence));
+
+        let mut deltas = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(mut sb) = self.remove_sandbox(&mut st, id) else {
+                continue;
+            };
+            // Flush any buffered GRO buckets into the RX ring before detaching so no
+            // coalesced segments are lost across the switch swap.
+            let mut gro_flushed = Vec::new();
+            sb.gro.flush_all(&mut gro_flushed);
+            if !gro_flushed.is_empty() && now < sb.lease_deadline_ms {
+                sb.nic.rx_enqueue_batch(&gro_flushed);
+            }
+
+            let exported =
+                sb.policy_engine
+                    .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
+            let sealed_state_token = seal_sandbox_state(&exported, &self.config.policy_token_key);
+            let shm_cursors = if let Some(shm) = sb.nic.as_shm_nic() {
+                Some(shm.detach_for_handover()?)
+            } else {
+                None
+            };
+            deltas.push(UpgradeSandboxCommitDelta {
+                job_id: sb.job_id,
+                remaining_lease_ms: sb.lease_deadline_ms.saturating_sub(now),
+                sealed_state_token,
+                shm_cursors,
+            });
+        }
+
+        let location_entries = st.location_cache.export_fresh(now);
+        st.moving_out.clear();
+        st.pending_move_in.clear();
+        Ok(UpgradeCommitSnapshot {
+            sandboxes: deltas,
+            location_entries,
+        })
+    }
+
+    pub(crate) fn install_upgraded_location_entries(&self, entries: &[(LocationEntry, u64)]) {
+        let now = self.clock.now_ms();
+        let mut st = self.state.lock().unwrap();
+        for &(entry, remaining_ttl_ms) in entries {
+            st.location_cache
+                .upsert_with_remaining_ttl(entry, remaining_ttl_ms, now);
+        }
+    }
+
     /// Send the queued tunnel datagrams ([`SwitchConfig::tunnel_tx_gso`]).
     fn flush_tunnel_tx(&self) {
         if self.config.tunnel_tx_gso {
@@ -2129,6 +2336,43 @@ impl Switch {
         st.stats.tunnel_tx_datagrams += sent as u64;
         st.stats.tunnel_tx_batched_sends += u64::from(batched);
     }
+}
+
+impl EgressReturn for Switch {
+    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError> {
+        self.deliver_egress_return(job_id, frame)
+    }
+}
+
+pub(crate) struct UpgradeSandboxSnapshot {
+    pub(crate) job_id: JobId,
+    pub(crate) tenant_id: TenantId,
+    pub(crate) network_id: u64,
+    pub(crate) epoch: PlacementEpoch,
+    pub(crate) remaining_lease_ms: u64,
+    pub(crate) egress_blocks: Vec<EgressBlock>,
+    pub(crate) dedicated_ingress_ips: Vec<DedicatedIngressIp>,
+    pub(crate) egress_policy: EgressPolicy,
+    pub(crate) rate_limits: RateLimits,
+    pub(crate) sealed_state_token: Vec<u8>,
+    pub(crate) shm_nic: Option<Arc<dyn NicPort>>,
+}
+
+pub(crate) struct UpgradePrepareSnapshot {
+    pub(crate) sandboxes: Vec<UpgradeSandboxSnapshot>,
+    pub(crate) location_entries: Vec<(LocationEntry, u64)>,
+}
+
+pub(crate) struct UpgradeSandboxCommitDelta {
+    pub(crate) job_id: JobId,
+    pub(crate) remaining_lease_ms: u64,
+    pub(crate) sealed_state_token: Vec<u8>,
+    pub(crate) shm_cursors: Option<(u64, u64)>,
+}
+
+pub(crate) struct UpgradeCommitSnapshot {
+    pub(crate) sandboxes: Vec<UpgradeSandboxCommitDelta>,
+    pub(crate) location_entries: Vec<(LocationEntry, u64)>,
 }
 
 fn schedule(st: &mut SwitchState, id: JobId, ready: &mut Vec<JobId>) {
