@@ -25,6 +25,14 @@ class SandboxState(enum.IntEnum):
     RUNNING = 1
     EXITED = 2
 
+class RestoreMode(enum.IntEnum):
+    RESUME = 0
+    CLONE = 1
+
+class SnapshotMode(enum.IntEnum):
+    FORK = 0
+    STOP = 1
+
 @dataclass
 class CreateSandboxRequest:
     request_id: bytes
@@ -477,6 +485,191 @@ class TerminateSandboxResponse:
         return obj
 
 @dataclass
+class RestoreSandboxRequest:
+    request_id: bytes
+    manifest_digest: bytes
+    mode: RestoreMode
+    job_shard: int
+    job_seq: int
+    tier: JobTier
+    preemption: PreemptionOutcome
+    wait_ready: bool
+    cpu_millis: int
+    memory_mib: int
+    name: str
+
+    def encode(self) -> bytes:
+        parts: List[bytes] = []
+        if len(self.request_id) != 16: raise ValueError('request_id must be 16 bytes')
+        parts.append(self.request_id)
+        if len(self.manifest_digest) != 32: raise ValueError('manifest_digest must be 32 bytes')
+        parts.append(self.manifest_digest)
+        parts.append(struct.pack('<B', int(self.mode)))
+        parts.append(struct.pack('<H', self.job_shard))
+        parts.append(struct.pack('<Q', self.job_seq))
+        parts.append(struct.pack('<B', int(self.tier)))
+        parts.append(struct.pack('<B', int(self.preemption)))
+        parts.append(struct.pack('<B', 1 if self.wait_ready else 0))
+        parts.append(struct.pack('<I', self.cpu_millis))
+        parts.append(struct.pack('<I', self.memory_mib))
+        _b = self.name.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
+        body = b''.join(parts)
+        return struct.pack('<I', len(body)) + body
+
+    @classmethod
+    def decode_from(cls, buf: memoryview, offset: int) -> Tuple['RestoreSandboxRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
+        (body_len,) = struct.unpack_from('<I', buf, offset)
+        offset += 4
+        end = offset + body_len
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 16 > sub_len: raise ValueError('truncated bytes16 field request_id')
+        request_id = bytes(sub[cur:cur + 16]); cur += 16
+        if cur + 32 > sub_len: raise ValueError('truncated bytes32 field manifest_digest')
+        manifest_digest = bytes(sub[cur:cur + 32]); cur += 32
+        if cur + 1 > sub_len: raise ValueError('truncated enum field mode')
+        mode = RestoreMode(sub[cur]); cur += 1
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 1 > sub_len: raise ValueError('truncated enum field tier')
+        tier = JobTier(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated enum field preemption')
+        preemption = PreemptionOutcome(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated bool field wait_ready')
+        _wait_ready_b = sub[cur]; cur += 1
+        if _wait_ready_b not in (0, 1): raise ValueError(f'invalid bool byte {_wait_ready_b} for wait_ready')
+        wait_ready = _wait_ready_b == 1
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field cpu_millis')
+        (cpu_millis,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field memory_mib')
+        (memory_mib,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated string len for name')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for name')
+        name = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
+        # Forward-compatibility: skip any unknown trailing bytes inside body_len.
+        return cls(
+            request_id=request_id,
+            manifest_digest=manifest_digest,
+            mode=mode,
+            job_shard=job_shard,
+            job_seq=job_seq,
+            tier=tier,
+            preemption=preemption,
+            wait_ready=wait_ready,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+            name=name,
+        ), end
+
+    @classmethod
+    def decode(cls, data: bytes) -> 'RestoreSandboxRequest':
+        obj, _ = cls.decode_from(memoryview(data), 0)
+        return obj
+
+@dataclass
+class SnapshotSandboxRequest:
+    job_shard: int
+    job_seq: int
+    mode: SnapshotMode
+
+    def encode(self) -> bytes:
+        parts: List[bytes] = []
+        parts.append(struct.pack('<H', self.job_shard))
+        parts.append(struct.pack('<Q', self.job_seq))
+        parts.append(struct.pack('<B', int(self.mode)))
+        body = b''.join(parts)
+        return struct.pack('<I', len(body)) + body
+
+    @classmethod
+    def decode_from(cls, buf: memoryview, offset: int) -> Tuple['SnapshotSandboxRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
+        (body_len,) = struct.unpack_from('<I', buf, offset)
+        offset += 4
+        end = offset + body_len
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 1 > sub_len: raise ValueError('truncated enum field mode')
+        mode = SnapshotMode(sub[cur]); cur += 1
+        # Forward-compatibility: skip any unknown trailing bytes inside body_len.
+        return cls(
+            job_shard=job_shard,
+            job_seq=job_seq,
+            mode=mode,
+        ), end
+
+    @classmethod
+    def decode(cls, data: bytes) -> 'SnapshotSandboxRequest':
+        obj, _ = cls.decode_from(memoryview(data), 0)
+        return obj
+
+@dataclass
+class SnapshotSandboxResponse:
+    job_shard: int
+    job_seq: int
+    manifest_digest: bytes
+    captured_parts: int
+
+    def encode(self) -> bytes:
+        parts: List[bytes] = []
+        parts.append(struct.pack('<H', self.job_shard))
+        parts.append(struct.pack('<Q', self.job_seq))
+        if len(self.manifest_digest) != 32: raise ValueError('manifest_digest must be 32 bytes')
+        parts.append(self.manifest_digest)
+        parts.append(struct.pack('<B', self.captured_parts))
+        body = b''.join(parts)
+        return struct.pack('<I', len(body)) + body
+
+    @classmethod
+    def decode_from(cls, buf: memoryview, offset: int) -> Tuple['SnapshotSandboxResponse', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
+        (body_len,) = struct.unpack_from('<I', buf, offset)
+        offset += 4
+        end = offset + body_len
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 32 > sub_len: raise ValueError('truncated bytes32 field manifest_digest')
+        manifest_digest = bytes(sub[cur:cur + 32]); cur += 32
+        if cur + 1 > sub_len: raise ValueError('truncated u8 field captured_parts')
+        captured_parts = sub[cur]; cur += 1
+        # Forward-compatibility: skip any unknown trailing bytes inside body_len.
+        return cls(
+            job_shard=job_shard,
+            job_seq=job_seq,
+            manifest_digest=manifest_digest,
+            captured_parts=captured_parts,
+        ), end
+
+    @classmethod
+    def decode(cls, data: bytes) -> 'SnapshotSandboxResponse':
+        obj, _ = cls.decode_from(memoryview(data), 0)
+        return obj
+
+@dataclass
 class ExecStreamRequest:
     job_shard: int
     job_seq: int
@@ -583,6 +776,8 @@ METHOD_GET_SANDBOX = 2
 METHOD_LIST_SANDBOXES = 3
 METHOD_TERMINATE_SANDBOX = 4
 METHOD_STREAM_EXEC = 5
+METHOD_RESTORE_SANDBOX = 6
+METHOD_SNAPSHOT_SANDBOX = 7
 
 class EdgeServiceClient:
     def __init__(self, conn, *, auth_token: Optional[str] = None) -> None:
@@ -612,4 +807,14 @@ class EdgeServiceClient:
     def open_stream_exec(self, *, deadline_ms: int = 5000, auth_token: Optional[str] = None, metadata=None, durable: bool = False, stale_ok: bool = False):
         tok = self.auth_token if auth_token is None else auth_token
         return self.conn.open_stream(METHOD_STREAM_EXEC, deadline_ms=deadline_ms, auth_token=tok, metadata=metadata, durable=durable, stale_ok=stale_ok)
+
+    def restore_sandbox(self, req: RestoreSandboxRequest, *, deadline_ms: int = 5000, auth_token: Optional[str] = None, metadata=None, durable: bool = False, stale_ok: bool = False) -> CreateSandboxResponse:
+        tok = self.auth_token if auth_token is None else auth_token
+        raw = self.conn.call_unary(METHOD_RESTORE_SANDBOX, req.encode(), deadline_ms=deadline_ms, auth_token=tok, metadata=metadata, durable=durable, stale_ok=stale_ok)
+        return CreateSandboxResponse.decode(raw)
+
+    def snapshot_sandbox(self, req: SnapshotSandboxRequest, *, deadline_ms: int = 5000, auth_token: Optional[str] = None, metadata=None, durable: bool = False, stale_ok: bool = False) -> SnapshotSandboxResponse:
+        tok = self.auth_token if auth_token is None else auth_token
+        raw = self.conn.call_unary(METHOD_SNAPSHOT_SANDBOX, req.encode(), deadline_ms=deadline_ms, auth_token=tok, metadata=metadata, durable=durable, stale_ok=stale_ok)
+        return SnapshotSandboxResponse.decode(raw)
 
