@@ -1,6 +1,6 @@
-//! `get_fp_state` / `set_fp_state` on x86-64 `SeccompTrapPlatform` and `PtracePlatform`
-//! carry the host's whole standard-format XSAVE image (issue 384), and no image a guest
-//! can hand them breaks the stub.
+//! `get_fp_state` / `set_fp_state` on x86-64 `SeccompTrapPlatform`, `PtracePlatform`,
+//! and `KvmPlatform` carry the standard-format XSAVE image (issue 384), and no image
+//! a guest can hand them breaks the stub or vCPU.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -14,7 +14,7 @@ use rvisor_kernel_core::{
     SpaceId, VcpuConfig, VcpuId,
 };
 use rvisor_kernel_platform::{
-    BackingRegistry, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
+    BackingRegistry, KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
 };
 
 const CODE_VA: u64 = 0x0100_0000;
@@ -74,7 +74,9 @@ impl<P: Platform> Guest<P> {
         let space = plat.new_address_space().expect("space");
         let code = host.alloc_backing(PAGE_SIZE as usize).expect("code");
         let stack = host.alloc_backing(PAGE_SIZE as usize).expect("stack");
-        let add: [u8; 4] = if std::is_x86_feature_detected!("avx2") {
+        let add: [u8; 4] = if (plat.caps().fp_state.feature_mask & 0x4) != 0
+            && std::is_x86_feature_detected!("avx2")
+        {
             [0xc5, 0xfd, 0xd4, 0xc1]
         } else {
             [0x66, 0x0f, 0xd4, 0xc1]
@@ -364,4 +366,39 @@ fn ptrace_fp_state_is_the_hosts_xsave_image() {
     extended_state_round_trips(&g);
     hostile_images_are_sanitised(&g);
     pkru_is_not_loaded_from_images(&g);
+}
+
+#[test]
+fn kvm_fp_state_is_the_kvm_xsave_image() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat = match KvmPlatform::with_registry(registry) {
+        Ok(p) => p,
+        Err(PlatformError::Unsupported) => {
+            eprintln!("NOTE: no usable /dev/kvm; KvmPlatform XSAVE check skipped");
+            return;
+        }
+        Err(e) => panic!("unexpected KvmPlatform::with_registry error: {e:?}"),
+    };
+    let g = Guest::new(plat, host);
+    let fp = g.plat.caps().fp_state;
+    // KVM exposes x87/SSE/AVX/AVX-512 (never PKRU/MPX/AMX).
+    assert_eq!(
+        fp.feature_mask & !0xe7,
+        0,
+        "unexpected KVM xcr0 {:#x}",
+        fp.feature_mask
+    );
+    assert_eq!(fp.align, if fp.size > 512 { 64 } else { 16 });
+    let vcpu = g.plat.new_vcpu(&VcpuConfig::default()).unwrap();
+    let init = g.get(vcpu);
+    assert_eq!(&init[..2], &0x037fu16.to_le_bytes());
+    assert_eq!(&init[MXCSR..MXCSR + 4], &0x1f80u32.to_le_bytes());
+    if fp.size > 512 {
+        assert_eq!(rd64(&init, BV), 3);
+    }
+    g.plat.destroy_vcpu(vcpu).unwrap();
+
+    extended_state_round_trips(&g);
+    hostile_images_are_sanitised(&g);
 }

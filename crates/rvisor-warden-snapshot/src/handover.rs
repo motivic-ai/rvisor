@@ -460,6 +460,14 @@ pub enum HandoverMessage {
         handover_id: u64,
         placement_epoch: PlacementEpoch,
     },
+    /// Green -> Blue: immediate commit-receipt confirmation sent after Green receives
+    /// and validates `Commit` and strictly before Green resumes the guest.
+    ///
+    /// Prevents pre-commit orphan races on buffered transports (where `send(Commit)`
+    /// could succeed into a socket/channel buffer after Green already crashed at
+    /// `GreenAfterReadyBeforeCommit`): Blue transitions to `CommitSent` only after
+    /// observing `CommitReceived`, while Green never resumes before sending it.
+    CommitReceived { handover_id: u64 },
     /// Green -> Blue: best-effort acknowledgement after Green resumes the guest.
     CommitAck { handover_id: u64 },
     /// Blue -> Green: best-effort abort notice sent when Blue rolls back before `Commit`.
@@ -472,6 +480,7 @@ const MSG_REJECT: u8 = 3;
 const MSG_COMMIT: u8 = 4;
 const MSG_COMMIT_ACK: u8 = 5;
 const MSG_ABORT: u8 = 6;
+const MSG_COMMIT_RECEIVED: u8 = 7;
 
 impl HandoverMessage {
     /// Encode this message into a framed binary payload starting with `"RVHO"` + version.
@@ -510,6 +519,10 @@ impl HandoverMessage {
                 out.push(MSG_COMMIT);
                 out.extend_from_slice(&handover_id.to_le_bytes());
                 out.extend_from_slice(&placement_epoch.0.to_le_bytes());
+            }
+            Self::CommitReceived { handover_id } => {
+                out.push(MSG_COMMIT_RECEIVED);
+                out.extend_from_slice(&handover_id.to_le_bytes());
             }
             Self::CommitAck { handover_id } => {
                 out.push(MSG_COMMIT_ACK);
@@ -594,6 +607,10 @@ impl HandoverMessage {
                     handover_id,
                     placement_epoch,
                 }
+            }
+            MSG_COMMIT_RECEIVED => {
+                let handover_id = u64::from_le_bytes(take_fixed::<8>(&mut cursor, "handover_id")?);
+                Self::CommitReceived { handover_id }
             }
             MSG_COMMIT_ACK => {
                 let handover_id = u64::from_le_bytes(take_fixed::<8>(&mut cursor, "handover_id")?);
@@ -899,6 +916,10 @@ pub trait HandoverTransport {
         let msg = HandoverMessage::decode(&bytes)?;
         Ok((msg, fds))
     }
+
+    /// Close this transport endpoint so the peer promptly observes EOF while
+    /// preserving any already-queued outbound frames.
+    fn close(&mut self) {}
 }
 
 /// Virtual FD buffer used by [`InMemoryHandoverTransport`] for platform-independent
@@ -916,8 +937,8 @@ impl InMemoryFd {
 
 /// Deterministic in-memory bidirectional [`HandoverTransport`] backed by `mpsc` channels.
 pub struct InMemoryHandoverTransport {
-    tx: mpsc::Sender<(Vec<u8>, Vec<InMemoryFd>)>,
-    rx: mpsc::Receiver<(Vec<u8>, Vec<InMemoryFd>)>,
+    tx: Option<mpsc::Sender<(Vec<u8>, Vec<InMemoryFd>)>>,
+    rx: Option<mpsc::Receiver<(Vec<u8>, Vec<InMemoryFd>)>>,
 }
 
 impl InMemoryHandoverTransport {
@@ -925,7 +946,16 @@ impl InMemoryHandoverTransport {
     pub fn pair() -> (Self, Self) {
         let (tx_a, rx_b) = mpsc::channel();
         let (tx_b, rx_a) = mpsc::channel();
-        (Self { tx: tx_a, rx: rx_a }, Self { tx: tx_b, rx: rx_b })
+        (
+            Self {
+                tx: Some(tx_a),
+                rx: Some(rx_a),
+            },
+            Self {
+                tx: Some(tx_b),
+                rx: Some(rx_b),
+            },
+        )
     }
 }
 
@@ -945,15 +975,28 @@ impl HandoverTransport for InMemoryHandoverTransport {
                 fds.len()
             )));
         }
-        self.tx
-            .send((payload.to_vec(), fds.to_vec()))
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(HandoverError::Transport(
+                "in-memory handover channel closed".into(),
+            ));
+        };
+        tx.send((payload.to_vec(), fds.to_vec()))
             .map_err(|_| HandoverError::Transport("peer closed in-memory handover channel".into()))
     }
 
     fn recv_frame(&mut self) -> Result<(Vec<u8>, Vec<Self::Fd>), HandoverError> {
-        self.rx
-            .recv()
+        let Some(rx) = self.rx.as_ref() else {
+            return Err(HandoverError::Transport(
+                "in-memory handover channel closed".into(),
+            ));
+        };
+        rx.recv()
             .map_err(|_| HandoverError::Transport("peer closed in-memory handover channel".into()))
+    }
+
+    fn close(&mut self) {
+        self.tx = None;
+        self.rx = None;
     }
 }
 
@@ -1284,6 +1327,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
 
     // 1. Pre-prepare crash point (guest has not even been stopped yet).
     if let Err(err) = injector.check(CrashPoint::BlueBeforePrepare) {
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         return BlueHandoverOutcome {
             final_phase: sm.phase(),
@@ -1298,6 +1342,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
 
     // 2. Preparing -> Prepared (guest is now frozen / STW).
     if let Err(err) = sm.transition(HandoverPhase::Preparing) {
+        transport.close();
         return BlueHandoverOutcome {
             final_phase: sm.phase(),
             guest_owned_by_blue: true,
@@ -1312,6 +1357,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
     let (envelope, fds) = match callbacks.prepare() {
         Ok(pair) => pair,
         Err(err) => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.thaw_on_rollback();
             return BlueHandoverOutcome {
@@ -1346,6 +1392,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
                 &[],
             );
         }
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         callbacks.thaw_on_rollback();
         BlueHandoverOutcome {
@@ -1475,7 +1522,20 @@ pub fn run_blue_handover<T: HandoverTransport>(
         return rollback(&mut sm, callbacks, transport, handover_id, true, err);
     }
 
-    // 7. THE SINGLE ATOMIC COMMIT POINT: send `Commit` to Green!
+    // 7. THE SINGLE ATOMIC COMMIT POINT: send `Commit` to Green and wait for
+    //    Green's `CommitReceived` confirmation before entering `CommitSent`.
+    //
+    //    Buffered transports (`InMemoryHandoverTransport` mpsc channels and Unix
+    //    `SOCK_STREAM` kernel buffers) can accept `send_message(&Commit)` even if
+    //    Green crashed immediately after `Ready` (`GreenAfterReadyBeforeCommit`)
+    //    and never read `Commit`. Green sends `CommitReceived` only after reading
+    //    and validating `Commit` and strictly before calling `resume_guest()`.
+    //    Therefore:
+    //    - EOF / Reject / mismatch before `CommitReceived` guarantees Green never
+    //      resumed, so Blue can safely roll back and thaw (zero orphan).
+    //    - Observing `CommitReceived` guarantees Green committed to resuming, so
+    //      Blue transitions to `CommitSent` and MUST NEVER thaw (even if
+    //      `CommitAck` is later lost at `GreenAfterCommitBeforeAck`).
     let commit_msg = HandoverMessage::Commit {
         handover_id,
         placement_epoch,
@@ -1485,12 +1545,57 @@ pub fn run_blue_handover<T: HandoverTransport>(
         return rollback(&mut sm, callbacks, transport, handover_id, false, err);
     }
 
-    // Commit has been sent! From this instant onward, Blue MUST NOT thaw or resume.
+    match transport.recv_message() {
+        Ok((HandoverMessage::CommitReceived { handover_id: rx_id }, _)) if rx_id == handover_id => {
+        }
+        Ok((HandoverMessage::CommitReceived { handover_id: rx_id }, _)) => {
+            return rollback(
+                &mut sm,
+                callbacks,
+                transport,
+                handover_id,
+                false,
+                HandoverError::HandoverIdMismatch {
+                    expected: handover_id,
+                    actual: rx_id,
+                },
+            );
+        }
+        Ok((HandoverMessage::Reject { reason, .. }, _)) => {
+            return rollback(
+                &mut sm,
+                callbacks,
+                transport,
+                handover_id,
+                false,
+                HandoverError::RejectedByPeer(reason),
+            );
+        }
+        Ok((other, _)) => {
+            return rollback(
+                &mut sm,
+                callbacks,
+                transport,
+                handover_id,
+                false,
+                HandoverError::Protocol(format!(
+                    "expected CommitReceived after Commit, got {other:?}"
+                )),
+            );
+        }
+        Err(err) => {
+            // Peer closed before sending `CommitReceived` -> Green never resumed -> safe to roll back.
+            return rollback(&mut sm, callbacks, transport, handover_id, false, err);
+        }
+    }
+
+    // Commit has been received by Green! From this instant onward, Blue MUST NOT thaw or resume.
     let _ = sm.transition(HandoverPhase::CommitSent);
     let _ = lease_fence.advance(placement_epoch);
 
     if let Err(err) = injector.check(CrashPoint::BlueAfterCommitBeforeExit) {
         // Even on a post-commit crash, Blue MUST tear down without thawing!
+        transport.close();
         callbacks.exit_after_commit();
         let _ = sm.transition(HandoverPhase::BlueExited);
         return BlueHandoverOutcome {
@@ -1551,6 +1656,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let mut sm = HandoverStateMachine::new();
 
     if let Err(err) = injector.check(CrashPoint::GreenBeforeReceive) {
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         return GreenHandoverOutcome {
             final_phase: sm.phase(),
@@ -1568,6 +1674,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let (msg, fds) = match transport.recv_message() {
         Ok(pair) => pair,
         Err(err) => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1584,6 +1691,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let envelope = match msg {
         HandoverMessage::Prepare { envelope } => envelope,
         HandoverMessage::Abort { reason, .. } => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1596,6 +1704,7 @@ pub fn run_green_handover<T: HandoverTransport>(
             };
         }
         other => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1626,6 +1735,7 @@ pub fn run_green_handover<T: HandoverTransport>(
             },
             &[],
         );
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         callbacks.abort_staged();
         GreenHandoverOutcome {
@@ -1657,6 +1767,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     }
 
     if let Err(err) = injector.check(CrashPoint::GreenAfterReceiveBeforeUpgrade) {
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         callbacks.abort_staged();
         return GreenHandoverOutcome {
@@ -1679,6 +1790,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let _ = sm.transition(HandoverPhase::AwaitingReady);
 
     if let Err(err) = injector.check(CrashPoint::GreenAfterUpgradeBeforeReady) {
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         callbacks.abort_staged();
         return GreenHandoverOutcome {
@@ -1698,6 +1810,7 @@ pub fn run_green_handover<T: HandoverTransport>(
         green_build_id,
     };
     if let Err(err) = transport.send_message(&ready_msg, &[]) {
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         callbacks.abort_staged();
         return GreenHandoverOutcome {
@@ -1712,6 +1825,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let _ = sm.transition(HandoverPhase::Ready);
 
     if let Err(err) = injector.check(CrashPoint::GreenAfterReadyBeforeCommit) {
+        transport.close();
         let _ = sm.transition(HandoverPhase::RolledBack);
         callbacks.abort_staged();
         return GreenHandoverOutcome {
@@ -1728,6 +1842,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let (decision, _) = match transport.recv_message() {
         Ok(pair) => pair,
         Err(err) => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1747,6 +1862,7 @@ pub fn run_green_handover<T: HandoverTransport>(
             placement_epoch: rx_epoch,
         } => {
             if rx_id != handover_id {
+                transport.close();
                 let _ = sm.transition(HandoverPhase::RolledBack);
                 callbacks.abort_staged();
                 return GreenHandoverOutcome {
@@ -1762,6 +1878,7 @@ pub fn run_green_handover<T: HandoverTransport>(
                 };
             }
             if rx_epoch != placement_epoch {
+                transport.close();
                 let _ = sm.transition(HandoverPhase::RolledBack);
                 callbacks.abort_staged();
                 return GreenHandoverOutcome {
@@ -1776,7 +1893,8 @@ pub fn run_green_handover<T: HandoverTransport>(
                     }),
                 };
             }
-            if let Err(err) = lease_fence.advance(rx_epoch) {
+            if let Err(err) = lease_fence.verify(rx_epoch) {
+                transport.close();
                 let _ = sm.transition(HandoverPhase::RolledBack);
                 callbacks.abort_staged();
                 return GreenHandoverOutcome {
@@ -1790,6 +1908,7 @@ pub fn run_green_handover<T: HandoverTransport>(
             }
         }
         HandoverMessage::Abort { reason, .. } => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1802,6 +1921,7 @@ pub fn run_green_handover<T: HandoverTransport>(
             };
         }
         other => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1817,11 +1937,44 @@ pub fn run_green_handover<T: HandoverTransport>(
         }
     }
 
-    // 6. Commit received! Transition to `Committed` and resume the guest on Green.
+    // 6. Commit received and validated! Send `CommitReceived` strictly BEFORE
+    //    advancing the fence or resuming the guest. If `CommitReceived` fails to
+    //    send, Blue will not observe `CommitReceived` and will roll back/thaw, so
+    //    Green MUST abort without resuming to prevent split-brain.
+    if let Err(err) = transport.send_message(&HandoverMessage::CommitReceived { handover_id }, &[])
+    {
+        transport.close();
+        let _ = sm.transition(HandoverPhase::RolledBack);
+        callbacks.abort_staged();
+        return GreenHandoverOutcome {
+            final_phase: sm.phase(),
+            guest_owned_by_green: false,
+            resumed: false,
+            ack_sent: false,
+            rejected: false,
+            error: Some(err),
+        };
+    }
+
+    if let Err(err) = lease_fence.advance(placement_epoch) {
+        transport.close();
+        let _ = sm.transition(HandoverPhase::RolledBack);
+        callbacks.abort_staged();
+        return GreenHandoverOutcome {
+            final_phase: sm.phase(),
+            guest_owned_by_green: false,
+            resumed: false,
+            ack_sent: false,
+            rejected: false,
+            error: Some(err),
+        };
+    }
+
     let _ = sm.transition(HandoverPhase::Committed);
     debug_assert!(sm.can_green_resume());
 
     if let Err(err) = callbacks.resume_guest() {
+        transport.close();
         return GreenHandoverOutcome {
             final_phase: sm.phase(),
             guest_owned_by_green: false,
@@ -1834,6 +1987,7 @@ pub fn run_green_handover<T: HandoverTransport>(
 
     // 7. Post-commit crash point before sending `CommitAck`. Guest IS running on Green!
     if let Err(err) = injector.check(CrashPoint::GreenAfterCommitBeforeAck) {
+        transport.close();
         return GreenHandoverOutcome {
             final_phase: sm.phase(),
             guest_owned_by_green: true,
