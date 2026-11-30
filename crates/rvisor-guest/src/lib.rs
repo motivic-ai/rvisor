@@ -492,6 +492,8 @@ mod tests {
             "role parent\nrole clone\n",
             "not-a-role\n",
             "role parent extra\n",
+            "error\n",
+            "error=\n",
         ] {
             assert!(
                 TransactionResult::parse(bad, p)
@@ -499,6 +501,69 @@ mod tests {
                     .is_parse_error()
             );
         }
+    }
+
+    #[test]
+    fn transaction_structured_error_and_guestfs_wire_compatibility() {
+        let fork_path = Path::new("/run/rvisor/fork");
+        let err =
+            TransactionResult::parse("error fork requires control plane\n", fork_path).unwrap_err();
+        assert!(err.is_transaction_error());
+        match &err {
+            GuestError::TransactionError { path, message } => {
+                assert_eq!(path, fork_path);
+                assert_eq!(message, "fork requires control plane");
+            }
+            other => panic!("expected TransactionError, got {other:?}"),
+        }
+        assert_eq!(
+            err.to_string(),
+            "transaction error on `/run/rvisor/fork`: fork requires control plane"
+        );
+
+        let eq_err =
+            TransactionResult::parse("error=snapshot refused by policy\n", fork_path).unwrap_err();
+        match eq_err {
+            GuestError::TransactionError { path, message } => {
+                assert_eq!(path, fork_path);
+                assert_eq!(message, "snapshot refused by policy");
+            }
+            other => panic!("expected TransactionError, got {other:?}"),
+        }
+
+        let single_eq_err = TransactionResult::parse("error=unsupported\n", fork_path).unwrap_err();
+        match single_eq_err {
+            GuestError::TransactionError { message, .. } => assert_eq!(message, "unsupported"),
+            other => panic!("expected TransactionError, got {other:?}"),
+        }
+
+        // Full round-trip of every line format `rvisor-warden-guestfs::TxResponse::format_wire` emits.
+        let wire = "\
+role clone\n\
+snapshot_id snap-001\n\
+manifest_digest 0123456789abcdef\n\
+job_id 3:42\n\
+epoch 5\n\
+error_code 0\n";
+        let parsed = TransactionResult::parse(wire, Path::new("/run/rvisor/snapshot"))
+            .expect("guestfs wire format must parse");
+        assert_eq!(parsed.role, Role::Clone);
+        assert!(parsed.is_clone());
+        assert_eq!(parsed.snapshot_id.as_deref(), Some("snap-001"));
+        assert_eq!(parsed.manifest_digest.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(parsed.job_id(), Some("3:42"));
+        assert_eq!(parsed.extra.get("epoch").map(String::as_str), Some("5"));
+        assert_eq!(
+            parsed.extra.get("error_code").map(String::as_str),
+            Some("0")
+        );
+
+        let parent_only = TransactionResult::parse("role parent\n", Path::new("/run/rvisor/fork"))
+            .expect("minimal parent response");
+        assert!(parent_only.is_parent());
+        assert_eq!(parent_only.job_id(), None);
+        assert_eq!(parent_only.snapshot_id, None);
+        assert_eq!(parent_only.manifest_digest, None);
     }
 
     /// Blocking channel-backed mock simulating a warden transaction file where
