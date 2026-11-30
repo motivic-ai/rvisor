@@ -1369,6 +1369,7 @@ mod live_warden {
                 image,
                 argv: vec!["spinloop".into()],
                 env: Vec::new(),
+                tty: false,
             })
             .expect("store ColdBootSpec");
 

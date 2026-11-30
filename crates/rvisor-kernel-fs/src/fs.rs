@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{Dentry, FileContent, FrozenStr, Inode};
+use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, FrozenStr, Inode, Mount};
 use rvisor_kernel_core::{HostError, LockLevel, host};
 use rvisor_kernel_table::{
     AtomicColumn, AtomicHandle, ChainedHashTable, ContainerGuardedColumn, GlobalLock,
@@ -194,6 +194,16 @@ pub struct BackingMetaExtra {
     pub evictable: Option<bool>,
 }
 
+/// Target of a magic link.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MagicLink {
+    /// The open file's own path, which the walk continues from (even if unlinked).
+    Path(Handle<Mount>, Handle<Dentry>),
+    /// A file without a path (pipe, socket, anonymous inode): only an `open` of the
+    /// link itself can reach it, by reopening the description.
+    File(Handle<FileDescription>),
+}
+
 /// Capacity and use of a filesystem as `statfs(2)` reports it; all zero for a
 /// filesystem with no limits (Linux `tmpfs` mounted with `size=0` reports the same).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -257,6 +267,12 @@ pub trait FsBacking: Send + Sync {
         _ino: u64,
     ) -> Result<Option<Vec<u8>>, Errno> {
         Ok(None)
+    }
+
+    /// Resolve a magic link (`/proc/<pid>/fd/<n>`): the walk jumps to the open file
+    /// instead of following the text from [`Self::dynamic_readlink`].
+    fn magic_link(&self, _thread: &RegisteredThread, _ino: u64) -> Option<MagicLink> {
+        None
     }
 
     /// Look up child `name` inside directory `parent_ino`.
@@ -690,10 +706,11 @@ impl CreateInodeSpec {
     /// A `mknod(2)` FIFO, socket or device node: `mode` carries type and permissions.
     /// Character devices open as the device `rdev` names; FIFOs open a pipe.
     pub fn special(mode: u32, rdev: u64) -> Self {
-        let file_kind = if mode & S_IFMT == S_IFCHR {
-            FileKind::CHAR_DEV
-        } else {
-            FileKind::UNKNOWN
+        let file_kind = match mode & S_IFMT {
+            S_IFCHR => FileKind::CHAR_DEV,
+            crate::abi::S_IFIFO => FileKind::PIPE,
+            crate::abi::S_IFSOCK => FileKind::UNIX_SOCKET,
+            _ => FileKind::UNKNOWN,
         };
         Self {
             mode,
@@ -1621,6 +1638,16 @@ impl Filesystem {
         self.readlink_lockfree(&pin, inode).ok_or(Errno::EIO)
     }
 
+    /// Magic-link target of symlink `inode`, if its backing has one.
+    pub fn magic_link(&self, thread: &RegisteredThread, inode: Handle<Inode>) -> Option<MagicLink> {
+        if !self.has_dynamic_symlinks {
+            return None;
+        }
+        let backing = self.backing.as_ref()?;
+        let ino = self.read_inode_meta(inode).ok()?.ino;
+        backing.magic_link(thread, ino)
+    }
+
     /// Read full `Stat` metadata for `inode`.
     pub fn stat_inode(&self, inode: Handle<Inode>) -> Result<Stat, Errno> {
         let guard = self
@@ -2531,10 +2558,18 @@ impl Filesystem {
     ) -> Result<(), Errno> {
         validate_component_name(name)?;
         if name == b"." {
-            return Err(Errno::EINVAL);
+            return Err(if expect_dir {
+                Errno::EINVAL
+            } else {
+                Errno::EISDIR
+            });
         }
         if name == b".." {
-            return Err(Errno::ENOTEMPTY);
+            return Err(if expect_dir {
+                Errno::ENOTEMPTY
+            } else {
+                Errno::EISDIR
+            });
         }
         let name_hash = hash_name(name);
         let key_hash = hash_parent_name(parent, name_hash);

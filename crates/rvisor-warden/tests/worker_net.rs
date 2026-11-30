@@ -473,6 +473,7 @@ fn put_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
             image,
             argv,
             env: vec![],
+            tty: false,
         })
         .expect("store cold boot spec");
     spec

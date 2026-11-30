@@ -1,6 +1,7 @@
 //! Core domain types for replicated worker membership, monotonic leases,
 //! immediate membership push events, and the group-to-replica-set directory.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_log::raft::NodeId;
@@ -28,6 +29,12 @@ pub const DEFAULT_SWEEP_INTERVAL_MS: u64 = 50;
 
 /// Maximum replicas allowed in a single group directory entry.
 pub const MAX_GROUP_REPLICAS: usize = 128;
+
+/// Maximum permitted length in bytes of a region identifier in [`RegionStatusRecord`].
+pub const MAX_REGION_ID_LEN: usize = 64;
+
+/// Maximum permitted length in bytes of the reason string in [`RegionStatusRecord`].
+pub const MAX_REGION_REASON_LEN: usize = 256;
 
 /// Locality coordinates for a worker (region, availability zone, VPC).
 ///
@@ -275,6 +282,128 @@ pub struct ReplicaEndpoint {
     pub role: ReplicaRole,
 }
 
+/// Replicated operational health / blackout lifecycle state of a region.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[repr(u8)]
+pub enum RegionState {
+    /// Region is healthy and accepting normal traffic and placements.
+    Healthy = 1,
+    /// Region is degraded (partial impairment or elevated error rate) but not in blackout.
+    Degraded = 2,
+    /// Region is in blackout; edges and control plane fail over traffic away from it.
+    Blackout = 3,
+    /// Region is recovering from blackout and undergoing gated validation before returning
+    /// to [`RegionState::Healthy`].
+    Recovering = 4,
+}
+
+impl RegionState {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            1 => Ok(Self::Healthy),
+            2 => Ok(Self::Degraded),
+            3 => Ok(Self::Blackout),
+            4 => Ok(Self::Recovering),
+            other => Err(WireError::InvalidDiscriminant {
+                field: "membership.region_state",
+                value: u64::from(other),
+            }),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Blackout => "blackout",
+            Self::Recovering => "recovering",
+        }
+    }
+
+    /// Returns `true` if transitioning from `self` to `next` is permitted by the
+    /// regional health lifecycle:
+    /// - `Healthy -> Degraded | Blackout` (plus idempotent `Healthy -> Healthy` refresh)
+    /// - `Degraded -> Healthy | Blackout` (plus idempotent `Degraded -> Degraded` refresh)
+    /// - `Blackout -> Recovering` (plus idempotent `Blackout -> Blackout` refresh;
+    ///   direct `Blackout -> Healthy` and `Blackout -> Degraded` jumps are rejected so
+    ///   recovery is always gated through `Recovering`)
+    /// - `Recovering -> Healthy | Degraded | Blackout` (plus idempotent `Recovering -> Recovering`)
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::Healthy,
+                Self::Healthy | Self::Degraded | Self::Blackout
+            ) | (
+                Self::Degraded,
+                Self::Degraded | Self::Healthy | Self::Blackout
+            ) | (Self::Blackout, Self::Blackout | Self::Recovering)
+                | (
+                    Self::Recovering,
+                    Self::Recovering | Self::Healthy | Self::Degraded | Self::Blackout
+                )
+        )
+    }
+}
+
+impl fmt::Display for RegionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validate a region identifier (`1..=MAX_REGION_ID_LEN` bytes, ASCII `[a-z0-9-_]`).
+pub fn validate_region_id(region_id: &str) -> Result<(), &'static str> {
+    if region_id.is_empty() {
+        return Err("region_id must not be empty");
+    }
+    if region_id.len() > MAX_REGION_ID_LEN {
+        return Err("region_id exceeds maximum length of 64 bytes");
+    }
+    if !region_id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err("region_id must contain only ASCII [a-z0-9-_]");
+    }
+    Ok(())
+}
+
+/// Validate a region status reason string (`<= MAX_REGION_REASON_LEN` bytes).
+pub fn validate_region_reason(reason: &str) -> Result<(), &'static str> {
+    if reason.len() > MAX_REGION_REASON_LEN {
+        return Err("region status reason exceeds maximum length of 256 bytes");
+    }
+    Ok(())
+}
+
+/// Replicated operational status record for a single region.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegionStatusRecord {
+    pub region_id: String,
+    pub state: RegionState,
+    /// Strictly monotonic per-region epoch, starting at `1` on first registration
+    /// and incremented by `1` on every accepted update.
+    pub epoch: u64,
+    pub updated_at_unix_ms: u64,
+    pub reason: String,
+}
+
+/// Real-time notification payload emitted when a region's status is registered or transitioned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegionStatusEvent {
+    pub region_id: String,
+    pub previous_state: Option<RegionState>,
+    pub state: RegionState,
+    pub epoch: u64,
+    pub updated_at_unix_ms: u64,
+    pub reason: String,
+}
+
 /// Real-time notification emitted immediately when a membership transition commits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -301,6 +430,8 @@ pub enum MembershipEvent {
         group_id: GroupId,
         replicas: Vec<ReplicaEndpoint>,
     },
+    /// A region's health / blackout status was registered or transitioned.
+    RegionStatusChanged(RegionStatusEvent),
 }
 
 /// Configuration for a [`crate::MembershipNode`].

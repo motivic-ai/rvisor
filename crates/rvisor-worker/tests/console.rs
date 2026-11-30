@@ -1608,6 +1608,7 @@ fn bare_job_has_no_console_on_attach_or_output() {
             image,
             argv: vec!["sh".into(), "-c".into(), "echo hi; sleep 30".into()],
             env: vec!["PATH=/usr/bin:/bin".into()],
+            tty: false,
         })
         .expect("put bare spec");
 

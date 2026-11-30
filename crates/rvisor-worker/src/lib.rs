@@ -15,17 +15,20 @@
 // `rvisor-warden-gpuio`) are invoked directly from `cli::main_entry`.
 use rvisor_ring as _;
 
+pub mod attach_ticket;
 pub mod bare;
 pub mod cgroup;
 pub mod cli;
 pub mod console;
 pub mod exposure;
 pub mod family_hook;
+pub mod gpu_broker;
 pub mod hooks;
 pub mod image_build;
 pub mod imds;
 pub mod journal;
 pub mod live_upgrade;
+pub mod mtls;
 pub mod net;
 pub mod peer_auth;
 pub mod pool;
@@ -48,13 +51,20 @@ pub use exposure::{
     WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend,
 };
 pub use family_hook::{DEFAULT_SNAPSHOT_LEASE_TTL_MS, FamilyHookStats, FamilyRegistrySnapshotHook};
+pub use gpu_broker::{
+    ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DEFAULT_BROKER_READY_TIMEOUT, DeviceCgroupFactory,
+    DeviceCgroupHandle, DeviceRule, GpuBrokerConfig, GpuBrokerError, GpuBrokerHandle,
+    GpuBrokerManager, LinuxDeviceCgroupFactory, OrphanCleanupOutcome, PersistedGpuBrokerRecord,
+    WardenGpuFlags, resolve_nvidia_driver_profile,
+};
 pub use hooks::{
-    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
-    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC, JobLifecycleHook,
-    JobSpawnContext, MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
-    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
-    TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
-    is_image_build_spec_envelope, validate_tls13_server_verify_payload,
+    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook,
+    GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
+    JobLifecycleHook, JobSpawnContext, MAX_SPEC_ENVELOPE_REFS, PersistedGpuScrubAdapter,
+    ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial, SnapshotCommitEvent, SnapshotCommittedHook,
+    SpecValidatorHook, TlsKeyId, TlsSignError, TlsSignRateLimit, TlsSignatureScheme,
+    TlsSignerBackend, TlsSignerHook, WorkerHooks, is_image_build_spec_envelope,
+    validate_tls13_server_verify_payload,
 };
 pub use image_build::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,

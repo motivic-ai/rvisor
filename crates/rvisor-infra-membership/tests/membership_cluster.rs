@@ -21,8 +21,9 @@ use rvisor_infra_membership::{
     DepartureReason, GroupId, Locality, MAX_MEMBERSHIP_FRAME_PAYLOAD, MEMBERSHIP_FRAME_HEADER_LEN,
     MEMBERSHIP_FRAME_MAGIC, MEMBERSHIP_PROTOCOL_VERSION, MembershipClient, MembershipConfig,
     MembershipError, MembershipEvent, MembershipFrameHeader, MembershipMessage, MembershipNode,
-    MembershipServer, MembershipServerConfig, MembershipStateMachine, ReplicaEndpoint, ReplicaRole,
-    RpcErrorCode, WorkerStatus, read_membership_frame, write_membership_frame,
+    MembershipServer, MembershipServerConfig, MembershipStateMachine, RegionState,
+    RegionStatusEvent, ReplicaEndpoint, ReplicaRole, RpcErrorCode, WorkerStatus,
+    read_membership_frame, write_membership_frame,
 };
 use rvisor_protocol::{HostArch, HostProbe, JoinRequest, LeaseTerm, PROTOCOL_VERSION, WorkerId};
 
@@ -1510,7 +1511,8 @@ fn subscribe_initial_snapshot_handoff_no_out_of_order_or_duplicate_draining() {
                         "out-of-order WorkerDeparted({lease_term:?}) arrived after newer Join({prev:?})!"
                     );
                 }
-                MembershipEvent::GroupReplicasUpdated { .. } => {}
+                MembershipEvent::GroupReplicasUpdated { .. }
+                | MembershipEvent::RegionStatusChanged(_) => {}
             }
         }
         sub_s.close();
@@ -1962,4 +1964,211 @@ fn fenced_cloud_termination_atomic_across_rejoins_and_leader_failover() {
     );
     assert!(new_client.list_workers(false).unwrap().is_empty());
     new_events.close();
+}
+
+#[test]
+fn region_status_replicates_across_cluster_streams_over_tcp_and_survives_failover_and_snapshot() {
+    let mut cluster = MembershipCluster::start_3node(
+        "region-status",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("initial leader");
+    let leader_id = leader.node_id();
+    let follower_id = cluster.follower_id(leader_id);
+
+    let mut client = MembershipClient::connect(cluster.rpc_addr(leader_id)).expect("connect");
+    let mut remote_events = MembershipClient::connect(cluster.rpc_addr(leader_id))
+        .expect("connect stream")
+        .subscribe_events(false)
+        .expect("subscribe events");
+    let follower_sub = cluster.nodes[&follower_id].subscribe();
+
+    // Initially empty.
+    assert!(client.list_region_statuses().unwrap().is_empty());
+
+    // 1. Register us-east-1 as Healthy (epoch 0 -> 1) and verify instant push on both
+    //    remote TCP stream and follower local EventHub.
+    let r1 = client
+        .update_region_status("us-east-1", RegionState::Healthy, Some(0), 1_000, "initial")
+        .expect("register healthy");
+    assert_eq!(r1.epoch, 1);
+    assert_eq!(r1.state, RegionState::Healthy);
+
+    let expected_ev1 = MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+        region_id: "us-east-1".into(),
+        previous_state: None,
+        state: RegionState::Healthy,
+        epoch: 1,
+        updated_at_unix_ms: 1_000,
+        reason: "initial".into(),
+    });
+    assert_eq!(
+        remote_events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("remote event 1"),
+        expected_ev1
+    );
+    assert_eq!(
+        follower_sub
+            .recv_timeout(Duration::from_secs(2))
+            .expect("follower event 1"),
+        expected_ev1
+    );
+
+    // 2. Healthy -> Degraded -> Blackout.
+    let r2 = client
+        .update_region_status("us-east-1", RegionState::Degraded, Some(1), 2_000, "5xx")
+        .expect("degraded");
+    assert_eq!(r2.epoch, 2);
+    let _ = remote_events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = follower_sub.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let r3 = client
+        .update_region_status(
+            "us-east-1",
+            RegionState::Blackout,
+            Some(2),
+            3_000,
+            "blackout",
+        )
+        .expect("blackout");
+    assert_eq!(r3.epoch, 3);
+    assert_eq!(
+        remote_events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("remote blackout"),
+        MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+            region_id: "us-east-1".into(),
+            previous_state: Some(RegionState::Degraded),
+            state: RegionState::Blackout,
+            epoch: 3,
+            updated_at_unix_ms: 3_000,
+            reason: "blackout".into(),
+        })
+    );
+    let _ = follower_sub.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // 3. Stale CAS epoch and direct Blackout -> Healthy are both rejected over TCP RPC.
+    let stale_err = client
+        .update_region_status(
+            "us-east-1",
+            RegionState::Recovering,
+            Some(2),
+            3_500,
+            "stale",
+        )
+        .expect_err("stale epoch rejected");
+    assert!(matches!(
+        stale_err,
+        MembershipError::Remote {
+            code: RpcErrorCode::RegionEpochConflict,
+            ..
+        }
+    ));
+
+    let bad_transition = client
+        .update_region_status(
+            "us-east-1",
+            RegionState::Healthy,
+            Some(3),
+            3_600,
+            "skip recovering",
+        )
+        .expect_err("direct blackout->healthy rejected");
+    assert!(matches!(
+        bad_transition,
+        MembershipError::Remote {
+            code: RpcErrorCode::InvalidRegionTransition,
+            ..
+        }
+    ));
+
+    // 4. Gated recovery: Blackout -> Recovering -> Healthy, plus second region eu-central-1.
+    let r4 = client
+        .update_region_status(
+            "us-east-1",
+            RegionState::Recovering,
+            Some(3),
+            4_000,
+            "probes ok",
+        )
+        .expect("recovering");
+    assert_eq!(r4.epoch, 4);
+    let _ = remote_events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = follower_sub.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let r5 = client
+        .update_region_status(
+            "us-east-1",
+            RegionState::Healthy,
+            Some(4),
+            5_000,
+            "recovered",
+        )
+        .expect("healthy");
+    assert_eq!(r5.epoch, 5);
+    let _ = remote_events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = follower_sub.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let r_eu = client
+        .update_region_status(
+            "eu-central-1",
+            RegionState::Degraded,
+            None,
+            5_500,
+            "link flap",
+        )
+        .expect("eu-central-1");
+    assert_eq!(r_eu.epoch, 1);
+    let _ = remote_events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = follower_sub.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let listed = client.list_region_statuses().expect("list regions");
+    assert_eq!(listed, vec![r_eu.clone(), r5.clone()]);
+    assert_eq!(
+        leader.get_region_status("us-east-1").unwrap(),
+        Some(r5.clone())
+    );
+    assert_eq!(leader.get_region_status("unknown-1").unwrap(), None);
+
+    // 5. Compact/snapshot on leader, kill leader, and verify state survives leader failover.
+    leader.compact().expect("compact leader");
+    remote_events.close();
+    cluster.servers[&leader_id].shutdown();
+    cluster.nodes[&leader_id].kill();
+
+    let new_leader = cluster
+        .wait_for_leader(Duration::from_secs(5), Some(leader_id))
+        .expect("new leader after failover");
+    let mut new_client =
+        MembershipClient::connect(cluster.rpc_addr(new_leader.node_id())).expect("connect new");
+    let after_failover = new_client
+        .list_region_statuses()
+        .expect("list after failover");
+    assert_eq!(after_failover, vec![r_eu.clone(), r5.clone()]);
+
+    // 6. Snapshot on new leader, add a blank learner (node 4), and verify snapshot install
+    //    replicates region statuses to the fresh replica.
+    new_leader.compact().expect("compact new leader");
+    let learner_addr = cluster.spawn_blank_learner(4);
+    let add_idx = new_leader
+        .add_learner(4, learner_addr)
+        .expect("add learner 4");
+    new_leader
+        .wait_learner_caught_up(4, add_idx, Duration::from_secs(5))
+        .expect("learner caught up");
+    cluster.wait_all_applied(&[4], add_idx, Duration::from_secs(5));
+
+    let learner = &cluster.nodes[&4];
+    assert_eq!(
+        learner.list_region_statuses_local().unwrap(),
+        vec![r_eu, r5.clone()]
+    );
+    assert_eq!(
+        learner.get_region_status_local("us-east-1").unwrap(),
+        Some(r5)
+    );
 }
