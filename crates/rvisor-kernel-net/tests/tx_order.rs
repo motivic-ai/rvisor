@@ -3,6 +3,7 @@
 //! Regression: a guest thread in `tcp_send` and a NIC thread in `process_rx_batch` emitting
 //! segments of one flow at the same time must leave them in `tx_queue` in sequence order.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -10,7 +11,9 @@ use std::time::Instant;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::stack::{PeerConnState, TestNet};
 use rvisor_kernel_net::tcp::TcpConfig;
-use rvisor_kernel_net::wire::nic::{ChecksumMode, NicFrameMeta, VecTxSink};
+use rvisor_kernel_net::wire::nic::{
+    CapturedFrame, ChecksumMode, NicFrameMeta, TxFrameSink, VecTxSink,
+};
 use rvisor_kernel_net::wire::tcp::{
     TCP_ACK, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
 };
@@ -126,4 +129,120 @@ fn build_ack(peer: &PeerConnState, ack: u32, csum: ChecksumMode) -> Vec<u8> {
         },
         &[],
     )
+}
+
+#[test]
+fn drain_tx_batch_releases_tx_queue_lock_and_preserves_fifo_on_backpressure() {
+    let config = TcpConfig {
+        enable_timestamps: false,
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    };
+    let csum = config.checksum;
+    let mut net = TestNet::with_config(config);
+    let peer_opts = TcpOptions {
+        mss: Some(1460),
+        window_scale: Some(7),
+        ..Default::default()
+    };
+    let (sock, peer) = net.create_active_established_v4(9001, 0x2000_0000, peer_opts);
+    // Queue 3 full MSS segments (4380 B) into tx_queue.
+    let initial = vec![0x11u8; 1460 * 3];
+    let (n, _) = net.stack.tcp_send(sock, &initial, 1_000_000).unwrap();
+    assert_eq!(n, initial.len());
+
+    // A sink that accepts 1 frame, then enqueues a 4th segment while `drain_tx_batch` is active
+    // (which would deadlock if `tx_queue` were still locked), and refuses the 2nd frame.
+    struct ReentrantBackpressureSink<'a> {
+        stack: &'a rvisor_kernel_net::stack::NetStack,
+        sock: rvisor_kernel_net::tcp::TcpSocketId,
+        emitted: Vec<Vec<u8>>,
+        enqueued_more: bool,
+    }
+    impl TxFrameSink for ReentrantBackpressureSink<'_> {
+        fn emit_in_place<F: FnOnce(&mut [u8])>(
+            &mut self,
+            _meta: NicFrameMeta,
+            len: usize,
+            writer: F,
+        ) -> bool {
+            let mut buf = vec![0u8; len];
+            writer(&mut buf);
+            if self.emitted.is_empty() {
+                self.emitted.push(buf);
+                true
+            } else {
+                if !self.enqueued_more {
+                    self.enqueued_more = true;
+                    let extra = vec![0x22u8; 1460];
+                    let (m, _) = self.stack.tcp_send(self.sock, &extra, 1_000_010).unwrap();
+                    assert_eq!(m, extra.len());
+                }
+                false
+            }
+        }
+    }
+
+    let mut bp_sink = ReentrantBackpressureSink {
+        stack: &net.stack,
+        sock,
+        emitted: Vec::new(),
+        enqueued_more: false,
+    };
+    let (drained, _) = net.stack.drain_tx_batch(&mut bp_sink, 1_000_005);
+    assert_eq!(drained, 1);
+    assert!(bp_sink.enqueued_more);
+
+    // Remaining 3 frames (2 unsent older + 1 newer) must drain in exact sequence order.
+    let mut rest = VecDeque::<CapturedFrame>::new();
+    let (moved, _) = net.stack.drain_tx_frames(&mut rest, 1_000_020);
+    assert_eq!(moved, 3);
+    assert!(!net.stack.has_pending_tx());
+
+    let mut all_bytes = Vec::new();
+    all_bytes.extend(bp_sink.emitted);
+    all_bytes.extend(rest.into_iter().map(|f| f.bytes));
+    assert_eq!(all_bytes.len(), 4);
+
+    let mut expected_seq = peer.peer_ack;
+    for frame in &all_bytes {
+        let seg = parse_ip_tcp(frame, csum).expect("valid tcp segment");
+        assert_eq!(seg.seq, expected_seq, "FIFO sequence order violated");
+        expected_seq = expected_seq.wrapping_add(seg.payload.len() as u32);
+    }
+}
+
+#[test]
+fn shard_active_tracks_connection_lifecycle_and_snapshot_restore() {
+    use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
+    use rvisor_kernel_net::stack::NetStack;
+    use rvisor_kernel_net::tcp::DEFAULT_TCP_SHARDS;
+
+    let config = TcpConfig::default();
+    let ident = SandboxNetworkIdentity::new_default(JobId::new(1, 77));
+    let stack = NetStack::new(ident, DEFAULT_TCP_SHARDS, config);
+
+    // Initially all 16 shards are idle: no timers pending.
+    assert_eq!(stack.next_timer_deadline_us(), None);
+
+    // Establish a connection and send data so a retransmit timer is armed on its shard.
+    let mut net = TestNet::with_config(config);
+    let peer_opts = TcpOptions {
+        mss: Some(1460),
+        window_scale: Some(7),
+        ..Default::default()
+    };
+    let (sock, _peer) = net.create_active_established_v4(9002, 0x3000_0000, peer_opts);
+    let (n, _) = net.stack.tcp_send(sock, &[0xAB; 512], 1_000_000).unwrap();
+    assert_eq!(n, 512);
+    let deadline = net.stack.next_timer_deadline_us();
+    assert!(
+        deadline.is_some(),
+        "active shard must report armed RTO deadline"
+    );
+
+    // Snapshot & restore must preserve active-shard tracking so timers still fire.
+    let snap = net.stack.snapshot_transient();
+    let restored = NetStack::restore_snapshot(&snap, config).expect("restore snapshot");
+    assert_eq!(restored.next_timer_deadline_us(), deadline);
 }

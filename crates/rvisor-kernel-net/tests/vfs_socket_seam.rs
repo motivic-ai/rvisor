@@ -3441,13 +3441,30 @@ fn wave2_unix_stream_sndbuf_seqpacket_sendto_shutdown_and_creds() {
 fn wave2_udp_dual_stack_unspec_shutdown_and_tcp_recvfrom() {
     let sb = TestSandbox::new(9202);
 
-    // 1. UDP bind(AF_UNSPEC) on AF_INET maps to 0.0.0.0:0 and assigns an ephemeral port.
+    // 1. UDP bind(AF_UNSPEC) on AF_INET succeeds without locking an ephemeral port
+    //    (Linux compat quirk tested by gVisor DisconnectAfterBindToUnspecAndConnect),
+    //    and explicit bind(0.0.0.0:0) assigns an ephemeral port.
     let u4 = sb
         .net
         .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
         .unwrap();
     sb.net
         .bind(&sb.vfs, &sb.thread, &sb.fds, u4, &LinuxSockAddr::Unspec)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .getsockname(&sb.vfs, &sb.thread, &sb.fds, u4)
+            .unwrap(),
+        LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0)
+    );
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            u4,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
         .unwrap();
     let LinuxSockAddr::Inet(u4_ip, u4_port) = sb
         .net
@@ -3900,6 +3917,363 @@ fn wave2_udp_ipv6_cmsgs_multicast_broadcast_and_netlink_route() {
     );
 
     for fd in [rx6, tx6, mrx, mtx, nl, ds_rx, v4_tx] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+#[test]
+fn wave3_udp_multicast_loopback_no_loop_and_drop_membership_all() {
+    let sb = TestSandbox::new(820);
+    let one = 1i32.to_le_bytes();
+    let zero = 0i32.to_le_bytes();
+
+    // 1. IP_MULTICAST_LOOP=0 on loopback interface (127.0.0.1) still loops back.
+    let s1 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let mut mreq_if = [0u8; 8];
+    mreq_if[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, s1, 0, 32, &mreq_if) // IP_MULTICAST_IF
+        .unwrap();
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, s1, 0, 34, &zero) // IP_MULTICAST_LOOP = 0
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s1,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .unwrap();
+    let port1 = match sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, s1)
+        .unwrap()
+    {
+        LinuxSockAddr::Inet(_, p) => p,
+        other => panic!("expected Inet, got {other:?}"),
+    };
+    let group_ip = Ipv4Addr::new(224, 0, 2, 1);
+    let mut mreq = [0u8; 8];
+    mreq[0..4].copy_from_slice(&group_ip.octets());
+    mreq[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, s1, 0, 35, &mreq) // IP_ADD_MEMBERSHIP
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s1,
+            b"lo-mcast",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(group_ip, port1)),
+        )
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let (n, _, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s1,
+            &mut buf,
+            MsgFlags::DONTWAIT,
+        )
+        .unwrap();
+    assert_eq!(&buf[..n], b"lo-mcast");
+    sb.vfs.close(&sb.thread, &sb.fds, s1).unwrap();
+
+    // 2. IP_MULTICAST_ALL default: two sockets on same port, drop membership on
+    //    first -> both still receive until second also drops membership.
+    let rx1 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let rx2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let tx = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, tx, 0, 32, &mreq_if)
+        .unwrap();
+    for &rx in &[rx1, rx2] {
+        sb.net
+            .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx, 1, 15, &one) // SO_REUSEPORT
+            .unwrap();
+        sb.net
+            .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx, 0, 35, &mreq) // IP_ADD_MEMBERSHIP
+            .unwrap();
+    }
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx1,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .unwrap();
+    let mport = match sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, rx1)
+        .unwrap()
+    {
+        LinuxSockAddr::Inet(_, p) => p,
+        other => panic!("expected Inet, got {other:?}"),
+    };
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx2,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, mport),
+        )
+        .unwrap();
+
+    // Drop rx1 membership: both rx1 and rx2 still receive while rx2 is joined.
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx1, 0, 36, &mreq) // IP_DROP_MEMBERSHIP
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tx,
+            b"still-one",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(group_ip, mport)),
+        )
+        .unwrap();
+    for &rx in &[rx1, rx2] {
+        let (n, _, _) = sb
+            .net
+            .recvfrom(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                rx,
+                &mut buf,
+                MsgFlags::DONTWAIT,
+            )
+            .unwrap();
+        assert_eq!(&buf[..n], b"still-one");
+    }
+
+    // Drop rx2 membership: neither receives.
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx2, 0, 36, &mreq) // IP_DROP_MEMBERSHIP
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tx,
+            b"nobody",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(group_ip, mport)),
+        )
+        .unwrap();
+    for &rx in &[rx1, rx2] {
+        assert_eq!(
+            sb.net.recvfrom(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                rx,
+                &mut buf,
+                MsgFlags::DONTWAIT,
+            ),
+            Err(Errno::EAGAIN)
+        );
+    }
+
+    for fd in [rx1, rx2, tx] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+#[test]
+fn wave3_udp_connect_zero_port_and_bind_unspec_disconnect() {
+    let sb = TestSandbox::new(821);
+
+    // 1. connect(0.0.0.0:0) succeeds and leaves getpeername() -> ENOTCONN.
+    let s = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .unwrap();
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, s),
+        Err(net_errno::ENOTCONN)
+    );
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, s, &LinuxSockAddr::Unspec)
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, s).unwrap();
+
+    // 2. bind(AF_UNSPEC) on AF_INET UDP + connect + disconnect resets getsockname to 0.0.0.0:0.
+    let peer = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            peer,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let peer_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, peer)
+        .unwrap();
+
+    let c = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, c, &LinuxSockAddr::Unspec)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, c, &peer_addr)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, c, &LinuxSockAddr::Unspec)
+        .unwrap();
+    assert_eq!(
+        sb.net.getsockname(&sb.vfs, &sb.thread, &sb.fds, c).unwrap(),
+        LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0)
+    );
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, c),
+        Err(net_errno::ENOTCONN)
+    );
+
+    sb.vfs.close(&sb.thread, &sb.fds, c).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, peer).unwrap();
+}
+
+#[test]
+fn wave3_tcp_loopback_16kb_full_delivery_and_timewait_shutdown_enotconn() {
+    let sb = TestSandbox::new(822);
+
+    let srv = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv,
+            &LinuxSockAddr::Inet6(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        )
+        .unwrap();
+    sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, srv, 4).unwrap();
+    let srv_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv)
+        .unwrap();
+
+    let cli = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &srv_addr)
+        .unwrap();
+    let (acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv, 0)
+        .unwrap();
+
+    // 1. Single 10 KiB and 16 KiB sends must arrive intact without Nagle+delack stall.
+    for size in [10 * 1024usize, 16 * 1024usize] {
+        let payload: Vec<u8> = (0..size).map(|i| (i & 0xff) as u8).collect();
+        let sent = sb
+            .net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                cli,
+                &payload,
+                MsgFlags::EMPTY,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sent, size);
+
+        let mut recv_buf = vec![0u8; size];
+        let (got, _, _) = sb
+            .net
+            .recvfrom(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                acc,
+                &mut recv_buf,
+                MsgFlags::DONTWAIT,
+            )
+            .unwrap();
+        assert_eq!(got, size);
+        assert_eq!(recv_buf, payload);
+    }
+
+    // 2. shutdown(SHUT_WR) after entering TIME_WAIT returns ENOTCONN.
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, acc, ShutdownHow::Write)
+        .unwrap();
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, cli, ShutdownHow::Both)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .shutdown(&sb.vfs, &sb.thread, &sb.fds, acc, ShutdownHow::Write),
+        Err(net_errno::ENOTCONN)
+    );
+
+    for fd in [acc, cli, srv] {
         sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
     }
 }

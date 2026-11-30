@@ -432,10 +432,17 @@ impl UdpTable {
             row.local_ip_ver = sock_local.version;
             row.local_ip = sock_local.bytes;
         }
-        row.remote_ip_ver = wire_remote.version;
-        row.remote_ip = wire_remote.bytes;
-        row.remote_port = peer.port;
-        row.flags |= UDP_FLAG_CONNECTED;
+        if peer.port == 0 {
+            row.flags &= !UDP_FLAG_CONNECTED;
+            row.remote_ip = [0; 16];
+            row.remote_port = 0;
+            row.remote_ip_ver = 0;
+        } else {
+            row.remote_ip_ver = wire_remote.version;
+            row.remote_ip = wire_remote.bytes;
+            row.remote_port = peer.port;
+            row.flags |= UDP_FLAG_CONNECTED;
+        }
         row.encode(self.rows.row_bytes_mut(idx));
         Ok(())
     }
@@ -535,10 +542,9 @@ impl UdpTable {
             eff_src
         };
 
-        if is_v4_multicast && src_ip.is_loopback() && !self.sockopts[idx].ip_multicast_loop {
-            return Ok(payload.len());
-        }
-
+        // On Linux, multicast packets sent out the loopback interface (`lo`, 127.0.0.1)
+        // always loop back to local receivers even when `IP_MULTICAST_LOOP == 0`.
+        // Only non-loopback interfaces suppress the local loopback copy when disabled.
         let total_len = udp_packet_len(wire_dst.version, payload.len());
         let mut nic_flags = 0u16;
         if self.checksum == ChecksumMode::Offloaded {
@@ -688,6 +694,18 @@ impl UdpTable {
 
         if is_v4_multicast || is_v4_broadcast {
             let group_v4 = dgram.dst_ip.v4_octets();
+            // Linux `IP_MULTICAST_ALL` defaults to enabled: as long as at least
+            // one live socket has joined `group_v4`, all matching bound sockets
+            // receive packets for that group; once the last membership is dropped,
+            // reception stops.
+            if is_v4_multicast {
+                let any_member = (0..(self.next_slot as usize)).any(|i| {
+                    (self.read_gen(i) & 1) == 1 && self.mcast_groups[i].contains(&group_v4)
+                });
+                if !any_member {
+                    return UdpDeliverOutcome::QueueFull;
+                }
+            }
             let mut delivered_any: Option<UdpSocketId> = None;
             for idx in 0..(self.next_slot as usize) {
                 let slot_gen = self.read_gen(idx);
@@ -696,9 +714,6 @@ impl UdpTable {
                 }
                 let mut row = UdpRow::decode(self.rows.row_bytes(idx));
                 if (row.flags & UDP_FLAG_BOUND) == 0 || row.local_port != dgram.dst_port {
-                    continue;
-                }
-                if is_v4_multicast && !self.mcast_groups[idx].contains(&group_v4) {
                     continue;
                 }
                 if self.addr_matches_dst(&row, &dgram.dst_ip) == 0 {
