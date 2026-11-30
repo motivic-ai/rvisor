@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{
     BlobClass, BlobError, BlobStore, BucketMountGrant, Codec, ColdBootSpec, DEFAULT_LEAF_SIZE,
     ExternalPin, ExternalRangeStore, HttpRequest, HttpResponse, HttpTransport, IndexEnvelope,
-    IndexKind, LeafManifest, LocalDirStore, MemoryStore, MockS3Server, PlainHttpTransport,
-    S3Config, S3Credentials, S3Store, SigV4Request, Tier, TieredStore, encode_framed, format_key,
-    hash_data, hmac_sha256, sign_request, validate_key_within_prefix,
+    IndexKind, LeafManifest, LocalDirStore, MemoryStore, MockS3Server, PlainHttpTransport, S3Api,
+    S3Config, S3Credentials, S3RequestCounter, S3Store, SigV4Request, Tier, TieredStore,
+    encode_framed, format_key, hash_data, hmac_sha256, sign_request, validate_key_within_prefix,
 };
 
 struct TempDir(PathBuf);
@@ -193,6 +193,8 @@ fn sigv4_official_vectors_determinism_and_secret_redaction() {
     let dbg_cfg = format!("{cfg:?}");
     assert!(!dbg_cfg.contains("TOP_SECRET_KEY"));
     assert!(!dbg_cfg.contains("TOP_SECRET_TOK"));
+    assert!(!dbg_cfg.contains("AKIA_PUBLIC"));
+    assert!(!format!("{sts_creds:?}").contains(&sts_creds.access_key_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -1661,4 +1663,479 @@ fn review_pr189_pagination_loop_guard_copy_object_200_error_and_request_validati
             "RustlsHttpTransport must reject malformed request: {bad:?}"
         );
     }
+}
+
+#[test]
+fn s3_request_counter_delete_objects_and_purge_prefix() {
+    let server = MockS3Server::start().expect("start mock s3");
+    server.create_bucket("purge-v", true);
+    server.create_bucket("purge-u", false);
+    server.create_bucket("purge-misconfigured", true);
+    let creds = S3Credentials::new("AKIA_RVISOR_TEST", "secret-key-for-testing-only")
+        .with_session_token("sts-session-token");
+    server.add_credentials(creds.clone());
+    server.set_require_auth(true);
+
+    // (bucket, versioned on the server, versioned in the client config)
+    for (bucket, server_versioned, versioned) in [
+        ("purge-v", true, true),
+        ("purge-u", false, false),
+        ("purge-misconfigured", true, false),
+    ] {
+        let counter = Arc::new(S3RequestCounter::default());
+        let store = |prefix: &str, token: &str| {
+            let mut cfg = s3_config_for(&server, bucket, versioned);
+            cfg.session_token = Some(token.into());
+            cfg.prefix = Some(prefix.into());
+            S3Store::new(cfg)
+                .expect("create S3Store")
+                .with_request_counter(counter.clone())
+        };
+        let run = store("run", "sts-session-token");
+        let run_a = store("run/a", "sts-session-token");
+        let run_b = store("run/b", "sts-session-token");
+        let keep = store("keep", "sts-session-token");
+
+        let ids: Vec<_> = (0u32..2203)
+            .map(|i| {
+                let target = if i % 2 == 0 { &run_a } else { &run_b };
+                target.put_data(&i.to_le_bytes()).expect("put").0
+            })
+            .collect();
+        for &id in &ids[..10] {
+            run_a.put(&id, b"overwrite").expect("overwrite");
+        }
+        keep.put_data(b"keep-1").expect("put keep");
+        keep.put_data(b"keep-2").expect("put keep");
+        let before = counter.snapshot();
+        assert_eq!(before.get(S3Api::PutObject), 2203 + 10 + 2);
+        assert_eq!(before.total(), 2215, "only PutObject issued so far");
+
+        // A scoped store cannot reach its sibling: relative keys resolve under its own prefix.
+        let b_key = format_key(&ids[11]).unwrap();
+        run_a
+            .delete_objects(&[(b_key.clone(), None)])
+            .expect("delete_objects");
+        assert!(
+            run_a
+                .delete_objects(&[(format!("../b/{b_key}"), None)])
+                .is_err()
+        );
+        assert!(run_b.head(&ids[11]).expect("head").is_some());
+
+        let a_entries = if server_versioned {
+            1102 + 10
+        } else {
+            1102 + 5
+        };
+        let mark = counter.snapshot();
+        assert_eq!(run_a.purge_prefix("").expect("purge run/a"), a_entries);
+        let delta = counter.snapshot().since(&mark);
+        assert_eq!(delta.get(S3Api::DeleteObjects), 2, "1000 + remainder");
+        assert_eq!(
+            delta.get(S3Api::ListObjectVersions),
+            3,
+            "two full pages + final empty page"
+        );
+        assert_eq!(delta.total(), 5);
+        assert_eq!(run_b.list(None).expect("list b").len(), 1101);
+
+        assert_eq!(run.purge_prefix("").expect("purge run"), 1101);
+        let ver = run
+            .list_versions_paginated("run/", None, |_, _| Ok(()))
+            .expect("list versions");
+        assert_eq!((ver.objects, ver.delete_markers), (0, 0));
+        assert_eq!(keep.list(None).expect("list keep").len(), 2);
+        assert_eq!(keep.purge_prefix("").expect("purge keep"), 2);
+
+        let unscoped = store("", "sts-session-token");
+        assert!(matches!(
+            unscoped.purge_prefix("/"),
+            Err(BlobError::InvalidConfig(_))
+        ));
+        let wrong_token = store("run/a", "stale-token");
+        match wrong_token.delete_objects(&[("x".into(), None)]) {
+            Err(BlobError::HttpStatus {
+                status: 403,
+                message,
+            }) => {
+                assert!(
+                    message.ends_with(")") && !message.contains('<'),
+                    "{message}"
+                );
+            }
+            other => panic!("expected 403, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn s3_config_aws_addressing_and_delete_objects_request_shape() {
+    struct Capture(std::sync::Mutex<Vec<HttpRequest>>);
+    impl HttpTransport for Capture {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            self.0.lock().unwrap().push(req);
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![("content-length".into(), "0".into())],
+                body: Vec::new(),
+            })
+        }
+    }
+    let header = |req: &HttpRequest, name: &str| {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    let id = hash_data(b"aws-shape");
+    let key = format_key(&id).unwrap();
+
+    for (bucket, url_host, host, target) in [
+        (
+            "rvisor-bench",
+            "rvisor-bench.s3.eu-west-2.amazonaws.com:443",
+            "rvisor-bench.s3.eu-west-2.amazonaws.com",
+            format!("/p/{key}"),
+        ),
+        (
+            "rvisor.bench",
+            "s3.eu-west-2.amazonaws.com:443",
+            "s3.eu-west-2.amazonaws.com",
+            format!("/rvisor.bench/p/{key}"),
+        ),
+    ] {
+        let capture = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mut cfg = S3Config::aws("eu-west-2", bucket, "AKIDEXAMPLE", "secret");
+        cfg.session_token = Some("session-token".into());
+        cfg.prefix = Some("p".into());
+        let store = S3Store::with_transport(cfg, capture.clone()).expect("aws store");
+        store.head(&id).expect("head");
+        store
+            .delete_objects(&[("a&b".into(), Some("v1".into())), ("c".into(), None)])
+            .expect("delete_objects");
+
+        let reqs = capture.0.lock().unwrap();
+        let head = &reqs[0];
+        assert_eq!(head.scheme, "https");
+        assert_eq!(head.method, "HEAD");
+        assert_eq!(head.url_host, url_host);
+        assert_eq!(head.host_header, host);
+        assert_eq!(head.target, target);
+        assert_eq!(
+            header(head, "x-amz-security-token").as_deref(),
+            Some("session-token")
+        );
+        let auth = header(head, "authorization").unwrap();
+        assert!(auth.contains("/eu-west-2/s3/aws4_request"));
+        assert!(
+            auth.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            )
+        );
+
+        let del = &reqs[1];
+        assert_eq!(del.method, "POST");
+        assert!(del.target.ends_with("?delete="));
+        assert!(header(del, "content-md5").is_some());
+        let body = String::from_utf8(del.body.clone()).unwrap();
+        assert!(body.contains("<Quiet>true</Quiet>"));
+        assert!(body.contains("<Object><Key>p/a&amp;b</Key><VersionId>v1</VersionId></Object>"));
+        assert!(body.contains("<Object><Key>p/c</Key></Object>"));
+        assert_eq!(
+            store.request_counter().snapshot().get(S3Api::DeleteObjects),
+            1
+        );
+        assert_eq!(store.request_counter().snapshot().get(S3Api::HeadObject), 1);
+    }
+}
+
+#[test]
+fn s3_purge_and_delete_objects_never_leave_the_store_prefix() {
+    let server = MockS3Server::start().expect("start mock s3");
+    let outside = [
+        "run-10/d/x",
+        "run-1x/d/x",
+        "run-1.bak/d/x",
+        "run-1",
+        "run-/d/x",
+        "run/d/x",
+        "Run-1/d/x",
+        "a/run-1/d/x",
+        "0/d/x",
+        "d/x",
+    ];
+    let inside = [
+        "run-1/d/x",
+        "run-1/d/y",
+        "run-1/sub/d/z",
+        "run-1/../run-10/d/x",
+    ];
+    let mut cases = 0;
+    for versioned in [true, false] {
+        for spelling in ["run-1", "run-1/", "/run-1//"] {
+            let bucket = format!("scope-{cases}");
+            cases += 1;
+            server.create_bucket(bucket.as_str(), versioned);
+            for key in outside.iter().chain(&inside) {
+                server
+                    .put_raw_object(&bucket, *key, key.as_bytes().to_vec())
+                    .expect("bucket exists");
+            }
+            let store = |prefix: &str| {
+                let mut cfg = s3_config_for(&server, &bucket, versioned);
+                cfg.prefix = Some(prefix.into());
+                S3Store::new(cfg).expect("create S3Store")
+            };
+            let bucket_keys = || {
+                let mut keys = Vec::new();
+                store("")
+                    .list_versions_paginated("", None, |page, markers| {
+                        assert_eq!(markers, 0);
+                        keys.extend(page.iter().map(|(k, _, _)| k.clone()));
+                        Ok(())
+                    })
+                    .expect("list bucket");
+                keys.sort();
+                keys
+            };
+            let sorted = |keys: &[&str]| {
+                let mut keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+                keys.sort();
+                keys
+            };
+            let everything = sorted(&[&outside[..], &inside[..]].concat());
+            assert_eq!(bucket_keys(), everything);
+
+            // Anything that could name a key outside the prefix is refused before a request.
+            let scoped = store(spelling);
+            assert_eq!(scoped.prefix(), "run-1/");
+            for bad in [
+                "..",
+                "../run-10",
+                "../run-10/",
+                "../run-10/d/x",
+                "sub/../../run-10/",
+                "/",
+                "//",
+                "/run-10/",
+                "./",
+                "d//x",
+                "..%2Frun-10/",
+                "d\\..\\x",
+            ] {
+                assert!(scoped.purge_prefix(bad).is_err(), "purge_prefix({bad:?})");
+                let batch = [("d/x".to_owned(), None), (bad.to_owned(), None)];
+                assert!(
+                    scoped.delete_objects(&batch).is_err(),
+                    "delete_objects({bad:?})"
+                );
+            }
+            assert!(scoped.delete_objects(&[(String::new(), None)]).is_err());
+            assert_eq!(scoped.request_counter().snapshot().total(), 0);
+
+            // A store without a prefix never purges, whatever it is asked for.
+            for unscoped in ["", "/", "//"] {
+                let unscoped = store(unscoped);
+                for prefix in ["", "/", "r", "run-1", "run-1/", "run-1/d/"] {
+                    assert!(matches!(
+                        unscoped.purge_prefix(prefix),
+                        Err(BlobError::InvalidConfig(_))
+                    ));
+                }
+                let traversal = [("run-1/../run-10/d/x".to_owned(), None)];
+                assert!(unscoped.delete_objects(&traversal).is_err());
+                assert_eq!(unscoped.request_counter().snapshot().total(), 0);
+            }
+            assert_eq!(bucket_keys(), everything);
+
+            // Relative keys land under the prefix: "0/d/x" is run-1/0/d/x, never run-10/d/x.
+            scoped
+                .delete_objects(&[("d/x".into(), None), ("0/d/x".into(), None)])
+                .expect("delete_objects");
+            let mut left = everything.clone();
+            left.retain(|k| k != "run-1/d/x");
+            assert_eq!(bucket_keys(), left);
+
+            assert_eq!(scoped.purge_prefix("sub/").expect("purge sub/"), 1);
+            left.retain(|k| k != "run-1/sub/d/z");
+            assert_eq!(bucket_keys(), left);
+
+            assert_eq!(scoped.purge_prefix("").expect("purge run-1/"), 2);
+            assert_eq!(bucket_keys(), sorted(&outside));
+            for key in outside {
+                assert_eq!(server.version_count(&bucket, key), 1, "{key}");
+            }
+            assert_eq!(scoped.purge_prefix("").expect("purge again"), 0);
+        }
+    }
+}
+
+#[test]
+fn s3_purge_prefix_refuses_a_listing_that_strays_outside_the_prefix() {
+    struct StrayListing(std::sync::Mutex<Vec<String>>);
+    impl HttpTransport for StrayListing {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            self.0.lock().unwrap().push(req.method);
+            let version = |key: &str| {
+                format!("<Version><Key>{key}</Key><VersionId>null</VersionId></Version>")
+            };
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: Vec::new(),
+                body: format!(
+                    "<ListVersionsResult>{}{}</ListVersionsResult>",
+                    version("run-1/d/x"),
+                    version("run-10/d/x")
+                )
+                .into_bytes(),
+            })
+        }
+    }
+    let transport = Arc::new(StrayListing(std::sync::Mutex::new(Vec::new())));
+    let mut cfg = S3Config::aws("eu-west-2", "rvisor-bench", "AKIDEXAMPLE", "secret");
+    cfg.prefix = Some("run-1".into());
+    let store = S3Store::with_transport(cfg, transport.clone()).expect("store");
+    assert!(matches!(
+        store.purge_prefix(""),
+        Err(BlobError::InvalidFormat(_))
+    ));
+    assert_eq!(*transport.0.lock().unwrap(), ["GET"], "nothing was deleted");
+}
+
+#[test]
+fn s3_credentials_never_reach_debug_or_error_text() {
+    const SECRETS: [&str; 3] = [
+        "AKIDLEAKCANARY",
+        "SecretKeyLeakCanary",
+        "SessionTokenLeakCanary",
+    ];
+    const BODY_ONLY: [&str; 3] = ["RequestIdCanary", "HostIdCanary", "canary-bucket.s3"];
+    let assert_clean = |what: &str, text: String, forbidden: &[&str]| {
+        for needle in forbidden {
+            assert!(!text.contains(needle), "{what} leaks {needle}: {text}");
+        }
+    };
+
+    /// Answers every request the way AWS rejects a bad key, and keeps what it was sent.
+    struct Reject(std::sync::Mutex<Vec<HttpRequest>>);
+    impl HttpTransport for Reject {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            let body = if req.method == "HEAD" {
+                String::new()
+            } else {
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidAccessKeyId</Code>\
+                     <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+                     <AWSAccessKeyId>{}</AWSAccessKeyId><RequestId>RequestIdCanary</RequestId>\
+                     <HostId>HostIdCanary</HostId><Endpoint>canary-bucket.s3.amazonaws.com</Endpoint></Error>",
+                    SECRETS[0]
+                )
+            };
+            self.0.lock().unwrap().push(req);
+            Ok(HttpResponse {
+                status: 403,
+                reason: "Forbidden".into(),
+                headers: Vec::new(),
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    let transport = Arc::new(Reject(std::sync::Mutex::new(Vec::new())));
+    let mut cfg = S3Config::aws("eu-west-2", "rvisor-bench", SECRETS[0], SECRETS[1]);
+    cfg.session_token = Some(SECRETS[2].into());
+    cfg.prefix = Some("run-1".into());
+    cfg.versioned = true;
+    assert_clean("S3Config", format!("{cfg:?}"), &SECRETS);
+    let store = S3Store::with_transport(cfg, transport.clone()).expect("store");
+    assert_clean("S3Store", format!("{store:?}"), &SECRETS);
+
+    let id = hash_data(b"leak-canary");
+    let errors: Vec<(&str, BlobError)> = vec![
+        ("put", store.put(&id, b"x").unwrap_err()),
+        ("get", store.get(&id).unwrap_err()),
+        ("get_range", store.get_range(&id, 0, 1).unwrap_err()),
+        ("head", store.head(&id).unwrap_err()),
+        ("delete", store.delete(&id, Some("v1")).unwrap_err()),
+        ("list", store.list(None).unwrap_err()),
+        ("list_versions", store.list_versions(None).unwrap_err()),
+        (
+            "list_objects_v2_paginated",
+            store
+                .list_objects_v2_paginated("run-1/", None, |_| Ok(()))
+                .unwrap_err(),
+        ),
+        (
+            "list_versions_paginated",
+            store
+                .list_versions_paginated("run-1/", None, |_, _| Ok(()))
+                .unwrap_err(),
+        ),
+        (
+            "copy_object",
+            store.copy_object("src-bucket", "k", &id).unwrap_err(),
+        ),
+        (
+            "delete_objects",
+            store.delete_objects(&[("k".into(), None)]).unwrap_err(),
+        ),
+        ("purge_prefix", store.purge_prefix("").unwrap_err()),
+        ("create_bucket", store.create_bucket().unwrap_err()),
+        (
+            "put_bucket_versioning",
+            store.put_bucket_versioning(true).unwrap_err(),
+        ),
+        (
+            "put_bucket_lifecycle",
+            store.put_bucket_lifecycle("<x/>").unwrap_err(),
+        ),
+        (
+            "get_bucket_lifecycle",
+            store.get_bucket_lifecycle().unwrap_err(),
+        ),
+    ];
+    let forbidden = [&SECRETS[..], &BODY_ONLY[..]].concat();
+    for (what, err) in errors {
+        assert!(
+            matches!(err, BlobError::HttpStatus { status: 403, .. }),
+            "{what}: {err:?}"
+        );
+        assert_clean(what, format!("{err} {err:?}"), &forbidden);
+    }
+
+    let sent = transport.0.lock().unwrap();
+    assert!(sent.len() >= 16);
+    for req in sent.iter() {
+        let raw: String = req
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}\n"))
+            .collect();
+        assert!(raw.contains(SECRETS[0]) && raw.contains(SECRETS[2]));
+        let dbg = format!("{req:?}");
+        assert_clean("HttpRequest", dbg.clone(), &SECRETS);
+        assert!(dbg.contains("x-amz-date") && dbg.contains("[REDACTED]"));
+    }
+
+    let creds = S3Credentials::new(SECRETS[0], SECRETS[1]).with_session_token(SECRETS[2]);
+    let request = SigV4Request {
+        method: "GET",
+        canonical_path: "/k",
+        query: &[],
+        host: "rvisor-bench.s3.eu-west-2.amazonaws.com",
+        extra_headers: &[],
+        payload: b"",
+        region: "eu-west-2",
+        service: "s3",
+        credentials: &creds,
+        amz_date: "20261129T000000Z",
+    };
+    assert_clean("SigV4Request", format!("{request:?}"), &SECRETS);
+    let signed = sign_request(&request);
+    assert!(signed.authorization.contains(SECRETS[0]));
+    assert!(signed.canonical_request.contains(SECRETS[2]));
+    assert_clean("SignedHeaders", format!("{signed:?}"), &SECRETS);
 }

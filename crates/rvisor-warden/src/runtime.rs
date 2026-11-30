@@ -31,7 +31,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -213,6 +213,16 @@ impl LiveSnapshotter {
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
         self.0.snapshot_live(store, options)
+    }
+
+    /// Same as [`RunningSandbox::snapshot_and_end`].
+    pub fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.0.snapshot_and_end(store, options, end)
     }
 }
 
@@ -523,9 +533,13 @@ impl RunningSandbox {
     pub fn launch_with_platform_and_fs<P: Platform + 'static>(
         platform: Arc<P>,
         mut boot: ResolvedColdBoot,
-        fs_config: SandboxFsConfig,
+        mut fs_config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
+        let image = boot.rootfs.take();
+        if let Some(image) = &image {
+            fs_config.root = RootSource::Image(Arc::clone(image) as _);
+        }
 
         let quiescence = QuiescenceDomain::new();
         let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
@@ -544,6 +558,12 @@ impl RunningSandbox {
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
             fs_config,
         )?;
+        if let Some(image) = &image {
+            let working_dir = &image.reader().config().working_dir;
+            if !working_dir.is_empty() {
+                fs.chdir(&setup_thread, working_dir.as_bytes())?;
+            }
+        }
         fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
 
@@ -778,6 +798,31 @@ impl RunningSandbox {
             &mut owner,
             rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
         );
+        if let Err(errno) =
+            tasks.restore_process_snapshot_state(&owner, &setup_thread, &task_state.process)
+        {
+            teardown_task_and_mm(
+                &tasks,
+                mm.as_ref(),
+                Some(owner),
+                0,
+                thread_group,
+                as_handle,
+                &restored.lazy_backing_files,
+                &restored.restored_files,
+                &setup_thread,
+            );
+            drop(mm);
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                format!("restoring the live task's signal state failed: {errno:?}"),
+            )));
+        }
+        let nofile =
+            task_state.process.limits[rvisor_kernel_task::resources::RLIMIT_NOFILE as usize];
+        let nofile = nofile
+            .cur
+            .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+        let _ = fs.fd_table().set_nofile_limit(nofile);
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,
@@ -1088,6 +1133,19 @@ impl RunningSandbox {
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
         self.live_snapshot.snapshot_live(store, options)
+    }
+
+    /// A snapshot that ends the sandbox (`Stop`, `Move`): the guest stays stopped from
+    /// the capture through the commit and `end`, which sees the committed snapshot. If
+    /// `end` returns `true` the guest is killed before it can run again; otherwise
+    /// (and when the capture or commit fails) it resumes.
+    pub fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.live_snapshot.snapshot_and_end(store, options, end)
     }
 
     /// Cloneable [`Self::snapshot_live`] handle that can run on another thread.

@@ -106,6 +106,7 @@ class _MockQueueState:
     total_enqueued: int = 0
     total_acked: int = 0
     total_redelivered: int = 0
+    put_ms: dict[int, int] = field(default_factory=dict)  # seq -> first put time
 
 
 @dataclass
@@ -180,8 +181,10 @@ class _MockRvdtServer:
         force_hello_version: int | None = None,
         close_after_first_rpc: bool = False,
         corrupt_next_response: str | None = None,
+        without_queue_stats_v2: bool = False,
     ) -> None:
         self.unix_path = unix_path
+        self.without_queue_stats_v2 = without_queue_stats_v2
         self.force_hello_version = force_hello_version
         self.close_after_first_rpc = close_after_first_rpc
         self.corrupt_next_response = corrupt_next_response
@@ -367,6 +370,8 @@ class _MockRvdtServer:
             ls.expired_leases[(old.holder_id, old.fencing_token)] = old.expires_at_ms
 
     def _dispatch(self, opcode: int, flags: int, payload: bytes) -> tuple[int, bytes]:
+        if self.without_queue_stats_v2 and opcode == Opcode.QUEUE_STATS_V2:
+            return self._err_str(StatusCode.INVALID_FRAME, f"unknown opcode 0x{opcode:04x}")
         r = BufReader(payload)
 
         if opcode == Opcode.HELLO:
@@ -696,6 +701,7 @@ class _MockRvdtServer:
                         seq = qs.next_seq
                         qs.next_seq += 1
                         qs.queued.append((seq, 0, raw))
+                        qs.put_ms[seq] = _now_ms()
                         qs.total_enqueued += 1
                     last_seq = qs.next_seq - 1
                     self._cond.notify_all()
@@ -782,11 +788,12 @@ class _MockRvdtServer:
                 w.write_u32(requeued)
                 return int(StatusCode.OK), w.to_bytes()
 
-            if opcode == Opcode.QUEUE_STATS:
+            if opcode in (Opcode.QUEUE_STATS, Opcode.QUEUE_STATS_V2):
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs = obj.state
-                self._sweep_queue_locked(qs, _now_ms())
+                now = _now_ms()
+                self._sweep_queue_locked(qs, now)
                 w = BufWriter()
                 w.write_u64(len(qs.queued))
                 w.write_u64(len(qs.in_flight))
@@ -794,6 +801,11 @@ class _MockRvdtServer:
                 w.write_u64(qs.total_acked)
                 w.write_u64(qs.total_redelivered)
                 w.write_u8(1 if qs.single_reader else 0)
+                if opcode == Opcode.QUEUE_STATS_V2:
+                    age = max((now - qs.put_ms[seq] for seq, _, _ in qs.queued), default=None)
+                    w.write_u8(0 if age is None else 1)
+                    if age is not None:
+                        w.write_u64(age)
                 return int(StatusCode.OK), w.to_bytes()
 
             # --- Dict ---
@@ -1440,6 +1452,18 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         assert isinstance(e18, rvisor.NotLeaderError)
         self.assertEqual((e18.leader_addr, e18.message), ("10.0.0.2:9000", "redirect"))
 
+        # 20 Draining
+        w = BufWriter()
+        w.write_str("server is shutting down")
+        e20 = decode_status_error(20, w.to_bytes())
+        self.assertIsInstance(e20, rvisor.DrainingError)
+        self.assertIsInstance(e20, rvisor.DataError)
+        self.assertNotIsInstance(e20, rvisor.TransportError)
+        self.assertEqual((e20.status_code, e20.status_name, e20.message), (20, "Draining", "server is shutting down"))
+        e20_empty = decode_status_error(20, b"")
+        self.assertIsInstance(e20_empty, rvisor.DrainingError)
+        self.assertEqual(e20_empty.status_code, 20)
+
     def test_hello_version_mismatch_and_frame_corruption_rejected(self) -> None:
         bad_ver_srv = _MockRvdtServer(force_hello_version=2)
         try:
@@ -1466,6 +1490,16 @@ class TestRvdtWireAndTransport(unittest.TestCase):
                         dc.ping(7)
             finally:
                 srv.close()
+
+    def test_queue_stats_against_a_server_without_queue_stats_v2_names_the_old_server(self) -> None:
+        srv = _MockRvdtServer(without_queue_stats_v2=True)
+        try:
+            with DataClient(url=srv.url) as dc:
+                q = dc.create_or_open_object(ObjectKind.QUEUE, name="old-server")
+                with self.assertRaisesRegex(rvisor.DataError, "older than this client"):
+                    dc.queue_stats(q.object_id)
+        finally:
+            srv.close()
 
     def test_all_url_schemes_unix_socket_pool_reconnect_and_control_ops(self) -> None:
         srv = _MockRvdtServer()
@@ -1623,10 +1657,13 @@ class TestDataPrimitives(unittest.TestCase):
             m2 = mq.get(consumer="c2")
             assert m1 is not None and m2 is not None
             self.assertEqual({m1.value, m2.value}, {"t1", "t2"})
-            self.assertEqual(mq.stats().in_flight, 2)
+            st = mq.stats()
+            self.assertEqual(st.in_flight, 2)
+            self.assertIsNone(st.oldest_queued_age_ms)
 
             # Explicit nack immediately requeues m1.
             self.assertEqual(mq.nack(m1), 1)
+            self.assertGreaterEqual(mq.stats().oldest_queued_age_ms, 0)
             m1_redel = mq.get(consumer="c2")
             assert m1_redel is not None
             self.assertEqual(m1_redel.value, m1.value)
@@ -2567,6 +2604,336 @@ class TestCriticReviewRegressions(unittest.TestCase):
             dc.close_session(sess.session_id)
             hb.join(timeout=1.0)
             self.assertFalse(hb.is_alive())
+
+
+def _pack_rvdt_frame(
+    opcode: int,
+    status: int,
+    stream_id: int,
+    payload: bytes,
+    *,
+    flags: int = FLAG_RESPONSE | FLAG_STREAM_END,
+) -> bytes:
+    return HEADER_STRUCT.pack(
+        DATA_FRAME_MAGIC,
+        1,
+        flags,
+        opcode,
+        status,
+        stream_id,
+        len(payload),
+    ) + payload
+
+
+def _hello_ok_payload() -> bytes:
+    w = BufWriter()
+    w.write_u16(1)
+    w.write_u32(1)
+    w.write_str("drain-test")
+    w.write_u64(42)
+    w.write_u32(16_777_216)
+    return w.to_bytes()
+
+
+def _error_str_payload(msg: str) -> bytes:
+    w = BufWriter()
+    w.write_str(msg)
+    return w.to_bytes()
+
+
+def _recv_rvdt_frame(conn: socket.socket) -> tuple[int, int, int, bytes]:
+    raw_hdr = b""
+    while len(raw_hdr) < HEADER_SIZE:
+        chunk = conn.recv(HEADER_SIZE - len(raw_hdr))
+        if not chunk:
+            raise EOFError("client closed")
+        raw_hdr += chunk
+    _magic, _ver, flags, opcode, _status, stream_id, payload_len = HEADER_STRUCT.unpack(raw_hdr)
+    payload = b""
+    while len(payload) < payload_len:
+        chunk = conn.recv(payload_len - len(payload))
+        if not chunk:
+            raise EOFError("client closed mid-payload")
+        payload += chunk
+    return flags, opcode, stream_id, payload
+
+
+class _RawRvdtScriptServer:
+    """Minimal raw TCP server running a caller-provided handler per accepted socket."""
+
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self._sock.settimeout(0.05)
+        host, port = self._sock.getsockname()
+        self.url = f"rvdt://{host}:{port}"
+        self.accepted = 0
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.accepted += 1
+            idx = self.accepted
+            t = threading.Thread(target=self._run_conn, args=(conn, idx), daemon=True)
+            self._threads.append(t)
+            t.start()
+
+    def _run_conn(self, conn: socket.socket, idx: int) -> None:
+        try:
+            conn.settimeout(5.0)
+            self._handler(conn, idx)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+        for t in self._threads:
+            t.join(timeout=2.0)
+
+
+class TestDataClientDraining(unittest.TestCase):
+    """Issue #427: Draining status and unsolicited stream-0 Draining shutdown notices."""
+
+    def test_per_request_draining_raises_draining_error_and_closes_conn(self) -> None:
+        def handler(conn: socket.socket, _idx: int) -> None:
+            _, op, sid, _ = _recv_rvdt_frame(conn)
+            self.assertEqual(op, int(Opcode.HELLO))
+            conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+            _, op2, sid2, _ = _recv_rvdt_frame(conn)
+            conn.sendall(
+                _pack_rvdt_frame(
+                    op2,
+                    int(StatusCode.DRAINING),
+                    sid2,
+                    _error_str_payload("server shutting down"),
+                )
+            )
+            # Connection should be closed by client, not reused.
+            try:
+                conn.settimeout(0.5)
+                conn.recv(1)
+            except OSError:
+                pass
+
+        srv = _RawRvdtScriptServer(handler)
+        try:
+            with DataClient(url=srv.url) as dc:
+                with self.assertRaises(rvisor.DrainingError) as ctx:
+                    dc.counter_add(1, 5)
+                self.assertEqual(ctx.exception.status_code, int(StatusCode.DRAINING))
+                self.assertEqual(ctx.exception.status_name, "Draining")
+                self.assertIn("server shutting down", ctx.exception.message)
+                self.assertNotIsInstance(ctx.exception, rvisor.TransportError)
+                # Socket was closed, not returned to the pool.
+                self.assertEqual(len(dc._pool), 0)
+        finally:
+            srv.close()
+
+    def test_unsolicited_stream0_draining_during_inflight_call_closes_and_discards_stale_frames(
+        self,
+    ) -> None:
+        client_closed = threading.Event()
+
+        def handler(conn: socket.socket, idx: int) -> None:
+            _, op, sid, _ = _recv_rvdt_frame(conn)
+            self.assertEqual(op, int(Opcode.HELLO))
+            conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+            _, op2, sid2, _ = _recv_rvdt_frame(conn)
+            if idx == 1:
+                # Emit unsolicited stream-0 Draining notice (opcode=Ping, stream_id=0),
+                # followed by a stale per-request Draining frame just as the server does
+                # in refuse_until_quiet().
+                notice = _pack_rvdt_frame(
+                    int(Opcode.PING),
+                    int(StatusCode.DRAINING),
+                    0,
+                    _error_str_payload("server is shutting down"),
+                )
+                stale = _pack_rvdt_frame(
+                    op2,
+                    int(StatusCode.DRAINING),
+                    sid2,
+                    _error_str_payload("stale follow-up"),
+                )
+                conn.sendall(notice + stale)
+                # Verify the client closes the socket rather than pooling it
+                # (EOF or RST when unread stale bytes remain in the client's buffer).
+                try:
+                    if conn.recv(1) == b"":
+                        client_closed.set()
+                except (ConnectionResetError, BrokenPipeError, OSError):
+                    client_closed.set()
+            else:
+                # Subsequent connection (e.g. after server restart / VIP failover) works.
+                w = BufWriter()
+                w.write_i64(42)
+                conn.sendall(_pack_rvdt_frame(op2, int(StatusCode.OK), sid2, w.to_bytes()))
+
+        srv = _RawRvdtScriptServer(handler)
+        try:
+            with DataClient(url=srv.url) as dc:
+                with self.assertRaises(rvisor.DrainingError) as ctx:
+                    dc.counter_add(7, 1)
+                self.assertEqual(ctx.exception.status_code, int(StatusCode.DRAINING))
+                self.assertIn("server is shutting down", ctx.exception.message)
+                self.assertNotIsInstance(ctx.exception, rvisor.TransportError)
+                self.assertEqual(len(dc._pool), 0)
+                self.assertTrue(client_closed.wait(timeout=2.0))
+                # A retry opens a fresh connection (does not read the stale frame).
+                self.assertEqual(dc.counter_add(7, 1), 42)
+                self.assertEqual(srv.accepted, 2)
+        finally:
+            srv.close()
+
+    def test_idle_pooled_socket_stream0_draining_raises_draining_error_without_reconnect(
+        self,
+    ) -> None:
+        import select
+
+        pushed_notice = threading.Event()
+
+        def handler(conn: socket.socket, _idx: int) -> None:
+            _, op, sid, _ = _recv_rvdt_frame(conn)
+            conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+            _, op2, sid2, payload2 = _recv_rvdt_frame(conn)
+            self.assertEqual(op2, int(Opcode.PING))
+            r = BufReader(payload2)
+            nonce = r.read_u64()
+            w = BufWriter()
+            w.write_u64(nonce)
+            w.write_u64(123456)
+            conn.sendall(_pack_rvdt_frame(op2, int(StatusCode.OK), sid2, w.to_bytes()))
+            # Push unsolicited stream-0 Draining while connection sits idle in the pool.
+            conn.sendall(
+                _pack_rvdt_frame(
+                    int(Opcode.PING),
+                    int(StatusCode.DRAINING),
+                    0,
+                    _error_str_payload("idle drain notice"),
+                )
+            )
+            pushed_notice.set()
+            try:
+                conn.recv(1)
+            except OSError:
+                pass
+
+        srv = _RawRvdtScriptServer(handler)
+        try:
+            with DataClient(url=srv.url) as dc:
+                self.assertEqual(dc.ping(99).nonce, 99)
+                self.assertTrue(pushed_notice.wait(timeout=2.0))
+                # Wait deterministically until the kernel buffer has the notice bytes.
+                sock = dc._pool[0].sock
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    rlist, _, _ = select.select([sock], [], [], 0.01)
+                    if rlist:
+                        break
+                with self.assertRaises(rvisor.DrainingError) as ctx:
+                    dc.queue_put(1, [b"msg"])
+                self.assertIn("idle drain notice", ctx.exception.message)
+                self.assertEqual(srv.accepted, 1)
+                self.assertEqual(len(dc._pool), 0)
+        finally:
+            srv.close()
+
+    def test_hello_draining_raises_draining_error(self) -> None:
+        def handler(conn: socket.socket, _idx: int) -> None:
+            _recv_rvdt_frame(conn)
+            conn.sendall(
+                _pack_rvdt_frame(
+                    int(Opcode.PING),
+                    int(StatusCode.DRAINING),
+                    0,
+                    _error_str_payload("draining during hello"),
+                )
+            )
+
+        srv = _RawRvdtScriptServer(handler)
+        try:
+            with DataClient(url=srv.url) as dc:
+                with self.assertRaises(rvisor.DrainingError) as ctx:
+                    dc.ping(1)
+                self.assertIn("draining during hello", ctx.exception.message)
+        finally:
+            srv.close()
+
+    def test_non_draining_stream0_and_wrong_nonzero_stream_id_stay_transport_error(self) -> None:
+        cases = [
+            (int(StatusCode.INTERNAL_ERROR), 0),
+            (int(StatusCode.NOT_LEADER), 0),
+            (int(StatusCode.DRAINING), 99999),
+        ]
+        for status_code, bad_sid in cases:
+            def handler(
+                conn: socket.socket,
+                _idx: int,
+                sc: int = status_code,
+                sid_out: int = bad_sid,
+            ) -> None:
+                _, op, sid, _ = _recv_rvdt_frame(conn)
+                conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+                _, op2, _sid2, _ = _recv_rvdt_frame(conn)
+                conn.sendall(
+                    _pack_rvdt_frame(op2, sc, sid_out, _error_str_payload("mismatch"))
+                )
+
+            srv = _RawRvdtScriptServer(handler)
+            try:
+                with DataClient(url=srv.url) as dc:
+                    with self.assertRaisesRegex(rvisor.TransportError, "stream_id mismatch"):
+                        dc.ping(1)
+            finally:
+                srv.close()
+
+    def test_async_future_await_stream0_draining_raises_draining_error(self) -> None:
+        import asyncio
+        from rvisor.data_client import _parse_data_endpoint, async_future_await
+
+        def handler(conn: socket.socket, _idx: int) -> None:
+            _, op, sid, _ = _recv_rvdt_frame(conn)
+            conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+            _recv_rvdt_frame(conn)
+            conn.sendall(
+                _pack_rvdt_frame(
+                    int(Opcode.PING),
+                    int(StatusCode.DRAINING),
+                    0,
+                    _error_str_payload("async draining"),
+                )
+            )
+
+        srv = _RawRvdtScriptServer(handler)
+        try:
+            endpoint = _parse_data_endpoint(srv.url)
+            with self.assertRaises(rvisor.DrainingError) as ctx:
+                asyncio.run(async_future_await(endpoint, 1, 1, timeout=5.0))
+            self.assertIn("async draining", ctx.exception.message)
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":

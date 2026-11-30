@@ -13,9 +13,20 @@ rvisor-infra-log = { workspace = true }
 rvisor-infra-membership = { workspace = true }
 wasmtime = { workspace = true }
 
+[dev-dependencies]
+rvisor-blob = { workspace = true }
+
 [lints]
 workspace = true
 
 [[bench]]
 name = "plugin_host"
+harness = false
+
+[[bench]]
+name = "lease_renew"
+harness = false
+
+[[bench]]
+name = "batch_backlog"
 harness = false

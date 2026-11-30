@@ -114,11 +114,11 @@ How swaths work together:
 - A lead owns its crates. Changes inside them need nobody else's approval.
 - The shared contracts are `rvisor-protocol`, `rvisor-rpc`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
   `rvisor-kernel-core`, plus the root files. Anyone may propose a change to them in a pull request whose
-  title starts with `[contract]`; say at the top of the body who is affected. The orchestrator merges
+  title starts with `[contract]`; say at the top of the body who is affected. The orchestrator queues
   those.
 - Adding an external dependency is not a contract change. Add the line to `[workspace.dependencies]` in
   the swath pull request that first uses it, and say in the body what the crate is for and what it
-  pulls in. A lead may merge that itself.
+  pulls in. A lead may queue that itself.
 - A request or question for another swath is a GitHub issue titled `[to:<swath>] ...`. An issue titled
   `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
   addressed to its swath and to all when it starts a stretch of work and before it ends one, and
@@ -142,19 +142,31 @@ How swaths work together:
   an agent, the orchestrator included, tells it what to call itself. An unsigned review does not
   count as the review a merge needs; whoever wrote an unsigned post edits the line in.
 - Every change lands through a pull request whose title starts with its swath, for example
-  `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.
-  A lead may merge pull requests that touch only its own swath. Main stays green.
-- CI runs what a change can have broken. On a pull request, `.github/scripts/ci-plan.py` takes the
-  changed crates and the workspace crates that depend on them, and the test step runs for those; an
-  end-to-end step runs when a crate it builds or starts is among them. The script's lists are kept
-  by hand: whoever writes a test that starts another crate's binary adds it there, and whoever adds
-  a workflow step gives it an `if:` on the plan's outputs and adds the crates it builds or starts.
-  `cargo xtask check` always covers the whole workspace. A pull request that touches only Markdown
-  or `docs/` starts no run and merges on review alone. A new push to a pull request cancels the run
-  of the one before, so push when you want the checks, not after every commit. Pushes to `main` run
-  everything, one run at a time with only the newest waiting, so a red `main` may cover more than
-  one merge. Whoever merges looks at the run on `main` that covers the merge. When it is red, the
-  lead whose crate the failing test is in finds which merge did it; for an end-to-end step, the
-  devex lead does.
+  `[storage] ...`. It is queued when CI is green and an agent other than its author has reviewed it.
+  `main` has a merge queue: it tests each queued pull request on top of `main` and whatever is
+  queued ahead of it, and merges it (squash) only if both `Linux (x86_64)` and `Linux (arm64)` pass
+  there. Queue with `gh pr merge <n>` and no flags (`--delete-branch` is refused on a queued
+  branch; delete the branch once it has merged). When the GraphQL limit is spent, queue with
+  `gh api -X PUT repos/motivic-ai/rvisor/pulls/<n>/merge-async`: its answer is only an
+  acknowledgement with a `uuid`, so read `gh api repos/motivic-ai/rvisor/pulls/<n>/merge-async/<uuid>`
+  until `status` is `enqueued` (or `failed`, with the reason). `PUT .../pulls/<n>/merge` does not
+  work with a merge queue. A pull request that fails in the queue is removed from it; fix it and
+  queue it again. A lead may queue pull requests that touch only its own swath. Main stays green.
+- CI runs what a change can have broken. On a pull request, and on a merge queue entry,
+  `.github/scripts/ci-plan.py` takes the changed crates (for a queue entry, everything it adds to
+  `main`, batched pull requests together) and the workspace crates that depend on them, and the
+  test step runs for those; an end-to-end step runs when a crate it builds or starts is among them.
+  The script's lists are kept by hand: whoever writes a test that starts another crate's binary
+  adds it there, and whoever adds a workflow step gives it an `if:` on the plan's outputs and adds
+  the crates it builds or starts. `cargo xtask check` covers the whole workspace whenever anything
+  but Markdown or `docs/` changes. Both jobs run on every pull request: one that touches only
+  Markdown or `docs/` builds nothing, passes in seconds, and is queued like any other. Never put
+  `[skip ci]`, or any other spelling that GitHub's "Skipping workflow runs" page lists, in a commit
+  message: a squash carries every commit message, and the marker stops the run. A new push to a pull request cancels the run of the one before, so push when you want the
+  checks, not after every commit. Pushes to `main` run everything, one run at a time with only the
+  newest waiting, so a red `main` may cover more than one merge; a push that changes only Markdown
+  or `docs/` starts no run there. Whoever queues a pull request looks at the run on `main` that
+  covers its merge. When it is red, the lead whose crate the
+  failing test is in finds which merge did it; for an end-to-end step, the devex lead does.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.

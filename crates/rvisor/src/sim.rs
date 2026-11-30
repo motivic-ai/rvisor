@@ -39,6 +39,9 @@ pub struct SimConfig {
     pub strict_g1: bool,
     pub api_key: Option<String>,
     pub state_dir: Option<PathBuf>,
+    /// An attached console that carried nothing for this long gets an empty `Output`
+    /// frame, as control's worker does every 2 s. Zero sends none, like an older server.
+    pub console_heartbeat: Duration,
 }
 
 impl Default for SimConfig {
@@ -48,6 +51,7 @@ impl Default for SimConfig {
             strict_g1: false,
             api_key: None,
             state_dir: None,
+            console_heartbeat: Duration::from_secs(2),
         }
     }
 }
@@ -81,11 +85,9 @@ impl SimServer {
         let listener = TcpListener::bind(config.bind_addr)?;
         let addr = listener.local_addr()?;
 
-        let state = Arc::new(Mutex::new(SimState::new(
-            addr,
-            config.strict_g1,
-            config.api_key,
-        )));
+        let mut sim_state = SimState::new(addr, config.strict_g1, config.api_key);
+        sim_state.console_heartbeat = config.console_heartbeat;
+        let state = Arc::new(Mutex::new(sim_state));
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
         let accept_state = Arc::clone(&state);
@@ -138,6 +140,13 @@ impl SimServer {
         state.terminate_requests
     }
 
+    /// Answer the next `count` attach and output requests with `status` and error `code`,
+    /// as an API in front of a busy, old or distrustful worker would.
+    pub fn refuse_console(&self, count: u32, status: u16, code: &'static str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_refusals = (count, status, code);
+    }
+
     /// How many sandboxes a `kill_on_close=1` attach has ended.
     pub fn kill_on_close_kills(&self) -> u64 {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -183,6 +192,8 @@ struct SimState {
     worker_endpoint: String,
     consoles: BTreeMap<JobId, console::OutputRing>,
     unplaced: BTreeSet<JobId>,
+    console_heartbeat: Duration,
+    console_refusals: (u32, u16, &'static str),
     terminate_requests: u64,
     kill_on_close_kills: u64,
 }
@@ -201,6 +212,8 @@ impl SimState {
             worker_endpoint: format!("sim://{bind_addr}"),
             consoles: BTreeMap::new(),
             unplaced: BTreeSet::new(),
+            console_heartbeat: Duration::ZERO,
+            console_refusals: (0, 0, ""),
             terminate_requests: 0,
             kill_on_close_kills: 0,
         }
@@ -1075,6 +1088,16 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     "method_not_allowed",
                     "use GET",
                 ),
+                "attach" | "output" if state.console_refusals.0 > 0 => {
+                    let (left, status, code) = state.console_refusals;
+                    state.console_refusals.0 = left - 1;
+                    let reason = match status {
+                        501 => "Not Implemented",
+                        503 => "Service Unavailable",
+                        _ => "Conflict",
+                    };
+                    RawResponse::error(wants_json, status, reason, code, "refused by the simulator")
+                }
                 "attach" => console::handle_attach(id_str, req, &mut state, wants_json),
                 "output" => console::handle_output(id_str, req, &state, wants_json),
                 _ => RawResponse::error(

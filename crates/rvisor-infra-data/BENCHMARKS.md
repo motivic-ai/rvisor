@@ -889,3 +889,602 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
   Lock       16c       valkey appendfsync=always                     143 cyc/s     cycle p50=34464.9us  p99=2676831.5us
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 257.75s
 ```
+
+## Queue put stamp for `QueueStatsV2` (before/after, no regression visible; nothing decided)
+
+`QueueStatsV2` needs the time each queued message was put. Each `QueueEntry` keeps the low 32 bits
+of `Clock::now_ms` at put, in the 4 bytes of padding after `attempts` (`size_of::<QueueEntry>()` is
+unchanged, asserted by a unit test). A put batch reads the clock once. This measures whether that
+read and store show on the Queue rows of the TCP loopback scoreboard.
+
+- Command (one binary per side, built from a clean checkout of each commit, then run alternately,
+  8 trials each):
+  `cargo test --release -p rvisor-infra-data --test bench -- --ignored --nocapture --test-threads=1`
+- Before: `c468eec` (`main`). After: `ba711de` (this change; later commits on the branch touch
+  only tests and docs).
+- Toolchain: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `release` profile.
+- Machine: AMD Ryzen 9 9950X3D (16 cores, 32 threads), Ubuntu 24.04 on WSL2, Linux 6.18. The host
+  was shared: load average 71-96 during the run.
+
+| Row (64 B, batch 256) | before min-max (median) | after min-max (median) |
+|---|---|---|
+| Queue put+get single-reader | 1.68-3.77 M msgs/s (3.32) | 0.85-3.91 M msgs/s (3.54) |
+| Queue put+get+ack multi-reader | 1.21-2.48 M msgs/s (1.95) | 0.52-2.22 M msgs/s (1.84) |
+
+Decided: nothing. The spread on each side is wider than any gap between them, so a regression
+smaller than that spread can be neither seen nor excluded on this host. The put stamp is kept on
+cost grounds: zero bytes per message and one read per put batch of the clock the multi-reader `QueueGet`
+already reads for its visibility deadline. An earlier run of 5 trials each at load 106-116 spread
+wider still (single-reader 0.52-3.91 M msgs/s across both sides; 2 of its 10 trials stopped at the
+scoreboard's Ring threshold assertion before reaching the Queue rows). Before trial 3
+below exited 101 because its multi-reader row beat its single-reader row, which the scoreboard
+asserts against; its rows are printed before the assertion and are included.
+
+### Raw Output (Queue rows of each trial)
+
+```text
+=== before-c468eec trial 1 ===
+Queue put+get single-reader (64B, batch=256):    3492220 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1786220 msgs/s (single-reader speedup: 1.96x)
+exit 0
+=== after-ba711de trial 1 ===
+Queue put+get single-reader (64B, batch=256):    3757803 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1973772 msgs/s (single-reader speedup: 1.90x)
+exit 0
+=== before-c468eec trial 2 ===
+Queue put+get single-reader (64B, batch=256):    3766739 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2004721 msgs/s (single-reader speedup: 1.88x)
+exit 0
+=== after-ba711de trial 2 ===
+Queue put+get single-reader (64B, batch=256):     851485 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     523712 msgs/s (single-reader speedup: 1.63x)
+exit 0
+=== before-c468eec trial 3 ===
+Queue put+get single-reader (64B, batch=256):    1676247 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2478059 msgs/s (single-reader speedup: 0.68x)
+exit 101
+=== after-ba711de trial 3 ===
+Queue put+get single-reader (64B, batch=256):    3643635 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1505865 msgs/s (single-reader speedup: 2.42x)
+exit 0
+=== before-c468eec trial 4 ===
+Queue put+get single-reader (64B, batch=256):    3281914 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1974541 msgs/s (single-reader speedup: 1.66x)
+exit 0
+=== after-ba711de trial 4 ===
+Queue put+get single-reader (64B, batch=256):    3908812 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2224313 msgs/s (single-reader speedup: 1.76x)
+exit 0
+=== before-c468eec trial 5 ===
+Queue put+get single-reader (64B, batch=256):    3182607 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1933492 msgs/s (single-reader speedup: 1.65x)
+exit 0
+=== after-ba711de trial 5 ===
+Queue put+get single-reader (64B, batch=256):    2319653 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1815101 msgs/s (single-reader speedup: 1.28x)
+exit 0
+=== before-c468eec trial 6 ===
+Queue put+get single-reader (64B, batch=256):    3722278 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2078312 msgs/s (single-reader speedup: 1.79x)
+exit 0
+=== after-ba711de trial 6 ===
+Queue put+get single-reader (64B, batch=256):    3672365 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1861279 msgs/s (single-reader speedup: 1.97x)
+exit 0
+=== before-c468eec trial 7 ===
+Queue put+get single-reader (64B, batch=256):    2117401 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1208142 msgs/s (single-reader speedup: 1.75x)
+exit 0
+=== after-ba711de trial 7 ===
+Queue put+get single-reader (64B, batch=256):    2743334 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1734156 msgs/s (single-reader speedup: 1.58x)
+exit 0
+=== before-c468eec trial 8 ===
+Queue put+get single-reader (64B, batch=256):    3361182 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1726227 msgs/s (single-reader speedup: 1.95x)
+exit 0
+=== after-ba711de trial 8 ===
+Queue put+get single-reader (64B, batch=256):    3440397 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1972802 msgs/s (single-reader speedup: 1.74x)
+exit 0
+```
+
+### Clock read under the queue lock (1a598e1c vs its parent 40b008ac; no cost visible)
+
+A review found that reading the clock before taking the queue lock lets two concurrent puts land in
+queue order with their stamps in the opposite order, so the age could be short by the time between
+the read and the lock. `1a598e1c` reads the clock inside `put_batch`/`commit_put_batch` under the
+lock. Same command, machine and toolchain as above, binaries built from `40b008ac` (the branch after
+merging `main` at `2a775768`) and `1a598e1c`, run alternately, 8 trials each, load average 23-36.
+
+| Row (64 B, batch 256) | `40b008ac` min-max (median) | `1a598e1c` min-max (median) |
+|---|---|---|
+| Queue put+get single-reader | 0.87-1.80 M msgs/s (1.08) | 1.00-1.22 M msgs/s (1.12) |
+| Queue put+get+ack multi-reader | 0.56-2.24 M msgs/s (0.67) | 0.57-0.77 M msgs/s (0.70) |
+
+Decided: the read stays under the lock. The spreads overlap and the medians do not put it lower,
+so no cost is visible at this batch size; per request it is one clock read inside the critical
+section. `40b008ac` trial 5 exited 101 on the scoreboard's single-reader-beats-multi-reader
+assertion after printing its rows, which are included.
+
+```text
+=== merge-40b008ac trial 1 ===
+Queue put+get single-reader (64B, batch=256):    1169040 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     860387 msgs/s (single-reader speedup: 1.36x)
+exit 0
+=== lock-1a598e1c trial 1 ===
+Queue put+get single-reader (64B, batch=256):    1043282 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     572739 msgs/s (single-reader speedup: 1.82x)
+exit 0
+=== merge-40b008ac trial 2 ===
+Queue put+get single-reader (64B, batch=256):     868780 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     556843 msgs/s (single-reader speedup: 1.56x)
+exit 0
+=== lock-1a598e1c trial 2 ===
+Queue put+get single-reader (64B, batch=256):     997742 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     608418 msgs/s (single-reader speedup: 1.64x)
+exit 0
+=== merge-40b008ac trial 3 ===
+Queue put+get single-reader (64B, batch=256):    1011973 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     630885 msgs/s (single-reader speedup: 1.60x)
+exit 0
+=== lock-1a598e1c trial 3 ===
+Queue put+get single-reader (64B, batch=256):    1123294 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     699942 msgs/s (single-reader speedup: 1.60x)
+exit 0
+=== merge-40b008ac trial 4 ===
+Queue put+get single-reader (64B, batch=256):     977295 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     563298 msgs/s (single-reader speedup: 1.73x)
+exit 0
+=== lock-1a598e1c trial 4 ===
+Queue put+get single-reader (64B, batch=256):    1122433 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     706397 msgs/s (single-reader speedup: 1.59x)
+exit 0
+=== merge-40b008ac trial 5 ===
+Queue put+get single-reader (64B, batch=256):    1801975 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2237318 msgs/s (single-reader speedup: 0.81x)
+exit 101
+=== lock-1a598e1c trial 5 ===
+Queue put+get single-reader (64B, batch=256):    1214453 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     774919 msgs/s (single-reader speedup: 1.57x)
+exit 0
+=== merge-40b008ac trial 6 ===
+Queue put+get single-reader (64B, batch=256):    1089188 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     690395 msgs/s (single-reader speedup: 1.58x)
+exit 0
+=== lock-1a598e1c trial 6 ===
+Queue put+get single-reader (64B, batch=256):    1145879 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     749290 msgs/s (single-reader speedup: 1.53x)
+exit 0
+=== merge-40b008ac trial 7 ===
+Queue put+get single-reader (64B, batch=256):    1067533 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     651255 msgs/s (single-reader speedup: 1.64x)
+exit 0
+=== lock-1a598e1c trial 7 ===
+Queue put+get single-reader (64B, batch=256):    1035166 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     670493 msgs/s (single-reader speedup: 1.54x)
+exit 0
+=== merge-40b008ac trial 8 ===
+Queue put+get single-reader (64B, batch=256):    1180141 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     745968 msgs/s (single-reader speedup: 1.58x)
+exit 0
+=== lock-1a598e1c trial 8 ===
+Queue put+get single-reader (64B, batch=256):    1221923 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     769702 msgs/s (single-reader speedup: 1.59x)
+exit 0
+```
+
+## `RVDT` v1 vs `RVRP` v2 after the parked-durable flush hook (PR #425) — roadmap decision 4, re-measured
+
+**Outcome: stay on `RVDT` v1.** No row was shown level. The long-poll wake leans behind in 28 of 36
+same-trial pairs (11 of 12 in the two full runs), and every other row is undecided: balanced or
+lopsided pair counts with spreads wider than any gap. The gate is "level on every row", so the decision
+follows directly. The readings use the vocabulary of the section above: "loss" for 12 of 12 behind,
+"probable small loss" for 11 of 12, "undecided" where the pairs show no direction against the spread.
+
+- **Command:**
+  ```sh
+  cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1
+  ```
+  run twice back to back (runs A and B, 6 trials each). Runs C and D repeat the long-poll row alone,
+  12 trials each: `RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=12` with the same command.
+- **Commit:** `6164b6547575c88b4c21474c07e03c1a7491a568` (branch `data-rvrp-hook`, clean tree; each log prints it).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` goes to the WSL2 VHDX, not real NVMe. Shared host: 1-minute load average 42–58 during the four runs (32 logical CPUs), so absolute rates swing by 2–3× between trials and only same-trial pairs are read.
+- **What runs:** as in the section above (same clients, same workloads, variant order rotated per trial), with these variants:
+  - `RVDT`: the current `DataServer`.
+  - `RVRP`: `RvrpServer` + `DataRpcHandler`. Burst-eligible writes flagged `FLAG_DURABLE` on the wire park on the connection thread and are committed together in `flush_durable_batch` at the end of their read chunk (one `dispatch_durable_burst`, one `fdatasync` at best; the 64-write and 4 MiB caps, chunk cuts and one-by-one fallback writes add more), finished there with no thread hop. Any other call on the connection commits them first. Long-poll and other blocking calls still park on the per-connection worker.
+  - `RVRP-worker` (durable rows): wire-durable writes park on the worker, the shape the earlier section measured (two hops per wave). It runs in the same trials, so it is the only before/after comparison in this record.
+  - `RVRP-inl-fetch` (long-poll row): `RingFetch` runs inline on the connection's event loop, its wait included, so the connection thread wakes from the ring's condition variable itself, as an `RVDT` connection thread does.
+  - `RVRP-inline` is dropped: with the hook, a burst no longer needs the event loop blocked per call.
+- One change to the parked path besides the hook: the worker now counts a call off its queue before finishing the responder, not after. Before, a client could see the reply, send its next call, and find the finished call still counted as queued, which sent that call to the worker too. `RVRP-worker` carries this change, so it is not byte-for-byte the code of the earlier section.
+
+### Summary (ratio = variant / `RVDT` in the same trial; median = mean of the middle two of 6; "behind" counts pairs in runs A and B)
+
+| Workload | other day: `RVRP` / `RVDT`, `794bc90` | `RVRP-worker` / `RVDT`, A ; B | `RVRP` / `RVDT`, run A | `RVRP` / `RVDT`, run B | `RVRP` behind | Reading |
+|---|---|---|---|---|---:|---|
+| `DictGet` 64 B, 16c, B=64, mem | med 0.91 / 0.93, behind 9/12 | | 0.60–1.16 (med 0.91) | 0.50–1.12 (med 0.79) | 10/12 | undecided, leaning behind (spread 0.50–1.16; path not touched by this change) |
+| `DictGet` 64 B, 1c, P=1, mem | med 0.92 / 0.96, behind 11/12 | | 0.69–1.08 (med 0.98) | 0.72–2.49 (med 0.99) | 6/12 | undecided (spread 0.69–2.49) |
+| `RingAppend` 64 B, 1c, B=1024, pipe=8, mem | med 0.94 / 0.99, behind 11/12 | | 0.55–1.09 (med 0.99) | 0.91–1.12 (med 0.96) | 7/12 | undecided (spread 0.55–1.12) |
+| `CounterAdd` 16c, P=16, WAL `fdatasync` | med 0.83 / 0.85, behind 11/12 | med 0.74 ; 0.96, behind 10/12 | 0.41–1.25 (med 0.98) | 0.67–1.23 (med 0.82) | 7/12 | undecided (spread 0.41–1.25) |
+| `CounterAdd` 16c, P=1, WAL `fdatasync` | med 0.89 / 1.04, behind 9/12 | med 0.89 ; 0.84, behind 8/12 | 0.45–1.91 (med 0.98) | 0.57–1.34 (med 1.00) | 5/12 | undecided (spread 0.45–1.91) |
+| `RingFetch` long-poll wake, 1c | med 0.86 / 0.84, behind 12/12 | | 0.42–0.85 (med 0.63) | 0.46–1.14 (med 0.77) | **11/12** (28/36 over A–D) | **probable small loss** |
+| `RingFetch` long-poll wake, `RVRP-inl-fetch` | | | 0.68–1.19 (med 0.95) | 0.59–1.79 (med 0.87) | 8/12 (24/36 over A–D) | undecided, leaning behind |
+
+`CounterAdd P=1` run B prints `ahead 4/6`: one trial's two rates are equal at the printed precision and `RVRP` is ahead unrounded.
+
+The "other day" column is the record above, taken at load average 15–25 against 42–58 here. `DictGet 1c P=1` and `RingAppend` moved from 11/12 behind to 6–7/12 with their code path unchanged, so cross-day noise is as large as anything this change could have moved, and that column does not read as before/after. The `RVRP-worker` column, from the same trials, does.
+
+Same-trial pairs between the `RVRP` variants (from the per-trial rates in the raw output):
+
+| Pair | run A | run B | run C | run D |
+|---|---|---|---|---|
+| `CounterAdd P=16`: `RVRP` (hook) / `RVRP-worker` | ahead 6/6, med 1.20 (1.10–1.33) | ahead 3/6, med 1.06 (0.69–1.30) | | |
+| `CounterAdd P=1`: `RVRP` (hook) / `RVRP-worker` | ahead 3/6, med 1.05 (0.79–1.46) | ahead 5/6, med 1.12 (0.69–1.41) | | |
+| long-poll: `RVRP-inl-fetch` / `RVRP` | ahead 6/6, med 1.58 (1.02–1.95) | ahead 6/6, med 1.23 (1.00–1.57) | ahead 7/12, med 1.21 (0.66–1.83) | ahead 7/12, med 1.32 (0.56–2.22) |
+| long-poll: `RVRP` / `RVDT` | ahead 0/6 | ahead 1/6 | ahead 3/12, med 0.82 (0.51–1.39) | ahead 4/12, med 0.70 (0.38–1.79) |
+| long-poll: `RVRP-inl-fetch` / `RVDT` | ahead 3/6 | ahead 1/6 | ahead 4/12, med 0.93 (0.55–1.46) | ahead 4/12, med 0.88 (0.33–2.35) |
+
+Reading it:
+
+- **Hook against the worker shape, same trials:** the hook path was ahead in 9 of 12 `P=16` pairs (0.69–1.33) and 8 of 12 `P=1` pairs (0.69–1.46). Undecided, leaning ahead. Against `RVDT` both durable rows are undecided (behind 7/12 and 5/12, spreads 0.41–1.25 and 0.45–1.91).
+- **Long-poll wake, probable small loss:** `RVRP` is behind `RVDT` in 11 of 12 pairs in runs A and B and 28 of 36 over all four runs; p50 wake 75.0–241.8 µs against `RVDT` 54.4–188.1 µs (runs A and B). The path: the parked `RingFetch` waits on the per-connection worker thread; the appender's connection thread notifies the ring; the worker wakes (hop 1), finishes the responder, which queues the reply and wakes the event loop through its `mio` waker (hop 2); the event loop writes the socket. When the append lands before the fetch has reached the worker, the event-loop-to-worker handoff (hop 0) is on the measured path too. `RVDT` pays one wake: its connection thread waits on the ring itself and writes its own reply.
+- **Inline fetch:** `RVRP-inl-fetch` (no worker, the event loop waits) was ahead of parked `RVRP` in 26 of 36 pairs (12 of 12 in runs A and B), and behind `RVDT` in 24 of 36 (medians 0.87–0.95; p50 58.8–197.7 µs): undecided against `RVDT`, leaning behind. Where the rest of the gap goes was not located; nothing here separates the event loop's own per-wake cost from noise at this load.
+- **Not explained:** why `DictGet 16c B=64` leans behind (10/12); this change does not touch the inline hot path except for one empty-vector check per call.
+- **Not verified here:** bare-metal NVMe `fdatasync`, an idle host, arm64, TLS, Unix sockets (TCP loopback only), more than 16 connections, and `rvisor-rpc`'s unshipped direct-socket-write experiment (issue #321, ask 2) on this row.
+
+### Raw output, run A (`6164b65`, first)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/6 ---
+  DictGet 64B 16c B=64 mem               RVDT               14960691 keys/s  p50=    26.8us p99=    169.9us
+  DictGet 64B 16c B=64 mem               RVRP               11707735 keys/s  p50=    55.3us p99=    264.2us
+  DictGet 64B 1c P=1 mem                 RVDT                  37320 ops/s   p50=    19.8us p99=    138.1us
+  DictGet 64B 1c P=1 mem                 RVRP                  34572 ops/s   p50=    22.1us p99=    142.3us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13132052 msgs/s  p50=   606.2us p99=    949.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               13510220 msgs/s  p50=   560.0us p99=   1112.2us
+  CounterAdd 16c P=16 fdatasync          RVDT                  65403 ops/s   p50=  2794.9us p99=  10362.7us
+  CounterAdd 16c P=16 fdatasync          RVRP                  70773 ops/s   p50=  2820.6us p99=   8559.5us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           55534 ops/s   p50=  3498.4us p99=  12262.2us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4463 ops/s   p50=  2859.1us p99=  10297.9us
+  CounterAdd 16c P=1 fdatasync           RVRP                   5383 ops/s   p50=  2318.4us p99=   7040.9us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            4581 ops/s   p50=  2471.4us p99=   9998.6us
+  RingFetch long-poll wake 1c            RVDT                   8943 wakes/s p50=    84.8us p99=    286.0us
+  RingFetch long-poll wake 1c            RVRP                   4721 wakes/s p50=   193.5us p99=    740.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9226 wakes/s p50=    78.4us p99=    412.5us
+--- trial 2/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                7981812 keys/s  p50=    57.1us p99=    362.2us
+  DictGet 64B 16c B=64 mem               RVDT                8767270 keys/s  p50=    48.6us p99=    339.7us
+  DictGet 64B 1c P=1 mem                 RVRP                  41860 ops/s   p50=    21.1us p99=     63.6us
+  DictGet 64B 1c P=1 mem                 RVDT                  38861 ops/s   p50=    20.8us p99=     61.9us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP                6932413 msgs/s  p50=   586.4us p99=  11573.1us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               12684241 msgs/s  p50=   578.7us p99=   1190.7us
+  CounterAdd 16c P=16 fdatasync          RVRP                  32988 ops/s   p50=  6403.8us p99=  20247.1us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           29789 ops/s   p50=  7934.3us p99=  18665.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  26394 ops/s   p50=  7728.5us p99=  24036.2us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2189 ops/s   p50=  5785.3us p99=  21129.3us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            2354 ops/s   p50=  5761.8us p99=  20740.8us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4236 ops/s   p50=  2851.1us p99=  11103.9us
+  RingFetch long-poll wake 1c            RVRP                   5841 wakes/s p50=   115.6us p99=    964.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        10893 wakes/s p50=    69.5us p99=    462.5us
+  RingFetch long-poll wake 1c            RVDT                  13973 wakes/s p50=    61.5us p99=    161.5us
+--- trial 3/6 ---
+  DictGet 64B 16c B=64 mem               RVDT                6017939 keys/s  p50=    82.6us p99=    511.7us
+  DictGet 64B 16c B=64 mem               RVRP                6972570 keys/s  p50=    60.8us p99=    513.4us
+  DictGet 64B 1c P=1 mem                 RVDT                  36050 ops/s   p50=    19.6us p99=    108.0us
+  DictGet 64B 1c P=1 mem                 RVRP                  38498 ops/s   p50=    21.4us p99=     92.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               14802520 msgs/s  p50=   530.5us p99=    861.5us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12148737 msgs/s  p50=   642.1us p99=   1289.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           62379 ops/s   p50=  2778.8us p99=  11378.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  80838 ops/s   p50=  2315.0us p99=   7453.0us
+  CounterAdd 16c P=16 fdatasync          RVRP                  82569 ops/s   p50=  2429.7us p99=   7669.7us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            1703 ops/s   p50=  3822.1us p99=  14624.9us
+  CounterAdd 16c P=1 fdatasync           RVDT                   2235 ops/s   p50=  5384.5us p99=  26413.3us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2483 ops/s   p50=  4406.7us p99=  17329.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9825 wakes/s p50=    72.3us p99=    319.7us
+  RingFetch long-poll wake 1c            RVDT                  14478 wakes/s p50=    61.7us p99=    182.2us
+  RingFetch long-poll wake 1c            RVRP                   7035 wakes/s p50=   118.9us p99=    335.6us
+--- trial 4/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                8594521 keys/s  p50=    51.9us p99=    320.3us
+  DictGet 64B 16c B=64 mem               RVDT               14427634 keys/s  p50=    28.2us p99=    162.7us
+  DictGet 64B 1c P=1 mem                 RVRP                  36137 ops/s   p50=    22.1us p99=    143.8us
+  DictGet 64B 1c P=1 mem                 RVDT                  40697 ops/s   p50=    19.4us p99=     62.8us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               13834713 msgs/s  p50=   537.7us p99=   1167.0us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13604862 msgs/s  p50=   563.4us p99=   1065.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  50759 ops/s   p50=  3879.6us p99=  14454.9us
+  CounterAdd 16c P=16 fdatasync          RVRP                  20866 ops/s   p50=  8191.7us p99=  98227.2us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           18568 ops/s   p50=  8188.7us p99= 168266.4us
+  CounterAdd 16c P=1 fdatasync           RVDT                   2470 ops/s   p50=  4629.3us p99=  30300.8us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4710 ops/s   p50=  2623.3us p99=  10018.7us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            4026 ops/s   p50=  2934.0us p99=  10246.5us
+  RingFetch long-poll wake 1c            RVDT                  10839 wakes/s p50=    65.3us p99=    310.0us
+  RingFetch long-poll wake 1c            RVRP                   8018 wakes/s p50=    85.9us p99=    597.9us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12903 wakes/s p50=    69.0us p99=    151.0us
+--- trial 5/6 ---
+  DictGet 64B 16c B=64 mem               RVDT                9793838 keys/s  p50=    51.7us p99=    265.4us
+  DictGet 64B 16c B=64 mem               RVRP                8943537 keys/s  p50=    40.3us p99=    269.5us
+  DictGet 64B 1c P=1 mem                 RVDT                  36015 ops/s   p50=    20.1us p99=    142.8us
+  DictGet 64B 1c P=1 mem                 RVRP                  37438 ops/s   p50=    21.6us p99=    114.0us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               12665808 msgs/s  p50=   528.5us p99=   3315.5us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12257301 msgs/s  p50=   523.8us p99=   4083.6us
+  CounterAdd 16c P=16 fdatasync          RVRP                  28248 ops/s   p50=  6539.8us p99=  40824.3us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           25629 ops/s   p50=  6889.2us p99=  70984.5us
+  CounterAdd 16c P=16 fdatasync          RVDT                  39723 ops/s   p50=  5579.3us p99=  15015.7us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2863 ops/s   p50=  4173.9us p99=  17375.1us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3626 ops/s   p50=  3810.8us p99=  12286.7us
+  CounterAdd 16c P=1 fdatasync           RVDT                   6354 ops/s   p50=  2209.5us p99=   4951.9us
+  RingFetch long-poll wake 1c            RVRP                   5015 wakes/s p50=   175.5us p99=    622.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7729 wakes/s p50=    92.9us p99=    413.3us
+  RingFetch long-poll wake 1c            RVDT                   6692 wakes/s p50=   126.8us p99=    370.0us
+--- trial 6/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                7938450 keys/s  p50=    71.5us p99=    358.8us
+  DictGet 64B 16c B=64 mem               RVDT                8344160 keys/s  p50=    36.1us p99=    283.1us
+  DictGet 64B 1c P=1 mem                 RVRP                  15553 ops/s   p50=    24.4us p99=    188.4us
+  DictGet 64B 1c P=1 mem                 RVDT                  22646 ops/s   p50=    19.6us p99=    166.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               18477591 msgs/s  p50=   429.7us p99=    682.1us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               16937987 msgs/s  p50=   453.0us p99=   1055.9us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           41893 ops/s   p50=  5182.7us p99=  12129.4us
+  CounterAdd 16c P=16 fdatasync          RVDT                  59533 ops/s   p50=  3920.2us p99=   8906.2us
+  CounterAdd 16c P=16 fdatasync          RVRP                  55611 ops/s   p50=  3794.2us p99=  11506.1us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3216 ops/s   p50=  4109.0us p99=  13734.2us
+  CounterAdd 16c P=1 fdatasync           RVDT                   2954 ops/s   p50=  4126.0us p99=  16843.4us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2535 ops/s   p50=  4244.6us p99=  27883.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11678 wakes/s p50=    58.8us p99=    260.8us
+  RingFetch long-poll wake 1c            RVDT                  13447 wakes/s p50=    54.4us p99=    252.7us
+  RingFetch long-poll wake 1c            RVRP                  11442 wakes/s p50=    75.0us p99=    218.6us
+--- summary over 6 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  DictGet 64B 16c B=64 mem               RVDT               6017939-14960691    keys/s  
+  DictGet 64B 16c B=64 mem               RVRP               6972570-11707735    keys/s  ratio 0.60-1.16 (median 0.91) ahead 1/6
+  DictGet 64B 1c P=1 mem                 RVDT                 22646-40697       ops/s   
+  DictGet 64B 1c P=1 mem                 RVRP                 15553-41860       ops/s   ratio 0.69-1.08 (median 0.98) ahead 3/6
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT              12665808-16937987    msgs/s  
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               6932413-18477591    msgs/s  ratio 0.55-1.09 (median 0.99) ahead 3/6
+  CounterAdd 16c P=16 fdatasync          RVDT                 26394-80838       ops/s   
+  CounterAdd 16c P=16 fdatasync          RVRP                 20866-82569       ops/s   ratio 0.41-1.25 (median 0.98) ahead 3/6
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          18568-62379       ops/s   ratio 0.37-1.13 (median 0.74) ahead 1/6
+  CounterAdd 16c P=1 fdatasync           RVDT                  2235-6354        ops/s   
+  CounterAdd 16c P=1 fdatasync           RVRP                  2189-5383        ops/s   ratio 0.45-1.91 (median 0.98) ahead 3/6
+  CounterAdd 16c P=1 fdatasync           RVRP-worker           1703-4581        ops/s   ratio 0.56-1.63 (median 0.89) ahead 3/6
+  RingFetch long-poll wake 1c            RVDT                  6692-14478       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  4721-11442       wakes/s ratio 0.42-0.85 (median 0.63) ahead 0/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        7729-12903       wakes/s ratio 0.68-1.19 (median 0.95) ahead 3/6
+```
+
+### Raw output, run B (`6164b65`, back to back)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/6 ---
+  DictGet 64B 16c B=64 mem               RVDT               13873098 keys/s  p50=    24.3us p99=    134.5us
+  DictGet 64B 16c B=64 mem               RVRP               12471208 keys/s  p50=    43.2us p99=    162.8us
+  DictGet 64B 1c P=1 mem                 RVDT                  52751 ops/s   p50=    16.9us p99=     49.4us
+  DictGet 64B 1c P=1 mem                 RVRP                  37876 ops/s   p50=    21.2us p99=    138.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               12908486 msgs/s  p50=   520.2us p99=   3472.0us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               14405217 msgs/s  p50=   524.5us p99=    987.3us
+  CounterAdd 16c P=16 fdatasync          RVDT                  50604 ops/s   p50=  4020.5us p99=  31663.2us
+  CounterAdd 16c P=16 fdatasync          RVRP                  43930 ops/s   p50=  4760.2us p99=  16569.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           52013 ops/s   p50=  3598.2us p99=  10972.7us
+  CounterAdd 16c P=1 fdatasync           RVDT                   3133 ops/s   p50=  4090.1us p99=  15950.3us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4213 ops/s   p50=  2485.9us p99=  12517.6us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            4122 ops/s   p50=  3343.8us p99=  10035.0us
+  RingFetch long-poll wake 1c            RVDT                  14994 wakes/s p50=    60.7us p99=    143.2us
+  RingFetch long-poll wake 1c            RVRP                   6913 wakes/s p50=    96.3us p99=    528.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         8914 wakes/s p50=    83.8us p99=    391.1us
+--- trial 2/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                9488894 keys/s  p50=    51.3us p99=    292.3us
+  DictGet 64B 16c B=64 mem               RVDT               14086557 keys/s  p50=    36.4us p99=    163.0us
+  DictGet 64B 1c P=1 mem                 RVRP                  43331 ops/s   p50=    20.4us p99=     63.3us
+  DictGet 64B 1c P=1 mem                 RVDT                  47667 ops/s   p50=    19.3us p99=     55.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               15171095 msgs/s  p50=   495.4us p99=    896.6us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               15485466 msgs/s  p50=   506.9us p99=    883.0us
+  CounterAdd 16c P=16 fdatasync          RVRP                  67017 ops/s   p50=  2879.3us p99=  13018.3us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           51689 ops/s   p50=  4314.4us p99=  10529.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  54556 ops/s   p50=  3224.2us p99=  11850.2us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4181 ops/s   p50=  2809.6us p99=  12760.4us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3101 ops/s   p50=  4374.7us p99=  14400.4us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4152 ops/s   p50=  2753.3us p99=  11086.3us
+  RingFetch long-poll wake 1c            RVRP                   9724 wakes/s p50=    78.7us p99=    209.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        10868 wakes/s p50=    66.7us p99=    260.4us
+  RingFetch long-poll wake 1c            RVDT                  14101 wakes/s p50=    61.1us p99=    146.7us
+--- trial 3/6 ---
+  DictGet 64B 16c B=64 mem               RVDT                7646294 keys/s  p50=    50.7us p99=    332.6us
+  DictGet 64B 16c B=64 mem               RVRP                8566512 keys/s  p50=    54.4us p99=    235.3us
+  DictGet 64B 1c P=1 mem                 RVDT                  42881 ops/s   p50=    19.8us p99=     63.1us
+  DictGet 64B 1c P=1 mem                 RVRP                  39354 ops/s   p50=    21.4us p99=     65.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13765369 msgs/s  p50=   556.4us p99=   1527.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12911189 msgs/s  p50=   603.4us p99=    960.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           43003 ops/s   p50=  4832.0us p99=  15747.5us
+  CounterAdd 16c P=16 fdatasync          RVDT                  68295 ops/s   p50=  2463.9us p99=  11376.9us
+  CounterAdd 16c P=16 fdatasync          RVRP                  52172 ops/s   p50=  2235.7us p99=  88908.9us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3014 ops/s   p50=  3704.8us p99=  15636.5us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4720 ops/s   p50=  2338.8us p99=   7916.9us
+  CounterAdd 16c P=1 fdatasync           RVRP                   3375 ops/s   p50=  4095.6us p99=  12097.9us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9185 wakes/s p50=    76.4us p99=    266.1us
+  RingFetch long-poll wake 1c            RVDT                  11562 wakes/s p50=    65.6us p99=    276.9us
+  RingFetch long-poll wake 1c            RVRP                   9149 wakes/s p50=    85.6us p99=    305.5us
+--- trial 4/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                8314656 keys/s  p50=    55.3us p99=    301.4us
+  DictGet 64B 16c B=64 mem               RVDT               14382225 keys/s  p50=    26.8us p99=    138.4us
+  DictGet 64B 1c P=1 mem                 RVRP                  34578 ops/s   p50=    22.0us p99=    153.9us
+  DictGet 64B 1c P=1 mem                 RVDT                  13897 ops/s   p50=    24.6us p99=    183.6us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12216610 msgs/s  p50=   652.9us p99=    903.9us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13440997 msgs/s  p50=   584.5us p99=    952.6us
+  CounterAdd 16c P=16 fdatasync          RVDT                  34621 ops/s   p50=  5503.1us p99=  21817.0us
+  CounterAdd 16c P=16 fdatasync          RVRP                  23320 ops/s   p50=  9430.9us p99=  27521.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           33708 ops/s   p50=  6903.7us p99=  17109.5us
+  CounterAdd 16c P=1 fdatasync           RVDT                   3808 ops/s   p50=  3507.7us p99=  12227.0us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2182 ops/s   p50=  5492.7us p99=  26775.8us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3145 ops/s   p50=  4232.5us p99=  16306.6us
+  RingFetch long-poll wake 1c            RVDT                   6355 wakes/s p50=   158.8us p99=    408.3us
+  RingFetch long-poll wake 1c            RVRP                   7248 wakes/s p50=   105.1us p99=    419.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11404 wakes/s p50=    70.5us p99=    258.6us
+--- trial 5/6 ---
+  DictGet 64B 16c B=64 mem               RVDT               13348988 keys/s  p50=    29.5us p99=    188.4us
+  DictGet 64B 16c B=64 mem               RVRP                6656314 keys/s  p50=    66.7us p99=    425.9us
+  DictGet 64B 1c P=1 mem                 RVDT                  39039 ops/s   p50=    19.7us p99=    138.6us
+  DictGet 64B 1c P=1 mem                 RVRP                  41203 ops/s   p50=    20.7us p99=     67.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               14440802 msgs/s  p50=   533.8us p99=    873.7us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               14986714 msgs/s  p50=   530.0us p99=   1064.3us
+  CounterAdd 16c P=16 fdatasync          RVRP                  59906 ops/s   p50=  3635.1us p99=  10284.2us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           66345 ops/s   p50=  2815.7us p99=   9127.8us
+  CounterAdd 16c P=16 fdatasync          RVDT                  81276 ops/s   p50=  2469.0us p99=   6642.2us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4785 ops/s   p50=  2595.5us p99=   8592.5us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3396 ops/s   p50=  3995.3us p99=  13098.0us
+  CounterAdd 16c P=1 fdatasync           RVDT                   3976 ops/s   p50=  3134.3us p99=  11995.2us
+  RingFetch long-poll wake 1c            RVRP                   3913 wakes/s p50=   241.8us p99=    488.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         4985 wakes/s p50=   197.7us p99=    305.6us
+  RingFetch long-poll wake 1c            RVDT                   5269 wakes/s p50=   188.1us p99=    277.7us
+--- trial 6/6 ---
+  DictGet 64B 16c B=64 mem               RVRP               17942298 keys/s  p50=    26.1us p99=    117.9us
+  DictGet 64B 16c B=64 mem               RVDT               18799674 keys/s  p50=    21.2us p99=    188.0us
+  DictGet 64B 1c P=1 mem                 RVRP                  16198 ops/s   p50=    22.7us p99=    180.2us
+  DictGet 64B 1c P=1 mem                 RVDT                   9316 ops/s   p50=   106.5us p99=    161.3us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               15321267 msgs/s  p50=   511.3us p99=    902.8us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               16155381 msgs/s  p50=   496.0us p99=    837.6us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           96968 ops/s   p50=  2067.6us p99=   7420.8us
+  CounterAdd 16c P=16 fdatasync          RVDT                  99977 ops/s   p50=  1934.1us p99=   9657.6us
+  CounterAdd 16c P=16 fdatasync          RVRP                 119873 ops/s   p50=  1878.5us p99=   5600.6us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            6814 ops/s   p50=  2065.5us p99=   5370.3us
+  CounterAdd 16c P=1 fdatasync           RVDT                   7599 ops/s   p50=  1900.7us p99=   4311.8us
+  CounterAdd 16c P=1 fdatasync           RVRP                   7599 ops/s   p50=  1925.3us p99=   4483.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5228 wakes/s p50=   191.4us p99=    269.5us
+  RingFetch long-poll wake 1c            RVDT                   5370 wakes/s p50=   186.0us p99=    252.0us
+  RingFetch long-poll wake 1c            RVRP                   4384 wakes/s p50=   222.9us p99=    316.9us
+--- summary over 6 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  DictGet 64B 16c B=64 mem               RVDT               7646294-18799674    keys/s  
+  DictGet 64B 16c B=64 mem               RVRP               6656314-17942298    keys/s  ratio 0.50-1.12 (median 0.79) ahead 1/6
+  DictGet 64B 1c P=1 mem                 RVDT                  9316-52751       ops/s   
+  DictGet 64B 1c P=1 mem                 RVRP                 16198-43331       ops/s   ratio 0.72-2.49 (median 0.99) ahead 3/6
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT              12908486-16155381    msgs/s  
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP              12216610-15321267    msgs/s  ratio 0.91-1.12 (median 0.96) ahead 2/6
+  CounterAdd 16c P=16 fdatasync          RVDT                 34621-99977       ops/s   
+  CounterAdd 16c P=16 fdatasync          RVRP                 23320-119873      ops/s   ratio 0.67-1.23 (median 0.82) ahead 2/6
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          33708-96968       ops/s   ratio 0.63-1.03 (median 0.96) ahead 1/6
+  CounterAdd 16c P=1 fdatasync           RVDT                  3133-7599        ops/s   
+  CounterAdd 16c P=1 fdatasync           RVRP                  2182-7599        ops/s   ratio 0.57-1.34 (median 1.00) ahead 4/6
+  CounterAdd 16c P=1 fdatasync           RVRP-worker           3014-6814        ops/s   ratio 0.64-1.32 (median 0.84) ahead 1/6
+  RingFetch long-poll wake 1c            RVDT                  5269-14994       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  3913-9724        wakes/s ratio 0.46-1.14 (median 0.77) ahead 1/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        4985-11404       wakes/s ratio 0.59-1.79 (median 0.87) ahead 1/6
+```
+
+### Raw output, run C (`6164b65`, `RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=12`)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/12 ---
+  RingFetch long-poll wake 1c            RVDT                   9197 wakes/s p50=    64.7us p99=    408.0us
+  RingFetch long-poll wake 1c            RVRP                  10700 wakes/s p50=    73.5us p99=    352.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9660 wakes/s p50=    57.6us p99=    565.9us
+--- trial 2/12 ---
+  RingFetch long-poll wake 1c            RVRP                   7482 wakes/s p50=    82.0us p99=    698.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11296 wakes/s p50=    64.4us p99=    409.9us
+  RingFetch long-poll wake 1c            RVDT                   7741 wakes/s p50=    64.7us p99=    487.6us
+--- trial 3/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7024 wakes/s p50=    75.9us p99=    616.4us
+  RingFetch long-poll wake 1c            RVDT                   7535 wakes/s p50=   103.7us p99=    353.5us
+  RingFetch long-poll wake 1c            RVRP                   5924 wakes/s p50=    83.6us p99=   1111.0us
+--- trial 4/12 ---
+  RingFetch long-poll wake 1c            RVDT                  10622 wakes/s p50=    59.0us p99=    484.3us
+  RingFetch long-poll wake 1c            RVRP                   5898 wakes/s p50=   120.1us p99=    475.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9557 wakes/s p50=    70.5us p99=    306.0us
+--- trial 5/12 ---
+  RingFetch long-poll wake 1c            RVRP                   6979 wakes/s p50=    80.6us p99=   1560.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12780 wakes/s p50=    65.2us p99=    255.8us
+  RingFetch long-poll wake 1c            RVDT                  13754 wakes/s p50=    56.5us p99=    236.3us
+--- trial 6/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5168 wakes/s p50=   194.1us p99=    380.4us
+  RingFetch long-poll wake 1c            RVDT                   5513 wakes/s p50=   186.8us p99=    314.9us
+  RingFetch long-poll wake 1c            RVRP                   6546 wakes/s p50=   121.3us p99=    403.1us
+--- trial 7/12 ---
+  RingFetch long-poll wake 1c            RVDT                  10333 wakes/s p50=    55.9us p99=    763.4us
+  RingFetch long-poll wake 1c            RVRP                   8822 wakes/s p50=    74.9us p99=    596.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7422 wakes/s p50=    93.8us p99=    462.4us
+--- trial 8/12 ---
+  RingFetch long-poll wake 1c            RVRP                   5151 wakes/s p50=   195.6us p99=    583.7us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         8402 wakes/s p50=    76.2us p99=    296.7us
+  RingFetch long-poll wake 1c            RVDT                   6563 wakes/s p50=   176.9us p99=    313.4us
+--- trial 9/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7277 wakes/s p50=   134.1us p99=    396.7us
+  RingFetch long-poll wake 1c            RVDT                  13174 wakes/s p50=    56.0us p99=    300.1us
+  RingFetch long-poll wake 1c            RVRP                  10060 wakes/s p50=    74.8us p99=    271.6us
+--- trial 10/12 ---
+  RingFetch long-poll wake 1c            RVDT                  14180 wakes/s p50=    57.2us p99=    277.5us
+  RingFetch long-poll wake 1c            RVRP                  10856 wakes/s p50=    76.2us p99=    303.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        13931 wakes/s p50=    63.5us p99=    160.3us
+--- trial 11/12 ---
+  RingFetch long-poll wake 1c            RVRP                   9623 wakes/s p50=    77.6us p99=    422.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11806 wakes/s p50=    61.7us p99=    329.6us
+  RingFetch long-poll wake 1c            RVDT                  10395 wakes/s p50=    57.0us p99=    577.8us
+--- trial 12/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7042 wakes/s p50=    63.4us p99=   2555.8us
+  RingFetch long-poll wake 1c            RVDT                   7698 wakes/s p50=    59.0us p99=   2135.2us
+  RingFetch long-poll wake 1c            RVRP                  10715 wakes/s p50=    74.7us p99=    270.3us
+--- summary over 12 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  RingFetch long-poll wake 1c            RVDT                  5513-14180       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  5151-10856       wakes/s ratio 0.51-1.39 (median 0.82) ahead 3/12
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5168-13931       wakes/s ratio 0.55-1.46 (median 0.93) ahead 4/12
+```
+
+### Raw output, run D (`6164b65`, `RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=12`, back to back)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/12 ---
+  RingFetch long-poll wake 1c            RVDT                   5106 wakes/s p50=    58.9us p99=   4684.7us
+  RingFetch long-poll wake 1c            RVRP                   6723 wakes/s p50=    97.2us p99=    894.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12022 wakes/s p50=    67.2us p99=    233.7us
+--- trial 2/12 ---
+  RingFetch long-poll wake 1c            RVRP                   8923 wakes/s p50=    82.1us p99=    437.0us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7829 wakes/s p50=    86.5us p99=    407.4us
+  RingFetch long-poll wake 1c            RVDT                   4980 wakes/s p50=   199.4us p99=    325.5us
+--- trial 3/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5026 wakes/s p50=   208.5us p99=    349.5us
+  RingFetch long-poll wake 1c            RVDT                  15415 wakes/s p50=    57.1us p99=    205.4us
+  RingFetch long-poll wake 1c            RVRP                   9047 wakes/s p50=    77.1us p99=    483.2us
+--- trial 4/12 ---
+  RingFetch long-poll wake 1c            RVDT                  15002 wakes/s p50=    56.4us p99=    168.0us
+  RingFetch long-poll wake 1c            RVRP                  11440 wakes/s p50=    76.2us p99=    240.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9122 wakes/s p50=    64.0us p99=   1057.8us
+--- trial 5/12 ---
+  RingFetch long-poll wake 1c            RVRP                   8344 wakes/s p50=    80.4us p99=    481.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12612 wakes/s p50=    64.2us p99=    180.1us
+  RingFetch long-poll wake 1c            RVDT                  14731 wakes/s p50=    57.6us p99=    225.5us
+--- trial 6/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11441 wakes/s p50=    64.1us p99=    402.5us
+  RingFetch long-poll wake 1c            RVDT                  14220 wakes/s p50=    55.6us p99=    240.2us
+  RingFetch long-poll wake 1c            RVRP                   7217 wakes/s p50=    81.4us p99=    429.9us
+--- trial 7/12 ---
+  RingFetch long-poll wake 1c            RVDT                   5916 wakes/s p50=   183.5us p99=    380.9us
+  RingFetch long-poll wake 1c            RVRP                   7088 wakes/s p50=    77.8us p99=   2512.2us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         6722 wakes/s p50=   158.3us p99=    342.1us
+--- trial 8/12 ---
+  RingFetch long-poll wake 1c            RVRP                   5935 wakes/s p50=   171.1us p99=    440.0us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        13194 wakes/s p50=    64.6us p99=    229.8us
+  RingFetch long-poll wake 1c            RVDT                  15491 wakes/s p50=    56.4us p99=    194.4us
+--- trial 9/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12340 wakes/s p50=    64.2us p99=    303.3us
+  RingFetch long-poll wake 1c            RVDT                  12922 wakes/s p50=    57.1us p99=    382.3us
+  RingFetch long-poll wake 1c            RVRP                   9565 wakes/s p50=    76.8us p99=    514.5us
+--- trial 10/12 ---
+  RingFetch long-poll wake 1c            RVDT                  14443 wakes/s p50=    57.7us p99=    248.3us
+  RingFetch long-poll wake 1c            RVRP                   7861 wakes/s p50=    82.9us p99=    376.7us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5414 wakes/s p50=   195.3us p99=    402.4us
+--- trial 11/12 ---
+  RingFetch long-poll wake 1c            RVRP                   4320 wakes/s p50=   223.5us p99=    351.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5905 wakes/s p50=   181.4us p99=    338.1us
+  RingFetch long-poll wake 1c            RVDT                   6561 wakes/s p50=   161.8us p99=    308.8us
+--- trial 12/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        14047 wakes/s p50=    57.9us p99=    184.8us
+  RingFetch long-poll wake 1c            RVDT                   9004 wakes/s p50=    63.8us p99=    301.7us
+  RingFetch long-poll wake 1c            RVRP                  10423 wakes/s p50=    75.8us p99=    263.9us
+--- summary over 12 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  RingFetch long-poll wake 1c            RVDT                  4980-15491       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  4320-11440       wakes/s ratio 0.38-1.79 (median 0.70) ahead 4/12
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5026-14047       wakes/s ratio 0.33-2.35 (median 0.88) ahead 4/12
+```

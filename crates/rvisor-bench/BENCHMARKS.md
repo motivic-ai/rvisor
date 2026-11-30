@@ -64,7 +64,7 @@ The bench's 1 ms `GET /v1/sandboxes/<job>` polling for `exit_observed` runs insi
 
 - `--platform kvm` for rvisor or runsc: this WSL2 host's `/dev/kvm` is nested, so its timings are not realistic.
 - Concurrent creates, multiple workers or shards (this measures sequential single-create latency), and keep-alive API clients.
-- Clone/restore-based creates (`SpawnSource::Manifest`): not yet wired through the worker.
+- Clone/restore-based creates: measured in the next section.
 - Exec through the warden control endpoint (F9) does not exist yet. "First guest output" is the guest's own console write, observed on the worker's stdout.
 - Interleaved cold/pool columns. Proc-column exit times are polled at 50 us, so do not read the native column below 0.1 ms.
 
@@ -227,6 +227,280 @@ runsc: first output 38.36 .. 49.65 | exit 42.64 .. 55.54
 rvisor --run: first output 3.08 .. 4.16 | exit 4.26 .. 5.93
 rvisor plane cold: create returned 16.66 .. 20.29 | exit 36.20 .. 43.42
 rvisor plane pool=4: create returned 14.75 .. 20.05 | exit 33.39 .. 45.49
+```
+
+## Clone, stop and resume through the control plane, beside `runsc checkpoint` / `restore` (`cargo xtask bench create`, snapshot rows)
+
+> **Not re-measured; nothing below is settled.** These numbers come from `9434442`, before the review fixes to the bench. At that commit the clone and resume rows also accepted a sandbox that came back `exited`, so a restore that failed at once counted as a fast clone, and runsc ran n=20 against rvisor's n=100, so the two p99 columns are not comparable. The bench now requires `running`, requires every terminate in these rows to answer `status=delivered`, and runs the same n on both sides. It was not re-run at the PR's final code commit `37c11db`: every reading of the shared host's 1-minute load average over the hour this was attempted was between 68 and 198, and a 40-minute wait for it to drop below 50 timed out. One attempt at `d928130`, with load average 84 at start and 158 at the end, measured nothing. In trial 1 the clone rows failed on a bench bug (fixed in `3ad7d2a`). In trials 2 and 3 the worker missed its lease under the load and fenced itself. Native first output in that run was 0.21 .. 2.83 ms, against 0.17 .. 0.19 ms below. Re-run `cargo xtask bench create` on a quieter host before quoting any of these numbers.
+
+- **Command:** `cargo xtask bench create` (same defaults as above, plus `--restores 20`). The snapshot rows run inside each of the three trials, after the cold and pooled rows; `--skip-snapshot` leaves them out.
+- **Commit:** `9434442bd6ead6862b7fbb712115a5b2de73cd54` (`control-api-clone`: `main` `d8702f6` + PR #276 `01896fc` + PR #275 `cfd10a4` + this work); `rustc 1.100.0`, `--release`; probe compiled by `gcc 13.3.0`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host: load average 22 at start and 13 at the end of the run (61 s wall for all three trials).
+- **rvisor platform:** `RVISOR_PLATFORM=systrap`. **runsc:** `release-20261123.2`, `--platform=systrap`, `create`/`start`/`checkpoint`/`restore --background=true --detach` inside `unshare -Urm` (the driver storage added for the `runtime` scoreboard, now shared through `runsc_checkpoint_restore_samples`).
+
+Guest, both sides: the freestanding probe in mode `snapshot 1024 1200`: it touches 1024 pages (4 MiB), prints `ready`, then sleeps in 1200 naps of 50 ms. The fourth argument is new; it defaults to 200 as before, and both sides pass 1200 here so the rvisor template outlives a trial.
+
+What the rows measure, all sequential, fresh loopback connection per call, the bench's monotonic clock:
+
+- **clone:** one cold-booted template, one `POST /v1/sandboxes/<id>/snapshot` (`mode=fork`, it keeps running); then 100 `POST /v1/sandboxes` with `mode=clone`, the manifest, `wait_ready=true`, each terminated once ready. A new job id each time; the warden restores into it with `StartFromManifest` (clone).
+- **stop:** `POST /v1/sandboxes/<id>/snapshot` with `mode=stop` on one job. It returns once the worker answered `Committed`, which it does after the sandbox exited, and once the API committed the job's `Moved` exit (the job is then stopped).
+- **resume:** right after each stop, `POST /v1/sandboxes` with `mode=resume`, the same job id and the stop's manifest, `wait_ready=true`. 100 stop+resume cycles of one job, each resume restoring the previous resume's snapshot.
+- **runsc checkpoint / restore:** 20 cycles per trial, each a fresh container: `checkpoint --image-path` (stops the container) and `restore --detach` into a second container, timed around the `runsc` command alone.
+
+Rows are not equal work. `runsc restore` timing covers the `runsc` command only (sentry start plus reading the checkpoint image); the rvisor rows cover the whole control plane (API, log commit, placement, push, warden spawn and restore, readiness commit). The rvisor manifest is in the worker's local blob directory; nothing moves between machines.
+
+### Headline (p50 range across 3 trials; p99 range in brackets)
+
+| | rvisor via control plane | runsc |
+|---|---|---|
+| sandbox from a snapshot, running | clone **10.5 .. 13.7** [14.2 .. 22.6]; resume **11.1 .. 12.0** [13.9 .. 17.4] | `restore --detach` **31.9 .. 36.6** [34.2 .. 82.6] |
+| snapshot and stop | stop snapshot **38.7 .. 39.6** [44.9 .. 49.6] | `checkpoint` **12.0 .. 14.0** [15.2 .. 161.7] |
+| for reference: cold create, same run | 9.7 .. 10.3 [11.1 .. 14.2] | `runsc do` first output 32.1 .. 34.3 |
+
+Decided: a clone or resume through the whole control plane returns a running sandbox in about a third of the time `runsc restore` takes for the same guest on this host; the ranges do not overlap. Not decided: whether clone beats cold boot. Clone p50 (10.5–13.7) overlaps cold create (9.7–10.3) for this 4 MiB guest. Per stage (p50, trials 1..3), a clone spends a little more than a cold create in the two warden stages, `worker_recv -> boot_sent` 3.9–4.2 ms against 3.4–3.6 and `boot_sent -> warden_ready` (restore against boot) 3.0–3.4 ms against 2.7–3.0; the other stages match. This guest boots too fast for a restore to pay off.
+
+Follow-up: an rvisor stop takes about three times as long as `runsc checkpoint` (38.7–39.6 ms against 12.0–14.0). It includes the snapshot, the kill, the worker's exit wait and the exit commit; the bench does not trace its stages yet, so where the time goes is not measured here.
+
+### Not measured here
+
+- Clones placed on a worker other than the one holding the manifest: the manifest is local to its worker until the registry/pager path serves it.
+- Clones from the pre-started warden pool (the snapshot rows run with `--warden-pool-size 0`), concurrent clones, larger guests, `Delta` snapshots.
+- Guest output after a restore: the restored guest is parked, so the rows stop at "ready". Restored sandboxes lose their signal handlers (kernel, issue #257), so the bench terminates them with `grace_ms=0`.
+- `--platform kvm` for either side (nested `/dev/kvm`).
+
+### Verbatim raw output (commit `9434442`, `cargo xtask bench create`)
+
+```text
+=== rvisor end-to-end create scoreboard (M5 demo 2) ===
+host: linux/x86_64 (32 CPUs) | guest: static freestanding probe `hello` (write + exit_group) | creates=100 warmup=5 trials=3 | rvisor RVISOR_PLATFORM=systrap | runsc runsc version release-20261123.2 --platform=systrap | pool_size=4
+
+--- trial 1 (realtime-vs-monotonic drift over trial: +0.1 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.18 / 0.28 | 0.26 / 0.38 (process exit) |
+| runsc | (no create step) | 32.62 / 36.74 | 35.66 / 40.30 (process exit) |
+| rvisor --run | (no create step) | 2.43 / 2.85 | 3.37 / 3.93 (process exit) |
+| rvisor plane cold | 9.99 / 14.18 | 9.58 / 13.86 | 22.29 / 33.49 (exit committed) |
+| rvisor plane pool=4 | 7.86 / 9.28 | 7.45 / 8.80 | 19.84 / 22.67 (exit committed) |
+
+rvisor plane cold: create p99 14.18 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.20 | 0.14 / 0.20 |
+| create_committed | api_accept | 1.48 / 5.45 | 1.60 / 5.58 |
+| sched_seen | create_committed | -0.02 / 0.02 | 1.57 / 5.55 |
+| placed | sched_seen | 1.71 / 2.04 | 3.21 / 7.17 |
+| pushed | placed | 0.03 / 0.06 | 3.23 / 7.20 |
+| worker_recv | pushed | 0.07 / 0.97 | 3.31 / 7.42 |
+| boot_sent | worker_recv | 3.48 / 3.92 | 6.85 / 11.19 |
+| warden_ready | boot_sent | 2.80 / 3.40 | 9.67 / 13.90 |
+| ready_committed | warden_ready | 0.11 / 0.18 | 9.79 / 13.99 |
+| create_returned | ready_committed | 0.18 / 0.35 | 9.99 / 14.18 |
+| first_output | boot_sent | 2.70 / 3.40 | 9.58 / 13.86 |
+| warden_exited | first_output | 2.71 / 3.50 | 12.22 / 16.65 |
+| exit_recorded | warden_exited | 6.53 / 6.59 | 18.76 / 23.17 |
+| exit_sent | exit_recorded | 2.36 / 3.24 | 21.13 / 29.22 |
+| exit_committed | exit_sent | 1.13 / 1.56 | 22.29 / 33.49 |
+| exit_observed | exit_committed | 0.17 / 0.54 | 22.50 / 33.79 |
+
+rvisor plane pool=4: create p99 9.28 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.54 / 2.09 | 1.67 / 2.24 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.65 / 2.22 |
+| placed | sched_seen | 1.64 / 2.05 | 3.25 / 4.16 |
+| pushed | placed | 0.03 / 0.06 | 3.28 / 4.18 |
+| worker_recv | pushed | 0.07 / 0.09 | 3.35 / 4.26 |
+| boot_sent | worker_recv | 2.25 / 2.51 | 5.57 / 6.72 |
+| warden_ready | boot_sent | 2.00 / 2.29 | 7.55 / 8.80 |
+| ready_committed | warden_ready | 0.10 / 0.17 | 7.64 / 8.89 |
+| create_returned | ready_committed | 0.17 / 0.38 | 7.86 / 9.28 |
+| first_output | boot_sent | 1.90 / 2.21 | 7.45 / 8.80 |
+| warden_exited | first_output | 2.57 / 3.63 | 10.05 / 11.94 |
+| exit_recorded | warden_exited | 6.55 / 6.64 | 16.59 / 18.49 |
+| exit_sent | exit_recorded | 2.24 / 3.45 | 18.78 / 21.60 |
+| exit_committed | exit_sent | 1.08 / 1.73 | 19.84 / 22.67 |
+| exit_observed | exit_committed | 0.17 / 0.42 | 20.13 / 22.84 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 10.51 / 14.22 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 38.75 / 44.92 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 11.10 / 13.87 | 100 |
+| runsc checkpoint (container stopped) | 13.51 / 15.20 | 20 |
+| runsc restore --detach (running) | 36.03 / 42.40 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.28 | 0.17 / 0.28 |
+| create_committed | api_accept | 1.22 / 1.72 | 1.39 / 1.90 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.38 / 1.89 |
+| placed | sched_seen | 1.66 / 1.90 | 3.03 / 3.60 |
+| pushed | placed | 0.03 / 0.16 | 3.07 / 3.62 |
+| worker_recv | pushed | 0.07 / 0.13 | 3.16 / 3.69 |
+| boot_sent | worker_recv | 3.91 / 4.89 | 7.07 / 8.17 |
+| warden_ready | boot_sent | 3.01 / 3.72 | 10.11 / 11.53 |
+| ready_committed | warden_ready | 0.11 / 2.50 | 10.30 / 13.89 |
+| create_returned | ready_committed | 0.19 / 1.37 | 10.51 / 14.22 |
+
+--- trial 2 (realtime-vs-monotonic drift over trial: -0.5 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.19 / 0.38 | 0.28 / 0.48 (process exit) |
+| runsc | (no create step) | 34.25 / 39.11 | 37.22 / 42.51 (process exit) |
+| rvisor --run | (no create step) | 2.39 / 2.95 | 3.31 / 3.90 (process exit) |
+| rvisor plane cold | 9.72 / 11.14 | 9.35 / 10.72 | 21.66 / 25.39 (exit committed) |
+| rvisor plane pool=4 | 8.39 / 16.31 | 7.97 / 15.85 | 20.88 / 58.62 (exit committed) |
+
+rvisor plane cold: create p99 11.14 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.52 / 1.99 | 1.69 / 2.13 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.66 / 2.11 |
+| placed | sched_seen | 1.62 / 2.02 | 3.21 / 3.79 |
+| pushed | placed | 0.03 / 0.06 | 3.24 / 3.82 |
+| worker_recv | pushed | 0.07 / 0.12 | 3.32 / 3.88 |
+| boot_sent | worker_recv | 3.37 / 4.17 | 6.71 / 7.57 |
+| warden_ready | boot_sent | 2.74 / 3.31 | 9.42 / 10.84 |
+| ready_committed | warden_ready | 0.11 / 0.19 | 9.54 / 10.96 |
+| create_returned | ready_committed | 0.18 / 0.33 | 9.72 / 11.14 |
+| first_output | boot_sent | 2.63 / 3.19 | 9.35 / 10.72 |
+| warden_exited | first_output | 2.62 / 3.03 | 11.92 / 13.94 |
+| exit_recorded | warden_exited | 6.54 / 6.61 | 18.41 / 20.53 |
+| exit_sent | exit_recorded | 2.21 / 3.59 | 20.63 / 24.21 |
+| exit_committed | exit_sent | 1.07 / 1.54 | 21.66 / 25.39 |
+| exit_observed | exit_committed | 0.18 / 0.52 | 21.90 / 25.53 |
+
+rvisor plane pool=4: create p99 16.31 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.44 / 5.99 | 1.65 / 6.14 |
+| sched_seen | create_committed | -0.02 / 0.03 | 1.63 / 6.09 |
+| placed | sched_seen | 1.65 / 5.33 | 3.36 / 9.43 |
+| pushed | placed | 0.03 / 0.06 | 3.40 / 9.47 |
+| worker_recv | pushed | 0.07 / 0.11 | 3.47 / 9.54 |
+| boot_sent | worker_recv | 2.31 / 6.29 | 5.90 / 13.68 |
+| warden_ready | boot_sent | 2.02 / 2.52 | 8.06 / 15.98 |
+| ready_committed | warden_ready | 0.11 / 0.18 | 8.16 / 16.08 |
+| create_returned | ready_committed | 0.18 / 0.32 | 8.39 / 16.31 |
+| first_output | boot_sent | 1.93 / 2.44 | 7.97 / 15.85 |
+| warden_exited | first_output | 2.68 / 5.99 | 10.84 / 21.03 |
+| exit_recorded | warden_exited | 6.55 / 6.62 | 17.38 / 27.68 |
+| exit_sent | exit_recorded | 2.27 / 7.22 | 19.73 / 51.74 |
+| exit_committed | exit_sent | 1.08 / 4.61 | 20.88 / 58.62 |
+| exit_observed | exit_committed | 0.18 / 0.60 | 21.15 / 58.91 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 13.67 / 22.55 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 39.58 / 49.57 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 11.90 / 15.51 | 100 |
+| runsc checkpoint (container stopped) | 12.03 / 161.65 | 20 |
+| runsc restore --detach (running) | 31.94 / 34.19 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.19 / 0.28 | 0.19 / 0.28 |
+| create_committed | api_accept | 1.34 / 3.16 | 1.53 / 3.41 |
+| sched_seen | create_committed | -0.01 / 0.04 | 1.51 / 3.36 |
+| placed | sched_seen | 1.80 / 5.31 | 3.36 / 7.13 |
+| pushed | placed | 0.04 / 0.14 | 3.39 / 7.17 |
+| worker_recv | pushed | 0.09 / 0.17 | 3.50 / 7.28 |
+| boot_sent | worker_recv | 4.24 / 7.11 | 7.98 / 11.79 |
+| warden_ready | boot_sent | 3.36 / 3.95 | 11.60 / 15.35 |
+| ready_committed | warden_ready | 1.29 / 6.51 | 13.24 / 20.80 |
+| create_returned | ready_committed | 0.22 / 1.84 | 13.67 / 22.55 |
+
+--- trial 3 (realtime-vs-monotonic drift over trial: -0.5 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.17 / 0.35 | 0.26 / 0.38 (process exit) |
+| runsc | (no create step) | 32.14 / 34.40 | 35.05 / 38.10 (process exit) |
+| rvisor --run | (no create step) | 2.39 / 3.10 | 3.34 / 4.05 (process exit) |
+| rvisor plane cold | 10.33 / 12.48 | 9.93 / 12.10 | 22.61 / 29.29 (exit committed) |
+| rvisor plane pool=4 | 8.27 / 9.76 | 7.83 / 9.28 | 20.59 / 22.78 (exit committed) |
+
+rvisor plane cold: create p99 12.48 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.51 / 2.19 | 1.63 / 2.33 |
+| sched_seen | create_committed | -0.02 / 0.05 | 1.61 / 2.34 |
+| placed | sched_seen | 1.74 / 2.42 | 3.37 / 4.45 |
+| pushed | placed | 0.03 / 0.07 | 3.40 / 4.49 |
+| worker_recv | pushed | 0.07 / 0.12 | 3.46 / 4.58 |
+| boot_sent | worker_recv | 3.56 / 4.94 | 7.06 / 9.08 |
+| warden_ready | boot_sent | 2.96 / 3.63 | 10.02 / 12.19 |
+| ready_committed | warden_ready | 0.12 / 0.19 | 10.15 / 12.30 |
+| create_returned | ready_committed | 0.19 / 0.36 | 10.33 / 12.48 |
+| first_output | boot_sent | 2.88 / 3.44 | 9.93 / 12.10 |
+| warden_exited | first_output | 2.76 / 3.52 | 12.68 / 16.16 |
+| exit_recorded | warden_exited | 6.56 / 6.67 | 19.22 / 22.76 |
+| exit_sent | exit_recorded | 2.34 / 3.28 | 21.53 / 28.15 |
+| exit_committed | exit_sent | 1.14 / 1.48 | 22.61 / 29.29 |
+| exit_observed | exit_committed | 0.19 / 0.52 | 22.94 / 29.49 |
+
+rvisor plane pool=4: create p99 9.76 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.20 | 0.14 / 0.20 |
+| create_committed | api_accept | 1.65 / 2.18 | 1.78 / 2.36 |
+| sched_seen | create_committed | -0.02 / 0.03 | 1.77 / 2.38 |
+| placed | sched_seen | 1.72 / 2.07 | 3.46 / 4.22 |
+| pushed | placed | 0.03 / 0.06 | 3.50 / 4.25 |
+| worker_recv | pushed | 0.07 / 0.13 | 3.57 / 4.36 |
+| boot_sent | worker_recv | 2.33 / 2.96 | 5.89 / 6.91 |
+| warden_ready | boot_sent | 2.08 / 2.55 | 7.91 / 9.45 |
+| ready_committed | warden_ready | 0.10 / 0.16 | 8.01 / 9.55 |
+| create_returned | ready_committed | 0.18 / 0.36 | 8.28 / 9.76 |
+| first_output | boot_sent | 2.01 / 2.37 | 7.83 / 9.28 |
+| warden_exited | first_output | 2.69 / 3.15 | 10.58 / 12.27 |
+| exit_recorded | warden_exited | 6.54 / 6.63 | 17.09 / 18.83 |
+| exit_sent | exit_recorded | 2.30 / 2.94 | 19.46 / 21.59 |
+| exit_committed | exit_sent | 1.13 / 1.61 | 20.59 / 22.78 |
+| exit_observed | exit_committed | 0.18 / 0.43 | 20.81 / 23.18 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 10.98 / 14.97 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 38.70 / 45.88 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 12.02 / 17.44 | 100 |
+| runsc checkpoint (container stopped) | 14.02 / 16.27 | 20 |
+| runsc restore --detach (running) | 36.57 / 82.63 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.29 | 0.17 / 0.29 |
+| create_committed | api_accept | 1.33 / 2.81 | 1.51 / 2.97 |
+| sched_seen | create_committed | -0.02 / 0.04 | 1.50 / 2.96 |
+| placed | sched_seen | 1.84 / 2.15 | 3.33 / 4.83 |
+| pushed | placed | 0.03 / 0.07 | 3.37 / 4.87 |
+| worker_recv | pushed | 0.07 / 0.39 | 3.45 / 5.39 |
+| boot_sent | worker_recv | 4.12 / 4.94 | 7.61 / 9.15 |
+| warden_ready | boot_sent | 3.01 / 3.50 | 10.66 / 12.60 |
+| ready_committed | warden_ready | 0.10 / 2.93 | 10.79 / 14.46 |
+| create_returned | ready_committed | 0.18 / 1.42 | 10.98 / 14.97 |
+
+--- spread of p50 across trials (min .. max ms) ---
+native: first output 0.17 .. 0.19 | exit 0.26 .. 0.28
+runsc: first output 32.14 .. 34.25 | exit 35.05 .. 37.22
+rvisor --run: first output 2.39 .. 2.43 | exit 3.31 .. 3.37
+rvisor plane cold: create returned 9.72 .. 10.33 | exit 21.66 .. 22.61
+rvisor plane pool=4: create returned 7.86 .. 8.39 | exit 19.84 .. 20.88
+rvisor plane: clone from manifest (create returned, ready): 10.51 .. 13.67
+rvisor plane: stop snapshot (returned, sandbox exited): 38.70 .. 39.58
+rvisor plane: resume from manifest (create returned, ready): 11.10 .. 12.02
+runsc checkpoint (container stopped): 12.03 .. 14.02
+runsc restore --detach (running): 31.94 .. 36.57
 ```
 
 ## Real-workload rows (`cargo xtask bench workloads`, issue 353)
@@ -606,6 +880,75 @@ cargo xtask bench runtime \
 | Snapshot | *(no meaning for native host process)* | *(empty: `runsc` not found in PATH)* | *(warden snapshot CLI not wired in `--run` mode)* |
 | Restore | *(no meaning for native host process)* | *(empty: `runsc` not found in PATH)* | *(warden restore CLI not wired in `--run` mode)* |
 
+### 1b-2. Arm64 `rvisor-warden` on `SeccompTrapPlatform` vs `PtracePlatform` (`2d65b9c`, 5 Alternating Runs, Docker VM)
+
+Both backends come from the same `rvisor-warden` release binary. Each invocation selects one with `RVISOR_PLATFORM`, and the two alternated back to back in one container session at commit `2d65b9c` (`rustc 1.100.0`, `--release`, probe built by `cc` Debian `12.2.0`). Snapshot and restore use `rvisor-warden --run --snapshot-roundtrip` (#236). Machine: Apple M3 Pro host, Linux arm64 in Docker Desktop (`Linux 6.12.54-linuxkit aarch64`, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `transparent_hugepage=always`, Docker default seccomp so `Seccomp_filters: 1`, no `runsc`). Other agents share the VM, and one other agent's `rvisor-dev` container was running just before the measurement started. **Never mixed with the tables above** (different machine).
+
+Command (inside `rvisor-dev:arm64`, `CARGO_TARGET_DIR=target/linux-arm64`):
+
+```bash
+cargo build --release --bin rvisor-warden
+for i in 1 2 3 4 5; do
+  for p in systrap ptrace; do
+    echo "=== RUN $i RVISOR_PLATFORM=$p ==="
+    RVISOR_PLATFORM=$p cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 \
+      --pagefault-pages 256 --warden-bin target/linux-arm64/release/rvisor-warden
+  done
+done
+```
+
+This loop selects the backend only at the commit it ran at. Since #251 the bench clears `RVISOR_PLATFORM` for the warden unless `--rvisor-platforms` is given, so from there on the same comparison is one invocation with `--rvisor-platforms systrap,ptrace`.
+
+| Metric | `native` (all 10 runs) | `runsc` | `rvisor` `SeccompTrapPlatform` (5 runs) | `rvisor` `PtracePlatform` (5 runs) |
+|---|---|---|---|---|
+| Start-up (p50 per run) | `0.14–0.17 ms` | *(empty: `runsc` not installed in the VM)* | `6.97–8.09 ms` (median `7.33 ms`) | `7.05–7.95 ms` (median `7.70 ms`) |
+| Syscall (`getpid`, 20,000 iters) | `193.19–195.08 ns/call` | *(empty)* | **`1,237.24–1,439.16 ns/call` (median `1,242.75`)** | `105,988.68–108,021.33 ns/call` (median `107,664.21`) |
+| Page fault (256 × 4 KiB anon, touch) | `0.59–2.55 us/4KiB` | *(empty)* | **`7.19–7.72 us/4KiB` (median `7.41`)** | `156.83–164.60 us/4KiB` (median `158.75`) |
+| Memory per sandbox (host PSS) | `12–16 KiB` | *(empty)* | `4,286–4,291 KiB` (`procs=2`) | `4,255 KiB` (all 5, `procs=2`) |
+| Snapshot (256 dirty pages, p50 per run) | *(no meaning)* | *(empty)* | **`2.58–3.60 ms` (median `3.04`, `stw=0.34–0.40 ms`)** | `21.25–22.37 ms` (median `21.30`, `stw=19.04–19.25 ms`) |
+| Restore (lazy, p50 per run) | *(no meaning)* | *(empty)* | `1.26–1.36 ms` (median `1.31`) | `1.07–1.37 ms` (median `1.16`) |
+
+Decided from it: `SeccompTrapPlatform` is the arm64 `rvisor-warden` default (`RVISOR_PLATFORM` unset or `auto`). At the medians, `PtracePlatform` is `~87x` slower on syscalls, `~21x` slower on page faults and `~7x` slower to snapshot (its stop-the-world pause is `~19 ms` against `~0.4 ms`). In all three rows the two ranges are disjoint. Nothing is decided on start-up, memory or restore. Start-up and restore ranges overlap (on restore, `PtracePlatform` has the lower median). The memory difference is `34 KiB` (under 1%).
+
+### 1b-3. Native Arm64 Three-Column Run — `native` | `runsc` | `rvisor-warden` on Both Backends (`ea8ca39`, 5 Alternating Runs, Rented Arm64 VM, Issue 14)
+
+The first arm64 run of the warden end to end with all three columns from one machine. Run by the orchestrator, unattended, from a clean clone at commit `ea8ca395a45bd559183aaf92a7264b698c13eb1f` (the head of PR #269 before it merged `main` again; what `main` added to the warden after that, the process model and the dynamic loader among it, is not in this measurement). Machine: one rented native arm64 VM, 4 vCPUs (Arm Neoverse-V1), 16 GiB, network block storage, Ubuntu 24.04, `Linux 7.0.0-1018-aws aarch64`, not in a container, `Seccomp: 0` and `Seccomp_filters: 0`, nothing else running, unprivileged user. Toolchain: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` for `rvisor-warden` and `rvisor-bench`; the probe was built on the fly by the machine's `cc` (version not recorded). Comparator: `runsc version release-20261123.2` (`spec: 1.2.1`, gVisor's package repository for arm64), `--platform=systrap`. **Never mixed with the tables above or below** (different machines); every ratio in this section is between columns of this one run.
+
+Command (verbatim from the request in issue 14):
+
+```bash
+uname -a; nproc; grep Seccomp /proc/self/status; runsc --version; rustc --version
+git checkout origin/arm64-warden-systrap && git log --oneline -1
+cargo build --release -p rvisor-warden
+for i in 1 2 3 4 5; do
+  for p in systrap ptrace; do
+    echo "=== RUN $i RVISOR_PLATFORM=$p ==="
+    RVISOR_PLATFORM=$p timeout 900 cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden
+  done
+done
+```
+
+This loop selects the backend only at the commit it ran at. Since #251 the bench clears `RVISOR_PLATFORM` for the warden unless `--rvisor-platforms` is given, so from there on the same comparison is one invocation with `--rvisor-platforms systrap,ptrace`.
+
+Each invocation measures `native` and `runsc` again next to one `rvisor` backend, so those two columns have 10 samples and each `rvisor` column has 5. Cells are the median with the range across runs in brackets; all 160 measurable cells of the 10 tables were measured (no failure; the only empty cells are the 20 native snapshot and restore cells, which have no meaning).
+
+| Metric | `native` (10 runs) | `runsc` systrap (10 runs) | `rvisor` `SeccompTrapPlatform` (5 runs) | `rvisor` `PtracePlatform` (5 runs) |
+|---|---|---|---|---|
+| Start-up (p50 per run) | `0.275 ms` (`0.27–0.28`) | `30.42 ms` (`29.82–31.52`) | `4.01 ms` (`3.93–4.13`) | `3.89 ms` (`3.84–3.92`) |
+| Syscall (`getpid`, 20,000 iters) | `217.88 ns/call` (`215.70–219.20`) | `3,793.81 ns/call` (`3,475.25–4,221.96`) | `2,457.27 ns/call` (`2,416.99–2,523.36`) | `30,593.20 ns/call` (`28,419.68–32,954.02`) |
+| Page fault (256 × 4 KiB anon, touch) | `1.39 us/4KiB` (`1.38–1.48`) | `2.04 us/4KiB` (`1.90–3.81`) | `12.87 us/4KiB` (`12.63–13.03`) | `69.31 us/4KiB` (`46.39–72.13`) |
+| Memory per sandbox (host PSS) | `16 KiB` (`12–16`, `procs=1`) | `43,447 KiB` (`43,294–43,996`, `procs=8`) | `4,149 KiB` (`4,149–4,153`, `procs=2`) | `4,125 KiB` (`4,121–4,125`, `procs=2`) |
+| Snapshot (256 dirty pages, p50 per run) | *(no meaning for a native host process)* | `17.09 ms` (`16.52–18.47`, `ckpt=1080 KiB`) | `3.12 ms` (`3.11–3.19`, `stw=0.83–0.90 ms`, `data=1032 KiB`) | `7.67 ms` (`7.66–7.73`, `stw=5.35–5.40 ms`, `data=1032 KiB`) |
+| Restore (p50 per run) | *(no meaning for a native host process)* | `31.56 ms` (`30.95–32.66`, background) | `1.98 ms` (`1.94–2.03`, lazy) | `1.79 ms` (`1.76–1.83`, lazy) |
+
+What it decides (every range pair named here is disjoint across all runs):
+
+- **`rvisor` on `SeccompTrapPlatform` against `runsc --platform=systrap`, arm64:** start-up `7.2–8.0x` faster, `getpid` `1.4–1.7x` faster, host PSS `10.4–10.6x` lower, snapshot `5.2–5.9x` faster, restore `15–17x` faster (lazy against `runsc`'s background restore). Anonymous page faults are `3.3–6.9x` slower (`12.6–13.0 us` against `1.9–3.8 us`), the one row where `rvisor` loses; the same row loses on x86-64 (§0a, issue 277), so it is not an arm64 platform artefact.
+- **Arm64 default backend:** `SeccompTrapPlatform` stays the default on native hardware. `PtracePlatform` is `11–14x` slower per syscall, `3.6–5.7x` slower per page fault and `2.4–2.5x` slower to snapshot (stop-the-world `5.4 ms` against `0.8–0.9 ms`), and its syscalls are `6.7–9.5x` slower than `runsc`'s. `PtracePlatform` does start `0.01–0.29 ms` sooner, restore `0.11–0.27 ms` sooner and use `24–32 KiB` less; none of that outweighs the per-trap cost.
+- **Not decided:** the size of the page-fault gap to `runsc` (its own range is 2x wide: the five invocations beside `RVISOR_PLATFORM=systrap` read `1.95–3.81 us`, the five beside `ptrace` `1.90–2.13 us`, same binary both times) and the `PtracePlatform` page-fault figure (one run at `46.39 us`, four at `66.92–72.13 us`).
+
+Not measured in this run: more than one vCPU, a multi-process or dynamically linked guest (the probe is the freestanding 6-syscall static ELF), `runsc --platform=kvm` and an `rvisor` KVM column (no `/dev/kvm` on the VM, and no arm64 `KvmPlatform` yet).
+
 ### 1c. Historical Baseline — Prior glibc Static Probe (`1b90afc`)
 
 Earlier 3-run baseline using the glibc 2.39 `-O2 -static` probe (~750 KiB binary, prior to Issue #200):
@@ -667,13 +1010,15 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 4. **Freestanding zero-libc multi-arch probe (Issue #200):** Switching `rvisor-bench runtime` from a `~750 KiB` glibc static probe to a `~9.8 KiB` freestanding zero-libc static ELF (`x86_64` + `aarch64`) using only Gate-G1 syscalls removed glibc CRT startup noise (dropping native start-up from `0.38 ms` -> `0.20 ms`, native PSS from `724 KiB` -> `20 KiB`, and `runsc` start-up from `34.44 ms` -> `31.86 ms`), enabled direct execution on Gate-G1 `rvisor-warden --run` (verified live on `Linux (arm64)` CI), and separated touch-only `page_fault_us` from `mmap+fault` in line with PR #195.
 5. **Unprivileged `runsc` OCI checkpoint/restore via `unshare -Urm` (Issue #140):** `runsc release-20261123.2` explicitly rejects `--rootless` on `create`/`restore` (`Rootless mode not supported with "create"`), and `unshare -Ur` alone fails mount setup. Running standard OCI `runsc --platform=systrap --ignore-cgroups --network=none create/start/checkpoint/restore` inside a single unprivileged `unshare -Urm` user+mount namespace with file-redirected stdio (so daemonized sentry/gofer processes do not hold open parent pipe descriptors) and an `EXIT` trap (`runsc delete -force`) measures real `runsc` checkpoint (`15.99 ms` median for 1,024 guaranteed non-zero dirty pages = `4,158 KiB` checkpoint) and lazy background restore (`45.61 ms` median) with zero root privileges or host configuration changes.
 
+6. **Arm64 `rvisor-warden` default backend:** `SeccompTrapPlatform` over `PtracePlatform`, from table 1b-2 (`1,243 ns` vs `107,664 ns` median `getpid`, `7.4 us` vs `158.8 us` median 4 KiB fault, `3.0 ms` vs `21.3 ms` median snapshot, 5 alternating runs each on one machine). Confirmed on native arm64 hardware by table 1b-3 (`2,457 ns` vs `30,593 ns` median `getpid`, `12.9 us` vs `69.3 us` median 4 KiB fault, `3.1 ms` vs `7.7 ms` median snapshot, 5 alternating runs each on one rented machine).
+
 ## Not Measured Here
 
 - **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
 - **`rvisor` loopback TCP on `main`:** the warden on `main` has no `NetSubsystem` (`socket` returns `ENOSYS`) until PR #265; the only `rvisor` TCP numbers here are the one interim run in §0b. The TCP rows are not in the CI scoreboard check yet.
-- **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI.
+- **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI (§1b), in a Docker VM on an Apple M3 Pro (§1b-2) and on a rented native arm64 VM with `runsc` (§1b-3).
 
 ## Verbatim Raw Output — In-Sandbox Loopback TCP Rows (Commit `2274b13`)
 
@@ -934,6 +1279,322 @@ host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero
 | Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=16 KiB, rss=20 KiB, guest_rss=16 KiB) | (runsc not found in PATH) | 3465.00 KiB (procs=2, anon=1608 KiB, rss=4812 KiB) |
 | Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI not wired in --run mode) |
 | Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden restore CLI not wired in --run mode) |
+```
+
+## Verbatim Raw Output — Arm64 `rvisor-warden` `SeccompTrapPlatform` vs `PtracePlatform` (Commit `2d65b9c`, Docker VM)
+
+Cargo build lines and workspace-manifest warnings removed; every scoreboard table is verbatim.
+
+```text
+=== RUN 1 RVISOR_PLATFORM=systrap ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.15 ms (min=0.14, max=0.22) | (runsc not found in PATH) | 8.09 ms (min=6.76, max=9.05) |
+| Syscall (`getpid`) | 194.56 ns/call | (runsc not found in PATH) | 1242.75 ns/call |
+| Page fault (4 KiB anon) | 1.14 us/4KiB (mmap+fault=1.15 us/4KiB) | (runsc not found in PATH) | 7.19 us/4KiB (mmap+fault=7.22 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4287.00 KiB (procs=2, anon=1616 KiB, rss=5316 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 3.10 ms (min=2.89, max=3.70, pages=256, stw=0.35 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.34 ms (min=1.18, max=1.67, lazy) |
+
+=== RUN 1 RVISOR_PLATFORM=ptrace ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.15 ms (min=0.15, max=0.19) | (runsc not found in PATH) | 7.70 ms (min=6.95, max=8.99) |
+| Syscall (`getpid`) | 193.19 ns/call | (runsc not found in PATH) | 107341.27 ns/call |
+| Page fault (4 KiB anon) | 1.04 us/4KiB (mmap+fault=1.05 us/4KiB) | (runsc not found in PATH) | 156.83 us/4KiB (mmap+fault=157.72 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1624 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.30 ms (min=21.17, max=21.33, pages=256, stw=19.19 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.18 ms (min=1.08, max=1.22, lazy) |
+
+=== RUN 2 RVISOR_PLATFORM=systrap ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.14 ms (min=0.13, max=0.16) | (runsc not found in PATH) | 7.33 ms (min=6.61, max=8.27) |
+| Syscall (`getpid`) | 194.60 ns/call | (runsc not found in PATH) | 1238.78 ns/call |
+| Page fault (4 KiB anon) | 0.62 us/4KiB (mmap+fault=0.63 us/4KiB) | (runsc not found in PATH) | 7.72 us/4KiB (mmap+fault=7.74 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4290.00 KiB (procs=2, anon=1620 KiB, rss=5312 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 2.58 ms (min=2.45, max=3.85, pages=256, stw=0.37 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.26 ms (min=1.19, max=1.58, lazy) |
+
+=== RUN 2 RVISOR_PLATFORM=ptrace ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.15 ms (min=0.13, max=0.19) | (runsc not found in PATH) | 7.95 ms (min=6.77, max=8.26) |
+| Syscall (`getpid`) | 194.02 ns/call | (runsc not found in PATH) | 108021.33 ns/call |
+| Page fault (4 KiB anon) | 0.59 us/4KiB (mmap+fault=0.60 us/4KiB) | (runsc not found in PATH) | 157.51 us/4KiB (mmap+fault=158.45 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1624 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.28 ms (min=21.27, max=21.55, pages=256, stw=19.25 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.07 ms (min=1.05, max=1.16, lazy) |
+
+=== RUN 3 RVISOR_PLATFORM=systrap ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.15 ms (min=0.14, max=0.19) | (runsc not found in PATH) | 6.97 ms (min=6.63, max=8.22) |
+| Syscall (`getpid`) | 193.32 ns/call | (runsc not found in PATH) | 1257.49 ns/call |
+| Page fault (4 KiB anon) | 2.55 us/4KiB (mmap+fault=2.56 us/4KiB) | (runsc not found in PATH) | 7.41 us/4KiB (mmap+fault=7.44 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4291.00 KiB (procs=2, anon=1620 KiB, rss=5320 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 3.60 ms (min=2.79, max=4.71, pages=256, stw=0.40 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.31 ms (min=1.09, max=1.66, lazy) |
+
+=== RUN 3 RVISOR_PLATFORM=ptrace ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.15 ms (min=0.15, max=0.17) | (runsc not found in PATH) | 7.76 ms (min=6.88, max=8.23) |
+| Syscall (`getpid`) | 195.08 ns/call | (runsc not found in PATH) | 107664.21 ns/call |
+| Page fault (4 KiB anon) | 0.74 us/4KiB (mmap+fault=0.75 us/4KiB) | (runsc not found in PATH) | 164.60 us/4KiB (mmap+fault=165.53 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1620 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 22.37 ms (min=17.27, max=23.60, pages=256, stw=19.12 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.37 ms (min=1.28, max=1.46, lazy) |
+
+=== RUN 4 RVISOR_PLATFORM=systrap ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.17 ms (min=0.15, max=0.22) | (runsc not found in PATH) | 8.01 ms (min=7.74, max=8.29) |
+| Syscall (`getpid`) | 193.64 ns/call | (runsc not found in PATH) | 1439.16 ns/call |
+| Page fault (4 KiB anon) | 0.90 us/4KiB (mmap+fault=0.92 us/4KiB) | (runsc not found in PATH) | 7.24 us/4KiB (mmap+fault=7.28 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4289.00 KiB (procs=2, anon=1620 KiB, rss=5312 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 3.04 ms (min=2.99, max=3.61, pages=256, stw=0.38 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.36 ms (min=1.36, max=1.57, lazy) |
+
+=== RUN 4 RVISOR_PLATFORM=ptrace ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.16 ms (min=0.15, max=0.25) | (runsc not found in PATH) | 7.24 ms (min=6.56, max=8.25) |
+| Syscall (`getpid`) | 193.93 ns/call | (runsc not found in PATH) | 105988.68 ns/call |
+| Page fault (4 KiB anon) | 0.59 us/4KiB (mmap+fault=0.60 us/4KiB) | (runsc not found in PATH) | 158.75 us/4KiB (mmap+fault=159.62 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1620 KiB, rss=5276 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.41 ms (min=21.18, max=21.75, pages=256, stw=19.24 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.16 ms (min=1.07, max=1.25, lazy) |
+
+=== RUN 5 RVISOR_PLATFORM=systrap ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.16 ms (min=0.13, max=0.22) | (runsc not found in PATH) | 7.16 ms (min=6.93, max=8.15) |
+| Syscall (`getpid`) | 193.43 ns/call | (runsc not found in PATH) | 1237.24 ns/call |
+| Page fault (4 KiB anon) | 0.61 us/4KiB (mmap+fault=0.62 us/4KiB) | (runsc not found in PATH) | 7.41 us/4KiB (mmap+fault=7.43 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4286.00 KiB (procs=2, anon=1616 KiB, rss=5312 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 2.88 ms (min=2.36, max=4.05, pages=256, stw=0.34 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.27 ms (min=1.24, max=1.57, lazy) |
+
+=== RUN 5 RVISOR_PLATFORM=ptrace ===
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (--platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.16 ms (min=0.15, max=0.17) | (runsc not found in PATH) | 7.05 ms (min=6.89, max=7.77) |
+| Syscall (`getpid`) | 194.70 ns/call | (runsc not found in PATH) | 108008.90 ns/call |
+| Page fault (4 KiB anon) | 0.59 us/4KiB (mmap+fault=0.60 us/4KiB) | (runsc not found in PATH) | 161.50 us/4KiB (mmap+fault=162.39 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1624 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.25 ms (min=21.10, max=21.28, pages=256, stw=19.04 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.08 ms (min=1.05, max=1.10, lazy) |
+
+```
+
+## Verbatim Raw Output — Native Arm64 Three-Column Run (Commit `ea8ca39`, Rented Arm64 VM, Issue 14)
+
+As posted by the orchestrator in issue 14 (comment `7260962621`, the part before the second branch is checked out), which had already removed cargo's `Compiling` and `Downloaded` lines and colour codes. Removed here as well: the three `unused workspace dependency` manifest warnings cargo repeats before every command. The first eleven lines are the machine header: CPU count and model and memory in GiB (added by the orchestrator), then the output of `uname -a`, `nproc`, `grep Seccomp /proc/self/status`, `runsc --version` and `rustc --version`. The host name field is removed from the `uname -a` line. Every scoreboard table is verbatim.
+
+```text
+CPU(s):                                  4
+Model name:                              Neoverse-V1
+               total        used        free      shared  buff/cache   available
+Mem:              15           0          11           0           3          14
+Linux 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+4
+Seccomp:	0
+Seccomp_filters:	0
+runsc version release-20261123.2
+spec: 1.2.1
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+ea8ca39 [kernel][platform] Re-measure arm64 warden scoreboard at 2d65b9c with snapshot/restore rows (#236)
+=== RUN 1 RVISOR_PLATFORM=systrap ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.85s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 3.87s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.28 ms (min=0.26, max=0.35) | 30.98 ms (min=28.07, max=31.54) | 4.01 ms (min=3.92, max=4.10) |
+| Syscall (`getpid`) | 217.86 ns/call | 3475.25 ns/call | 2505.88 ns/call |
+| Page fault (4 KiB anon) | 1.47 us/4KiB (mmap+fault=1.48 us/4KiB) | 2.78 us/4KiB (mmap+fault=3.12 us/4KiB) | 12.63 us/4KiB (mmap+fault=12.70 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | 43434.00 KiB (procs=8, anon=10940 KiB, rss=60692 KiB, guest_rss=308 KiB) | 4153.00 KiB (procs=2, anon=1624 KiB, rss=5500 KiB) |
+| Snapshot | (no meaning for native host process) | 18.47 ms (min=18.14, max=20.29, pages=256, ckpt=1080 KiB, unshare -Urm) | 3.11 ms (min=3.08, max=3.15, pages=256, stw=0.83 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 32.66 ms (min=31.85, max=33.97, background=true, unshare -Urm) | 1.99 ms (min=1.95, max=1.99, lazy) |
+=== RUN 1 RVISOR_PLATFORM=ptrace ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.27 ms (min=0.26, max=0.29) | 30.30 ms (min=29.70, max=31.16) | 3.84 ms (min=3.63, max=4.05) |
+| Syscall (`getpid`) | 215.70 ns/call | 3709.70 ns/call | 28678.52 ns/call |
+| Page fault (4 KiB anon) | 1.43 us/4KiB (mmap+fault=1.44 us/4KiB) | 1.90 us/4KiB (mmap+fault=2.13 us/4KiB) | 46.39 us/4KiB (mmap+fault=46.67 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43294.00 KiB (procs=8, anon=10992 KiB, rss=60680 KiB, guest_rss=1492 KiB) | 4125.00 KiB (procs=2, anon=1624 KiB, rss=5468 KiB) |
+| Snapshot | (no meaning for native host process) | 17.09 ms (min=16.77, max=17.78, pages=256, ckpt=1080 KiB, unshare -Urm) | 7.71 ms (min=7.71, max=7.80, pages=256, stw=5.35 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.43 ms (min=31.01, max=32.44, background=true, unshare -Urm) | 1.83 ms (min=1.82, max=5.31, lazy) |
+=== RUN 2 RVISOR_PLATFORM=systrap ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.27 ms (min=0.26, max=0.31) | 30.40 ms (min=28.95, max=32.46) | 4.13 ms (min=3.91, max=4.16) |
+| Syscall (`getpid`) | 218.33 ns/call | 4195.61 ns/call | 2457.27 ns/call |
+| Page fault (4 KiB anon) | 1.39 us/4KiB (mmap+fault=1.40 us/4KiB) | 3.81 us/4KiB (mmap+fault=4.22 us/4KiB) | 12.94 us/4KiB (mmap+fault=12.99 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43460.00 KiB (procs=8, anon=10776 KiB, rss=60840 KiB, guest_rss=1992 KiB) | 4149.00 KiB (procs=2, anon=1620 KiB, rss=5496 KiB) |
+| Snapshot | (no meaning for native host process) | 16.52 ms (min=16.41, max=17.77, pages=256, ckpt=1080 KiB, unshare -Urm) | 3.19 ms (min=3.08, max=8.94, pages=256, stw=0.90 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.34 ms (min=31.34, max=33.00, background=true, unshare -Urm) | 1.98 ms (min=1.93, max=2.07, lazy) |
+=== RUN 2 RVISOR_PLATFORM=ptrace ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.28 ms (min=0.27, max=0.29) | 30.36 ms (min=29.58, max=31.31) | 3.88 ms (min=3.62, max=4.10) |
+| Syscall (`getpid`) | 219.20 ns/call | 3641.26 ns/call | 32954.02 ns/call |
+| Page fault (4 KiB anon) | 1.38 us/4KiB (mmap+fault=1.40 us/4KiB) | 1.94 us/4KiB (mmap+fault=2.20 us/4KiB) | 69.31 us/4KiB (mmap+fault=69.57 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43482.00 KiB (procs=8, anon=10928 KiB, rss=60868 KiB, guest_rss=1336 KiB) | 4125.00 KiB (procs=2, anon=1624 KiB, rss=5468 KiB) |
+| Snapshot | (no meaning for native host process) | 17.35 ms (min=16.77, max=17.80, pages=256, ckpt=1080 KiB, unshare -Urm) | 7.67 ms (min=7.50, max=7.79, pages=256, stw=5.36 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 30.95 ms (min=30.60, max=33.09, background=true, unshare -Urm) | 1.79 ms (min=1.72, max=1.80, lazy) |
+=== RUN 3 RVISOR_PLATFORM=systrap ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.27 ms (min=0.23, max=0.29) | 30.44 ms (min=29.31, max=31.25) | 3.98 ms (min=3.96, max=4.17) |
+| Syscall (`getpid`) | 218.59 ns/call | 4015.74 ns/call | 2416.99 ns/call |
+| Page fault (4 KiB anon) | 1.41 us/4KiB (mmap+fault=1.42 us/4KiB) | 3.52 us/4KiB (mmap+fault=3.84 us/4KiB) | 12.87 us/4KiB (mmap+fault=12.97 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43378.00 KiB (procs=8, anon=11012 KiB, rss=60828 KiB, guest_rss=1800 KiB) | 4153.00 KiB (procs=2, anon=1624 KiB, rss=5500 KiB) |
+| Snapshot | (no meaning for native host process) | 17.12 ms (min=17.10, max=18.56, pages=256, ckpt=1080 KiB, unshare -Urm) | 3.12 ms (min=3.08, max=3.18, pages=256, stw=0.84 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.05 ms (min=30.47, max=31.86, background=true, unshare -Urm) | 1.98 ms (min=1.95, max=2.04, lazy) |
+=== RUN 3 RVISOR_PLATFORM=ptrace ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.27 ms (min=0.25, max=0.31) | 30.58 ms (min=29.76, max=32.14) | 3.89 ms (min=3.74, max=4.05) |
+| Syscall (`getpid`) | 216.94 ns/call | 4221.96 ns/call | 30593.20 ns/call |
+| Page fault (4 KiB anon) | 1.48 us/4KiB (mmap+fault=1.49 us/4KiB) | 2.03 us/4KiB (mmap+fault=2.31 us/4KiB) | 66.92 us/4KiB (mmap+fault=67.36 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43582.00 KiB (procs=8, anon=11216 KiB, rss=61028 KiB, guest_rss=856 KiB) | 4125.00 KiB (procs=2, anon=1624 KiB, rss=5468 KiB) |
+| Snapshot | (no meaning for native host process) | 16.93 ms (min=16.12, max=17.17, pages=256, ckpt=1080 KiB, unshare -Urm) | 7.73 ms (min=7.56, max=7.73, pages=256, stw=5.40 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.03 ms (min=31.02, max=33.23, background=true, unshare -Urm) | 1.76 ms (min=1.72, max=1.77, lazy) |
+=== RUN 4 RVISOR_PLATFORM=systrap ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.28 ms (min=0.27, max=0.31) | 29.82 ms (min=28.75, max=31.38) | 4.04 ms (min=3.88, max=4.09) |
+| Syscall (`getpid`) | 217.54 ns/call | 3590.86 ns/call | 2523.36 ns/call |
+| Page fault (4 KiB anon) | 1.39 us/4KiB (mmap+fault=1.41 us/4KiB) | 1.95 us/4KiB (mmap+fault=2.19 us/4KiB) | 12.79 us/4KiB (mmap+fault=12.84 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | 43540.00 KiB (procs=8, anon=10804 KiB, rss=60612 KiB, guest_rss=1504 KiB) | 4149.00 KiB (procs=2, anon=1620 KiB, rss=5492 KiB) |
+| Snapshot | (no meaning for native host process) | 18.21 ms (min=15.83, max=19.20, pages=256, ckpt=1080 KiB, unshare -Urm) | 3.18 ms (min=3.10, max=3.29, pages=256, stw=0.90 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.77 ms (min=30.74, max=32.55, background=true, unshare -Urm) | 2.03 ms (min=1.94, max=2.06, lazy) |
+=== RUN 4 RVISOR_PLATFORM=ptrace ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.28 ms (min=0.20, max=0.29) | 31.52 ms (min=28.74, max=32.49) | 3.91 ms (min=3.86, max=4.24) |
+| Syscall (`getpid`) | 216.51 ns/call | 3877.91 ns/call | 32888.57 ns/call |
+| Page fault (4 KiB anon) | 1.38 us/4KiB (mmap+fault=1.40 us/4KiB) | 2.13 us/4KiB (mmap+fault=2.40 us/4KiB) | 70.69 us/4KiB (mmap+fault=71.02 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43422.00 KiB (procs=8, anon=11120 KiB, rss=60676 KiB, guest_rss=1452 KiB) | 4121.00 KiB (procs=2, anon=1620 KiB, rss=5464 KiB) |
+| Snapshot | (no meaning for native host process) | 16.91 ms (min=16.48, max=17.71, pages=256, ckpt=1080 KiB, unshare -Urm) | 7.66 ms (min=7.52, max=7.72, pages=256, stw=5.36 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.69 ms (min=31.30, max=33.00, background=true, unshare -Urm) | 1.79 ms (min=1.78, max=1.80, lazy) |
+=== RUN 5 RVISOR_PLATFORM=systrap ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.27 ms (min=0.22, max=0.29) | 31.06 ms (min=30.16, max=31.99) | 3.93 ms (min=3.90, max=4.19) |
+| Syscall (`getpid`) | 218.76 ns/call | 3601.76 ns/call | 2454.78 ns/call |
+| Page fault (4 KiB anon) | 1.39 us/4KiB (mmap+fault=1.40 us/4KiB) | 2.05 us/4KiB (mmap+fault=2.34 us/4KiB) | 13.03 us/4KiB (mmap+fault=13.09 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | 43344.00 KiB (procs=8, anon=10856 KiB, rss=60792 KiB, guest_rss=1580 KiB) | 4149.00 KiB (procs=2, anon=1620 KiB, rss=5496 KiB) |
+| Snapshot | (no meaning for native host process) | 16.95 ms (min=16.82, max=17.28, pages=256, ckpt=1080 KiB, unshare -Urm) | 3.12 ms (min=3.08, max=3.16, pages=256, stw=0.83 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.77 ms (min=31.66, max=32.27, background=true, unshare -Urm) | 1.94 ms (min=1.91, max=2.00, lazy) |
+=== RUN 5 RVISOR_PLATFORM=ptrace ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.28 ms (min=0.26, max=0.31) | 30.33 ms (min=30.10, max=33.09) | 3.92 ms (min=3.80, max=4.01) |
+| Syscall (`getpid`) | 217.90 ns/call | 4092.99 ns/call | 28419.68 ns/call |
+| Page fault (4 KiB anon) | 1.39 us/4KiB (mmap+fault=1.40 us/4KiB) | 2.03 us/4KiB (mmap+fault=2.33 us/4KiB) | 72.13 us/4KiB (mmap+fault=72.51 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | 43996.00 KiB (procs=8, anon=11120 KiB, rss=61576 KiB, guest_rss=1140 KiB) | 4125.00 KiB (procs=2, anon=1624 KiB, rss=5468 KiB) |
+| Snapshot | (no meaning for native host process) | 17.09 ms (min=17.04, max=18.10, pages=256, ckpt=1080 KiB, unshare -Urm) | 7.67 ms (min=7.64, max=7.72, pages=256, stw=5.37 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | 31.88 ms (min=31.38, max=32.50, background=true, unshare -Urm) | 1.78 ms (min=1.73, max=1.81, lazy) |
 ```
 
 ## Verbatim Raw Output — Historical Baseline (Commit `1b90afcce5d86dd623c273596eac4ff26148e569`)

@@ -25,6 +25,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureResolvedError,
     LockContendedError,
     LockExpiredError,
@@ -200,6 +201,7 @@ class Opcode(IntEnum):
     QUEUE_ACK = 0x0203
     QUEUE_NACK = 0x0204
     QUEUE_STATS = 0x0205
+    QUEUE_STATS_V2 = 0x0206
     # Dict (0x03xx)
     DICT_GET = 0x0301
     DICT_PUT = 0x0302
@@ -367,6 +369,14 @@ class BufReader:
             return self.read_i64()
         raise TransportError(f"invalid opt_i64 tag {tag} (expected 0 or 1)")
 
+    def read_opt_u64(self) -> int | None:
+        tag = self.read_u8()
+        if tag == 0:
+            return None
+        if tag == 1:
+            return self.read_u64()
+        raise TransportError(f"invalid opt_u64 tag {tag} (expected 0 or 1)")
+
     def ensure_eof(self, label: str = "RVDT payload") -> None:
         """Raise `TransportError` if unread trailing bytes remain in the payload."""
         if self.remaining != 0:
@@ -452,7 +462,12 @@ def decode_status_error(status: int, payload: bytes) -> DataError:
         reader.ensure_eof("NotLeader error")
         return NotLeaderError(leader_addr, msg, status_code=status)
 
-    # All other defined status codes (1..=5, 12, 17, 19, 20) carry `msg: str`.
+    if status == StatusCode.DRAINING:
+        msg = reader.read_str() if reader.remaining > 0 else "server is shutting down"
+        reader.ensure_eof("Draining error")
+        return DrainingError(msg, status_code=status)
+
+    # All other defined status codes (1..=5, 12, 17, 19) carry `msg: str`.
     if status in _STATUS_NAMES:
         msg = reader.read_str() if reader.remaining > 0 else ""
         reader.ensure_eof(f"{_STATUS_NAMES[status]} error")
@@ -695,6 +710,7 @@ class RawQueueStats:
     total_acked: int
     total_redelivered: int
     single_reader: bool
+    oldest_queued_age_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -838,6 +854,36 @@ def _recv_exact(
             )
         received += chunk_len
     return bytes(buf)
+
+
+def _try_consume_idle_shutdown_notice(sock: socket.socket) -> DrainingError | None:
+    """Decode an unsolicited stream-0 `Draining` frame sitting on an idle socket.
+
+    Returns the decoded `DrainingError` if such a frame is present, or `None`
+    on EOF, reset, or any other unread bytes.
+    """
+    try:
+        sock.settimeout(0.05)
+        raw_hdr = _recv_exact(sock, HEADER_SIZE)
+        magic, version, resp_flags, _resp_opcode, status, resp_stream_id, payload_len = (
+            HEADER_STRUCT.unpack(raw_hdr)
+        )
+        if (
+            magic != DATA_FRAME_MAGIC
+            or not (MIN_DATA_PROTO_VERSION <= version <= DATA_PROTO_VERSION)
+            or (resp_flags & ~KNOWN_FLAGS_MASK) != 0
+            or (resp_flags & (FLAG_RESPONSE | FLAG_STREAM_END))
+            != (FLAG_RESPONSE | FLAG_STREAM_END)
+            or status != StatusCode.DRAINING
+            or resp_stream_id != 0
+            or payload_len > MAX_FRAME_PAYLOAD
+        ):
+            return None
+        resp_payload = _recv_exact(sock, payload_len)
+        err = decode_status_error(status, resp_payload)
+        return err if isinstance(err, DrainingError) else None
+    except Exception:
+        return None
 
 
 class _RvdtConnection:
@@ -1090,7 +1136,8 @@ class DataClient:
             raise TransportError(
                 f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
             )
-        if resp_stream_id != stream_id:
+        shutdown_notice = status == StatusCode.DRAINING and resp_stream_id == 0
+        if resp_stream_id != stream_id and not shutdown_notice:
             raise TransportError(
                 f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
             )
@@ -1204,9 +1251,20 @@ class DataClient:
             if conn is None:
                 return self._open_connection(timeout), False
             if _socket_has_pending_eof(conn.sock):
+                draining = _try_consume_idle_shutdown_notice(conn.sock)
                 conn.close()
+                if draining is not None:
+                    self._discard_idle_pool()
+                    raise draining
                 continue
             return conn, True
+
+    def _discard_idle_pool(self) -> None:
+        with self._lock:
+            conns = list(self._pool)
+            self._pool.clear()
+        for conn in conns:
+            conn.close()
 
     def _release(self, conn: _RvdtConnection) -> None:
         with self._lock:
@@ -1279,7 +1337,11 @@ class DataClient:
                 except BaseException:
                     conn.close()
                     raise
-                self._release(conn)
+                if status == StatusCode.DRAINING:
+                    conn.close()
+                    self._discard_idle_pool()
+                else:
+                    self._release(conn)
                 raise err
             self._release(conn)
             return resp_payload
@@ -1684,10 +1746,19 @@ class DataClient:
         return requeued
 
     def queue_stats(self, object_id: int) -> RawQueueStats:
-        """`0x0205` QueueStats."""
+        """`0x0206` QueueStatsV2."""
         w = BufWriter()
         w.write_u64(object_id)
-        resp = self._call(Opcode.QUEUE_STATS, w.to_bytes(), idempotent=True)
+        try:
+            resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
+        except DataError as exc:
+            if exc.status_code == StatusCode.INVALID_FRAME and "unknown opcode" in exc.message:
+                raise DataError(
+                    exc.status_code,
+                    f"the data server is older than this client (no QueueStatsV2): {exc.message}",
+                    status_name=exc.status_name,
+                ) from exc
+            raise
         r = BufReader(resp)
         out = RawQueueStats(
             queued=r.read_u64(),
@@ -1696,8 +1767,9 @@ class DataClient:
             total_acked=r.read_u64(),
             total_redelivered=r.read_u64(),
             single_reader=r.read_u8() != 0,
+            oldest_queued_age_ms=r.read_opt_u64(),
         )
-        r.ensure_eof("QueueStats response")
+        r.ensure_eof("QueueStatsV2 response")
         return out
 
     # -----------------------------------------------------------------------
@@ -2241,7 +2313,8 @@ async def _async_send_and_recv_raw(
         raise TransportError(
             f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
         )
-    if resp_stream_id != stream_id:
+    shutdown_notice = status == StatusCode.DRAINING and resp_stream_id == 0
+    if resp_stream_id != stream_id and not shutdown_notice:
         raise TransportError(
             f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
         )
