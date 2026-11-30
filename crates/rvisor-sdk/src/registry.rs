@@ -1,8 +1,10 @@
 //! Zero-dependency HTTP/1.1 client for `rvisor-infra-registry`.
 //!
-//! Covers templates (`/v1/templates/<name>`), retained snapshots (`/v1/snapshots/<id>`),
-//! snapshot families (`/v1/families*`), working-set prefetch profiles (`/v1/profiles`),
-//! and garbage collection (`/v1/gc/run`, `/v1/gc/families/run`).
+//! Covers templates (`/v1/templates/<name>`, including M8 U8 `/upgrade`, `/pin`, and
+//! `?min_epoch=&max_epoch=` range resolution), warden builds (`/v1/builds*`, M8 U6),
+//! retained snapshots (`/v1/snapshots/<id>`), snapshot families (`/v1/families*`),
+//! working-set prefetch profiles (`/v1/profiles`), and garbage collection
+//! (`/v1/gc/run`, `/v1/gc/families/run`).
 
 use std::time::Duration;
 
@@ -73,6 +75,14 @@ fn validate_non_empty_no_ctrl<'a>(value: &'a str, field: &str) -> Result<&'a str
         )));
     }
     Ok(value)
+}
+
+fn validate_template_request(req: &PublishTemplateRequest) -> Result<()> {
+    validate_blob_id(&req.manifest, "manifest")?;
+    if let Some(ref mb) = req.min_build {
+        validate_non_empty_no_ctrl(mb, "min_build")?;
+    }
+    Ok(())
 }
 
 fn percent_encode_component(input: &str) -> String {
@@ -249,6 +259,121 @@ impl RetireTemplateEpochResponse {
             retired: req_bool(obj, "retired")?,
             name: req_str(obj, "name")?,
             schema_epoch: req_u32(obj, "schema_epoch")?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Warden Builds (M8 U6)
+// ---------------------------------------------------------------------------
+
+/// Request body for `POST /v1/builds/<version>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisterBuildRequest {
+    pub build_index: String,
+    pub min_schema_epoch: u32,
+    pub max_schema_epoch: u32,
+    pub active: bool,
+}
+
+impl RegisterBuildRequest {
+    pub fn new(
+        build_index: impl Into<String>,
+        min_schema_epoch: u32,
+        max_schema_epoch: u32,
+    ) -> Self {
+        Self {
+            build_index: build_index.into(),
+            min_schema_epoch,
+            max_schema_epoch,
+            active: true,
+        }
+    }
+
+    pub fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "build_index".into(),
+            JsonValue::from(self.build_index.as_str()),
+        );
+        obj.insert(
+            "min_schema_epoch".into(),
+            JsonValue::from(self.min_schema_epoch),
+        );
+        obj.insert(
+            "max_schema_epoch".into(),
+            JsonValue::from(self.max_schema_epoch),
+        );
+        obj.insert("active".into(), JsonValue::from(self.active));
+        JsonValue::Object(obj)
+    }
+}
+
+/// Response for `POST /v1/builds/<version>`, `GET /v1/builds/<version>`, and
+/// `POST /v1/builds/<version>/active`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildEntry {
+    pub build_version: String,
+    pub build_index: String,
+    pub min_schema_epoch: u32,
+    pub max_schema_epoch: u32,
+    pub active: bool,
+}
+
+impl BuildEntry {
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = expect_object(val, "BuildEntry")?;
+        Ok(Self {
+            build_version: req_str(obj, "build_version")?,
+            build_index: req_str(obj, "build_index")?,
+            min_schema_epoch: req_u32(obj, "min_schema_epoch")?,
+            max_schema_epoch: req_u32(obj, "max_schema_epoch")?,
+            active: req_bool(obj, "active")?,
+        })
+    }
+}
+
+/// Response for `GET /v1/builds`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildListResponse {
+    pub builds: Vec<BuildEntry>,
+}
+
+impl BuildListResponse {
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = expect_object(val, "BuildListResponse")?;
+        let raw = obj
+            .get("builds")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| {
+                Error::Protocol("BuildListResponse missing array field `builds`".into())
+            })?;
+        let mut builds = Vec::with_capacity(raw.len());
+        for item in raw {
+            builds.push(BuildEntry::from_json_value(item)?);
+        }
+        Ok(Self { builds })
+    }
+}
+
+/// Response for `DELETE /v1/builds/<version>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeleteBuildResponse {
+    pub deleted: bool,
+    pub build_version: String,
+}
+
+impl DeleteBuildResponse {
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = expect_object(val, "DeleteBuildResponse")?;
+        Ok(Self {
+            deleted: req_bool(obj, "deleted")?,
+            build_version: req_str(obj, "build_version")?,
         })
     }
 }
@@ -804,8 +929,48 @@ impl RegistryClient {
         req: &PublishTemplateRequest,
     ) -> Result<TemplateEntry> {
         let name = validate_segment(name, "template_name")?;
-        validate_blob_id(&req.manifest, "manifest")?;
+        validate_template_request(req)?;
         let path = format!("/v1/templates/{name}");
+        let payload = req.to_json_value().to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        TemplateEntry::from_json_value(&val)
+    }
+
+    /// `POST /v1/templates/<name>/upgrade` — advance a template to a newer schema epoch,
+    /// pinning the previous current manifest automatically.
+    pub fn upgrade_template(
+        &self,
+        name: &str,
+        req: &PublishTemplateRequest,
+    ) -> Result<TemplateEntry> {
+        let name = validate_segment(name, "template_name")?;
+        validate_template_request(req)?;
+        let path = format!("/v1/templates/{name}/upgrade");
+        let payload = req.to_json_value().to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        TemplateEntry::from_json_value(&val)
+    }
+
+    /// `POST /v1/templates/<name>/pin` — pin an additional schema-epoch manifest on a template
+    /// without changing `current_manifest`.
+    pub fn pin_template_manifest(
+        &self,
+        name: &str,
+        req: &PublishTemplateRequest,
+    ) -> Result<TemplateEntry> {
+        let name = validate_segment(name, "template_name")?;
+        validate_template_request(req)?;
+        let path = format!("/v1/templates/{name}/pin");
         let payload = req.to_json_value().to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -836,6 +1001,27 @@ impl RegistryClient {
         TemplateResolution::from_json_value(&val)
     }
 
+    /// `GET /v1/templates/<name>?min_epoch=<u32>&max_epoch=<u32>` — resolve the highest-epoch
+    /// template manifest compatible with `[min_epoch, max_epoch]`.
+    pub fn resolve_template_epoch_range(
+        &self,
+        name: &str,
+        min_epoch: u32,
+        max_epoch: u32,
+    ) -> Result<TemplateResolution> {
+        let name = validate_segment(name, "template_name")?;
+        if min_epoch > max_epoch {
+            return Err(Error::InvalidInput(format!(
+                "min_epoch ({min_epoch}) must be <= max_epoch ({max_epoch})"
+            )));
+        }
+        let path = format!("/v1/templates/{name}?min_epoch={min_epoch}&max_epoch={max_epoch}");
+        let resp = self.http.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        TemplateResolution::from_json_value(&val)
+    }
+
     /// `DELETE /v1/templates/<name>` — delete a template and all its pinned epochs.
     pub fn delete_template(&self, name: &str) -> Result<DeleteTemplateResponse> {
         let name = validate_segment(name, "template_name")?;
@@ -858,6 +1044,74 @@ impl RegistryClient {
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         RetireTemplateEpochResponse::from_json_value(&val)
+    }
+
+    // -- Warden Builds (M8 U6) ----------------------------------------------
+
+    /// `GET /v1/builds` — list all registered warden builds.
+    pub fn list_builds(&self) -> Result<BuildListResponse> {
+        let path = "/v1/builds";
+        let resp = self.http.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        BuildListResponse::from_json_value(&val)
+    }
+
+    /// `POST /v1/builds/<version>` — register or update a warden build entry.
+    pub fn register_build(&self, version: &str, req: &RegisterBuildRequest) -> Result<BuildEntry> {
+        let version = validate_segment(version, "build_version")?;
+        validate_blob_id(&req.build_index, "build_index")?;
+        if req.min_schema_epoch > req.max_schema_epoch {
+            return Err(Error::InvalidInput(format!(
+                "min_schema_epoch ({}) must be <= max_schema_epoch ({})",
+                req.min_schema_epoch, req.max_schema_epoch
+            )));
+        }
+        let path = format!("/v1/builds/{version}");
+        let payload = req.to_json_value().to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        BuildEntry::from_json_value(&val)
+    }
+
+    /// `GET /v1/builds/<version>` — fetch a registered warden build entry.
+    pub fn get_build(&self, version: &str) -> Result<BuildEntry> {
+        let version = validate_segment(version, "build_version")?;
+        let path = format!("/v1/builds/{version}");
+        let resp = self.http.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        BuildEntry::from_json_value(&val)
+    }
+
+    /// `POST /v1/builds/<version>/active` — toggle whether a warden build is active for GC pinning.
+    pub fn set_build_active(&self, version: &str, active: bool) -> Result<BuildEntry> {
+        let version = validate_segment(version, "build_version")?;
+        let path = format!("/v1/builds/{version}/active");
+        let mut obj = JsonObject::new();
+        obj.insert("active".into(), JsonValue::from(active));
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        BuildEntry::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/builds/<version>` — delete a warden build entry.
+    pub fn delete_build(&self, version: &str) -> Result<DeleteBuildResponse> {
+        let version = validate_segment(version, "build_version")?;
+        let path = format!("/v1/builds/{version}");
+        let resp = self.http.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        DeleteBuildResponse::from_json_value(&val)
     }
 
     // -- Retained Snapshots -------------------------------------------------

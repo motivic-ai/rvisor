@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 
 use rvisor_sdk::json::parse_json;
 use rvisor_sdk::registry::{
-    ClearBaseImageResponse, CreateFamilyResponse, DeleteProfileResponse, DeleteSnapshotResponse,
-    DeleteTemplateResponse, DropFamilySnapshotResponse, FamilyGcReport, FamilyListResponse,
-    FamilySnapshotLease, GcReport, ProfileHint, PublishTemplateRequest,
-    RegisterFamilySnapshotRequest, RegisterSnapshotRequest, RegistrySnapshot,
-    RetireTemplateEpochResponse, TemplateEntry, TemplateResolution, validate_segment,
+    BuildEntry, BuildListResponse, ClearBaseImageResponse, CreateFamilyResponse,
+    DeleteBuildResponse, DeleteProfileResponse, DeleteSnapshotResponse, DeleteTemplateResponse,
+    DropFamilySnapshotResponse, FamilyGcReport, FamilyListResponse, FamilySnapshotLease, GcReport,
+    ProfileHint, PublishTemplateRequest, RegisterBuildRequest, RegisterFamilySnapshotRequest,
+    RegisterSnapshotRequest, RegistrySnapshot, RetireTemplateEpochResponse, TemplateEntry,
+    TemplateResolution, validate_segment,
 };
 use rvisor_sdk::{ClientConfig, Error, RegistryClient};
 
@@ -207,6 +208,36 @@ fn client_side_validation_before_network() {
         client.register_family_snapshot(1, &invalid_unpinned),
         Err(Error::InvalidInput(_))
     ));
+    assert!(matches!(
+        client.resolve_template_epoch_range("py3", 5, 2),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.publish_template(
+            "py3",
+            &PublishTemplateRequest::new("i/".to_owned() + &"11".repeat(32)).with_min_build(""),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.register_build(
+            "v1",
+            &RegisterBuildRequest::new("i/".to_owned() + &"11".repeat(32), 4, 2),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.get_build("../v1"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.set_build_active("bad/ver", false),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.delete_build(""),
+        Err(Error::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -242,6 +273,35 @@ fn json_parsing_roundtrips_all_registry_schemas() {
     )
     .unwrap();
     assert!(ret_t.retired);
+
+    let bld = BuildEntry::from_json_value(
+        &parse_json(
+            r#"{"build_version":"0.2.0","build_index":"i/aa","min_schema_epoch":1,"max_schema_epoch":3,"active":true}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bld.build_version, "0.2.0");
+    assert_eq!(bld.min_schema_epoch, 1);
+    assert_eq!(bld.max_schema_epoch, 3);
+    assert!(bld.active);
+
+    let blist = BuildListResponse::from_json_value(
+        &parse_json(
+            r#"{"builds":[{"build_version":"0.2.0","build_index":"i/aa","min_schema_epoch":1,"max_schema_epoch":3,"active":false}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blist.builds.len(), 1);
+    assert!(!blist.builds[0].active);
+
+    let del_b = DeleteBuildResponse::from_json_value(
+        &parse_json(r#"{"deleted":true,"build_version":"0.2.0"}"#).unwrap(),
+    )
+    .unwrap();
+    assert!(del_b.deleted);
+    assert_eq!(del_b.build_version, "0.2.0");
     assert_eq!(ret_t.schema_epoch, 1);
 
     let snap = RegistrySnapshot::from_json_value(
@@ -388,9 +448,13 @@ fn live_registry_end_to_end_lifecycle() {
     // 1. Health check
     assert_eq!(client.healthz().unwrap(), "ok");
 
-    // Seed real data blobs in the registry's local blob store.
-    let blob_t0 = seed_data_blob(&reg.blob_dir, 0x11);
-    let blob_t1 = seed_data_blob(&reg.blob_dir, 0x22);
+    // Seed real index & data blobs in the registry's local blob store.
+    let blob_t0 = seed_index_blob(&reg.blob_dir, 0x11);
+    let blob_t1 = seed_index_blob(&reg.blob_dir, 0x22);
+    let blob_t2 = seed_index_blob(&reg.blob_dir, 0x2a);
+    let blob_t_pin = seed_index_blob(&reg.blob_dir, 0x2b);
+    let blob_b1 = seed_index_blob(&reg.blob_dir, 0x2c);
+    let blob_b2 = seed_index_blob(&reg.blob_dir, 0x2d);
     let blob_snap = seed_data_blob(&reg.blob_dir, 0x33);
     let blob_base = seed_data_blob(&reg.blob_dir, 0x44);
     let blob_fam_pinned = seed_data_blob(&reg.blob_dir, 0x55);
@@ -398,7 +462,7 @@ fn live_registry_end_to_end_lifecycle() {
     let blob_prof = seed_index_blob(&reg.blob_dir, 0x77);
     let blob_hot = seed_index_blob(&reg.blob_dir, 0x88);
 
-    // 2. Templates: publish -> get -> update epoch -> resolve -> retire epoch -> delete
+    // 2. Templates: publish -> upgrade -> pin -> get -> resolve exact & range -> retire -> delete
     let pub0 = client
         .publish_template(
             "python-base",
@@ -415,7 +479,7 @@ fn live_registry_end_to_end_lifecycle() {
     assert_eq!(pub0.min_build.as_deref(), Some("0.1.0"));
 
     let pub1 = client
-        .publish_template(
+        .upgrade_template(
             "python-base",
             &PublishTemplateRequest::new(&blob_t1)
                 .with_schema_epoch(2)
@@ -429,13 +493,45 @@ fn live_registry_end_to_end_lifecycle() {
     assert_eq!(pub1.pinned_manifests[0].schema_epoch, 1);
     assert_eq!(pub1.pinned_manifests[0].manifest, blob_t0);
 
+    let pub2 = client
+        .upgrade_template(
+            "python-base",
+            &PublishTemplateRequest::new(&blob_t2)
+                .with_schema_epoch(4)
+                .with_shape_class(2)
+                .with_min_build("0.4.0"),
+        )
+        .unwrap();
+    assert_eq!(pub2.current_manifest, blob_t2);
+    assert_eq!(pub2.schema_epoch, 4);
+
+    let pinned = client
+        .pin_template_manifest(
+            "python-base",
+            &PublishTemplateRequest::new(&blob_t_pin)
+                .with_schema_epoch(3)
+                .with_shape_class(2)
+                .with_min_build("0.3.0"),
+        )
+        .unwrap();
+    assert_eq!(pinned.current_manifest, blob_t2);
+    assert_eq!(pinned.schema_epoch, 4);
+    assert_eq!(pinned.pinned_manifests.len(), 3);
+
     let fetched_tmpl = client.get_template("python-base").unwrap();
-    assert_eq!(fetched_tmpl, pub1);
+    assert_eq!(fetched_tmpl, pinned);
 
     let resolved_old = client.resolve_template("python-base", 1).unwrap();
     assert_eq!(resolved_old.manifest, blob_t0);
     assert_eq!(resolved_old.schema_epoch, 1);
     assert_eq!(resolved_old.min_build.as_deref(), Some("0.1.0"));
+
+    let resolved_range = client
+        .resolve_template_epoch_range("python-base", 1, 3)
+        .unwrap();
+    assert_eq!(resolved_range.schema_epoch, 3);
+    assert_eq!(resolved_range.manifest, blob_t_pin);
+    assert_eq!(resolved_range.min_build.as_deref(), Some("0.3.0"));
 
     let retired = client.retire_template_epoch("python-base", 1).unwrap();
     assert!(retired.retired);
@@ -456,6 +552,38 @@ fn live_registry_end_to_end_lifecycle() {
             .unwrap_err()
             .is_not_found()
     );
+
+    // 2b. Warden builds (M8 U6): register -> get -> list -> set_active -> delete
+    let b1 = client
+        .register_build("v1", &RegisterBuildRequest::new(&blob_b1, 1, 2))
+        .unwrap();
+    assert_eq!(b1.build_version, "v1");
+    assert_eq!(b1.build_index, blob_b1);
+    assert_eq!(b1.min_schema_epoch, 1);
+    assert_eq!(b1.max_schema_epoch, 2);
+    assert!(b1.active);
+
+    let b2 = client
+        .register_build(
+            "v2",
+            &RegisterBuildRequest::new(&blob_b2, 2, 4).with_active(false),
+        )
+        .unwrap();
+    assert!(!b2.active);
+    assert_eq!(client.get_build("v2").unwrap(), b2);
+
+    let builds = client.list_builds().unwrap();
+    assert_eq!(builds.builds.len(), 2);
+
+    let b2_active = client.set_build_active("v2", true).unwrap();
+    assert!(b2_active.active);
+
+    let del_b1 = client.delete_build("v1").unwrap();
+    assert!(del_b1.deleted);
+    assert_eq!(del_b1.build_version, "v1");
+    assert!(client.get_build("v1").unwrap_err().is_not_found());
+    let del_b2 = client.delete_build("v2").unwrap();
+    assert!(del_b2.deleted);
 
     // 3. Retained snapshots: register -> get -> delete
     let snap = client

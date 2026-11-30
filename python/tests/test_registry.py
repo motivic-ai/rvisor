@@ -17,8 +17,11 @@ import rvisor
 from rvisor import RegistryClient
 from rvisor.errors import ApiError, NotFoundError, UnsupportedOperationError
 from rvisor.registry import (
+    BuildEntry,
+    BuildListResponse,
     ClearBaseImageResponse,
     CreateFamilyResponse,
+    DeleteBuildResponse,
     DeleteProfileResponse,
     DeleteSnapshotResponse,
     DeleteTemplateResponse,
@@ -83,6 +86,18 @@ class TestRegistryValidationAndTypes(unittest.TestCase):
                 client.register_family_snapshot(1, _blob_key(0x11), pinned=False, ttl_ms=None)
             with self.assertRaises(ValueError):
                 client.publish_template("ok", _blob_key(0x11), schema_epoch=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                client.publish_template("ok", _blob_key(0x11), min_build="")
+            with self.assertRaises(ValueError):
+                client.resolve_template_epoch_range("ok", 5, 2)
+            with self.assertRaises(ValueError):
+                client.register_build("v1", _blob_key(0x11), 4, 2)
+            with self.assertRaises(ValueError):
+                client.register_build("../bad", _blob_key(0x11), 1, 2)
+            with self.assertRaises(ValueError):
+                client.set_build_active("v1", "yes")  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                client.delete_build("bad/ver")
 
     def test_dataclass_from_dict_roundtrips(self) -> None:
         tmpl = TemplateEntry.from_dict(
@@ -109,6 +124,36 @@ class TestRegistryValidationAndTypes(unittest.TestCase):
             RetireTemplateEpochResponse.from_dict(
                 {"retired": True, "name": "py3", "schema_epoch": 1}
             ).retired
+        )
+
+        bld = BuildEntry.from_dict(
+            {
+                "build_version": "v1",
+                "build_index": "i/aa",
+                "min_schema_epoch": 1,
+                "max_schema_epoch": 3,
+                "active": True,
+            }
+        )
+        self.assertEqual(bld.build_version, "v1")
+        self.assertTrue(bld.active)
+        blist = BuildListResponse.from_dict(
+            {
+                "builds": [
+                    {
+                        "build_version": "v1",
+                        "build_index": "i/aa",
+                        "min_schema_epoch": 1,
+                        "max_schema_epoch": 3,
+                        "active": False,
+                    }
+                ]
+            }
+        )
+        self.assertEqual(len(blist.builds), 1)
+        self.assertFalse(blist.builds[0].active)
+        self.assertTrue(
+            DeleteBuildResponse.from_dict({"deleted": True, "build_version": "v1"}).deleted
         )
 
         snap = RegistrySnapshot.from_dict(
@@ -471,8 +516,12 @@ class TestRegistryLiveBinary(unittest.TestCase):
                 path.write_bytes(b"RVIX\x01\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00")
                 return key
 
-            b_t0 = seed_blob(0x11)
-            b_t1 = seed_blob(0x22)
+            b_t0 = seed_index_blob(0x11)
+            b_t1 = seed_index_blob(0x22)
+            b_t2 = seed_index_blob(0x2A)
+            b_t_pin = seed_index_blob(0x2B)
+            b_b1 = seed_index_blob(0x2C)
+            b_b2 = seed_index_blob(0x2D)
             b_snap = seed_blob(0x33)
             b_base = seed_blob(0x44)
             b_fam = seed_blob(0x55)
@@ -481,17 +530,36 @@ class TestRegistryLiveBinary(unittest.TestCase):
             with RegistryClient(f"http://{addr}") as reg:
                 self.assertEqual(reg.healthz(), "ok")
 
-                # Templates
+                # Templates (including M8 U8 upgrade, pin, and epoch range resolution)
                 t0 = reg.publish_template("py-img", b_t0, schema_epoch=1, shape_class=3, min_build="0.1.0")
                 self.assertEqual(t0.current_manifest, b_t0)
-                t1 = reg.publish_template("py-img", b_t1, schema_epoch=2)
+                t1 = reg.upgrade_template("py-img", b_t1, schema_epoch=2, shape_class=3, min_build="0.2.0")
                 self.assertEqual(len(t1.pinned_manifests), 1)
-                self.assertEqual(reg.get_template("py-img"), t1)
+                t2 = reg.upgrade_template("py-img", b_t2, schema_epoch=4, shape_class=3, min_build="0.4.0")
+                self.assertEqual(t2.current_manifest, b_t2)
+                t_pin = reg.pin_template_manifest("py-img", b_t_pin, schema_epoch=3, shape_class=3, min_build="0.3.0")
+                self.assertEqual(reg.get_template("py-img"), t_pin)
                 self.assertEqual(reg.resolve_template("py-img", 1).manifest, b_t0)
+                r_range = reg.resolve_template_epoch_range("py-img", 1, 3)
+                self.assertEqual(r_range.schema_epoch, 3)
+                self.assertEqual(r_range.manifest, b_t_pin)
                 self.assertTrue(reg.retire_template_epoch("py-img", 1).retired)
                 self.assertTrue(reg.delete_template("py-img").deleted)
                 with self.assertRaises(NotFoundError):
                     reg.get_template("py-img")
+
+                # Warden builds (M8 U6)
+                bld1 = reg.register_build("v1", b_b1, 1, 2)
+                self.assertTrue(bld1.active)
+                bld2 = reg.register_build("v2", b_b2, 2, 4, active=False)
+                self.assertFalse(bld2.active)
+                self.assertEqual(reg.get_build("v2"), bld2)
+                self.assertEqual(len(reg.list_builds().builds), 2)
+                self.assertTrue(reg.set_build_active("v2", True).active)
+                self.assertTrue(reg.delete_build("v1").deleted)
+                with self.assertRaises(NotFoundError):
+                    reg.get_build("v1")
+                self.assertTrue(reg.delete_build("v2").deleted)
 
                 # Snapshots
                 snap = reg.register_snapshot("snap-py-1", b_snap, tenant_id=12)

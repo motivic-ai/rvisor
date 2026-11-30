@@ -1,8 +1,10 @@
 """Zero-dependency HTTP/1.1 client for `rvisor-infra-registry`.
 
-Covers templates (`/v1/templates/<name>`), retained snapshots (`/v1/snapshots/<id>`),
-snapshot families (`/v1/families*`), working-set prefetch profiles (`/v1/profiles`),
-and garbage collection (`/v1/gc/run`, `/v1/gc/families/run`).
+Covers templates (`/v1/templates/<name>`, including M8 U8 `/upgrade`, `/pin`, and
+`?min_epoch=&max_epoch=` range resolution), warden builds (`/v1/builds*`, M8 U6),
+retained snapshots (`/v1/snapshots/<id>`), snapshot families (`/v1/families*`),
+working-set prefetch profiles (`/v1/profiles`), and garbage collection
+(`/v1/gc/run`, `/v1/gc/families/run`).
 """
 
 from __future__ import annotations
@@ -228,6 +230,60 @@ class RetireTemplateEpochResponse:
             retired=_req_bool(obj, "retired"),
             name=_req_str(obj, "name"),
             schema_epoch=_req_int(obj, "schema_epoch"),
+        )
+
+
+@dataclass(frozen=True)
+class BuildEntry:
+    """Response for `POST /v1/builds/<version>`, `GET /v1/builds/<version>`, and
+    `POST /v1/builds/<version>/active`."""
+
+    build_version: str
+    build_index: str
+    min_schema_epoch: int
+    max_schema_epoch: int
+    active: bool
+
+    @classmethod
+    def from_dict(cls, data: Any) -> BuildEntry:
+        obj = _expect_dict(data, "BuildEntry")
+        return cls(
+            build_version=_req_str(obj, "build_version"),
+            build_index=_req_str(obj, "build_index"),
+            min_schema_epoch=_req_int(obj, "min_schema_epoch"),
+            max_schema_epoch=_req_int(obj, "max_schema_epoch"),
+            active=_req_bool(obj, "active"),
+        )
+
+
+@dataclass(frozen=True)
+class BuildListResponse:
+    """Response for `GET /v1/builds`."""
+
+    builds: tuple[BuildEntry, ...]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> BuildListResponse:
+        obj = _expect_dict(data, "BuildListResponse")
+        raw = obj.get("builds")
+        if not isinstance(raw, list):
+            raise TransportError("BuildListResponse missing list field 'builds'")
+        return cls(builds=tuple(BuildEntry.from_dict(item) for item in raw))
+
+
+@dataclass(frozen=True)
+class DeleteBuildResponse:
+    """Response for `DELETE /v1/builds/<version>`."""
+
+    deleted: bool
+    build_version: str
+
+    @classmethod
+    def from_dict(cls, data: Any) -> DeleteBuildResponse:
+        obj = _expect_dict(data, "DeleteBuildResponse")
+        return cls(
+            deleted=_req_bool(obj, "deleted"),
+            build_version=_req_str(obj, "build_version"),
         )
 
 
@@ -634,17 +690,14 @@ class RegistryClient:
 
     # -- Templates ----------------------------------------------------------
 
-    def publish_template(
-        self,
-        name: str,
+    @staticmethod
+    def _build_template_payload(
         manifest: str,
         *,
-        schema_epoch: int = 0,
-        shape_class: int | None = None,
-        min_build: str | None = None,
-    ) -> TemplateEntry:
-        """`POST /v1/templates/<name>` — publish or update a template manifest."""
-        name = validate_segment(name, "template_name")
+        schema_epoch: int,
+        shape_class: int | None,
+        min_build: str | None,
+    ) -> dict[str, Any]:
         manifest = _validate_blob_id(manifest, "manifest")
         epoch = _validate_uint(schema_epoch, "schema_epoch", max_value=(1 << 32) - 1)
         payload: dict[str, Any] = {
@@ -656,12 +709,81 @@ class RegistryClient:
                 shape_class, "shape_class", max_value=(1 << 32) - 1
             )
         if min_build is not None:
-            if not isinstance(min_build, str):
-                raise ValueError("min_build must be a str")
-            payload["min_build"] = min_build
+            payload["min_build"] = _validate_non_empty_no_ctrl(min_build, "min_build")
+        return payload
+
+    def publish_template(
+        self,
+        name: str,
+        manifest: str,
+        *,
+        schema_epoch: int = 0,
+        shape_class: int | None = None,
+        min_build: str | None = None,
+    ) -> TemplateEntry:
+        """`POST /v1/templates/<name>` — publish or update a template manifest."""
+        name = validate_segment(name, "template_name")
+        payload = self._build_template_payload(
+            manifest,
+            schema_epoch=schema_epoch,
+            shape_class=shape_class,
+            min_build=min_build,
+        )
         resp = self._request(
             "POST",
             f"/v1/templates/{name}",
+            json_body=payload,
+            idempotent=False,
+        )
+        return TemplateEntry.from_dict(self._parse_json(resp))
+
+    def upgrade_template(
+        self,
+        name: str,
+        manifest: str,
+        *,
+        schema_epoch: int,
+        shape_class: int | None = None,
+        min_build: str | None = None,
+    ) -> TemplateEntry:
+        """`POST /v1/templates/<name>/upgrade` — advance a template to a newer schema epoch,
+        pinning the previous current manifest automatically."""
+        name = validate_segment(name, "template_name")
+        payload = self._build_template_payload(
+            manifest,
+            schema_epoch=schema_epoch,
+            shape_class=shape_class,
+            min_build=min_build,
+        )
+        resp = self._request(
+            "POST",
+            f"/v1/templates/{name}/upgrade",
+            json_body=payload,
+            idempotent=False,
+        )
+        return TemplateEntry.from_dict(self._parse_json(resp))
+
+    def pin_template_manifest(
+        self,
+        name: str,
+        manifest: str,
+        *,
+        schema_epoch: int,
+        shape_class: int | None = None,
+        min_build: str | None = None,
+    ) -> TemplateEntry:
+        """`POST /v1/templates/<name>/pin` — pin an additional schema-epoch manifest on a
+        template without changing `current_manifest`."""
+        name = validate_segment(name, "template_name")
+        payload = self._build_template_payload(
+            manifest,
+            schema_epoch=schema_epoch,
+            shape_class=shape_class,
+            min_build=min_build,
+        )
+        resp = self._request(
+            "POST",
+            f"/v1/templates/{name}/pin",
             json_body=payload,
             idempotent=False,
         )
@@ -680,6 +802,25 @@ class RegistryClient:
         resp = self._request("GET", f"/v1/templates/{name}?epoch={epoch_val}")
         return TemplateResolution.from_dict(self._parse_json(resp))
 
+    def resolve_template_epoch_range(
+        self,
+        name: str,
+        min_epoch: int,
+        max_epoch: int,
+    ) -> TemplateResolution:
+        """`GET /v1/templates/<name>?min_epoch=<u32>&max_epoch=<u32>` — resolve the highest-epoch
+        template manifest compatible with `[min_epoch, max_epoch]`."""
+        name = validate_segment(name, "template_name")
+        min_val = _validate_uint(min_epoch, "min_epoch", max_value=(1 << 32) - 1)
+        max_val = _validate_uint(max_epoch, "max_epoch", max_value=(1 << 32) - 1)
+        if min_val > max_val:
+            raise ValueError(f"min_epoch ({min_val}) must be <= max_epoch ({max_val})")
+        resp = self._request(
+            "GET",
+            f"/v1/templates/{name}?min_epoch={min_val}&max_epoch={max_val}",
+        )
+        return TemplateResolution.from_dict(self._parse_json(resp))
+
     def delete_template(self, name: str) -> DeleteTemplateResponse:
         """`DELETE /v1/templates/<name>` — delete a template and all its pinned epochs."""
         name = validate_segment(name, "template_name")
@@ -692,6 +833,72 @@ class RegistryClient:
         epoch_val = _validate_uint(epoch, "epoch", max_value=(1 << 32) - 1)
         resp = self._request("DELETE", f"/v1/templates/{name}?epoch={epoch_val}")
         return RetireTemplateEpochResponse.from_dict(self._parse_json(resp))
+
+    # -- Warden Builds (M8 U6) ----------------------------------------------
+
+    def list_builds(self) -> BuildListResponse:
+        """`GET /v1/builds` — list all registered warden builds."""
+        resp = self._request("GET", "/v1/builds")
+        return BuildListResponse.from_dict(self._parse_json(resp))
+
+    def register_build(
+        self,
+        version: str,
+        build_index: str,
+        min_schema_epoch: int,
+        max_schema_epoch: int,
+        *,
+        active: bool = True,
+    ) -> BuildEntry:
+        """`POST /v1/builds/<version>` — register or update a warden build entry."""
+        ver = validate_segment(version, "build_version")
+        idx = _validate_blob_id(build_index, "build_index")
+        min_ep = _validate_uint(min_schema_epoch, "min_schema_epoch", max_value=(1 << 32) - 1)
+        max_ep = _validate_uint(max_schema_epoch, "max_schema_epoch", max_value=(1 << 32) - 1)
+        if min_ep > max_ep:
+            raise ValueError(
+                f"min_schema_epoch ({min_ep}) must be <= max_schema_epoch ({max_ep})"
+            )
+        if not isinstance(active, bool):
+            raise ValueError("active must be a bool")
+        payload = {
+            "build_index": idx,
+            "min_schema_epoch": min_ep,
+            "max_schema_epoch": max_ep,
+            "active": active,
+        }
+        resp = self._request(
+            "POST",
+            f"/v1/builds/{ver}",
+            json_body=payload,
+            idempotent=False,
+        )
+        return BuildEntry.from_dict(self._parse_json(resp))
+
+    def get_build(self, version: str) -> BuildEntry:
+        """`GET /v1/builds/<version>` — fetch a registered warden build entry."""
+        ver = validate_segment(version, "build_version")
+        resp = self._request("GET", f"/v1/builds/{ver}")
+        return BuildEntry.from_dict(self._parse_json(resp))
+
+    def set_build_active(self, version: str, active: bool) -> BuildEntry:
+        """`POST /v1/builds/<version>/active` — toggle whether a build is active for GC pinning."""
+        ver = validate_segment(version, "build_version")
+        if not isinstance(active, bool):
+            raise ValueError("active must be a bool")
+        resp = self._request(
+            "POST",
+            f"/v1/builds/{ver}/active",
+            json_body={"active": active},
+            idempotent=False,
+        )
+        return BuildEntry.from_dict(self._parse_json(resp))
+
+    def delete_build(self, version: str) -> DeleteBuildResponse:
+        """`DELETE /v1/builds/<version>` — delete a warden build entry."""
+        ver = validate_segment(version, "build_version")
+        resp = self._request("DELETE", f"/v1/builds/{ver}")
+        return DeleteBuildResponse.from_dict(self._parse_json(resp))
 
     # -- Retained Snapshots -------------------------------------------------
 
