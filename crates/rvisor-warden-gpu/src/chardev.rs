@@ -336,7 +336,7 @@ impl<B: BrokerTransport + 'static> NvidiaDeviceFile<B> {
     }
 
     /// Marks this device file as handed over to a standby warden so that
-    /// dropping any remaining [`FdLease`] skips `proxy.close_fd`.
+    /// dropping any remaining `FdLease` skips `proxy.close_fd`.
     pub fn mark_handed_over(&self) {
         self.handed_over.store(true, Ordering::Release);
     }
