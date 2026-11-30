@@ -716,7 +716,25 @@ pub struct S3Config {
     pub connect_timeout: Duration,
     /// Socket read/write timeout.
     pub io_timeout: Duration,
+    /// Extra attempts after the first for a request that failed transiently (a reset or
+    /// dropped connection, HTTP `408`/`429`/`500`/`502`/`503`/`504`, or a `200` carrying a
+    /// transient S3 `<Error>`). `0` disables retries. Default [`DEFAULT_S3_MAX_RETRIES`].
+    pub max_retries: u32,
+    /// Backoff before retry `n` (counted from 0) is drawn uniformly from
+    /// `[0, min(retry_base_delay * 2^n, retry_max_delay)]` (full jitter). Zero, with no
+    /// `Retry-After` from the server, retries at once. Default [`DEFAULT_S3_RETRY_BASE_DELAY`].
+    pub retry_base_delay: Duration,
+    /// Upper bound on any single backoff, including one asked for by `Retry-After`.
+    /// Default [`DEFAULT_S3_RETRY_MAX_DELAY`].
+    pub retry_max_delay: Duration,
 }
+
+/// Default [`S3Config::max_retries`]: up to six attempts per S3 request.
+pub const DEFAULT_S3_MAX_RETRIES: u32 = 5;
+/// Default [`S3Config::retry_base_delay`].
+pub const DEFAULT_S3_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+/// Default [`S3Config::retry_max_delay`].
+pub const DEFAULT_S3_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 
 impl fmt::Debug for S3Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -735,6 +753,9 @@ impl fmt::Debug for S3Config {
             .field("versioned", &self.versioned)
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("retry_max_delay", &self.retry_max_delay)
             .finish()
     }
 }
@@ -760,7 +781,28 @@ impl S3Config {
             versioned: true,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            max_retries: DEFAULT_S3_MAX_RETRIES,
+            retry_base_delay: DEFAULT_S3_RETRY_BASE_DELAY,
+            retry_max_delay: DEFAULT_S3_RETRY_MAX_DELAY,
         }
+    }
+
+    /// Set [`S3Config::max_retries`] (`0` disables retries).
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Set [`S3Config::retry_base_delay`].
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// Set [`S3Config::retry_max_delay`].
+    pub fn with_retry_max_delay(mut self, delay: Duration) -> Self {
+        self.retry_max_delay = delay;
+        self
     }
 
     /// AWS S3 in `region` at the regional endpoint `https://s3.<region>.amazonaws.com`,
@@ -913,9 +955,14 @@ impl S3Api {
 }
 
 /// Lock-free per-[`S3Api`] count of requests sent, shareable across [`S3Store`]s.
+///
+/// Every attempt that goes to the transport counts, retries included, so the per-API counts
+/// are what went on the wire (and what S3 bills); [`S3RequestCounts::retries`] says how many
+/// of them were retries.
 #[derive(Debug, Default)]
 pub struct S3RequestCounter {
     counts: [AtomicU64; S3Api::ALL.len()],
+    retries: AtomicU64,
 }
 
 impl S3RequestCounter {
@@ -923,32 +970,48 @@ impl S3RequestCounter {
         self.counts[api as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_retry(&self) {
+        self.retries.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Current counts.
     pub fn snapshot(&self) -> S3RequestCounts {
-        S3RequestCounts(self.counts.each_ref().map(|c| c.load(Ordering::Relaxed)))
+        S3RequestCounts {
+            counts: self.counts.each_ref().map(|c| c.load(Ordering::Relaxed)),
+            retries: self.retries.load(Ordering::Relaxed),
+        }
     }
 }
 
 /// Point-in-time copy of an [`S3RequestCounter`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub struct S3RequestCounts([u64; S3Api::ALL.len()]);
+pub struct S3RequestCounts {
+    counts: [u64; S3Api::ALL.len()],
+    retries: u64,
+}
 
 impl S3RequestCounts {
-    /// Requests sent for `api`.
+    /// Requests sent for `api`, retries included.
     pub fn get(&self, api: S3Api) -> u64 {
-        self.0[api as usize]
+        self.counts[api as usize]
     }
 
-    /// Requests sent across every API.
+    /// Requests sent across every API, retries included.
     pub fn total(&self) -> u64 {
-        self.0.iter().sum()
+        self.counts.iter().sum()
+    }
+
+    /// How many of the requests sent were retries of a transiently failed attempt.
+    pub fn retries(&self) -> u64 {
+        self.retries
     }
 
     /// Requests sent since the `earlier` snapshot.
     pub fn since(&self, earlier: &S3RequestCounts) -> S3RequestCounts {
-        S3RequestCounts(std::array::from_fn(|i| {
-            self.0[i].saturating_sub(earlier.0[i])
-        }))
+        S3RequestCounts {
+            counts: std::array::from_fn(|i| self.counts[i].saturating_sub(earlier.counts[i])),
+            retries: self.retries.saturating_sub(earlier.retries),
+        }
     }
 }
 
@@ -956,7 +1019,10 @@ impl std::ops::Add for S3RequestCounts {
     type Output = S3RequestCounts;
 
     fn add(self, other: S3RequestCounts) -> S3RequestCounts {
-        S3RequestCounts(std::array::from_fn(|i| self.0[i] + other.0[i]))
+        S3RequestCounts {
+            counts: std::array::from_fn(|i| self.counts[i] + other.counts[i]),
+            retries: self.retries + other.retries,
+        }
     }
 }
 
@@ -1733,6 +1799,7 @@ impl S3Store {
         Ok(out)
     }
 
+    /// Sign and send one S3 request, retrying transient failures (see [`S3Config::max_retries`]).
     fn send_signed(
         &self,
         api: S3Api,
@@ -1741,20 +1808,105 @@ impl S3Store {
         extra_headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<HttpResponse, BlobError> {
-        self.requests.record(api);
+        self.send_signed_attempts(api, key, query, extra_headers, body)
+            .0
+    }
+
+    /// [`Self::send_signed`], also returning how many attempts went to the transport.
+    ///
+    /// # What is retried
+    ///
+    /// - Transport errors that mean the connection died under the request
+    ///   ([`is_transient_io`]): reset, aborted, broken pipe, unexpected EOF, not connected,
+    ///   interrupted. Not `ConnectionRefused` (nothing listening: fail fast), and not
+    ///   `TimedOut`/`WouldBlock` (the I/O timeout already spent its whole budget once).
+    /// - HTTP `408`, `429`, `500`, `502`, `503`, `504`.
+    /// - HTTP `200` to `CopyObject` or `DeleteObjects` whose root element is an `<Error>` with
+    ///   a transient `<Code>` ([`TRANSIENT_S3_ERROR_CODES`]): S3 sends the status line of
+    ///   a long copy before it knows the outcome, so `InternalError` can arrive under `200`.
+    ///
+    /// Every other status (`400`, `403`, `404`, `409`, `412`, `416`, ...) and every other error
+    /// is returned at once. Once attempts run out the last response or error is returned
+    /// unchanged, so callers map it exactly as they would a single attempt.
+    ///
+    /// Each attempt is signed afresh (new `x-amz-date`), so a long backoff can never send an
+    /// expired signature.
+    ///
+    /// # Why every caller may be retried
+    ///
+    /// A retry is only dangerous where an attempt that S3 *did* apply (its response was lost)
+    /// followed by a second application gives a different end state or a different answer.
+    /// Audit of every caller:
+    ///
+    /// - `GetObject` (`get`, `get_range`, `get_leaf_manifest`), `HeadObject`, `ListObjectsV2`,
+    ///   `ListObjectVersions` (`list*`, `purge_prefix`), `GetBucketLifecycle`: read-only.
+    /// - `PutObject` (`put`, `put_leaf_manifest`): keys are content addresses, so a repeat
+    ///   writes identical bytes. On a versioned bucket it leaves one extra noncurrent version
+    ///   with the same bytes, exactly as a dedupe re-put of the same blob already does; the
+    ///   returned `version_id` is the current one.
+    /// - `CopyObject`: overwrites the content-addressed destination with the same source; same
+    ///   extra-version note as `PutObject`. A source deleted between attempts yields
+    ///   `NoSuchKey`, which is not retried.
+    /// - `DeleteObject` without `versionId`: deleting an absent key is `204`; on a versioned
+    ///   bucket a repeat adds a second delete marker, which changes nothing readable.
+    /// - `DeleteObject?versionId=`: removes only that version, so a repeat can never remove
+    ///   anything else. The *answer* can change (the version is already gone on the repeat);
+    ///   [`BlobStore::delete`] resolves that using the attempt count returned here.
+    /// - `DeleteObjects`: per-version deletes are idempotent and absent keys are reported as
+    ///   deleted; key-only entries on a versioned bucket may gain a second delete marker.
+    /// - `CreateBucket`: a repeat answers `409 BucketAlreadyOwnedByYou` (or `200` in
+    ///   `us-east-1`), both already treated as success. `PutBucketVersioning` and
+    ///   `PutBucketLifecycle` replace a whole configuration with the same document.
+    fn send_signed_attempts(
+        &self,
+        api: S3Api,
+        key: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        mut body: Vec<u8>,
+    ) -> (Result<HttpResponse, BlobError>, u32) {
         let creds = self.config.credentials();
-        let req = self.endpoint.build_signed_request(
-            &self.config.bucket,
-            self.config.path_style,
-            key,
-            api.method(),
-            query,
-            extra_headers,
-            body,
-            &self.config.region,
-            &creds,
-        );
-        self.transport.send(req)
+        let max_retries = self.config.max_retries;
+        let mut attempt: u32 = 0;
+        loop {
+            let last = attempt >= max_retries;
+            // The transport consumes the request, so keep a copy only while a retry may follow
+            // (cloning an empty body does not allocate).
+            let attempt_body = if last {
+                std::mem::take(&mut body)
+            } else {
+                body.clone()
+            };
+            let req = self.endpoint.build_signed_request(
+                &self.config.bucket,
+                self.config.path_style,
+                key,
+                api.method(),
+                query,
+                extra_headers,
+                attempt_body,
+                &self.config.region,
+                &creds,
+            );
+            self.requests.record(api);
+            if attempt > 0 {
+                self.requests.record_retry();
+            }
+            let result = self.transport.send(req);
+            if last {
+                return (result, attempt + 1);
+            }
+            let server_delay = match &result {
+                Ok(resp) if is_transient_response(api, resp) => retry_after(resp),
+                Err(BlobError::Io(e)) if is_transient_io(e.kind()) => None,
+                _ => return (result, attempt + 1),
+            };
+            let delay = retry_delay(&self.config, attempt, server_delay);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            attempt += 1;
+        }
     }
 
     fn extract_version_id(&self, resp: &HttpResponse) -> Option<String> {
@@ -1916,7 +2068,16 @@ impl BlobStore for S3Store {
                 // Versioned bucket GC serialisation point: DELETE ?versionId=<v> removes ONLY
                 // that exact version; a concurrent rewrite creating a newer version stays intact.
                 let query = vec![("versionId".into(), expected.to_owned())];
-                let resp = self.send_signed(S3Api::DeleteObject, &key, &query, &[], Vec::new())?;
+                let (resp, attempts) =
+                    self.send_signed_attempts(S3Api::DeleteObject, &key, &query, &[], Vec::new());
+                let resp = resp?;
+                // After a retry, an earlier attempt may have deleted the version and lost its
+                // response, so "the version is not there" no longer means it never was. If the
+                // object is now gone entirely, report the delete as ours (what the lost response
+                // would have said). If another version is current, VersionMismatch still holds:
+                // it is the answer that preserves data either way. The retried request names
+                // one exact version, so it can never remove anything else.
+                let absent = if attempts > 1 { Ok(true) } else { Ok(false) };
                 match resp.status {
                     200 | 204 => {
                         // Real S3 / RustFS returns 204 with `x-amz-version-id` when the target
@@ -1929,7 +2090,7 @@ impl BlobStore for S3Store {
                                     expected: expected.to_owned(),
                                     actual: current.version_id,
                                 }),
-                                None => Ok(false),
+                                None => absent,
                             };
                         }
                         Ok(true)
@@ -1940,7 +2101,7 @@ impl BlobStore for S3Store {
                             expected: expected.to_owned(),
                             actual: current.version_id,
                         }),
-                        None => Ok(false),
+                        None => absent,
                     },
                     _ => Err(http_status_err(&resp)),
                 }
@@ -2103,6 +2264,107 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
         .as_millis();
     u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+// ---------------------------------------------------------------------------
+// Transient-failure classification and backoff for `S3Store::send_signed_attempts`
+// ---------------------------------------------------------------------------
+
+/// S3 error codes that mean "try again" rather than "this request is wrong".
+pub(crate) const TRANSIENT_S3_ERROR_CODES: [&str; 4] = [
+    "InternalError",
+    "SlowDown",
+    "ServiceUnavailable",
+    "RequestTimeout",
+];
+
+/// The connection died under the request; a fresh connection may well succeed.
+pub(crate) fn is_transient_io(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::Interrupted
+    )
+}
+
+fn is_transient_response(api: S3Api, resp: &HttpResponse) -> bool {
+    match resp.status {
+        408 | 429 | 500 | 502 | 503 | 504 => true,
+        200 if matches!(api, S3Api::CopyObject | S3Api::DeleteObjects) => {
+            root_error_code(&resp.body)
+                .is_some_and(|c| TRANSIENT_S3_ERROR_CODES.contains(&c.as_str()))
+        }
+        _ => false,
+    }
+}
+
+/// The `<Code>` of an XML document whose root element is `<Error>`, if it is one. A
+/// `<DeleteResult>` listing per-key `<Error>`s is not a whole-request error.
+fn root_error_code(body: &[u8]) -> Option<String> {
+    let mut rest = std::str::from_utf8(body).ok()?;
+    rest = rest.trim_start_matches('\u{feff}');
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("<?") || rest.starts_with("<!--") {
+            let close = if rest.starts_with("<?") { "?>" } else { "-->" };
+            rest = &rest[rest.find(close)? + close.len()..];
+        } else {
+            break;
+        }
+    }
+    let after = rest.strip_prefix("<Error")?;
+    if !after.starts_with(['>', ' ', '\t', '\r', '\n']) {
+        return None;
+    }
+    parse_xml_tag(after, "Code").map(|c| c.trim().to_owned())
+}
+
+/// Whole seconds from a `Retry-After` header (the HTTP-date form is ignored).
+fn retry_after(resp: &HttpResponse) -> Option<Duration> {
+    resp.header("retry-after")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Backoff before the retry that follows failed attempt `attempt` (0-based): the server's
+/// `Retry-After` if it gave one, else full jitter over `[0, min(base * 2^attempt, max)]`.
+/// Both are clamped to `retry_max_delay`.
+fn retry_delay(cfg: &S3Config, attempt: u32, server_delay: Option<Duration>) -> Duration {
+    if let Some(d) = server_delay {
+        return d.min(cfg.retry_max_delay);
+    }
+    if cfg.retry_base_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let cap = cfg
+        .retry_base_delay
+        .saturating_mul(2u32.saturating_pow(attempt))
+        .min(cfg.retry_max_delay);
+    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
+    if cap_ns == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_nanos(jitter_u64() % cap_ns.saturating_add(1))
+}
+
+/// Cheap per-call pseudo-random value (splitmix64 over a process-wide sequence mixed with the
+/// clock), so threads that failed together do not retry in lockstep. Not cryptographic.
+fn jitter_u64() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos()) ^ d.as_secs().rotate_left(32))
+        .unwrap_or(0);
+    let mut z = clock ^ SEQ.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Keeps only the reason phrase and the S3 `<Code>`: the rest of an S3 error body can carry the
