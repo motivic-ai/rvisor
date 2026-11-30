@@ -29,7 +29,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FsContext, WaitQueue};
@@ -43,7 +44,7 @@ use rvisor_kernel_task::TaskTables;
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
 use super::guest_file::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, MAX_CONNS};
-use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, SeekTarget};
+use super::proto::{DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MAX_NAME_LEN, SeekTarget};
 
 /// Fixed `RVDT` v1 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
@@ -53,8 +54,16 @@ const DATA_PROTO_VERSION: u16 = 1;
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum queued unread reply bytes per connection before `write(2)` returns `EAGAIN`.
 const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum tracked `(object_id -> kind)` or `(reader_name -> u64)` entries per sandbox file.
+/// Maximum tracked `(object_id -> spec)` or `(reader_name -> u64)` entries per sandbox file.
 const MAX_TRACKED_ENTRIES: usize = 65_536;
+/// Bounded retry window when reconnecting to a restarting `WorkerDataDaemon`.
+const RECONNECT_RETRY_BUDGET: Duration = Duration::from_millis(250);
+/// Sleep step between transient reconnect attempts during a daemon restart window.
+const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+/// Per-attempt connect/handshake timeout during reconnect so a hung socket never wedges guest I/O.
+const RECONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default per-RPC timeout restored after a successful reconnect.
+const STEADY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 // `RVDT` v1 header flags.
 const FLAG_RESPONSE: u16 = 0x0001;
@@ -104,10 +113,42 @@ const DETACHED: PollEvents = PollEvents(
 const FAILED: PollEvents =
     PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 enum LocalObjectKind {
     Ring,
     Queue,
+}
+
+/// Tracked object specification retained per sandbox so open `/run/rvisor/data` handles can
+/// seamlessly re-register Ring/Queue objects after a `WorkerDataDaemon` restart or upgrade while
+/// preserving guest-visible `object_id` values.
+#[derive(Clone, Debug)]
+struct TrackedObjectSpec {
+    kind: LocalObjectKind,
+    canonical_key: String,
+    capacity: u32,
+    default_visibility_ms: u64,
+}
+
+struct ObjectRegistry {
+    next_guest_id: u64,
+    by_guest_id: HashMap<u64, TrackedObjectSpec>,
+    by_key: HashMap<(LocalObjectKind, String), u64>,
+}
+
+impl ObjectRegistry {
+    fn new() -> Self {
+        Self {
+            next_guest_id: 1,
+            by_guest_id: HashMap::new(),
+            by_key: HashMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_guest_id.clear();
+        self.by_key.clear();
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -136,6 +177,14 @@ enum TxPhase {
 
 struct RelayConnState {
     client: Option<WardenDataClient>,
+    /// True while this open FD holds a reserved connection slot in `RelayShared::reserved_conns`
+    /// (from `on_open` until `detach_for_clone_with_thread` or `remove`).
+    slot_reserved: bool,
+    /// True after a dead `WardenDataClient` was torn down due to daemon disconnect/restart and
+    /// this open FD should transparently reconnect on the next guest request.
+    needs_reconnect: bool,
+    /// Per-connection mapping from guest-visible `object_id` -> current daemon `object_id`.
+    client_object_ids: HashMap<u64, u64>,
     tx: TxPhase,
     rx: Vec<u8>,
     rx_start: usize,
@@ -149,6 +198,9 @@ impl RelayConnState {
     fn new(client: WardenDataClient) -> Self {
         Self {
             client: Some(client),
+            slot_reserved: true,
+            needs_reconnect: false,
+            client_object_ids: HashMap::new(),
             tx: TxPhase::Header {
                 buf: [0u8; FRAME_HEADER_LEN],
                 len: 0,
@@ -160,6 +212,164 @@ impl RelayConnState {
             rx_err: None,
             detached: false,
         }
+    }
+
+    /// Immediately close and drop a dead `WardenDataClient` (releasing its `RingPair` FDs and
+    /// shared-memory mappings) and mark this connection as needing transparent reconnect.
+    ///
+    /// Note: `shared.reserved_conns` is intentionally NOT decremented here because the open guest
+    /// FD retains its `MAX_CONNS` slot until it is detached or closed.
+    fn teardown_dead_client(&mut self, shared: &RelayShared) {
+        if let Some(mut client) = self.client.take() {
+            client.close();
+            shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.client_object_ids.clear();
+        if !self.detached {
+            self.needs_reconnect = true;
+        }
+    }
+
+    /// Ensure this connection holds a live `WardenDataClient`.
+    ///
+    /// If the current client's `RingPair` is already observed closed BEFORE sending a request, or
+    /// if a previous request tore down a dead client (`needs_reconnect == true`), this drops the
+    /// stale `RingPair`, reconnects to `shared.relay_sock` with a short bounded retry, and
+    /// re-registers all tracked Ring/Queue objects on the new client while preserving guest-visible
+    /// `object_id` values.
+    fn ensure_connected(&mut self, shared: &RelayShared) -> Result<(), WardenDataError> {
+        if self.detached || !self.slot_reserved {
+            return Err(WardenDataError::Closed);
+        }
+        if self
+            .client
+            .as_ref()
+            .is_some_and(WardenDataClient::is_closed)
+        {
+            self.teardown_dead_client(shared);
+        }
+        if self.client.is_some() {
+            return Ok(());
+        }
+
+        let deadline = Instant::now() + RECONNECT_RETRY_BUDGET;
+        loop {
+            let last_err = match WardenDataClient::connect_unix_with_config(
+                &shared.relay_sock,
+                shared.sandbox_id,
+                DEFAULT_WARDEN_SPIN_ITERS,
+                Some(RECONNECT_CONNECT_TIMEOUT),
+            ) {
+                Ok(mut client) => {
+                    let tracked = shared.snapshot_objects();
+                    let mut mapped = HashMap::with_capacity(tracked.len());
+                    let mut rereg_err = None;
+                    for (guest_id, spec) in tracked {
+                        let res = match spec.kind {
+                            LocalObjectKind::Ring => client
+                                .ring_create_or_open(&spec.canonical_key, spec.capacity)
+                                .map(|info| info.ring_id),
+                            LocalObjectKind::Queue => client
+                                .queue_create_or_open(
+                                    &spec.canonical_key,
+                                    spec.capacity,
+                                    Duration::from_millis(spec.default_visibility_ms),
+                                )
+                                .map(|info| info.queue_id),
+                        };
+                        match res {
+                            Ok(daemon_id) => {
+                                mapped.insert(guest_id, daemon_id);
+                            }
+                            Err(err) => {
+                                rereg_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(err) = rereg_err {
+                        client.close();
+                        if !err.is_transport_error() || Instant::now() >= deadline {
+                            return Err(err);
+                        }
+                        err
+                    } else {
+                        let mut admitted = false;
+                        let mut cur = shared.active_conns.load(Ordering::Acquire);
+                        while cur < MAX_CONNS {
+                            match shared.active_conns.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    admitted = true;
+                                    break;
+                                }
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                        if !admitted {
+                            client.close();
+                            return Err(WardenDataError::RemoteInternal(
+                                "sandbox MAX_CONNS limit reached".into(),
+                            ));
+                        }
+                        client.set_timeout(Some(STEADY_RPC_TIMEOUT));
+                        self.client = Some(client);
+                        self.client_object_ids = mapped;
+                        self.needs_reconnect = false;
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    if !err.is_transport_error() || Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    err
+                }
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err);
+            }
+            thread::sleep(remaining.min(RECONNECT_RETRY_INTERVAL));
+        }
+    }
+
+    /// Ensure connected and resolve `guest_object_id` to its current daemon `object_id`, lazily
+    /// opening it on this connection's client if another FD on the same sandbox opened it first.
+    fn resolve_daemon_object_id(
+        &mut self,
+        shared: &RelayShared,
+        guest_id: u64,
+        spec: &TrackedObjectSpec,
+    ) -> Result<u64, WardenDataError> {
+        self.ensure_connected(shared)?;
+        if let Some(&daemon_id) = self.client_object_ids.get(&guest_id) {
+            return Ok(daemon_id);
+        }
+        let client = self.client.as_mut().ok_or(WardenDataError::Closed)?;
+        let daemon_id = match spec.kind {
+            LocalObjectKind::Ring => {
+                client
+                    .ring_create_or_open(&spec.canonical_key, spec.capacity)?
+                    .ring_id
+            }
+            LocalObjectKind::Queue => {
+                client
+                    .queue_create_or_open(
+                        &spec.canonical_key,
+                        spec.capacity,
+                        Duration::from_millis(spec.default_visibility_ms),
+                    )?
+                    .queue_id
+            }
+        };
+        self.client_object_ids.insert(guest_id, daemon_id);
+        Ok(daemon_id)
     }
 
     #[inline]
@@ -182,7 +392,9 @@ impl RelayConnState {
         }
         if matches!(self.tx, TxPhase::Poisoned) {
             ev |= PollEvents::ERR | PollEvents::HUP;
-        } else if self.client.is_some() && self.rx_pending() < MAX_RX_QUEUE_BYTES {
+        } else if (self.client.is_some() || self.needs_reconnect)
+            && self.rx_pending() < MAX_RX_QUEUE_BYTES
+        {
             ev |= PollEvents::OUT;
         }
         ev
@@ -291,7 +503,7 @@ impl RelayConn {
         let mut notify_events = PollEvents::EMPTY;
         let res = {
             let mut st = self.state();
-            if st.client.is_none() || matches!(st.tx, TxPhase::Poisoned) {
+            if st.detached || matches!(st.tx, TxPhase::Poisoned) {
                 return Err(Errno::EPIPE);
             }
             let mut consumed = 0usize;
@@ -523,13 +735,18 @@ const fn is_supported_relay_opcode(op: u16) -> bool {
 struct RelayShared {
     tasks: Arc<TaskTables>,
     epoll: Arc<EpollRegistry>,
+    relay_sock: PathBuf,
     sandbox_id: u64,
     namespace: Option<String>,
     conns: RwLock<HashMap<u64, Arc<RelayConn>>>,
+    /// Number of open FDs currently holding a live `WardenDataClient` (`st.client.is_some()`).
     active_conns: AtomicUsize,
+    /// Number of non-detached open FDs (live OR awaiting reconnect), bounded by `MAX_CONNS`.
+    reserved_conns: AtomicUsize,
     next_conn_id: AtomicU64,
-    /// Sandbox-wide authorized `(object_id -> LocalObjectKind)` opened via `CreateOrOpenObject`.
-    opened_objects: RwLock<HashMap<u64, LocalObjectKind>>,
+    /// Sandbox-wide authorized `(guest_object_id -> TrackedObjectSpec)` opened via
+    /// `CreateOrOpenObject`, enabling transparent re-registration after daemon restart/upgrade.
+    objects: RwLock<ObjectRegistry>,
     /// Deterministic string -> `u64` mapping for `reader_id` and `consumer_id` strings.
     actor_ids: RwLock<HashMap<String, u64>>,
     next_actor_id: AtomicU64,
@@ -551,17 +768,24 @@ impl RelayShared {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         if let Some(conn) = conn {
-            let had_client = {
+            let (had_client, had_slot) = {
                 let mut st = conn.state();
-                if let Some(mut client) = st.client.take() {
+                st.needs_reconnect = false;
+                st.client_object_ids.clear();
+                let had_slot = std::mem::replace(&mut st.slot_reserved, false);
+                let had_client = if let Some(mut client) = st.client.take() {
                     client.close();
                     true
                 } else {
                     false
-                }
+                };
+                (had_client, had_slot)
             };
             if had_client {
                 self.active_conns.fetch_sub(1, Ordering::AcqRel);
+            }
+            if had_slot {
+                self.reserved_conns.fetch_sub(1, Ordering::AcqRel);
             }
             self.tasks.wait_table().destroy_queue(conn.queue, thread);
         }
@@ -578,41 +802,73 @@ impl RelayShared {
         }
     }
 
-    /// Record an opened object and return `true` if this sandbox hadn't seen `object_id` yet.
-    fn record_object(&self, object_id: u64, kind: LocalObjectKind) -> Result<bool, &'static str> {
-        let mut map = self
-            .opened_objects
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(&existing) = map.get(&object_id) {
-            if existing != kind {
-                return Err("object kind mismatch");
-            }
-            return Ok(false);
+    /// Record an opened object spec and return `(guest_object_id, created)` where `created` is
+    /// `true` iff this sandbox had not yet opened `(kind, canonical_key)`.
+    ///
+    /// Prefers `initial_daemon_id` as the guest-visible `object_id` when unused (preserving
+    /// daemon-wide distinct IDs across sandboxes), and allocates a non-colliding fallback ID if
+    /// a post-restart daemon reuses an ID already assigned to another tracked object.
+    fn record_object(
+        &self,
+        initial_daemon_id: u64,
+        spec: TrackedObjectSpec,
+    ) -> Result<(u64, bool), &'static str> {
+        let mut reg = self.objects.write().unwrap_or_else(|e| e.into_inner());
+        let key = (spec.kind, spec.canonical_key.clone());
+        if let Some(&existing_id) = reg.by_key.get(&key) {
+            return Ok((existing_id, false));
         }
-        if map.len() >= MAX_TRACKED_ENTRIES {
+        if reg.by_guest_id.len() >= MAX_TRACKED_ENTRIES {
             return Err("sandbox tracked object limit reached");
         }
-        map.insert(object_id, kind);
-        Ok(true)
+        let guest_id =
+            if initial_daemon_id != 0 && !reg.by_guest_id.contains_key(&initial_daemon_id) {
+                reg.next_guest_id = reg.next_guest_id.max(initial_daemon_id.saturating_add(1));
+                initial_daemon_id
+            } else {
+                while reg.by_guest_id.contains_key(&reg.next_guest_id) {
+                    reg.next_guest_id = reg.next_guest_id.saturating_add(1);
+                }
+                let id = reg.next_guest_id;
+                reg.next_guest_id = reg.next_guest_id.saturating_add(1);
+                id
+            };
+        reg.by_key.insert(key, guest_id);
+        reg.by_guest_id.insert(guest_id, spec);
+        Ok((guest_id, true))
     }
 
-    fn check_object(&self, object_id: u64, expected: LocalObjectKind) -> Result<(), (u16, String)> {
-        let map = self
-            .opened_objects
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        match map.get(&object_id) {
+    fn check_and_get_object(
+        &self,
+        guest_object_id: u64,
+        expected: LocalObjectKind,
+    ) -> Result<TrackedObjectSpec, (u16, String)> {
+        let reg = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        match reg.by_guest_id.get(&guest_object_id) {
             None => Err((
                 STATUS_UNAUTHORIZED,
-                format!("object_id {object_id} is not authorized for this sandbox"),
+                format!("object_id {guest_object_id} is not authorized for this sandbox"),
             )),
-            Some(&actual) if actual != expected => Err((
+            Some(spec) if spec.kind != expected => Err((
                 STATUS_KIND_MISMATCH,
-                format!("object_id {object_id} has kind {actual:?}, expected {expected:?}"),
+                format!(
+                    "object_id {guest_object_id} has kind {:?}, expected {expected:?}",
+                    spec.kind
+                ),
             )),
-            Some(_) => Ok(()),
+            Some(spec) => Ok(spec.clone()),
         }
+    }
+
+    fn snapshot_objects(&self) -> Vec<(u64, TrackedObjectSpec)> {
+        let reg = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(u64, TrackedObjectSpec)> = reg
+            .by_guest_id
+            .iter()
+            .map(|(&id, spec)| (id, spec.clone()))
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
     }
 
     fn resolve_actor_id(&self, name: &str) -> Result<u64, (u16, String)> {
@@ -638,7 +894,7 @@ impl RelayShared {
     }
 
     fn clear_grants(&self) {
-        self.opened_objects
+        self.objects
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -700,20 +956,23 @@ impl WorkerRelayDataFile {
         sandbox_id: u64,
         namespace: Option<String>,
     ) -> Arc<Self> {
+        let relay_sock = relay_sock.into();
         let shared = Arc::new(RelayShared {
             tasks: Arc::clone(vfs.tasks()),
             epoll: Arc::clone(vfs.epoll_registry()),
+            relay_sock: relay_sock.clone(),
             sandbox_id,
             namespace,
             conns: RwLock::new(HashMap::new()),
             active_conns: AtomicUsize::new(0),
+            reserved_conns: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
-            opened_objects: RwLock::new(HashMap::new()),
+            objects: RwLock::new(ObjectRegistry::new()),
             actor_ids: RwLock::new(HashMap::new()),
             next_actor_id: AtomicU64::new(1),
         });
         Arc::new(Self {
-            relay_sock: relay_sock.into(),
+            relay_sock,
             domain: Arc::clone(vfs.quiescence()),
             shared,
         })
@@ -758,6 +1017,18 @@ impl WorkerRelayDataFile {
         self.detach_for_clone_with_thread(&thread)
     }
 
+    /// Alias for [`Self::detach_for_clone`], matching `DataFile::detach_for_clone` semantics so a
+    /// cloned sandbox can cleanly drop all inherited `WardenDataClient` / `RingPair` connections
+    /// without sharing a parent's `RingPair`.
+    pub fn detach_all_connections(&self) -> usize {
+        self.detach_for_clone()
+    }
+
+    /// Same as [`Self::detach_all_connections`], reusing the caller's [`RegisteredThread`].
+    pub fn detach_all_connections_with_thread(&self, thread: &RegisteredThread) -> usize {
+        self.detach_for_clone_with_thread(thread)
+    }
+
     /// Same as [`Self::detach_for_clone`], reusing the caller's [`RegisteredThread`].
     pub fn detach_for_clone_with_thread(&self, thread: &RegisteredThread) -> usize {
         let mut detached = 0usize;
@@ -775,6 +1046,12 @@ impl WorkerRelayDataFile {
                 } else {
                     false
                 };
+                if std::mem::replace(&mut st.slot_reserved, false) {
+                    self.shared.reserved_conns.fetch_sub(1, Ordering::AcqRel);
+                }
+                let was_active = had || st.needs_reconnect;
+                st.needs_reconnect = false;
+                st.client_object_ids.clear();
                 st.tx = TxPhase::Poisoned;
                 st.rx.clear();
                 st.rx.shrink_to_fit();
@@ -782,7 +1059,7 @@ impl WorkerRelayDataFile {
                 st.write_backpressure = false;
                 st.eof = true;
                 st.detached = true;
-                if had {
+                if was_active {
                     st.rx_err = Some(ECONNRESET);
                 }
             }
@@ -843,7 +1120,7 @@ impl FileOps for WorkerRelayDataFile {
         _flags: OpenFlags,
     ) -> Result<(u64, u64), Errno> {
         let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
-        if self.shared.active_conns.load(Ordering::Acquire) >= MAX_CONNS {
+        if self.shared.reserved_conns.load(Ordering::Acquire) >= MAX_CONNS {
             return Err(Errno::ENFILE);
         }
         let client = WardenDataClient::connect_unix(&self.relay_sock, self.shared.sandbox_id)
@@ -856,6 +1133,7 @@ impl FileOps for WorkerRelayDataFile {
             state: Mutex::new(RelayConnState::new(client)),
         });
         conns.insert(id, conn);
+        self.shared.reserved_conns.fetch_add(1, Ordering::AcqRel);
         self.shared.active_conns.fetch_add(1, Ordering::AcqRel);
         Ok((inode_backend_id, id))
     }
@@ -893,7 +1171,7 @@ fn dispatch_frame(
 
     match op {
         OP_HELLO => handle_hello(st, shared, hdr, payload),
-        OP_PING => handle_ping(st, hdr, payload),
+        OP_PING => handle_ping(st, shared, hdr, payload),
         OP_CREATE_OR_OPEN => handle_create_or_open(st, shared, hdr, payload),
         OP_RING_APPEND => handle_ring_append(st, shared, hdr, payload),
         OP_RING_FETCH => handle_ring_fetch(st, shared, hdr, payload),
@@ -936,6 +1214,10 @@ fn handle_hello(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader
         );
         return;
     }
+    if let Err(err) = st.ensure_connected(shared) {
+        handle_client_error(st, shared, hdr, err);
+        return;
+    }
     let max_frame_bytes = st.client.as_ref().map_or(MAX_DATA_FRAME_LEN, |c| {
         let w = c.worker_max_msg_len();
         if w == 0 {
@@ -963,7 +1245,7 @@ fn handle_hello(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader
     st.rx.extend_from_slice(&max_frame_bytes.to_le_bytes());
 }
 
-fn handle_ping(st: &mut RelayConnState, hdr: ParsedHeader, payload: &[u8]) {
+fn handle_ping(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader, payload: &[u8]) {
     let mut r = RvdtReader::new(payload);
     let nonce = match (|| -> Result<u64, (u16, String)> {
         let n = r.get_u64()?;
@@ -976,12 +1258,16 @@ fn handle_ping(st: &mut RelayConnState, hdr: ParsedHeader, payload: &[u8]) {
             return;
         }
     };
+    if let Err(err) = st.ensure_connected(shared) {
+        handle_client_error(st, shared, hdr, err);
+        return;
+    }
     let Some(client) = st.client.as_mut() else {
         st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
         return;
     };
     if let Err(err) = client.ping() {
-        push_warden_error(st, hdr, err);
+        handle_client_error(st, shared, hdr, err);
         return;
     }
     let now_ms = unix_now_ms();
@@ -1142,29 +1428,9 @@ fn handle_create_or_open(
         return;
     }
 
-    let Some(client) = st.client.as_mut() else {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
-        return;
-    };
-
-    let (object_id, local_kind) = match kind {
-        OBJECT_KIND_RING => match client.ring_create_or_open(&canonical_key, cap_u32) {
-            Ok(info) => (info.ring_id, LocalObjectKind::Ring),
-            Err(err) => {
-                push_warden_error(st, hdr, err);
-                return;
-            }
-        },
-        OBJECT_KIND_QUEUE => {
-            let vis = Duration::from_millis(ttl_ms);
-            match client.queue_create_or_open(&canonical_key, cap_u32, vis) {
-                Ok(info) => (info.queue_id, LocalObjectKind::Queue),
-                Err(err) => {
-                    push_warden_error(st, hdr, err);
-                    return;
-                }
-            }
-        }
+    let local_kind = match kind {
+        OBJECT_KIND_RING => LocalObjectKind::Ring,
+        OBJECT_KIND_QUEUE => LocalObjectKind::Queue,
         other => {
             st.push_error_frame(
                 hdr.opcode,
@@ -1178,18 +1444,59 @@ fn handle_create_or_open(
         }
     };
 
-    let created = match shared.record_object(object_id, local_kind) {
-        Ok(c) => c,
+    if let Err(err) = st.ensure_connected(shared) {
+        handle_client_error(st, shared, hdr, err);
+        return;
+    }
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let daemon_object_id = match local_kind {
+        LocalObjectKind::Ring => match client.ring_create_or_open(&canonical_key, cap_u32) {
+            Ok(info) => info.ring_id,
+            Err(err) => {
+                handle_client_error(st, shared, hdr, err);
+                return;
+            }
+        },
+        LocalObjectKind::Queue => {
+            let vis = Duration::from_millis(ttl_ms);
+            match client.queue_create_or_open(&canonical_key, cap_u32, vis) {
+                Ok(info) => info.queue_id,
+                Err(err) => {
+                    handle_client_error(st, shared, hdr, err);
+                    return;
+                }
+            }
+        }
+    };
+
+    let spec = TrackedObjectSpec {
+        kind: local_kind,
+        canonical_key,
+        capacity: cap_u32,
+        default_visibility_ms: if local_kind == LocalObjectKind::Queue {
+            ttl_ms
+        } else {
+            0
+        },
+    };
+    let (guest_object_id, created) = match shared.record_object(daemon_object_id, spec) {
+        Ok(v) => v,
         Err(msg) => {
             st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, msg);
             return;
         }
     };
+    st.client_object_ids
+        .insert(guest_object_id, daemon_object_id);
 
     // object_id: u64 + created: u8 + kind: u8 + consistency: u8 + read_token: u128 + write_token: u128
     const RESP_LEN: u32 = 8 + 1 + 1 + 1 + 16 + 16;
     append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, RESP_LEN);
-    st.rx.extend_from_slice(&object_id.to_le_bytes());
+    st.rx.extend_from_slice(&guest_object_id.to_le_bytes());
     st.rx.push(u8::from(created));
     st.rx.push(kind);
     st.rx.push(0); // Consistency::Regional
@@ -1239,20 +1546,31 @@ fn handle_ring_append(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Ring) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Ring) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
+            return;
+        }
+    };
 
     let Some(client) = st.client.as_mut() else {
         st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
         return;
     };
 
-    let ack = match client.ring_append_batch(object_id, &items) {
+    let ack = match client.ring_append_batch(daemon_id, &items) {
         Ok(a) => a,
         Err(err) => {
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1302,15 +1620,26 @@ fn handle_ring_fetch(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Ring) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Ring) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
 
     let reader_u64 = match shared.resolve_actor_id(reader_id) {
         Ok(id) => id,
         Err((code, msg)) => {
             st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1321,9 +1650,9 @@ fn handle_ring_fetch(
     };
 
     if from_seq != u64::MAX
-        && let Err(err) = client.ring_seek(object_id, reader_u64, SeekTarget::Exact(from_seq))
+        && let Err(err) = client.ring_seek(daemon_id, reader_u64, SeekTarget::Exact(from_seq))
     {
-        push_warden_error(st, hdr, err);
+        handle_client_error(st, shared, hdr, err);
         return;
     }
 
@@ -1335,7 +1664,7 @@ fn handle_ring_fetch(
 
     let rx = &mut st.rx;
     let fetch_res = client.ring_fetch_slices(
-        object_id,
+        daemon_id,
         reader_u64,
         max_items,
         max_bytes,
@@ -1370,7 +1699,7 @@ fn handle_ring_fetch(
         }
         Err(err) => {
             st.rx.truncate(frame_start);
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
         }
     }
 }
@@ -1398,10 +1727,13 @@ fn handle_ring_seek(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Ring) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Ring) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
 
     let reader_u64 = match shared.resolve_actor_id(reader_id) {
         Ok(id) => id,
@@ -1417,15 +1749,23 @@ fn handle_ring_seek(
         seq => SeekTarget::Exact(seq),
     };
 
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
+            return;
+        }
+    };
+
     let Some(client) = st.client.as_mut() else {
         st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
         return;
     };
 
-    let ack = match client.ring_seek(object_id, reader_u64, target) {
+    let ack = match client.ring_seek(daemon_id, reader_u64, target) {
         Ok(a) => a,
         Err(err) => {
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1479,20 +1819,31 @@ fn handle_queue_put(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Queue) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
+            return;
+        }
+    };
 
     let Some(client) = st.client.as_mut() else {
         st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
         return;
     };
 
-    let ack = match client.queue_put_batch(object_id, &items) {
+    let ack = match client.queue_put_batch(daemon_id, &items) {
         Ok(a) => a,
         Err(err) => {
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1559,15 +1910,26 @@ fn handle_queue_get(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Queue) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
 
     let consumer_u64 = match shared.resolve_actor_id(consumer_id) {
         Ok(id) => id,
         Err((code, msg)) => {
             st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1578,22 +1940,22 @@ fn handle_queue_get(
     };
 
     let mut deliveries = match client.queue_get(
-        object_id,
+        daemon_id,
         consumer_u64,
         max_items,
         Duration::from_millis(visibility_timeout_ms),
     ) {
         Ok(d) => d,
         Err(err) => {
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
 
     if auto_ack && !deliveries.is_empty() {
         let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
-        if let Err(err) = client.queue_ack(object_id, &ids) {
-            push_warden_error(st, hdr, err);
+        if let Err(err) = client.queue_ack(daemon_id, &ids) {
+            handle_client_error(st, shared, hdr, err);
             return;
         }
         for d in &mut deliveries {
@@ -1649,20 +2011,31 @@ fn handle_queue_ack(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Queue) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
+            return;
+        }
+    };
 
     let Some(client) = st.client.as_mut() else {
         st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
         return;
     };
 
-    let acked = match client.queue_ack(object_id, &ids) {
+    let acked = match client.queue_ack(daemon_id, &ids) {
         Ok(n) => n,
         Err(err) => {
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1695,20 +2068,31 @@ fn handle_queue_nack(
         }
     };
 
-    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
-        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
-        return;
-    }
+    let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Queue) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let daemon_id = match st.resolve_daemon_object_id(shared, object_id, &spec) {
+        Ok(id) => id,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
+            return;
+        }
+    };
 
     let Some(client) = st.client.as_mut() else {
         st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
         return;
     };
 
-    let requeued = match client.queue_nack(object_id, &ids) {
+    let requeued = match client.queue_nack(daemon_id, &ids) {
         Ok(n) => n,
         Err(err) => {
-            push_warden_error(st, hdr, err);
+            handle_client_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1733,6 +2117,24 @@ fn parse_delivery_id_req(payload: &[u8]) -> Result<(u64, Vec<u64>), (u16, String
     }
     r.expect_eof()?;
     Ok((object_id, ids))
+}
+
+/// Handle an error returned by `WardenDataClient` during an RPC or reconnect attempt.
+///
+/// On any transport failure (`Closed`, `TimedOut`, `Io`, `Ring`), immediately tears down the dead
+/// `WardenDataClient` (releasing its `RingPair` FDs and shared memory) and marks the connection
+/// needing reconnect — WITHOUT retrying the in-flight RPC (preserving B3 non-idempotent write
+/// safety). Emits a clean `RVDT` error frame so the guest never wedges.
+fn handle_client_error(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    err: WardenDataError,
+) {
+    if err.is_transport_error() {
+        st.teardown_dead_client(shared);
+    }
+    push_warden_error(st, hdr, err);
 }
 
 fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenDataError) {
