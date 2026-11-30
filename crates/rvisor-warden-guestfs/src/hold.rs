@@ -138,6 +138,53 @@ impl HoldState {
         self.holds.lock().unwrap().len()
     }
 
+    /// Export all active holds in ascending `open_id` order.
+    pub(crate) fn export_all(&self) -> Vec<crate::snapshot::SavedHold> {
+        let guard = self.holds.lock().unwrap();
+        let mut out: Vec<crate::snapshot::SavedHold> = guard
+            .values()
+            .map(|h| crate::snapshot::SavedHold {
+                open_id: h.open_id,
+                kind: h.kind,
+                max_ms: h.max_ms,
+                acked_events: h.acked_events.clone(),
+            })
+            .collect();
+        out.sort_by_key(|h| h.open_id);
+        out
+    }
+
+    /// Restore active holds bound to their newly opened `open_id`s.
+    pub(crate) fn restore_holds(
+        &self,
+        holds: &[crate::snapshot::SavedHold],
+        open_id_map: &HashMap<u64, u64>,
+    ) {
+        let now_ns = host().monotonic_nanos();
+        let mut notify = false;
+        {
+            let mut guard = self.holds.lock().unwrap();
+            for h in holds {
+                if let Some(&new_open_id) = open_id_map.get(&h.open_id) {
+                    guard.insert(
+                        new_open_id,
+                        ActiveHold {
+                            open_id: new_open_id,
+                            kind: h.kind,
+                            max_ms: h.max_ms,
+                            registered_at_ns: now_ns,
+                            acked_events: h.acked_events.clone(),
+                        },
+                    );
+                    notify = true;
+                }
+            }
+        }
+        if notify {
+            self.notifier.notify(PollEvents::IN);
+        }
+    }
+
     pub(crate) fn all_acked_for_kind(&self, kind: MaintenanceKind, event_id: &str) -> bool {
         self.holds
             .lock()
