@@ -1084,6 +1084,37 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         format!("{}:{}", rvrp_first.job_shard, rvrp_first.job_seq)
     );
 
+    // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP ignores it. The
+    // same create retried over HTTP is the same job, and a different spec is still a 409.
+    let req_image_only = [0x77; 16];
+    let rvrp_image_only = client
+        .create_sandbox(
+            &CreateSandboxRequest {
+                spec_digest: [0u8; 32],
+                ..base_create_req(req_image_only, "")
+            },
+            &opts_10,
+        )
+        .expect("RVRP create naming only image_digest");
+    let same_fields = format!(
+        r#"{{"request_id":"{}","image_digest":"{}","tier":"on-demand","memory_mib":512}}"#,
+        hex_16(&req_image_only),
+        "22".repeat(32)
+    );
+    let http_same = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &same_fields);
+    assert_eq!(http_same.status, 200, "{}", http_same.body);
+    assert_eq!(
+        extract_json_str(&http_same.body, "job_id").unwrap(),
+        format!("{}:{}", rvrp_image_only.job_shard, rvrp_image_only.job_seq)
+    );
+    let other_spec = format!(
+        r#"{{"request_id":"{}","spec_digest":"{}"}}"#,
+        hex_16(&req_image_only),
+        "33".repeat(32)
+    );
+    let http_other = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &other_spec);
+    assert_eq!(http_other.status, 409, "{}", http_other.body);
+
     api.shutdown();
     for mut s in servers {
         s.shutdown();

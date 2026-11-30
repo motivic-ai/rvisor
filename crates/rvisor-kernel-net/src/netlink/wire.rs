@@ -5,6 +5,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 // Netlink protocols (`include/uapi/linux/netlink.h`).
 pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 
 // Standard netlink control message types.
 pub const NLMSG_NOOP: u16 = 1;

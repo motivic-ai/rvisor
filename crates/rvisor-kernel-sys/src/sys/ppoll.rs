@@ -35,7 +35,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         if ns == 0 {
             Some(Deadline::new(ClockId::Monotonic, 0))
         } else {
-            Some(ClockId::Monotonic.deadline_after(ns))
+            Some(
+                ctx.tasks
+                    .clock_rebase()
+                    .deadline_after(ClockId::Monotonic, ns),
+            )
         }
     };
 

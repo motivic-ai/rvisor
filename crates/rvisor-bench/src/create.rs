@@ -370,6 +370,7 @@ fn run_plane_snapshot(
             SNAP_NAPS.to_string(),
         ],
         env: Vec::new(),
+        tty: false,
     };
     let (spec_blob, _) = store.put_cold_boot_spec(&spec).map_err(|e| e.to_string())?;
     let cold = format!(
@@ -751,6 +752,7 @@ fn run_plane_samples(
         image,
         argv: vec!["probe".into(), "hello".into()],
         env: Vec::new(),
+        tty: false,
     };
     let (spec_blob, _) = store.put_cold_boot_spec(&spec).map_err(|e| e.to_string())?;
     let digests = format!(

@@ -5,6 +5,7 @@
 
 mod error;
 mod log;
+pub mod mtls;
 pub mod raft;
 pub mod rpc;
 pub mod server;
@@ -17,6 +18,10 @@ pub use log::{
     CURRENT_SHARD_SM_VERSION, CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, JobEntry,
     JobState, LiveJobRoot, PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2,
     ShardCapabilities, ShardLog, ShardLogConfig, ShardStateMachineVersion, route_shard,
+};
+pub use mtls::{
+    DEFAULT_HANDSHAKE_TIMEOUT, LogMtlsConfig, LogMtlsConnector, LogMtlsError, LogMtlsListener,
+    LogPeerRole, VerifiedLogPeer, verify_log_peer,
 };
 pub use server::{
     JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,

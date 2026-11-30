@@ -24,12 +24,16 @@ use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
 use rvisor_kernel_table::{
     DeferredList, GlobalWriteGuard, Handle, ListHead, ListLinks, Plain, PrivateOwner,
-    RegisteredThread, define_plain,
+    ReadLockToken, RegisteredThread, define_plain,
 };
 
+use crate::cputime::CpuTimes;
 use crate::regs::{TaskFpState, TaskGeneralRegs};
 use crate::signal::{PendingSignalQueue, is_valid_signal};
-use crate::tables::{SpawnedTask, TASK_FLAG_EXITING, TaskHandleSet, TaskTables};
+use crate::tables::{
+    GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, SpawnedTask, TASK_FLAG_EXITING,
+    TaskHandleSet, TaskTables,
+};
 use crate::wait::{WaitKind, WaitResult};
 use crate::wait_queue::WakeKind;
 
@@ -203,6 +207,17 @@ pub const PROC_STATE_ZOMBIE: u32 = 1;
 /// Process has been reaped and is being freed.
 pub const PROC_STATE_REAPED: u32 = 2;
 
+/// What [`TaskTables::enter_group_stop`] did.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GroupStop {
+    /// This thread stopped the group; the parent was told.
+    Started,
+    /// The group was already stopped.
+    Joined,
+    /// A `SIGCONT` cancelled the stop before it began.
+    Cancelled,
+}
+
 /// Reportable job-control stop event pending for `wait4(..., WUNTRACED)`.
 pub const WAIT_EVENT_STOPPED: u32 = 1 << 0;
 /// Reportable continuation event pending for `wait4(..., WCONTINUED)`.
@@ -333,6 +348,8 @@ pub struct ExitTaskResult {
 pub struct WaitChildResult {
     pub pid: u32,
     pub wstatus: i32,
+    /// CPU time of a reaped child and its reaped descendants (zero for other events).
+    pub cpu: CpuTimes,
 }
 
 /// Error or early-interrupt outcome returned by [`TaskTables::wait_for_child`].
@@ -418,6 +435,7 @@ impl TaskTables {
 
         let mut spawned = self.clone_thread(tg, blocked, thread, handles)?;
         self.set_comm(spawned.task, &self.comm(parent_task));
+        let _ = self.set_caps(spawned.task, self.caps(parent_task));
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
         {
@@ -487,6 +505,7 @@ impl TaskTables {
             options.handles,
         )?;
         self.set_comm(spawned.task, &self.comm(parent_task));
+        let _ = self.set_caps(spawned.task, self.caps(parent_task));
         {
             let mut pt_guard = self.process_tree_lock.write();
             if let Some(lc) = self.tg_lifecycle.write_with(
@@ -653,6 +672,7 @@ impl TaskTables {
 
                     let mut list = *tg_guard.read(&self.tg_tasks);
                     if self.task_tg_owner.owner_of(&self.tasks, task) == Some(tg) {
+                        self.retire_task_cpu(task, tg);
                         list.remove_container(
                             &mut tg_guard,
                             &self.task_tg_owner,
@@ -1313,6 +1333,7 @@ impl TaskTables {
                         result = FoundChild::EventOnly(WaitChildResult {
                             pid: child_lc.tgid,
                             wstatus: child_lc.wait_status,
+                            cpu: CpuTimes::default(),
                         });
                     } else {
                         // Mark reaped, unlink from parent, drain group signals under ProcessTree -> ThreadGroupSignal.
@@ -1367,6 +1388,7 @@ impl TaskTables {
                     result = FoundChild::EventOnly(WaitChildResult {
                         pid: child_lc.tgid,
                         wstatus: wstatus_stopped(child_lc.stop_signal),
+                        cpu: CpuTimes::default(),
                     });
                     break;
                 }
@@ -1383,6 +1405,7 @@ impl TaskTables {
                     result = FoundChild::EventOnly(WaitChildResult {
                         pid: child_lc.tgid,
                         wstatus: WSTATUS_CONTINUED,
+                        cpu: CpuTimes::default(),
                     });
                     break;
                 }
@@ -1424,10 +1447,12 @@ impl TaskTables {
                     let _ = self.dec_signal_handlers_ref_deferred(old_sh, thread, deferred);
                 }
                 self.remove_tgid_index(child_pid);
+                let cpu = self.reap_child_cpu(parent_tg, child_tg);
                 let _ = self.thread_groups.free(thread, child_tg);
                 Ok(Some(Some(WaitChildResult {
                     pid: child_pid,
                     wstatus,
+                    cpu,
                 })))
             }
             FoundChild::EventOnly(res) => Ok(Some(Some(res))),
@@ -1440,10 +1465,133 @@ impl TaskTables {
     /// Record a job-control stop on `tg` (e.g., `SIGSTOP`/`SIGTSTP`), setting
     /// `WAIT_EVENT_STOPPED`, waking parent's `child_wait_queue`, and queuing
     /// `SIGCHLD` to parent (unless parent's `SIGCHLD` action sets `SA_NOCLDSTOP`).
+    /// Does nothing when `tg` is already stopped.
     pub fn notify_group_stopped(
         &self,
         tg: Handle<ThreadGroup>,
         stop_sig: i32,
+        thread: &RegisteredThread,
+    ) {
+        let _ = self.enter_group_stop(tg, stop_sig, false, thread);
+    }
+
+    /// A thread of `tg` takes a default stop action for `stop_sig`. The first one
+    /// stops the group ([`GroupStop::Started`]); the others join it. The parent is
+    /// told once every thread has stopped (Linux `do_signal_stop`). With
+    /// `dequeued`, a `SIGCONT` generated since the stop signal was dequeued
+    /// cancels the stop ([`GroupStop::Cancelled`]).
+    pub fn enter_group_stop(
+        &self,
+        tg: Handle<ThreadGroup>,
+        stop_sig: i32,
+        dequeued: bool,
+        thread: &RegisteredThread,
+    ) -> GroupStop {
+        self.group_stop_step(tg, Some((stop_sig, dequeued)), thread)
+    }
+
+    /// An exiting thread of `tg` no longer holds up the report of a group stop.
+    pub fn exit_group_stop(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) {
+        let _ = self.group_stop_step(tg, None, thread);
+    }
+
+    fn group_stop_step(
+        &self,
+        tg: Handle<ThreadGroup>,
+        enter: Option<(i32, bool)>,
+        thread: &RegisteredThread,
+    ) -> GroupStop {
+        let one = 1 << GROUP_STOP_COUNT_SHIFT;
+        let (outcome, notify, stop_sig) = {
+            let mut pt_guard = self.process_tree_lock.write();
+            let Some(links) = self
+                .tg_tree
+                .read_with(&pt_guard, &self.thread_groups, tg)
+                .copied()
+            else {
+                return GroupStop::Cancelled;
+            };
+            let (outcome, report, stop_sig) = {
+                let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+                    return GroupStop::Cancelled;
+                };
+                let others = tg_guard.read(&self.tg_tasks).len().saturating_sub(1);
+                let st = tg_guard.write(&self.tg_sig_state);
+                match enter {
+                    _ if st.stopped & GROUP_STOPPED != 0 => {
+                        let left = st.stopped >> GROUP_STOP_COUNT_SHIFT;
+                        if left > 0 {
+                            st.stopped -= one;
+                        }
+                        (GroupStop::Joined, left == 1, st.stop_signal)
+                    }
+                    None => return GroupStop::Cancelled,
+                    Some((_, true)) if st.stopped & GROUP_STOP_DEQUEUED == 0 => {
+                        return GroupStop::Cancelled;
+                    }
+                    Some((sig, _)) => {
+                        st.stopped = GROUP_STOPPED | (others << GROUP_STOP_COUNT_SHIFT);
+                        st.stop_signal = sig;
+                        (GroupStop::Started, others == 0, sig)
+                    }
+                }
+            };
+            if !report {
+                return outcome;
+            }
+            let child_tgid = {
+                let Some(lc) = self
+                    .tg_lifecycle
+                    .write_with(&mut pt_guard, &self.thread_groups, tg)
+                else {
+                    return outcome;
+                };
+                if lc.state != PROC_STATE_ALIVE {
+                    return outcome;
+                }
+                lc.stop_signal = stop_sig;
+                lc.wait_event_flags =
+                    (lc.wait_event_flags & !WAIT_EVENT_CONTINUED) | WAIT_EVENT_STOPPED;
+                lc.tgid
+            };
+            let notify = self
+                .notify_parent_wait_queue_locked(&pt_guard, links.parent, thread)
+                .then_some((links.parent, child_tgid));
+            (outcome, notify, stop_sig)
+        };
+
+        if let Some((parent_tg, child_tgid)) = notify
+            && !self.parent_has_nocldstop(parent_tg, thread)
+        {
+            let info = make_sigchld_info(SIGCHLD, child_tgid, CLD_STOPPED, stop_sig);
+            let _ = self.queue_group_signal(parent_tg, SIGCHLD, info, thread);
+        }
+        outcome
+    }
+
+    /// Record a job-control continuation on `tg` (`SIGCONT`), clearing stopped
+    /// state, setting `WAIT_EVENT_CONTINUED`, waking parent's `child_wait_queue`,
+    /// and queuing `SIGCHLD` to parent (unless `SA_NOCLDSTOP`).
+    pub fn notify_group_continued(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) {
+        let was_stopped = self
+            .tg_signal_lock
+            .write(&self.thread_groups, tg)
+            .is_some_and(|mut tg_guard| {
+                let st = tg_guard.write(&self.tg_sig_state);
+                let prev = st.stopped & GROUP_STOPPED != 0;
+                st.stopped = 0;
+                st.stop_signal = 0;
+                prev
+            });
+        if was_stopped {
+            self.report_group_continued(tg, thread);
+        }
+    }
+
+    /// Tell the parent that `tg` continued, unless it has stopped again since.
+    pub(crate) fn report_group_continued(
+        &self,
+        tg: Handle<ThreadGroup>,
         thread: &RegisteredThread,
     ) {
         let notify = {
@@ -1455,77 +1603,11 @@ impl TaskTables {
             else {
                 return;
             };
-            let child_tgid = {
-                let Some(lc) = self
-                    .tg_lifecycle
-                    .write_with(&mut pt_guard, &self.thread_groups, tg)
-                else {
-                    return;
-                };
-                if lc.state != PROC_STATE_ALIVE {
-                    return;
-                }
-                lc.stop_signal = stop_sig;
-                lc.wait_event_flags =
-                    (lc.wait_event_flags & !WAIT_EVENT_CONTINUED) | WAIT_EVENT_STOPPED;
-                lc.tgid
-            };
-            if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
-                let st = tg_guard.write(&self.tg_sig_state);
-                st.stopped = 1;
-                st.stop_signal = stop_sig;
-            }
-            // `tg_guard` dropped; notify parent's child wait queue under ProcessTree (70 -> 150).
-            if links.parent.is_valid() {
-                if let Some(p_lc) = self
-                    .tg_lifecycle
-                    .read_with(&pt_guard, &self.thread_groups, links.parent)
-                    .copied()
-                    && p_lc.child_wait_queue.is_valid()
-                {
-                    let mut dummy_def = DeferredList::new();
-                    let _ =
-                        self.wait_table
-                            .notify(p_lc.child_wait_queue, 1, thread, &mut dummy_def);
-                }
-                Some((links.parent, child_tgid))
-            } else {
-                None
-            }
-        };
-
-        if let Some((parent_tg, child_tgid)) = notify
-            && !self.parent_has_nocldstop(parent_tg, thread)
-        {
-            let info = make_sigchld_info(SIGCHLD, child_tgid, CLD_STOPPED, stop_sig);
-            let _ = self.queue_group_signal(parent_tg, SIGCHLD, info, thread);
-        }
-    }
-
-    /// Record a job-control continuation on `tg` (`SIGCONT`), clearing stopped
-    /// state, setting `WAIT_EVENT_CONTINUED`, waking parent's `child_wait_queue`,
-    /// and queuing `SIGCHLD` to parent (unless `SA_NOCLDSTOP`).
-    pub fn notify_group_continued(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) {
-        let notify = {
-            let mut pt_guard = self.process_tree_lock.write();
-            let Some(links) = self
-                .tg_tree
-                .read_with(&pt_guard, &self.thread_groups, tg)
-                .copied()
-            else {
-                return;
-            };
-            let was_stopped =
-                if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
-                    let st = tg_guard.write(&self.tg_sig_state);
-                    let prev = st.stopped != 0;
-                    st.stopped = 0;
-                    st.stop_signal = 0;
-                    prev
-                } else {
-                    return;
-                };
-            if !was_stopped {
+            let stopped_again = self
+                .tg_signal_lock
+                .read(&self.thread_groups, tg)
+                .is_none_or(|g| g.read(&self.tg_sig_state).stopped & GROUP_STOPPED != 0);
+            if stopped_again {
                 return;
             }
             let child_tgid = {
@@ -1543,22 +1625,8 @@ impl TaskTables {
                     (lc.wait_event_flags & !WAIT_EVENT_STOPPED) | WAIT_EVENT_CONTINUED;
                 lc.tgid
             };
-            if links.parent.is_valid() {
-                if let Some(p_lc) = self
-                    .tg_lifecycle
-                    .read_with(&pt_guard, &self.thread_groups, links.parent)
-                    .copied()
-                    && p_lc.child_wait_queue.is_valid()
-                {
-                    let mut dummy_def = DeferredList::new();
-                    let _ =
-                        self.wait_table
-                            .notify(p_lc.child_wait_queue, 1, thread, &mut dummy_def);
-                }
-                Some((links.parent, child_tgid))
-            } else {
-                None
-            }
+            self.notify_parent_wait_queue_locked(&pt_guard, links.parent, thread)
+                .then_some((links.parent, child_tgid))
         };
 
         if let Some((parent_tg, child_tgid)) = notify
@@ -1572,6 +1640,30 @@ impl TaskTables {
             );
             let _ = self.queue_group_signal(parent_tg, SIGCHLD, info, thread);
         }
+    }
+
+    /// Wake `parent`'s `child_wait_queue`; `false` when there is no parent.
+    fn notify_parent_wait_queue_locked(
+        &self,
+        pt_guard: &impl ReadLockToken,
+        parent: Handle<ThreadGroup>,
+        thread: &RegisteredThread,
+    ) -> bool {
+        if !parent.is_valid() {
+            return false;
+        }
+        if let Some(p_lc) = self
+            .tg_lifecycle
+            .read_with(pt_guard, &self.thread_groups, parent)
+            .copied()
+            && p_lc.child_wait_queue.is_valid()
+        {
+            let mut dummy_def = DeferredList::new();
+            let _ = self
+                .wait_table
+                .notify(p_lc.child_wait_queue, 1, thread, &mut dummy_def);
+        }
+        true
     }
 
     fn parent_has_nocldstop(
@@ -1748,6 +1840,50 @@ impl TaskTables {
         let pt_guard = self.process_tree_lock.read();
         let links = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)?;
         Some((links.pgid, links.sid))
+    }
+
+    fn is_alive_locked(&self, guard: &impl ReadLockToken, tg: Handle<ThreadGroup>) -> bool {
+        self.tg_lifecycle
+            .read_with(guard, &self.thread_groups, tg)
+            .is_some_and(|lc| lc.state == PROC_STATE_ALIVE)
+    }
+
+    /// Session of process group `pgid`, or `None` when it has no live member.
+    pub fn process_group_session(&self, pgid: u32) -> Option<u32> {
+        let pt_guard = self.process_tree_lock.read();
+        let mut sid = None;
+        self.thread_groups.for_each_live(|tg| {
+            if sid.is_none()
+                && let Some(links) = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)
+                && links.pgid == pgid
+                && self.is_alive_locked(&pt_guard, tg)
+            {
+                sid = Some(links.sid);
+            }
+        });
+        sid
+    }
+
+    /// POSIX orphaned process group: no live member of `pgid` has a parent in
+    /// another process group of the same session.
+    pub fn is_orphaned_process_group(&self, pgid: u32) -> bool {
+        let pt_guard = self.process_tree_lock.read();
+        let mut orphaned = true;
+        self.thread_groups.for_each_live(|tg| {
+            if orphaned
+                && let Some(links) = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)
+                && links.pgid == pgid
+                && self.is_alive_locked(&pt_guard, tg)
+                && let Some(parent) =
+                    self.tg_tree
+                        .read_with(&pt_guard, &self.thread_groups, links.parent)
+                && parent.sid == links.sid
+                && parent.pgid != pgid
+            {
+                orphaned = false;
+            }
+        });
+        orphaned
     }
 
     /// Update `tg`'s process group ID (`setpgid`). Pass `pgid == 0` to set

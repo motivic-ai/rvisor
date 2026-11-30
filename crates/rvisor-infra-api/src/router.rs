@@ -1132,6 +1132,21 @@ impl ShardHandle {
         }
     }
 
+    fn remove_manifest_owner(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<Result<bool, String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.remove_manifest_owner(tenant_id, manifest))
+            }
+            ShardClientKind::Embedded(s) => Ok(s
+                .remove_manifest_owner(tenant_id, manifest)
+                .map_err(|e| e.to_string())),
+        }
+    }
+
     fn shard_capabilities(&self) -> Result<rvisor_infra_log::ShardCapabilities, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
@@ -1396,6 +1411,44 @@ impl MultiShardBackend {
         failed.map_or(Ok(false), Err)
     }
 
+    /// Remove `(tenant_id, manifest)` ownership across all shards and clear `last_snapshot` on
+    /// matching jobs belonging to `tenant_id`. Returns `Ok(Ok(true))` if any shard removed an
+    /// owner record; a miss (`Ok(Ok(false))`) is only reported when every shard answered cleanly.
+    pub fn remove_manifest_owner(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<Result<bool, String>, BackendError> {
+        let mut removed_any = false;
+        let mut first_backend_err = None;
+        let mut first_log_err = None;
+        for handle in self.shards.values() {
+            match handle.remove_manifest_owner(tenant_id, manifest) {
+                Ok(Ok(true)) => removed_any = true,
+                Ok(Ok(false)) => {}
+                Ok(Err(msg)) => {
+                    if first_log_err.is_none() {
+                        first_log_err = Some(msg);
+                    }
+                }
+                Err(err) => {
+                    if first_backend_err.is_none() {
+                        first_backend_err = Some(err);
+                    }
+                }
+            }
+        }
+        if removed_any {
+            Ok(Ok(true))
+        } else if let Some(err) = first_backend_err {
+            Err(err)
+        } else if let Some(msg) = first_log_err {
+            Ok(Err(msg))
+        } else {
+            Ok(Ok(false))
+        }
+    }
+
     /// Query `shard_id`'s supported and effective state-machine versions.
     pub fn shard_capabilities(
         &self,
@@ -1540,6 +1593,7 @@ fn not_found_query_status(job_id: JobId) -> JobQueryStatus {
         failed_message: String::new(),
         exit: None,
         exit_count: 0,
+        last_snapshot: None,
     }
 }
 

@@ -1,9 +1,12 @@
-//! `clock_gettime(2)` — read host-backed guest clocks via `Host` (Rule H1)
-//! and write `Timespec` through `rvisor-kernel-mm` (marking R2 dirty pages).
+//! `clock_gettime(2)` — read the sandbox's rebased guest clocks (host-backed via
+//! `Host`, Rule H1) or a task's CPU-time clock, and write `Timespec` through
+//! `rvisor-kernel-mm`.
 
+use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::arm64::syscall::SYS_CLOCK_GETTIME;
 use rvisor_kernel_task::ClockId;
 
+use crate::sys::_cputime::CpuClock;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "clock_gettime";
@@ -12,15 +15,15 @@ pub const SYSCALL_NR_X86_64: Option<usize> = Some(228);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let clock_id_raw = args.args[0] as i32;
-    let tp_ptr = args.args[1];
-
-    let clock = match ClockId::from_raw(clock_id_raw) {
-        Ok(c) => c,
-        Err(err) => return err.into(),
+    let ts = match CpuClock::decode(ctx, clock_id_raw, true) {
+        Some(Ok(clock)) => Timespec::from_nanos(clock.now_nanos(ctx)),
+        Some(Err(err)) => return err.into(),
+        None => match ClockId::from_raw(clock_id_raw) {
+            Ok(c) => Timespec::from_nanos(ctx.tasks.now_nanos(c)),
+            Err(err) => return err.into(),
+        },
     };
-
-    let ts = clock.now_timespec();
-    match ctx.write_timespec(tp_ptr, ts) {
+    match ctx.write_timespec(args.args[1], ts) {
         Ok(()) => SyscallOutcome::Return(0),
         Err(err) => err.into(),
     }

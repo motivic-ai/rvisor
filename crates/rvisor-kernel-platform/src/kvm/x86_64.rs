@@ -135,6 +135,7 @@ const KVM_SET_CPUID2: c_long = 0x4008_ae90;
 const KVM_GET_XSAVE: c_long = 0x9000_aea4;
 const KVM_SET_XSAVE: c_long = 0x5000_aea5;
 const KVM_SET_XCRS: c_long = 0x4188_aea7;
+const KVM_SET_DEVICE_ATTR: c_long = 0x4018_aee1;
 const KVM_GET_VCPU_EVENTS: c_long = 0x8040_ae9f;
 const KVM_SET_VCPU_EVENTS: c_long = 0x4040_aea0;
 const KVM_ENABLE_CAP: c_long = 0x4068_aea3;
@@ -147,7 +148,11 @@ const KVM_CAP_XCRS: c_long = 56;
 const KVM_CAP_SYNC_REGS: c_long = 74;
 const KVM_CAP_READONLY_MEM: c_long = 81;
 const KVM_CAP_IMMEDIATE_EXIT: c_long = 136;
+const KVM_CAP_VCPU_ATTRIBUTES: c_long = 127;
 const KVM_CAP_DIRTY_LOG_RING: c_long = 192;
+
+const KVM_VCPU_TSC_CTRL: u32 = 0;
+const KVM_VCPU_TSC_OFFSET: u64 = 0;
 
 const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 const KVM_MEM_READONLY: u32 = 1 << 1;
@@ -414,6 +419,15 @@ struct KvmUserspaceMemoryRegion {
     guest_phys_addr: u64,
     memory_size: u64,
     userspace_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct KvmDeviceAttr {
+    flags: u32,
+    group: u32,
+    attr: u64,
+    addr: u64,
 }
 
 #[repr(C)]
@@ -2479,6 +2493,8 @@ pub struct KvmPlatform {
     has_xsave: bool,
     has_xcrs: bool,
     has_sync_regs: bool,
+    /// `KVM_VCPU_TSC_OFFSET` is settable, so every vCPU runs with guest TSC == host TSC.
+    has_tsc_offset_ctrl: bool,
     /// Platform-wide KVM standard-format XSAVE layout (intersected with `KVM_VECTOR_XCR0`).
     xsave: HostXsave,
     /// Cached `KVM_GET_SUPPORTED_CPUID` entries.
@@ -2765,8 +2781,11 @@ fn validate_guest_range(at: GuestRange) -> Result<(), PlatformError> {
         return Err(PlatformError::InvalidAddress);
     }
     let in_user = X86_64_LAYOUT.is_user_mappable(at.start, at.len);
-    let is_trampoline = at.start == X86_64_LAYOUT.sigreturn_trampoline_page && at.len == PAGE_SIZE;
-    if !in_user && !is_trampoline {
+    let is_fixed_page = at.len == PAGE_SIZE
+        && (at.start == X86_64_LAYOUT.sigreturn_trampoline_page
+            || at.start == crate::vdso::x86_64::X86_64_VVAR_PAGE
+            || at.start == crate::vdso::x86_64::X86_64_VDSO_PAGE);
+    if !in_user && !is_fixed_page {
         return Err(PlatformError::InvalidAddress);
     }
     Ok(())
@@ -3123,6 +3142,12 @@ impl KvmPlatform {
         self.has_sync_regs
     }
 
+    /// Whether guest `rdtsc` returns the host TSC (`KVM_VCPU_TSC_OFFSET` pinned to `0`
+    /// on every vCPU), which a host-calibrated vDSO `vvar` page relies on.
+    pub fn guest_tsc_is_host_tsc(&self) -> bool {
+        self.has_tsc_offset_ctrl
+    }
+
     /// Return the resolved dirty-page tracking mode active on this instance
     /// (`KvmDirtyMode::DirtyRing` or `KvmDirtyMode::LegacyBitmap`).
     pub fn dirty_mode(&self) -> KvmDirtyMode {
@@ -3181,6 +3206,13 @@ impl KvmPlatform {
             kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XSAVE).unwrap_or(0) > 0;
         let has_xcrs =
             kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XCRS).unwrap_or(0) > 0;
+        let has_tsc_offset_ctrl = kvm_ioctl(
+            kvm_fd.as_raw_fd(),
+            KVM_CHECK_EXTENSION,
+            KVM_CAP_VCPU_ATTRIBUTES,
+        )
+        .unwrap_or(0)
+            > 0;
         let has_readonly_mem = kvm_ioctl(
             kvm_fd.as_raw_fd(),
             KVM_CHECK_EXTENSION,
@@ -3319,6 +3351,7 @@ impl KvmPlatform {
             has_xsave,
             has_xcrs,
             has_sync_regs,
+            has_tsc_offset_ctrl,
             xsave,
             supported_cpuid,
             sys_ram_base,
@@ -4047,6 +4080,24 @@ impl Platform for KvmPlatform {
         ) {
             release_page();
             return Err(errno_to_platform_error(err));
+        }
+
+        if self.has_tsc_offset_ctrl {
+            let offset = 0u64;
+            let attr = KvmDeviceAttr {
+                flags: 0,
+                group: KVM_VCPU_TSC_CTRL,
+                attr: KVM_VCPU_TSC_OFFSET,
+                addr: (&raw const offset) as u64,
+            };
+            if let Err(err) = kvm_ioctl(
+                vcpu_fd.as_raw_fd(),
+                KVM_SET_DEVICE_ATTR,
+                (&raw const attr) as c_long,
+            ) {
+                release_page();
+                return Err(errno_to_platform_error(err));
+            }
         }
 
         // Read initial `sregs` to preserve KVM's default `apic_base`.

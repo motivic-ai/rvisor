@@ -380,6 +380,7 @@ fn peer_stream_concurrent_pulls_and_clean_drop() {
         PeerStreamConfig {
             io_timeout: Duration::from_secs(10),
             max_concurrent_conns: 8,
+            ..PeerStreamConfig::default()
         },
     )
     .expect("bind server");
@@ -432,6 +433,7 @@ fn peer_stream_rejects_zero_io_timeout() {
         PeerStreamConfig {
             io_timeout: Duration::ZERO,
             max_concurrent_conns: 4,
+            ..PeerStreamConfig::default()
         },
     ) {
         Ok(_) => panic!("zero io_timeout must be rejected"),
@@ -501,6 +503,7 @@ fn peer_stream_max_concurrent_conns_saturation_and_recovery() {
         PeerStreamConfig {
             io_timeout: Duration::from_secs(5),
             max_concurrent_conns: 1,
+            ..PeerStreamConfig::default()
         },
     )
     .expect("bind server");
