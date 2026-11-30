@@ -6,14 +6,20 @@
 use rvisor_warden_snapshot::{GuestCpuFeatures, SnapshotError, SnapshotManifest};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use rvisor_warden_snapshot::{validate_pac_capture_allowed, validate_restore_cpu_compat};
+use rvisor_warden_snapshot::validate_pac_capture_allowed;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+use rvisor_warden_snapshot::validate_restore_cpu_compat;
 
 /// Capture the guest-visible CPU feature descriptor for the current host.
 ///
 /// - On Linux arm64 (`aarch64`), returns `Some(GuestCpuFeatures::Arm64(host.guest_view()))`
 ///   from [`rvisor_kernel_platform::host_cpu_features`].
-/// - On Linux x86-64 (`x86_64`), returns `None` until PR #625 lands
-///   `rvisor_kernel_platform::host_cpu_features()` for x86-64.
+/// - On Linux x86-64 (`x86_64`), returns `Some(GuestCpuFeatures::X86_64(host.guest_view()))`
+///   from [`rvisor_kernel_platform::host_cpu_features`].
 /// - On non-Linux hosts, returns `None`.
 pub fn host_guest_cpu_features() -> Option<GuestCpuFeatures> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -22,10 +28,17 @@ pub fn host_guest_cpu_features() -> Option<GuestCpuFeatures> {
             rvisor_kernel_platform::host_cpu_features().guest_view(),
         ))
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        // Note: on Linux x86_64, `rvisor_kernel_platform::host_cpu_features()` is
-        // pending PR #625; once merged, populate `Some(GuestCpuFeatures::X86_64(...))` here.
+        Some(GuestCpuFeatures::X86_64(
+            rvisor_kernel_platform::host_cpu_features().guest_view(),
+        ))
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    {
         None
     }
 }
@@ -79,17 +92,9 @@ pub fn check_host_can_restore_manifest(
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        match recorded {
-            GuestCpuFeatures::Arm64(_) => Err(SnapshotError::IncompatibleGuestCpu(
-                "cross-architecture restore refused: manifest guest_cpu is arm64, host is x86_64"
-                    .into(),
-            )),
-            GuestCpuFeatures::X86_64(_) => {
-                // Note: `rvisor_kernel_platform::host_cpu_features()` for x86_64 is
-                // pending PR #625; once merged, validate `host.is_superset_of(&recorded)` here.
-                Ok(Some(recorded))
-            }
-        }
+        let host = GuestCpuFeatures::X86_64(rvisor_kernel_platform::host_cpu_features());
+        validate_restore_cpu_compat(&recorded, &host)?;
+        Ok(Some(recorded))
     }
 
     #[cfg(not(all(
@@ -259,15 +264,66 @@ mod tests {
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            assert_eq!(capture_host_guest_cpu(), None);
+            let captured = capture_host_guest_cpu().expect("linux x86_64 captures guest_cpu");
+            assert!(matches!(captured, GuestCpuFeatures::X86_64(_)));
             assert!(check_host_can_capture_snapshot().is_ok());
-            let x86_cpu = GuestCpuFeatures::X86_64(x86_64::CpuFeatures {
-                vendor_id: *b"GenuineIntel",
-                leaf1_edx: 1 << 26,
-                ..x86_64::CpuFeatures::default()
-            });
-            let m = test_manifest(HostArch::X86_64, Some(x86_cpu));
-            assert_eq!(check_host_can_restore_manifest(&m).unwrap(), Some(x86_cpu));
+
+            let m = test_manifest(HostArch::X86_64, Some(captured));
+            let restored = check_host_can_restore_manifest(&m).unwrap();
+            assert_eq!(restored, Some(captured));
+
+            // Subset of the current host's guest view is accepted and preserved verbatim.
+            let GuestCpuFeatures::X86_64(mut subset) = captured else {
+                unreachable!();
+            };
+            subset.leaf7_ebx = 0;
+            subset.leaf7_ecx = 0;
+            subset.leaf7_edx = 0;
+            subset.leaf7_1_eax = 0;
+            let subset_cpu = GuestCpuFeatures::X86_64(subset);
+            let m_subset = test_manifest(HostArch::X86_64, Some(subset_cpu));
+            assert_eq!(
+                check_host_can_restore_manifest(&m_subset).unwrap(),
+                Some(subset_cpu)
+            );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn x86_64_restore_manifest_rejects_incompatible_features() {
+        let host_raw = rvisor_kernel_platform::host_cpu_features();
+
+        // Synthetic x86_64 feature bit not present on this host (guaranteed via `!host_raw`
+        // or reserved bit if every leaf7_ebx bit were somehow set).
+        let mut missing_feat = host_raw.guest_view();
+        if !host_raw.leaf7_ebx != 0 {
+            let missing_bit = 1u32 << (!host_raw.leaf7_ebx).trailing_zeros();
+            missing_feat.leaf7_ebx |= missing_bit;
+        } else {
+            missing_feat.reserved[0] |= 1;
+        }
+        let m_feat = test_manifest(
+            HostArch::X86_64,
+            Some(GuestCpuFeatures::X86_64(missing_feat)),
+        );
+        let err = check_host_can_restore_manifest(&m_feat).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+            "expected IncompatibleGuestCpu for missing feature bit, got {err:?}"
+        );
+
+        // Mismatched clflush_size must also be rejected.
+        let mut bad_clflush = host_raw.guest_view();
+        bad_clflush.clflush_size = if host_raw.clflush_size == 8 { 16 } else { 8 };
+        let m_clflush = test_manifest(
+            HostArch::X86_64,
+            Some(GuestCpuFeatures::X86_64(bad_clflush)),
+        );
+        let err = check_host_can_restore_manifest(&m_clflush).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+            "expected IncompatibleGuestCpu for clflush_size mismatch, got {err:?}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! `fdatasync(2)` — same as `fsync(2)` here (no separate metadata writeback).
+//! `fdatasync(2)` — flush a file's data to durable storage (`datasync = true`).
 
 use rvisor_kernel_arch::x86_64::syscall::SYS_FDATASYNC as SYS_FDATASYNC_X86_64;
 
@@ -11,5 +11,5 @@ pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_FDATASYNC);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_FDATASYNC_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
-    fsync_impl(ctx, args.args[0])
+    fsync_impl(ctx, args.args[0], true)
 }

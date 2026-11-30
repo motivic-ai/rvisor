@@ -26,8 +26,9 @@ use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, Ta
 use rvisor_protocol::{HostArch, JobId, JobTier};
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group};
 use rvisor_warden_snapshot::{
-    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, PassPolicy, RestoreInput,
-    RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
+    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, GuestCpuFeatures,
+    PassPolicy, RestoreInput, RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine,
+    SnapshotError, SnapshotLineage,
 };
 
 use crate::error::WardenError;
@@ -592,7 +593,8 @@ impl RunningSandbox {
         vdso_fast_path: bool,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
-        let guest_cpu = boot_guest_cpu();
+        let recorded_guest_cpu = crate::cpu_snapshot::capture_host_guest_cpu();
+        let guest_cpu = active_arch_guest_cpu(recorded_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         fs_config.arm64_hwcap = hwcap;
         fs_config.arm64_hwcap2 = hwcap2;
@@ -726,6 +728,7 @@ impl RunningSandbox {
             mm,
             fs,
             guest_cpu,
+            recorded_guest_cpu,
             setup_thread,
             as_handle,
             1,
@@ -803,6 +806,24 @@ impl RunningSandbox {
             SnapshotEngine::restore_snapshot(store, manifest_id, options, &mut restore_input)?;
         tasks.drain_deferred_list(&mut restore_deferred, &setup_thread, |_| {});
 
+        let recorded_guest_cpu =
+            match crate::cpu_snapshot::check_host_can_restore_manifest(&restored.manifest) {
+                Ok(cpu) => cpu,
+                Err(err) => {
+                    for &(_, h) in &restored.restored_spaces {
+                        let _ = mm.destroy_address_space(&setup_thread, h);
+                    }
+                    destroy_file_contents(
+                        mm.as_ref(),
+                        &restored.lazy_backing_files,
+                        &restored.restored_files,
+                        &setup_thread,
+                    );
+                    drop(mm);
+                    return Err(WardenError::Snapshot(err));
+                }
+            };
+
         let Some(&(as_oid, as_handle)) = restored.restored_spaces.first() else {
             destroy_file_contents(
                 mm.as_ref(),
@@ -816,10 +837,13 @@ impl RunningSandbox {
             )));
         };
 
-        // TODO(#457): restore recorded `guest_cpu` from snapshot manifest once #467 merges,
-        // verify `host_cpu_features().is_superset_of(&recorded)`, and refuse when
-        // `!rvisor_kernel_platform::guest_pac_keys_disabled()`.
-        let guest_cpu = boot_guest_cpu();
+        // Preserve the manifest's recorded boot-time `guest_cpu` when present so the
+        // restored sandbox keeps showing and re-recording the original CPU feature view
+        // rather than recomputing it from the new host (Issue #457 / #960). Fall back
+        // to the host's boot view only for legacy manifests with `guest_cpu == None`.
+        let sandbox_guest_cpu =
+            recorded_guest_cpu.or_else(crate::cpu_snapshot::capture_host_guest_cpu);
+        let guest_cpu = active_arch_guest_cpu(sandbox_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
         // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
@@ -1006,6 +1030,7 @@ impl RunningSandbox {
             mm,
             fs,
             guest_cpu,
+            sandbox_guest_cpu,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -1033,6 +1058,7 @@ impl RunningSandbox {
         mm: Arc<MmManager<P>>,
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
+        recorded_guest_cpu: Option<GuestCpuFeatures>,
         mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -1350,6 +1376,7 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            guest_cpu: recorded_guest_cpu,
         });
         Ok(Self {
             quiescence,
@@ -1428,6 +1455,12 @@ impl RunningSandbox {
     /// last extent-tree root, and clean-page baseline).
     pub fn lineage(&self) -> SnapshotLineage {
         self.live_snapshot.lineage()
+    }
+
+    /// Guest-visible CPU feature descriptor active for this sandbox (captured at cold
+    /// boot or preserved from the restored snapshot manifest).
+    pub fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
+        self.live_snapshot.guest_cpu()
     }
 
     /// Queue a signal to the guest thread group and kick the running vCPU.
@@ -1895,13 +1928,33 @@ fn syscall_trace_from_env() -> Option<SyscallTrace> {
     ))
 }
 
+/// Extract the active target architecture's [`rvisor_kernel_arch::CpuFeatures`] from a
+/// tagged [`GuestCpuFeatures`] descriptor.
+fn active_arch_guest_cpu(
+    guest_cpu: Option<GuestCpuFeatures>,
+) -> Option<rvisor_kernel_arch::CpuFeatures> {
+    match guest_cpu {
+        #[cfg(target_arch = "x86_64")]
+        Some(GuestCpuFeatures::X86_64(cpu)) => Some(cpu),
+        #[cfg(not(target_arch = "x86_64"))]
+        Some(GuestCpuFeatures::Arm64(cpu)) => Some(cpu),
+        _ => None,
+    }
+}
+
 /// Guest-visible CPU feature descriptor for a newly booted sandbox.
 fn boot_guest_cpu() -> rvisor_kernel_arch::CpuFeatures {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     {
         rvisor_kernel_platform::host_cpu_features().guest_view()
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     {
         rvisor_kernel_arch::CpuFeatures::default()
     }

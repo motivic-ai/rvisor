@@ -1,29 +1,36 @@
-//! A sandbox's GPU set as `rvisor-warden` is told it on its command line, and the one
-//! call that connects to the sandbox's broker and installs the guest device files.
+//! A sandbox's GPU set as `rvisor-warden` is told it on its command line, and the
+//! calls that connect to the sandbox's broker and install the guest device files.
 //!
 //! Flags (all absent: no GPUs, and the warden does nothing GPU-related):
 //!
 //! - `--gpu-broker <socket>`: the `rvisor-warden-gpuio` broker started for this sandbox.
 //! - `--nvidia-driver <version>`: driver version of an ABI profile (`abi`), e.g. `580.196.11`.
 //! - `--nvidia-gpu <spec>`, repeatable, in guest order (`nvidia0`, `nvidia1`, ...):
-//!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>]`;
+//!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>[:<uuid>]]`;
 //!   at start the driver's card table must list each (minor, id, pci, and pci-id when given).
 //! - `--nvidia-dev-dir <dir>`: where the broker finds the host nodes (default `/dev`).
+//! - `--nvidia-driver-layer <dir>`: optional absolute directory containing host-matching
+//!   NVIDIA userspace libraries and tools to validate or stage read-only into the guest.
 //! - `--dxg-adapter <high:low>`, repeatable: a WSL2 `/dev/dxg` adapter LUID, hex.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::abi::{DriverAbi, DriverVersion};
+use crate::driver_layer::{
+    DriverLayerArch, DriverLayerConfig, DriverLayerManifest, MaterializeMode,
+};
 use crate::dxg::WinLuid;
 use crate::inventory::parse_gpu_uuid;
-use crate::nvidia::{HostGpuConfig, NV_MAX_DEVICES};
+use crate::nvidia::{GpuUuid, HostGpuConfig, MigSliceAssignment, NV_MAX_DEVICES, PciLocation};
+use crate::passthrough::CapabilityMask;
 
 /// The GPU flags `rvisor-warden` accepts.
-pub const GPU_FLAGS: [&str; 5] = [
+pub const GPU_FLAGS: [&str; 6] = [
     "--gpu-broker",
     "--nvidia-driver",
     "--nvidia-gpu",
     "--nvidia-dev-dir",
+    "--nvidia-driver-layer",
     "--dxg-adapter",
 ];
 
@@ -33,6 +40,7 @@ pub struct GpuFlags {
     broker: Option<String>,
     nvidia_driver: Option<String>,
     nvidia_dev_dir: Option<String>,
+    nvidia_driver_layer: Option<String>,
     nvidia_gpus: Vec<String>,
     dxg_adapters: Vec<String>,
 }
@@ -50,11 +58,71 @@ pub enum SandboxDevices {
         driver: String,
         /// Without a trailing slash, so `/` is empty and paths are `{dev_dir}/<node>`.
         dev_dir: String,
+        /// Optional host-matching NVIDIA userspace driver layer directory.
+        driver_layer: Option<PathBuf>,
         gpus: Vec<HostGpuConfig>,
     },
     Dxg {
         adapters: Vec<WinLuid>,
     },
+}
+
+impl SandboxGpus {
+    /// Returns the configured `--nvidia-driver-layer` directory, if any.
+    #[must_use]
+    pub fn driver_layer(&self) -> Option<&Path> {
+        match &self.devices {
+            SandboxDevices::Nvidia { driver_layer, .. } => driver_layer.as_deref(),
+            SandboxDevices::Dxg { .. } => None,
+        }
+    }
+
+    /// Discovers and validates the configured `--nvidia-driver-layer` directory
+    /// against the sandbox's NVIDIA driver version and host architecture.
+    ///
+    /// Returns `Ok(None)` when no `--nvidia-driver-layer` was configured or for DXG.
+    pub fn validate_driver_layer(&self) -> Result<Option<DriverLayerManifest>, String> {
+        let SandboxDevices::Nvidia {
+            driver,
+            driver_layer: Some(layer_dir),
+            ..
+        } = &self.devices
+        else {
+            return Ok(None);
+        };
+        let arch = DriverLayerArch::host_default()
+            .ok_or_else(|| "unsupported host architecture for NVIDIA driver layer".to_owned())?;
+        let config = DriverLayerConfig::new(
+            layer_dir,
+            driver.as_str(),
+            arch,
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        DriverLayerManifest::discover(&config)
+            .map(Some)
+            .map_err(|e| format!("`--nvidia-driver-layer {}`: {e}", layer_dir.display()))
+    }
+
+    /// Validates the configured `--nvidia-driver-layer` directory and materializes
+    /// its files and SONAME symlinks into `dest`.
+    ///
+    /// Returns `Ok(None)` when no `--nvidia-driver-layer` was configured or for DXG.
+    pub fn stage_driver_layer(
+        &self,
+        dest: &Path,
+        mode: MaterializeMode,
+    ) -> Result<Option<DriverLayerManifest>, String> {
+        let Some(manifest) = self.validate_driver_layer()? else {
+            return Ok(None);
+        };
+        manifest.materialize(dest, mode).map_err(|e| {
+            format!(
+                "cannot stage NVIDIA driver layer into {}: {e}",
+                dest.display()
+            )
+        })?;
+        Ok(Some(manifest))
+    }
 }
 
 impl GpuFlags {
@@ -67,6 +135,7 @@ impl GpuFlags {
             "--gpu-broker" => &mut self.broker,
             "--nvidia-driver" => &mut self.nvidia_driver,
             "--nvidia-dev-dir" => &mut self.nvidia_dev_dir,
+            "--nvidia-driver-layer" => &mut self.nvidia_driver_layer,
             "--nvidia-gpu" => {
                 self.nvidia_gpus.push(value);
                 return Ok(());
@@ -87,6 +156,7 @@ impl GpuFlags {
     pub fn resolve(self) -> Result<Option<SandboxGpus>, String> {
         let nvidia = self.nvidia_driver.is_some()
             || self.nvidia_dev_dir.is_some()
+            || self.nvidia_driver_layer.is_some()
             || !self.nvidia_gpus.is_empty();
         let dxg = !self.dxg_adapters.is_empty();
         let Some(broker) = self.broker else {
@@ -100,9 +170,12 @@ impl GpuFlags {
                 return Err("`--gpu-broker` needs `--nvidia-gpu` or `--dxg-adapter`".into());
             }
             (true, true) => return Err("a sandbox gets NVIDIA GPUs or /dev/dxg, not both".into()),
-            (true, false) => {
-                nvidia_devices(self.nvidia_driver, self.nvidia_dev_dir, &self.nvidia_gpus)?
-            }
+            (true, false) => nvidia_devices(
+                self.nvidia_driver,
+                self.nvidia_dev_dir,
+                self.nvidia_driver_layer,
+                &self.nvidia_gpus,
+            )?,
             (false, true) => {
                 let adapters: Vec<WinLuid> = self
                     .dxg_adapters
@@ -129,6 +202,7 @@ impl GpuFlags {
 fn nvidia_devices(
     driver: Option<String>,
     dev_dir: Option<String>,
+    driver_layer: Option<String>,
     specs: &[String],
 ) -> Result<SandboxDevices, String> {
     let driver = driver.ok_or("`--nvidia-gpu` needs `--nvidia-driver <version>`")?;
@@ -144,6 +218,20 @@ fn nvidia_devices(
     if !dev_dir.starts_with('/') {
         return Err("`--nvidia-dev-dir` must be absolute".into());
     }
+    let driver_layer = match driver_layer {
+        Some(dir) => {
+            if !dir.starts_with('/') {
+                return Err("`--nvidia-driver-layer` must be absolute".into());
+            }
+            let trimmed = dir.trim_end_matches('/');
+            Some(PathBuf::from(if trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed
+            }))
+        }
+        None => None,
+    };
     let gpus: Vec<HostGpuConfig> = specs
         .iter()
         .map(|s| parse_nvidia_gpu(s, &driver).map_err(|e| format!("`--nvidia-gpu {s}`: {e}")))
@@ -160,10 +248,30 @@ fn nvidia_devices(
         if earlier.iter().any(|g| g.uuid == gpu.uuid) {
             return twice("a uuid");
         }
+        if let Some(gu) = gpu.guest_uuid
+            && earlier.iter().any(|g| g.guest_uuid == Some(gu))
+        {
+            return twice("a guest-uuid");
+        }
+        let visible_uuid = |g: &HostGpuConfig| {
+            g.mig_slice
+                .as_ref()
+                .map_or_else(|| g.guest_uuid.unwrap_or(g.uuid), |m| m.mig_uuid)
+        };
+        let this_visible = visible_uuid(gpu);
+        if earlier.iter().any(|g| visible_uuid(g) == this_visible) {
+            return Err("`--nvidia-gpu`: guest-visible UUID collides with another GPU".into());
+        }
+        if let Some(gp) = gpu.guest_pci
+            && earlier.iter().any(|g| g.guest_pci == Some(gp))
+        {
+            return twice("a guest-pci");
+        }
     }
     Ok(SandboxDevices::Nvidia {
         driver,
         dev_dir: dev_dir.trim_end_matches('/').to_owned(),
+        driver_layer,
         gpus,
     })
 }
@@ -180,12 +288,13 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
         pci_device_id: 0,
         model_name: String::new(),
         driver_version: driver.to_owned(),
-        uuid: crate::nvidia::GpuUuid([0; 16]),
+        uuid: GpuUuid([0; 16]),
         total_vram_bytes: 0,
         mig_slice: None,
         guest_uuid: None,
         guest_pci: None,
     };
+    let mut mig: Option<(u32, u32, Option<GpuUuid>)> = None;
     let mut seen: Vec<&str> = Vec::new();
     for field in spec.split(',') {
         let (key, val) = field
@@ -214,6 +323,17 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
             }
             "vram" => gpu.total_vram_bytes = val.parse().map_err(|_| bad())?,
             "model" => gpu.model_name = val.to_owned(),
+            "guest-uuid" => gpu.guest_uuid = Some(parse_gpu_uuid(val).ok_or_else(bad)?),
+            "guest-pci" => {
+                let (domain, bus, slot, function) = parse_pci(val).ok_or_else(bad)?;
+                gpu.guest_pci = Some(PciLocation {
+                    domain,
+                    bus,
+                    slot,
+                    function,
+                });
+            }
+            "mig" => mig = Some(parse_mig(val).ok_or_else(bad)?),
             _ => return Err(format!("unknown key `{key}`")),
         }
     }
@@ -221,7 +341,42 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
     if gpu.host_minor >= 255 || !required.iter().all(|k| seen.contains(k)) {
         return Err("needs minor=<0..254>, id=<gpu id>, uuid=GPU-<uuid> and pci=<address>".into());
     }
+    if let Some((gi_id, ci_id, mig_uuid)) = mig {
+        gpu.mig_slice = Some(MigSliceAssignment {
+            gi_id,
+            ci_id,
+            gi_cap_minor: 0,
+            ci_cap_minor: 0,
+            slice_profile: String::new(),
+            mig_uuid: mig_uuid.unwrap_or_else(|| gpu.guest_uuid.unwrap_or(gpu.uuid)),
+            memory_bytes: gpu.total_vram_bytes,
+        });
+    }
     Ok(gpu)
+}
+
+fn parse_mig(s: &str) -> Option<(u32, u32, Option<GpuUuid>)> {
+    let mut parts = s.split(':');
+    let gi: u32 = parts.next()?.parse().ok()?;
+    let ci: u32 = parts.next()?.parse().ok()?;
+    let uuid = match parts.next() {
+        None => None,
+        Some(raw) => Some(parse_mig_or_gpu_uuid(raw)?),
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((gi, ci, uuid))
+}
+
+fn parse_mig_or_gpu_uuid(s: &str) -> Option<GpuUuid> {
+    if s.starts_with("GPU-") {
+        parse_gpu_uuid(s)
+    } else if let Some(rest) = s.strip_prefix("MIG-") {
+        parse_gpu_uuid(&format!("GPU-{rest}"))
+    } else {
+        None
+    }
 }
 
 fn parse_u32(s: &str) -> Option<u32> {
@@ -253,6 +408,9 @@ pub fn parse_luid(s: &str) -> Result<WinLuid, String> {
 }
 
 #[cfg(target_os = "linux")]
+pub use install::InstalledSandboxGpus;
+
+#[cfg(target_os = "linux")]
 mod install {
     use std::sync::Arc;
 
@@ -262,7 +420,10 @@ mod install {
     use super::{SandboxDevices, SandboxGpus};
     use crate::abi::structs::NvIoctlCardInfo;
     use crate::broker_transport::GpuioBrokerTransport;
-    use crate::chardev::{install_dxg_device, install_nvidia_devices};
+    use crate::chardev::{
+        DeviceRegistry, NvidiaDeviceFile, install_dxg_device, install_nvidia_devices,
+        install_nvidia_devices_mappable,
+    };
     use crate::dxg::{DXG_DEVICE_PATH, DxgProxy, probe_host_adapters};
     use crate::nvidia::{HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
     use crate::passthrough::{BrokerTransport, CapabilityMask, PassthroughFd};
@@ -271,6 +432,71 @@ mod install {
     const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
     const NV_ESC_CARD_INFO_IOWR: u64 =
         (3 << 30) | ((CARD_INFO_LEN as u64) << 16) | (0x46 << 8) | 0xC8;
+
+    /// Live handle to the installed sandbox GPU proxy returned by
+    /// [`SandboxGpus::install_mappable`].
+    pub struct InstalledSandboxGpus {
+        kind: InstalledKind,
+    }
+
+    enum InstalledKind {
+        Nvidia {
+            proxy: Arc<NvidiaProxy<GpuioBrokerTransport>>,
+            _device_file: Arc<NvidiaDeviceFile<GpuioBrokerTransport>>,
+        },
+        Dxg {
+            proxy: Arc<DxgProxy<GpuioBrokerTransport>>,
+        },
+    }
+
+    impl InstalledSandboxGpus {
+        /// Returns the live NVIDIA proxy if this sandbox uses NVIDIA GPUs.
+        #[must_use]
+        pub fn nvidia_proxy(&self) -> Option<&Arc<NvidiaProxy<GpuioBrokerTransport>>> {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => Some(proxy),
+                InstalledKind::Dxg { .. } => None,
+            }
+        }
+
+        /// Returns the live DXG proxy if this sandbox uses WSL2 `/dev/dxg`.
+        #[must_use]
+        pub fn dxg_proxy(&self) -> Option<&Arc<DxgProxy<GpuioBrokerTransport>>> {
+            match &self.kind {
+                InstalledKind::Dxg { proxy } => Some(proxy),
+                InstalledKind::Nvidia { .. } => None,
+            }
+        }
+
+        /// Returns tracked GPU bytes (device VRAM + UVM) for spot reclaim / exposure
+        /// reporting. Returns `0` for `/dev/dxg`.
+        #[must_use]
+        pub fn tracked_gpu_bytes(&self) -> u64 {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => proxy.tracked_gpu_bytes(),
+                InstalledKind::Dxg { .. } => 0,
+            }
+        }
+
+        /// Pre-lock check for whether the sandbox's current GPU state is eligible for
+        /// GPU checkpointing, returning a human-readable refusal reason if not.
+        pub fn is_checkpointable(&self) -> Result<(), String> {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => {
+                    proxy.check_checkpointable().map_err(|reasons| {
+                        reasons
+                            .into_iter()
+                            .map(|r| r.to_string())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                }
+                InstalledKind::Dxg { .. } => {
+                    Err("WSL2 /dev/dxg sandboxes are not GPU-checkpointable".into())
+                }
+            }
+        }
+    }
 
     /// Every flag must describe a card the driver lists: same minor, RM id, PCI address
     /// and, when given, PCI ids.
@@ -341,6 +567,29 @@ mod install {
             thread: &RegisteredThread,
             dev: &Filesystem,
         ) -> Result<(), String> {
+            self.install_inner(vfs, thread, dev, None).map(|_| ())
+        }
+
+        /// Like [`Self::install`], but enables guest `mmap()` on NVIDIA device nodes via
+        /// `registry` and returns an [`InstalledSandboxGpus`] handle to the live proxy.
+        /// Any failure leaves no device file the guest could see.
+        pub fn install_mappable(
+            &self,
+            vfs: &Vfs,
+            thread: &RegisteredThread,
+            dev: &Filesystem,
+            registry: Arc<dyn DeviceRegistry>,
+        ) -> Result<InstalledSandboxGpus, String> {
+            self.install_inner(vfs, thread, dev, Some(registry))
+        }
+
+        fn install_inner(
+            &self,
+            vfs: &Vfs,
+            thread: &RegisteredThread,
+            dev: &Filesystem,
+            registry: Option<Arc<dyn DeviceRegistry>>,
+        ) -> Result<InstalledSandboxGpus, String> {
             let broker = self.broker.display();
             let transport = GpuioBrokerTransport::attach_active(&self.broker)
                 .map_err(|e| format!("cannot attach to GPU broker {broker}: {e}"))?;
@@ -349,6 +598,7 @@ mod install {
                     driver,
                     dev_dir,
                     gpus,
+                    ..
                 } => {
                     check_card_table(&transport, dev_dir, gpus)
                         .map_err(|e| format!("GPU broker {broker}: {e}"))?;
@@ -376,9 +626,24 @@ mod install {
                         let what = format!("{dev_dir}/nvidia{}", gpu.host_minor);
                         probe(what, proxy.open_gpu(gpu.virtual_index, O_RDWR))?;
                     }
-                    install_nvidia_devices(vfs, thread, dev, Arc::new(proxy))
-                        .map(|_| ())
-                        .map_err(|e| format!("cannot create NVIDIA device files: {e:?}"))
+                    let proxy = Arc::new(proxy);
+                    let device_file = match registry {
+                        Some(registry) => install_nvidia_devices_mappable(
+                            vfs,
+                            thread,
+                            dev,
+                            Arc::clone(&proxy),
+                            registry,
+                        ),
+                        None => install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)),
+                    }
+                    .map_err(|e| format!("cannot create NVIDIA device files: {e:?}"))?;
+                    Ok(InstalledSandboxGpus {
+                        kind: InstalledKind::Nvidia {
+                            proxy,
+                            _device_file: device_file,
+                        },
+                    })
                 }
                 SandboxDevices::Dxg { adapters } => {
                     let fd = transport
@@ -396,12 +661,35 @@ mod install {
                             missing.b, missing.a
                         ));
                     }
-                    let proxy = DxgProxy::new(transport, adapters.clone());
-                    install_dxg_device(vfs, thread, dev, Arc::new(proxy))
-                        .map_err(|e| format!("cannot create /dev/dxg: {e:?}"))
+                    let proxy = Arc::new(DxgProxy::new(transport, adapters.clone()));
+                    install_dxg_device(vfs, thread, dev, Arc::clone(&proxy))
+                        .map_err(|e| format!("cannot create /dev/dxg: {e:?}"))?;
+                    Ok(InstalledSandboxGpus {
+                        kind: InstalledKind::Dxg { proxy },
+                    })
                 }
             }
         }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+/// Live handle to the installed sandbox GPU proxy (stub on non-Linux hosts).
+pub struct InstalledSandboxGpus {
+    _private: (),
+}
+
+#[cfg(not(target_os = "linux"))]
+impl InstalledSandboxGpus {
+    /// Returns tracked GPU bytes (`0` on non-Linux hosts).
+    #[must_use]
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Pre-lock checkpointability check (stub on non-Linux hosts).
+    pub fn is_checkpointable(&self) -> Result<(), String> {
+        Err("GPU sandboxes need a Linux host".into())
     }
 }
 
@@ -416,10 +704,24 @@ impl SandboxGpus {
     ) -> Result<(), String> {
         Err("GPU sandboxes need a Linux host".into())
     }
+
+    /// The broker runs on Linux only.
+    pub fn install_mappable(
+        &self,
+        _vfs: &rvisor_kernel_fs::Vfs,
+        _thread: &rvisor_kernel_table::RegisteredThread,
+        _dev: &rvisor_kernel_fs::Filesystem,
+        _registry: std::sync::Arc<dyn crate::chardev::DeviceRegistry>,
+    ) -> Result<InstalledSandboxGpus, String> {
+        Err("GPU sandboxes need a Linux host".into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
     fn flags(pairs: &[(&str, &str)]) -> Result<Option<SandboxGpus>, String> {
@@ -431,6 +733,10 @@ mod tests {
     }
 
     const UUID: &str = "GPU-01020304-0506-0708-090a-0b0c0d0e0f10";
+    const UUID2: &str = "GPU-11121314-1516-1718-191a-1b1c1d1e1f20";
+    const GUEST_UUID: &str = "GPU-a1a2a3a4-a5a6-a7a8-a9aa-abacadaeafb0";
+    const GUEST_UUID2: &str = "GPU-b1b2b3b4-b5b6-b7b8-b9ba-bbbcbdbebfc0";
+    const MIG_UUID: &str = "MIG-c1c2c3c4-c5c6-c7c8-c9ca-cbcccdcecfd0";
 
     #[test]
     fn no_gpu_flags_means_no_gpus() {
@@ -450,17 +756,19 @@ mod tests {
         ])
         .unwrap()
         .unwrap();
+        assert_eq!(got.driver_layer(), None);
         let SandboxDevices::Nvidia {
             driver,
             dev_dir,
+            driver_layer,
             gpus,
         } = got.devices
         else {
             panic!("expected NVIDIA devices");
         };
         assert_eq!(
-            (driver.as_str(), dev_dir.as_str()),
-            ("580.196.11", "/host/dev")
+            (driver.as_str(), dev_dir.as_str(), driver_layer),
+            ("580.196.11", "/host/dev", None)
         );
         let g = &gpus[0];
         assert_eq!((g.host_minor, g.host_gpu_id, g.pci_bus), (3, 0x300, 3));
@@ -470,6 +778,88 @@ mod tests {
             (g.total_vram_bytes, g.model_name.as_str()),
             (32 << 30, "RTX")
         );
+        assert_eq!(g.guest_uuid, None);
+        assert_eq!(g.guest_pci, None);
+        assert_eq!(g.mig_slice, None);
+    }
+
+    #[test]
+    fn nvidia_gpu_spec_parses_guest_uuid_guest_pci_mig_and_driver_layer() {
+        let spec0 = format!(
+            "minor=3,id=0x300,uuid={UUID},pci=0000:03:00.0,vram=10737418240,guest-uuid={GUEST_UUID},guest-pci=0000:00:01.0,mig=1:2"
+        );
+        let spec1 = format!(
+            "minor=4,id=0x400,uuid={UUID2},pci=0000:04:00.0,guest-uuid={GUEST_UUID2},guest-pci=0000:00:02.1,mig=3:0:{MIG_UUID}"
+        );
+        let got = flags(&[
+            ("--gpu-broker", "/run/b.sock"),
+            ("--nvidia-driver", "580.196.11"),
+            ("--nvidia-driver-layer", "/var/lib/rvisor/driver-layer/"),
+            ("--nvidia-gpu", &spec0),
+            ("--nvidia-gpu", &spec1),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            got.driver_layer(),
+            Some(Path::new("/var/lib/rvisor/driver-layer"))
+        );
+        let SandboxDevices::Nvidia {
+            driver_layer, gpus, ..
+        } = got.devices
+        else {
+            panic!("expected NVIDIA devices");
+        };
+        assert_eq!(
+            driver_layer,
+            Some(PathBuf::from("/var/lib/rvisor/driver-layer"))
+        );
+        assert_eq!(gpus.len(), 2);
+
+        let g0 = &gpus[0];
+        assert_eq!(g0.guest_uuid, parse_gpu_uuid(GUEST_UUID));
+        assert_eq!(
+            g0.guest_pci,
+            Some(PciLocation {
+                domain: 0,
+                bus: 0,
+                slot: 1,
+                function: 0,
+            })
+        );
+        let m0 = g0.mig_slice.as_ref().expect("mig slice 0");
+        assert_eq!((m0.gi_id, m0.ci_id), (1, 2));
+        assert_eq!(m0.mig_uuid, parse_gpu_uuid(GUEST_UUID).unwrap());
+        assert_eq!(m0.memory_bytes, 10 << 30);
+
+        let g1 = &gpus[1];
+        assert_eq!(g1.guest_uuid, parse_gpu_uuid(GUEST_UUID2));
+        assert_eq!(
+            g1.guest_pci,
+            Some(PciLocation {
+                domain: 0,
+                bus: 0,
+                slot: 2,
+                function: 1,
+            })
+        );
+        let m1 = g1.mig_slice.as_ref().expect("mig slice 1");
+        assert_eq!((m1.gi_id, m1.ci_id), (3, 0));
+        assert_eq!(m1.mig_uuid.0[0], 0xc1);
+    }
+
+    #[test]
+    fn driver_layer_root_path_is_preserved() {
+        let spec = format!("minor=0,id=1,uuid={UUID},pci=0000:01:00.0");
+        let got = flags(&[
+            ("--gpu-broker", "/b"),
+            ("--nvidia-driver", "580.196.11"),
+            ("--nvidia-driver-layer", "/"),
+            ("--nvidia-gpu", &spec),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.driver_layer(), Some(Path::new("/")));
     }
 
     #[test]
@@ -477,6 +867,7 @@ mod tests {
         let got = flags(&[("--gpu-broker", "/b"), ("--dxg-adapter", "1:abc")])
             .unwrap()
             .unwrap();
+        assert_eq!(got.driver_layer(), None);
         assert_eq!(
             got.devices,
             SandboxDevices::Dxg {
@@ -510,6 +901,10 @@ mod tests {
             assert!(err.contains(want), "{err:?} does not say {want:?}");
         };
         refused(flags(&[("--nvidia-gpu", &g0)]), "need `--gpu-broker");
+        refused(
+            flags(&[("--nvidia-driver-layer", "/opt/nv")]),
+            "need `--gpu-broker",
+        );
         refused(flags(&[("--gpu-broker", "/b")]), "needs `--nvidia-gpu` or");
         refused(
             flags(&[("--gpu-broker", "/b"), ("--nvidia-gpu", &g0)]),
@@ -536,6 +931,68 @@ mod tests {
             nv(&[("--nvidia-gpu", &g0), ("--nvidia-gpu", &gpu(1, 2, 0x10))]),
             "a uuid given twice",
         );
+        // Duplicate guest-uuid across entries.
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},guest-uuid={GUEST_UUID}")),
+                ("--nvidia-gpu", &format!("{g1},guest-uuid={GUEST_UUID}")),
+            ]),
+            "a guest-uuid given twice",
+        );
+        // guest-uuid colliding with another GPU's effective (host) UUID.
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &g0),
+                ("--nvidia-gpu", &format!("{g1},guest-uuid={UUID}")),
+            ]),
+            "guest-visible UUID collides",
+        );
+        // Duplicate guest-pci across entries.
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},guest-pci=0000:00:01.0")),
+                ("--nvidia-gpu", &format!("{g1},guest-pci=0000:00:01.0")),
+            ]),
+            "a guest-pci given twice",
+        );
+        // Malformed guest-uuid, guest-pci, mig.
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},guest-uuid=not-a-uuid"))]),
+            "bad guest-uuid",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},guest-pci=0000:zz:00.0"))]),
+            "bad guest-pci",
+        );
+        refused(nv(&[("--nvidia-gpu", &format!("{g0},mig=1"))]), "bad mig");
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:2:bad-uuid"))]),
+            "bad mig",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:2:{MIG_UUID}:extra"))]),
+            "bad mig",
+        );
+        // Duplicate MIG UUID across two GPUs must be rejected.
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},mig=1:0:{MIG_UUID}")),
+                ("--nvidia-gpu", &format!("{g1},mig=2:0:{MIG_UUID}")),
+            ]),
+            "guest-visible UUID collides",
+        );
+        // MIG UUID colliding with another GPU's guest-uuid must be rejected.
+        let mig_as_gpu_uuid = MIG_UUID.replacen("MIG-", "GPU-", 1);
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},mig=1:0:{MIG_UUID}")),
+                (
+                    "--nvidia-gpu",
+                    &format!("{g1},guest-uuid={mig_as_gpu_uuid}"),
+                ),
+            ]),
+            "guest-visible UUID collides",
+        );
         refused(
             nv(&[("--nvidia-gpu", &format!("{g0},minor=7"))]),
             "key `minor` given twice",
@@ -561,8 +1018,31 @@ mod tests {
             "not both",
         );
         refused(
+            flags(&[
+                ("--gpu-broker", "/b"),
+                ("--dxg-adapter", "0:1"),
+                ("--nvidia-driver-layer", "/opt/nv"),
+            ]),
+            "not both",
+        );
+        refused(
             nv(&[("--nvidia-gpu", &g0), ("--nvidia-dev-dir", "dev")]),
             "absolute",
+        );
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &g0),
+                ("--nvidia-driver-layer", "rel/layer"),
+            ]),
+            "absolute",
+        );
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &g0),
+                ("--nvidia-driver-layer", "/a"),
+                ("--nvidia-driver-layer", "/b"),
+            ]),
+            "duplicate flag",
         );
         refused(
             flags(&[("--gpu-broker", "/b"), ("--dxg-adapter", "zz")]),
@@ -581,5 +1061,71 @@ mod tests {
             "duplicate flag",
         );
         refused(flags(&[("--gpu-broker", "")]), "needs a value");
+    }
+
+    #[test]
+    fn validate_and_stage_driver_layer_wrappers() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rvisor-gpu-sandbox-layer-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let Some(arch) = DriverLayerArch::host_default() else {
+            return;
+        };
+        let src_root = root.join("host");
+        let lib_dir = src_root.join(arch.default_host_lib_dirs()[0]);
+        let bin_dir = src_root.join(DriverLayerArch::default_host_bin_dirs()[0]);
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Minimal valid ELF64 ET_DYN header matching host arch.
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&arch.elf_machine().to_le_bytes());
+        fs::write(lib_dir.join("libcuda.so.580.196.11"), &elf).unwrap();
+        fs::write(lib_dir.join("libnvidia-ml.so.580.196.11"), &elf).unwrap();
+        fs::write(bin_dir.join("nvidia-smi"), &elf).unwrap();
+
+        let spec = format!("minor=0,id=1,uuid={UUID},pci=0000:01:00.0");
+        let sandbox = flags(&[
+            ("--gpu-broker", "/b"),
+            ("--nvidia-driver", "580.196.11"),
+            ("--nvidia-driver-layer", src_root.to_str().unwrap()),
+            ("--nvidia-gpu", &spec),
+        ])
+        .unwrap()
+        .unwrap();
+
+        let manifest = sandbox
+            .validate_driver_layer()
+            .expect("validate driver layer")
+            .expect("Some(manifest)");
+        assert_eq!(manifest.driver_version, "580.196.11");
+        assert!(manifest.entries.iter().any(|e| e.name == "libcuda.so"));
+
+        let staged = root.join("staged");
+        sandbox
+            .stage_driver_layer(&staged, MaterializeMode::Copy)
+            .expect("stage driver layer")
+            .expect("Some(manifest)");
+        let expected_lib = staged
+            .join(arch.default_guest_lib_dir().trim_start_matches('/'))
+            .join("libcuda.so.580.196.11");
+        assert!(expected_lib.is_file());
     }
 }

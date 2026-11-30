@@ -1460,6 +1460,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         self.with_object_tree(|t| t.total_device_vram_bytes())
     }
 
+    /// Combined tracked GPU device VRAM and UVM bytes across all RM clients.
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        self.with_object_tree(|t| t.total_tracked_gpu_bytes())
+    }
+
     /// Arm the snapshot gate AFTER all CUDA process locks have succeeded.
     pub fn arm_gate_after_locks(&self, locks_acquired: bool) -> Result<(), NvidiaError> {
         self.gate.arm_after_locks(locks_acquired)
