@@ -10,6 +10,7 @@
 
 pub mod bucket;
 pub mod clock;
+pub mod compactor;
 pub mod error;
 pub mod log;
 pub mod proto;
@@ -19,17 +20,21 @@ pub mod tree;
 
 pub use bucket::{ExternalObjectMeta, ExternalObjectStore, InMemoryBucketStore};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use compactor::{
+    CompactionConfig, CompactionReport, DEFAULT_COMPACTION_MIN_EXTENTS, DEFAULT_COMPACTOR_JOB_ID,
+    VolumeCompactor, compact_volume_extents,
+};
 pub use error::{QuotaKind, VolumeError};
 pub use log::{LocalWalVolumeLog, LogEntry, RaftVolumeLog, VolumeLog, WAL_MAGIC, WAL_VERSION};
 pub use proto::{
-    ByteRangeLock, CompactSwap, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
-    ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef, ExternalPin, FileKind, HeldLease,
-    ImportedBucketObject, InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockResult,
-    MAX_VOLUME_FRAME_LEN, MIN_VOLUME_PROTO_VERSION, OwnershipMap, ROOT_INODE, RecallNotice,
-    RecallReason, SessionId, SnapshotId, VOLUME_FRAME_MAGIC, VOLUME_PROTO_VERSION, VolumeConfig,
-    VolumeFrameHeader, VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest,
-    VolumeRequestEnvelope, VolumeResponse, WireVolumeError, is_supported_volume_version,
-    negotiate_volume_version,
+    ByteRangeLock, CompactSwap, DEFAULT_MAX_VOLUME_GC_ROOTS, DirBatchOp, DirEntry, DirLeaseEpoch,
+    EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef,
+    ExternalPin, FileKind, HeldLease, ImportedBucketObject, InodeAttr, InodeId, LeaseEpoch,
+    LeaseMode, LockKind, LockResult, MAX_GC_ROOTS_PAGE, MAX_VOLUME_FRAME_LEN,
+    MIN_VOLUME_PROTO_VERSION, OwnershipMap, ROOT_INODE, RecallNotice, RecallReason, SessionId,
+    SnapshotId, VOLUME_FRAME_MAGIC, VOLUME_PROTO_VERSION, VolumeConfig, VolumeFrameHeader,
+    VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
+    WireVolumeError, is_supported_volume_version, negotiate_volume_version,
 };
 pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};
 pub use service::{SnapshotRecord, VolumeService, VolumeServiceConfig};
