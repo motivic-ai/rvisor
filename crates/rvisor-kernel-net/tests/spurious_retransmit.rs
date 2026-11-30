@@ -786,3 +786,102 @@ fn paws_allows_one_tick_and_a_disordered_duplicate_ack() {
         .unwrap();
     assert_eq!(&buf[..n], b"one");
 }
+
+#[test]
+fn rto_retransmit_is_counted_in_undo_retrans() {
+    let mut net = TestNet::with_config(TcpConfig {
+        enable_tlp: false,
+        ..TcpConfig::default()
+    });
+    let opts = TcpOptions {
+        mss: Some(MSS as u16),
+        sack_permitted: true,
+        ..Default::default()
+    };
+    let (sock, peer) = net.create_active_established_v4(9001, 0x2000_0000, opts);
+
+    // Send 2 MSS segments; none are acknowledged yet.
+    let segs = 2usize;
+    net.stack
+        .tcp_send(sock, &vec![0x42u8; segs * MSS], net.now_us)
+        .unwrap();
+    let tx1 = net.pop_tx_tcp().expect("seg1").1;
+    let tx2 = net.pop_tx_tcp().expect("seg2").1;
+    net.drain_all_tx();
+
+    // Advance past RTO so seg1 is retransmitted by the RTO path (undo_retrans == 1).
+    net.advance_ms(500);
+    let rto_seg = net.pop_tx_tcp().expect("RTO retransmit of seg1").1;
+    assert_eq!(rto_seg.seq, tx1.seq);
+    assert_eq!(net.stack.tcp_engine().recovery_stats().rtos, 1);
+
+    // Partial ACK for seg1 triggers go-back-N retransmit of seg2 (undo_retrans == 2).
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        tx2.seq,
+        TCP_ACK,
+        65_535,
+        &TcpOptions::default(),
+        &[],
+    );
+    let gbn_seg = net.pop_tx_tcp().expect("go-back-N retransmit of seg2").1;
+    assert_eq!(gbn_seg.seq, tx2.seq);
+
+    // A single D-SACK (only 1 of 2 retransmissions shown spurious) must NOT undo the RTO.
+    let dsack_opts = TcpOptions {
+        sack_blocks: [
+            (tx2.seq, tx2.seq.wrapping_add(MSS as u32)),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ],
+        sack_count: 1,
+        ..Default::default()
+    };
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        tx2.seq.wrapping_add(MSS as u32),
+        TCP_ACK,
+        65_535,
+        &dsack_opts,
+        &[],
+    );
+    assert_eq!(
+        net.stack.tcp_engine().recovery_stats().undos,
+        0,
+        "one D-SACK must not undo an RTO episode with two retransmissions"
+    );
+
+    // A second D-SACK accounts for the remaining retransmission and may undo.
+    let dsack2_opts = TcpOptions {
+        sack_blocks: [
+            (tx1.seq, tx1.seq.wrapping_add(MSS as u32)),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ],
+        sack_count: 1,
+        ..Default::default()
+    };
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        tx2.seq.wrapping_add(MSS as u32),
+        TCP_ACK,
+        65_535,
+        &dsack2_opts,
+        &[],
+    );
+    assert_eq!(net.stack.tcp_engine().recovery_stats().undos, 1);
+}

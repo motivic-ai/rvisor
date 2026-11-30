@@ -1458,9 +1458,9 @@ impl TcpShard {
 
             // D-SACK undo, like Linux once every retransmission of the episode came back as a
             // duplicate (`undo_retrans`).
-            if dsack_seen && self.aux[idx].prior_cc.valid {
+            if dsack_seen && self.aux[idx].prior_cc.valid && self.aux[idx].undo_retrans > 0 {
                 let aux = &mut self.aux[idx];
-                aux.undo_retrans = aux.undo_retrans.saturating_sub(1);
+                aux.undo_retrans -= 1;
                 if aux.undo_retrans == 0 {
                     congestion::undo_spurious_loss(&mut hot, &mut warm, &mut aux.prior_cc);
                     self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
@@ -3069,6 +3069,8 @@ impl TcpShard {
                                 sink,
                             );
                             self.aux[idx].high_rxt = rxt_seq.wrapping_add(len as u32);
+                            self.aux[idx].undo_retrans =
+                                self.aux[idx].undo_retrans.saturating_add(1);
                         } else if (hot.flags & HOT_FLAG_FIN_SENT) != 0
                             && seq_lt(hot.snd_una, hot.snd_nxt)
                         {
