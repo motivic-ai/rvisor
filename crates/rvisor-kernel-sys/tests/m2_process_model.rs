@@ -31,7 +31,8 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, ProcProcessProvider, Vfs};
-use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_mm::{MmConfig, MmManager, VdsoConfig};
+use rvisor_kernel_platform::vdso::{vdso_page_for_layout, vvar_page_for_layout};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink, LinuxHost};
 use rvisor_kernel_sys::process::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_NEWNS,
@@ -286,11 +287,27 @@ struct Env {
 
 impl Env {
     fn new(arch: ArchKind) -> (Self, NewTask) {
-        Self::with_guest_cpu(arch, rvisor_kernel_arch::CpuFeatures::default())
+        Self::with_config(
+            arch,
+            MmConfig::default(),
+            rvisor_kernel_arch::CpuFeatures::default(),
+        )
+    }
+
+    fn with_mm_config(arch: ArchKind, mm_config: MmConfig) -> (Self, NewTask) {
+        Self::with_config(arch, mm_config, rvisor_kernel_arch::CpuFeatures::default())
     }
 
     fn with_guest_cpu(
         arch: ArchKind,
+        guest_cpu: rvisor_kernel_arch::CpuFeatures,
+    ) -> (Self, NewTask) {
+        Self::with_config(arch, MmConfig::default(), guest_cpu)
+    }
+
+    fn with_config(
+        arch: ArchKind,
+        mm_config: MmConfig,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
     ) -> (Self, NewTask) {
         let _ = host_state();
@@ -303,7 +320,7 @@ impl Env {
                 tasks.table_set(),
                 Arc::clone(&pool),
                 Arc::clone(&platform),
-                MmConfig::default(),
+                mm_config,
             )
             .unwrap(),
         );
@@ -1182,6 +1199,100 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
         assert!(files.get_fd_flags(keep_fd).is_ok());
         assert_eq!(files.get_fd_flags(cloexec_fd), Err(Errno::EBADF));
         drop(files);
+        env.teardown(init);
+    }
+}
+
+/// A forked child, a thread and an exec'd image all map the one `vvar` page and the
+/// vDSO image, and `execve` announces the vDSO in the new image's auxv.
+#[test]
+fn fork_clone_and_execve_keep_the_vdso_pages_and_at_sysinfo_ehdr() {
+    const AT_NULL: u64 = 0;
+    const AT_SYSINFO_EHDR: u64 = 33;
+    for arch in ARCHES {
+        let layout = NullPlatform::new(arch).layout();
+        let vvar_va = vvar_page_for_layout(&layout).unwrap();
+        let vdso_va = vdso_page_for_layout(&layout).unwrap();
+        let image = b"\x7fELF stand-in vDSO image".to_vec();
+        let (mut env, mut init) = Env::with_mm_config(
+            arch,
+            MmConfig {
+                vdso: Some(VdsoConfig {
+                    vvar_va,
+                    vdso_va,
+                    image: image.clone(),
+                }),
+                ..MmConfig::default()
+            },
+        );
+        assert_eq!(GuestMm::vdso_base(env.mm.as_ref()), Some(vdso_va));
+        let vvar = env.mm.vvar_slice().unwrap();
+        // What the warden's `vvar` writer publishes, as every address space sees it.
+        let publish = |env: &Env, word: u32| {
+            env.pool
+                .copy_to_guest(vvar.extent, 0, &word.to_le_bytes())
+                .unwrap()
+        };
+        let sees = |env: &Env, a: Handle<AddressSpace>, word: u32| {
+            let mut got = vec![0u8; image.len()];
+            env.mm.copy_in(a, vdso_va, &mut got).unwrap();
+            assert_eq!(got, image, "{arch:?}: vDSO image");
+            assert_eq!(env.read_u32(a, vvar_va), word, "{arch:?}: vvar page");
+        };
+        publish(&env, 1);
+        sees(&env, init.address_space, 1);
+
+        let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        ret(env.clone(&mut init, flags, page + 0x800, 0, 0, 0));
+        let thread = env.take_spawned();
+        assert_eq!(thread.address_space, init.address_space);
+
+        ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        assert_ne!(child.address_space, init.address_space);
+        sees(&env, child.address_space, 1);
+
+        // The forked child execs: a third address space.
+        let elf = proc_model_fixture(arch);
+        env.put_file(&child, b"/proc-model", &elf);
+        let (path, argv) = (page + 0x100, page + 0x400);
+        env.write(child.address_space, path, b"/proc-model\0");
+        env.write(child.address_space, argv, &path.to_le_bytes());
+        env.write(child.address_space, argv + 8, &0u64.to_le_bytes());
+        assert_eq!(
+            env.sys(&mut child, "execve", [path, argv, argv + 8, 0, 0, 0]),
+            SyscallOutcome::NoWriteReturn
+        );
+        let read_u64 = |env: &Env, addr: u64| {
+            let mut b = [0u8; 8];
+            env.mm.copy_in(child.address_space, addr, &mut b).unwrap();
+            u64::from_le_bytes(b)
+        };
+        // Stack at entry: argc, argv[0], NULL, envp NULL, then auxv pairs.
+        let sp = env.tasks.general_regs(&child.owner).sp;
+        assert_eq!(read_u64(&env, sp), 1, "argc");
+        let mut at = sp + 8 * 4;
+        let mut sysinfo_ehdr = None;
+        loop {
+            let (key, value) = (read_u64(&env, at), read_u64(&env, at + 8));
+            if key == AT_NULL {
+                break;
+            }
+            if key == AT_SYSINFO_EHDR {
+                sysinfo_ehdr = Some(value);
+            }
+            at += 16;
+        }
+        assert_eq!(sysinfo_ehdr, Some(vdso_va), "{arch:?}: AT_SYSINFO_EHDR");
+
+        // One page behind all three address spaces: a later publish reaches each.
+        publish(&env, 2);
+        sees(&env, init.address_space, 2);
+        sees(&env, child.address_space, 2);
+
+        env.exit(thread, TaskExit::Exited(0));
+        env.exit(child, TaskExit::Exited(0));
         env.teardown(init);
     }
 }

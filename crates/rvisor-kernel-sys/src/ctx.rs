@@ -181,7 +181,12 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
-    /// Fresh address space holding only the Rule H2 trampoline (`execve`).
+    /// Guest address of the vDSO mapped into every address space (`AT_SYSINFO_EHDR`).
+    fn vdso_base(&self) -> Option<u64> {
+        None
+    }
+
+    /// Fresh address space holding only the Rule H2 trampoline and vDSO pages (`execve`).
     fn create_address_space(
         &self,
         thread: &RegisteredThread,
@@ -454,6 +459,10 @@ impl<P: Platform> GuestMm for MmManager<P> {
 
     fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
         MmManager::platform_space(self, as_handle)
+    }
+
+    fn vdso_base(&self) -> Option<u64> {
+        MmManager::vdso_base(self)
     }
 
     fn create_address_space(

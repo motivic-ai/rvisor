@@ -205,7 +205,11 @@ fn wait(
             };
             let res = match absolute_clock {
                 Some(clock) => clock.absolute_timespec(ts),
-                None => timespec_to_nanos(ts).map(|ns| ClockId::Monotonic.deadline_after(ns)),
+                None => timespec_to_nanos(ts).map(|ns| {
+                    ctx.tasks
+                        .clock_rebase()
+                        .deadline_after(ClockId::Monotonic, ns)
+                }),
             };
             match res {
                 Ok(dl) => Some(dl),

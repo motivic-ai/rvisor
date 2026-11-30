@@ -706,10 +706,11 @@ impl CreateInodeSpec {
     /// A `mknod(2)` FIFO, socket or device node: `mode` carries type and permissions.
     /// Character devices open as the device `rdev` names; FIFOs open a pipe.
     pub fn special(mode: u32, rdev: u64) -> Self {
-        let file_kind = if mode & S_IFMT == S_IFCHR {
-            FileKind::CHAR_DEV
-        } else {
-            FileKind::UNKNOWN
+        let file_kind = match mode & S_IFMT {
+            S_IFCHR => FileKind::CHAR_DEV,
+            crate::abi::S_IFIFO => FileKind::PIPE,
+            crate::abi::S_IFSOCK => FileKind::UNIX_SOCKET,
+            _ => FileKind::UNKNOWN,
         };
         Self {
             mode,
@@ -2557,10 +2558,18 @@ impl Filesystem {
     ) -> Result<(), Errno> {
         validate_component_name(name)?;
         if name == b"." {
-            return Err(Errno::EINVAL);
+            return Err(if expect_dir {
+                Errno::EINVAL
+            } else {
+                Errno::EISDIR
+            });
         }
         if name == b".." {
-            return Err(Errno::ENOTEMPTY);
+            return Err(if expect_dir {
+                Errno::ENOTEMPTY
+            } else {
+                Errno::EISDIR
+            });
         }
         let name_hash = hash_name(name);
         let key_hash = hash_parent_name(parent, name_hash);

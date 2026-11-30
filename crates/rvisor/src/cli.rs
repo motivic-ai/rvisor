@@ -330,6 +330,10 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
                 let raw = next_value(args, &mut i, "--mode")?;
                 req.mode = parse_create_mode(&raw).map_err(CliExit::from_sdk)?;
             }
+            "--runtime" => {
+                let raw = next_value(args, &mut i, "--runtime")?;
+                req.runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+            }
             "--job-id" | "--sandbox-id" => {
                 let flag = args[i].clone();
                 let raw = next_value(args, &mut i, &flag)?;
@@ -361,7 +365,7 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
-                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;
@@ -431,10 +435,11 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         println!("(no sandboxes)");
     } else {
         println!(
-            "{:<14} {:<16} {:<10} {:<10} {:<10}",
-            "JOB_ID", "STATE", "WORKER", "TIER", "EXIT_CODE"
+            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+            "JOB_ID", "STATE", "RUNTIME", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
+            let runtime = sb.runtime.map_or("-", job_runtime_str);
             let worker = sb
                 .worker_id
                 .map_or_else(|| "-".to_owned(), |w| w.to_string());
@@ -444,9 +449,10 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
             println!(
-                "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
                 sb.id_string(),
                 sb.state,
+                runtime,
                 worker,
                 tier,
                 exit
@@ -1008,7 +1014,7 @@ fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
-                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;
@@ -1072,7 +1078,7 @@ fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
-                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;
@@ -1194,12 +1200,14 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         println!("(no workers)");
     } else {
         println!(
-            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-            "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "RECLAIMABLE", "ACTIVE"
+            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+            "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
         );
         for w in &workers {
             let endpoint = w.endpoint.as_deref().unwrap_or("-");
             let arch = w.arch.as_deref().unwrap_or("-");
+            let region = w.region_id.as_deref().unwrap_or("-");
+            let az = w.az_id.as_deref().unwrap_or("-");
             let reclaim = w
                 .reclaimable
                 .map_or_else(|| "-".to_owned(), |b| b.to_string());
@@ -1207,8 +1215,8 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 .active_sandboxes
                 .map_or_else(|| "-".to_owned(), |n| n.to_string());
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-                w.worker_id, w.state, endpoint, arch, reclaim, active
+                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
             );
         }
     }
@@ -1389,12 +1397,14 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             println!("(no workers)");
         } else {
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-                "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "RECLAIMABLE", "ACTIVE"
+                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
             );
             for w in &resp.workers {
                 let endpoint = w.endpoint.as_deref().unwrap_or("-");
                 let arch = w.arch.as_deref().unwrap_or("-");
+                let region = w.region_id.as_deref().unwrap_or("-");
+                let az = w.az_id.as_deref().unwrap_or("-");
                 let reclaim = w
                     .reclaimable
                     .map_or_else(|| "-".to_owned(), |b| b.to_string());
@@ -1402,8 +1412,8 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .active_sandboxes
                     .map_or_else(|| "-".to_owned(), |n| n.to_string());
                 println!(
-                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-                    w.worker_id, w.state, endpoint, arch, reclaim, active
+                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                    w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
                 );
             }
         }
@@ -3635,6 +3645,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     }
     println!("job_id: {}", info.id_string());
     println!("state: {}", info.state);
+    if let Some(rt) = info.runtime {
+        println!("runtime: {}", job_runtime_str(rt));
+    }
     if let Some(w) = info.worker_id {
         println!("worker_id: {w}");
     }
@@ -3780,6 +3793,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --request-id <32-HEX>                   Explicit idempotency request ID\n\
              \x20 --mode <create|resume>                  Create new or resume existing sandbox (default: create)\n\
+             \x20 --runtime <rvisor|bare>                 Isolation runtime (default: rvisor; bare requires admin key)\n\
              \x20 --job-id <SHARD:SEQ>                    Target job ID when --mode resume (alias: --sandbox-id)\n\
              \x20 --image <REF>                           Image reference\n\
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
@@ -3968,7 +3982,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\
              \x20                              the env file names PATH, never the key\n\
              \x20 --insecure-no-auth           Allow a non-loopback --listen without a key\n\
-             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
+             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_RPC_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
              \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\

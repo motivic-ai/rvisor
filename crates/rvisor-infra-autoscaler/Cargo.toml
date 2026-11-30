@@ -12,6 +12,11 @@ rvisor-protocol = { workspace = true }
 rvisor-infra-data = { workspace = true }
 rvisor-infra-membership = { workspace = true }
 rvisor-infra-scheduler = { workspace = true }
+ring = { workspace = true }
+sha2 = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 rvisor-blob = { workspace = true }
@@ -19,3 +24,7 @@ rvisor-infra-log = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "des_backtest"
+harness = false

@@ -2500,6 +2500,149 @@ exit=0
 
 </details>
 
+## Two-Machine Remote Stack Scoreboard (EC2 c7i.xlarge, Issue #859 / #356)
+
+- **Commit:** `d1fab8803db079cb9582b9eaa87ab93c24058399` (`main`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-data`, `rvisor-worker`, `rvisor-warden`), Python 3.12.3
+- **Machines & network:** 2× AWS EC2 `c7i.xlarge` (4 vCPU Intel Xeon Platinum 8488C, 8 GiB RAM, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws`), single AZ (`us-east-1c`), single VPC private subnet, intra-SG TCP open between the two VMs, zero external ingress. Inter-VM ICMP ping RTT: `0.380 / 0.515 / 0.641 ms` (min / avg / max, mdev `0.084 ms`, 5 packets, 0% packet loss).
+- **Exact commands:**
+  - Server (Machine A):
+    `rvisor local up --mode real --worker real --bin-dir target/release --listen <HOST_A_IP>:18080 --api-key-file <api_key_file> --client-env <client_env_file>`
+  - Client (Machine B, 3 back-to-back trials with `<client_env_file>` sourced):
+    `python3 e2e/run_e2e.py --tier g1,rpc,remote --remote-iters 20`
+
+### 3-Run Summary (`n=20` real-guest lifecycles / trial = 60 total; `n=200` `GET /v1/sandboxes/<id>` polls / trial = 600 total)
+
+| Metric | Run 1 | Run 2 | Run 3 | Notes |
+|---|---|---|---|---|
+| Inter-VM ping RTT (min / avg / max) | `0.380 / 0.515 / 0.641 ms` | *(same host pair)* | *(same host pair)* | 5 packets, 0% loss, mdev `0.084 ms` |
+| `get_sandbox_rtt_ms` p50 (min–max, `n=200`) | `0.614 ms` (`0.336–0.840`) | `0.617 ms` (`0.349–1.063`) | `0.789 ms` (`0.406–1.029`) | HTTP keep-alive `GET /v1/sandboxes/<id>` |
+| `create_to_ready_ms` p50 (min–max, `n=20`) | `27.203 ms` (`24.392–28.407`) | `26.192 ms` (`24.856–30.478`) | `26.872 ms` (`24.866–28.772`) | Real-guest lifecycle (`rvisor-worker` + `rvisor-warden`) |
+| `terminate_to_exit_ms` p50 (min–max, `n=20`) | `29.291 ms` (`21.820–32.117`) | `29.782 ms` (`27.615–37.049`) | `27.671 ms` (`24.965–30.906`) | SIGTERM delivery to recorded exit |
+| `remote.auth_enforced` (`401` without key) | `1.09 ms` | `1.13 ms` | `1.59 ms` | Unauthenticated `GET` rejected with HTTP 401 |
+| Exit code `0` / SIGTERM retries | `20/20` / `0` | `20/20` / `0` | `20/20` / `0` | `60/60` exit code `0`, `0` retries overall |
+| Suite result (`g1,rpc,remote`) | `9 passed, 1 skipped, 0 failed` | `9 passed, 1 skipped, 0 failed` | `9 passed, 1 skipped, 0 failed` | `rpc.rvrp_endpoint` skipped (see below) |
+
+### Findings & Follow-ups
+
+- `get_sandbox_rtt_ms` p50 (`0.614–0.789 ms`) sits just `~0.10–0.27 ms` above the raw inter-VM ICMP ping (`0.515 ms` avg), confirming minimal HTTP/JSON/keep-alive overhead across two hosts on a private VPC subnet.
+- `rpc.rvrp_endpoint` reported `[SKIP] RVISOR_RPC_URL not set (server without RVRP)` in all 3 trials because `rvisor local up --listen <HOST_A_IP>:18080 --client-env` wrote `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_SPEC_DIGEST` without emitting a remote `RVISOR_RPC_URL` into `--client-env` (follow-up tracked in `devex`).
+- `--tier shell` (interactive Ubuntu bash PTY across two machines) awaits the remaining `#356` shell seam PRs (`#422`, `#694`, `#695`).
+
+### Not Measured Here
+
+- `RVRP` v2 (`rvrp://` / `rvrps://`) cross-host transport
+- `--tier shell` two-machine interactive PTY
+- Cross-AZ or cross-region WAN links
+- `arm64` EC2 instances
+
+<details><summary>verbatim raw output — server startup + client ping RTT & 3 back-to-back trials (Issue #859)</summary>
+
+#### Server metadata & startup (`req-859-server.txt`, header + tail)
+
+```text
+role: server
+commit: d1fab8803db079cb9582b9eaa87ab93c24058399
+Linux 7.0.0-1018-aws
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+    Updating crates.io index
+   Compiling xtask v0.1.0 (<repo>/crates/xtask)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.19s
+     Running `target/debug/xtask fixtures --arch x86_64`
+==> Built musl-static x86_64 fixtures in <repo>/target/fixtures/x86_64-linux-musl
+ Downloading crates ...
+...
+   Compiling rvisor-infra-data v0.1.0 (<repo>/crates/rvisor-infra-data)
+    Finished `release` profile [optimized] target(s) in 3m 40s
+step=build exit=0
+step=stack_start exit=0
+RVISOR_API_URL=http://<HOST_A_IP>:18080
+RVISOR_API_KEY=<redacted>
+RVISOR_SPEC_DIGEST=364e74796837b1a5f9d43fee269bc94d18e7a723050b5c8b7e9deca4ffd6522e
+step=coord exit=0
+```
+
+#### Client output — ping RTT + 3 back-to-back `e2e/run_e2e.py` trials (verbatim)
+
+```text
+role: client
+commit: d1fab8803db079cb9582b9eaa87ab93c24058399
+Linux 7.0.0-1018-aws
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+=== waiting for server ===
+step=wait_server exit=0
+=== inter-VM ping RTT ===
+PING <HOST_A_IP> (<HOST_A_IP>) 56(84) bytes of data.
+64 bytes from <HOST_A_IP>: icmp_seq=1 ttl=64 time=0.380 ms
+64 bytes from <HOST_A_IP>: icmp_seq=2 ttl=64 time=0.493 ms
+64 bytes from <HOST_A_IP>: icmp_seq=3 ttl=64 time=0.641 ms
+64 bytes from <HOST_A_IP>: icmp_seq=4 ttl=64 time=0.544 ms
+64 bytes from <HOST_A_IP>: icmp_seq=5 ttl=64 time=0.518 ms
+
+--- <HOST_A_IP> ping statistics ---
+5 packets transmitted, 5 received, 0% packet loss, time 4078ms
+rtt min/avg/max/mdev = 0.380/0.515/0.641/0.084 ms
+=== remote run 1 ===
+=== rvisor e2e (Linux 7.0.0-1018-aws x86_64, Python 3.12.3, api_url=http://<HOST_A_IP>:18080) ===
+[PASS] g1.health_and_workers                                 (  3.17 ms)  health=ok, workers=1
+[PASS] g1.create_idempotent_get_list_terminate               (319.85 ms)  job_id=0:1, terminate=delivered, exit_code=0, exit_count=1
+[PASS] g1.cold_boot_and_spot_tier                            (337.93 ms)  spot cold-boot job_id=0:2 cleaned up cleanly
+[PASS] g1.missing_sandbox_404                                (  1.02 ms)  404 NotFoundError verified
+[PASS] g1.app_lifecycle                                      (332.01 ms)  App.run() created and cleaned up 0:3
+[PASS] g1.real_guest_ready_sigterm_exit0                     (313.84 ms)  job_id=0:4 create_to_ready_ms=27.61 terminate_to_exit_ms=34.58 exit_code=0
+[SKIP] rpc.rvrp_endpoint                                      (  0.00 ms)  RVISOR_RPC_URL not set (server without RVRP)
+[PASS] remote.auth_enforced                                      (  1.09 ms)  GET without a key -> 401
+[PASS] remote.health_and_workers                                 (  0.89 ms)  workers=1
+[PASS] remote.guest_lifecycle                                    (6230.10 ms)  iters=20 create_to_ready_p50_ms=27.20 terminate_to_exit_p50_ms=29.29 exit_code=0; guest output not readable through the API yet (issue 356): exit status only
+remote_summary={"api_url": "http://<HOST_A_IP>:18080", "create_to_ready_ms": {"max": 28.407, "min": 24.392, "n": 20, "p50": 27.203}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 0.84, "min": 0.336, "n": 200, "p50": 0.614}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 20, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 32.117, "min": 21.82, "n": 20, "p50": 29.291}, "transport": "http"}
+
+Summary: 9 passed, 1 skipped, 0 failed (10 total)
+step=remote_run_1 exit=0
+=== remote run 2 ===
+=== rvisor e2e (Linux 7.0.0-1018-aws x86_64, Python 3.12.3, api_url=http://<HOST_A_IP>:18080) ===
+[PASS] g1.health_and_workers                                 (  3.88 ms)  health=ok, workers=1
+[PASS] g1.create_idempotent_get_list_terminate               (303.14 ms)  job_id=0:25, terminate=delivered, exit_code=0, exit_count=1
+[PASS] g1.cold_boot_and_spot_tier                            (332.04 ms)  spot cold-boot job_id=0:26 cleaned up cleanly
+[PASS] g1.missing_sandbox_404                                (  1.15 ms)  404 NotFoundError verified
+[PASS] g1.app_lifecycle                                      (331.73 ms)  App.run() created and cleaned up 0:27
+[PASS] g1.real_guest_ready_sigterm_exit0                     (301.10 ms)  job_id=0:28 create_to_ready_ms=25.62 terminate_to_exit_ms=23.99 exit_code=0
+[SKIP] rpc.rvrp_endpoint                                      (  0.00 ms)  RVISOR_RPC_URL not set (server without RVRP)
+[PASS] remote.auth_enforced                                      (  1.13 ms)  GET without a key -> 401
+[PASS] remote.health_and_workers                                 (  0.97 ms)  workers=1
+[PASS] remote.guest_lifecycle                                    (6251.55 ms)  iters=20 create_to_ready_p50_ms=26.19 terminate_to_exit_p50_ms=29.78 exit_code=0; guest output not readable through the API yet (issue 356): exit status only
+remote_summary={"api_url": "http://<HOST_A_IP>:18080", "create_to_ready_ms": {"max": 30.478, "min": 24.856, "n": 20, "p50": 26.192}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 1.063, "min": 0.349, "n": 200, "p50": 0.617}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 20, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 37.049, "min": 27.615, "n": 20, "p50": 29.782}, "transport": "http"}
+
+Summary: 9 passed, 1 skipped, 0 failed (10 total)
+step=remote_run_2 exit=0
+=== remote run 3 ===
+=== rvisor e2e (Linux 7.0.0-1018-aws x86_64, Python 3.12.3, api_url=http://<HOST_A_IP>:18080) ===
+[PASS] g1.health_and_workers                                 (  9.59 ms)  health=ok, workers=1
+[PASS] g1.create_idempotent_get_list_terminate               (310.60 ms)  job_id=0:49, terminate=delivered, exit_code=0, exit_count=1
+[PASS] g1.cold_boot_and_spot_tier                            (332.43 ms)  spot cold-boot job_id=0:50 cleaned up cleanly
+[PASS] g1.missing_sandbox_404                                (  1.02 ms)  404 NotFoundError verified
+[PASS] g1.app_lifecycle                                      (341.94 ms)  App.run() created and cleaned up 0:51
+[PASS] g1.real_guest_ready_sigterm_exit0                     (309.89 ms)  job_id=0:52 create_to_ready_ms=26.18 terminate_to_exit_ms=31.96 exit_code=0
+[SKIP] rpc.rvrp_endpoint                                      (  0.00 ms)  RVISOR_RPC_URL not set (server without RVRP)
+[PASS] remote.auth_enforced                                      (  1.59 ms)  GET without a key -> 401
+[PASS] remote.health_and_workers                                 (  1.32 ms)  workers=1
+[PASS] remote.guest_lifecycle                                    (6242.23 ms)  iters=20 create_to_ready_p50_ms=26.87 terminate_to_exit_p50_ms=27.67 exit_code=0; guest output not readable through the API yet (issue 356): exit status only
+remote_summary={"api_url": "http://<HOST_A_IP>:18080", "create_to_ready_ms": {"max": 28.772, "min": 24.866, "n": 20, "p50": 26.872}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 1.029, "min": 0.406, "n": 200, "p50": 0.789}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 20, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 30.906, "min": 24.965, "n": 20, "p50": 27.671}, "transport": "http"}
+
+Summary: 9 passed, 1 skipped, 0 failed (10 total)
+step=remote_run_3 exit=0
+```
+
+</details>
+
 ## Live Spot Worker Drain Scoreboard (`--live --worker null|real`) — 2026-11-29
 
 - **Commands (3 back-to-back `--release` runs each):**
@@ -2760,6 +2903,115 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapsho
 | 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.05/5.05 ms, procs=1 | total 44158 KiB (44158.0 KiB/clone), priv_dirty 26284 KiB, lat p50/max 34.06/34.06 ms, procs=5; shared ro image-path | total 7410 KiB (7410.0 KiB/clone), priv_dirty 2096 KiB, lat p50/max 10.44/10.44 ms, procs=2; worker_pss=1722 KiB |
 | 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 5.58/5.91 ms, procs=4 | total 138781 KiB (34695.2 KiB/clone), priv_dirty 104488 KiB, lat p50/max 39.94/43.76 ms, procs=20; shared ro image-path | total 13995 KiB (3498.8 KiB/clone), priv_dirty 8376 KiB, lat p50/max 20.83/23.12 ms, procs=8; worker_pss=1774 KiB |
 | 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 5.88/6.14 ms, procs=8 | total 244580 KiB (30572.5 KiB/clone), priv_dirty 208628 KiB, lat p50/max 52.08/56.66 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22582 KiB (2822.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 33.71/42.25 ms, procs=16; worker_pss=1903 KiB |
+```
+
+</details>
+
+
+## Live-worker upgrade cutover benchmark (`cargo xtask bench cutover`, Phase 2 Step 15)
+
+Hermetic, single-binary comparison of two live-worker binary-cutover mechanisms in 100% safe Rust (`#![forbid(unsafe_code)]`, zero external binaries):
+
+1. **Side-by-side spawn + `AF_UNIX` `SCM_RIGHTS` handover:** Blue spawns a fresh Green child (`_cutover-scm-green`), waits for Green `READY` while Blue remains live, then freezes writes on `N` active sandbox control sockets, transfers all `N` FDs in safe `SCM_RIGHTS` batches (`rvisor_ring::send_all_fds`, chunked at `MAX_FDS_PER_MSG=128` safely below Linux `SCM_MAX_FD=253`) together with the serialized worker state envelope (`26 + 64*N` bytes, FNV-1a checksummed), verifies Green immediately exchanges a live ping-pong byte on all `N` sockets, and waits for Green's `ACK`. Blue stays alive until `ACK`, enabling instant lossless rollback if Green fails before `ACK`.
+2. **In-place `execve` + inherited FDs + `memfd` state envelope:** A Blue worker helper (`_cutover-exec-blue`) holding `N` live sandbox control sockets freezes writes, writes the identical serialized state envelope into a `memfd` (`rvisor_ring::MemfdRegion`), clears `FD_CLOEXEC` on the `memfd`, sync socket, and all `N` control sockets (`rustix::io::fcntl_setfd`), and replaces itself in-place via `std::os::unix::process::CommandExt::exec` into `_cutover-exec-green`. Green safely adopts inherited FDs on Linux via `pidfd_open(self) + pidfd_getfd`, reads and verifies the state envelope via `MemfdRegion::read_at_private`, and immediately exchanges a live ping-pong byte on all `N` sockets. Because Blue is replaced before Green starts, the entire `execve` + ELF load + state parse + FD adoption window is part of `quiesce_pause_us`, and no rollback is available if Green fails after `execve`.
+
+- **Command (3 back-to-back runs):** `cargo xtask bench cutover --fds 1,16,64,256 --iters 10` (default `--warmup 1`; interleaved per-iteration `SCM_RIGHTS` and `execve + memfd` measurements on the same monotonic clock)
+- **Commit:** `ec8e617de6642eca8c3b7197f404449ff901cf89` (branch `devex-bench-worker-cutover`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo xtask bench` (`--release` profile)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`; shared host 1-minute load average `2.06 .. 2.26` across the 3 trials.
+
+### Spread across 3 back-to-back trials (p50 `min .. max` across trials; `n=10` measured iters per trial after 1 warm-up)
+
+| FDs | SCM batches | State | Mechanism | `total_cutover_ms` p50 spread | `quiesce_pause_us` p50 spread | Quiesce ratio (`execve / SCM`) | Rollback |
+|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | 1 | 90 B | `SCM_RIGHTS` (side-by-side) | `0.70 .. 0.73 ms` | **`70.4 .. 77.0 us`** | `8.09x .. 8.73x` | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | `execve + memfd` (in-place) | `0.64 .. 0.67 ms` | `594.2 .. 622.9 us` | — | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | `SCM_RIGHTS` (side-by-side) | `0.77 .. 0.79 ms` | **`88.1 .. 109.3 us`** | `5.74x .. 6.95x` | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | `execve + memfd` (in-place) | `0.67 .. 0.71 ms` | `600.6 .. 627.1 us` | — | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | `SCM_RIGHTS` (side-by-side) | `0.91 .. 0.95 ms` | **`197.6 .. 205.0 us`** | `3.47x .. 3.67x` | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | `execve + memfd` (in-place) | `0.81 .. 0.82 ms` | `712.4 .. 729.2 us` | — | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | `SCM_RIGHTS` (side-by-side) | `1.35 .. 1.42 ms` | **`473.4 .. 483.2 us`** | `2.14x .. 2.24x` | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | `execve + memfd` (in-place) | `1.27 .. 1.30 ms` | `1034.2 .. 1078.7 us` | — | none (Blue replaced before Green starts) |
+
+### What Was Decided
+
+- **Decided: use side-by-side spawn + `AF_UNIX` `SCM_RIGHTS` handover (chunked via `rvisor-ring`) for live `rvisor-worker` upgrades.**
+  - Across all 4 FD counts (`1, 16, 64, 256`), `SCM_RIGHTS` delivers a **2.1x–8.7x shorter quiesce blackout pause** than in-place `execve + memfd` with zero range overlap across 3 trials (`70.4–483.2 us` vs `594.2–1078.7 us`). Moving process spawn + ELF load + runtime initialization ahead of the freeze keeps the blackout window below **0.5 ms** even at 256 active sandboxes.
+  - Although `execve + memfd` saves `0.06–0.12 ms` in total cutover wall time (`0.64–1.30 ms` vs `0.70–1.42 ms`) by avoiding `fork` + Unix socket accept/handshake, it forces the entire `execve` + ELF load into the blackout window and destroys Blue before Green starts, eliminating instant rollback on Green startup failure.
+  - Note on safe FD adoption: to preserve `#![forbid(unsafe_code)]`, `_cutover-exec-green` adopts inherited FDs via Linux `pidfd_open(self) + pidfd_getfd`. An `unsafe` worker calling `OwnedFd::from_raw_fd` directly would avoid those `N` syscalls (~0.3–1 us/FD), but the fixed ~550–600 us kernel `execve` + ELF load blackout floor (visible at `N=1`: `594.2–622.9 us`) still dominates and still provides no rollback.
+
+### Not Measured Here
+
+- **`systemd FDSTORE` (`NOTIFY_SOCKET` / `SD_LISTEN_FDS`):** requires systemd PID 1 and `NOTIFY_SOCKET`, which is absent in this WSL2 container environment.
+- **`arm64` Linux and bare-metal Linux:** measured on x86-64 under WSL2 only.
+- **Real `rvisor-worker` control-plane / journal reconnect and `N > 256` sandboxes:** this benchmark is hermetic and isolates the OS cutover transport (FD transfer + state envelope + socket liveness); scaling beyond ~480 FDs on hosts with default `ulimit -n 1024` requires raising `RLIMIT_NOFILE`.
+
+<details>
+<summary>Verbatim raw output from 3 back-to-back trials (commit ec8e617d, click to expand)</summary>
+
+```text
+================ TRIAL 1 / 3 (loadavg 2.26 1.65 3.05) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.69 / 0.71 / 0.78 / 0.78 | 65.8 / 72.8 / 81.7 / 81.7 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.62 / 0.64 / 0.73 / 0.73 | 579.5 / 594.2 / 690.1 / 690.1 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.73 / 0.77 / 0.83 / 0.83 | 82.0 / 96.3 / 111.3 / 111.3 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.65 / 0.67 / 0.76 / 0.76 | 586.5 / 600.6 / 660.9 / 660.9 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.85 / 0.95 / 1.42 / 1.42 | 182.2 / 205.0 / 271.6 / 271.6 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.76 / 0.81 / 0.83 / 0.83 | 668.2 / 712.4 / 730.3 / 730.3 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.28 / 1.37 / 2.03 / 2.03 | 463.7 / 473.4 / 520.0 / 520.0 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.22 / 1.27 / 1.47 / 1.47 | 1015.0 / 1054.7 / 1246.5 / 1246.5 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   72.8 us | execve_quiesce_p50=  594.2 us | ratio=8.16x
+  fds=16   scm_quiesce_p50=   96.3 us | execve_quiesce_p50=  600.6 us | ratio=6.24x
+  fds=64   scm_quiesce_p50=  205.0 us | execve_quiesce_p50=  712.4 us | ratio=3.47x
+  fds=256  scm_quiesce_p50=  473.4 us | execve_quiesce_p50= 1054.7 us | ratio=2.23x
+
+================ TRIAL 2 / 3 (loadavg 2.06 1.63 3.02) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.71 / 0.73 / 0.89 / 0.89 | 62.0 / 77.0 / 112.0 / 112.0 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.63 / 0.67 / 0.76 / 0.76 | 594.3 / 622.9 / 718.8 / 718.8 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.74 / 0.79 / 1.35 / 1.35 | 84.1 / 109.3 / 162.2 / 162.2 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.66 / 0.71 / 0.77 / 0.77 | 598.4 / 627.1 / 699.3 / 699.3 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.88 / 0.91 / 0.98 / 0.98 | 190.4 / 199.0 / 243.6 / 243.6 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.77 / 0.82 / 0.91 / 0.91 | 680.3 / 729.2 / 816.8 / 816.8 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.28 / 1.35 / 1.84 / 1.84 | 464.4 / 483.2 / 699.3 / 699.3 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.22 / 1.27 / 1.48 / 1.48 | 1014.0 / 1034.2 / 1158.4 / 1158.4 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   77.0 us | execve_quiesce_p50=  622.9 us | ratio=8.09x
+  fds=16   scm_quiesce_p50=  109.3 us | execve_quiesce_p50=  627.1 us | ratio=5.74x
+  fds=64   scm_quiesce_p50=  199.0 us | execve_quiesce_p50=  729.2 us | ratio=3.67x
+  fds=256  scm_quiesce_p50=  483.2 us | execve_quiesce_p50= 1034.2 us | ratio=2.14x
+
+================ TRIAL 3 / 3 (loadavg 2.06 1.63 3.02) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.66 / 0.70 / 0.76 / 0.76 | 60.3 / 70.4 / 96.7 / 96.7 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.61 / 0.66 / 0.69 / 0.69 | 575.5 / 614.7 / 630.0 / 630.0 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.72 / 0.77 / 0.95 / 0.95 | 72.7 / 88.1 / 167.0 / 167.0 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.65 / 0.69 / 0.81 / 0.81 | 581.4 / 612.3 / 743.4 / 743.4 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.87 / 0.93 / 1.29 / 1.29 | 190.8 / 197.6 / 210.2 / 210.2 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.76 / 0.82 / 0.93 / 0.93 | 671.6 / 723.0 / 827.6 / 827.6 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.32 / 1.42 / 2.30 / 2.30 | 473.8 / 480.9 / 1474.3 / 1474.3 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.24 / 1.30 / 1.60 / 1.60 | 1030.7 / 1078.7 / 1382.5 / 1382.5 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   70.4 us | execve_quiesce_p50=  614.7 us | ratio=8.73x
+  fds=16   scm_quiesce_p50=   88.1 us | execve_quiesce_p50=  612.3 us | ratio=6.95x
+  fds=64   scm_quiesce_p50=  197.6 us | execve_quiesce_p50=  723.0 us | ratio=3.66x
+  fds=256  scm_quiesce_p50=  480.9 us | execve_quiesce_p50= 1078.7 us | ratio=2.24x
 ```
 
 </details>

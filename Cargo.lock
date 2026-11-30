@@ -1001,8 +1001,10 @@ dependencies = [
 name = "rvisor-bench"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-blob",
  "rvisor-protocol",
+ "rvisor-ring",
 ]
 
 [[package]]
@@ -1075,12 +1077,17 @@ dependencies = [
 name = "rvisor-infra-autoscaler"
 version = "0.1.0"
 dependencies = [
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-scheduler",
  "rvisor-protocol",
+ "sha2 0.11.2",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1088,9 +1095,12 @@ name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-registry",
+ "rvisor-infra-svid",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",
@@ -1112,6 +1122,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
@@ -1143,6 +1154,7 @@ name = "rvisor-infra-membership"
 version = "0.1.0"
 dependencies = [
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-protocol",
 ]
 
@@ -1185,8 +1197,11 @@ dependencies = [
 name = "rvisor-infra-volume"
 version = "0.1.0"
 dependencies = [
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
@@ -1271,6 +1286,7 @@ dependencies = [
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
  "rvisor-kernel-platform",
 ]
 
@@ -1470,8 +1486,10 @@ dependencies = [
 name = "rvisor-warden-volume"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
  "rvisor-protocol",
@@ -1486,6 +1504,7 @@ dependencies = [
  "ring",
  "rustix",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-infra-api",
  "rvisor-infra-log",
  "rvisor-infra-registry",
@@ -1520,7 +1539,10 @@ name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-volume",

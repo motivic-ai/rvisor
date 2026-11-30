@@ -43,7 +43,7 @@ pub use cpu::{arm64_host_info, guest_pac_keys_disabled, host_cpu_features};
 pub use ptrace::PtracePlatform;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use kvm::{KvmPageTableStats, KvmPlatform};
+pub use kvm::{KvmDirtyMode, KvmPageTableStats, KvmPlatform};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -59,8 +59,8 @@ pub use vdso::x86_64::{
     X86_64_VVAR_PAGE, build_x86_64_vdso_image, install_x86_64_vdso,
 };
 pub use vdso::{
-    VDSO_PAGE_SIZE, VdsoInstallError, VvarData, VvarError, VvarPage, VvarUpdater,
-    compute_mult_shift, elf_sysv_hash, lookup_vdso_soname, lookup_vdso_symbol,
+    PooledVvar, VDSO_PAGE_SIZE, VdsoInstallError, VvarData, VvarError, VvarPage, VvarUpdater,
+    compute_mult_shift, elf_sysv_hash, guest_vdso_for_host, lookup_vdso_soname, lookup_vdso_symbol,
     read_vvar_consistent, ticks_to_nanos, ticks_to_nanos_ceil, try_read_vvar_consistent,
     vdso_page_for_layout, vvar_page_for_layout,
 };

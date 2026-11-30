@@ -146,7 +146,7 @@ pub use pty::{
     VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
 };
-pub use rvisor_kernel_mm::DeviceMapping;
+pub use rvisor_kernel_mm::{DeviceIo, DeviceMapping};
 pub use snapshot::{
     DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
     FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,

@@ -49,6 +49,10 @@ name = "platform_dispatch"
 harness = false
 
 [[bench]]
+name = "vdso_clock"
+harness = false
+
+[[bench]]
 name = "gpu_startup"
 harness = false
 
@@ -62,4 +66,8 @@ harness = false
 
 [[bench]]
 name = "warden_spawn_vs_pool"
+harness = false
+
+[[bench]]
+name = "vfs_startup"
 harness = false

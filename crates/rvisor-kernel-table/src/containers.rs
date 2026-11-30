@@ -407,21 +407,24 @@ impl AtomicCellSlab {
             st.allocated_bytes += region.len;
             st.regions.push(region);
 
+            let zero_filled = host().alloc_region_zero_filled();
             let count = region.len / block_bytes;
             let base = region.base as *mut u8;
             for i in (1..count).rev() {
                 // SAFETY: `i * block_bytes + block_bytes <= region.len` and 16B aligned.
                 let slots_ptr = unsafe { base.add(i * block_bytes) as *mut AtomicCellSlot };
-                // SAFETY: Newly allocated region memory.
-                unsafe {
-                    for s in 0..capacity {
-                        ptr::write(
-                            slots_ptr.add(s),
-                            AtomicCellSlot {
-                                hash: AtomicU64::new(0),
-                                handle: AtomicU64::new(0),
-                            },
-                        );
+                if !zero_filled {
+                    // SAFETY: Newly allocated region memory.
+                    unsafe {
+                        for s in 0..capacity {
+                            ptr::write(
+                                slots_ptr.add(s),
+                                AtomicCellSlot {
+                                    hash: AtomicU64::new(0),
+                                    handle: AtomicU64::new(0),
+                                },
+                            );
+                        }
                     }
                 }
                 let hdr = Box::into_raw(Box::new(BucketBlockHeader {
@@ -435,16 +438,18 @@ impl AtomicCellSlab {
             }
 
             let first_slots = base as *mut AtomicCellSlot;
-            // SAFETY: Newly allocated region memory.
-            unsafe {
-                for s in 0..capacity {
-                    ptr::write(
-                        first_slots.add(s),
-                        AtomicCellSlot {
-                            hash: AtomicU64::new(0),
-                            handle: AtomicU64::new(0),
-                        },
-                    );
+            if !zero_filled {
+                // SAFETY: Newly allocated region memory.
+                unsafe {
+                    for s in 0..capacity {
+                        ptr::write(
+                            first_slots.add(s),
+                            AtomicCellSlot {
+                                hash: AtomicU64::new(0),
+                                handle: AtomicU64::new(0),
+                            },
+                        );
+                    }
                 }
             }
             let first_hdr = Box::into_raw(Box::new(BucketBlockHeader {
@@ -461,16 +466,18 @@ impl AtomicCellSlab {
             let region = host().alloc_region(byte_len)?;
             st.allocated_bytes += region.len;
             let slots_ptr = region.base as *mut AtomicCellSlot;
-            // SAFETY: Fresh region memory of at least `capacity * 16` bytes.
-            unsafe {
-                for s in 0..capacity {
-                    ptr::write(
-                        slots_ptr.add(s),
-                        AtomicCellSlot {
-                            hash: AtomicU64::new(0),
-                            handle: AtomicU64::new(0),
-                        },
-                    );
+            if !host().alloc_region_zero_filled() {
+                // SAFETY: Fresh region memory of at least `capacity * 16` bytes.
+                unsafe {
+                    for s in 0..capacity {
+                        ptr::write(
+                            slots_ptr.add(s),
+                            AtomicCellSlot {
+                                hash: AtomicU64::new(0),
+                                handle: AtomicU64::new(0),
+                            },
+                        );
+                    }
                 }
             }
             Ok(Box::into_raw(Box::new(BucketBlockHeader {
@@ -810,10 +817,15 @@ impl<K: ObjectKind> ChainedHashTable<K> {
         let region = host().alloc_region(byte_len)?;
         assert!(region.base % core::mem::align_of::<AtomicHandle<K>>() == 0);
         let buckets_ptr = region.base as *mut AtomicHandle<K>;
-        // SAFETY: Fresh region memory owned exclusively before returning `Self`.
-        unsafe {
-            for i in 0..bucket_count {
-                ptr::write(buckets_ptr.add(i), AtomicHandle::invalid());
+        // `AtomicHandle::invalid()` is an all-zero `AtomicU64(0)`, so on hosts
+        // whose `alloc_region` returns freshly zero-filled pages we skip
+        // writing every bucket and avoid faulting unused hash pages.
+        if !host().alloc_region_zero_filled() {
+            // SAFETY: Fresh region memory owned exclusively before returning `Self`.
+            unsafe {
+                for i in 0..bucket_count {
+                    ptr::write(buckets_ptr.add(i), AtomicHandle::invalid());
+                }
             }
         }
         Ok(Self {

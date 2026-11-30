@@ -280,7 +280,7 @@ pub fn poll_fds(
         return Ok(PollOutcome::Ready(initial_ready));
     }
 
-    if deadline.is_some_and(Deadline::is_expired) {
+    if deadline.is_some_and(|dl| tasks.clock_rebase().is_expired(dl)) {
         guard.cleanup_with(thread);
         return Ok(PollOutcome::TimedOut);
     }
@@ -1364,7 +1364,7 @@ impl EpollRegistry {
                 continue;
             }
 
-            if timed_out || deadline.is_some_and(Deadline::is_expired) {
+            if timed_out || deadline.is_some_and(|dl| self.tasks.clock_rebase().is_expired(dl)) {
                 break EpollWaitOutcome::TimedOut;
             }
 

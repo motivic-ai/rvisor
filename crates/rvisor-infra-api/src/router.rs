@@ -1540,6 +1540,7 @@ fn not_found_query_status(job_id: JobId) -> JobQueryStatus {
         failed_message: String::new(),
         exit: None,
         exit_count: 0,
+        last_snapshot: None,
     }
 }
 
