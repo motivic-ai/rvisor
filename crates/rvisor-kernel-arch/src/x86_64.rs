@@ -595,9 +595,9 @@ pub mod cpuid_guest {
 
     /// Ring-3 guest-visible bits of `CPUID(7, 0).EBX`:
     /// FSGSBASE (0), BMI1 (3), HLE (4), AVX2 (5), BMI2 (8), ERMS (9), RTM (11),
-    /// AVX512F (16), AVX512DQ (17), RDSEED (18), ADX (19), CLFLUSHOPT (23),
-    /// CLWB (24), AVX512PF (26), AVX512ER (27), AVX512CD (28), SHA (29),
-    /// AVX512BW (30), AVX512VL (31).
+    /// AVX512F (16), AVX512DQ (17), RDSEED (18), ADX (19), AVX512_IFMA (21),
+    /// CLFLUSHOPT (23), CLWB (24), AVX512PF (26), AVX512ER (27), AVX512CD (28),
+    /// SHA (29), AVX512BW (30), AVX512VL (31).
     pub const LEAF7_EBX: u32 = (1 << 0)
         | (1 << 3)
         | (1 << 4)
@@ -609,6 +609,7 @@ pub mod cpuid_guest {
         | (1 << 17)
         | (1 << 18)
         | (1 << 19)
+        | (1 << 21)
         | (1 << 23)
         | (1 << 24)
         | (1 << 26)
@@ -674,6 +675,28 @@ pub mod cpuid_guest {
         | XFEATURE_MASK_OPMASK
         | XFEATURE_MASK_ZMM_HI256
         | XFEATURE_MASK_HI16_ZMM;
+
+    /// Dependent CPUID bits cleared when AVX (`YMM`) is unavailable.
+    pub(crate) const LEAF1_ECX_AVX_DEPS: u32 = (1 << 12) | (1 << 28) | (1 << 29);
+    pub(crate) const LEAF7_EBX_AVX_DEPS: u32 = 1 << 5;
+    pub(crate) const LEAF7_ECX_AVX_DEPS: u32 = (1 << 9) | (1 << 10);
+    pub(crate) const LEAF7_1_EAX_AVX_DEPS: u32 = (1 << 4) | (1 << 23);
+    pub(crate) const EXT_LEAF1_ECX_AVX_DEPS: u32 = (1 << 11) | (1 << 16);
+
+    /// Dependent CPUID bits cleared when AVX-512 (`OPMASK | ZMM_HI256 | HI16_ZMM`) is unavailable.
+    pub(crate) const LEAF7_EBX_AVX512F: u32 = 1 << 16;
+    pub(crate) const LEAF7_EBX_AVX512_DEPS: u32 = (1 << 16)
+        | (1 << 17)
+        | (1 << 21)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 30)
+        | (1 << 31);
+    pub(crate) const LEAF7_ECX_AVX512_DEPS: u32 =
+        (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
+    pub(crate) const LEAF7_EDX_AVX512_DEPS: u32 = (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23);
+    pub(crate) const LEAF7_1_EAX_AVX512_DEPS: u32 = 1 << 5;
 }
 
 impl CpuFeatures {
@@ -706,13 +729,13 @@ impl CpuFeatures {
     /// This projection is idempotent (`f.guest_view().guest_view() == f.guest_view()`)
     /// and always satisfied by its source (`f.is_superset_of(&f.guest_view())`).
     pub const fn guest_view(&self) -> Self {
-        let leaf1_ecx = self.leaf1_ecx & cpuid_guest::LEAF1_ECX;
+        let mut leaf1_ecx = self.leaf1_ecx & cpuid_guest::LEAF1_ECX;
         let leaf1_edx = self.leaf1_edx & cpuid_guest::LEAF1_EDX;
-        let leaf7_ebx = self.leaf7_ebx & cpuid_guest::LEAF7_EBX;
-        let leaf7_ecx = self.leaf7_ecx & cpuid_guest::LEAF7_ECX;
-        let leaf7_edx = self.leaf7_edx & cpuid_guest::LEAF7_EDX;
-        let leaf7_1_eax = self.leaf7_1_eax & cpuid_guest::LEAF7_1_EAX;
-        let ext_leaf1_ecx = self.ext_leaf1_ecx & cpuid_guest::EXT_LEAF1_ECX;
+        let mut leaf7_ebx = self.leaf7_ebx & cpuid_guest::LEAF7_EBX;
+        let mut leaf7_ecx = self.leaf7_ecx & cpuid_guest::LEAF7_ECX;
+        let mut leaf7_edx = self.leaf7_edx & cpuid_guest::LEAF7_EDX;
+        let mut leaf7_1_eax = self.leaf7_1_eax & cpuid_guest::LEAF7_1_EAX;
+        let mut ext_leaf1_ecx = self.ext_leaf1_ecx & cpuid_guest::EXT_LEAF1_ECX;
         let ext_leaf1_edx = self.ext_leaf1_edx & cpuid_guest::EXT_LEAF1_EDX;
 
         let mut xcr0 = if (leaf1_ecx & cpuid_guest::LEAF1_ECX_OSXSAVE) == 0 {
@@ -720,11 +743,25 @@ impl CpuFeatures {
         } else {
             self.xcr0 & cpuid_guest::XCR0
         };
-        if (xcr0 & XFEATURE_MASK_YMM) == 0 || (leaf1_ecx & cpuid_guest::LEAF1_ECX_AVX) == 0 {
+        let has_avx =
+            (xcr0 & XFEATURE_MASK_YMM) != 0 && (leaf1_ecx & cpuid_guest::LEAF1_ECX_AVX) != 0;
+        if !has_avx {
             xcr0 &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
+            leaf1_ecx &= !cpuid_guest::LEAF1_ECX_AVX_DEPS;
+            leaf7_ebx &= !cpuid_guest::LEAF7_EBX_AVX_DEPS;
+            leaf7_ecx &= !cpuid_guest::LEAF7_ECX_AVX_DEPS;
+            leaf7_1_eax &= !cpuid_guest::LEAF7_1_EAX_AVX_DEPS;
+            ext_leaf1_ecx &= !cpuid_guest::EXT_LEAF1_ECX_AVX_DEPS;
         }
-        if (xcr0 & XFEATURE_MASK_AVX512) != XFEATURE_MASK_AVX512 {
+        let has_avx512 = has_avx
+            && (leaf7_ebx & cpuid_guest::LEAF7_EBX_AVX512F) != 0
+            && (xcr0 & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512;
+        if !has_avx512 {
             xcr0 &= !XFEATURE_MASK_AVX512;
+            leaf7_ebx &= !cpuid_guest::LEAF7_EBX_AVX512_DEPS;
+            leaf7_ecx &= !cpuid_guest::LEAF7_ECX_AVX512_DEPS;
+            leaf7_edx &= !cpuid_guest::LEAF7_EDX_AVX512_DEPS;
+            leaf7_1_eax &= !cpuid_guest::LEAF7_1_EAX_AVX512_DEPS;
         }
 
         Self {
@@ -1849,5 +1886,27 @@ mod tests {
         let v = all_ones.guest_view();
         assert_eq!(v.guest_view(), v);
         assert!(all_ones.is_superset_of(&v));
+        // AVX512_IFMA (leaf 7.0 EBX bit 21) is preserved when AVX-512 is active.
+        assert_ne!(v.leaf7_ebx & (1 << 21), 0);
+
+        // Clearing OSXSAVE sweeps dependent AVX and AVX-512 CPUID bits as well as XCR0.
+        let mut no_osx = all_ones;
+        no_osx.leaf1_ecx &= !cpuid_guest::LEAF1_ECX_OSXSAVE;
+        let v_no_osx = no_osx.guest_view();
+        assert_eq!(v_no_osx.xcr0, 0);
+        assert_eq!(v_no_osx.leaf1_ecx & (1 << 28), 0); // AVX
+        assert_eq!(v_no_osx.leaf7_ebx & ((1 << 5) | (1 << 16) | (1 << 21)), 0); // AVX2, AVX512F, AVX512_IFMA
+        assert_eq!(v_no_osx.guest_view(), v_no_osx);
+        assert!(no_osx.is_superset_of(&v_no_osx));
+
+        // Partial AVX-512 XCR0 sweeps AVX-512 CPUID bits (including AVX512_IFMA) while keeping AVX/AVX2.
+        let mut no_512 = all_ones;
+        no_512.xcr0 = XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM;
+        let v_no_512 = no_512.guest_view();
+        assert_eq!(v_no_512.xcr0, XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM);
+        assert_ne!(v_no_512.leaf7_ebx & (1 << 5), 0); // AVX2 kept
+        assert_eq!(v_no_512.leaf7_ebx & ((1 << 16) | (1 << 21)), 0); // AVX512F, AVX512_IFMA cleared
+        assert_eq!(v_no_512.guest_view(), v_no_512);
+        assert!(no_512.is_superset_of(&v_no_512));
     }
 }
