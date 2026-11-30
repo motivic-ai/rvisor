@@ -68,6 +68,12 @@ impl SentSegTracker {
         self.reo_wnd_incr = 1;
     }
 
+    /// Seed the monotonic transmit-timestamp floor (used on cross-host snapshot restore).
+    #[inline]
+    pub fn set_last_xmit_us(&mut self, ts_us: u64) {
+        self.last_xmit_us = ts_us;
+    }
+
     /// Record a freshly transmitted or retransmitted segment `[seq_start, seq_end)`.
     pub fn record_sent(&mut self, seq_start: u32, seq_end: u32, now_us: u64, retransmitted: bool) {
         if !seq_lt(seq_start, seq_end) {

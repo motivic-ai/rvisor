@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
+use rvisor_infra_data::service::DEFAULT_RAFT_MAX_SNAPSHOT_BYTES;
 use rvisor_infra_data::{
     DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DataLog,
     DataRaftStateMachine, DataServer, DataService, DataServiceConfig, DurabilityMode,
@@ -62,6 +63,7 @@ struct CliArgs {
     max_connections: usize,
     shutdown_timeout: Duration,
     raft_compact_bytes: u64,
+    raft_max_snapshot_bytes: u64,
 }
 
 fn usage() -> &'static str {
@@ -88,7 +90,8 @@ fn usage() -> &'static str {
        --raft-lease-reads               Serve linearizable leader reads via sound leader leases when active (default: enabled)\n\
        --no-raft-lease-reads            Disable leader leases and always pay a ReadIndex round per linearizable read\n\
        --raft-lease-margin-ms <ms>      Leader lease safety margin in ms (default: 30; must be in 2..120 with lease reads)\n\
-       --raft-compact-bytes <bytes>     Automatic Raft log compaction threshold in applied bytes (default: 67108864; 0 disables)\n\n\
+       --raft-compact-bytes <bytes>     Automatic Raft log compaction threshold in applied bytes (default: 67108864; 0 disables)\n\
+       --raft-max-snapshot-bytes <bytes>  Maximum snapshot size in bytes for automatic Raft compaction (default: 134217728; must be >= 1)\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
@@ -146,6 +149,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
     let mut shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT;
     let mut raft_compact_bytes = DEFAULT_RAFT_COMPACT_BYTES;
+    let mut raft_max_snapshot_bytes = DEFAULT_RAFT_MAX_SNAPSHOT_BYTES;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -231,6 +235,15 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 raft_compact_bytes = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --raft-compact-bytes `{v}`"))?;
+            }
+            "--raft-max-snapshot-bytes" => {
+                let v = next_val()?;
+                raft_max_snapshot_bytes = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --raft-max-snapshot-bytes `{v}`"))?;
+                if raft_max_snapshot_bytes == 0 {
+                    return Err("--raft-max-snapshot-bytes must be >= 1".into());
+                }
             }
             "--remote-region" => {
                 let spec = next_val()?;
@@ -353,6 +366,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         max_connections,
         shutdown_timeout,
         raft_compact_bytes,
+        raft_max_snapshot_bytes,
     }))
 }
 
@@ -503,6 +517,7 @@ fn run() -> Result<(), String> {
         blob_spill_threshold: cli.blob_spill_threshold,
         remote_regions: cli.remote_regions.clone(),
         raft_compact_bytes: cli.raft_compact_bytes,
+        raft_max_snapshot_bytes: cli.raft_max_snapshot_bytes,
         ..DataServiceConfig::default()
     };
 
@@ -633,6 +648,28 @@ mod tests {
         assert_eq!(custom.raft_compact_bytes, 1_048_576);
 
         let bad = parse(&["--raft-compact-bytes", "not-a-number"]);
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn parse_args_raft_max_snapshot_bytes() {
+        let def = parse(&[]).unwrap().unwrap();
+        assert_eq!(def.raft_max_snapshot_bytes, DEFAULT_RAFT_MAX_SNAPSHOT_BYTES);
+
+        let custom = parse(&["--raft-max-snapshot-bytes", "268435456"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.raft_max_snapshot_bytes, 256 * 1024 * 1024);
+
+        let inline = parse(&["--raft-max-snapshot-bytes=4194304"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(inline.raft_max_snapshot_bytes, 4 * 1024 * 1024);
+
+        let zero = parse(&["--raft-max-snapshot-bytes", "0"]);
+        assert!(zero.is_err());
+
+        let bad = parse(&["--raft-max-snapshot-bytes", "not-a-number"]);
         assert!(bad.is_err());
     }
 }

@@ -32,5 +32,5 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             return err.into();
         }
     }
-    SyscallOutcome::Return(ClockId::Boottime.now_nanos() / NANOS_PER_TICK)
+    SyscallOutcome::Return(ctx.tasks.now_nanos(ClockId::Monotonic) / NANOS_PER_TICK)
 }

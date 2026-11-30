@@ -29,14 +29,14 @@ use crate::procfs::{
     format_proc_net_tcp, format_proc_net_tcp6, format_proc_net_udp, format_proc_net_udp6,
 };
 use crate::tcp::{
-    ConnHandle, DEFAULT_TCP_SHARDS, NetSchemaVersion, SocketAddr, TcpConfig, TcpEngine,
-    TcpSocketId, TcpState,
+    CacheAligned, ConnHandle, DEFAULT_TCP_SHARDS, NetSchemaVersion, SocketAddr, TcpConfig,
+    TcpEngine, TcpSocketId, TcpState,
 };
 use crate::udp::{UdpDeliverOutcome, UdpSocketId, UdpTable};
 use crate::wire::icmp::{IcmpErrorKind, build_icmp_port_unreach_vec, parse_icmp_from_ip};
 use crate::wire::ip::{
     IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_TCP, IP_PROTO_UDP, IpAddrBytes, Ipv4Reassembler,
-    parse_ip_packet,
+    flow_hash_from_tuple, parse_ip_packet,
 };
 use crate::wire::nic::{
     CapturedFrame, ChecksumMode, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_RX_CSUM,
@@ -52,11 +52,12 @@ pub use harness::{
 pub use snapshot::{NetStackSnapshot, SnapshotMode};
 
 /// Routes each frame the moment it is emitted, so the frames of one flow reach `tx_queue`
-/// and `lo_queue` in the order they were produced under its shard (or UDP/ICMP) lock.
+/// and `lo_shards` in the order they were produced under its shard (or UDP/ICMP) lock.
 struct StackTx<'a> {
     stack: &'a NetStack,
     now_us: u64,
-    looped: bool,
+    /// Bitmask of `lo_shards` indices that received at least one frame during `emit`.
+    looped_shards: u64,
 }
 
 impl TxFrameSink for StackTx<'_> {
@@ -67,10 +68,34 @@ impl TxFrameSink for StackTx<'_> {
     {
         let mut bytes = vec![0u8; len];
         writer(&mut bytes);
-        self.looped |= self
+        if let Some(lo_shard) = self
             .stack
-            .route_frame(CapturedFrame { meta, bytes }, self.now_us);
+            .route_frame(CapturedFrame { meta, bytes }, self.now_us)
+        {
+            self.looped_shards |= 1u64 << lo_shard;
+        }
         true
+    }
+}
+
+/// Per-flow-shard loopback queue and drainer lock.
+///
+/// Lock ordering: `drain_lock` is ONLY acquired outside all TCP/UDP/ICMP shard locks (at most one
+/// `drain_lock` held per thread at a time), while `queue` is a leaf lock acquired briefly under
+/// either an emitting shard lock or `drain_lock`. This guarantees strict per-flow FIFO delivery
+/// under concurrent callers while allowing distinct loopback flows to drain in parallel with zero
+/// deadlock risk.
+struct LoShard {
+    drain_lock: Mutex<()>,
+    queue: Mutex<VecDeque<CapturedFrame>>,
+}
+
+impl LoShard {
+    fn new() -> Self {
+        Self {
+            drain_lock: Mutex::new(()),
+            queue: Mutex::new(VecDeque::new()),
+        }
     }
 }
 
@@ -93,7 +118,8 @@ pub struct NetStack {
     sysctl: RwLock<SysctlConfig>,
     tx_queue: Mutex<VecDeque<CapturedFrame>>,
     tx_queue_limit: AtomicUsize,
-    lo_queue: Mutex<VecDeque<CapturedFrame>>,
+    lo_shards: Vec<CacheAligned<LoShard>>,
+    lo_shard_mask: usize,
     stats_lo: Mutex<InterfaceCounters>,
     stats_eth0: Mutex<InterfaceCounters>,
     sandbox_epoch: AtomicU64,
@@ -102,6 +128,14 @@ pub struct NetStack {
 }
 
 impl NetStack {
+    fn build_lo_shards(num_shards: usize) -> (Vec<CacheAligned<LoShard>>, usize) {
+        let count = num_shards.next_power_of_two().clamp(1, 64);
+        let shards = (0..count)
+            .map(|_| CacheAligned::new(LoShard::new()))
+            .collect();
+        (shards, count - 1)
+    }
+
     /// Construct a new sandbox network stack from `identity`, shard count, and [`TcpConfig`].
     pub fn new(identity: SandboxNetworkIdentity, num_shards: usize, config: TcpConfig) -> Self {
         let iface = InterfaceTable::new_sandbox_default(identity, config.mtu);
@@ -109,6 +143,7 @@ impl NetStack {
         let udp = UdpTable::new(64, config.checksum);
         let icmp = IcmpEngine::new(16, config.checksum);
         let nat = NatTable::new(identity.local_ipv4);
+        let (lo_shards, lo_shard_mask) = Self::build_lo_shards(tcp.num_shards());
         Self {
             iface: RwLock::new(iface),
             tcp,
@@ -120,7 +155,8 @@ impl NetStack {
             sysctl: RwLock::new(SysctlConfig::default()),
             tx_queue: Mutex::new(VecDeque::new()),
             tx_queue_limit: AtomicUsize::new(TX_QUEUE_MAX_FRAMES),
-            lo_queue: Mutex::new(VecDeque::new()),
+            lo_shards,
+            lo_shard_mask,
             stats_lo: Mutex::new(InterfaceCounters::default()),
             stats_eth0: Mutex::new(InterfaceCounters::default()),
             sandbox_epoch: AtomicU64::new(identity.epoch.raw().max(1)),
@@ -396,7 +432,7 @@ impl NetStack {
     }
 
     pub fn udp_connect(&self, id: UdpSocketId, peer: SocketAddr) -> Result<(), Errno> {
-        self.require_route(peer.ip)?;
+        self.require_udp_route(id, peer.ip)?;
         let (v4, v6) = self.default_local_addrs();
         self.udp.lock().unwrap().connect(id, peer, v4, v6)
     }
@@ -409,7 +445,7 @@ impl NetStack {
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
         if let Some(dest) = dest {
-            self.require_route(dest.ip)?;
+            self.require_udp_route(id, dest.ip)?;
         }
         let (v4, v6) = self.default_local_addrs();
         let (n, actions) = self.with_tx(now_us, |tx| {
@@ -428,6 +464,16 @@ impl NetStack {
         flags: MsgFlags,
     ) -> Result<(usize, SocketAddr, MsgFlags), Errno> {
         self.udp.lock().unwrap().recvfrom(id, dst, flags)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn udp_recvfrom_with_meta(
+        &self,
+        id: UdpSocketId,
+        dst: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, SocketAddr, SocketAddr, MsgFlags, (bool, bool, bool)), Errno> {
+        self.udp.lock().unwrap().recvfrom_with_meta(id, dst, flags)
     }
 
     pub fn udp_setsockopt(
@@ -553,6 +599,25 @@ impl NetStack {
         }
     }
 
+    /// UDP-specific route check: in addition to `require_route`, allows IPv4 multicast
+    /// when the socket has `IP_MULTICAST_IF` configured, and allows IPv4 limited broadcast
+    /// (`255.255.255.255`) when loopback is present (checked for `SO_BROADCAST` in `udp::sendto`).
+    fn require_udp_route(&self, id: UdpSocketId, dst: IpAddrBytes) -> Result<(), Errno> {
+        if dst.version == 0 {
+            return Ok(());
+        }
+        let ip = dst.to_v4_mapped().map_or_else(|| dst.to_ip(), IpAddr::V4);
+        if let IpAddr::V4(v4) = ip {
+            if v4 == Ipv4Addr::BROADCAST {
+                return Ok(());
+            }
+            if v4.is_multicast() && self.udp.lock().unwrap().has_multicast_send_if(id) {
+                return Ok(());
+            }
+        }
+        self.require_route(dst)
+    }
+
     /// Returns `true` if external outbound frames are currently queued for virtual NIC TX drain.
     pub fn has_pending_tx(&self) -> bool {
         !self.tx_queue.lock().unwrap().is_empty()
@@ -650,7 +715,7 @@ impl NetStack {
         (n, actions)
     }
 
-    /// Advance all TCP/reassembly timers at `now_us`.
+    /// Advance all TCP/reassembly timers at `now_us` and drain any pending loopback frames.
     pub fn poll_timers(&self, now_us: u64) -> DeferredActions {
         self.reasm.lock().unwrap().expire(now_us);
         let (mut actions, tx_actions) = self.with_tx(now_us, |tx| {
@@ -659,6 +724,9 @@ impl NetStack {
             actions
         });
         actions.extend(tx_actions);
+        if self.has_pending_loopback() {
+            actions.extend(self.drain_loopback(now_us));
+        }
         actions
     }
 
@@ -688,6 +756,52 @@ impl NetStack {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Returns `true` if any loopback shard currently holds undrained frames.
+    pub fn has_pending_loopback(&self) -> bool {
+        self.lo_shards
+            .iter()
+            .any(|s| !s.0.queue.lock().unwrap().is_empty())
+    }
+
+    /// Total number of queued, undrained loopback frames across all loopback shards.
+    pub fn pending_loopback_len(&self) -> usize {
+        self.lo_shards
+            .iter()
+            .map(|s| s.0.queue.lock().unwrap().len())
+            .sum()
+    }
+
+    /// Enqueue a frame directly onto its per-flow loopback shard without draining yet.
+    ///
+    /// Used by tests and handover harnesses to stage in-flight loopback frames prior to
+    /// snapshotting or concurrent drain verification.
+    pub fn enqueue_loopback_frame(&self, frame: CapturedFrame) {
+        let lo_shard = self.loopback_shard_for_frame(&frame.bytes);
+        {
+            let mut st = self.stats_lo.lock().unwrap();
+            st.tx_packets += 1;
+            st.tx_bytes += frame.bytes.len() as u64;
+        }
+        self.lo_shards[lo_shard]
+            .0
+            .queue
+            .lock()
+            .unwrap()
+            .push_back(frame);
+    }
+
+    /// Drain all queued loopback frames across every loopback shard at `now_us`.
+    pub fn drain_loopback(&self, now_us: u64) -> DeferredActions {
+        let mut actions = DeferredActions::new();
+        let all_mask = if self.lo_shards.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.lo_shards.len()) - 1
+        };
+        self.deliver_loopback(all_mask, now_us, &mut actions);
+        actions
+    }
+
     /// Run `emit` with a sink that routes every frame as it is produced, then deliver any
     /// loopback frames it queued.
     fn with_tx<R>(
@@ -698,27 +812,82 @@ impl NetStack {
         let mut tx = StackTx {
             stack: self,
             now_us,
-            looped: false,
+            looped_shards: 0,
         };
         let r = emit(&mut tx);
         let mut actions = DeferredActions::new();
-        if tx.looped {
-            self.deliver_loopback(now_us, &mut actions);
+        if tx.looped_shards != 0 {
+            self.deliver_loopback(tx.looped_shards, now_us, &mut actions);
         }
         (r, actions)
     }
 
-    /// Route one emitted frame: loopback destinations go to `lo_queue` (returns `true`);
-    /// external frames pass through egress port-block NAT (when configured) onto `tx_queue`.
-    fn route_frame(&self, mut frame: CapturedFrame, now_us: u64) -> bool {
+    /// Compute the symmetric per-flow loopback shard index for a raw IPv4/IPv6 frame.
+    ///
+    /// Both directions of a TCP or UDP loopback flow hash to the same shard, so a single
+    /// per-shard `drain_lock` serializes the entire flow without cross-shard ping-pong.
+    #[inline]
+    fn loopback_shard_for_frame(&self, frame: &[u8]) -> usize {
+        if self.lo_shard_mask == 0 || frame.len() < 20 {
+            return 0;
+        }
+        match frame[0] >> 4 {
+            4 => {
+                let ihl = ((frame[0] & 0x0f) as usize) * 4;
+                let proto = frame[9];
+                let frag_off = u16::from_be_bytes([frame[6], frame[7]]) & 0x1fff;
+                if (proto == IP_PROTO_TCP || proto == IP_PROTO_UDP)
+                    && frag_off == 0
+                    && ihl >= 20
+                    && frame.len() >= ihl + 4
+                {
+                    let src = IpAddrBytes::v4(frame[12], frame[13], frame[14], frame[15]);
+                    let dst = IpAddrBytes::v4(frame[16], frame[17], frame[18], frame[19]);
+                    let sp = u16::from_be_bytes([frame[ihl], frame[ihl + 1]]);
+                    let dp = u16::from_be_bytes([frame[ihl + 2], frame[ihl + 3]]);
+                    (flow_hash_from_tuple(&src, &dst, sp, dp) as usize) & self.lo_shard_mask
+                } else {
+                    0
+                }
+            }
+            6 if frame.len() >= 44 => {
+                let next_hdr = frame[6];
+                if next_hdr == IP_PROTO_TCP || next_hdr == IP_PROTO_UDP {
+                    let mut src_b = [0u8; 16];
+                    let mut dst_b = [0u8; 16];
+                    src_b.copy_from_slice(&frame[8..24]);
+                    dst_b.copy_from_slice(&frame[24..40]);
+                    let src = IpAddrBytes::v6(src_b);
+                    let dst = IpAddrBytes::v6(dst_b);
+                    let sp = u16::from_be_bytes([frame[40], frame[41]]);
+                    let dp = u16::from_be_bytes([frame[42], frame[43]]);
+                    (flow_hash_from_tuple(&src, &dst, sp, dp) as usize) & self.lo_shard_mask
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Route one emitted frame: loopback destinations go to their flow's `lo_shards` queue
+    /// (returning `Some(lo_shard_idx)`); external frames pass through egress port-block NAT
+    /// (when configured) onto `tx_queue` (returning `None`).
+    fn route_frame(&self, mut frame: CapturedFrame, now_us: u64) -> Option<usize> {
         if self.is_frame_dst_local(&frame.bytes) {
+            let lo_shard = self.loopback_shard_for_frame(&frame.bytes);
             {
                 let mut st = self.stats_lo.lock().unwrap();
                 st.tx_packets += 1;
                 st.tx_bytes += frame.bytes.len() as u64;
             }
-            self.lo_queue.lock().unwrap().push_back(frame);
-            return true;
+            self.lo_shards[lo_shard]
+                .0
+                .queue
+                .lock()
+                .unwrap()
+                .push_back(frame);
+            return Some(lo_shard);
         }
         // Egress port-block NAT is skipped on dedicated ingress / IPv6.
         let keep = {
@@ -738,33 +907,49 @@ impl NetStack {
         } else {
             st.tx_drop += 1;
         }
-        false
+        None
     }
 
-    /// Deliver queued loopback frames into RX until the queue is empty: nothing else drains it,
-    /// so a frame left behind waits for the next call that loops a frame of its own. A window's
-    /// worth of ping-pong ends on its own; the bound stops a storm (out-of-window ACKs are
-    /// answered without a rate limit).
-    fn deliver_loopback(&self, now_us: u64, actions: &mut DeferredActions) {
-        for _ in 0..(1 << 16) {
-            let next = self.lo_queue.lock().unwrap().pop_front();
-            let Some(lo_frame) = next else {
-                break;
-            };
-            let mut tx = StackTx {
-                stack: self,
-                now_us,
-                looped: false,
-            };
-            self.process_single_rx(
-                lo_frame.meta,
-                &lo_frame.bytes,
-                true,
-                now_us,
-                &mut tx,
-                actions,
-                false,
-            );
+    /// Deliver queued loopback frames into RX for every shard bit in `initial_mask` until
+    /// empty. Holding each shard's `drain_lock` across `pop_front` + `process_single_rx`
+    /// prevents two concurrent drainers from reordering frames of the same flow, while
+    /// distinct flows on different shards drain in parallel.
+    fn deliver_loopback(&self, initial_mask: u64, now_us: u64, actions: &mut DeferredActions) {
+        let mut pending_mask = initial_mask;
+        let mut budget = 1usize << 16;
+        while pending_mask != 0 && budget > 0 {
+            let shard_idx = pending_mask.trailing_zeros() as usize;
+            let shard_bit = 1u64 << shard_idx;
+            pending_mask &= !shard_bit;
+            if shard_idx >= self.lo_shards.len() {
+                continue;
+            }
+            let lo = &self.lo_shards[shard_idx].0;
+            let _drain_guard = lo.drain_lock.lock().unwrap();
+            while budget > 0 {
+                let next = lo.queue.lock().unwrap().pop_front();
+                let Some(lo_frame) = next else {
+                    break;
+                };
+                budget -= 1;
+                let mut tx = StackTx {
+                    stack: self,
+                    now_us,
+                    looped_shards: 0,
+                };
+                self.process_single_rx(
+                    lo_frame.meta,
+                    &lo_frame.bytes,
+                    true,
+                    now_us,
+                    &mut tx,
+                    actions,
+                    false,
+                );
+                // Any reply hashed to `shard_idx` is drained by this same inner loop;
+                // replies hashed to another shard are scheduled after releasing `drain_lock`.
+                pending_mask |= tx.looped_shards & !shard_bit;
+            }
         }
     }
 
@@ -782,6 +967,11 @@ impl NetStack {
             _ => return false,
         };
         if dst_ip.is_loopback() {
+            return true;
+        }
+        if let IpAddr::V4(v4) = dst_ip
+            && (v4.is_multicast() || v4 == Ipv4Addr::BROADCAST)
+        {
             return true;
         }
         let tbl = self.iface.read().unwrap();
@@ -1001,19 +1191,33 @@ impl NetStack {
     // T8 Snapshots, Restore, Clone Reset (Hazard B:F5.4) & M8 Schema Upgrades
     // ========================================================================
 
-    /// Capture a transient snapshot (live move / blue-green upgrade) preserving CoW extent handles
-    /// and exact parked `rx_consumer_idx`.
+    /// Capture a transient snapshot (live move / blue-green upgrade) preserving CoW extent handles,
+    /// exact parked `rx_consumer_idx`, queued loopback frames, and observed monotonic clock base.
     pub fn snapshot_transient(&self) -> NetStackSnapshot {
-        self.capture_snapshot(SnapshotMode::Transient)
+        self.capture_snapshot(SnapshotMode::Transient, None)
+    }
+
+    /// Capture a transient snapshot recording an explicit source monotonic clock `now_us`.
+    pub fn snapshot_transient_at(&self, now_us: u64) -> NetStackSnapshot {
+        self.capture_snapshot(SnapshotMode::Transient, Some(now_us))
     }
 
     /// Capture a durable snapshot marking transient TLS/secret metadata stripped.
     pub fn snapshot_durable(&self) -> NetStackSnapshot {
-        self.capture_snapshot(SnapshotMode::Durable)
+        self.capture_snapshot(SnapshotMode::Durable, None)
     }
 
-    fn capture_snapshot(&self, mode: SnapshotMode) -> NetStackSnapshot {
-        let tcp = self.tcp.snapshot_full();
+    /// Capture a durable snapshot recording an explicit source monotonic clock `now_us`.
+    pub fn snapshot_durable_at(&self, now_us: u64) -> NetStackSnapshot {
+        self.capture_snapshot(SnapshotMode::Durable, Some(now_us))
+    }
+
+    fn capture_snapshot(&self, mode: SnapshotMode, now_us: Option<u64>) -> NetStackSnapshot {
+        let tcp = match now_us {
+            Some(t) => self.tcp.snapshot_full_at(t),
+            None => self.tcp.snapshot_full(),
+        };
+        let clock_base_us = tcp.clock_base_us.or(now_us);
         let udp = self.udp.lock().unwrap().snapshot();
         let icmp = self.icmp.lock().unwrap().snapshot();
         let iface = self.iface.read().unwrap().snapshot();
@@ -1021,6 +1225,11 @@ impl NetStack {
         let guardrail_policy = self.guardrail.lock().unwrap().policy().clone();
         let sysctl = *self.sysctl.read().unwrap();
         let (schema_version, v3_activated) = self.tcp.schema_version();
+        let mut lo_queue = Vec::new();
+        for shard in &self.lo_shards {
+            let q = shard.0.queue.lock().unwrap();
+            lo_queue.extend(q.iter().cloned());
+        }
         NetStackSnapshot {
             mode,
             transient_secrets_stripped: mode == SnapshotMode::Durable,
@@ -1028,6 +1237,7 @@ impl NetStack {
             v3_activated,
             sandbox_epoch: self.sandbox_epoch(),
             rx_consumer_idx: self.rx_consumer_idx(),
+            clock_base_us,
             iface,
             nat,
             guardrail_policy,
@@ -1035,21 +1245,48 @@ impl NetStack {
             tcp,
             udp,
             icmp,
+            lo_queue,
         }
     }
 
-    /// Restore a [`NetStack`] from a transient or durable [`NetStackSnapshot`].
+    /// Restore a [`NetStack`] from a transient or durable [`NetStackSnapshot`] (same-host clock).
     pub fn restore_snapshot(
         snap: &NetStackSnapshot,
         config: TcpConfig,
     ) -> Result<Self, SnapshotError> {
+        Self::restore_snapshot_inner(snap, config, None)
+    }
+
+    /// Restore a [`NetStack`] from a [`NetStackSnapshot`] on a host whose monotonic clock is
+    /// `dst_now_us` (microseconds), rebasing RFC 7323 TSval offsets, RACK/CUBIC timestamps,
+    /// NAT activity timestamps, and all active TCP timer deadlines from `snap.clock_base_us`
+    /// onto `dst_now_us`. Legacy snapshots without a recorded clock base restore without rebasing.
+    pub fn restore_snapshot_at(
+        snap: &NetStackSnapshot,
+        config: TcpConfig,
+        dst_now_us: u64,
+    ) -> Result<Self, SnapshotError> {
+        Self::restore_snapshot_inner(snap, config, Some(dst_now_us))
+    }
+
+    fn restore_snapshot_inner(
+        snap: &NetStackSnapshot,
+        config: TcpConfig,
+        dst_now_us: Option<u64>,
+    ) -> Result<Self, SnapshotError> {
         let iface = InterfaceTable::restore_resume(&snap.iface);
-        let tcp = TcpEngine::restore_from_snapshot(&snap.tcp, config)?;
+        let tcp = TcpEngine::restore_from_snapshot_at(&snap.tcp, config, dst_now_us)?;
         let udp = UdpTable::restore(&snap.udp, config.checksum)?;
         let icmp = IcmpEngine::restore(&snap.icmp, config.checksum)?;
-        let nat = NatTable::restore(&snap.nat)?;
+        let mut nat = NatTable::restore(&snap.nat)?;
+        if let (Some(src_now), Some(dst_now)) =
+            (snap.clock_base_us.or(snap.tcp.clock_base_us), dst_now_us)
+        {
+            nat.rebase_clock(src_now, dst_now);
+        }
+        let (lo_shards, lo_shard_mask) = Self::build_lo_shards(tcp.num_shards());
 
-        Ok(Self {
+        let stack = Self {
             iface: RwLock::new(iface),
             tcp,
             udp: Mutex::new(udp),
@@ -1060,13 +1297,26 @@ impl NetStack {
             sysctl: RwLock::new(snap.sysctl),
             tx_queue: Mutex::new(VecDeque::new()),
             tx_queue_limit: AtomicUsize::new(TX_QUEUE_MAX_FRAMES),
-            lo_queue: Mutex::new(VecDeque::new()),
+            lo_shards,
+            lo_shard_mask,
             stats_lo: Mutex::new(InterfaceCounters::default()),
             stats_eth0: Mutex::new(InterfaceCounters::default()),
             sandbox_epoch: AtomicU64::new(snap.sandbox_epoch.raw()),
             rx_consumer_idx: AtomicU64::new(snap.rx_consumer_idx),
             config,
-        })
+        };
+
+        for frame in &snap.lo_queue {
+            let idx = stack.loopback_shard_for_frame(&frame.bytes);
+            stack.lo_shards[idx]
+                .0
+                .queue
+                .lock()
+                .unwrap()
+                .push_back(frame.clone());
+        }
+
+        Ok(stack)
     }
 
     /// Clone a restored sandbox (Hazard B:F5.4):

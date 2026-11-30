@@ -322,6 +322,9 @@ pub struct TcpEngineSnapshot {
     pub schema_version: NetSchemaVersion,
     pub v3_activated: bool,
     pub sandbox_epoch: u64,
+    /// Monotonic clock value in microseconds on the source host when this snapshot was captured
+    /// (`None` for legacy snapshots that did not record a clock base).
+    pub clock_base_us: Option<u64>,
     pub next_control_id: u32,
     pub ephemeral_cursor: u16,
     pub port_range: (u16, u16),
@@ -1859,8 +1862,18 @@ impl TcpEngine {
         out
     }
 
-    /// Snapshot entire TCP engine (control sockets + all shard full columns + zero-copy CoW extents).
+    /// Snapshot entire TCP engine (control sockets + all shard full columns + zero-copy CoW extents),
+    /// recording the latest observed monotonic clock across shards as `clock_base_us`.
     pub fn snapshot_full(&self) -> TcpEngineSnapshot {
+        self.snapshot_full_inner(None)
+    }
+
+    /// Snapshot entire TCP engine at explicit source monotonic clock `now_us` (microseconds).
+    pub fn snapshot_full_at(&self, now_us: u64) -> TcpEngineSnapshot {
+        self.snapshot_full_inner(Some(now_us))
+    }
+
+    fn snapshot_full_inner(&self, explicit_now_us: Option<u64>) -> TcpEngineSnapshot {
         let ctrl = self.control.read().unwrap();
         let mut control_sockets: Vec<ControlSocketState> = ctrl.sockets.values().cloned().collect();
         control_sockets.sort_by_key(|s| s.id);
@@ -1872,11 +1885,19 @@ impl TcpEngine {
         let mut shards = Vec::with_capacity(self.shards.len());
         let mut schema_version = NetSchemaVersion::V1;
         let mut v3_activated = false;
+        let mut max_observed_us: Option<u64> = explicit_now_us;
         for i in 0..self.shards.len() {
             let mut s = self.lock_shard(i);
             schema_version = s.schema_version;
             v3_activated = s.v3_activated;
-            shards.push(s.snapshot_full());
+            let mut ss = s.snapshot_full();
+            if let Some(obs) = ss.clock_base_us {
+                max_observed_us = Some(max_observed_us.map_or(obs, |prev| prev.max(obs)));
+            }
+            if let Some(now) = explicit_now_us {
+                ss.clock_base_us = Some(ss.clock_base_us.map_or(now, |obs| obs.max(now)));
+            }
+            shards.push(ss);
         }
 
         TcpEngineSnapshot {
@@ -1884,6 +1905,7 @@ impl TcpEngine {
             schema_version,
             v3_activated,
             sandbox_epoch: self.sandbox_epoch.load(Ordering::Acquire),
+            clock_base_us: max_observed_us,
             next_control_id,
             ephemeral_cursor,
             port_range,
@@ -1892,10 +1914,21 @@ impl TcpEngine {
         }
     }
 
-    /// Reconstruct a [`TcpEngine`] from a [`TcpEngineSnapshot`].
+    /// Reconstruct a [`TcpEngine`] from a [`TcpEngineSnapshot`] (same-host clock base).
     pub fn restore_from_snapshot(
         snap: &TcpEngineSnapshot,
         config: TcpConfig,
+    ) -> Result<Self, SnapshotError> {
+        Self::restore_from_snapshot_at(snap, config, None)
+    }
+
+    /// Reconstruct a [`TcpEngine`] from a [`TcpEngineSnapshot`], rebasing RFC 7323 TSval
+    /// offsets, RACK/CUBIC timestamps, and active timer deadlines onto `dst_now_us` when both
+    /// `snap.clock_base_us` (or per-shard `clock_base_us`) and `dst_now_us` are present.
+    pub fn restore_from_snapshot_at(
+        snap: &TcpEngineSnapshot,
+        config: TcpConfig,
+        dst_now_us: Option<u64>,
     ) -> Result<Self, SnapshotError> {
         if !snap.num_shards.is_power_of_two() || snap.shards.len() != snap.num_shards {
             return Err(SnapshotError::InvalidData(
@@ -1906,7 +1939,12 @@ impl TcpEngine {
         let mut shards = Vec::with_capacity(snap.num_shards);
         let mut shard_active = Vec::with_capacity(snap.num_shards);
         for ss in &snap.shards {
-            let mut shard = TcpShard::restore_from_snapshot(ss, config)?;
+            let mut shard =
+                TcpShard::restore_from_snapshot_at(ss, config, snap.clock_base_us, dst_now_us)?;
+            let shard_earliest = shard.timer_armed.load(Ordering::Acquire);
+            if shard_earliest < u64::MAX {
+                timer_armed.fetch_min(shard_earliest, Ordering::SeqCst);
+            }
             shard.timer_armed = std::sync::Arc::clone(&timer_armed);
             let active = shard.live_count() > 0;
             shards.push(CacheAligned::new(Mutex::new(shard)));
@@ -2030,6 +2068,20 @@ impl TcpEngine {
     pub fn paws_drops(&self) -> u64 {
         (0..self.shards.len())
             .map(|i| self.lock_shard(i).paws_drops)
+            .sum()
+    }
+
+    /// RFC 5961 challenge ACKs emitted across all shards since this engine was created.
+    pub fn challenge_acks_sent(&self) -> u64 {
+        (0..self.shards.len())
+            .map(|i| self.lock_shard(i).challenge_acks_sent)
+            .sum()
+    }
+
+    /// RFC 5961 §7 challenge ACKs suppressed by the per-second rate limiter across all shards.
+    pub fn challenge_acks_suppressed(&self) -> u64 {
+        (0..self.shards.len())
+            .map(|i| self.lock_shard(i).challenge_acks_suppressed)
             .sum()
     }
 
