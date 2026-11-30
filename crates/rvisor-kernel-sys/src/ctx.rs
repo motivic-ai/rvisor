@@ -28,6 +28,9 @@ use crate::process::Kernel;
 /// Non-faulting `u32` reader handed out by [`GuestMm::with_resident_u32_reader`].
 pub type GuestU32Reader<'a> = dyn Fn(u64) -> Option<u32> + 'a;
 
+/// Non-faulting `u32` compare-exchange callback handed out by [`GuestMm::with_writable_u32_word`].
+pub type GuestU32Cas<'a> = dyn Fn(u64, u32, u32) -> Option<Result<u32, u32>> + 'a;
+
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
 ///
 /// Implemented automatically for [`MmManager<P>`] for every [`Platform`].
@@ -244,6 +247,20 @@ pub trait GuestMm: Send + Sync {
         _as_handle: Handle<AddressSpace>,
         _f: &mut dyn FnMut(&GuestU32Reader<'_>),
     ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Resolve a resident, readable+writable guest `u32` word at `uaddr` and run `f`
+    /// with non-faulting `(load, cas)` callbacks safe under `LockLevel::FutexBucket`
+    /// (for `FUTEX_WAKE_OP`). Returns `Ok(false)` if the page is not currently
+    /// resident with read+write protection (caller faults in via `handle_fault(Write)`
+    /// outside all locks and retries).
+    fn with_writable_u32_word(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _uaddr: u64,
+        _f: &mut dyn FnMut(&GuestU32Reader<'_>, &GuestU32Cas<'_>),
+    ) -> Result<bool, MmError> {
         Err(MmError::Unsupported)
     }
 
@@ -535,6 +552,17 @@ impl<P: Platform> GuestMm for MmManager<P> {
         f: &mut dyn FnMut(&GuestU32Reader<'_>),
     ) -> Result<(), MmError> {
         MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
+    }
+
+    #[inline]
+    fn with_writable_u32_word(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+        f: &mut dyn FnMut(&GuestU32Reader<'_>, &GuestU32Cas<'_>),
+    ) -> Result<bool, MmError> {
+        MmManager::with_writable_u32_word(self, as_handle, uaddr, |load, cas| f(load, cas))
+            .map(|opt| opt.is_some())
     }
 
     #[inline]
