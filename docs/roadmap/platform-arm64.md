@@ -82,7 +82,7 @@ Platform layer (`runsc_scoreboard`, 6-syscall runner, same machine and session):
 9. **Shared `[contract]` live-handover trait (on demand from `kernel`/`gpu` on #953):**
    - **Goal:** Both arm64 (#1009) and x86-64 (#1153) `SeccompTrapPlatform` already expose identical live handover methods; add a shared `[contract]` trait in `rvisor-kernel-core` only if `rvisor-warden` needs `&dyn Platform` dynamic dispatch instead of direct `SeccompTrapPlatform` calls.
 10. **Next batched native Arm Neoverse-V1 confirmation run (when ready):**
-    - **Goal:** Batch native confirmation of `live_handover`, post-#1205 `PtracePlatform` (`runsc_scoreboard` vs `runsc --platform=ptrace`), `dirty_pages` (`cachestat_hybrid` on arm64 Linux 7.0), and `workloads` row 7 (`bash to first prompt` once #422 `--tty` lands) into a single rented VM request.
+    - **Goal:** Batch native confirmation of `live_handover`, post-#1205 `PtracePlatform` (`runsc_scoreboard` vs `runsc --platform=ptrace`), `dirty_pages` (`cachestat_hybrid` on arm64 Linux 7.0), and `workloads` row 7 (`bash to first prompt (pty)` — `#422` / `3af7024a` landed after `#1048`) into a single rented VM request.
 11. **K1, then K2: arm64 KVM (`src/kvm/arm64.rs`)** *(size: large; hardware-blocked)*
     - **Goal:** Implement arm64 `KvmPlatform` (K1 host-warden KVM, then evaluate K2) enforcing exact `ARM64_LAYOUT` (Rule H2) so sandboxes can live-migrate between KVM and `SeccompTrapPlatform` arm64 workers.
     - **Blocked on:** bare-metal arm64 or nested-virt arm64 `/dev/kvm` (#14, #229). Nothing is built; `src/kvm/` has no arm64 module.
@@ -102,7 +102,7 @@ Platform layer (`runsc_scoreboard`, 6-syscall runner, same machine and session):
 7. **arm64 `SeccompTrapPlatform::run` hot-path cut (#718 `51e7ec9b`, native #1048):** eliminates unconditional 528-byte `FpState` copy, per-run lock round trips, `Regs` stack bounces, and `RwLock<HashMap>` contention (`F1` `2,514 → 2,326 ns`, `runsc_scoreboard` `getpid` `2,487 → 2,323 ns` on Neoverse-V1).
 8. **Zero-thread MM-thread `FUTEX_WAIT` timeout + `recvfrom(MSG_PEEK|MSG_DONTWAIT)` transferable lifeline for live stub handover (#1009 `06fa4bd4`, #1128 `12efdd44`, #953; Docker record on `main`, pending native confirm):** zero spawn penalty (`396.9–423.2` vs `388.6–433.1 µs`), identical 20 KiB stub PSS, and `0.389–0.582%` of 1 core per 100 idle sandboxes at `lifeline = 1 s`; live handover cutover is `60.4–145.8 µs` (1 vCPU) / `163.3–177.6 µs` (4 vCPUs), abort+resume `29.7–47.6 µs`.
 9. **`PtracePlatform` clears `NT_ARM_SYSTEM_CALL` unconditionally** before the stop that recovers `x7` (Docker, section "Package R3"), reports host `SIGBUS` as `Exit::Signal` (#937), and restricts `Exit::Fault` on `SIGSEGV` to `SEGV_MAPERR | SEGV_ACCERR` (#987; `SeccompTrapPlatform` parity + `ESR_ELx_CM` read aborts in #1030 `90c1f4d9`).
-10. **`LinuxHost::dirty_pages` uses `cachestat_hybrid` for `SharedMemfd` (#1075 `28e326ec`), non-destructive `PAGEMAP_SCAN` for `PrivateAnon`, and `pread64` for `PrivateFile`:** verified in arm64 Docker (`808ed8ef`) that `cachestat_hybrid` catches 100% of cross-mapping and `MADV_PAGEOUT` pages while beating `seek_data` by 22× on 64 MiB `25%_strided` (`63.1` vs `1,386.9 µs`).
+10. **`LinuxHost::dirty_pages` uses `cachestat_hybrid` for `SharedMemfd` (#1075 `28e326ec`), non-destructive `PAGEMAP_SCAN` for `PrivateAnon`, and `pread64` for `PrivateFile`:** x86-64 WSL2 `BENCHMARKS.md` record (`390b32dd`) shows `cachestat_hybrid` catching 100% of cross-mapping and `MADV_PAGEOUT` pages while beating `seek_data` by 8.7× on 64 MiB `25%_strided` (`186.9` vs `1,629.2 µs`); dedicated arm64 `dirty_pages` `BENCHMARKS.md` record pending.
 11. **No `UFFD_FEATURE_WP_ASYNC` re-arm in arm64 incremental passes for now** (native VM re-protect cost 16–17 µs/page vs ~0.27 µs on x86-64).
 12. **vDSO page layout & default enablement (#82, #297, #1050, #1051, #1048, #1151):** one 64-byte `vvar` record, guard page between trampoline and `vvar` (Rule H2 offsets in `rvisor-kernel-arch` #1151); on native Neoverse-V1 (#1048), guest `clock_gettime` is **31.60 ns/call** (+0.17 ns over native Linux, 16.0× faster than `runsc`, 90.8× faster than trapping).
 13. **Installing a range beats one fault per page on every backend** (native #1048: `1.77` vs `7.01 µs/page` on seccomp-trap; policy handed to kernel in #326).
@@ -112,7 +112,7 @@ Platform layer (`runsc_scoreboard`, 6-syscall runner, same machine and session):
 1. **`PtracePlatform` native confirmation vs `runsc --platform=ptrace`:** pre-#1205 `getpid` was `31.3` vs `19.8 µs` in #1048; #1205 cuts Docker `PtracePlatform` `getpid` by 4.08× (`77.0 → 18.9 µs`), pending merge and next native Neoverse-V1 run.
 2. **Cause of arm64 `WP_ASYNC` re-arm cost & KVM on arm64 (K1/K2):** blocked on bare-metal / nested-virt arm64 hardware (#14, #229).
 3. **`USER_NOTIF` under an outer container filter:** outer `SECCOMP_RET_ERRNO` pre-empts the slow path for a narrow set of `x0` values; workers on plain VMs are unaffected.
-4. **`workloads` Ubuntu-root setup (~137 ms) & `process churn` (756 ms vs 337 ms `runsc`):** exposed by #1048; kernel/VFS-side (minimal-root `busybox` is 8.18 ms, 3.4× faster than `runsc`; `bash to first prompt` awaits #422 `--tty`).
+4. **`workloads` Ubuntu-root setup (~137 ms) & `process churn` (756 ms vs 337 ms `runsc`):** exposed by #1048; kernel/VFS-side (minimal-root `busybox` is 8.18 ms, 3.4× faster than `runsc`; `bash to first prompt (pty)` was skipped in `#1048` before `#422` / `3af7024a` landed on `main`).
 
 ---
 
@@ -140,12 +140,13 @@ Platform layer (`runsc_scoreboard`, 6-syscall runner, same machine and session):
 ### Still open / hardware-gated
 
 - **kernel / gpu / platform-x86:** #953 — arm64 platform handover (#1009 `06fa4bd4`, #1128 `12efdd44`) and x86-64 platform handover (#1153 `df0d3749`) are both on `main` with identical method signatures; stays open for kernel/warden integration and an optional shared `[contract]` trait if `&dyn Platform` dynamic dispatch is needed.
-- **orchestrator:** bare-metal / nested-virt arm64 KVM remains unavailable (#14, #229); next rented Neoverse-V1 VM batch will confirm `live_handover`, post-#1205 `PtracePlatform`, arm64 `cachestat_hybrid`, and `workloads` row 7 once `--tty` (#422) lands.
+- **kernel:** #417 — still open (`#1157` `06bd522c` was `Part of #417`, enabling the arm64 systrap spinning-sibling test on `main`).
+- **orchestrator:** bare-metal / nested-virt arm64 KVM remains unavailable (#14, #229); next rented Neoverse-V1 VM batch will confirm `live_handover`, post-#1205 `PtracePlatform`, arm64 `cachestat_hybrid`, and `workloads` row 7 (`#422` `3af7024a` is now on `main`).
 
 ### Closed recently
 
 - **devex:** #1054 (CI Step 14 OOM fixed in #1071 `c92a8cae`).
-- **kernel:** #960 (`cpu_snapshot` capture/restore wired in #1083); #417 arm64 exit-group spinning-sibling test enabled in #1157 (`06bd522c`).
+- **kernel:** #960 (`cpu_snapshot` capture/restore wired in #1083).
 - **control:** #976 (`arm64_host_info()` + `arm64_ami_cpu_caps_mask()` wired into `rvisor-worker` in #1053 `63671c41`).
 - **gpu:** #975 (arm64 `PtracePlatform` `SIGBUS -> Exit::Signal` docs cleanup closed in #1146 `a9ad648f`).
 - **platform-x86:** #706 (`fork_cost` closed via #1127 `252c8c37`); #1161 (`BackingRegistry::dup_backing_fd` closed via #1168 `8c2b0bb1`).

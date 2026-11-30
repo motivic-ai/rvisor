@@ -76,7 +76,7 @@ Post-M7 native arm64 runs (#1048 at `3f9ceef4`: AWS `c7g.xlarge`, 4 vCPUs Arm Ne
 | Loopback TCP bulk (16 MiB one way) | 31,077 Mbps | 2,124 Mbps | **4,228 Mbps** | **2.0× faster** |
 | Guest vDSO `clock_gettime` (`vdso_clock`) | 31.43 ns | 506.47 ns | **31.60 ns** (3 exits) | **16.0× faster** |
 
-**Whole warden — 3-column arm64 `workloads` scoreboard (`cargo xtask bench workloads --iters 5`):** `busybox sh -c true` **8.18 ms** vs `runsc` 27.93 ms (**3.4× faster**); `file tree (3000 files)` **245.05 ms** vs `runsc` 331.86 ms (**1.35× faster**); Ubuntu-root `busybox` 145.10 ms / `glibc true` 150.62 ms / `bash -lc true` 179.28 ms (~137 ms rootfs setup cost); `process churn (200 x /bin/true)` 756.49 ms vs `runsc` 336.54 ms; `bash to first prompt (pty)` awaits `--tty` (#422).
+**Whole warden — 3-column arm64 `workloads` scoreboard (`cargo xtask bench workloads --iters 5`):** `busybox sh -c true` **8.18 ms** vs `runsc` 27.93 ms (**3.4× faster**); `file tree (3000 files)` **245.05 ms** vs `runsc` 331.86 ms (**1.35× faster**); Ubuntu-root `busybox` 145.10 ms / `glibc true` 150.62 ms / `bash -lc true` 179.28 ms (~137 ms rootfs setup cost); `process churn (200 x /bin/true)` 756.49 ms vs `runsc` 336.54 ms; `bash to first prompt (pty)` was skipped at `3f9ceef4` before `--tty` (#422 `3af7024a`) merged on `main`.
 
 **Platform scoreboard (`runsc_scoreboard`, 6-syscall runner, same machine and session):**
 
