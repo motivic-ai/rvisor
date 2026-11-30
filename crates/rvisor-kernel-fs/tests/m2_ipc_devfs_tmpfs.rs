@@ -569,7 +569,7 @@ fn pipe_blocking_producer_consumer_eof_epipe_dup_and_poll_masks() {
     env.vfs.close(&env.thread, &env.fds, r2).unwrap();
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, w2).unwrap(),
-        PollEvents::ERR
+        PollEvents::ERR | PollEvents::OUT | PollEvents::WRNORM
     );
     assert_eq!(
         env.vfs.write(&env.thread, &env.fds, w2, b"boom"),
@@ -1180,8 +1180,8 @@ fn pty_canonical_raw_opost_isig_winch_hup_and_dev_tty() {
     let mn_bye = env.vfs.read(&env.thread, &env.fds, m2, &mut mbuf).unwrap();
     assert_eq!(&mbuf[..mn_bye], b"bye");
     assert_eq!(
-        env.vfs.read(&env.thread, &env.fds, m2, &mut mbuf).unwrap(),
-        0
+        env.vfs.read(&env.thread, &env.fds, m2, &mut mbuf),
+        Err(Errno::EIO)
     );
     env.vfs.close(&env.thread, &env.fds, m2).unwrap();
     assert_eq!(env.vfs.pty_registry().active_count(), 0);

@@ -1012,22 +1012,12 @@ impl EpollRegistry {
     ) -> Result<(), Errno> {
         let ep_pinned = fd_table.get_and_pin(thread, vfs.file_table(), epfd)?;
         let res = (|| {
-            let ep_id = {
-                let mut found = None;
-                vfs.with_pinned_file_ops(thread, ep_pinned.handle(), |ops, ctx| {
-                    found = ops.epoll_instance_id(ctx);
-                    Ok(())
-                })?;
-                found.ok_or(Errno::EINVAL)?
-            };
-            let ep = self.get(ep_id).ok_or(Errno::EBADF)?;
-
             let target_pinned = fd_table.get_and_pin(thread, vfs.file_table(), fd)?;
             let target_res = (|| {
                 let target_file = target_pinned.handle();
-                if target_file == ep_pinned.handle() {
-                    return Err(Errno::EINVAL);
-                }
+                // Linux `do_epoll_ctl()` checks target epoll support (`EPERM`) BEFORE
+                // checking whether `epfd` is actually an epoll instance (`EINVAL`) or
+                // whether `op` is valid (`EINVAL`).
                 let mut supports = false;
                 let mut target_ep_id = None;
                 vfs.with_pinned_file_ops(thread, target_file, |ops, ctx| {
@@ -1038,17 +1028,47 @@ impl EpollRegistry {
                 if !supports {
                     return Err(Errno::EPERM);
                 }
-                if target_ep_id == Some(ep_id) {
+
+                let ep_id = {
+                    let mut found = None;
+                    vfs.with_pinned_file_ops(thread, ep_pinned.handle(), |ops, ctx| {
+                        found = ops.epoll_instance_id(ctx);
+                        Ok(())
+                    })?;
+                    found.ok_or(Errno::EINVAL)?
+                };
+                let ep = self.get(ep_id).ok_or(Errno::EBADF)?;
+
+                if target_file == ep_pinned.handle() || target_ep_id == Some(ep_id) {
                     return Err(Errno::EINVAL);
                 }
+
+                // Linux `EPOLLEXCLUSIVE_OK_BITS`: only these bits may be combined
+                // with `EPOLLEXCLUSIVE` in `EPOLL_CTL_ADD`.
+                const EPOLLEXCLUSIVE_OK_BITS: u32 = EPOLLIN
+                    | EPOLLOUT
+                    | EPOLLERR
+                    | EPOLLHUP
+                    | EPOLLWAKEUP
+                    | EPOLLET
+                    | EPOLLEXCLUSIVE;
 
                 match op {
                     EPOLL_CTL_ADD => {
                         let ev = event.ok_or(Errno::EINVAL)?;
+                        if (ev.events & EPOLLEXCLUSIVE) != 0
+                            && ((ev.events & !EPOLLEXCLUSIVE_OK_BITS) != 0
+                                || target_ep_id.is_some())
+                        {
+                            return Err(Errno::EINVAL);
+                        }
                         self.ctl_add(vfs, thread, &ep, fd, target_file, target_ep_id, ev, caller)
                     }
                     EPOLL_CTL_MOD => {
                         let ev = event.ok_or(Errno::EINVAL)?;
+                        if (ev.events & EPOLLEXCLUSIVE) != 0 {
+                            return Err(Errno::EINVAL);
+                        }
                         self.ctl_mod(vfs, thread, &ep, fd, target_file, ev, caller)
                     }
                     EPOLL_CTL_DEL => self.ctl_del(thread, &ep, fd, target_file),
@@ -1275,6 +1295,9 @@ impl EpollRegistry {
                 return Err(Errno::ENOENT);
             };
             if let Some(item) = inner.by_key.get_mut(&k) {
+                if (item.events & EPOLLEXCLUSIVE) != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 item.events = ev.events;
                 item.data = ev.data;
                 item.disabled = false; // Re-arms `EPOLLONESHOT`!

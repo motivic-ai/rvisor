@@ -6,9 +6,9 @@ use rvisor_kernel_abi::signal::SIGTTOU;
 use rvisor_kernel_fs::{
     FdTable, O_NOCTTY, OpenFlags, PTY_MODEM_BITS, PtyIoctl, PtyIoctlResult, TCFLSH, TCGETS,
     TCGETS2, TCSBRK, TCSBRKP, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC,
-    TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER, TIOCGSID, TIOCGWINSZ,
-    TIOCMGET, TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSTI, TIOCSWINSZ,
-    TIOCVHANGUP, Termios, Vfs, Winsize,
+    TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPKT, TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER, TIOCGSID,
+    TIOCGWINSZ, TIOCMGET, TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCPKT, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK,
+    TIOCSTI, TIOCSWINSZ, TIOCVHANGUP, Termios, Vfs, Winsize,
 };
 use rvisor_kernel_task::CAP_SYS_ADMIN;
 
@@ -43,6 +43,8 @@ pub(crate) const fn is_tty_ioctl(cmd: u64) -> bool {
             | TIOCSWINSZ
             | TIOCMGET
             | TIOCNOTTY
+            | TIOCPKT
+            | TIOCGPKT
             | TIOCGETD
             | TIOCGSID
             | TIOCGPTN
@@ -224,7 +226,7 @@ fn ioctl(
         }
         TIOCNOTTY => {
             let fs_ctx = ctx.fs_ctx.ok_or(Errno::ENOTTY)?;
-            if !is_ctty(ctx) {
+            if is_master || !is_ctty(ctx) {
                 return Err(Errno::ENOTTY);
             }
             let (tgid, _, sid) = ids(ctx);
@@ -233,6 +235,16 @@ fn ioctl(
                 vfs.session_clear_tty(sid, Some(pty), ctx.thread);
             }
             vfs.set_controlling_tty(fs_ctx, None).map(|()| 0)
+        }
+        TIOCPKT => {
+            let enable = ctx.read_i32(arg)? != 0;
+            typed(ctx, PtyIoctl::TiocPkt(enable)).map(|_| 0)
+        }
+        TIOCGPKT => {
+            let PtyIoctlResult::U32(n) = typed(ctx, PtyIoctl::TiocGPkt)? else {
+                return Err(Errno::EIO);
+            };
+            ctx.write_i32(arg, n as i32).map(|()| 0)
         }
         TIOCGPTPEER => {
             if !is_master {

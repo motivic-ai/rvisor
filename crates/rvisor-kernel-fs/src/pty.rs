@@ -124,6 +124,7 @@ pub const TIOCGWINSZ: u64 = 0x5413;
 pub const TIOCSWINSZ: u64 = 0x5414;
 pub const TIOCMGET: u64 = 0x5415;
 pub const FIONREAD: u64 = 0x541B;
+pub const TIOCPKT: u64 = 0x5420;
 pub const TIOCNOTTY: u64 = 0x5422;
 pub const TIOCGETD: u64 = 0x5424;
 pub const TCSBRKP: u64 = 0x5425;
@@ -135,8 +136,14 @@ pub const TCSETSF2: u64 = 0x402C_542D;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
 pub const TIOCVHANGUP: u64 = 0x5437;
+pub const TIOCGPKT: u64 = 0x8004_5438;
 pub const TIOCGPTLCK: u64 = 0x8004_5439;
 pub const TIOCGPTPEER: u64 = 0x5441;
+
+// `TIOCPKT` packet-mode status byte bits (`uapi/asm-generic/ioctls.h`).
+pub const TIOCPKT_DATA: u8 = 0x00;
+pub const TIOCPKT_FLUSHREAD: u8 = 0x01;
+pub const TIOCPKT_FLUSHWRITE: u8 = 0x02;
 
 // Modem status bits (`uapi/asm-generic/termios.h`) for `TIOCMGET`.
 pub const TIOCM_LE: i32 = 0x001;
@@ -185,7 +192,7 @@ impl Default for Termios {
         Self {
             c_iflag: ICRNL | IXON,
             c_oflag: OPOST | ONLCR,
-            c_cflag: B38400 | CS8 | CREAD | HUPCL,
+            c_cflag: B38400 | CS8 | CREAD,
             c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
             c_line: 0,
             c_cc,
@@ -232,7 +239,7 @@ impl Termios {
 }
 
 /// Standard Linux `struct winsize` (`8` bytes).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[repr(C)]
 pub struct Winsize {
     pub ws_row: u16,
@@ -244,17 +251,6 @@ pub struct Winsize {
 const _: () = {
     assert!(core::mem::size_of::<Winsize>() == 8);
 };
-
-impl Default for Winsize {
-    fn default() -> Self {
-        Self {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        }
-    }
-}
 
 impl Winsize {
     pub fn to_linux_bytes(self) -> [u8; 8] {
@@ -310,6 +306,8 @@ pub enum PtyIoctl {
     /// `TCFLSH`: `0` input, `1` output, `2` both.
     TcFlush(u32),
     TiocOutq,
+    TiocPkt(bool),
+    TiocGPkt,
 }
 
 /// Typed result returned by [`PtyRegistry::ioctl_typed`] / [`crate::Vfs::pty_ioctl`].
@@ -348,6 +346,8 @@ pub struct LineDiscipline {
     slave_ready_bytes: usize,
     /// Output bytes awaiting master `read()` (slave writes + input echo).
     master_read_buf: VecDeque<u8>,
+    /// Current output column position (for `ONOCR` / `ONLRET`).
+    out_col: usize,
 }
 
 impl Default for LineDiscipline {
@@ -366,6 +366,7 @@ impl LineDiscipline {
             slave_ready: VecDeque::new(),
             slave_ready_bytes: 0,
             master_read_buf: VecDeque::new(),
+            out_col: 0,
         }
     }
 
@@ -403,6 +404,36 @@ impl LineDiscipline {
             // Switching ICANON -> raw flushes any partial edit line to raw stream.
             let bytes = core::mem::take(&mut self.canon_line);
             self.push_raw_bytes(&bytes);
+        } else if !was_canon && now_canon && self.slave_ready_bytes > PTY_CANON_LINE_MAX - 1 {
+            // Linux `n_tty` holds at most `N_TTY_BUF_SIZE - 1` (4095) bytes in the
+            // immediate non-canonical read buffer; any excess bytes queued beyond
+            // 4095 are split under canonical rules when switching to `ICANON`.
+            let mut all = Vec::with_capacity(self.slave_ready_bytes);
+            for rec in self.slave_ready.drain(..) {
+                match rec {
+                    SlaveRecord::Line(dq) | SlaveRecord::Raw(dq) => all.extend(dq),
+                    SlaveRecord::Eof => {}
+                }
+            }
+            self.slave_ready_bytes = 0;
+
+            let split = PTY_CANON_LINE_MAX - 1;
+            let first = all[..split].to_vec();
+            self.slave_ready_bytes += first.len();
+            self.slave_ready
+                .push_back(SlaveRecord::Line(VecDeque::from(first)));
+
+            let veol = self.termios.c_cc[VEOL];
+            let veol2 = self.termios.c_cc[VEOL2];
+            for &b in &all[split..] {
+                let is_eol = b == b'\n' || (veol != 0 && b == veol) || (veol2 != 0 && b == veol2);
+                if is_eol {
+                    self.canon_line.push(b);
+                    self.flush_canon_line_as_record();
+                } else if self.canon_line.len() < PTY_CANON_LINE_MAX - 1 {
+                    self.canon_line.push(b);
+                }
+            }
         }
     }
 
@@ -498,17 +529,72 @@ impl LineDiscipline {
 
     fn emit_echo_processed(&mut self, b: u8) {
         if (self.termios.c_oflag & OPOST) != 0 {
-            if b == b'\n' && (self.termios.c_oflag & ONLCR) != 0 {
-                self.push_master_echo_byte(b'\r');
-                self.push_master_echo_byte(b'\n');
+            if b == b'\n' {
+                if (self.termios.c_oflag & ONLCR) != 0 {
+                    self.push_master_echo_byte(b'\r');
+                    self.push_master_echo_byte(b'\n');
+                    self.out_col = 0;
+                } else {
+                    self.push_master_echo_byte(b'\n');
+                    if (self.termios.c_oflag & ONLRET) != 0 {
+                        self.out_col = 0;
+                    }
+                }
                 return;
             }
-            if b == b'\r' && (self.termios.c_oflag & OCRNL) != 0 {
-                self.push_master_echo_byte(b'\n');
+            if b == b'\r' {
+                if (self.termios.c_oflag & ONOCR) != 0 && self.out_col == 0 {
+                    return;
+                }
+                if (self.termios.c_oflag & OCRNL) != 0 {
+                    self.push_master_echo_byte(b'\n');
+                    if (self.termios.c_oflag & ONLRET) != 0 {
+                        self.out_col = 0;
+                    }
+                } else {
+                    self.push_master_echo_byte(b'\r');
+                    self.out_col = 0;
+                }
                 return;
             }
         }
         self.push_master_echo_byte(b);
+        if b == 0x08 {
+            self.out_col = self.out_col.saturating_sub(1);
+        } else if b >= 0x20 {
+            self.out_col += 1;
+        }
+    }
+
+    /// Erase a single character from `canon_line`, respecting `IUTF8` multibyte
+    /// sequences (without erasing an orphaned continuation byte).
+    fn erase_one_char(&mut self) -> bool {
+        let Some(&last) = self.canon_line.last() else {
+            return false;
+        };
+        if (self.termios.c_iflag & IUTF8) != 0 && (last & 0xC0) == 0x80 {
+            let Some(start) = self.canon_line.iter().rposition(|&c| (c & 0xC0) != 0x80) else {
+                return false;
+            };
+            if (self.canon_line[start] & 0xC0) != 0xC0 {
+                return false;
+            }
+            self.canon_line.truncate(start);
+            return true;
+        }
+        self.canon_line.pop().is_some()
+    }
+
+    fn echo_erase_one(&mut self, erase_byte: u8) {
+        if (self.termios.c_lflag & ECHO) != 0 {
+            if (self.termios.c_lflag & ECHOE) != 0 {
+                self.push_master_echo_byte(0x08);
+                self.push_master_echo_byte(b' ');
+                self.push_master_echo_byte(0x08);
+            } else {
+                self.push_master_echo_byte(erase_byte);
+            }
+        }
     }
 
     fn echo_control_char(&mut self, b: u8) {
@@ -606,18 +692,35 @@ impl LineDiscipline {
             if self.is_canon() {
                 let verase = self.termios.c_cc[VERASE];
                 let vkill = self.termios.c_cc[VKILL];
+                let vwerase = self.termios.c_cc[VWERASE];
                 let veof = self.termios.c_cc[VEOF];
                 let veol = self.termios.c_cc[VEOL];
                 let veol2 = self.termios.c_cc[VEOL2];
 
                 if verase != 0 && b == verase {
-                    if self.canon_line.pop().is_some() && (self.termios.c_lflag & ECHO) != 0 {
-                        if (self.termios.c_lflag & ECHOE) != 0 {
-                            self.push_master_echo_byte(0x08);
-                            self.push_master_echo_byte(b' ');
-                            self.push_master_echo_byte(0x08);
+                    if self.erase_one_char() {
+                        self.echo_erase_one(b);
+                    }
+                    continue;
+                }
+
+                if (self.termios.c_lflag & IEXTEN) != 0 && vwerase != 0 && b == vwerase {
+                    // Erase trailing whitespace, then erase one word.
+                    while matches!(self.canon_line.last(), Some(b' ' | b'\t')) {
+                        if self.erase_one_char() {
+                            self.echo_erase_one(b);
                         } else {
-                            self.push_master_echo_byte(b);
+                            break;
+                        }
+                    }
+                    while let Some(&c) = self.canon_line.last() {
+                        if c == b' ' || c == b'\t' {
+                            break;
+                        }
+                        if self.erase_one_char() {
+                            self.echo_erase_one(b);
+                        } else {
+                            break;
                         }
                     }
                     continue;
@@ -666,15 +769,18 @@ impl LineDiscipline {
                     continue;
                 }
 
-                if self.canon_line.len() < PTY_CANON_LINE_MAX {
+                // Canonical mode caps a line at `PTY_CANON_LINE_MAX` (4096) bytes
+                // including the terminating delimiter, so at most 4095 non-delimiter
+                // bytes are stored; additional bytes are discarded (still echoed).
+                if self.canon_line.len() < PTY_CANON_LINE_MAX - 1 {
                     self.canon_line.push(b);
-                    if (self.termios.c_lflag & ECHO) != 0 {
-                        if (self.termios.c_lflag & ECHOCTL) != 0 && b < 0x20 && b != b'\t' {
-                            self.push_master_echo_byte(b'^');
-                            self.push_master_echo_byte(b + 0x40);
-                        } else {
-                            self.push_master_echo_byte(b);
-                        }
+                }
+                if (self.termios.c_lflag & ECHO) != 0 {
+                    if (self.termios.c_lflag & ECHOCTL) != 0 && b < 0x20 && b != b'\t' {
+                        self.push_master_echo_byte(b'^');
+                        self.push_master_echo_byte(b + 0x40);
+                    } else {
+                        self.push_master_echo_byte(b);
                     }
                 }
             } else {
@@ -691,12 +797,14 @@ impl LineDiscipline {
         (consumed, signals, produced_echo, produced_slave_input)
     }
 
-    /// Process bytes written to the PTY slave through output post-processing (`OPOST|ONLCR`)
+    /// Process bytes written to the PTY slave through output post-processing (`OPOST|ONLCR|OCRNL|ONOCR|ONLRET`)
     /// into `master_read_buf`. Returns number of raw input bytes consumed.
     pub fn transmit_from_slave(&mut self, src: &[u8]) -> usize {
         let opost = (self.termios.c_oflag & OPOST) != 0;
         let onlcr = (self.termios.c_oflag & ONLCR) != 0;
         let ocrnl = (self.termios.c_oflag & OCRNL) != 0;
+        let onocr = (self.termios.c_oflag & ONOCR) != 0;
+        let onlret = (self.termios.c_oflag & ONLRET) != 0;
         let mut consumed = 0usize;
 
         for &b in src {
@@ -706,16 +814,29 @@ impl LineDiscipline {
                 }
                 self.master_read_buf.push_back(b'\r');
                 self.master_read_buf.push_back(b'\n');
+                self.out_col = 0;
+            } else if opost && b == b'\r' && onocr && self.out_col == 0 {
+                // ONOCR: suppress CR at column 0.
             } else if opost && b == b'\r' && ocrnl {
                 if self.master_read_buf.len() + 1 > PTY_BUF_CAPACITY {
                     break;
                 }
                 self.master_read_buf.push_back(b'\n');
+                if onlret {
+                    self.out_col = 0;
+                }
             } else {
                 if self.master_read_buf.len() + 1 > PTY_BUF_CAPACITY {
                     break;
                 }
                 self.master_read_buf.push_back(b);
+                if b == b'\r' || (opost && b == b'\n' && onlret) {
+                    self.out_col = 0;
+                } else if b == 0x08 {
+                    self.out_col = self.out_col.saturating_sub(1);
+                } else if b >= 0x20 {
+                    self.out_col += 1;
+                }
             }
             consumed += 1;
         }
@@ -816,17 +937,44 @@ impl LineDiscipline {
 
     /// Drain readable output bytes for the master end.
     pub fn read_master(&mut self, dst: &mut [u8], slave_hung_up: bool) -> Result<usize, Errno> {
+        let mut pkt = 0u8;
+        self.read_master_with_packet(dst, slave_hung_up, false, &mut pkt)
+    }
+
+    /// Drain readable output bytes (or `TIOCPKT` status byte) for the master end.
+    pub(crate) fn read_master_with_packet(
+        &mut self,
+        dst: &mut [u8],
+        slave_hung_up: bool,
+        packet_mode: bool,
+        pkt_status: &mut u8,
+    ) -> Result<usize, Errno> {
         if dst.is_empty() {
             return Ok(0);
         }
-        if !self.master_read_buf.is_empty() {
+        if packet_mode {
+            if *pkt_status != 0 {
+                dst[0] = *pkt_status;
+                *pkt_status = 0;
+                return Ok(1);
+            }
+            if !self.master_read_buf.is_empty() {
+                dst[0] = TIOCPKT_DATA;
+                let n = self.master_read_buf.len().min(dst.len() - 1);
+                for slot in dst[1..1 + n].iter_mut() {
+                    *slot = self.master_read_buf.pop_front().unwrap();
+                }
+                return Ok(1 + n);
+            }
+        } else if !self.master_read_buf.is_empty() {
             let n = self.master_read_buf.len().min(dst.len());
             for slot in dst.iter_mut().take(n) {
                 *slot = self.master_read_buf.pop_front().unwrap();
             }
-            Ok(n)
-        } else if slave_hung_up {
-            Ok(0)
+            return Ok(n);
+        }
+        if slave_hung_up {
+            Err(Errno::EIO)
         } else {
             Err(Errno::EAGAIN)
         }
@@ -847,6 +995,10 @@ struct PtyInner {
     slave_ever_opened: bool,
     /// Session this PTY is the controlling terminal of (`0`: none).
     session: u32,
+    /// Packet mode enabled on master via `TIOCPKT`.
+    packet_mode: bool,
+    /// Pending packet-mode control status bits (`TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE`).
+    pkt_status: u8,
     pending_signals: VecDeque<PtySignalEvent>,
 }
 
@@ -882,6 +1034,8 @@ impl Pty {
                 slave_open_count: 0,
                 slave_ever_opened: false,
                 session: 0,
+                packet_mode: false,
+                pkt_status: 0,
                 pending_signals: VecDeque::new(),
             }),
             master_wq,
@@ -953,13 +1107,17 @@ impl Pty {
         let _guard = self.lock.read();
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
-        if inner.ldisc.master_readable_bytes() > 0 {
+        let has_pkt_status = inner.packet_mode && inner.pkt_status != 0;
+        if has_pkt_status {
+            ev |= PollEvents::IN | PollEvents::RDNORM | PollEvents::PRI;
+        } else if inner.ldisc.master_readable_bytes() > 0 {
             ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         let slave_hup = inner.slave_ever_opened && inner.slave_open_count == 0;
         if slave_hup {
             ev |= PollEvents::HUP;
-        } else if inner.ldisc.total_input_bytes() < PTY_BUF_CAPACITY {
+        }
+        if inner.ldisc.total_input_bytes() < PTY_BUF_CAPACITY {
             ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
@@ -992,7 +1150,13 @@ impl Pty {
             let _guard = self.lock.write();
             let mut inner = self.inner.lock().unwrap();
             let slave_hup = inner.slave_ever_opened && inner.slave_open_count == 0;
-            let r = inner.ldisc.read_master(dst, slave_hup);
+            let packet_mode = inner.packet_mode;
+            let mut pkt_status = inner.pkt_status;
+            let r =
+                inner
+                    .ldisc
+                    .read_master_with_packet(dst, slave_hup, packet_mode, &mut pkt_status);
+            inner.pkt_status = pkt_status;
             if matches!(r, Ok(n) if n > 0) && inner.master_open {
                 let _ = tasks.wait_table().notify(
                     self.slave_wq,
@@ -1373,7 +1537,7 @@ impl PtyRegistry {
                 &mut deferred,
             );
             let fg = inner.ldisc.fg_pgrp();
-            let hup = if fg > 0 && (inner.ldisc.termios().c_cflag & HUPCL) != 0 {
+            let hup = if fg > 0 {
                 let ev = PtySignalEvent {
                     pty_index: pty.index,
                     pgrp: fg,
@@ -1392,11 +1556,20 @@ impl PtyRegistry {
             self.epoll.drain_deferred(thread, &mut deferred);
         }
         let sink = self.current_sink();
+        let fg_pgrp = hup_signal.map_or(0, |ev| ev.pgrp);
         if let Some(ev) = hup_signal {
             deliver_signals_unlocked(&self.tasks, thread, sink.as_ref(), &[ev]);
+            if session != 0 {
+                let cont = PtySignalEvent {
+                    pty_index: pty.index,
+                    pgrp: ev.pgrp,
+                    signo: SIGCONT,
+                };
+                deliver_signals_unlocked(&self.tasks, thread, sink.as_ref(), &[cont]);
+            }
         }
-        // Linux hangup: SIGHUP then SIGCONT to the session leader.
-        if session != 0 {
+        // Linux hangup: SIGHUP then SIGCONT to the session leader if distinct from fg_pgrp.
+        if session != 0 && session as i32 != fg_pgrp {
             for signo in [SIGHUP, SIGCONT] {
                 let _ = self
                     .tasks
@@ -1501,6 +1674,7 @@ impl PtyRegistry {
         let mut deferred = DeferredList::new();
         let mut emitted_signals = Vec::new();
         let mut master_out = false;
+        let mut master_pkt = false;
 
         let res = {
             let _guard = pty.lock.write();
@@ -1522,6 +1696,12 @@ impl PtyRegistry {
                 PtyIoctl::TcSetsF(t) => {
                     inner.ldisc.set_termios(t, true);
                     master_out = true;
+                    let _ = self.tasks.wait_table().notify(
+                        pty.master_wq,
+                        PollEvents::OUT.with_norm_aliases().bits(),
+                        thread,
+                        &mut deferred,
+                    );
                     Ok(PtyIoctlResult::Ok)
                 }
                 PtyIoctl::TiocGWinsz => Ok(PtyIoctlResult::Winsize(inner.ldisc.winsize())),
@@ -1567,23 +1747,52 @@ impl PtyRegistry {
                     };
                     Ok(PtyIoctlResult::U32(avail.min(u32::MAX as usize) as u32))
                 }
-                PtyIoctl::TcFlush(queue) => {
-                    // The master's input is the slave's output and the reverse.
-                    let queue = if is_master && queue < 2 {
-                        1 - queue
+                PtyIoctl::TcFlush(raw_queue) => {
+                    if raw_queue > 2 {
+                        Err(Errno::EINVAL)
                     } else {
-                        queue
-                    };
-                    master_out = queue != 1;
-                    if queue != 0 {
-                        let _ = self.tasks.wait_table().notify(
-                            pty.slave_wq,
-                            PollEvents::OUT.with_norm_aliases().bits(),
-                            thread,
-                            &mut deferred,
-                        );
+                        // The master's input is the slave's output and the reverse.
+                        let queue = if is_master && raw_queue < 2 {
+                            1 - raw_queue
+                        } else {
+                            raw_queue
+                        };
+                        inner.ldisc.flush(queue)?;
+                        if queue != 1 {
+                            master_out = true;
+                            let _ = self.tasks.wait_table().notify(
+                                pty.master_wq,
+                                PollEvents::OUT.with_norm_aliases().bits(),
+                                thread,
+                                &mut deferred,
+                            );
+                        }
+                        if queue != 0 {
+                            let _ = self.tasks.wait_table().notify(
+                                pty.slave_wq,
+                                PollEvents::OUT.with_norm_aliases().bits(),
+                                thread,
+                                &mut deferred,
+                            );
+                        }
+                        // Replica-side flushes report TIOCPKT flush status to the master.
+                        if !is_master && inner.packet_mode {
+                            let bits = match raw_queue {
+                                0 => TIOCPKT_FLUSHREAD,
+                                1 => TIOCPKT_FLUSHWRITE,
+                                _ => TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE,
+                            };
+                            inner.pkt_status |= bits;
+                            master_pkt = true;
+                            let _ = self.tasks.wait_table().notify(
+                                pty.master_wq,
+                                (PollEvents::IN | PollEvents::RDNORM | PollEvents::PRI).bits(),
+                                thread,
+                                &mut deferred,
+                            );
+                        }
+                        Ok(PtyIoctlResult::Ok)
                     }
-                    inner.ldisc.flush(queue).map(|()| PtyIoctlResult::Ok)
                 }
                 PtyIoctl::TiocOutq => {
                     let queued = if is_master {
@@ -1593,6 +1802,22 @@ impl PtyRegistry {
                     };
                     Ok(PtyIoctlResult::U32(queued.min(u32::MAX as usize) as u32))
                 }
+                PtyIoctl::TiocPkt(enable) => {
+                    if !is_master {
+                        Err(Errno::ENOTTY)
+                    } else {
+                        inner.packet_mode = enable;
+                        inner.pkt_status = 0;
+                        Ok(PtyIoctlResult::Ok)
+                    }
+                }
+                PtyIoctl::TiocGPkt => {
+                    if !is_master {
+                        Err(Errno::ENOTTY)
+                    } else {
+                        Ok(PtyIoctlResult::U32(u32::from(inner.packet_mode)))
+                    }
+                }
             }
         };
 
@@ -1601,6 +1826,9 @@ impl PtyRegistry {
         }
         if master_out {
             pty.master_ready(PollEvents::OUT);
+        }
+        if master_pkt {
+            pty.master_ready(PollEvents::IN | PollEvents::PRI);
         }
         let sink = self.current_sink();
         deliver_signals_unlocked(&self.tasks, thread, sink.as_ref(), &emitted_signals);
