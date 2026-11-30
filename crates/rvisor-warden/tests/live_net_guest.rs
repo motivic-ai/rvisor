@@ -559,7 +559,11 @@ fn bench_network_attach_start_up_memory_and_idle_wakeups() {
             rss[0],
             rss[rss.len() - 1],
             wake.get(mid(wake.len()))
-                .map_or("none (no timer thread)".to_string(), |w| w.to_string()),
+                .map_or("none (no timer thread)".to_string(), |w| format!(
+                    "{w} [{}-{}]",
+                    wake[0],
+                    wake[wake.len() - 1]
+                ),),
         );
     }
 }

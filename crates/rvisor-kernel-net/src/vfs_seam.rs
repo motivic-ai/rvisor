@@ -13,7 +13,7 @@
 //!   cleanly.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -476,9 +476,10 @@ pub struct NetSubsystem {
     promoted_tokens: RwLock<HashMap<WaitToken, WaitToken>>,
     tx_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     timer_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Set by a timer thread about to sleep past the next few milliseconds; the next socket
-    /// operation clears it and calls `timer_waker`, since it may have armed an earlier timer.
-    timers_parked: AtomicBool,
+    /// Deadline (in `now_us` microseconds) a parked timer thread is sleeping until, or `u64::MAX`
+    /// when parked indefinitely, or `0` when not parked. Socket operations wake `timer_waker` only
+    /// when a deadline strictly earlier than this value has been armed.
+    timers_parked_until: AtomicU64,
     clock: RwLock<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     vfs: RwLock<Option<Weak<Vfs>>>,
     /// Optional explicit [`TaskTables`] handle (when attached independently of [`Vfs`]).
@@ -530,7 +531,7 @@ impl NetSubsystem {
             promoted_tokens: RwLock::new(HashMap::new()),
             tx_waker: RwLock::new(None),
             timer_waker: RwLock::new(None),
-            timers_parked: AtomicBool::new(false),
+            timers_parked_until: AtomicU64::new(0),
             clock: RwLock::new(None),
             vfs: RwLock::new(None),
             tasks: RwLock::new(None),
@@ -565,17 +566,27 @@ impl NetSubsystem {
         self.stack.next_timer_deadline_us()
     }
 
-    /// For a timer thread about to sleep past the deadline it last computed: from now on, the
-    /// first socket operation calls the timer waker once. Returns the deadline recomputed after
-    /// the flag is set, so a timer armed in between is not missed.
+    /// For a timer thread about to sleep until the earliest armed deadline: publishes that
+    /// deadline so socket operations wake `timer_waker` only when they arm a strictly earlier
+    /// deadline. Returns the deadline to sleep until (`None` means no timer is armed).
     pub fn park_timers(&self) -> Option<u64> {
-        self.timers_parked.store(true, Ordering::SeqCst);
-        self.stack.next_timer_deadline_us()
+        for _ in 0..4 {
+            self.stack.reset_timer_armed();
+            let d = self.stack.next_timer_deadline_us();
+            let target = d.unwrap_or(u64::MAX);
+            self.timers_parked_until.store(target, Ordering::SeqCst);
+            if self.stack.earliest_timer_armed() >= target {
+                return d;
+            }
+            self.timers_parked_until.store(0, Ordering::SeqCst);
+        }
+        // Contended: earlier timers kept being armed during the scan; poll immediately.
+        Some(0)
     }
 
     /// Clear [`Self::park_timers`] without waking anyone.
     pub fn unpark_timers(&self) {
-        self.timers_parked.store(false, Ordering::SeqCst);
+        self.timers_parked_until.store(0, Ordering::SeqCst);
     }
 
     /// Install or clear an optional deterministic microsecond clock override (for tests).
@@ -686,8 +697,13 @@ impl NetSubsystem {
     // ------------------------------------------------------------------------
 
     fn maybe_wake_tx(&self) {
-        if self.timers_parked.load(Ordering::SeqCst)
-            && self.timers_parked.swap(false, Ordering::SeqCst)
+        let parked = self.timers_parked_until.load(Ordering::SeqCst);
+        if parked != 0
+            && self.stack.earliest_timer_armed() < parked
+            && self
+                .timers_parked_until
+                .compare_exchange(parked, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
         {
             let waker = self.timer_waker.read().unwrap().clone();
             if let Some(w) = waker {
@@ -1427,6 +1443,7 @@ impl NetSubsystem {
                                 .tcp_close(child_sock, self.now_us())
                                 .unwrap_or_default();
                             self.execute_deferred(actions, Some(vfs), Some(thread));
+                            self.maybe_wake_tx();
                             return Err(e);
                         }
                     };
