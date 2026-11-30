@@ -177,6 +177,9 @@ enum TxPhase {
 
 struct RelayConnState {
     client: Option<WardenDataClient>,
+    /// True while this open FD holds a reserved connection slot in `RelayShared::reserved_conns`
+    /// (from `on_open` until `detach_for_clone_with_thread` or `remove`).
+    slot_reserved: bool,
     /// True after a dead `WardenDataClient` was torn down due to daemon disconnect/restart and
     /// this open FD should transparently reconnect on the next guest request.
     needs_reconnect: bool,
@@ -195,6 +198,7 @@ impl RelayConnState {
     fn new(client: WardenDataClient) -> Self {
         Self {
             client: Some(client),
+            slot_reserved: true,
             needs_reconnect: false,
             client_object_ids: HashMap::new(),
             tx: TxPhase::Header {
@@ -212,6 +216,9 @@ impl RelayConnState {
 
     /// Immediately close and drop a dead `WardenDataClient` (releasing its `RingPair` FDs and
     /// shared-memory mappings) and mark this connection as needing transparent reconnect.
+    ///
+    /// Note: `shared.reserved_conns` is intentionally NOT decremented here because the open guest
+    /// FD retains its `MAX_CONNS` slot until it is detached or closed.
     fn teardown_dead_client(&mut self, shared: &RelayShared) {
         if let Some(mut client) = self.client.take() {
             client.close();
@@ -231,7 +238,7 @@ impl RelayConnState {
     /// re-registers all tracked Ring/Queue objects on the new client while preserving guest-visible
     /// `object_id` values.
     fn ensure_connected(&mut self, shared: &RelayShared) -> Result<(), WardenDataError> {
-        if self.detached {
+        if self.detached || !self.slot_reserved {
             return Err(WardenDataError::Closed);
         }
         if self
@@ -288,16 +295,37 @@ impl RelayConnState {
                         }
                         err
                     } else {
+                        let mut admitted = false;
+                        let mut cur = shared.active_conns.load(Ordering::Acquire);
+                        while cur < MAX_CONNS {
+                            match shared.active_conns.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    admitted = true;
+                                    break;
+                                }
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                        if !admitted {
+                            client.close();
+                            return Err(WardenDataError::RemoteInternal(
+                                "sandbox MAX_CONNS limit reached".into(),
+                            ));
+                        }
                         client.set_timeout(Some(STEADY_RPC_TIMEOUT));
                         self.client = Some(client);
                         self.client_object_ids = mapped;
                         self.needs_reconnect = false;
-                        shared.active_conns.fetch_add(1, Ordering::AcqRel);
                         return Ok(());
                     }
                 }
                 Err(err) => {
-                    if Instant::now() >= deadline {
+                    if !err.is_transport_error() || Instant::now() >= deadline {
                         return Err(err);
                     }
                     err
@@ -711,7 +739,10 @@ struct RelayShared {
     sandbox_id: u64,
     namespace: Option<String>,
     conns: RwLock<HashMap<u64, Arc<RelayConn>>>,
+    /// Number of open FDs currently holding a live `WardenDataClient` (`st.client.is_some()`).
     active_conns: AtomicUsize,
+    /// Number of non-detached open FDs (live OR awaiting reconnect), bounded by `MAX_CONNS`.
+    reserved_conns: AtomicUsize,
     next_conn_id: AtomicU64,
     /// Sandbox-wide authorized `(guest_object_id -> TrackedObjectSpec)` opened via
     /// `CreateOrOpenObject`, enabling transparent re-registration after daemon restart/upgrade.
@@ -737,19 +768,24 @@ impl RelayShared {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         if let Some(conn) = conn {
-            let had_client = {
+            let (had_client, had_slot) = {
                 let mut st = conn.state();
                 st.needs_reconnect = false;
                 st.client_object_ids.clear();
-                if let Some(mut client) = st.client.take() {
+                let had_slot = std::mem::replace(&mut st.slot_reserved, false);
+                let had_client = if let Some(mut client) = st.client.take() {
                     client.close();
                     true
                 } else {
                     false
-                }
+                };
+                (had_client, had_slot)
             };
             if had_client {
                 self.active_conns.fetch_sub(1, Ordering::AcqRel);
+            }
+            if had_slot {
+                self.reserved_conns.fetch_sub(1, Ordering::AcqRel);
             }
             self.tasks.wait_table().destroy_queue(conn.queue, thread);
         }
@@ -929,6 +965,7 @@ impl WorkerRelayDataFile {
             namespace,
             conns: RwLock::new(HashMap::new()),
             active_conns: AtomicUsize::new(0),
+            reserved_conns: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
             objects: RwLock::new(ObjectRegistry::new()),
             actor_ids: RwLock::new(HashMap::new()),
@@ -1009,6 +1046,9 @@ impl WorkerRelayDataFile {
                 } else {
                     false
                 };
+                if std::mem::replace(&mut st.slot_reserved, false) {
+                    self.shared.reserved_conns.fetch_sub(1, Ordering::AcqRel);
+                }
                 let was_active = had || st.needs_reconnect;
                 st.needs_reconnect = false;
                 st.client_object_ids.clear();
@@ -1080,7 +1120,7 @@ impl FileOps for WorkerRelayDataFile {
         _flags: OpenFlags,
     ) -> Result<(u64, u64), Errno> {
         let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
-        if self.shared.active_conns.load(Ordering::Acquire) >= MAX_CONNS {
+        if self.shared.reserved_conns.load(Ordering::Acquire) >= MAX_CONNS {
             return Err(Errno::ENFILE);
         }
         let client = WardenDataClient::connect_unix(&self.relay_sock, self.shared.sandbox_id)
@@ -1093,6 +1133,7 @@ impl FileOps for WorkerRelayDataFile {
             state: Mutex::new(RelayConnState::new(client)),
         });
         conns.insert(id, conn);
+        self.shared.reserved_conns.fetch_add(1, Ordering::AcqRel);
         self.shared.active_conns.fetch_add(1, Ordering::AcqRel);
         Ok((inode_backend_id, id))
     }
@@ -1171,6 +1212,10 @@ fn handle_hello(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader
             STATUS_INVALID_ARGUMENT,
             &format!("no mutually supported RVDT version in {min_ver}..={max_ver}"),
         );
+        return;
+    }
+    if let Err(err) = st.ensure_connected(shared) {
+        handle_client_error(st, shared, hdr, err);
         return;
     }
     let max_frame_bytes = st.client.as_ref().map_or(MAX_DATA_FRAME_LEN, |c| {

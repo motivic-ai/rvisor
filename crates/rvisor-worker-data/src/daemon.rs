@@ -668,6 +668,12 @@ impl WorkerDataDaemon {
                     r.name, r.state.capacity, self.shared.config.max_ring_capacity
                 )));
             }
+            if r.state.max_readers > self.shared.config.max_readers_per_ring {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "snapshot ring {:?} max_readers {} exceeds max_readers_per_ring {}",
+                    r.name, r.state.max_readers, self.shared.config.max_readers_per_ring
+                )));
+            }
             if new_rings_by_name.contains_key(&r.name) || new_rings.contains_key(&r.id) {
                 return Err(WorkerDataError::InvalidConfig(format!(
                     "duplicate ring {:?} (id={}) in snapshot",
@@ -815,11 +821,9 @@ impl WorkerDataHandle {
     /// successor `v(N+1)`, disarming socket-path unlinking on this `vN` handle so shutting down
     /// `vN` can never delete the handed-over socket.
     pub fn handover(&self) -> Result<(UnixListener, Option<PathBuf>), WorkerDataError> {
-        let listener_clone = {
-            let guard = self.listener.lock().unwrap_or_else(|e| e.into_inner());
-            let listener = guard.as_ref().ok_or(WorkerDataError::Closed)?;
-            listener.try_clone()?
-        };
+        let guard = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = guard.as_ref().ok_or(WorkerDataError::Closed)?;
+        let listener_clone = listener.try_clone()?;
         let path = self.detach_socket_path();
         Ok((listener_clone, path))
     }
@@ -891,28 +895,32 @@ impl WorkerDataHandle {
         self.daemon.shared.shutdown.store(true, Ordering::SeqCst);
         let deadline = Instant::now().checked_add(timeout);
 
-        // Release our cloned listener FD immediately so no extra listening FD lingers.
-        let _ = self
-            .listener
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-
-        let owned_sock = self
-            .socket_owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        // Release our cloned listener FD and claim socket ownership atomically under the same
+        // lock ordering (`listener` -> `socket_owner`) as `handover()` so a concurrent handover
+        // cannot lose its socket to unlink.
+        let owned_sock = {
+            let mut listener_guard = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = listener_guard.take();
+            self.socket_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
 
         let mut all_joined = true;
 
-        if let Some(handle) = self
+        let listener_handle = self
             .listener_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-            && !join_handle_bounded(handle, deadline)
+            .take();
+        if let Some(handle) = listener_handle
+            && let Some(unfinished) = try_join_handle_bounded(handle, deadline)
         {
+            *self
+                .listener_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(unfinished);
             all_joined = false;
         }
 
@@ -933,25 +941,36 @@ impl WorkerDataHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        let mut remaining = Vec::new();
         while let Some(h) = handles.pop() {
-            if !join_handle_bounded(h, deadline) {
+            if let Some(unfinished) = try_join_handle_bounded(h, deadline) {
+                remaining.push(unfinished);
                 all_joined = false;
             }
+        }
+        if !remaining.is_empty() {
+            self.session_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(remaining);
         }
         all_joined
     }
 }
 
-fn join_handle_bounded(handle: JoinHandle<()>, deadline: Option<Instant>) -> bool {
+fn try_join_handle_bounded(
+    handle: JoinHandle<()>,
+    deadline: Option<Instant>,
+) -> Option<JoinHandle<()>> {
     loop {
         if handle.is_finished() {
             let _ = handle.join();
-            return true;
+            return None;
         }
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            return false;
+            return Some(handle);
         }
         thread::sleep(Duration::from_millis(1));
     }

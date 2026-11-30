@@ -33,6 +33,10 @@ const WAIT: Duration = Duration::from_secs(10);
 const ECONNRESET: Errno = Errno(104);
 const ECONNREFUSED: Errno = Errno(111);
 
+/// Serializes tests that open `MAX_CONNS` (64) simultaneous `RingPair`s so parallel test threads
+/// cannot exhaust a default `ulimit -n 1024` FD limit.
+static MAX_CONNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -1128,6 +1132,9 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
     sbx.close(fd_bad);
 
     // 5) MAX_CONNS enforcement (64 open fds allowed, 65th fails with ENFILE).
+    let _cap_guard = MAX_CONNS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut open_fds = vec![fd];
     while open_fds.len() < MAX_CONNS {
         open_fds.push(sbx.open());
@@ -1137,6 +1144,7 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
     for extra in open_fds.drain(1..) {
         sbx.close(extra);
     }
+    drop(_cap_guard);
     assert_eq!(sbx.file.open_count(), 1);
 
     // 6) detach_for_clone cleanly terminates open sessions, wipes grants, and allows fresh opens.
@@ -2185,4 +2193,107 @@ fn worker_relay_data_file_rapid_restarts_and_detach_for_clone() {
     sbx.close(fd3);
 
     assert!(current_handle.shutdown_with_timeout(Duration::from_secs(2)));
+}
+
+#[test]
+fn worker_relay_data_file_max_conns_enforced_across_daemon_outage_and_restart() {
+    let _cap_guard = MAX_CONNS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("p27-max-conns-outage");
+    let sock_path = dir.0.join("worker-data.sock");
+
+    let h1 = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .start_unix(&sock_path)
+        .unwrap();
+
+    let sbx = RelaySandbox::new(&sock_path, 950, Some("ns-cap"));
+
+    // 1. Fill all MAX_CONNS slots; the (MAX_CONNS + 1)th open must fail with ENFILE.
+    let mut fds: Vec<u32> = (0..MAX_CONNS).map(|_| sbx.open()).collect();
+    assert_eq!(sbx.file.open_count(), MAX_CONNS);
+    assert_eq!(sbx.try_open(), Err(Errno::ENFILE));
+
+    // 2. Shut down v1 and force teardown of dead clients on two FDs during the outage.
+    assert!(h1.shutdown_with_timeout(Duration::from_secs(2)));
+    for (idx, &fd) in fds[..2].iter().enumerate() {
+        let (hdr, _) = sbx.call_raw(
+            fd,
+            Opcode::Ping as u16,
+            0,
+            (idx as u64) + 1,
+            &encode_ping_payload(idx as u64),
+        );
+        let status = hdr.validate(true).unwrap().status;
+        assert!(
+            status == StatusCode::InternalError || status == StatusCode::Timeout,
+            "expected clean error frame during outage, got {status:?}"
+        );
+    }
+    // Both dead RingPairs were dropped immediately, but their open FDs still hold their MAX_CONNS slots.
+    assert_eq!(sbx.file.open_count(), MAX_CONNS - 2);
+
+    // 3. Bring v2 up while fds[0..2] are in `needs_reconnect` state.
+    //    Opening a new FD MUST still fail with ENFILE (no MAX_CONNS bypass!).
+    let h2 = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .start_unix(&sock_path)
+        .unwrap();
+    assert_eq!(sbx.try_open(), Err(Errno::ENFILE));
+
+    // 4. Reconnect fds[0] via Hello (verifying handle_hello reconnects and negotiates frame size)
+    //    and fds[1] via Ping; live open_count returns to MAX_CONNS and never exceeds MAX_CONNS.
+    let (hdr, body) = sbx.call_raw(
+        fds[0],
+        Opcode::Hello as u16,
+        0,
+        10,
+        &encode_hello_payload(1, 1, "cap-test"),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let hello = decode_hello_resp(&body);
+    assert!(
+        hello.max_frame_bytes > 0 && hello.max_frame_bytes < 16 * 1024 * 1024,
+        "expected negotiated worker max_msg_len after reconnect, got {}",
+        hello.max_frame_bytes
+    );
+
+    let (hdr, body) = sbx.call_raw(fds[1], Opcode::Ping as u16, 0, 11, &encode_ping_payload(42));
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ping_resp(&body).0, 42);
+    assert_eq!(sbx.file.open_count(), MAX_CONNS);
+    assert_eq!(sbx.try_open(), Err(Errno::ENFILE));
+
+    // 5. Closing an FD while it is in `needs_reconnect` state frees its reserved slot cleanly.
+    assert!(h2.shutdown_with_timeout(Duration::from_secs(2)));
+    let (hdr, _) = sbx.call_raw(fds[0], Opcode::Ping as u16, 0, 12, &encode_ping_payload(99));
+    let status = hdr.validate(true).unwrap().status;
+    assert!(status == StatusCode::InternalError || status == StatusCode::Timeout);
+    assert_eq!(sbx.file.open_count(), MAX_CONNS - 1);
+
+    let h3 = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .start_unix(&sock_path)
+        .unwrap();
+    assert_eq!(sbx.try_open(), Err(Errno::ENFILE));
+
+    let closed_fd = fds.remove(0);
+    sbx.close(closed_fd);
+    let replacement = sbx.open();
+    fds.push(replacement);
+    assert_eq!(sbx.try_open(), Err(Errno::ENFILE));
+
+    // 6. Detaching all connections releases every reserved slot cleanly (even before close).
+    let _ = sbx.file.detach_all_connections();
+    assert_eq!(sbx.file.open_count(), 0);
+    let fresh_after_detach = sbx.open();
+    assert_eq!(sbx.file.open_count(), 1);
+    sbx.close(fresh_after_detach);
+
+    for fd in fds {
+        sbx.close(fd);
+    }
+    assert_eq!(sbx.file.open_count(), 0);
+    assert!(h3.shutdown_with_timeout(Duration::from_secs(2)));
 }
