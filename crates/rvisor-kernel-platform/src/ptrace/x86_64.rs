@@ -34,7 +34,7 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering,
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -72,15 +72,11 @@ const SYS_CLONE: usize = 56;
 const SYS_WAIT4: usize = 61;
 const SYS_KILL: usize = 62;
 const SYS_PTRACE: usize = 101;
-const SYS_PRCTL: usize = 157;
 const SYS_GETTID: usize = 186;
 const SYS_FUTEX: usize = 202;
 const SYS_SCHED_SETAFFINITY: usize = 203;
+const SYS_SCHED_GETAFFINITY: usize = 204;
 const SYS_TGKILL: usize = 234;
-const SYS_GETCPU: usize = 309;
-
-const PR_GET_TSC: usize = 25;
-const PR_TSC_ENABLE: u32 = 1;
 
 const FUTEX_WAIT_PRIVATE: usize = 128;
 const FUTEX_WAKE_PRIVATE: usize = 129;
@@ -813,149 +809,202 @@ fn current_tid() -> i32 {
     })
 }
 
-const RDTSCP_UNPROBED: u8 = 0;
-const RDTSCP_DISABLED: u8 = 1;
-const RDTSCP_PENDING_NONZERO: u8 = 2;
-const RDTSCP_ENABLED: u8 = 3;
+const MAX_CPUS: usize = 1024;
+type CpuMask = [u64; MAX_CPUS / 64];
 
-/// Runtime probe state for fast `rdtscp` logical CPU queries (`ecx & 0xfff`).
-///
-/// Only transitions to [`RDTSCP_ENABLED`] after verifying:
-/// 1. CPUID advertises `RDTSCP`,
-/// 2. `prctl(PR_GET_TSC, &mode) == 0 && mode == PR_TSC_ENABLE` (`CR4.TSD == 0`), and
-/// 3. `rdtscp_cpu()` matches Linux `getcpu(2)` on a **non-zero** logical CPU (so a
-///    VM with zeroed `IA32_TSC_AUX` can never falsely latch on CPU 0).
-static RDTSCP_STATE: AtomicU8 = AtomicU8::new(RDTSCP_UNPROBED);
-
-#[inline]
-fn rdtscp_cpu() -> u32 {
-    let aux: u32;
-    // SAFETY: Caller only invokes this after CPUID confirms RDTSCP support and
-    // `PR_GET_TSC` confirms `PR_TSC_ENABLE`.
-    unsafe {
-        asm!(
-            "rdtscp",
-            out("eax") _,
-            out("edx") _,
-            out("ecx") aux,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    aux & 0xfff
-}
-
-fn syscall_getcpu() -> Option<u32> {
-    let mut cpu: u32 = 0;
-    // SAFETY: `cpu` is a valid writable `u32` for `getcpu(2)`.
-    let rc = check_syscall(unsafe {
-        raw_syscall3(SYS_GETCPU, core::ptr::from_mut(&mut cpu) as usize, 0, 0)
-    });
-    rc.ok().map(|_| cpu)
-}
-
-fn tsc_enabled_in_userspace() -> bool {
-    let mut mode: u32 = 0;
-    // SAFETY: `PR_GET_TSC` writes a single `u32` (`PR_TSC_ENABLE` or `PR_TSC_SIGSEGV`)
-    // into `mode`; trailing arguments are zeroed per Linux `prctl(2)` ABI.
-    let rc = check_syscall(unsafe {
-        raw_syscall6(
-            SYS_PRCTL,
-            PR_GET_TSC,
-            core::ptr::from_mut(&mut mode) as usize,
-            0,
-            0,
-            0,
-            0,
+fn get_affinity_mask(tid: i32) -> Option<CpuMask> {
+    let mut mask: CpuMask = [0u64; MAX_CPUS / 64];
+    // SAFETY: `mask` is a valid writable 128-byte Linux `cpu_set_t` buffer.
+    check_syscall(unsafe {
+        raw_syscall3(
+            SYS_SCHED_GETAFFINITY,
+            tid as usize,
+            core::mem::size_of::<CpuMask>(),
+            mask.as_mut_ptr() as usize,
         )
-    });
-    matches!(rc, Ok(0)) && mode == PR_TSC_ENABLE
+    })
+    .ok()
+    .map(|_| mask)
 }
 
-fn cpuid_has_rdtscp() -> bool {
-    let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
-    if max_ext < 0x8000_0001 {
-        return false;
-    }
-    (core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 27)) != 0
-}
-
-fn probe_rdtscp_and_getcpu(state: u8) -> Option<u32> {
-    if state == RDTSCP_UNPROBED && !cpuid_has_rdtscp() {
-        RDTSCP_STATE.store(RDTSCP_DISABLED, Ordering::Relaxed);
-        return syscall_getcpu();
-    }
-    if !tsc_enabled_in_userspace() {
-        RDTSCP_STATE.store(RDTSCP_DISABLED, Ordering::Relaxed);
-        return syscall_getcpu();
-    }
-
-    // Sandwich `rdtscp` between two `getcpu(2)` calls to rule out mid-probe migration.
-    for _ in 0..4 {
-        let c1 = syscall_getcpu()?;
-        let aux = rdtscp_cpu();
-        let c2 = syscall_getcpu()?;
-        if c1 != c2 {
-            continue;
-        }
-        if aux != c1 {
-            RDTSCP_STATE.store(RDTSCP_DISABLED, Ordering::Relaxed);
-            return Some(c2);
-        }
-        if c1 != 0 {
-            RDTSCP_STATE.store(RDTSCP_ENABLED, Ordering::Relaxed);
-            return Some(c1);
-        }
-        // On CPU 0, `aux == 0` cannot distinguish populated `IA32_TSC_AUX` from
-        // all-zeros; defer latching until observed on a non-zero CPU.
-        RDTSCP_STATE.store(RDTSCP_PENDING_NONZERO, Ordering::Relaxed);
-        return Some(0);
-    }
-
-    RDTSCP_STATE.store(RDTSCP_PENDING_NONZERO, Ordering::Relaxed);
-    syscall_getcpu()
-}
-
-/// Fast current logical CPU query used to co-schedule each traced vCPU thread
-/// on the same CPU as its tracer thread (eliminating cross-CPU IPIs on every
-/// `PTRACE_SYSEMU` trap).
-#[inline]
-fn current_cpu() -> Option<u32> {
-    match RDTSCP_STATE.load(Ordering::Relaxed) {
-        RDTSCP_ENABLED => Some(rdtscp_cpu()),
-        RDTSCP_DISABLED => syscall_getcpu(),
-        RDTSCP_PENDING_NONZERO => {
-            let cpu = syscall_getcpu()?;
-            if cpu != 0 {
-                return probe_rdtscp_and_getcpu(RDTSCP_PENDING_NONZERO);
-            }
-            Some(0)
-        }
-        _ => probe_rdtscp_and_getcpu(RDTSCP_UNPROBED),
-    }
-}
-
-/// Best-effort single-CPU affinity hint for a traced vCPU thread so tracer and
-/// tracee ping-pong on the same core without cross-CPU wakeup IPIs.
-///
-/// Returns `true` only when `sched_setaffinity(2)` succeeds.
-fn pin_tid_to_cpu(tid: i32, cpu: u32) -> bool {
-    const MAX_CPUS: usize = 1024;
-    let idx = cpu as usize;
-    if idx >= MAX_CPUS {
-        return false;
-    }
-    let mut mask = [0u64; MAX_CPUS / 64];
-    mask[idx / 64] = 1u64 << (idx % 64);
+fn set_affinity_mask(tid: i32, mask: &CpuMask) -> bool {
     // SAFETY: `mask` is a valid 128-byte Linux `cpu_set_t` buffer.
     check_syscall(unsafe {
         raw_syscall3(
             SYS_SCHED_SETAFFINITY,
             tid as usize,
-            core::mem::size_of_val(&mask),
+            core::mem::size_of_val(mask),
             mask.as_ptr() as usize,
         )
     })
     .is_ok()
+}
+
+fn count_cpus_in_mask(mask: &CpuMask) -> usize {
+    mask.iter().map(|w| w.count_ones() as usize).sum()
+}
+
+fn pick_nth_cpu_in_mask(mask: &CpuMask, slot: usize) -> Option<u32> {
+    let count = count_cpus_in_mask(mask);
+    if count == 0 {
+        return None;
+    }
+    let mut rem = slot % count;
+    for (word_idx, &word) in mask.iter().enumerate() {
+        let ones = word.count_ones() as usize;
+        if rem < ones {
+            let mut w = word;
+            for _ in 0..rem {
+                w &= w - 1;
+            }
+            return Some((word_idx * 64 + w.trailing_zeros() as usize) as u32);
+        }
+        rem -= ones;
+    }
+    None
+}
+
+/// Best-effort single-CPU affinity hint for a thread so tracer, traced vCPU,
+/// and stub MM thread co-schedule on the same core without cross-CPU wakeup
+/// IPIs or cross-CCD socketpair RPCs.
+///
+/// Returns `true` only when `sched_setaffinity(2)` succeeds.
+fn pin_tid_to_cpu(tid: i32, cpu: u32) -> bool {
+    let idx = cpu as usize;
+    if idx >= MAX_CPUS {
+        return false;
+    }
+    let mut mask: CpuMask = [0u64; MAX_CPUS / 64];
+    mask[idx / 64] = 1u64 << (idx % 64);
+    set_affinity_mask(tid, &mask)
+}
+
+struct ThreadPinState {
+    orig_mask: CpuMask,
+    pinned_cpu: u32,
+    refs: usize,
+}
+
+static TRACER_PINS: OnceLock<Mutex<HashMap<i32, ThreadPinState>>> = OnceLock::new();
+static COSCHED_RR: AtomicUsize = AtomicUsize::new(0);
+
+struct ThreadPinExitGuard {
+    tid: Cell<i32>,
+}
+
+impl Drop for ThreadPinExitGuard {
+    fn drop(&mut self) {
+        let tid = self.tid.get();
+        if tid != 0
+            && let Some(map) = TRACER_PINS.get()
+        {
+            let mut guard = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&tid);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_PIN_EXIT: ThreadPinExitGuard = const { ThreadPinExitGuard { tid: Cell::new(0) } };
+}
+
+/// Ref-counted, restore-on-drop CPU pin for a tracer thread (`owner_tid`).
+///
+/// Acquired lazily on first vCPU attach (never in `new_address_space` or
+/// `new_vcpu`) so child threads spawned after space creation inherit the
+/// caller's original affinity mask, and restored when the last vCPU owned by
+/// `owner_tid` is dropped.
+struct TracerCpuPin {
+    owner_tid: i32,
+    cpu: u32,
+    restore_on_drop: bool,
+}
+
+impl TracerCpuPin {
+    /// Acquire a co-scheduling CPU pin for `owner_tid` (must be called on
+    /// `owner_tid` itself).
+    fn acquire(owner_tid: i32) -> Option<Self> {
+        if THREAD_PIN_EXIT.try_with(|g| g.tid.set(owner_tid)).is_err() {
+            return None;
+        }
+        let map = TRACER_PINS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&owner_tid) {
+            entry.refs += 1;
+            return Some(Self {
+                owner_tid,
+                cpu: entry.pinned_cpu,
+                restore_on_drop: true,
+            });
+        }
+        let orig_mask = get_affinity_mask(0)?;
+        let count = count_cpus_in_mask(&orig_mask);
+        if count == 0 {
+            return None;
+        }
+        if count == 1 {
+            let cpu = pick_nth_cpu_in_mask(&orig_mask, 0)?;
+            return Some(Self {
+                owner_tid: 0,
+                cpu,
+                restore_on_drop: false,
+            });
+        }
+        let slot = COSCHED_RR.fetch_add(1, Ordering::Relaxed);
+        let cpu = pick_nth_cpu_in_mask(&orig_mask, slot)?;
+        if !pin_tid_to_cpu(0, cpu) {
+            return None;
+        }
+        guard.insert(
+            owner_tid,
+            ThreadPinState {
+                orig_mask,
+                pinned_cpu: cpu,
+                refs: 1,
+            },
+        );
+        Some(Self {
+            owner_tid,
+            cpu,
+            restore_on_drop: true,
+        })
+    }
+}
+
+impl Drop for TracerCpuPin {
+    fn drop(&mut self) {
+        if !self.restore_on_drop {
+            return;
+        }
+        let Some(map) = TRACER_PINS.get() else {
+            return;
+        };
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&self.owner_tid) {
+            entry.refs -= 1;
+            if entry.refs == 0
+                && let Some(state) = guard.remove(&self.owner_tid)
+            {
+                // SAFETY: `gettid(2)` has no arguments or memory effects.
+                let caller_tid = unsafe { raw_syscall0(SYS_GETTID) as i32 };
+                let target_tid = if caller_tid == self.owner_tid {
+                    0
+                } else {
+                    self.owner_tid
+                };
+                // Hold `TRACER_PINS` across `sched_setaffinity` so a concurrently
+                // exiting `owner_tid` blocks in `THREAD_PIN_EXIT::drop` before
+                // reaching `SYS_exit`, preventing TID reuse.
+                let _ = set_affinity_mask(target_tid, &state.orig_mask);
+            }
+        }
+    }
 }
 
 /// Raw `ptrace(2)` syscall wrapper.
@@ -1510,6 +1559,9 @@ struct Space {
     /// Set to `true` under `reap_lock.write()` only AFTER every registered
     /// `vcpu_tid` and `tgid` have been reaped.
     reaped: AtomicBool,
+    /// CPU to which the stub MM control thread (`tgid`) has been pinned once,
+    /// or `u32::MAX` if not yet pinned.
+    mm_pinned_cpu: AtomicU32,
     /// Serializes RPCs over the control socketpair.
     ctrl: Mutex<Option<OwnedFd>>,
     /// All live traced vCPU thread IDs inside this stub process.
@@ -1550,6 +1602,7 @@ impl Space {
             template,
             alive: AtomicBool::new(true),
             reaped: AtomicBool::new(false),
+            mm_pinned_cpu: AtomicU32::new(u32::MAX),
             ctrl: Mutex::new(Some(parent_sock)),
             vcpu_tids: Mutex::new(Vec::new()),
             reap_lock: RwLock::new(()),
@@ -1573,9 +1626,11 @@ impl Space {
     }
 
     /// Spawn a new vCPU execution thread inside this stub process, seize it
-    /// from the calling OS thread (`PTRACE_SEIZE`), wake it cleanly out of its
-    /// bootstrap `read()`, and wait until it traps at `int3` in userspace.
-    fn spawn_vcpu_thread(&self) -> Result<i32, PlatformError> {
+    /// from the calling OS thread (`PTRACE_SEIZE`), optionally co-pin the new
+    /// vCPU thread and (once) the stub MM thread to `pin_cpu`, wake it cleanly
+    /// out of its bootstrap `read()`, and wait until it traps at `int3` in
+    /// userspace.
+    fn spawn_vcpu_thread(&self, pin_cpu: Option<u32>) -> Result<i32, PlatformError> {
         let (wake_rfd, wake_wfd) = create_socketpair().map_err(errno_to_platform_error)?;
 
         let req = StubReq {
@@ -1591,10 +1646,11 @@ impl Space {
         }
         let vcpu_tid = i32::try_from(res).map_err(|_| PlatformError::Backend(EIO))?;
 
-        // Hold `reap_lock.read()` across the `alive` check, `PTRACE_SEIZE`, and
-        // `vcpu_tids.push(vcpu_tid)` (matching `destroy()`'s `reap_lock` -> `vcpu_tids`
-        // lock order). This prevents both PID-reuse races and `destroy()` draining
-        // `vcpu_tids` before seeing a newly seized thread.
+        // Hold `reap_lock.read()` across the `alive` check, `PTRACE_SEIZE`,
+        // one-time affinity co-pinning, and `vcpu_tids.push(vcpu_tid)` (matching
+        // `destroy()`'s `reap_lock` -> `vcpu_tids` lock order). This prevents
+        // both PID-reuse races and `destroy()` draining `vcpu_tids` before
+        // seeing a newly seized thread.
         {
             let _reap_read = self
                 .reap_lock
@@ -1619,6 +1675,17 @@ impl Space {
                 // `read()` to observe EOF and exit cleanly via `SYS_exit(0)`.
                 drop(wake_wfd);
                 return Err(errno_to_platform_error(err));
+            }
+
+            if let Some(cpu) = pin_cpu {
+                let _ = pin_tid_to_cpu(vcpu_tid, cpu);
+                if self
+                    .mm_pinned_cpu
+                    .compare_exchange(u32::MAX, cpu, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let _ = pin_tid_to_cpu(self.tgid, cpu);
+                }
             }
 
             let mut tids = self
@@ -1881,11 +1948,12 @@ impl KickState {
 struct AttachedThread {
     space: Arc<Space>,
     tid: i32,
-    pinned_cpu: u32,
 }
 
 struct VcpuInner {
     attached: Option<AttachedThread>,
+    /// Lazy, restore-on-drop CPU pin for this vCPU's owning tracer thread.
+    tracer_pin: Option<TracerCpuPin>,
     /// Cached FP image (`HostXsave::size` bytes) used before first attach or across
     /// address-space switches.
     cached_fp: Vec<u8>,
@@ -2180,6 +2248,10 @@ impl PtracePlatform {
 
         if !same_live {
             let target_space = self.lookup_space(space)?;
+            if inner.tracer_pin.is_none() {
+                inner.tracer_pin = TracerCpuPin::acquire(vcpu.owner_tid);
+            }
+            let pin_cpu = inner.tracer_pin.as_ref().map(|p| p.cpu);
             if let Some(old) = inner.attached.take() {
                 // Preserve live FP state when migrating an existing vCPU across spaces.
                 if old.space.alive.load(Ordering::Acquire)
@@ -2192,12 +2264,11 @@ impl PtracePlatform {
                 exit_and_reap_vcpu_thread(old);
             }
 
-            let new_tid = target_space.spawn_vcpu_thread()?;
+            let new_tid = target_space.spawn_vcpu_thread(pin_cpu)?;
             vcpu.kick.set_active_space(Some(Arc::clone(&target_space)));
             inner.attached = Some(AttachedThread {
                 space: target_space,
                 tid: new_tid,
-                pinned_cpu: u32::MAX,
             });
             // Always load the cached/default image once into a freshly spawned stub thread.
             inner.fp_pending_load = true;
@@ -2294,6 +2365,7 @@ impl Platform for PtracePlatform {
             kick: Arc::new(KickState::new()),
             inner: Mutex::new(VcpuInner {
                 attached: None,
+                tracer_pin: None,
                 cached_fp: HostXsave::get().init_image(),
                 fp_pending_load: true,
             }),
@@ -2341,6 +2413,7 @@ impl Platform for PtracePlatform {
         if let Some(attached) = inner.attached.take() {
             exit_and_reap_vcpu_thread(attached);
         }
+        inner.tracer_pin = None;
         Ok(())
     }
 
@@ -2435,16 +2508,6 @@ impl Platform for PtracePlatform {
         let attached = self.ensure_vcpu_attached(&v, &mut inner, space)?;
         let stub_tgid = attached.space.tgid;
         let vcpu_tid = attached.tid;
-
-        // Co-schedule the tracee on the tracer's current CPU so PTRACE_SYSEMU
-        // and wait4 ping-pong locally without cross-CPU wakeup IPIs. Only update
-        // `pinned_cpu` when `sched_setaffinity` actually succeeds.
-        if let Some(cpu) = current_cpu()
-            && cpu != attached.pinned_cpu
-            && pin_tid_to_cpu(vcpu_tid, cpu)
-        {
-            attached.pinned_cpu = cpu;
-        }
 
         // Check for a pre-latched kick before modifying tracee state or entering the stub.
         if v.kick.pending.load(Ordering::Acquire) && v.kick.pending.swap(false, Ordering::SeqCst) {
@@ -2629,5 +2692,132 @@ impl Platform for PtracePlatform {
 
     fn take_dirty(&self) -> Option<DirtyFrames> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_in_mask(mask: &CpuMask, cpu: u32) -> bool {
+        let idx = cpu as usize;
+        idx < MAX_CPUS && (mask[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    #[test]
+    fn pick_nth_cpu_in_mask_handles_sparse_and_multiword_masks() {
+        let empty: CpuMask = [0u64; MAX_CPUS / 64];
+        assert_eq!(count_cpus_in_mask(&empty), 0);
+        assert_eq!(pick_nth_cpu_in_mask(&empty, 0), None);
+        assert_eq!(pick_nth_cpu_in_mask(&empty, 7), None);
+
+        let mut single: CpuMask = [0u64; MAX_CPUS / 64];
+        single[0] = 1u64 << 9;
+        assert_eq!(count_cpus_in_mask(&single), 1);
+        assert_eq!(pick_nth_cpu_in_mask(&single, 0), Some(9));
+        assert_eq!(pick_nth_cpu_in_mask(&single, 1), Some(9));
+        assert_eq!(pick_nth_cpu_in_mask(&single, 42), Some(9));
+
+        // Sparse multi-word mask with bits 1, 5, 64, and 130 (words 0, 1, 2).
+        let mut sparse: CpuMask = [0u64; MAX_CPUS / 64];
+        sparse[0] = (1u64 << 1) | (1u64 << 5);
+        sparse[1] = 1u64 << 0; // bit 64
+        sparse[2] = 1u64 << 2; // bit 130
+        assert_eq!(count_cpus_in_mask(&sparse), 4);
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 0), Some(1));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 1), Some(5));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 2), Some(64));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 3), Some(130));
+        // Wrap-around when slot >= count.
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 4), Some(1));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 5), Some(5));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 6), Some(64));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 7), Some(130));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 102), Some(64));
+    }
+
+    #[test]
+    fn tracer_pin_restores_original_mask_on_destroy_vcpu_and_platform_drop() {
+        let handle = std::thread::spawn(|| {
+            let orig = get_affinity_mask(0).expect("sched_getaffinity(0) must succeed");
+            if count_cpus_in_mask(&orig) < 2 {
+                // Single-CPU host or pre-pinned taskset: nothing to narrow/restore.
+                return;
+            }
+
+            let plat = PtracePlatform::new().expect("PtracePlatform::new");
+            let space = plat.new_address_space().expect("new_address_space");
+            let v1 = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu v1");
+
+            // Invariant A: new_address_space + new_vcpu must NOT mutate caller affinity.
+            assert_eq!(
+                get_affinity_mask(0).unwrap(),
+                orig,
+                "new_address_space/new_vcpu must not narrow caller affinity before first run"
+            );
+
+            // Test 1: first run pins to 1 CPU in `orig`; destroy_vcpu restores `orig`.
+            let mut regs = Regs {
+                rip: 0x1000,
+                ..Regs::default()
+            };
+            let exit = plat.run(v1, space, &mut regs).expect("run v1");
+            assert!(
+                matches!(exit, Exit::Fault { .. }),
+                "expected fault, got {exit:?}"
+            );
+
+            let pinned = get_affinity_mask(0).unwrap();
+            assert_eq!(count_cpus_in_mask(&pinned), 1);
+            let pinned_cpu = pick_nth_cpu_in_mask(&pinned, 0).unwrap();
+            assert!(cpu_in_mask(&orig, pinned_cpu));
+
+            plat.destroy_vcpu(v1).expect("destroy_vcpu v1");
+            assert_eq!(
+                get_affinity_mask(0).unwrap(),
+                orig,
+                "destroy_vcpu must restore original affinity mask"
+            );
+
+            // Test 2: two vCPUs on the same thread share one pin; destroying the first
+            // keeps the pin active, and dropping PtracePlatform restores `orig`.
+            let va = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu va");
+            let vb = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu vb");
+            assert_eq!(get_affinity_mask(0).unwrap(), orig);
+
+            let mut regs_a = Regs {
+                rip: 0x1000,
+                ..Regs::default()
+            };
+            let exit_a = plat.run(va, space, &mut regs_a).expect("run va");
+            assert!(matches!(exit_a, Exit::Fault { .. }));
+            let pinned_a = get_affinity_mask(0).unwrap();
+            assert_eq!(count_cpus_in_mask(&pinned_a), 1);
+
+            let mut regs_b = Regs {
+                rip: 0x1000,
+                ..Regs::default()
+            };
+            let exit_b = plat.run(vb, space, &mut regs_b).expect("run vb");
+            assert!(matches!(exit_b, Exit::Fault { .. }));
+            let pinned_b = get_affinity_mask(0).unwrap();
+            assert_eq!(pinned_b, pinned_a);
+
+            plat.destroy_vcpu(va).expect("destroy_vcpu va");
+            assert_eq!(
+                get_affinity_mask(0).unwrap(),
+                pinned_a,
+                "mask must remain pinned while second vCPU on same thread is still live"
+            );
+
+            // Drop PtracePlatform without calling destroy_vcpu(vb).
+            drop(plat);
+            assert_eq!(
+                get_affinity_mask(0).unwrap(),
+                orig,
+                "PtracePlatform::drop must restore original affinity mask"
+            );
+        });
+        handle.join().expect("test thread panicked");
     }
 }

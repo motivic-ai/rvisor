@@ -1,17 +1,21 @@
 //! `get_robust_list(2)` — read a task's robust futex list head and length.
 //!
-//! Only the caller's own list is readable (`pid` 0 or the caller's TID): the
-//! list lives in the task's private row. Another live task is `EPERM`.
+//! Reads the caller's own list (`pid == 0` or caller's TID) or another live
+//! task's list when permitted by Linux's `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)`
+//! rule (same thread group, `CAP_SYS_PTRACE`, or dumpable same-UID task).
 use rvisor_kernel_abi::errno::Errno;
-use crate::sys::_task::self_tid;
 use rvisor_kernel_arch::arm64::syscall::SYS_GET_ROBUST_LIST as SYS_GET_ROBUST_LIST_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_GET_ROBUST_LIST as SYS_GET_ROBUST_LIST_X86_64;
 
+use crate::sys::_task::self_tid;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "get_robust_list";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_GET_ROBUST_LIST_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_GET_ROBUST_LIST_X86_64 as usize);
+
+const CAP_SYS_PTRACE: u32 = 19;
+const SUID_DUMP_USER: u32 = 1;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let pid = args.args[0] as i32;
@@ -20,14 +24,35 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     if pid < 0 {
         return Errno::ESRCH.into();
     }
-    if pid != 0 && pid as u32 != self_tid(ctx) {
-        return if ctx.tasks.find_task_by_tid(pid as u32).is_some() {
-            Errno::EPERM.into()
-        } else {
-            Errno::ESRCH.into()
+    let (head, len) = if pid == 0 || pid as u32 == self_tid(ctx) {
+        ctx.tasks.get_robust_list(ctx.owner)
+    } else {
+        let Some(target) = ctx.tasks.find_task_by_tid(pid as u32) else {
+            return Errno::ESRCH.into();
         };
-    }
-    let (head, len) = ctx.tasks.get_robust_list(ctx.owner);
+        let Some(target_meta) = ctx.tasks.task_meta(ctx.thread, target) else {
+            return Errno::ESRCH.into();
+        };
+        let same_tg = target_meta.thread_group == ctx.thread_group;
+        let has_ptrace = ctx
+            .tasks
+            .caps(ctx.owner.handle())
+            .has_effective(CAP_SYS_PTRACE);
+        // Only SUID_DUMP_USER (1) permits cross-thread-group access without CAP_SYS_PTRACE
+        // (UID/GID equality holds trivially under the sandbox's fixed root identity).
+        let dumpable = ctx
+            .tasks
+            .dumpable(target_meta.thread_group)
+            .unwrap_or(0)
+            == SUID_DUMP_USER;
+        if !same_tg && !has_ptrace && !dumpable {
+            return Errno::EPERM.into();
+        }
+        match ctx.tasks.get_robust_list_for_task(target) {
+            Some(pair) => pair,
+            None => return Errno::ESRCH.into(),
+        }
+    };
     if let Err(err) = ctx.copy_out(head_ptr, &head.to_le_bytes()) {
         return err.into();
     }

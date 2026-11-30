@@ -11,12 +11,12 @@ readme.workspace = true
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-ring = { workspace = true }
+rvisor-infra-svid = { workspace = true }
 libc = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
-rvisor-infra-svid = { workspace = true }
 rvisor-warden-volume = { workspace = true }
 
 [lints]
