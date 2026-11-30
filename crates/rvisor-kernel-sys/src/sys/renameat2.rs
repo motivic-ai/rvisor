@@ -4,7 +4,7 @@ use rvisor_kernel_arch::x86_64::syscall::SYS_RENAMEAT2 as SYS_RENAMEAT2_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::{PinnedPath, RENAME_EXCHANGE, RENAME_NOREPLACE};
 
-use crate::sys::_fs::{ARM64_SYS_RENAMEAT2, at_start, read_path, require_fs, tri};
+use crate::sys::_fs::{ARM64_SYS_RENAMEAT2, at_start, caller_cred, read_path, require_fs, tri};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "renameat2";
@@ -41,7 +41,8 @@ pub(crate) fn renameat_impl(
             return err.into();
         }
     };
-    let res = vfs.rename_at(
+    let cred = caller_cred(ctx);
+    let res = vfs.rename_at_with_cred(
         ctx.thread,
         fs_ctx,
         old_dir.as_ref().map(PinnedPath::as_handle),
@@ -49,6 +50,7 @@ pub(crate) fn renameat_impl(
         new_dir.as_ref().map(PinnedPath::as_handle),
         &new,
         flags,
+        cred,
     );
     for d in [old_dir, new_dir].into_iter().flatten() {
         vfs.unpin_path(ctx.thread, d);

@@ -741,7 +741,10 @@ fn open_for_task(
     flags: OpenFlags,
     perms: u32,
 ) -> SyscallOutcome {
-    match vfs.open_waiting(ctx.thread, ctx.owner, fs_ctx, fd_table, path, flags, perms) {
+    let cred = crate::sys::_fs::caller_cred(ctx);
+    match vfs.open_waiting_with_cred(
+        ctx.thread, ctx.owner, fs_ctx, fd_table, path, flags, perms, cred,
+    ) {
         Ok(fd) => {
             if (flags.bits() & (O_NOCTTY | O_PATH)) == 0
                 && let Some(real_fs_ctx) = ctx.fs_ctx

@@ -10,8 +10,8 @@ use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_core::kind::FsContext;
 use rvisor_kernel_fs::{
-    FdTable, FileDescMeta, FileKind, FsUsage, LookupFlags, MountFlags, OpenFlags, PATH_MAX,
-    PathHandle, PinnedPath, SeekFrom, Stat, Vfs, major, minor,
+    DacCred, FdTable, FileDescMeta, FileKind, FsUsage, LookupFlags, MountFlags, OpenFlags,
+    PATH_MAX, PathHandle, PinnedPath, SeekFrom, Stat, Vfs, major, minor,
 };
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_FSIZE};
@@ -84,6 +84,12 @@ pub(crate) fn read_path(ctx: &SyscallCtx<'_>, ptr: u64) -> Result<Vec<u8>, Errno
         return Err(Errno::ENOENT);
     }
     Ok(path)
+}
+
+/// Caller DAC credentials derived from the current task's effective capability sets.
+#[inline]
+pub(crate) fn caller_cred(ctx: &SyscallCtx<'_>) -> DacCred {
+    DacCred::from_caps(ctx.tasks.caps(ctx.owner.handle()))
 }
 
 /// Attached `(Vfs, FdTable, FsContext)`, or `ENOSYS`.
@@ -249,8 +255,9 @@ pub(crate) fn stat_at_with_mount(
         });
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let cred = caller_cred(ctx);
     with_at(ctx, dirfd, &path, |vfs, c| {
-        vfs.stat_with_mount(ctx.thread, c, &path, follow)
+        vfs.stat_with_mount_cred(ctx.thread, c, &path, follow, cred)
     })
 }
 

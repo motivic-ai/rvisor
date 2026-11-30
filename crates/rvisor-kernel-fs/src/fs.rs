@@ -60,6 +60,8 @@ pub const DENTRY_FLAG_LRU_REF: u32 = 1 << 28;
 pub const DENTRY_FLAG_EVICTABLE: u32 = 1 << 29;
 /// Root dentry of this filesystem (never evicted while the filesystem exists).
 pub const DENTRY_FLAG_PINNED_ROOT: u32 = 1 << 30;
+/// Unlinked-but-pinned dentry holds one pin on `cold.parent` (released when killed).
+pub const DENTRY_FLAG_PARENT_PINNED: u32 = 1 << 31;
 
 /// Directory-state flag set under `DentryRow` when a directory is removed by `rmdir`
 /// or replaced by `rename`, preventing a racing `create` from inserting children into a
@@ -1339,51 +1341,66 @@ impl Filesystem {
 
     /// Decrement the external pin count on `dentry`. If the pin count reaches `0`
     /// and the dentry was previously unlinked (`DENTRY_FLAG_UNLINKED`), kills and
-    /// reclaims the dentry (and its inode if `nlink == 0`) outside all locks.
-    pub fn unpin_dentry(&self, thread: &RegisteredThread, dentry: Handle<Dentry>) {
-        let maybe_free = {
-            let pin = thread.pin();
-            let Some(word) = self.dentry_pin.get(&pin, &self.dentries, dentry) else {
+    /// reclaims the dentry (and its inode if `nlink == 0`) outside all locks, and
+    /// iteratively releases any parent pin held while unlinked (`DENTRY_FLAG_PARENT_PINNED`).
+    pub fn unpin_dentry(&self, thread: &RegisteredThread, mut dentry: Handle<Dentry>) {
+        loop {
+            let maybe_free = {
+                let pin = thread.pin();
+                let Some(word) = self.dentry_pin.get(&pin, &self.dentries, dentry) else {
+                    return;
+                };
+                let mut cur = word.load(Ordering::Acquire);
+                loop {
+                    let count = cur & DENTRY_PIN_MASK;
+                    debug_assert!(count > 0, "unpin_dentry underflow on {dentry:?}");
+                    if count == 0 {
+                        return;
+                    }
+                    let next_count = count - 1;
+                    let mut next = (cur & !DENTRY_PIN_MASK) | next_count;
+                    let killing = next_count == 0
+                        && (cur & DENTRY_FLAG_UNLINKED) != 0
+                        && (cur & DENTRY_FLAG_DEAD) == 0
+                        && (cur & DENTRY_FLAG_MOUNTPOINT) == 0
+                        && (cur & DENTRY_FLAG_PINNED_ROOT) == 0;
+                    if killing {
+                        next = (next & !DENTRY_FLAG_CACHED) | DENTRY_FLAG_DEAD;
+                    }
+                    match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => {
+                            if killing {
+                                let has_parent_pin = (cur & DENTRY_FLAG_PARENT_PINNED) != 0;
+                                let cold = self.dentry_cold.get(&pin, &self.dentries, dentry);
+                                let triple = cold.map(|c| {
+                                    (
+                                        c.name.load(Ordering::Acquire),
+                                        c.inode.load(Ordering::Acquire),
+                                        if has_parent_pin {
+                                            c.parent.load(Ordering::Acquire)
+                                        } else {
+                                            Handle::INVALID
+                                        },
+                                    )
+                                });
+                                break triple;
+                            }
+                            break None;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            };
+
+            let Some((name_h, inode_h, parent_h)) = maybe_free else {
                 return;
             };
-            let mut cur = word.load(Ordering::Acquire);
-            loop {
-                let count = cur & DENTRY_PIN_MASK;
-                debug_assert!(count > 0, "unpin_dentry underflow on {dentry:?}");
-                if count == 0 {
-                    return;
-                }
-                let next_count = count - 1;
-                let mut next = (cur & !DENTRY_PIN_MASK) | next_count;
-                let killing = next_count == 0
-                    && (cur & DENTRY_FLAG_UNLINKED) != 0
-                    && (cur & DENTRY_FLAG_DEAD) == 0
-                    && (cur & DENTRY_FLAG_MOUNTPOINT) == 0
-                    && (cur & DENTRY_FLAG_PINNED_ROOT) == 0;
-                if killing {
-                    next = (next & !DENTRY_FLAG_CACHED) | DENTRY_FLAG_DEAD;
-                }
-                match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => {
-                        if killing {
-                            let cold = self.dentry_cold.get(&pin, &self.dentries, dentry);
-                            let pair = cold.map(|c| {
-                                (
-                                    c.name.load(Ordering::Acquire),
-                                    c.inode.load(Ordering::Acquire),
-                                )
-                            });
-                            break pair;
-                        }
-                        break None;
-                    }
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
-
-        if let Some((name_h, inode_h)) = maybe_free {
             self.finish_free_dead_dentry(thread, dentry, name_h, inode_h);
+            if !parent_h.is_valid() {
+                return;
+            }
+            dentry = parent_h;
         }
     }
 
@@ -1452,27 +1469,76 @@ impl Filesystem {
 
     /// Atomically mark a dentry `UNLINKED` (and clear `CACHED`); if its pin count is 0
     /// (and not mounted/root), simultaneously sets `DEAD` and returns `true` (caller must
-    /// free the row after dropping locks).
+    /// free the row after dropping locks). If the dentry remains alive while pinned, takes
+    /// a pin on `cold.parent` (marked by `DENTRY_FLAG_PARENT_PINNED`) so `..` traversal
+    /// through an open unlinked directory continues to find its parent even if the parent
+    /// is subsequently `rmdir`'d (released when this dentry is finally killed in `unpin_dentry`).
     fn mark_dentry_unlinked_or_kill(&self, dentry: Handle<Dentry>) -> bool {
         let Some(word) = self.dentry_pin.get_guarded(&self.dentries, dentry) else {
             return false;
         };
+        let parent_h = self
+            .dentry_cold
+            .get_guarded(&self.dentries, dentry)
+            .map_or(Handle::INVALID, |c| c.parent.load(Ordering::Acquire));
+        let parent_word = if parent_h.is_valid() && parent_h != dentry {
+            self.dentry_pin.get_guarded(&self.dentries, parent_h)
+        } else {
+            None
+        };
+        let mut parent_pinned = false;
         let mut cur = word.load(Ordering::Acquire);
         loop {
             if (cur & DENTRY_FLAG_DEAD) != 0 {
+                if parent_pinned && let Some(pw) = parent_word {
+                    pw.fetch_sub(1, Ordering::AcqRel);
+                }
                 return false;
             }
             let count = cur & DENTRY_PIN_MASK;
             let can_kill = count == 0
                 && (cur & DENTRY_FLAG_MOUNTPOINT) == 0
                 && (cur & DENTRY_FLAG_PINNED_ROOT) == 0;
+            if !can_kill
+                && !parent_pinned
+                && let Some(pw) = parent_word
+            {
+                // Caller holds `parent`'s `DentryRow` write lock, so `parent` is live.
+                let mut pcur = pw.load(Ordering::Acquire);
+                loop {
+                    if (pcur & DENTRY_FLAG_DEAD) != 0 {
+                        break;
+                    }
+                    let pcount = pcur & DENTRY_PIN_MASK;
+                    assert!(pcount < DENTRY_PIN_MASK, "parent dentry pin count overflow");
+                    let pnext = (pcur + 1) | DENTRY_FLAG_LRU_REF;
+                    match pw.compare_exchange_weak(pcur, pnext, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => {
+                            parent_pinned = true;
+                            break;
+                        }
+                        Err(actual) => pcur = actual,
+                    }
+                }
+            }
             let next = if can_kill {
                 (cur & !DENTRY_FLAG_CACHED) | DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD
+            } else if parent_pinned {
+                (cur & !DENTRY_FLAG_CACHED) | DENTRY_FLAG_UNLINKED | DENTRY_FLAG_PARENT_PINNED
             } else {
                 (cur & !DENTRY_FLAG_CACHED) | DENTRY_FLAG_UNLINKED
             };
             match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return can_kill,
+                Ok(_) => {
+                    if can_kill
+                        && parent_pinned
+                        && let Some(pw) = parent_word
+                    {
+                        pw.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    return can_kill;
+                }
                 Err(actual) => cur = actual,
             }
         }

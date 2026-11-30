@@ -5,7 +5,7 @@ use rvisor_kernel_arch::x86_64::syscall::SYS_UNLINKAT as SYS_UNLINKAT_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_REMOVEDIR;
 
-use crate::sys::_fs::{read_path, tri, with_at};
+use crate::sys::_fs::{caller_cred, read_path, tri, with_at};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "unlinkat";
@@ -23,11 +23,12 @@ pub(crate) fn unlinkat_impl(
         return Errno::EINVAL.into();
     }
     let path = tri!(read_path(ctx, path_ptr));
+    let cred = caller_cred(ctx);
     with_at(ctx, dirfd, &path, |vfs, c| {
         if flags & AT_REMOVEDIR != 0 {
-            vfs.rmdir(ctx.thread, c, &path)
+            vfs.rmdir_with_cred(ctx.thread, c, &path, cred)
         } else {
-            vfs.unlink(ctx.thread, c, &path)
+            vfs.unlink_with_cred(ctx.thread, c, &path, cred)
         }
     })
     .map(|()| 0)
