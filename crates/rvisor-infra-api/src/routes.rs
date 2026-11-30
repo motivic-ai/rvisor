@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{
     ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
-    MIN_BATCH_WITHIN_MS, stage_trace,
+    MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
@@ -1413,12 +1413,21 @@ pub(crate) fn execute_snapshot(
             q.exit.map(|e| e.reason),
         )));
     };
-    // A log too old to record a manifest's owner (or a stop) fails this query: refuse
-    // before the worker touches the sandbox.
-    state
+    // A log too old to record a manifest's owner (or a stop), or a mixed-version shard whose
+    // effective state-machine version is below v2, fails this check: refuse before the worker
+    // touches the sandbox.
+    let caps = state
         .backend
-        .manifest_owned(0, [0u8; 32])
+        .shard_capabilities(job_id.shard)
         .map_err(SnapshotOpError::BackendUnavailable)?;
+    if caps.effective_version < SHARD_SM_VERSION_V2 {
+        return Err(SnapshotOpError::BackendUnavailable(BackendError::new(
+            format!(
+                "shard {} effective state-machine version v{} does not support snapshots/stops (requires v{})",
+                job_id.shard, caps.effective_version, SHARD_SM_VERSION_V2
+            ),
+        )));
+    }
     let worker = match resolve_worker(state, job_id, placement.worker_id) {
         Ok(Ok(w)) => w,
         Ok(Err(msg)) => return Err(SnapshotOpError::WorkerNotFound(msg)),
