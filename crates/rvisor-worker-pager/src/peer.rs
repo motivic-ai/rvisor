@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use rustls_pki_types::ServerName;
 use rvisor_protocol::{JobId, TenantId};
 use rvisor_ring::MemfdRegion;
 
@@ -464,6 +466,8 @@ pub struct PeerStreamConfig {
     pub io_timeout: Duration,
     /// Maximum number of concurrent TCP peer connections handled simultaneously.
     pub max_concurrent_conns: usize,
+    /// Optional TLS 1.3 mTLS configuration for accepted peer connections.
+    pub tls_config: Option<Arc<ServerConfig>>,
 }
 
 impl Default for PeerStreamConfig {
@@ -471,7 +475,16 @@ impl Default for PeerStreamConfig {
         Self {
             io_timeout: DEFAULT_PEER_STREAM_TIMEOUT,
             max_concurrent_conns: DEFAULT_MAX_CONCURRENT_CONNS,
+            tls_config: None,
         }
+    }
+}
+
+impl PeerStreamConfig {
+    /// Configure optional TLS 1.3 mTLS for accepted `RVPM` peer connections.
+    pub fn with_tls_config(mut self, tls_config: Arc<ServerConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
     }
 }
 
@@ -567,6 +580,7 @@ impl Drop for PeerStreamServer {
 pub struct PeerStreamClient {
     addr: SocketAddr,
     timeout: Duration,
+    tls: Option<(ServerName<'static>, Arc<ClientConfig>)>,
 }
 
 impl PeerStreamClient {
@@ -575,6 +589,7 @@ impl PeerStreamClient {
         Self {
             addr,
             timeout: DEFAULT_PEER_STREAM_TIMEOUT,
+            tls: None,
         }
     }
 
@@ -584,6 +599,16 @@ impl PeerStreamClient {
     /// timeouts are never silently disabled.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Configure optional TLS 1.3 mTLS for outgoing `RVPM` connections.
+    pub fn with_tls_config(
+        mut self,
+        server_name: ServerName<'static>,
+        tls_config: Arc<ClientConfig>,
+    ) -> Self {
+        self.tls = Some((server_name, tls_config));
         self
     }
 
@@ -674,8 +699,9 @@ impl PeerStreamClient {
             req.extend_from_slice(&r.len.to_le_bytes());
         }
         stream.write_all(&req)?;
+        stream.flush()?;
 
-        let mut reader = BufReader::with_capacity(64 * 1024, &stream);
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut stream);
         read_response_status(&mut reader)?;
 
         let buf_cap = (max_range_len.min(PEER_COPY_CHUNK as u64)) as usize;
@@ -745,23 +771,92 @@ impl PeerStreamClient {
         req.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
         req.extend_from_slice(key_bytes);
         stream.write_all(&req)?;
+        stream.flush()?;
 
-        let mut reader = BufReader::with_capacity(4 * 1024, &stream);
+        let mut reader = BufReader::with_capacity(4 * 1024, &mut stream);
         read_response_status(&mut reader)
     }
 
-    fn connect(&self) -> Result<TcpStream, PagerError> {
+    fn connect(&self) -> Result<PeerClientStream, PagerError> {
         if self.timeout.is_zero() {
             return Err(PagerError::InvalidRequest(
                 "peer stream client timeout must be non-zero".into(),
             ));
         }
-        let stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
+        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
-        Ok(stream)
+        match &self.tls {
+            Some((server_name, tls_config)) => {
+                let mut conn = ClientConnection::new(Arc::clone(tls_config), server_name.clone())
+                    .map_err(|e| PagerError::Io(io::Error::other(e)))?;
+                complete_client_handshake(&mut conn, &mut stream)?;
+                Ok(PeerClientStream::Tls(Box::new(StreamOwned::new(
+                    conn, stream,
+                ))))
+            }
+            None => Ok(PeerClientStream::Plain(stream)),
+        }
     }
+}
+
+enum PeerClientStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for PeerClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PeerClientStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn complete_client_handshake(
+    conn: &mut ClientConnection,
+    stream: &mut TcpStream,
+) -> io::Result<()> {
+    while conn.is_handshaking() {
+        match conn.complete_io(stream) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn complete_server_handshake(
+    conn: &mut ServerConnection,
+    stream: &mut TcpStream,
+) -> io::Result<()> {
+    while conn.is_handshaking() {
+        match conn.complete_io(stream) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 struct ConnPermit {
@@ -847,9 +942,10 @@ fn accept_loop(
 
         let Some(permit) = ConnPermit::try_acquire(&active_conns, config.max_concurrent_conns)
         else {
-            if stream
-                .set_write_timeout(Some(Duration::from_millis(500)))
-                .is_ok()
+            if config.tls_config.is_none()
+                && stream
+                    .set_write_timeout(Some(Duration::from_millis(500)))
+                    .is_ok()
             {
                 let err = PagerError::QuotaExceeded(format!(
                     "peer stream server reached max_concurrent_conns ({})",
@@ -862,11 +958,12 @@ fn accept_loop(
 
         let reg = Arc::clone(&registry);
         let timeout = config.io_timeout;
+        let tls_config = config.tls_config.clone();
         match thread::Builder::new()
             .name("rvisor-peer-stream-conn".into())
             .spawn(move || {
                 let _permit = permit;
-                handle_connection(stream, &reg, timeout);
+                handle_connection(stream, &reg, timeout, tls_config);
             }) {
             Ok(handle) => {
                 conn_handles
@@ -899,21 +996,42 @@ fn reap_finished_handles(conn_handles: &Mutex<Vec<JoinHandle<()>>>) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, registry: &PeerRegistry, timeout: Duration) {
-    let _ = handle_connection_inner(&mut stream, registry, timeout);
-}
-
-fn handle_connection_inner(
-    stream: &mut TcpStream,
+fn handle_connection(
+    mut stream: TcpStream,
     registry: &PeerRegistry,
     timeout: Duration,
-) -> io::Result<()> {
+    tls_config: Option<Arc<ServerConfig>>,
+) {
     let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return;
+    }
 
+    match tls_config {
+        Some(cfg) => {
+            let Ok(mut conn) = ServerConnection::new(cfg) else {
+                return;
+            };
+            if complete_server_handshake(&mut conn, &mut stream).is_err() {
+                return;
+            }
+            let mut tls_stream = StreamOwned::new(conn, stream);
+            let _ = handle_connection_stream(&mut tls_stream, registry);
+        }
+        None => {
+            let _ = handle_connection_stream(&mut stream, registry);
+        }
+    }
+}
+
+fn handle_connection_stream<S: Read + Write>(
+    stream: &mut S,
+    registry: &PeerRegistry,
+) -> io::Result<()> {
     let result = {
-        let mut reader = BufReader::with_capacity(64 * 1024, &*stream);
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *stream);
         read_and_validate_request(&mut reader, registry)
     };
 
