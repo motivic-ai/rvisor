@@ -34,8 +34,9 @@ pub mod wire;
 pub mod worker;
 
 pub use cgroup::{
-    CgroupPolicy, CgroupV2Hook, EnabledControllers, detect_delegated_cgroup_root,
-    job_cgroup_dir_name,
+    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, DEFAULT_WARDEN_MEMORY_RESERVE_MIB,
+    EnabledControllers, PsiLine, PsiMetrics, detect_delegated_cgroup_root, job_cgroup_dir_name,
+    parse_psi_pressure, read_cgroup_telemetry,
 };
 pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{

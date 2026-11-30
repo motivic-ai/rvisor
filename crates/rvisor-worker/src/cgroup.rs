@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_protocol::{JobId, JobRuntime, PlacementEpoch};
 
 use crate::hooks::{JobLifecycleHook, JobSpawnContext};
 
@@ -42,6 +42,9 @@ pub const MAX_PIDS_MAX: u32 = 65_536;
 /// Period in microseconds used when formatting `cpu.max` (`<quota_us> 100000`).
 pub const CPU_MAX_PERIOD_US: u64 = 100_000;
 
+/// Default memory reserve in MiB assigned to `<job_dir>/warden` in nested mode.
+pub const DEFAULT_WARDEN_MEMORY_RESERVE_MIB: u32 = 64;
+
 /// Configuration policy for per-job cgroup v2 resource limits.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CgroupPolicy {
@@ -52,6 +55,12 @@ pub struct CgroupPolicy {
     /// Maximum duration to poll `cgroup.procs` after writing `cgroup.kill`
     /// and retry transient `EBUSY` on `fs::remove_dir`.
     pub kill_drain_timeout: Duration,
+    /// When `true`, non-bare jobs use a two-level nested per-job cgroup v2 layout
+    /// (`<job_dir>/warden` and `<job_dir>/guest`) with separate memory limits.
+    pub nested_warden_guest: bool,
+    /// Memory reserve in MiB assigned to `<job_dir>/warden` when
+    /// `nested_warden_guest` is enabled (default: 64 MiB).
+    pub warden_memory_reserve_mib: u32,
 }
 
 impl Default for CgroupPolicy {
@@ -59,11 +68,25 @@ impl Default for CgroupPolicy {
         Self {
             pids_max_override: None,
             kill_drain_timeout: DEFAULT_KILL_DRAIN_TIMEOUT,
+            nested_warden_guest: false,
+            warden_memory_reserve_mib: DEFAULT_WARDEN_MEMORY_RESERVE_MIB,
         }
     }
 }
 
 impl CgroupPolicy {
+    /// Enable or disable the two-level nested `warden`/`guest` per-job cgroup layout.
+    pub fn with_nested_warden_guest(mut self, enabled: bool) -> Self {
+        self.nested_warden_guest = enabled;
+        self
+    }
+
+    /// Override the memory reserve in MiB assigned to `<job_dir>/warden` in nested mode.
+    pub fn with_warden_memory_reserve_mib(mut self, reserve_mib: u32) -> Self {
+        self.warden_memory_reserve_mib = reserve_mib;
+        self
+    }
+
     /// Compute the `pids.max` limit for a job with `cpu_millis`.
     ///
     /// Sized generously for warden threads + per-address-space stubs + vCPU
@@ -116,13 +139,19 @@ pub fn job_cgroup_dir_name(job_id: JobId, attempt: u32, epoch: PlacementEpoch) -
     )
 }
 
+#[derive(Clone, Debug)]
+struct ActiveJobCgroup {
+    dir: PathBuf,
+    nested: bool,
+}
+
 /// Per-job cgroup v2 isolation hook (`pids.max`, `memory.max`, `cpu.max`, `cgroup.kill`).
 #[derive(Debug)]
 pub struct CgroupV2Hook {
     root: PathBuf,
     policy: CgroupPolicy,
     controllers: EnabledControllers,
-    active: Mutex<HashMap<(JobId, u32, PlacementEpoch), PathBuf>>,
+    active: Mutex<HashMap<(JobId, u32, PlacementEpoch), ActiveJobCgroup>>,
 }
 
 impl CgroupV2Hook {
@@ -215,7 +244,46 @@ impl CgroupV2Hook {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(job_id, attempt, epoch))
-            .cloned()
+            .map(|entry| entry.dir.clone())
+    }
+
+    /// Return the guest cgroup directory path for `(job_id, attempt, epoch)`, if tracked.
+    ///
+    /// Returns `<job_dir>/guest` when nested `warden`/`guest` mode is active for this job,
+    /// or `<job_dir>` in flat mode (including bare jobs).
+    pub fn guest_cgroup_path(
+        &self,
+        job_id: JobId,
+        attempt: u32,
+        epoch: PlacementEpoch,
+    ) -> Option<PathBuf> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(job_id, attempt, epoch))
+            .map(|entry| {
+                if entry.nested {
+                    entry.dir.join("guest")
+                } else {
+                    entry.dir.clone()
+                }
+            })
+    }
+
+    /// Sample memory and PSI stall telemetry for an active job placement.
+    ///
+    /// Reads `<job_dir>/guest` when nested `warden`/`guest` mode is active for this job,
+    /// or `<job_dir>` in flat mode. Returns `None` if `(job_id, attempt, epoch)` is not
+    /// currently tracked as active.
+    pub fn sample_telemetry(
+        &self,
+        job_id: JobId,
+        attempt: u32,
+        epoch: PlacementEpoch,
+        reset_interval_peak: bool,
+    ) -> Option<io::Result<CgroupTelemetrySample>> {
+        let dir = self.guest_cgroup_path(job_id, attempt, epoch)?;
+        Some(read_cgroup_telemetry(&dir, reset_interval_peak))
     }
 
     fn cleanup_job_dir(&self, job_dir: &Path) {
@@ -225,28 +293,105 @@ impl CgroupV2Hook {
         let _ = fs::write(&kill_path, "1\n");
 
         // Poll `cgroup.procs` briefly until empty so `remove_dir` succeeds promptly.
-        let procs_path = job_dir.join("cgroup.procs");
+        let guest_dir = job_dir.join("guest");
+        let warden_dir = job_dir.join("warden");
+        let procs_paths = [
+            job_dir.join("cgroup.procs"),
+            guest_dir.join("cgroup.procs"),
+            warden_dir.join("cgroup.procs"),
+        ];
         let deadline = Instant::now() + self.policy.kill_drain_timeout;
         loop {
-            match fs::read_to_string(&procs_path) {
-                Ok(contents) if contents.trim().is_empty() => break,
-                Err(err) if err.kind() == ErrorKind::NotFound => break,
-                _ if Instant::now() >= deadline => break,
-                _ => thread::sleep(KILL_DRAIN_POLL_STEP),
+            let all_drained = procs_paths
+                .iter()
+                .all(|path| match fs::read_to_string(path) {
+                    Ok(contents) => contents.trim().is_empty(),
+                    Err(err) if err.kind() == ErrorKind::NotFound => true,
+                    Err(_) => false,
+                });
+            if all_drained || Instant::now() >= deadline {
+                break;
             }
+            thread::sleep(KILL_DRAIN_POLL_STEP);
         }
 
-        // Retry transient `EBUSY` (`ResourceBusy`) until `deadline` while the kernel
-        // finishes reaping the last dying task from the cgroup.
-        loop {
-            match fs::remove_dir(job_dir) {
-                Ok(()) => break,
-                Err(err) if err.kind() == ErrorKind::NotFound => break,
-                Err(err) if err.kind() == ErrorKind::ResourceBusy && Instant::now() < deadline => {
-                    thread::sleep(KILL_DRAIN_POLL_STEP);
-                }
-                Err(_) => break,
+        // Remove nested child cgroups first (`guest`, `warden`), then the parent job dir,
+        // retrying transient `EBUSY` (`ResourceBusy`) until `deadline`.
+        remove_dir_retry(&guest_dir, deadline);
+        remove_dir_retry(&warden_dir, deadline);
+        remove_dir_retry(job_dir, deadline);
+    }
+}
+
+fn remove_dir_retry(dir: &Path, deadline: Instant) {
+    loop {
+        match fs::remove_dir(dir) {
+            Ok(()) => break,
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) if err.kind() == ErrorKind::ResourceBusy && Instant::now() < deadline => {
+                thread::sleep(KILL_DRAIN_POLL_STEP);
             }
+            Err(_) => break,
+        }
+    }
+}
+
+fn create_cgroup_dir(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("failed to create job cgroup `{}`: {err}", dir.display()),
+        )),
+    }
+}
+
+fn write_memory_max(dir: &Path, memory_bytes: u64) -> io::Result<()> {
+    fs::write(dir.join("memory.max"), format!("{memory_bytes}\n")).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "failed to write memory.max={memory_bytes} in `{}`: {err}",
+                dir.display()
+            ),
+        )
+    })
+}
+
+fn enable_nested_subtree_controllers(job_dir: &Path, controllers: EnabledControllers) {
+    let subtree_path = job_dir.join("cgroup.subtree_control");
+    if job_dir.starts_with("/sys/fs/cgroup") {
+        for (name, enabled) in [
+            ("pids", controllers.pids),
+            ("memory", controllers.memory),
+            ("cpu", controllers.cpu),
+        ] {
+            if enabled {
+                match fs::write(&subtree_path, format!("+{name}\n")) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::NotFound | ErrorKind::PermissionDenied
+                        ) => {}
+                    Err(_) => {}
+                }
+            }
+        }
+    } else {
+        let mut tokens = Vec::new();
+        if controllers.pids {
+            tokens.push("+pids");
+        }
+        if controllers.memory {
+            tokens.push("+memory");
+        }
+        if controllers.cpu {
+            tokens.push("+cpu");
+        }
+        if !tokens.is_empty() {
+            let _ = fs::write(&subtree_path, format!("{}\n", tokens.join(" ")));
         }
     }
 }
@@ -257,23 +402,22 @@ impl JobLifecycleHook for CgroupV2Hook {
         let job_dir = self
             .root
             .join(job_cgroup_dir_name(ctx.job_id, ctx.attempt.0, ctx.epoch));
-        match fs::create_dir(&job_dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists && job_dir.is_dir() => {}
-            Err(err) => {
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("failed to create job cgroup `{}`: {err}", job_dir.display()),
-                ));
-            }
-        }
+        create_cgroup_dir(&job_dir)?;
+
+        let use_nested = self.policy.nested_warden_guest && ctx.runtime != JobRuntime::Bare;
 
         // Record the cgroup directory immediately so `on_exit_committed` will still
         // clean it up if any subsequent limit or `cgroup.procs` write fails.
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, job_dir.clone());
+            .insert(
+                key,
+                ActiveJobCgroup {
+                    dir: job_dir.clone(),
+                    nested: use_nested,
+                },
+            );
 
         if self.controllers.pids {
             let pids_max = self.policy.pids_max_for(ctx.cpu_millis);
@@ -282,19 +426,6 @@ impl JobLifecycleHook for CgroupV2Hook {
                     err.kind(),
                     format!(
                         "failed to write pids.max={pids_max} in `{}`: {err}",
-                        job_dir.display()
-                    ),
-                )
-            })?;
-        }
-
-        if self.controllers.memory && ctx.memory_mib > 0 {
-            let memory_bytes = u64::from(ctx.memory_mib).saturating_mul(1024 * 1024);
-            fs::write(job_dir.join("memory.max"), format!("{memory_bytes}\n")).map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!(
-                        "failed to write memory.max={memory_bytes} in `{}`: {err}",
                         job_dir.display()
                     ),
                 )
@@ -318,16 +449,57 @@ impl JobLifecycleHook for CgroupV2Hook {
             })?;
         }
 
-        fs::write(job_dir.join("cgroup.procs"), format!("{}\n", ctx.pid)).map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!(
-                    "failed to move pid {} into `{}/cgroup.procs`: {err}",
-                    ctx.pid,
-                    job_dir.display()
-                ),
-            )
-        })?;
+        if use_nested {
+            enable_nested_subtree_controllers(&job_dir, self.controllers);
+            let warden_dir = job_dir.join("warden");
+            let guest_dir = job_dir.join("guest");
+            create_cgroup_dir(&warden_dir)?;
+            create_cgroup_dir(&guest_dir)?;
+
+            if self.controllers.memory {
+                let reserve_mib = u64::from(self.policy.warden_memory_reserve_mib);
+                if reserve_mib > 0 {
+                    write_memory_max(&warden_dir, reserve_mib.saturating_mul(1024 * 1024))?;
+                }
+                if ctx.memory_mib > 0 {
+                    let guest_mib = u64::from(ctx.memory_mib);
+                    write_memory_max(&guest_dir, guest_mib.saturating_mul(1024 * 1024))?;
+                    let total_bytes = guest_mib
+                        .saturating_add(reserve_mib)
+                        .saturating_mul(1024 * 1024);
+                    write_memory_max(&job_dir, total_bytes)?;
+                }
+            }
+
+            fs::write(warden_dir.join("cgroup.procs"), format!("{}\n", ctx.pid)).map_err(
+                |err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to move pid {} into `{}/cgroup.procs`: {err}",
+                            ctx.pid,
+                            warden_dir.display()
+                        ),
+                    )
+                },
+            )?;
+        } else {
+            if self.controllers.memory && ctx.memory_mib > 0 {
+                let memory_bytes = u64::from(ctx.memory_mib).saturating_mul(1024 * 1024);
+                write_memory_max(&job_dir, memory_bytes)?;
+            }
+
+            fs::write(job_dir.join("cgroup.procs"), format!("{}\n", ctx.pid)).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to move pid {} into `{}/cgroup.procs`: {err}",
+                        ctx.pid,
+                        job_dir.display()
+                    ),
+                )
+            })?;
+        }
 
         Ok(())
     }
@@ -339,12 +511,262 @@ impl JobLifecycleHook for CgroupV2Hook {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
-        let job_dir =
-            tracked.unwrap_or_else(|| self.root.join(job_cgroup_dir_name(job_id, attempt, epoch)));
+        let job_dir = tracked
+            .map(|entry| entry.dir)
+            .unwrap_or_else(|| self.root.join(job_cgroup_dir_name(job_id, attempt, epoch)));
         if job_dir.is_dir() {
             self.cleanup_job_dir(&job_dir);
         }
     }
+}
+
+/// One line (`some` or `full`) of Linux PSI (`memory.pressure` / `cpu.pressure`) telemetry.
+///
+/// Averages are represented in integer basis points (`12.34` -> `1234`) to eliminate
+/// floating-point representation ambiguity.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct PsiLine {
+    pub avg10_bps: u32,
+    pub avg60_bps: u32,
+    pub avg300_bps: u32,
+    pub total_us: u64,
+}
+
+/// Parsed Linux PSI (`memory.pressure` / `cpu.pressure`) metrics.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct PsiMetrics {
+    pub some: PsiLine,
+    pub full: Option<PsiLine>,
+}
+
+/// Point-in-time memory and PSI stall telemetry read from a cgroup v2 directory.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CgroupTelemetrySample {
+    pub current_memory_bytes: Option<u64>,
+    pub interval_peak_rss_bytes: Option<u64>,
+    pub memory_psi: Option<PsiMetrics>,
+    pub cpu_psi: Option<PsiMetrics>,
+}
+
+fn parse_percent_to_bps(raw: &str) -> io::Result<u32> {
+    let invalid = || {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid PSI percentage `{raw}`"),
+        )
+    };
+    if raw.is_empty() {
+        return Err(invalid());
+    }
+    let (whole_str, frac_bps) = match raw.split_once('.') {
+        Some((w, f)) => {
+            if w.is_empty()
+                || f.is_empty()
+                || f.len() > 2
+                || !w.bytes().all(|b| b.is_ascii_digit())
+                || !f.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(invalid());
+            }
+            let f_val = f.parse::<u32>().map_err(|_| invalid())?;
+            let scaled = if f.len() == 1 { f_val * 10 } else { f_val };
+            (w, scaled)
+        }
+        None => {
+            if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            (raw, 0)
+        }
+    };
+    let whole = whole_str.parse::<u32>().map_err(|_| invalid())?;
+    whole
+        .checked_mul(100)
+        .and_then(|v| v.checked_add(frac_bps))
+        .ok_or_else(invalid)
+}
+
+fn parse_psi_line_fields<'a>(tokens: impl Iterator<Item = &'a str>) -> io::Result<PsiLine> {
+    let mut avg10_bps = None;
+    let mut avg60_bps = None;
+    let mut avg300_bps = None;
+    let mut total_us = None;
+
+    for tok in tokens {
+        let Some((key, val)) = tok.split_once('=') else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("malformed PSI field `{tok}`"),
+            ));
+        };
+        match key {
+            "avg10" => {
+                if avg10_bps.is_some() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "duplicate avg10"));
+                }
+                avg10_bps = Some(parse_percent_to_bps(val)?);
+            }
+            "avg60" => {
+                if avg60_bps.is_some() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "duplicate avg60"));
+                }
+                avg60_bps = Some(parse_percent_to_bps(val)?);
+            }
+            "avg300" => {
+                if avg300_bps.is_some() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "duplicate avg300"));
+                }
+                avg300_bps = Some(parse_percent_to_bps(val)?);
+            }
+            "total" => {
+                if total_us.is_some() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "duplicate total"));
+                }
+                let parsed = val.parse::<u64>().map_err(|_| {
+                    io::Error::new(ErrorKind::InvalidData, format!("invalid PSI total `{val}`"))
+                })?;
+                total_us = Some(parsed);
+            }
+            other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unknown PSI field `{other}`"),
+                ));
+            }
+        }
+    }
+
+    Ok(PsiLine {
+        avg10_bps: avg10_bps
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing avg10 in PSI line"))?,
+        avg60_bps: avg60_bps
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing avg60 in PSI line"))?,
+        avg300_bps: avg300_bps
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing avg300 in PSI line"))?,
+        total_us: total_us
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing total in PSI line"))?,
+    })
+}
+
+/// Parse Linux `/sys/fs/cgroup/.../{memory,cpu}.pressure` contents into [`PsiMetrics`].
+pub fn parse_psi_pressure(input: &str) -> Result<PsiMetrics, io::Error> {
+    let mut some: Option<PsiLine> = None;
+    let mut full: Option<PsiLine> = None;
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts
+            .next()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "empty PSI line"))?;
+        match kind {
+            "some" => {
+                if some.is_some() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "duplicate `some` line in PSI pressure",
+                    ));
+                }
+                some = Some(parse_psi_line_fields(parts)?);
+            }
+            "full" => {
+                if full.is_some() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "duplicate `full` line in PSI pressure",
+                    ));
+                }
+                full = Some(parse_psi_line_fields(parts)?);
+            }
+            other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected PSI line prefix `{other}`"),
+                ));
+            }
+        }
+    }
+
+    let some = some.ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "missing `some` line in PSI pressure",
+        )
+    })?;
+    Ok(PsiMetrics { some, full })
+}
+
+fn read_optional_u64_file(path: &Path) -> io::Result<Option<u64>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<u64>().map_err(|err| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid u64 `{trimmed}` in `{}`: {err}", path.display()),
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_optional_psi_file(path: &Path) -> io::Result<Option<PsiMetrics>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(parse_psi_pressure(&raw)?)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Read `memory.current`, `memory.peak`, `memory.pressure`, and `cpu.pressure` from `cgroup_dir`.
+///
+/// When `reset_interval_peak` is `true` and `memory.peak` was present, attempts a Linux 6.12+
+/// `"1"` write to `memory.peak` to reset the interval high-water mark, ignoring
+/// `PermissionDenied` (`EACCES`), `InvalidInput` (`EINVAL`), and `NotFound` (`ENOENT`) so
+/// older kernels still return `memory.peak` cleanly without failing.
+pub fn read_cgroup_telemetry(
+    cgroup_dir: &Path,
+    reset_interval_peak: bool,
+) -> io::Result<CgroupTelemetrySample> {
+    if !cgroup_dir.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "cgroup directory `{}` does not exist or is not a directory",
+                cgroup_dir.display()
+            ),
+        ));
+    }
+
+    let current_memory_bytes = read_optional_u64_file(&cgroup_dir.join("memory.current"))?;
+    let peak_path = cgroup_dir.join("memory.peak");
+    let interval_peak_rss_bytes = read_optional_u64_file(&peak_path)?;
+    if reset_interval_peak && interval_peak_rss_bytes.is_some() {
+        match fs::write(&peak_path, "1") {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::NotFound
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let memory_psi = read_optional_psi_file(&cgroup_dir.join("memory.pressure"))?;
+    let cpu_psi = read_optional_psi_file(&cgroup_dir.join("cpu.pressure"))?;
+
+    Ok(CgroupTelemetrySample {
+        current_memory_bytes,
+        interval_peak_rss_bytes,
+        memory_psi,
+        cpu_psi,
+    })
 }
 
 fn probe_writable_subdir(root: &Path) -> io::Result<()> {

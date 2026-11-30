@@ -22,8 +22,10 @@ use rvisor_protocol::{
     SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage, WorkerMessage,
 };
 use rvisor_worker::{
-    CgroupPolicy, CgroupV2Hook, DEFAULT_IMDS_POLL_INTERVAL_MS, JobLifecycleHook, JobSpawnContext,
-    WorkerConfig, detect_delegated_cgroup_root, job_cgroup_dir_name,
+    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, DEFAULT_IMDS_POLL_INTERVAL_MS,
+    DEFAULT_WARDEN_MEMORY_RESERVE_MIB, JobLifecycleHook, JobSpawnContext, PsiLine, PsiMetrics,
+    WorkerConfig, detect_delegated_cgroup_root, job_cgroup_dir_name, parse_psi_pressure,
+    read_cgroup_telemetry,
 };
 
 struct TempDir(PathBuf);
@@ -845,6 +847,7 @@ fn cgroup_v2_hook_mock_filesystem_writes_exact_limits_kill_and_cleans_up() {
     let policy = CgroupPolicy {
         pids_max_override: None,
         kill_drain_timeout: Duration::from_millis(5),
+        ..CgroupPolicy::default()
     };
     let hook = CgroupV2Hook::open(&root, policy).expect("open mock cgroup v2 root");
     assert!(hook.controllers().pids);
@@ -926,6 +929,7 @@ fn cgroup_v2_hook_mock_filesystem_writes_exact_limits_kill_and_cleans_up() {
         CgroupPolicy {
             pids_max_override: Some(16),
             kill_drain_timeout: Duration::from_millis(5),
+            ..CgroupPolicy::default()
         },
     )
     .unwrap();
@@ -1095,6 +1099,7 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
         let policy = CgroupPolicy {
             pids_max_override: Some(6),
             kill_drain_timeout: Duration::from_secs(2),
+            ..CgroupPolicy::default()
         };
         let hook = match CgroupV2Hook::open(&delegated_root, policy) {
             Ok(h) if h.controllers().pids => h,
@@ -1220,6 +1225,7 @@ fn cgroup_v2_hook_on_exit_committed_prevents_aba_across_epochs_and_attempts() {
         CgroupPolicy {
             pids_max_override: Some(32),
             kill_drain_timeout: Duration::from_millis(5),
+            ..CgroupPolicy::default()
         },
     )
     .unwrap();
@@ -1549,4 +1555,329 @@ fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
             epoch: PlacementEpoch(3),
         } if *j == job_id
     )));
+}
+
+#[test]
+fn nested_warden_guest_cgroup_layout_limits_pid_placement_and_teardown() {
+    let tmp = TempDir::new("rvisor-cgroup-nested");
+    let root = tmp.0.join("cg-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+    fs::write(root.join("cgroup.procs"), "").unwrap();
+
+    let default_policy = CgroupPolicy::default();
+    assert!(!default_policy.nested_warden_guest);
+    assert_eq!(
+        default_policy.warden_memory_reserve_mib,
+        DEFAULT_WARDEN_MEMORY_RESERVE_MIB
+    );
+
+    let policy = CgroupPolicy {
+        kill_drain_timeout: Duration::from_millis(5),
+        ..CgroupPolicy::default()
+    }
+    .with_nested_warden_guest(true);
+    assert!(policy.nested_warden_guest);
+    assert_eq!(policy.warden_memory_reserve_mib, 64);
+
+    let hook = CgroupV2Hook::open(&root, policy).expect("open nested mock cgroup root");
+    let job_id = JobId::new(4, 21);
+    let epoch = PlacementEpoch(2);
+    let ctx = JobSpawnContext {
+        job_id,
+        tenant_id: 99,
+        attempt: Attempt(1),
+        epoch,
+        pid: 51515,
+        uid: 1000,
+        cpu_millis: 2000,
+        memory_mib: 256,
+        runtime: JobRuntime::Rvisor,
+        is_prestarted_pool: false,
+    };
+
+    hook.after_spawn(&ctx).expect("after_spawn nested");
+    let job_dir = root.join(job_cgroup_dir_name(job_id, 1, epoch));
+    let warden_dir = job_dir.join("warden");
+    let guest_dir = job_dir.join("guest");
+
+    assert!(job_dir.is_dir());
+    assert!(warden_dir.is_dir());
+    assert!(guest_dir.is_dir());
+    assert_eq!(hook.job_dir_for(job_id, 1, epoch), Some(job_dir.clone()));
+    assert_eq!(
+        hook.guest_cgroup_path(job_id, 1, epoch),
+        Some(guest_dir.clone())
+    );
+
+    // Parent aggregate limits and subtree_control.
+    assert_eq!(
+        fs::read_to_string(job_dir.join("pids.max")).unwrap(),
+        "256\n"
+    );
+    assert_eq!(
+        fs::read_to_string(job_dir.join("cpu.max")).unwrap(),
+        "200000 100000\n"
+    );
+    assert_eq!(
+        fs::read_to_string(job_dir.join("memory.max")).unwrap(),
+        format!("{}\n", (256u64 + 64u64) * 1024 * 1024)
+    );
+    let subtree = fs::read_to_string(job_dir.join("cgroup.subtree_control")).unwrap();
+    assert!(subtree.contains("+pids"));
+    assert!(subtree.contains("+memory"));
+    assert!(subtree.contains("+cpu"));
+
+    // Separate warden and guest memory.max limits, and PID placed in warden/cgroup.procs.
+    assert_eq!(
+        fs::read_to_string(warden_dir.join("memory.max")).unwrap(),
+        format!("{}\n", 64u64 * 1024 * 1024)
+    );
+    assert_eq!(
+        fs::read_to_string(guest_dir.join("memory.max")).unwrap(),
+        format!("{}\n", 256u64 * 1024 * 1024)
+    );
+    assert_eq!(
+        fs::read_to_string(warden_dir.join("cgroup.procs")).unwrap(),
+        "51515\n"
+    );
+    assert!(!job_dir.join("cgroup.procs").exists());
+    assert!(!guest_dir.join("cgroup.procs").exists());
+
+    // Bare jobs stay flat even when nested_warden_guest is enabled.
+    let bare_job_id = JobId::new(4, 22);
+    let bare_ctx = JobSpawnContext {
+        job_id: bare_job_id,
+        tenant_id: 99,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        pid: 61616,
+        uid: 1000,
+        cpu_millis: 1000,
+        memory_mib: 128,
+        runtime: JobRuntime::Bare,
+        is_prestarted_pool: false,
+    };
+    hook.after_spawn(&bare_ctx).expect("after_spawn bare");
+    let bare_dir = root.join(job_cgroup_dir_name(bare_job_id, 1, PlacementEpoch(1)));
+    assert!(!bare_dir.join("warden").exists());
+    assert!(!bare_dir.join("guest").exists());
+    assert_eq!(
+        hook.guest_cgroup_path(bare_job_id, 1, PlacementEpoch(1)),
+        Some(bare_dir.clone())
+    );
+    assert_eq!(
+        fs::read_to_string(bare_dir.join("cgroup.procs")).unwrap(),
+        "61616\n"
+    );
+    hook.on_exit_committed(bare_job_id, 1, PlacementEpoch(1));
+
+    // Teardown writes cgroup.kill and removes child sub-cgroups then parent.
+    hook.on_exit_committed(job_id, 1, epoch);
+    assert_eq!(hook.active_count(), 0);
+    assert_eq!(hook.guest_cgroup_path(job_id, 1, epoch), None);
+    assert_eq!(
+        fs::read_to_string(job_dir.join("cgroup.kill")).unwrap(),
+        "1\n"
+    );
+
+    // Clear synthetic regular files in child dirs (simulating virtual cgroupfs files)
+    // and verify on_exit_committed removes guest and warden subdirs cleanly.
+    let _ = fs::remove_file(guest_dir.join("memory.max"));
+    let _ = fs::remove_file(warden_dir.join("memory.max"));
+    let _ = fs::remove_file(warden_dir.join("cgroup.procs"));
+    hook.on_exit_committed(job_id, 1, epoch);
+    assert!(!guest_dir.exists(), "guest sub-cgroup must be removed");
+    assert!(!warden_dir.exists(), "warden sub-cgroup must be removed");
+
+    // Clear synthetic regular files in parent job_dir and remove it.
+    for f in [
+        "pids.max",
+        "cpu.max",
+        "memory.max",
+        "cgroup.subtree_control",
+        "cgroup.kill",
+    ] {
+        let _ = fs::remove_file(job_dir.join(f));
+    }
+    fs::remove_dir(&job_dir).expect("parent job_dir removable once children are gone");
+    assert!(!job_dir.exists());
+}
+
+#[test]
+fn parse_psi_pressure_valid_and_malformed_inputs() {
+    let memory_raw = "\
+some avg10=0.50 avg60=1.25 avg300=12.34 total=12345
+full avg10=0.05 avg60=100.00 avg300=0.00 total=67890
+";
+    let mem = parse_psi_pressure(memory_raw).expect("valid memory.pressure");
+    assert_eq!(
+        mem,
+        PsiMetrics {
+            some: PsiLine {
+                avg10_bps: 50,
+                avg60_bps: 125,
+                avg300_bps: 1234,
+                total_us: 12_345,
+            },
+            full: Some(PsiLine {
+                avg10_bps: 5,
+                avg60_bps: 10_000,
+                avg300_bps: 0,
+                total_us: 67_890,
+            }),
+        }
+    );
+
+    let cpu_raw = "some avg10=2.5 avg60=0 avg300=0.00 total=999\n";
+    let cpu = parse_psi_pressure(cpu_raw).expect("valid some-only cpu.pressure");
+    assert_eq!(
+        cpu,
+        PsiMetrics {
+            some: PsiLine {
+                avg10_bps: 250,
+                avg60_bps: 0,
+                avg300_bps: 0,
+                total_us: 999,
+            },
+            full: None,
+        }
+    );
+
+    for bad in [
+        "",
+        "   \n",
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "bogus avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=0.00 avg60=0.00 total=0\n",
+        "some avg10=-1.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=1.234 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=nan\n",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=1 extra=2\n",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nsome avg10=0.00 avg60=0.00 avg300=0.00 total=2\n",
+    ] {
+        let err = parse_psi_pressure(bad).expect_err(&format!("must reject `{bad:?}`"));
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn read_cgroup_telemetry_and_hook_sample_telemetry() {
+    let tmp = TempDir::new("rvisor-cgroup-telemetry");
+    let root = tmp.0.join("cg-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+    fs::write(root.join("cgroup.procs"), "").unwrap();
+
+    let hook = CgroupV2Hook::open(
+        &root,
+        CgroupPolicy::default().with_nested_warden_guest(true),
+    )
+    .expect("open nested hook");
+    let job_id = JobId::new(8, 88);
+    let epoch = PlacementEpoch(3);
+    assert!(hook.sample_telemetry(job_id, 1, epoch, false).is_none());
+
+    hook.after_spawn(&JobSpawnContext {
+        job_id,
+        tenant_id: 7,
+        attempt: Attempt(1),
+        epoch,
+        pid: 77777,
+        uid: 1000,
+        cpu_millis: 1000,
+        memory_mib: 128,
+        runtime: JobRuntime::Rvisor,
+        is_prestarted_pool: false,
+    })
+    .expect("after_spawn");
+
+    let guest_dir = hook
+        .guest_cgroup_path(job_id, 1, epoch)
+        .expect("guest cgroup path");
+    fs::write(guest_dir.join("memory.current"), "41943040\n").unwrap();
+    fs::write(guest_dir.join("memory.peak"), "67108864\n").unwrap();
+    fs::write(
+        guest_dir.join("memory.pressure"),
+        "some avg10=0.50 avg60=1.25 avg300=0.00 total=12345\n\
+         full avg10=0.10 avg60=0.20 avg300=0.00 total=678\n",
+    )
+    .unwrap();
+    fs::write(
+        guest_dir.join("cpu.pressure"),
+        "some avg10=3.45 avg60=1.00 avg300=0.25 total=98765\n",
+    )
+    .unwrap();
+
+    let expected = CgroupTelemetrySample {
+        current_memory_bytes: Some(41_943_040),
+        interval_peak_rss_bytes: Some(67_108_864),
+        memory_psi: Some(PsiMetrics {
+            some: PsiLine {
+                avg10_bps: 50,
+                avg60_bps: 125,
+                avg300_bps: 0,
+                total_us: 12_345,
+            },
+            full: Some(PsiLine {
+                avg10_bps: 10,
+                avg60_bps: 20,
+                avg300_bps: 0,
+                total_us: 678,
+            }),
+        }),
+        cpu_psi: Some(PsiMetrics {
+            some: PsiLine {
+                avg10_bps: 345,
+                avg60_bps: 100,
+                avg300_bps: 25,
+                total_us: 98_765,
+            },
+            full: None,
+        }),
+    };
+
+    // Without reset: memory.peak remains unchanged.
+    let sample_no_reset = hook
+        .sample_telemetry(job_id, 1, epoch, false)
+        .expect("tracked job")
+        .expect("read telemetry");
+    assert_eq!(sample_no_reset, expected);
+    assert_eq!(
+        fs::read_to_string(guest_dir.join("memory.peak")).unwrap(),
+        "67108864\n"
+    );
+
+    // With reset: returns pre-reset peak and writes "1" to memory.peak (Linux 6.12+ reset).
+    let sample_with_reset = hook
+        .sample_telemetry(job_id, 1, epoch, true)
+        .expect("tracked job")
+        .expect("read telemetry with reset");
+    assert_eq!(sample_with_reset, expected);
+    assert_eq!(
+        fs::read_to_string(guest_dir.join("memory.peak")).unwrap(),
+        "1"
+    );
+
+    // Read-only memory.peak (simulating pre-6.12 kernel EACCES on reset write) still succeeds.
+    let ro_dir = tmp.0.join("ro-peak-cg");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let ro_peak = ro_dir.join("memory.peak");
+    fs::write(&ro_peak, "8388608\n").unwrap();
+    let mut perms = fs::metadata(&ro_peak).unwrap().permissions();
+    perms.set_mode(0o444);
+    fs::set_permissions(&ro_peak, perms).unwrap();
+
+    let ro_sample = read_cgroup_telemetry(&ro_dir, true).expect("read with read-only peak");
+    assert_eq!(ro_sample.current_memory_bytes, None);
+    assert_eq!(ro_sample.interval_peak_rss_bytes, Some(8_388_608));
+    assert_eq!(ro_sample.memory_psi, None);
+    assert_eq!(ro_sample.cpu_psi, None);
+
+    // Restore permissions so TempDir Drop cleans up cleanly.
+    let mut perms = fs::metadata(&ro_peak).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&ro_peak, perms).unwrap();
 }
