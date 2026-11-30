@@ -77,12 +77,12 @@ pub use futex::{
 pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerValue};
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
-    ForkOptions, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE, ProcessLifecycleState,
-    ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WALL, WCLONE, WCONTINUED,
-    WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED,
-    WaitChildError, WaitChildResult, make_sigchld_info, wcoredump, wexitstatus, wifcontinued,
-    wifexited, wifsignaled, wifstopped, wstatus_exited, wstatus_signaled, wstatus_stopped,
-    wstopsig, wtermsig,
+    ForkOptions, GroupStop, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE,
+    ProcessLifecycleState, ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WALL,
+    WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTATUS_CONTINUED,
+    WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult, make_sigchld_info, wcoredump,
+    wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited,
+    wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{
@@ -98,8 +98,8 @@ pub use restart::{
 pub use signal::{
     DEFAULT_MAX_RT_PENDING, DefaultSignalAction, DeliveredSignal, MINSIGSTKSZ_ARM64,
     PendingSignalQueue, PlainSigAction, QueuedSigInfo, SignalActionTable, SignalDisposition,
-    SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
-    is_uncatchable, is_valid_signal,
+    SignalQueueItem, default_signal_action, is_disposition_ignored, is_job_control_signal,
+    is_rt_signal, is_std_signal, is_uncatchable, is_valid_signal,
 };
 pub use snapshot::{
     MAX_SNAPSHOT_ACTIONS_PER_TABLE, MAX_SNAPSHOT_CHILDREN_PER_GROUP,
@@ -110,9 +110,10 @@ pub use snapshot::{
 };
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
-    GroupSignalState, ProcessTreeLinks, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING,
-    TASK_FLAG_STOP_REQUESTED, TaskAtomics, TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState,
-    TaskTables, ThreadGroupAtomics, ThreadGroupMeta,
+    GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, GroupSignalState, ProcessTreeLinks,
+    SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TASK_FLAG_STOP_REQUESTED, TaskAtomics,
+    TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState, TaskTables, ThreadGroupAtomics,
+    ThreadGroupMeta,
 };
 pub use wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 pub use wait_queue::{

@@ -2725,6 +2725,7 @@ mod tests {
                     JobTier::Batch => 9_999_999_999,
                     JobTier::OnDemand | JobTier::Spot => 0,
                 },
+                expected_incarnation: 0,
             },
         )
     }

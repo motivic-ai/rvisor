@@ -3,8 +3,8 @@
 use std::fmt;
 
 use rvisor_protocol::{
-    Attempt, JobId, JobKind, JobRuntime, LeaderTerm, PlacementEpoch, RequestId, ShardId, WireError,
-    WorkerId,
+    Attempt, ExitReason, JobId, JobKind, JobRuntime, LeaderTerm, PlacementEpoch, RequestId,
+    ShardId, WireError, WorkerId,
 };
 
 /// Errors returned by [`crate::ShardLog`] mutations, recovery, and compaction.
@@ -48,6 +48,14 @@ pub enum LogError {
         job_id: JobId,
         expected: JobRuntime,
         got: JobRuntime,
+    },
+    /// `CreateMode::Resume` failed its state precondition (incarnation mismatch or
+    /// `RESUME_REQUIRE_STOPPED` when the job's last exit was not a clean stop).
+    ResumePreconditionFailed {
+        job_id: JobId,
+        expected_incarnation: u64,
+        actual_incarnation: u64,
+        last_exit_reason: Option<ExitReason>,
     },
     /// Referenced `JobId` is invalid (for example, sequence 0).
     InvalidJobId(JobId),
@@ -158,6 +166,16 @@ impl fmt::Display for LogError {
             } => write!(
                 f,
                 "job runtime mismatch for {}:{}: expected={expected:?}, got={got:?}",
+                job_id.shard, job_id.sequence
+            ),
+            Self::ResumePreconditionFailed {
+                job_id,
+                expected_incarnation,
+                actual_incarnation,
+                last_exit_reason,
+            } => write!(
+                f,
+                "resume precondition failed for {}:{}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
                 job_id.shard, job_id.sequence
             ),
             Self::InvalidJobId(id) => {

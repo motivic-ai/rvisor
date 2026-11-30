@@ -1037,5 +1037,66 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 1. **`VerifyMode::Eager` remains the right default on `arm64`:** Cold `256 KiB` eager resolve adds only `+45.1 µs` mean (`574.31` vs `529.18 µs`, `+8.5%`) / `+113.3 µs` p50 (`417.70` vs `304.42 µs`) over `Lazy`, and identical `p99` (`957.32` vs `942.83 µs`), which is negligible relative to remote S3 RTT while preventing unverified cache poisoning.
 2. **Warm cache hits & concurrency scale cleanly on 4-vCPU Graviton3:** Single-client warm resolve over `RingPair` + `SCM_RIGHTS` takes **`19.98 µs` p50** (`25.97 µs` p99); concurrent warm resolves saturate 4 vCPUs at **`158k–170k resolves/s`** over `RingPair` at `8` jobs (`150k–158k resolves/s` at `32` jobs) and **`705k–749k resolves/s`** (`3.52–5.45 µs` p50) direct at `32` jobs, with no contention cliff between shared-blob (`one`) and distinct-blob (`one each`) workloads.
 3. **`WorkingSetList` prefetch delivers `106.0×` speedup (`46.09 ms -> 0.43 ms`)** against 2 ms RTT S3 on native `arm64`.
-4. **Not measured in this run:** Real WAN AWS S3 cross-host `BlobProfile` prefetch (Run 3a) and 64-core bare-metal Linux scaling (run used a 4-vCPU `c7g.xlarge` instance).
+4. **Not measured in this run:** Real WAN AWS S3 cross-host `BlobProfile` prefetch (recorded below in `#1068`) and 64-core bare-metal Linux scaling (run used a 4-vCPU `c7g.xlarge` instance).
+
+---
+
+## Real AWS S3 Cross-Host `BlobProfile` (`RVBP`) Prefetch (EC2 `c7i.large` + AWS S3 `us-east-1`, `#1068`)
+
+Recorded from the unattended AWS run in Issue `#1068` (Run 3a follow-up to `#828`) comparing two independent `PagerDaemon` instances sharing a real AWS S3 bucket in `us-east-1`: Worker A executes a `4 MiB` (`16 × 256 KiB`) working set across `32 × 512 KiB` (`16 MiB` total) blobs and uploads a tenant-scoped `BlobProfile` (`RVBP`), then Worker B boots with an empty local cache and runs cold demand vs 8-worker parallel `BlobProfile` prefetch vs local warm cache hit.
+
+- **Commit:** `6fa6f10fe3a608bfa1a04555daf30526e75d0c20`
+- **Machine:** AWS EC2 `c7i.large` (2 vCPU Intel Xeon Platinum 8488C, 4 GiB RAM) in `us-east-1c`
+- **S3 target:** `https://s3.us-east-1.amazonaws.com` (`us-east-1`, virtual-hosted style `path_style=false`, scoped temporary EC2 IAM profile via IMDSv2; bucket name redacted as `<BENCH_BUCKET>`)
+- **OS / Kernel:** Ubuntu 24.04.5 LTS (`Linux 7.0.0-1018-aws x86_64`)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Command:**
+
+```sh
+RVISOR_PAGER_S3_ENDPOINT="https://s3.us-east-1.amazonaws.com" \
+RVISOR_PAGER_S3_REGION="us-east-1" \
+RVISOR_PAGER_S3_BUCKET="<BENCH_BUCKET>" \
+RVISOR_PAGER_S3_PATH_STYLE="false" \
+cargo test --release -p rvisor-worker-pager --test cross_host_prefetch_bench -- --ignored --nocapture --test-threads=1
+```
+
+### Summary (3-Trial Median [Min..Max], `16 MiB` total / `4 MiB` working set, 8 prefetch workers)
+
+| Variant | Wall Time (ms) | Speedup | S3 Requests |
+|---|---:|---:|---|
+| Worker B cold (no profile, on-demand) | `1120.00` `[1035.61..1246.45]` | `1.00×` | `GET=32 HEAD=16 PUT=0` (total `48`) |
+| Worker B cold + `RVBP` profile prefetch | **`281.55`** `[265.57..297.13]` | **`3.98×`** | `GET=34 HEAD=17 PUT=0` (total `51`; resolve: **`0`**) |
+| Worker B warm cache (local hit) | **`1.55`** `[1.46..1.84]` | **`722.05×`** | `GET=0 HEAD=0 PUT=0` (total `0`) |
+
+Breakdown of `Worker B cold + RVBP profile prefetch` median: parallel prefetch **`279.86 ms`** + warm resolve **`1.76 ms`** (`0` post-prefetch S3 `GET`/`HEAD` requests).
+
+### Raw Output (`cross_host_prefetch_bench`, real AWS S3 `us-east-1`)
+
+```text
+running 1 test
+
+=== M4 CROSS-HOST PAGER COLD-FETCH VS RVBP PROFILE PREFETCH (3 TRIALS) ===
+backend          : remote-s3 (endpoint=https://s3.us-east-1.amazonaws.com, bucket=<BENCH_BUCKET>, prefix=rvisor-pager-bench/5bac0326a6c2d44c/, path_style=false)
+workload         : 32 x 512 KiB blobs (16 MiB total), 16 x 256 KiB working set (4 MiB)
+prefetch_workers : 8
+trial 1: cold=1246.45ms | cold+prefetch=265.57ms (prefetch=263.55ms + resolve=2.02ms) | warm=1.84ms
+trial 2: cold=1120.00ms | cold+prefetch=297.13ms (prefetch=295.37ms + resolve=1.76ms) | warm=1.55ms
+trial 3: cold=1035.61ms | cold+prefetch=281.55ms (prefetch=279.86ms + resolve=1.69ms) | warm=1.46ms
+
+variant                                    |   wall_ms med [min..max] |   speedup | S3 requests
+-------------------------------------------+--------------------------+-----------+-------------------------------------
+Worker B cold (no profile, on-demand)      | 1120.00 [1035.61..1246.45] |     1.00x | GET=32 HEAD=16 PUT=0 (total=48)
+Worker B cold + RVBP profile prefetch      | 281.55 [265.57..297.13] |     3.98x | GET=34 HEAD=17 PUT=0 (total=51) (resolve: GET=0 HEAD=0 PUT=0 (total=0))
+  (breakdown: parallel prefetch=279.86ms + warm resolve=1.76ms)
+Worker B warm cache (local hit)            |   1.55 [  1.46..  1.84] |   722.05x | GET=0 HEAD=0 PUT=0 (total=0)
+[cleanup] purged 134 object versions under remote prefix "rvisor-pager-bench/5bac0326a6c2d44c/"
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 10.30s
+```
+
+### Decision Confirmed on Real AWS S3
+
+1. **Tenant-scoped `BlobProfile` (`RVBP`) prefetch delivers a `3.98×` cold-start speedup on real AWS S3 (`1,120.00 ms -> 281.55 ms` median, non-overlapping spreads `[1,035.61..1,246.45]` vs `[265.57..297.13] ms`):** With 8 prefetch workers over `RustlsHttpTransport` (HTTP/1.1 keep-alive + TLS session reuse), Worker B absorbs almost all S3 round-trip latency up front (`279.86 ms`), resolves the entire `4 MiB` working set locally in **`1.76 ms`** with **`0` post-prefetch S3 calls**, and incurs only `+3` S3 requests (`1 HEAD + 2 GET` to fetch the profile index and blob).
+2. **Warm local pager cache hits are `722.05×` faster than cold on-demand S3 (`1.55 ms` vs `1,120.00 ms`):** Confirms the value of retaining warm working sets in `PagerCache` under `--max-tenant-bytes`.
+3. **Not measured in this run:** Cross-region WAN S3 latency (this run measured in-region `us-east-1c` -> `s3.us-east-1.amazonaws.com`; cross-region RTT multiplies sequential demand latency proportionally more than parallel prefetch).
 
