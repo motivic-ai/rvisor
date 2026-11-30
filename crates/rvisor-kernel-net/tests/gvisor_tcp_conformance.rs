@@ -1115,6 +1115,57 @@ fn gvisor_delayed_ack_every_two_segments_and_timer() {
     assert_eq!(ack2.ack, peer.peer_seq.wrapping_add(300));
 }
 
+#[test]
+fn gso_super_packet_acks_immediately_under_delayed_ack() {
+    let mut net = TestNet::new_default();
+    let (_, peer) = net.create_active_established_v4(8088, 0x9100, TcpOptions::default());
+
+    // A single <= 1 MSS segment still defers its ACK under delayed ACK.
+    let one_mss = vec![0x11u8; 1448];
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        peer.peer_seq,
+        peer.peer_ack,
+        TCP_ACK,
+        32768,
+        &TcpOptions::default(),
+        &one_mss,
+    );
+    assert!(
+        net.pop_tx_tcp().is_none(),
+        "single <= 1 MSS segment should still delay ACK"
+    );
+    net.advance_ms(41);
+    let (_, ack0) = net
+        .pop_tx_tcp()
+        .expect("delayed ACK timer must fire after 40ms");
+    let next_seq = peer.peer_seq.wrapping_add(one_mss.len() as u32);
+    assert_eq!(ack0.ack, next_seq);
+
+    // A single GSO/GRO super-packet (> 1 MSS, e.g. 8 KiB) carries multiple wire segments
+    // and must trigger an immediate ACK without waiting for the 40ms timer.
+    let gso_payload = vec![0x22u8; 8192];
+    net.inject_tcp(
+        &peer.peer_ip,
+        &peer.local_ip,
+        peer.peer_port,
+        peer.local_port,
+        next_seq,
+        peer.peer_ack,
+        TCP_ACK,
+        32768,
+        &TcpOptions::default(),
+        &gso_payload,
+    );
+    let (_, ack1) = net
+        .pop_tx_tcp()
+        .expect("GSO/GRO super-packet (> 1 MSS) must trigger immediate ACK");
+    assert_eq!(ack1.ack, next_seq.wrapping_add(gso_payload.len() as u32));
+}
+
 /// Ported from gVisor `tcp_acktiming_test.go: TestQuickAck`.
 #[test]
 fn gvisor_tcp_quickack_sends_immediate_ack() {
@@ -2479,9 +2530,12 @@ fn gvisor_cubic_slow_start_loss_and_congestion_avoidance() {
         &[],
     );
     let _ = net.drain_all_tx();
-    let cwnd_loss = net.stack.tcp_engine().hot_row(sock).unwrap().cwnd;
+    // PRR (RFC 6937) paces cwnd through the recovery; like gVisor's test, which looks after
+    // `leaveRecovery`, check the window recovery ends at.
+    let hot = net.stack.tcp_engine().hot_row(sock).unwrap();
+    assert!(hot.cwnd < cwnd1, "recovery reduces cwnd");
     assert!(
-        cwnd_loss < cwnd1 && cwnd_loss > cwnd1 / 2,
+        hot.ssthresh < cwnd1 && hot.ssthresh > cwnd1 / 2,
         "CUBIC beta=0.7 reduction"
     );
 }

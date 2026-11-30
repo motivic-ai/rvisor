@@ -174,6 +174,13 @@ pub trait DataLog: Send + Sync {
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
         Ok(None)
     }
+
+    /// Return `(applied_index, snapshot_index, applied_bytes)` for replicated logs that support
+    /// automatic background compaction, or `None` when automatic compaction does not apply
+    /// (such as single-node [`LocalWalDataLog`]).
+    fn compaction_status(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
 }
 
 fn record_crc(kind: u8, index: u64, term: u64, payload: &[u8]) -> u32 {

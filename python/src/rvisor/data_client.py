@@ -25,6 +25,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureResolvedError,
     LockContendedError,
     LockExpiredError,
@@ -461,7 +462,12 @@ def decode_status_error(status: int, payload: bytes) -> DataError:
         reader.ensure_eof("NotLeader error")
         return NotLeaderError(leader_addr, msg, status_code=status)
 
-    # All other defined status codes (1..=5, 12, 17, 19, 20) carry `msg: str`.
+    if status == StatusCode.DRAINING:
+        msg = reader.read_str() if reader.remaining > 0 else "server is shutting down"
+        reader.ensure_eof("Draining error")
+        return DrainingError(msg, status_code=status)
+
+    # All other defined status codes (1..=5, 12, 17, 19) carry `msg: str`.
     if status in _STATUS_NAMES:
         msg = reader.read_str() if reader.remaining > 0 else ""
         reader.ensure_eof(f"{_STATUS_NAMES[status]} error")
@@ -850,6 +856,36 @@ def _recv_exact(
     return bytes(buf)
 
 
+def _try_consume_idle_shutdown_notice(sock: socket.socket) -> DrainingError | None:
+    """Decode an unsolicited stream-0 `Draining` frame sitting on an idle socket.
+
+    Returns the decoded `DrainingError` if such a frame is present, or `None`
+    on EOF, reset, or any other unread bytes.
+    """
+    try:
+        sock.settimeout(0.05)
+        raw_hdr = _recv_exact(sock, HEADER_SIZE)
+        magic, version, resp_flags, _resp_opcode, status, resp_stream_id, payload_len = (
+            HEADER_STRUCT.unpack(raw_hdr)
+        )
+        if (
+            magic != DATA_FRAME_MAGIC
+            or not (MIN_DATA_PROTO_VERSION <= version <= DATA_PROTO_VERSION)
+            or (resp_flags & ~KNOWN_FLAGS_MASK) != 0
+            or (resp_flags & (FLAG_RESPONSE | FLAG_STREAM_END))
+            != (FLAG_RESPONSE | FLAG_STREAM_END)
+            or status != StatusCode.DRAINING
+            or resp_stream_id != 0
+            or payload_len > MAX_FRAME_PAYLOAD
+        ):
+            return None
+        resp_payload = _recv_exact(sock, payload_len)
+        err = decode_status_error(status, resp_payload)
+        return err if isinstance(err, DrainingError) else None
+    except Exception:
+        return None
+
+
 class _RvdtConnection:
     """A single negotiated `RVDT` v1 TCP or Unix domain socket connection."""
 
@@ -1100,7 +1136,8 @@ class DataClient:
             raise TransportError(
                 f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
             )
-        if resp_stream_id != stream_id:
+        shutdown_notice = status == StatusCode.DRAINING and resp_stream_id == 0
+        if resp_stream_id != stream_id and not shutdown_notice:
             raise TransportError(
                 f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
             )
@@ -1214,9 +1251,20 @@ class DataClient:
             if conn is None:
                 return self._open_connection(timeout), False
             if _socket_has_pending_eof(conn.sock):
+                draining = _try_consume_idle_shutdown_notice(conn.sock)
                 conn.close()
+                if draining is not None:
+                    self._discard_idle_pool()
+                    raise draining
                 continue
             return conn, True
+
+    def _discard_idle_pool(self) -> None:
+        with self._lock:
+            conns = list(self._pool)
+            self._pool.clear()
+        for conn in conns:
+            conn.close()
 
     def _release(self, conn: _RvdtConnection) -> None:
         with self._lock:
@@ -1289,7 +1337,11 @@ class DataClient:
                 except BaseException:
                     conn.close()
                     raise
-                self._release(conn)
+                if status == StatusCode.DRAINING:
+                    conn.close()
+                    self._discard_idle_pool()
+                else:
+                    self._release(conn)
                 raise err
             self._release(conn)
             return resp_payload
@@ -2261,7 +2313,8 @@ async def _async_send_and_recv_raw(
         raise TransportError(
             f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
         )
-    if resp_stream_id != stream_id:
+    shutdown_notice = status == StatusCode.DRAINING and resp_stream_id == 0
+    if resp_stream_id != stream_id and not shutdown_notice:
         raise TransportError(
             f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
         )
