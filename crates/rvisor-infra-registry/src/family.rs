@@ -44,7 +44,7 @@ use rvisor_protocol::TenantId;
 
 use crate::clock::Clock;
 use crate::error::RegistryError;
-use crate::gc::{trace_roots, trace_roots_with_skip};
+use crate::gc::{ClosureScope, trace_roots, trace_roots_with_skip};
 use crate::roots::LiveRootSource;
 use crate::staging::{CondemnOutcome, StagingTier};
 use crate::state::{validate_blob_id, write_atomic_synced};
@@ -72,25 +72,60 @@ const MAX_VERIFIED_INDEX_CACHE: usize = 262_144;
 /// A live GC root that vouches for the transitive index closure of a cached index blob.
 ///
 /// While the voucher remains continuously live in [`FamilyRegistryState`], neither global
-/// [`crate::GarbageCollector`] nor [`FamilyCollector`] can sweep any blob reachable from it, so
-/// new registrations that reference a cached index blob can stop BFS at that node and re-check
-/// voucher liveness under the write lock before committing.
+/// [`crate::GarbageCollector`] nor [`FamilyCollector`] can sweep any blob reachable from it
+/// within its recorded [`ClosureScope`], so new registrations that reference a cached index blob
+/// with a compatible scope can stop BFS at that node and re-check voucher liveness under the
+/// write lock before committing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum RootVoucher {
-    /// A snapshot lease identified by its `BlobId` and monotonic in-memory `lease_gen` (assigned
-    /// on fresh insert and preserved across renewals/pins of the same continuous live lease).
-    Snapshot { id: BlobId, lease_gen: u64 },
-    /// A family's pinned `base_image`.
+    /// A snapshot lease identified by its `BlobId`, monotonic in-memory `lease_gen` (assigned on
+    /// fresh insert and preserved across renewals/pins of the same continuous live lease), and
+    /// owning `family_id` (required to prove [`FamilyCollector`] protection for arena-scoped
+    /// closures).
+    Snapshot {
+        id: BlobId,
+        lease_gen: u64,
+        family_id: Option<FamilyId>,
+    },
+    /// A family's pinned `base_image` (protects `shared_store` closures only; does not protect
+    /// family arenas in [`FamilyCollector`]).
     BaseImage {
         family_id: FamilyId,
         base_id: BlobId,
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CachedIndex {
+    voucher: RootVoucher,
+    scope: ClosureScope,
+}
+
+impl CachedIndex {
+    fn allows_skip(self, is_snapshot: bool, registering_family: Option<FamilyId>) -> bool {
+        match self.scope {
+            ClosureScope::SharedOnly => true,
+            ClosureScope::SingleFamilyArena(fid) => {
+                is_snapshot
+                    && registering_family == Some(fid)
+                    && matches!(
+                        self.voucher,
+                        RootVoucher::Snapshot {
+                            family_id: Some(vfid),
+                            ..
+                        } if vfid == fid
+                    )
+            }
+            ClosureScope::ForeignOrMixed => false,
+        }
+    }
+}
+
 struct ClosureCheckOutcome {
     closure_checked: bool,
     vouchers_used: HashSet<RootVoucher>,
-    newly_verified: Vec<BlobId>,
+    newly_verified: Vec<(BlobId, ClosureScope)>,
+    root_scope: ClosureScope,
 }
 
 const FAMILY_STATE_HEADER_LEN: usize = 8; // magic(4) + version(2) + flags(2)
@@ -576,9 +611,16 @@ impl FamilyRegistryState {
 
     fn is_voucher_live(&self, voucher: RootVoucher, now: u64) -> bool {
         match voucher {
-            RootVoucher::Snapshot { id, lease_gen } => {
+            RootVoucher::Snapshot {
+                id,
+                lease_gen,
+                family_id,
+            } => {
                 self.lease_gens.get(&id).copied() == Some(lease_gen)
-                    && self.snapshots.get(&id).is_some_and(|l| l.is_live_at(now))
+                    && self
+                        .snapshots
+                        .get(&id)
+                        .is_some_and(|l| l.family_id == family_id && l.is_live_at(now))
             }
             RootVoucher::BaseImage { family_id, base_id } => self
                 .families
@@ -638,7 +680,7 @@ pub struct FamilyRegistry {
     clock: Arc<dyn Clock>,
     root_stores: Option<(Arc<dyn BlobStore>, Arc<FamilyArenaStore>)>,
     closure_cache_enabled: bool,
-    verified_index_cache: RwLock<HashMap<BlobId, RootVoucher>>,
+    verified_index_cache: RwLock<HashMap<BlobId, CachedIndex>>,
 }
 
 impl std::fmt::Debug for FamilyRegistry {
@@ -708,8 +750,35 @@ impl FamilyRegistry {
         self
     }
 
-    fn record_verified_indices(&self, indices: Vec<BlobId>, voucher: RootVoucher, now: u64) {
+    fn record_verified_indices(
+        &self,
+        indices: Vec<(BlobId, ClosureScope)>,
+        root_scope: ClosureScope,
+        voucher: RootVoucher,
+        now: u64,
+    ) {
         if !self.closure_cache_enabled || indices.is_empty() {
+            return;
+        }
+        // Only cache entries when `voucher` protects the root's entire transitive closure:
+        // - `SharedOnly` roots are protected by any live voucher (`Snapshot` or `BaseImage`).
+        // - `SingleFamilyArena(fid)` roots are protected ONLY by a `Snapshot` voucher in the
+        //   same family `Some(fid)` (`FamilyCollector` protects `fid`'s arena solely via `fid`'s
+        //   live snapshots, never via another family's snapshot or a `BaseImage`).
+        let voucher_protects_scope = |scope: ClosureScope| -> bool {
+            match scope {
+                ClosureScope::SharedOnly => true,
+                ClosureScope::SingleFamilyArena(fid) => matches!(
+                    voucher,
+                    RootVoucher::Snapshot {
+                        family_id: Some(vfid),
+                        ..
+                    } if vfid == fid
+                ),
+                ClosureScope::ForeignOrMixed => false,
+            }
+        };
+        if !voucher_protects_scope(root_scope) {
             return;
         }
         let mut cache = self
@@ -718,13 +787,16 @@ impl FamilyRegistry {
             .unwrap_or_else(|e| e.into_inner());
         if cache.len().saturating_add(indices.len()) > MAX_VERIFIED_INDEX_CACHE {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|_, v| st.is_voucher_live(*v, now));
+            cache.retain(|_, entry| st.is_voucher_live(entry.voucher, now));
         }
-        for id in indices {
+        for (id, scope) in indices {
+            if !voucher_protects_scope(scope) {
+                continue;
+            }
             if cache.len() >= MAX_VERIFIED_INDEX_CACHE && !cache.contains_key(&id) {
                 break;
             }
-            cache.insert(id, voucher);
+            cache.insert(id, CachedIndex { voucher, scope });
         }
     }
 
@@ -750,19 +822,23 @@ impl FamilyRegistry {
             return Err(unknown_family(snapshot_id, fid));
         }
         match self.get_snapshot_lease(&snapshot_id) {
-            None => self.require_uploaded_incremental([snapshot_id], family_id, now, use_cache),
+            None => {
+                self.require_uploaded_incremental([snapshot_id], family_id, now, use_cache, true)
+            }
             Some(lease) if lease.is_live_at(now) => {
                 self.require_present([snapshot_id], family_id)?;
                 Ok(ClosureCheckOutcome {
                     closure_checked: false,
                     vouchers_used: HashSet::new(),
                     newly_verified: Vec::new(),
+                    root_scope: ClosureScope::SharedOnly,
                 })
             }
             Some(_) => Ok(ClosureCheckOutcome {
                 closure_checked: false,
                 vouchers_used: HashSet::new(),
                 newly_verified: Vec::new(),
+                root_scope: ClosureScope::SharedOnly,
             }),
         }
     }
@@ -771,15 +847,16 @@ impl FamilyRegistry {
     /// root whose closure was swept aborts every mark just as a missing root does.
     ///
     /// When `use_cache` is `true`, traversal stops at any child `BlobClass::Index` blob vouched
-    /// for by a currently live root; callers MUST verify every returned `vouchers_used` entry is
-    /// still live under the write lock before committing (retrying with `use_cache = false` if a
-    /// voucher lapsed concurrently).
+    /// for by a currently live root with a compatible [`ClosureScope`]; callers MUST verify every
+    /// returned `vouchers_used` entry is still live under the write lock before committing
+    /// (retrying with `use_cache = false` if a voucher lapsed concurrently).
     fn require_uploaded_incremental(
         &self,
         ids: impl IntoIterator<Item = BlobId> + Clone,
         family_id: Option<FamilyId>,
         now: u64,
         use_cache: bool,
+        is_snapshot: bool,
     ) -> Result<ClosureCheckOutcome, RegistryError> {
         self.require_present(ids.clone(), family_id)?;
         let Some((store, arena)) = &self.root_stores else {
@@ -787,16 +864,18 @@ impl FamilyRegistry {
                 closure_checked: true,
                 vouchers_used: HashSet::new(),
                 newly_verified: Vec::new(),
+                root_scope: ClosureScope::SharedOnly,
             });
         };
+        let root_ids: Vec<BlobId> = ids.into_iter().collect();
         let mut vouchers_used = HashSet::new();
-        let mut newly_verified = Vec::new();
         let traced = trace_roots_with_skip(
             store.as_ref(),
             Some((self, arena)),
             false,
-            ids.into_iter().collect(),
+            root_ids.clone(),
             family_id,
+            self.closure_cache_enabled,
             |id| {
                 if use_cache {
                     let cached = {
@@ -806,31 +885,54 @@ impl FamilyRegistry {
                             .unwrap_or_else(|e| e.into_inner());
                         cache.get(&id).copied()
                     };
-                    if let Some(voucher) = cached {
-                        if vouchers_used.contains(&voucher) {
-                            return true;
+                    if let Some(entry) = cached
+                        && entry.allows_skip(is_snapshot, family_id)
+                    {
+                        if vouchers_used.contains(&entry.voucher) {
+                            return Some(entry.scope);
                         }
                         let live = {
                             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-                            st.is_voucher_live(voucher, now)
+                            st.is_voucher_live(entry.voucher, now)
                         };
                         if live {
-                            vouchers_used.insert(voucher);
-                            return true;
+                            vouchers_used.insert(entry.voucher);
+                            return Some(entry.scope);
                         }
                     }
-                    newly_verified.push(id);
                 }
-                false
+                None
             },
         )?;
         match traced.dangling_refs.first() {
             Some(dangling) => Err(RegistryError::BlobNotUploaded(dangling.missing)),
-            None => Ok(ClosureCheckOutcome {
-                closure_checked: true,
-                vouchers_used,
-                newly_verified,
-            }),
+            None => {
+                let root_scope = root_ids.iter().fold(ClosureScope::SharedOnly, |acc, id| {
+                    traced
+                        .index_scopes
+                        .get(id)
+                        .copied()
+                        .map_or(acc, |s| acc.merge(s))
+                });
+                let newly_verified = if self.closure_cache_enabled {
+                    traced
+                        .index_scopes
+                        .into_iter()
+                        .filter(|(id, scope)| {
+                            *scope != ClosureScope::ForeignOrMixed
+                                && !traced.skipped_indices.contains(id)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(ClosureCheckOutcome {
+                    closure_checked: true,
+                    vouchers_used,
+                    newly_verified,
+                    root_scope,
+                })
+            }
         }
     }
 
@@ -932,12 +1034,13 @@ impl FamilyRegistry {
         loop {
             let checked_at = self.clock.now_unix_ms();
             let outcome = if let Some(base) = base_image {
-                self.require_uploaded_incremental([base], None, checked_at, use_cache)?
+                self.require_uploaded_incremental([base], None, checked_at, use_cache, false)?
             } else {
                 ClosureCheckOutcome {
                     closure_checked: true,
                     vouchers_used: HashSet::new(),
                     newly_verified: Vec::new(),
+                    root_scope: ClosureScope::SharedOnly,
                 }
             };
             let committed = self.mutate_and_persist(|st| {
@@ -974,6 +1077,7 @@ impl FamilyRegistry {
                     if let Some(base_id) = base_image {
                         self.record_verified_indices(
                             outcome.newly_verified,
+                            outcome.root_scope,
                             RootVoucher::BaseImage {
                                 family_id: fid,
                                 base_id,
@@ -1107,9 +1211,11 @@ impl FamilyRegistry {
                 Some(Ok(Some((lease_gen, now)))) => {
                     self.record_verified_indices(
                         outcome.newly_verified,
+                        outcome.root_scope,
                         RootVoucher::Snapshot {
                             id: snapshot_id,
                             lease_gen,
+                            family_id,
                         },
                         now,
                     );
@@ -1201,9 +1307,11 @@ impl FamilyRegistry {
                 Some(Ok(Some((lease_gen, now)))) => {
                     self.record_verified_indices(
                         outcome.newly_verified,
+                        outcome.root_scope,
                         RootVoucher::Snapshot {
                             id: snapshot_id,
                             lease_gen,
+                            family_id,
                         },
                         now,
                     );
