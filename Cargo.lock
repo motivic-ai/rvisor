@@ -1515,6 +1515,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
+ "rvisor-warden-gpu",
  "rvisor-warden-gpuio",
  "rvisor-worker-data",
  "rvisor-worker-pager",
