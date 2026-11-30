@@ -192,6 +192,14 @@ pub struct ApiConfig {
     /// Accept `"tier":"batch"` creates. Off by default (interim rollout gate): turn it on only once
     /// every log replica, scheduler and API front runs a build at or after `c468eec`.
     pub enable_batch_tier: bool,
+    /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
+    /// When `None`, the endpoint returns `501 Not Implemented`.
+    pub attach_ticket_issuer: Option<Arc<rvisor_infra_svid::AttachTicketIssuer>>,
+    /// TTL in milliseconds for issued direct-attach tickets.
+    pub attach_ticket_ttl_ms: u64,
+    /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
+    /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
+    pub attach_ticket_edge_addr: Option<String>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -239,6 +247,12 @@ impl fmt::Debug for ApiConfig {
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
             .field("enable_batch_tier", &self.enable_batch_tier)
+            .field(
+                "attach_ticket_issuer",
+                &self.attach_ticket_issuer.as_ref().map(|_| "<configured>"),
+            )
+            .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
+            .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .finish()
     }
 }
@@ -274,6 +288,9 @@ impl ApiConfig {
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             peer_key: None,
             enable_batch_tier: false,
+            attach_ticket_issuer: None,
+            attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
+            attach_ticket_edge_addr: None,
         }
     }
 
@@ -423,6 +440,27 @@ impl ApiConfig {
             u64::try_from(timeout.as_millis()).unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
         self
     }
+
+    /// Enable direct-attach ticket issuance with the given [`rvisor_infra_svid::AttachTicketIssuer`].
+    pub fn with_attach_ticket_issuer(
+        mut self,
+        issuer: Arc<rvisor_infra_svid::AttachTicketIssuer>,
+    ) -> Self {
+        self.attach_ticket_issuer = Some(issuer);
+        self
+    }
+
+    /// Override the TTL (in milliseconds) for issued direct-attach tickets.
+    pub fn with_attach_ticket_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.attach_ticket_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Advertise an edge endpoint address (`target_kind = "edge"`) in issued direct-attach tickets.
+    pub fn with_attach_ticket_edge_addr(mut self, addr: Option<String>) -> Self {
+        self.attach_ticket_edge_addr = addr;
+        self
+    }
 }
 
 fn normalize_api_key(key: Option<String>) -> Option<String> {
@@ -539,6 +577,9 @@ impl ApiServer {
                 .peer_key
                 .as_deref()
                 .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
+            attach_ticket_issuer: config.attach_ticket_issuer,
+            attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
+            attach_ticket_edge_addr: config.attach_ticket_edge_addr,
         });
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {

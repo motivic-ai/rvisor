@@ -15,6 +15,7 @@
 // `rvisor-warden-gpuio`) are invoked directly from `cli::main_entry`.
 use rvisor_ring as _;
 
+pub mod attach_ticket;
 pub mod bare;
 pub mod cgroup;
 pub mod cli;
@@ -27,6 +28,7 @@ pub mod image_build;
 pub mod imds;
 pub mod journal;
 pub mod live_upgrade;
+pub mod mtls;
 pub mod net;
 pub mod peer_auth;
 pub mod pool;
