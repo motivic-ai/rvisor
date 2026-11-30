@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +28,11 @@ use rvisor_protocol::{
     WorkerId, WorkerMessage, negotiate_protocol_version,
 };
 
-use crate::batch::{BatchBacklog, FleetRoom, batch_promote_at};
+use crate::batch::{
+    BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT, DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
+    DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom, batch_promote_at,
+    discover_membership_shard_count, effective_batch_room_shards,
+};
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
 use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
@@ -152,8 +156,12 @@ pub struct SchedulerConfig {
     pub telemetry_interval_ms: u32,
     /// Upper bound on concurrent inbound TCP connections.
     pub max_connections: usize,
-    /// Schedulers placing onto the same fleet; each gives waiting batch jobs `1/n` of the room.
+    /// Explicit floor on the number of schedulers placing onto the same fleet; each gives waiting
+    /// batch jobs at most `1/effective_shards` of the fleet headroom.
     pub batch_room_shards: u16,
+    /// Optional C0 membership `"RVMB"` TCP replica addresses used to discover the active
+    /// request-log shard count for batch fleet headroom division.
+    pub membership_addrs: Vec<SocketAddr>,
 }
 
 impl SchedulerConfig {
@@ -172,6 +180,7 @@ impl SchedulerConfig {
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             batch_room_shards: 1,
+            membership_addrs: Vec::new(),
         }
     }
 
@@ -188,6 +197,7 @@ impl SchedulerConfig {
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             batch_room_shards: 1,
+            membership_addrs: Vec::new(),
         }
     }
 
@@ -203,6 +213,7 @@ impl SchedulerConfig {
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             batch_room_shards: 1,
+            membership_addrs: Vec::new(),
         }
     }
 
@@ -675,11 +686,11 @@ impl SchedulerState {
 
     /// One window of waiting batch jobs, cut to this shard's share of the fleet's room above
     /// [`crate::BATCH_FLEET_HEADROOM_PERCENT`].
-    fn batch_fill_candidates(&mut self, now: Instant) -> Vec<CandidateJob> {
+    fn batch_fill_candidates(&mut self, membership_shards: u16, now: Instant) -> Vec<CandidateJob> {
         let mut room = FleetRoom::measure(
             &self.worker_table,
             &self.reservations,
-            self.batch_room_shards,
+            self.batch_room_shards.max(membership_shards),
         );
         if room == FleetRoom::default() {
             return Vec::new();
@@ -791,6 +802,7 @@ impl SchedulerState {
         &mut self,
         plugin_host: &PluginHost,
         unsupported_kind_refusals: &AtomicU64,
+        membership_shards: u16,
         now: Instant,
     ) -> (Vec<DispatchItem>, Option<Instant>) {
         self.promote_due_batch_jobs(now);
@@ -875,7 +887,7 @@ impl SchedulerState {
         // Batch fill runs after the ordinary pass has offered every ready job, and only when that
         // pass dispatched nothing, so it takes nothing a waiting job could have used this pass.
         if dispatches.is_empty() && self.batch_fill_due(now) {
-            let fill = self.batch_fill_candidates(now);
+            let fill = self.batch_fill_candidates(membership_shards, now);
             self.place_candidates(
                 &fill,
                 plugin_host,
@@ -1054,6 +1066,7 @@ struct SchedulerShared {
     next_corr_id: AtomicU64,
     next_sock_id: AtomicU64,
     unsupported_kind_refusals: AtomicU64,
+    membership_shard_count: AtomicU16,
     open_sockets: Mutex<HashMap<u64, TcpStream>>,
     active_connections: Arc<(Mutex<usize>, Condvar)>,
 }
@@ -1471,6 +1484,7 @@ pub struct SchedulerServer {
     accept_thread: Option<JoinHandle<()>>,
     poller_thread: Option<JoinHandle<()>>,
     placer_thread: Option<JoinHandle<()>>,
+    shard_discovery_thread: Option<JoinHandle<()>>,
     membership_bridge: Mutex<Option<MembershipBridgeHandle>>,
 }
 
@@ -1594,6 +1608,21 @@ impl SchedulerServer {
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
+        let membership_addrs = config.membership_addrs;
+        let probe_limit = DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT.max(shard_id.saturating_add(1));
+        let mut preferred_leader = 0usize;
+        let initial_membership_shards = if membership_addrs.is_empty() {
+            0
+        } else {
+            discover_membership_shard_count(
+                &membership_addrs,
+                &mut preferred_leader,
+                DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
+                probe_limit,
+            )
+            .unwrap_or(0)
+        };
+
         let shared = Arc::new(SchedulerShared {
             lease_duration_ms: config.lease_duration_ms,
             fence_margin_ms: config.fence_margin_ms,
@@ -1613,6 +1642,7 @@ impl SchedulerServer {
             next_corr_id: AtomicU64::new(1),
             next_sock_id: AtomicU64::new(1),
             unsupported_kind_refusals: AtomicU64::new(0),
+            membership_shard_count: AtomicU16::new(initial_membership_shards),
             open_sockets: Mutex::new(HashMap::new()),
             active_connections: Arc::new((Mutex::new(0usize), Condvar::new())),
         });
@@ -1649,12 +1679,38 @@ impl SchedulerServer {
             }
         };
 
+        let shard_discovery_thread = if membership_addrs.is_empty() {
+            None
+        } else {
+            let discovery_shared = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name("rvisor-sched-shard-discovery".into())
+                .spawn(move || {
+                    run_membership_shard_discovery(
+                        discovery_shared,
+                        membership_addrs,
+                        preferred_leader,
+                        probe_limit,
+                    )
+                }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    stop_shared(&shared);
+                    let _ = accept_thread.join();
+                    let _ = poller_thread.join();
+                    let _ = placer_thread.join();
+                    return Err(err);
+                }
+            }
+        };
+
         Ok(Self {
             addr: local_addr,
             shared,
             accept_thread: Some(accept_thread),
             poller_thread: Some(poller_thread),
             placer_thread: Some(placer_thread),
+            shard_discovery_thread,
             membership_bridge: Mutex::new(None),
         })
     }
@@ -1801,6 +1857,18 @@ impl SchedulerServer {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(MembershipBridgeHandle::stats)
+    }
+
+    /// Return the effective shard divisor currently applied to batch fleet headroom
+    /// (`max(batch_room_shards, membership_shards, telemetry_shards, 1)`).
+    pub fn effective_batch_room_shards(&self) -> u16 {
+        let mut state = self.shared.lock_state();
+        state.worker_table.refresh_host_eligibility(Instant::now());
+        let membership = self.shared.membership_shard_count.load(Ordering::Acquire);
+        let telemetry = state
+            .reservations
+            .telemetry_shard_count(&state.worker_table);
+        effective_batch_room_shards(state.batch_room_shards, membership, telemetry)
     }
 
     /// Update a connected worker's shape class and `(region, az, vpc)` locality metadata.
@@ -2376,6 +2444,9 @@ impl SchedulerServer {
         if let Some(handle) = self.placer_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.shard_discovery_thread.take() {
+            let _ = handle.join();
+        }
 
         let (lock, cv) = &*self.shared.active_connections;
         let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
@@ -2413,6 +2484,34 @@ fn wait_until_deadline_or_stop(deadline: Instant, stop: &AtomicBool) {
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(10)),
         );
+    }
+}
+
+fn run_membership_shard_discovery(
+    shared: Arc<SchedulerShared>,
+    addrs: Vec<SocketAddr>,
+    mut preferred_leader: usize,
+    probe_limit: u16,
+) {
+    while !shared.is_shutdown() {
+        wait_until_deadline_or_stop(
+            Instant::now() + DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
+            &shared.stop,
+        );
+        if shared.is_shutdown() {
+            break;
+        }
+        if let Some(count) = discover_membership_shard_count(
+            &addrs,
+            &mut preferred_leader,
+            DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
+            probe_limit,
+        ) {
+            let prev = shared.membership_shard_count.swap(count, Ordering::AcqRel);
+            if prev != count {
+                shared.placement_cv.notify_all();
+            }
+        }
     }
 }
 
@@ -3495,9 +3594,11 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                     return;
                 }
                 let now = Instant::now();
+                let membership_shards = shared.membership_shard_count.load(Ordering::Acquire);
                 let (dispatches, earliest_retry) = state.prepare_dispatches(
                     &shared.plugin_host,
                     &shared.unsupported_kind_refusals,
+                    membership_shards,
                     now,
                 );
                 if !dispatches.is_empty() {
