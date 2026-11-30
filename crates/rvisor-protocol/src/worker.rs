@@ -327,6 +327,14 @@ pub struct TerminateRequest {
     pub grace_ms: u32,
 }
 
+/// Peer-authenticated [`TerminateRequest`] carrying a trailing HMAC-SHA256 [`PeerAuth`] tag
+/// computed over [`WorkerMessage::peer_auth_input`] (Issue #419).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedTerminateRequest {
+    pub req: TerminateRequest,
+    pub auth: PeerAuth,
+}
+
 /// Outcome of [`TerminateRequest`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -524,6 +532,14 @@ pub struct SnapshotRequest {
     pub parts: SnapshotParts,
 }
 
+/// Peer-authenticated [`SnapshotRequest`] carrying a trailing HMAC-SHA256 [`PeerAuth`] tag
+/// computed over [`WorkerMessage::peer_auth_input`] (Issue #419).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedSnapshotRequest {
+    pub req: SnapshotRequest,
+    pub auth: PeerAuth,
+}
+
 /// Outcome of [`SnapshotRequest`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -664,6 +680,10 @@ pub enum WorkerMessage {
     ConsoleAttachResponse(ConsoleAttachResponse),
     ConsoleReadRequest(ConsoleReadRequest),
     ConsoleReadResponse(ConsoleReadResponse),
+    /// Peer-authenticated terminate request (Issue #419).
+    AuthenticatedTerminateRequest(AuthenticatedTerminateRequest),
+    /// Peer-authenticated snapshot request (Issue #419).
+    AuthenticatedSnapshotRequest(AuthenticatedSnapshotRequest),
 }
 
 impl WorkerMessage {
@@ -689,6 +709,8 @@ impl WorkerMessage {
     const MSG_CONSOLE_ATTACH_RESP: u16 = 20;
     const MSG_CONSOLE_READ_REQ: u16 = 21;
     const MSG_CONSOLE_READ_RESP: u16 = 22;
+    const MSG_AUTH_TERMINATE_REQ: u16 = 23;
+    const MSG_AUTH_SNAPSHOT_REQ: u16 = 24;
 
     /// Encode this message with a versioned [`FrameHeader`] at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -992,6 +1014,29 @@ impl WorkerMessage {
                 put_u64(&mut payload, m.offset);
                 payload.extend_from_slice(&m.data);
                 Self::MSG_CONSOLE_READ_RESP
+            }
+            Self::AuthenticatedTerminateRequest(m) => {
+                put_u64(&mut payload, m.req.leader_term.0);
+                put_u64(&mut payload, m.req.lease_term.0);
+                payload.extend_from_slice(&m.req.job_id.to_le_bytes());
+                put_u64(&mut payload, m.req.epoch.0);
+                put_u32(&mut payload, m.req.grace_ms);
+                payload.extend_from_slice(&m.auth);
+                Self::MSG_AUTH_TERMINATE_REQ
+            }
+            Self::AuthenticatedSnapshotRequest(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let parts = m.req.parts.validate_for_field("snapshot_request.parts")?;
+                put_u64(&mut payload, m.req.leader_term.0);
+                put_u64(&mut payload, m.req.lease_term.0);
+                payload.extend_from_slice(&m.req.job_id.to_le_bytes());
+                put_u64(&mut payload, m.req.epoch.0);
+                payload.push(m.req.mode as u8);
+                payload.push(parts.0);
+                payload.extend_from_slice(&m.auth);
+                Self::MSG_AUTH_SNAPSHOT_REQ
             }
         };
 
@@ -1505,6 +1550,52 @@ impl WorkerMessage {
                     status: get_console_status(&mut cur)?,
                     offset: cur.get_u64()?,
                     data: cur.get_slice(cur.remaining())?.to_vec(),
+                })
+            }
+            Self::MSG_AUTH_TERMINATE_REQ => {
+                let req = TerminateRequest {
+                    leader_term: LeaderTerm(cur.get_u64()?),
+                    lease_term: LeaseTerm(cur.get_u64()?),
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    epoch: PlacementEpoch(cur.get_u64()?),
+                    grace_ms: cur.get_u32()?,
+                };
+                let auth = cur.get_array::<PEER_AUTH_LEN>()?;
+                Self::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest { req, auth })
+            }
+            Self::MSG_AUTH_SNAPSHOT_REQ => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let leader_term = LeaderTerm(cur.get_u64()?);
+                let lease_term = LeaseTerm(cur.get_u64()?);
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let mode = match cur.get_u8()? {
+                    0 => SnapshotMode::Fork,
+                    1 => SnapshotMode::Stop,
+                    2 => SnapshotMode::Pass,
+                    3 => SnapshotMode::Move,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "snapshot_request.mode",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let parts =
+                    SnapshotParts(cur.get_u8()?).validate_for_field("snapshot_request.parts")?;
+                let auth = cur.get_array::<PEER_AUTH_LEN>()?;
+                Self::AuthenticatedSnapshotRequest(AuthenticatedSnapshotRequest {
+                    req: SnapshotRequest {
+                        leader_term,
+                        lease_term,
+                        job_id,
+                        epoch,
+                        mode,
+                        parts,
+                    },
+                    auth,
                 })
             }
             v => {

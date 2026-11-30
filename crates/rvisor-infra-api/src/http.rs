@@ -232,8 +232,19 @@ where
 
 fn write_upgrade_head<W: Write>(writer: &mut W, resp: &HttpResponse) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    let mut has_binary_version = false;
     for (name, value) in &resp.extra_headers {
+        if name.eq_ignore_ascii_case("x-rvisor-binary-version") {
+            has_binary_version = true;
+        }
         let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if !has_binary_version {
+        let _ = write!(
+            head,
+            "X-Rvisor-Binary-Version: {}\r\n",
+            rvisor_protocol::BINARY_VERSION_TAG
+        );
     }
     head.push_str("\r\n");
     write_all_retry(writer, head.as_bytes())?;
@@ -1118,8 +1129,19 @@ fn write_response<W: Write>(
         resp.content_type,
         resp.body.len(),
     );
+    let mut has_binary_version = false;
     for (name, value) in &resp.extra_headers {
+        if name.eq_ignore_ascii_case("x-rvisor-binary-version") {
+            has_binary_version = true;
+        }
         let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if !has_binary_version {
+        let _ = write!(
+            head,
+            "X-Rvisor-Binary-Version: {}\r\n",
+            rvisor_protocol::BINARY_VERSION_TAG
+        );
     }
     let _ = write!(head, "Connection: {conn}\r\n\r\n");
     write_all_retry(writer, head.as_bytes())?;

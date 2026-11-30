@@ -424,13 +424,26 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
         .unwrap();
     assert!(matches!(reported, ExitOutcome::Deduplicated { .. }));
 
-    // A stopped job cannot be snapshotted again.
+    // A stopped job cannot be fork-snapshotted, while retrying `mode: "stop"` is idempotent
+    // and returns the recorded `last_snapshot` without calling the worker again.
+    let (status, body) = stack.post(
+        &format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence),
+        r#"{"mode":"fork"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("is stopped"), "{body}");
+
+    let snaps_before_retry = stack.worker.snapshots.lock().unwrap().len();
     let (status, body) = stack.post(
         &format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence),
         r#"{"mode":"stop"}"#,
     );
-    assert_eq!(status, 409, "{body}");
-    assert!(body.contains("is stopped"), "{body}");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    assert_eq!(
+        stack.worker.snapshots.lock().unwrap().len(),
+        snaps_before_retry
+    );
 
     // Two resumes sent at once: exactly one runs.
     let barrier = Arc::new(Barrier::new(2));
@@ -732,11 +745,36 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
     assert_eq!(q.exit.map(|e| e.reason), Some(ExitReason::Moved));
     assert_eq!(q.create_request.unwrap().manifest_digest, [0u8; 32]);
 
-    // A resume of a stopped sandbox has to name a manifest.
+    // A resume of a stopped sandbox with no `last_snapshot` has to name a manifest; `job_b`
+    // has `last_snapshot == Some(m_b)` (tested below and in `phase2_endpoints.rs`).
     let (status, body) = stack.post_as(
         KEY_B,
         "/v1/sandboxes",
-        &format!(r#"{{"mode":"resume"{}}}"#, job_field(job_b)),
+        r#"{"request_id":"00000000000000000000000000000099"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let no_snap_job = job_id_of(&body);
+    stack.run(no_snap_job, 1);
+    stack
+        .log
+        .append_exit(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: no_snap_job,
+                reason: ExitReason::Moved,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+    let (status, body) = stack.post_as(
+        KEY_B,
+        "/v1/sandboxes",
+        &format!(r#"{{"mode":"resume"{}}}"#, job_field(no_snap_job)),
     );
     assert_eq!(status, 400, "{body}");
 

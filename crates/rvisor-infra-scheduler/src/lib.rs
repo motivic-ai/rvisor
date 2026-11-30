@@ -15,6 +15,7 @@ pub mod admission_policy;
 pub mod batch;
 pub mod blackout;
 pub mod bursting;
+pub mod constraint_hooks;
 pub mod filter;
 pub mod hook_chain;
 mod log_handle;
@@ -50,6 +51,11 @@ pub use bursting::{
     OomCandidate, OomContext, OomEvictionDecision, OomPolicyConfig, TrackedJobUsage, UsageEstimate,
     UsageEstimator, UsageObservation, WorkerCapacityLedger, WorkerHardwareProfile,
     WorkerLedgerSnapshot, WorkerOomCore, is_oom_eviction_allowed,
+};
+pub use constraint_hooks::{
+    AmiRolloutVersionHook, GpuAffinityScarcityHook, MachinePerfTierHook, ProductionPlacementConfig,
+    RegionLocalityHook, SensitiveNumaPoolHook, WorkerHardwareIndex, WorkerPlacementMeta,
+    build_production_placement_chain, perf_score_to_milli,
 };
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
