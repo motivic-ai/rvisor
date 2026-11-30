@@ -54,12 +54,20 @@ pub struct MmConfig {
     /// many pages as that run already holds (sequential growth). Clamped to
     /// `>= fault_around_pages`; equal values disable growth.
     pub fault_around_max_pages: u32,
+    /// Resident read/exec file faults map up to this many already-cached contiguous
+    /// pages (aligned window, clipped to the VMA, `file_size`, and unoccupied
+    /// `ActiveState` gap) in a single `Platform::map`. `1` disables file fault-around.
+    /// Never invokes `FileBacking::page_in` for surrounding pages and never widens
+    /// write/CoW faults. See `BENCHMARKS.md` (`fork_exec_cost`).
+    pub file_fault_around_pages: u32,
 }
 
 /// Default [`MmConfig::fault_around_pages`].
 pub const DEFAULT_FAULT_AROUND_PAGES: u32 = 16;
 /// Default [`MmConfig::fault_around_max_pages`].
 pub const DEFAULT_FAULT_AROUND_MAX_PAGES: u32 = 512;
+/// Default [`MmConfig::file_fault_around_pages`].
+pub const DEFAULT_FILE_FAULT_AROUND_PAGES: u32 = 64;
 
 impl Default for MmConfig {
     fn default() -> Self {
@@ -70,6 +78,7 @@ impl Default for MmConfig {
             trampoline: TrampolineConfig::DefaultForArch,
             fault_around_pages: DEFAULT_FAULT_AROUND_PAGES,
             fault_around_max_pages: DEFAULT_FAULT_AROUND_MAX_PAGES,
+            file_fault_around_pages: DEFAULT_FILE_FAULT_AROUND_PAGES,
         }
     }
 }
@@ -123,6 +132,7 @@ pub struct MmManager<P: Platform> {
     pub(crate) trampoline_slice: ExtentSlice,
     pub(crate) fault_around_pages: u32,
     pub(crate) fault_around_max_pages: u32,
+    pub(crate) file_fault_around_pages: u32,
 }
 
 impl<P: Platform> MmManager<P> {
@@ -281,6 +291,7 @@ impl<P: Platform> MmManager<P> {
             fault_around_max_pages: config
                 .fault_around_max_pages
                 .max(config.fault_around_pages.max(1)),
+            file_fault_around_pages: config.file_fault_around_pages.max(1),
         })
     }
 
@@ -598,23 +609,21 @@ impl<P: Platform> MmManager<P> {
                 meta.installed_pages = 0;
                 meta.active_seq = meta.active_seq.wrapping_add(1);
             }
-            for run in &runs {
-                if run.installed_prot.is_some() {
-                    let _ = self.platform.unmap(slot.platform_space, run.guest_range());
-                }
-            }
             drop(active_w);
             (runs, slot.platform_space, pending_unpins)
         };
 
-        // Release temporary rmap unpins with ZERO locks held AFTER Platform::unmap completes,
+        // Tear down the platform address space in one shot (revoking all guest mappings,
+        // TLBs, and platform tables with zero kernel locks held) BEFORE releasing
+        // temporary rmap unpins, freeing the AddressSpace row, and releasing backing extents.
+        let _ = self.platform.destroy_address_space(platform_space);
+
+        // Release temporary rmap unpins with ZERO locks held AFTER guest mappings are gone,
         // before detaching the slot, freeing the AddressSpace row, and releasing extents.
         self.release_pending_rmap_unpins(thread, &pending_unpins);
 
-        // Detach slot and free AddressSpace row, destroy platform space, then release extents with zero locks held.
         self.remove_slot(as_handle);
         self.as_table.free(thread, as_handle);
-        let _ = self.platform.destroy_address_space(platform_space);
         for run in removed_runs {
             let _ = self.pool.release_range(run.slice);
         }

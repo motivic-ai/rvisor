@@ -30,7 +30,9 @@ use rvisor_kernel_mm::VmaInfo;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
-use crate::abi::{DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG};
+use crate::abi::{
+    DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG, major, minor,
+};
 use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAttr};
 use crate::fd_table::FdTable;
 use crate::fs::{
@@ -79,8 +81,10 @@ const PID_FILE_LIMITS: u16 = 8;
 const PID_FILE_MOUNTS: u16 = 9;
 const PID_FILE_CGROUP: u16 = 10;
 const PID_FILE_OOM_SCORE_ADJ: u16 = 11;
-const PID_FILE_TASK_DIR: u16 = 12;
-const PID_FILE_KIND_COUNT: usize = 13;
+const PID_FILE_AUXV: u16 = 12;
+const PID_FILE_MOUNTINFO: u16 = 13;
+const PID_FILE_TASK_DIR: u16 = 14;
+const PID_FILE_KIND_COUNT: usize = 15;
 
 const TASK_FILE_COMM: u16 = 1;
 const TASK_FILE_STAT: u16 = 2;
@@ -515,6 +519,9 @@ pub struct ProcProcessInfo {
     pub sig_caught: u64,
     /// Process start time in clock ticks (field 22 of `/proc/<pid>/stat`).
     pub starttime_ticks: u64,
+    /// `/proc/<pid>/auxv`: the `Elf64_auxv_t` pairs the process was started with,
+    /// `AT_NULL` included.
+    pub auxv: Vec<u8>,
 }
 
 impl Default for ProcProcessInfo {
@@ -538,6 +545,7 @@ impl Default for ProcProcessInfo {
             sig_ignored: 0,
             sig_caught: 0,
             starttime_ticks: 0,
+            auxv: Vec::new(),
         }
     }
 }
@@ -1029,10 +1037,18 @@ impl ProcContext {
     }
 
     fn format_mounts(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
+        self.format_mount_table(thread, out, false);
+    }
+
+    /// `/proc/<pid>/mounts` lines, or `/proc/<pid>/mountinfo` lines when `info`
+    /// (mount ids are table indices; every mount is private and has its fs root at `/`).
+    fn format_mount_table(&self, thread: &RegisteredThread, out: &mut Vec<u8>, info: bool) {
         let Some(provider) = &self.mounts else {
             return;
         };
-        for m in provider.list_mounts(thread) {
+        let mounts = provider.list_mounts(thread);
+        let root_id = mounts.first().map_or(0, |m| m.mount.index);
+        for m in mounts {
             let source = match m.fs_type {
                 "proc" => "proc",
                 "sysfs" => "sysfs",
@@ -1058,6 +1074,31 @@ impl ProcContext {
                 opts.push("noexec");
             }
             opts.push("relatime");
+            if info {
+                let parent = if m.parent.is_valid() {
+                    m.parent.index
+                } else {
+                    root_id
+                };
+                let _ = writeln!(
+                    out,
+                    "{} {} {}:{} / {} {} - {} {} {}",
+                    m.mount.index,
+                    parent,
+                    major(m.dev),
+                    minor(m.dev),
+                    m.mountpoint,
+                    opts.join(","),
+                    m.fs_type,
+                    source,
+                    if m.flags.contains(MountFlags::RDONLY) {
+                        "ro"
+                    } else {
+                        "rw"
+                    }
+                );
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "{} {} {} {} 0 0",
@@ -1518,6 +1559,7 @@ impl AttrOps for PidAttrNode {
     fn mode(&self) -> u32 {
         match self.kind {
             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+            PID_FILE_AUXV => 0o400,
             _ => 0o444,
         }
     }
@@ -1558,9 +1600,20 @@ impl AttrOps for PidAttrNode {
                 Ok(())
             }
             PID_FILE_MAPS => self.ctx.format_pid_maps(pid, out),
+            PID_FILE_AUXV => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ESRCH);
+                }
+                out.extend_from_slice(&self.ctx.proc_info(pid).auxv);
+                Ok(())
+            }
             PID_FILE_LIMITS => self.ctx.format_pid_limits(pid, out),
             PID_FILE_MOUNTS => {
                 self.ctx.format_mounts(thread, out);
+                Ok(())
+            }
+            PID_FILE_MOUNTINFO => {
+                self.ctx.format_mount_table(thread, out, true);
                 Ok(())
             }
             PID_FILE_CGROUP => {
@@ -1724,6 +1777,8 @@ const PID_ATTR_KINDS: &[u16] = &[
     PID_FILE_MOUNTS,
     PID_FILE_CGROUP,
     PID_FILE_OOM_SCORE_ADJ,
+    PID_FILE_AUXV,
+    PID_FILE_MOUNTINFO,
 ];
 
 const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
@@ -1738,6 +1793,8 @@ const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
     (b"mounts", PID_FILE_MOUNTS, DT_REG),
     (b"cgroup", PID_FILE_CGROUP, DT_REG),
     (b"oom_score_adj", PID_FILE_OOM_SCORE_ADJ, DT_REG),
+    (b"auxv", PID_FILE_AUXV, DT_REG),
+    (b"mountinfo", PID_FILE_MOUNTINFO, DT_REG),
     (b"task", PID_FILE_TASK_DIR, DT_DIR),
 ];
 
@@ -1917,6 +1974,7 @@ impl FsBacking for ProcFsBacking {
                         }
                         let perms = match kind {
                             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+                            PID_FILE_AUXV => 0o400,
                             _ => 0o444,
                         };
                         BackingEntry {
@@ -2258,6 +2316,7 @@ impl ProcFs {
         )
         .map_err(host_to_errno)?;
         fs.ensure_next_ino_at_least(STATIC_INO_FIRST);
+        let _ = fs.update_inode_meta(fs.root_inode(), |m| m.mode = S_IFDIR | 0o555);
 
         let root = fs.root_dentry();
 

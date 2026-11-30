@@ -3717,9 +3717,9 @@ install one held descriptor in one process (replacing the last): p50 12.23 us | 
 
 These numbers are the `PtracePlatform` half of the open decision "how a host device descriptor reaches the stub and is named by `DeviceRange::device_id`".
 
-1. **Decided: a device mapping costs what an extent mapping costs on `PtracePlatform`.** The two take the same stub request, and the same-run difference is inside ±0.2 µs of a 14 to 17 µs operation in 22 of 24 run-and-size pairs, with no consistent sign in the two slow-regime pairs. The operation is one request and reply to the stub; the size of an untouched mapping does not show.
+1. **Decided: the platform's device path adds nothing measurable to an extent map on `PtracePlatform`** (with a `memfd` standing in for the device; a real driver's `mmap` handler is not in it, see 4). The two take the same stub request, and the same-run difference is inside ±0.2 µs of a 14 to 17 µs operation in the 22 fast-regime run-and-size pairs, on both sides of zero. In the two slow-regime pairs (one run) both `map` differences favour extents, by 4.2 % and 1.6 %; two pairs from one run decide nothing. The operation is one request and reply to the stub; the size of an untouched mapping does not show.
 2. **Measured: holding the descriptor in the mapping process is faster than passing it with each map,** in every run and at every size, by 1.2 to 1.7 µs of a 14 to 17 µs round trip (about 10 %) and by 4.2 to 4.5 µs of an 82 to 94 µs one (about 5 %). The spread of the absolute numbers is far wider than that gap; the gap is the same-run difference of two variants alternated in one loop, and its sign never changes.
-3. **Chosen, as an interim choice: the descriptor is passed with each map request anyway.** That is a simplicity call the numbers permit and do not make. Registration is then one `fstat` and a table insert (0.5 to 2.5 µs here) with no stub involved, against one install round trip per live stub (12 to 14 µs, 85 µs in the slow regime) plus a replay into every stub created later (a guest `fork`) and a close in each on unregister; the stub's request loop needs no new operation; and no device descriptor stays open in the process that runs guest code, so once its mappings are gone the driver's `release` runs when the warden closes its descriptor, not when a stub drops a cached copy. It rests on device mappings being made when a GPU context or a unified-memory range is set up, not per fault, which is asserted and not measured.
+3. **Chosen, as an interim choice: the descriptor is passed with each map request anyway.** That is a simplicity call the numbers permit and do not make. Registration is then one `fstat` and a table insert (0.5 to 2.5 µs here) with no stub involved, against one install round trip per live stub (12 to 14 µs, 85 µs in the slow regime) plus a replay into every stub created later (a guest `fork`) and a close in each on unregister; the stub's request loop needs no new operation; and on x86-64 no device descriptor stays open in the process that runs guest code (the arm64 `ptrace` stub shares the warden's descriptor table and holds every registered descriptor either way), so once its mappings are gone the driver's `release` runs when the warden closes its descriptor, not when a stub drops a cached copy. It rests on device mappings being made when a GPU context or a unified-memory range is set up, not per fault, which is asserted and not measured.
 4. **Not decided here:**
    - **Absolute cost.** The host is a Hyper-V guest (WSL2) under load, and the cost of one stub round trip moves by a factor of five between two regimes on it. Neither regime is a bare-metal number, and what share of a map the gap is on bare metal is not known.
    - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
@@ -3944,6 +3944,26 @@ size     | source                         | map p50 us | map p99 us | unmap p50 
 256 MiB  | held by the mapping process    |      12.29 |      25.33 |        11.88 |        23.04
 install one held descriptor in one process (replacing the last): p50 18.92 us | p99 25.92 us
 ```
+
+# Device-descriptor mappings on a real NVIDIA driver (`device_mmio`, x86-64)
+
+A functional result, not a benchmark: two tests in `tests/device_mmio.rs` map real NVIDIA descriptors into a `PtracePlatform` stub. Both skip where a device node they need is absent (`/dev/nvidia-uvm`; `/dev/nvidiactl` or `/dev/nvidia0`) and fail on any other `open` error, so they pass without running on hosts with no NVIDIA driver (the shared development host and CI).
+
+- **Machine:** a KVM virtual machine with one NVIDIA GeForce RTX 5090 (32 GiB) passed through, 15 vCPUs, 47 GiB RAM, Ubuntu 22.04.5, Linux 6.8.0-59-generic, NVIDIA open kernel module 580.95.05. No NVIDIA userspace library is used: the tests issue the ioctls themselves.
+- **Commit and toolchain:** `c8b028b` (branch `gpu-device-mmap-followup`), from a fresh clone; `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `test` profile. After review the two tests changed only in their skip conditions, a drop guard for the warden's mapping and named constants (the same ioctls, values and assertions); the commit that changed them was run again the same way, with the same result.
+- **Command:** `cargo test -p rvisor-kernel-platform --test device_mmio -- --nocapture --test-threads=1`: exit 0, 7 passed, 0 failed, no test skipped. Then `cargo test -p rvisor-kernel-platform --test device_mmio nvidia -- --test-threads=1` five more times: 2 passed each time.
+
+What the two tests show:
+
+1. `device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address`. The warden opens `/dev/nvidia-uvm` twice and issues `UVM_INITIALIZE` on each, with flags `0` and with `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`. A 2 MiB `Platform::map` at address == offset == `0x3b00_0000_0000`:
+   - with the flags-`0` descriptor fails with `PlatformError::Backend(95)` (`EOPNOTSUPP`) and leaves no area in the stub;
+   - with the sharing descriptor succeeds; the stub's `/proc/<pid>/maps` shows one `rw-s` area of `/dev/nvidia-uvm` at that range with file offset == address; `UVM_VALIDATE_VA_RANGE` on the warden's descriptor returns `NV_OK`; guest loads read 0 on the first and last page, and a guest store reads back;
+   - after `Platform::unmap` the area is gone, a guest load faults, and `UVM_VALIDATE_VA_RANGE` returns `NV_ERR_INVALID_ADDRESS`.
+
+   Why loads and stores work with no UVM allocation ioctl: in the driver source (`nvidia-uvm/uvm.c`, `uvm_mmap`, read in the 580.178.04 source package of the same branch, not in 580.95.05's), an `mmap` of a UVM descriptor is itself the allocation. It creates a managed range in the descriptor's UVM address space, and CPU faults on it are served by the managed-range fault handler. The same function refuses an `mmap` that is not shared, readable and writable (`EINVAL`), refuses one from a process whose `mm` is not the one bound to the UVM address space (the `EOPNOTSUPP` above; in multi-process sharing mode none is bound, so any process may map), fails on a range that already exists (`EADDRINUSE`), and sets `VM_DONTCOPY`.
+2. `device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub`. On `/dev/nvidiactl` with raw ioctls: a root client; `/dev/nvidia0` opened and `NV_ESC_REGISTER_FD`; a device (`NV01_DEVICE_0`, instance 0) and a subdevice; a 2 MiB `NV01_MEMORY_SYSTEM` object; `NV_ESC_RM_MAP_MEMORY` onto a second `/dev/nvidiactl` descriptor. The warden maps that descriptor itself (offset 0), registers it with `register_device`, and `Platform::map`s it at `0x2000_0000` in the stub. A guest load reads what the warden wrote, the warden reads both guest stores (at offset 8 and in the last 8 bytes), and after `Platform::unmap` a guest load faults.
+
+What it does not show: one virtual machine, one driver version, the x86-64 `PtracePlatform` only (not arm64, not the `systrap` or KVM backends, not bare metal); system memory only through `RM_MAP_MEMORY` (no video memory, `NV01_MEMORY_LOCAL_USER` on `/dev/nvidia0`); no fork, no snapshot, no access past the end of a real device mapping, and no mapping made by a real CUDA program.
 
 ---
 
@@ -6685,6 +6705,89 @@ vcpus=4 same_space     : A=[1884, 1819, 1848] | B=[1698, 1643, 1600]
 vcpus=4 separate_spaces: A=[1696, 1650, 1667] | B=[1369, 1424, 1419]
 vcpus=8 same_space     : A=[3608, 3542, 3406] | B=[3494, 3150, 3405]
 vcpus=8 separate_spaces: A=[3216, 3175, 2991] | B=[2655, 2905, 2693]
+```
+
+</details>
+
+---
+
+# arm64 `SeccompTrapPlatform` Pipelined Slot-0 Spawn (`fork_cost`)
+
+Sub-phase profiling of `StubProcess::spawn` on arm64 (527.2 µs p50 in `rvisor-dev:arm64`) showed that three serialized `seccomp(SECCOMP_SET_MODE_FILTER)` calls took 43% of spawn time (`77.7 µs` Thread 1 `vcpu_bpf`, `76.9 µs` Thread 0 `mm_bpf`, `73.5 µs` slot 0 `noclone_fprog`), and eager slot-0 spawn (`148.5 µs`) sat serially behind `wait_for_mm_ack(0)` (`88.0 µs`) and `post_boot_install` (`8.9 µs`).
+
+`350527f6` (pipelined slot-0 spawn, `+59` net lines in `src/systrap/arm64.rs` against `main`: 109 insertions, 50 deletions) makes three minimal changes:
+1. **Bootstrap altstack `mprotect`:** child bootstrap marks slot 0's usable altstack `PROT_RW` (failing closed on error), eliminating the slot-0 `rpc_mprotect_locked` MM RPC.
+2. **Pipelined kick on `STATE_STUB_READY`:** `StubProcess::spawn` kicks slot 0 (`spawn_seq = 1`, `slot0_pending = true`) immediately upon Thread 1's `STATE_STUB_READY` — before `wait_for_mm_ack(0)`, `recv_fd(notif_fd)`, `CMD_FD_INSTALL`, and `notif_watcher.register` — and returns without waiting for slot 0. Because slot 0 is cloned with `CLONE_FILES`, Thread 0's `close(notif_fd)` closes `notif_fd` in the shared fd table before `wait_for_mm_ack(0)` completes.
+3. **Lazy adoption on first `bind_slot`:** the first `run()` adopts the pending slot 0 under `mm_lock` (`guest_may_have_run = false`, since no guest code has ever run). If the space is destroyed or the platform is dropped before any `run()`, `kill(stub_pid, SIGKILL)` kills the stub and slot 0 dies via `PR_SET_PDEATHSIG(SIGKILL)` or its immediate `getppid() != stub_pid` check.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM; loadavg `4.26 / 4.00` during Part 1). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden`) and `bench` profile (`fork_cost`), built in an isolated `CARGO_TARGET_DIR` inside one container invocation.
+- **Commits:** A = `DyingStubs` (`b7998c0a`) vs B = `DyingStubs + Pipelined Slot 0` (`350527f6`, identical except `src/systrap/arm64.rs`), strictly interleaved (`A1, B1, A2, B2, A3, B3`).
+- **Not measured here:** bare-metal arm64 Linux (Neoverse-V1), `runsc` comparator, x86-64.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A/B summary (`b7998c0a` vs `350527f6`, median (min–max))
+
+### Part 1: `SeccompTrapPlatform` (`spin_ns = 50 µs`, `n = 200`, `warmup = 10`, p50 µs)
+
+| Phase | `DyingStubs` (`b7998c0a`) | + Pipelined Slot 0 (`350527f6`) | Delta (medians) |
+|---|---:|---:|---:|
+| `new_address_space` | 539.0 (528.4–585.8) | **416.3** (400.7–417.5) | **-122.7 µs (-22.8%)** |
+| `map x32` | 70.3 (69.9–72.5) | **53.9** (53.8–55.0) | **-16.4 µs (-23.3%)** |
+| `new_vcpu` | 0.2 (0.2–0.2) | 0.2 (0.2–0.2) | 0.0 µs |
+| `first run (to trap)` | 20.8 (20.6–20.8) | **8.4** (7.9–11.1) | **-12.4 µs (-59.6%)** |
+| `second run` | 1.0 (1.0–1.0) | 1.0 (1.0–1.0) | 0.0 µs |
+| `unmap x32` | 32.5 (31.8–33.8) | 32.6 (32.2–32.9) | +0.1 µs |
+| `destroy_vcpu` | 0.2 (0.1–0.2) | 0.2 (0.2–0.2) | 0.0 µs |
+| `destroy_address_space` | 23.7 (22.1–25.8) | 24.4 (23.0–24.9) | +0.7 µs |
+| **`whole life cycle`** | **693.0** (679.1–749.8) | **548.2** (532.1–551.3) | **-144.8 µs (-20.9%)** |
+
+### Part 2: `rvisor-warden --platform=systrap` `fork_guest` (300 forks/run; wall & `wait4` `rusage` CPU minus 0-fork baseline, µs/fork)
+
+| Case & Metric | `DyingStubs` (`b7998c0a`) | + Pipelined Slot 0 (`350527f6`) | Delta (medians) |
+|---|---:|---:|---:|
+| `0 / 0` wall | 892.5 (890.5–902.0) | **758.2** (732.3–783.0) | **-134.3 µs (-15.0%)** |
+| `0 / 0` CPU | 1367.6 (1366.6–1384.9) | **1253.7** (1213.7–1279.8) | **-114.0 µs (-8.3%)** |
+| `64 / 4` wall | 942.9 (942.3–949.2) | **791.9** (789.3–814.7) | **-151.0 µs (-16.0%)** |
+| `64 / 4` CPU | 1468.2 (1466.6–1472.4) | **1333.1** (1316.4–1360.8) | **-135.1 µs (-9.2%)** |
+| `1024 / 16` wall | 1014.3 (1004.9–1070.6) | **866.3** (862.4–903.6) | **-148.0 µs (-14.6%)** |
+| `1024 / 16` CPU | 1607.1 (1595.9–1682.0) | **1474.7** (1469.0–1525.6) | **-132.5 µs (-8.2%)** |
+
+## Decision
+
+**Adopt pipelined slot-0 spawn:** strictly non-overlapping wins on every wall-time and CPU-time metric across all 3 interleaved rounds (`-20.9%` Part 1 lifecycle, `-14.6%` to `-16.0%` end-to-end `fork_guest` wall time, `-8.2%` to `-9.2%` CPU time), with `+59` net lines in `src/systrap/arm64.rs` and zero new threads. Open: measure alongside `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw 3-round interleaved A/B lines: <code>b7998c0a</code> vs <code>350527f6</code></summary>
+
+```text
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us, R1 / R2 / R3):
+  new_address_space:     A 585.8 / 539.0 / 528.4 | B 416.3 / 417.5 / 400.7
+  map x32:               A  72.5 /  69.9 /  70.3 | B  53.9 /  55.0 /  53.8
+  first run (to trap):   A  20.8 /  20.6 /  20.8 | B  11.1 /   7.9 /   8.4
+  unmap x32:             A  33.8 /  32.5 /  31.8 | B  32.9 /  32.6 /  32.2
+  destroy_address_space: A  25.8 /  23.7 /  22.1 | B  24.4 /  24.9 /  23.0
+  whole life cycle:      A 749.8 / 693.0 / 679.1 | B 551.3 / 548.2 / 532.1
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/fork | cpu us/fork):
+  dirty=0, touch=0:
+    R1: A  890.5 | 1367.6 (cpu0=5.7ms, cpuN=416.0ms [u=262.7, s=153.3]) -- B 758.2 | 1253.7 (cpu0=4.6ms, cpuN=380.7ms [u=239.0, s=141.7])
+    R2: A  892.5 | 1366.6 (cpu0=3.4ms, cpuN=413.4ms [u=276.2, s=137.2]) -- B 783.0 | 1279.8 (cpu0=3.9ms, cpuN=387.9ms [u=240.3, s=147.6])
+    R3: A  902.0 | 1384.9 (cpu0=3.3ms, cpuN=418.7ms [u=259.3, s=159.4]) -- B 732.3 | 1213.7 (cpu0=3.9ms, cpuN=368.0ms [u=228.2, s=139.9])
+  dirty=64, touch=4:
+    R1: A  942.9 | 1468.2 (cpu0=3.5ms, cpuN=444.0ms [u=288.9, s=155.1]) -- B 789.3 | 1316.4 (cpu0=3.6ms, cpuN=398.5ms [u=264.2, s=134.3])
+    R2: A  949.2 | 1472.4 (cpu0=3.5ms, cpuN=445.2ms [u=287.4, s=157.9]) -- B 814.7 | 1360.8 (cpu0=3.4ms, cpuN=411.6ms [u=245.1, s=166.5])
+    R3: A  942.3 | 1466.6 (cpu0=3.8ms, cpuN=443.8ms [u=275.8, s=168.1]) -- B 791.9 | 1333.1 (cpu0=3.2ms, cpuN=403.2ms [u=248.8, s=154.4])
+  dirty=1024, touch=16:
+    R1: A 1014.3 | 1607.1 (cpu0=4.5ms, cpuN=486.6ms [u=320.8, s=165.8]) -- B 862.4 | 1469.0 (cpu0=4.1ms, cpuN=444.8ms [u=281.0, s=163.8])
+    R2: A 1004.9 | 1595.9 (cpu0=4.5ms, cpuN=483.3ms [u=325.3, s=158.0]) -- B 866.3 | 1474.7 (cpu0=4.0ms, cpuN=446.4ms [u=293.6, s=152.8])
+    R3: A 1070.6 | 1682.0 (cpu0=4.5ms, cpuN=509.1ms [u=304.9, s=204.2]) -- B 903.6 | 1525.6 (cpu0=4.6ms, cpuN=462.3ms [u=291.8, s=170.5])
 ```
 
 </details>
