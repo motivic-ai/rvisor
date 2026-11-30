@@ -21,6 +21,7 @@ pub mod console;
 pub mod error;
 mod http;
 pub mod json;
+pub mod registry;
 mod rpc;
 pub mod types;
 
@@ -33,6 +34,7 @@ pub use console::{
 };
 pub use error::{Error, Result};
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
+pub use registry::RegistryClient;
 pub use rpc::is_rpc_url;
 pub use rvisor_protocol::{
     Attempt, CreateMode, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome,
