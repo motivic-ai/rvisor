@@ -109,7 +109,7 @@ pub use fs::{
     DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PINNED_ROOT,
     DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem,
     FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, FsUsage, InodeMeta,
-    LockfreeChildLookup, TableMemoryTracker,
+    LockfreeChildLookup, MagicLink, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
 pub use lock::{
@@ -131,7 +131,7 @@ pub use pipe::{
 };
 pub use procfs::{
     CurrentTgidFn, DEFAULT_PROC_VERSION, DEFAULT_PROCFS_MAX_CACHED_DENTRIES,
-    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits,
+    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits, ProcMemory,
     ProcMemorySnapshot, ProcMountsProvider, ProcProcessInfo, ProcProcessProvider,
     ProcProcessRegistry, ProcRlimit, ProcSystemStats, ProcTgidGuard, ProcVmaInfo,
     VfsMountsProvider, current_proc_tgid, enter_proc_tgid, with_proc_tgid,
