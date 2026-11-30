@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::hooks::{JobLifecycleHook, SnapshotCommittedHook, SpecValidatorHook};
-use crate::net::NetConfig;
+use crate::net::{EgressUplinkMode, NetConfig};
 
 /// Execution personalities bundled inside the single static `rvisor-worker` binary.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -92,8 +92,11 @@ impl Personality {
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    --cgroup-root <path>          Writable cgroup v2 directory for per-job limits and kill\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
-                   --net-tenant <u64>            Tenant of every sandbox on this worker (interim, default: 0)\n\
+                   --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
+                   --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
+                   --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
+                   --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -482,6 +485,26 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                         )
                     })?);
             }
+            "--egress-uplink" => {
+                let raw = next_val("--egress-uplink")?;
+                net_config.egress_uplink = EgressUplinkMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --egress-uplink value `{raw}` (expected none or host)")
+                })?;
+            }
+            "--egress-uplink-allow" => {
+                let raw = next_val("--egress-uplink-allow")?;
+                let cidr = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --egress-uplink-allow CIDR {e}"))?;
+                net_config.egress_uplink_allow.push(cidr);
+            }
+            "--egress-uplink-deny" => {
+                let raw = next_val("--egress-uplink-deny")?;
+                let cidr = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --egress-uplink-deny CIDR {e}"))?;
+                net_config.egress_uplink_deny.push(cidr);
+            }
             "--reclaim-notice-ms" => {
                 let raw = next_val("--reclaim-notice-ms")?;
                 reclaim_notice_ms = raw
@@ -563,7 +586,14 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let journal_dir =
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
     if !net && net_config != NetConfig::default() {
-        return Err("--net-tenant and --net-egress-block need --net".into());
+        return Err("--net-tenant, --net-egress-block, and --egress-uplink* need --net".into());
+    }
+    if net_config.egress_uplink != EgressUplinkMode::Host
+        && (!net_config.egress_uplink_allow.is_empty() || !net_config.egress_uplink_deny.is_empty())
+    {
+        return Err(
+            "--egress-uplink-allow and --egress-uplink-deny need --egress-uplink host".into(),
+        );
     }
 
     Ok(WorkerConfig {
@@ -814,6 +844,7 @@ mod tests {
                     ("203.0.113.7".parse().unwrap(), 1024, 64),
                     ("203.0.113.7".parse().unwrap(), 1088, 64),
                 ],
+                ..NetConfig::default()
             }))
         );
         assert!(parse(&["--net-tenant=7"]).is_err());
@@ -826,6 +857,93 @@ mod tests {
             assert!(
                 parse(&["--net", "--net-egress-block", bad]).is_err(),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_worker_egress_uplink_flags() {
+        let base = [
+            "--control-plane=127.0.0.1:7000",
+            "--listen=127.0.0.1:0",
+            "--blob-dir=/tmp/b",
+            "--journal-dir=/tmp/j",
+        ];
+        let parse = |extra: &[&str]| {
+            parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
+                CliAction::RunWorker(cfg) => cfg.net,
+                other => panic!("{other:?}"),
+            })
+        };
+
+        // `--egress-uplink host` with repeatable IPv4 + IPv6 allow/deny CIDRs.
+        assert_eq!(
+            parse(&[
+                "--net",
+                "--egress-uplink",
+                "host",
+                "--egress-uplink-allow=127.0.0.1/32",
+                "--egress-uplink-allow",
+                "fd00::/8",
+                "--egress-uplink-deny",
+                "10.0.0.0/8",
+                "--egress-uplink-deny=2001:db8::/32",
+            ]),
+            Ok(Some(NetConfig {
+                egress_uplink: EgressUplinkMode::Host,
+                egress_uplink_allow: vec![
+                    "127.0.0.1/32".parse().unwrap(),
+                    "fd00::/8".parse().unwrap(),
+                ],
+                egress_uplink_deny: vec![
+                    "10.0.0.0/8".parse().unwrap(),
+                    "2001:db8::/32".parse().unwrap(),
+                ],
+                ..NetConfig::default()
+            }))
+        );
+
+        // Explicit `none` matches default.
+        assert_eq!(
+            parse(&["--net", "--egress-uplink=none"]),
+            Ok(Some(NetConfig::default()))
+        );
+
+        // `--egress-uplink host` without `--net` must fail cleanly.
+        let err = parse(&["--egress-uplink", "host"]).unwrap_err();
+        assert!(err.contains("--net"), "{err}");
+
+        // `--egress-uplink-allow` / `--egress-uplink-deny` require both `--net` and `--egress-uplink host`.
+        assert!(parse(&["--egress-uplink-allow=127.0.0.1/32"]).is_err());
+        assert!(parse(&["--egress-uplink-deny=10.0.0.0/8"]).is_err());
+        let err = parse(&["--net", "--egress-uplink-allow=127.0.0.1/32"]).unwrap_err();
+        assert!(err.contains("--egress-uplink host"), "{err}");
+        let err = parse(&["--net", "--egress-uplink-deny=10.0.0.0/8"]).unwrap_err();
+        assert!(err.contains("--egress-uplink host"), "{err}");
+
+        // Invalid uplink mode and invalid CIDRs fail at CLI parse time.
+        let err = parse(&["--net", "--egress-uplink", "bogus"]).unwrap_err();
+        assert!(err.contains("--egress-uplink"), "{err}");
+        for bad_cidr in ["not-an-ip", "127.0.0.1/33", "::1/129", "10.0.0.1/abc"] {
+            assert!(
+                parse(&[
+                    "--net",
+                    "--egress-uplink=host",
+                    "--egress-uplink-allow",
+                    bad_cidr
+                ])
+                .is_err(),
+                "allow {bad_cidr}"
+            );
+            assert!(
+                parse(&[
+                    "--net",
+                    "--egress-uplink=host",
+                    "--egress-uplink-deny",
+                    bad_cidr
+                ])
+                .is_err(),
+                "deny {bad_cidr}"
             );
         }
     }
