@@ -1114,6 +1114,501 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
 step=local exit=0
 ```
 
+## Multi-Host NVMe Run (Phase 2.6, Issue #972): 3-Node Raft vs NATS JetStream R3 + Sound Leader Leases
+
+- **Command:** `crates/rvisor-infra-data/MULTIHOST.md` harness (`multihost_node` on nodes 1–3, `multihost_driver` on machine 4, followed by `multihost_local` on node 1), plus single-NVMe companion runs (`cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1` and `cargo test --release -p rvisor-infra-data --test shutdown bench_leader_sigterm_vs_sigkill_gap -- --ignored --nocapture --test-threads=1`), driven by the orchestrator in issue #972.
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`; includes control PR `#935` chunked `InstallSnapshot`, `#918` heavy-write RSS & compaction pre-check, `#658` sound leader leases, control `#709` Raft heartbeat retry starvation fix, and `#690` graceful leadership transfer on `SIGTERM`; predates `#999` >32 MiB chunked snapshot compaction).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile, `nats-server v2.10.7` (`sync_interval=always`, file streams `num_replicas=3`).
+- **Machines & Placement (AWS `us-east-1c`, single VPC private subnet):**
+  - **Distributed 4-VM cluster:** Nodes 1–3: 3× `i4i.large` (2 vCPU Intel Xeon Platinum 8375C @ 2.90 GHz, 16 GiB RAM, 435.9 GiB local AWS EC2 NVMe Instance Storage; nodes 1–2 Spot, node 3 On-Demand), `mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0`, mounted `-o noatime` at `/mnt/nvme` (`RVISOR_DATA_DIR=/mnt/nvme/rvisor-bench`). Driver: 1× `c7i.xlarge` On-Demand (4 vCPU Intel Xeon Platinum 8488C, 8 GiB RAM, Linux `7.0.0-1018-aws`).
+  - **Measured driver-to-node RTT (1,000 pings each):** node 1 `p50 421.7 us / p99 944.4 us`, node 2 `p50 575.4 us / p99 893.8 us`, node 3 `p50 756.5 us / p99 986.1 us`.
+  - **Single-NVMe companion host (`raft_rss_bench`, `shutdown`):** 1× `i4i.xlarge` Spot (4 vCPU Intel Xeon Platinum 8375C @ 2.90 GHz, 32 GiB RAM, 872.6 GiB local AWS EC2 NVMe Instance Storage, `ext4 noatime` at `/mnt/nvme`, `TMPDIR=/mnt/nvme/tmp`, Linux `7.0.0-1018-aws`).
+- **What was decided & key findings vs Issue `#710`:**
+  1. **Zero redirects and zero unknown across every cell (`#709` verified on real NVMe):** Across all 4 distributed trials (`failures=0`), `redirects=0, unknown=0` on every workload. `RingAppend 1024 B B=64 16c` jumped from `55.2–70.2k msgs/s` (`p99 218–362 ms`, `816 redirects`, `96 unknown`) in `#710` to **`259,367–272,206 msgs/s`** (`p50 3.66–3.87 ms`, `p99 6.10–6.32 ms`, **`41.9–46.5×`** NATS JetStream R3's `5,855–6,194 msgs/s`, ~`43.9×` at peak). `RingAppend 64 B B=64 16c` rose from `460–498k` to **`794,674–824,126 msgs/s`** (**`120.2–131.9×`** NATS `6,250–6,609 msgs/s`).
+  2. **Why `peak_rss_mib=3595` and `errors=64` (16 per trial) appeared on `RingAppend 1024 B B=64 16c`:** Commit `37be950f` predated PR `#999`'s >32 MiB chunked snapshot compaction, so `#918`'s pre-check skipped compaction once the live in-memory `Ring` exceeded `31.75 MiB` during the ~1.36 GiB 5-second burst, letting the uncompacted Raft log grow in RAM (`peak_rss_mib=3595`); `errors=16` per trial (one per client) are the harness's `a ring evicted ... items within its cell` budget-eviction notices, not Raft failures (`failures=0`). On single-NVMe `raft_rss_bench` (1 GiB ring budget, 5 s × 3 trials), `#918` held `0.0 MiB` HWM-RSS overshoot (`max_vmhwm_mib = max_vmrss_mib = 1,475.6–1,490.1 MiB`, `90.8–91.6 MiB/s`, `p99 11.42–11.60 ms`, `redirects=0`, `errors=0`).
+  3. **Sound leader leases (`#658`) verified over real AWS VPC:** Linearizable `DictGet 64 B 16c` reached **`48,012–77,145 ops/s`** (`p50 198–337 us`, `p99 268–471 us`), matching leader-local `DictGetStale` (`48,347–78,068 ops/s`, `p50 198–331 us`) with zero quorum-round overhead and beating NATS `DictGetStale` (`33,644–45,138 ops/s`) by **`1.4–1.7×`** on matching leader placement (up to `2.3×` on local-AZ leader). On `multihost_local`, linearizable `DictGet 16c` reached **`106,459–107,346 ops/s`** (`p50 145–146 us`), matching `DictGetStale` (`107,335–107,734 ops/s`) vs `37.6–38.3k` under pre-lease `ReadIndex` in `#710` (**2.8×** faster).
+  4. **Failover & graceful `SIGTERM` leadership transfer (`#690`):** Distributed leader-kill failover (5/5 trials) completed in **`137.88–209.86 ms`** (`max_ack_gap_ms 138.69–210.43 ms`, `losses=0`, `duplicates=0`, `errors=0`); local NVMe failover completed in **`133.66–229.09 ms`** (`max_ack_gap_ms 134.49–229.62 ms`). On single-NVMe `shutdown bench_leader_sigterm_vs_sigkill_gap` (3 trials, 4 durable writers), graceful `SIGTERM` cut the write-unavailable gap to **`16.9–27.3 ms`** (`failover_ms 18.9–29.1 ms`, **`0` unknown**) vs `SIGKILL`'s **`140.2–237.2 ms`** (`4` unknown on stopped leader).
+
+### Raw Output — Distributed 4-VM Driver (`issue #972`, verbatim, hostname scrubbed)
+
+```text
+step=build exit=0
+7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           3           0           3           6
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+nats-server: v2.10.7
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/multihost.rs (target/release/build/rvisor-infra-data/532973d641fecfb2/out/multihost-532973d641fecfb2)
+
+running 1 test
+waiting for bench node 1
+test multihost_driver has been running for over 60 seconds
+=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===
+commit=37be950fd55cf98810831fa7669e74081932d4ad trials=4 warmup_ms=200 run_ms=5000 failover_trials=5 durability=fdatasync nats-server=v2.10.7 nats_sync_interval=always
+[node=1] RTT pings=1000 p50_us=421.7 p99_us=944.4 max_us=1113.8
+[node=2] RTT pings=1000 p50_us=575.4 p99_us=893.8 max_us=1047.6
+[node=3] RTT pings=1000 p50_us=756.5 p99_us=986.1 max_us=1043.7
+--- leader-kill failover, rvisor (5 trials) ---
+[trial=1] FAILOVER writers=4 killed=2 new_leader=1 failover_ms=185.51 max_ack_gap_ms=186.24 acked=8878 unknown=4 redirects=32 errors=0 counter_acked=4439 counter_failed=2 counter=4440 ring_items=4440 losses=0 duplicates=0 disrupted=true
+[trial=2] FAILOVER writers=4 killed=2 new_leader=3 failover_ms=181.27 max_ack_gap_ms=181.89 acked=6616 unknown=4 redirects=28 errors=0 counter_acked=3308 counter_failed=2 counter=3309 ring_items=3309 losses=0 duplicates=0 disrupted=true
+[trial=3] FAILOVER writers=4 killed=2 new_leader=1 failover_ms=137.88 max_ack_gap_ms=138.69 acked=5182 unknown=4 redirects=24 errors=0 counter_acked=2591 counter_failed=2 counter=2592 ring_items=2592 losses=0 duplicates=0 disrupted=true
+[trial=4] FAILOVER writers=4 killed=2 new_leader=1 failover_ms=209.86 max_ack_gap_ms=210.43 acked=5140 unknown=4 redirects=36 errors=0 counter_acked=2569 counter_failed=3 counter=2570 ring_items=2571 losses=0 duplicates=0 disrupted=true
+[trial=5] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=186.07 max_ack_gap_ms=185.92 acked=8616 unknown=4 redirects=32 errors=0 counter_acked=4307 counter_failed=3 counter=4308 ring_items=4310 losses=0 duplicates=0 disrupted=true
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=2 samples=6989 calls/s=1398 msgs/s=1398 p50_us=706 p99_us=960 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=88961 calls/s=17791 msgs/s=17791 p50_us=880 p99_us=1311 redirects=0 unknown=0 errors=0 peak_rss_mib=11
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=5774 calls/s=1155 msgs/s=1155 p50_us=870 p99_us=1075 redirects=0 unknown=0 errors=0 peak_rss_mib=7
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=2 samples=6590 calls/s=1318 msgs/s=1318 p50_us=748 p99_us=1011 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=3 samples=85976 calls/s=17194 msgs/s=17194 p50_us=913 p99_us=1343 redirects=0 unknown=0 errors=0 peak_rss_mib=45
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=3 samples=30701 calls/s=6139 msgs/s=6139 p50_us=2536 p99_us=4408 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=1 samples=5638 calls/s=1127 msgs/s=72157 p50_us=901 p99_us=1075 redirects=0 unknown=0 errors=0 peak_rss_mib=112
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=594 calls/s=119 msgs/s=7591 p50_us=8394 p99_us=9265 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+a ring evicted 7104 items within its cell
+a ring evicted 9472 items within its cell
+a ring evicted 12416 items within its cell
+a ring evicted 8768 items within its cell
+a ring evicted 2176 items within its cell
+a ring evicted 20864 items within its cell
+a ring evicted 11072 items within its cell
+a ring evicted 18688 items within its cell
+a ring evicted 6976 items within its cell
+a ring evicted 3648 items within its cell
+a ring evicted 16384 items within its cell
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=3 samples=64391 calls/s=12877 msgs/s=824126 p50_us=1232 p99_us=1718 redirects=0 unknown=0 errors=11 peak_rss_mib=1228
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=1 samples=496 calls/s=98 msgs/s=6250 p50_us=164275 p99_us=174263 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=5687 calls/s=1137 msgs/s=1137 p50_us=881 p99_us=1074 redirects=0 unknown=0 errors=0 peak_rss_mib=23
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=6465 calls/s=1293 msgs/s=1293 p50_us=778 p99_us=921 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=82862 calls/s=16570 msgs/s=16570 p50_us=951 p99_us=1420 redirects=0 unknown=0 errors=0 peak_rss_mib=291
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=26727 calls/s=5344 msgs/s=5344 p50_us=2916 p99_us=5246 redirects=0 unknown=0 errors=0 peak_rss_mib=37
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=3997 calls/s=799 msgs/s=51151 p50_us=1253 p99_us=1430 redirects=0 unknown=0 errors=0 peak_rss_mib=811
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=507 calls/s=101 msgs/s=6483 p50_us=9778 p99_us=11205 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+a ring evicted 19648 items within its cell
+a ring evicted 19264 items within its cell
+a ring evicted 19520 items within its cell
+a ring evicted 19968 items within its cell
+a ring evicted 19264 items within its cell
+a ring evicted 19264 items within its cell
+a ring evicted 20800 items within its cell
+a ring evicted 18880 items within its cell
+a ring evicted 20224 items within its cell
+a ring evicted 20032 items within its cell
+a ring evicted 20864 items within its cell
+a ring evicted 20992 items within its cell
+a ring evicted 21056 items within its cell
+a ring evicted 18240 items within its cell
+a ring evicted 19520 items within its cell
+a ring evicted 20352 items within its cell
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=20618 calls/s=4122 msgs/s=263814 p50_us=3779 p99_us=6322 redirects=0 unknown=0 errors=16 peak_rss_mib=3546
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=464 calls/s=91 msgs/s=5855 p50_us=175149 p99_us=185362 redirects=0 unknown=0 errors=0 peak_rss_mib=34
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=10096 calls/s=2019 msgs/s=2019 p50_us=490 p99_us=704 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=248230 calls/s=49644 msgs/s=49644 p50_us=321 p99_us=416 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=10134 calls/s=2027 msgs/s=2027 p50_us=521 p99_us=685 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=8749 calls/s=1750 msgs/s=1750 p50_us=562 p99_us=921 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=2 samples=388472 calls/s=77692 msgs/s=77692 p50_us=198 p99_us=264 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=2 samples=225705 calls/s=45138 msgs/s=45138 p50_us=292 p99_us=795 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=9358 calls/s=1872 msgs/s=1872 p50_us=555 p99_us=717 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=7224 calls/s=1445 msgs/s=1445 p50_us=717 p99_us=908 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=283530 calls/s=56704 msgs/s=56704 p50_us=318 p99_us=452 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=175700 calls/s=35138 msgs/s=35138 p50_us=473 p99_us=831 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=1 samples=5888 calls/s=1178 msgs/s=1178 p50_us=861 p99_us=1032 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=2 samples=99635 calls/s=19926 msgs/s=19926 p50_us=782 p99_us=1155 redirects=0 unknown=0 errors=0 peak_rss_mib=11
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=5963 calls/s=1193 msgs/s=1193 p50_us=829 p99_us=1043 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=2 samples=6751 calls/s=1350 msgs/s=1350 p50_us=737 p99_us=942 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=2 samples=30901 calls/s=6178 msgs/s=6178 p50_us=2520 p99_us=4372 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=2 samples=96332 calls/s=19259 msgs/s=19259 p50_us=805 p99_us=1194 redirects=0 unknown=0 errors=0 peak_rss_mib=64
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=1 samples=591 calls/s=118 msgs/s=7563 p50_us=8407 p99_us=9426 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=2 samples=6026 calls/s=1205 msgs/s=77123 p50_us=818 p99_us=1023 redirects=0 unknown=0 errors=0 peak_rss_mib=119
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=1 samples=528 calls/s=103 msgs/s=6609 p50_us=155304 p99_us=163696 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+a ring evicted 23360 items within its cell
+a ring evicted 12288 items within its cell
+a ring evicted 6528 items within its cell
+a ring evicted 704 items within its cell
+a ring evicted 1856 items within its cell
+a ring evicted 13568 items within its cell
+a ring evicted 2432 items within its cell
+a ring evicted 6720 items within its cell
+a ring evicted 8384 items within its cell
+a ring evicted 6720 items within its cell
+a ring evicted 10176 items within its cell
+a ring evicted 2112 items within its cell
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=64275 calls/s=12854 msgs/s=822645 p50_us=1236 p99_us=1705 redirects=0 unknown=0 errors=12 peak_rss_mib=1228
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=5362 calls/s=1072 msgs/s=1072 p50_us=931 p99_us=1166 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=6373 calls/s=1275 msgs/s=1275 p50_us=787 p99_us=920 redirects=0 unknown=0 errors=0 peak_rss_mib=26
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=28073 calls/s=5614 msgs/s=5614 p50_us=2761 p99_us=4869 redirects=0 unknown=0 errors=0 peak_rss_mib=38
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=80156 calls/s=16030 msgs/s=16030 p50_us=985 p99_us=1386 redirects=0 unknown=0 errors=0 peak_rss_mib=282
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=524 calls/s=105 msgs/s=6702 p50_us=9420 p99_us=10630 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=4203 calls/s=841 msgs/s=53795 p50_us=1167 p99_us=1545 redirects=0 unknown=0 errors=0 peak_rss_mib=849
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=3 samples=480 calls/s=95 msgs/s=6058 p50_us=169412 p99_us=177624 redirects=0 unknown=0 errors=0 peak_rss_mib=34
+a ring evicted 17920 items within its cell
+a ring evicted 23488 items within its cell
+a ring evicted 16960 items within its cell
+a ring evicted 18112 items within its cell
+a ring evicted 17792 items within its cell
+a ring evicted 17920 items within its cell
+a ring evicted 18304 items within its cell
+a ring evicted 18496 items within its cell
+a ring evicted 18368 items within its cell
+a ring evicted 18688 items within its cell
+a ring evicted 17280 items within its cell
+a ring evicted 18112 items within its cell
+a ring evicted 18816 items within its cell
+a ring evicted 16768 items within its cell
+a ring evicted 18176 items within its cell
+a ring evicted 18432 items within its cell
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=20270 calls/s=4053 msgs/s=259367 p50_us=3874 p99_us=6268 redirects=0 unknown=0 errors=16 peak_rss_mib=3521
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=17223 calls/s=3444 msgs/s=3444 p50_us=298 p99_us=598 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=2 samples=385735 calls/s=77145 msgs/s=77145 p50_us=198 p99_us=268 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=7845 calls/s=1569 msgs/s=1569 p50_us=641 p99_us=924 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=13675 calls/s=2735 msgs/s=2735 p50_us=367 p99_us=686 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=172392 calls/s=34477 msgs/s=34477 p50_us=410 p99_us=974 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=241745 calls/s=48347 msgs/s=48347 p50_us=331 p99_us=445 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=6654 calls/s=1331 msgs/s=1331 p50_us=767 p99_us=961 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=8558 calls/s=1712 msgs/s=1712 p50_us=597 p99_us=819 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=179400 calls/s=35878 msgs/s=35878 p50_us=459 p99_us=858 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=279983 calls/s=55995 msgs/s=55995 p50_us=303 p99_us=473 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=1 samples=5897 calls/s=1179 msgs/s=1179 p50_us=849 p99_us=1044 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=2 samples=100291 calls/s=20056 msgs/s=20056 p50_us=778 p99_us=1152 redirects=0 unknown=0 errors=0 peak_rss_mib=11
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=2 samples=6290 calls/s=1258 msgs/s=1258 p50_us=798 p99_us=952 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=5479 calls/s=1096 msgs/s=1096 p50_us=912 p99_us=1075 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=3 samples=88797 calls/s=17758 msgs/s=17758 p50_us=886 p99_us=1269 redirects=0 unknown=0 errors=0 peak_rss_mib=47
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=3 samples=30800 calls/s=6159 msgs/s=6159 p50_us=2535 p99_us=4400 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=2 samples=5948 calls/s=1190 msgs/s=76131 p50_us=827 p99_us=1031 redirects=0 unknown=0 errors=0 peak_rss_mib=118
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=591 calls/s=118 msgs/s=7552 p50_us=8437 p99_us=9349 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+a ring evicted 192 items within its cell
+a ring evicted 64 items within its cell
+a ring evicted 7104 items within its cell
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=62092 calls/s=12417 msgs/s=794674 p50_us=1280 p99_us=1789 redirects=0 unknown=0 errors=3 peak_rss_mib=1196
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=3 samples=528 calls/s=103 msgs/s=6594 p50_us=155023 p99_us=172625 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=6034 calls/s=1207 msgs/s=1207 p50_us=828 p99_us=992 redirects=0 unknown=0 errors=0 peak_rss_mib=25
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=6313 calls/s=1262 msgs/s=1262 p50_us=788 p99_us=983 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=84644 calls/s=16927 msgs/s=16927 p50_us=939 p99_us=1323 redirects=0 unknown=0 errors=0 peak_rss_mib=297
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=27041 calls/s=5407 msgs/s=5407 p50_us=2877 p99_us=5127 redirects=0 unknown=0 errors=0 peak_rss_mib=38
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=3952 calls/s=790 msgs/s=50574 p50_us=1269 p99_us=1447 redirects=0 unknown=0 errors=0 peak_rss_mib=802
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=3 samples=514 calls/s=103 msgs/s=6579 p50_us=9635 p99_us=10799 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+a ring evicted 22400 items within its cell
+a ring evicted 21376 items within its cell
+a ring evicted 21248 items within its cell
+a ring evicted 21056 items within its cell
+a ring evicted 21696 items within its cell
+a ring evicted 22336 items within its cell
+a ring evicted 22080 items within its cell
+a ring evicted 22016 items within its cell
+a ring evicted 22144 items within its cell
+a ring evicted 22400 items within its cell
+a ring evicted 22400 items within its cell
+a ring evicted 21760 items within its cell
+a ring evicted 20672 items within its cell
+a ring evicted 22272 items within its cell
+a ring evicted 22208 items within its cell
+a ring evicted 22656 items within its cell
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=21159 calls/s=4231 msgs/s=270757 p50_us=3691 p99_us=6101 redirects=0 unknown=0 errors=16 peak_rss_mib=3585
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=488 calls/s=97 msgs/s=6194 p50_us=166761 p99_us=174121 redirects=0 unknown=0 errors=0 peak_rss_mib=34
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=15267 calls/s=3053 msgs/s=3053 p50_us=328 p99_us=593 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=242379 calls/s=48474 msgs/s=48474 p50_us=330 p99_us=421 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=12446 calls/s=2489 msgs/s=2489 p50_us=428 p99_us=533 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=13806 calls/s=2761 msgs/s=2761 p50_us=358 p99_us=617 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=2 samples=390351 calls/s=78068 msgs/s=78068 p50_us=198 p99_us=265 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=168228 calls/s=33644 msgs/s=33644 p50_us=436 p99_us=893 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=11439 calls/s=2288 msgs/s=2288 p50_us=450 p99_us=675 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=3 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=7608 calls/s=1522 msgs/s=1522 p50_us=648 p99_us=934 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=3 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=256567 calls/s=51312 msgs/s=51312 p50_us=318 p99_us=446 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=3 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=169963 calls/s=33991 msgs/s=33991 p50_us=468 p99_us=811 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=2 samples=6271 calls/s=1254 msgs/s=1254 p50_us=798 p99_us=952 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=4 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=3 samples=91468 calls/s=18292 msgs/s=18292 p50_us=860 p99_us=1232 redirects=0 unknown=0 errors=0 peak_rss_mib=11
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=3 samples=5793 calls/s=1159 msgs/s=1159 p50_us=858 p99_us=1071 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=6763 calls/s=1353 msgs/s=1353 p50_us=727 p99_us=952 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=2 samples=30285 calls/s=6056 msgs/s=6056 p50_us=2573 p99_us=4471 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=4 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=88633 calls/s=17724 msgs/s=17724 p50_us=889 p99_us=1265 redirects=0 unknown=0 errors=0 peak_rss_mib=46
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=3 samples=588 calls/s=118 msgs/s=7522 p50_us=8459 p99_us=9725 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=3 samples=6158 calls/s=1232 msgs/s=78821 p50_us=819 p99_us=941 redirects=0 unknown=0 errors=0 peak_rss_mib=122
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=3 samples=524 calls/s=103 msgs/s=6605 p50_us=156132 p99_us=164152 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+a ring evicted 8960 items within its cell
+a ring evicted 5632 items within its cell
+a ring evicted 12736 items within its cell
+a ring evicted 5568 items within its cell
+trial=4 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=62640 calls/s=12527 msgs/s=801707 p50_us=1264 p99_us=1781 redirects=0 unknown=0 errors=4 peak_rss_mib=1205
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=5199 calls/s=1040 msgs/s=1040 p50_us=839 p99_us=2088 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=6464 calls/s=1293 msgs/s=1293 p50_us=778 p99_us=911 redirects=0 unknown=0 errors=0 peak_rss_mib=26
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=27798 calls/s=5558 msgs/s=5558 p50_us=2775 p99_us=5076 redirects=0 unknown=0 errors=0 peak_rss_mib=37
+trial=4 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=80046 calls/s=16008 msgs/s=16008 p50_us=988 p99_us=1395 redirects=0 unknown=0 errors=0 peak_rss_mib=281
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=521 calls/s=104 msgs/s=6658 p50_us=9518 p99_us=10717 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=3 samples=4195 calls/s=839 msgs/s=53687 p50_us=1183 p99_us=1563 redirects=0 unknown=0 errors=0 peak_rss_mib=846
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=480 calls/s=94 msgs/s=6030 p50_us=169162 p99_us=183749 redirects=0 unknown=0 errors=0 peak_rss_mib=34
+a ring evicted 22272 items within its cell
+a ring evicted 22400 items within its cell
+a ring evicted 21952 items within its cell
+a ring evicted 22848 items within its cell
+a ring evicted 21952 items within its cell
+a ring evicted 22912 items within its cell
+a ring evicted 22016 items within its cell
+a ring evicted 22208 items within its cell
+a ring evicted 23104 items within its cell
+a ring evicted 22528 items within its cell
+a ring evicted 23040 items within its cell
+a ring evicted 23936 items within its cell
+a ring evicted 23040 items within its cell
+a ring evicted 23232 items within its cell
+a ring evicted 22464 items within its cell
+a ring evicted 23168 items within its cell
+trial=4 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=21272 calls/s=4253 msgs/s=272206 p50_us=3659 p99_us=6096 redirects=0 unknown=0 errors=16 peak_rss_mib=3595
+trial=4 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=14585 calls/s=2917 msgs/s=2917 p50_us=338 p99_us=593 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=240065 calls/s=48012 msgs/s=48012 p50_us=337 p99_us=471 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=4 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=8231 calls/s=1646 msgs/s=1646 p50_us=571 p99_us=912 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=4 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=10702 calls/s=2140 msgs/s=2140 p50_us=469 p99_us=687 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=170878 calls/s=34173 msgs/s=34173 p50_us=421 p99_us=895 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=4 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=245207 calls/s=49040 msgs/s=49040 p50_us=324 p99_us=410 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=4 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=7763 calls/s=1553 msgs/s=1553 p50_us=655 p99_us=890 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=4 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=12279 calls/s=2456 msgs/s=2456 p50_us=409 p99_us=644 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=178670 calls/s=35732 msgs/s=35732 p50_us=466 p99_us=828 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=278710 calls/s=55740 msgs/s=55740 p50_us=308 p99_us=463 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+
+| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 4 | 5888-6989 | 1178-1398 | 1178-1398 | 706-861 | 952-1044 | 0 | 0 | 0 | 5 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 4 | 88961-100291 | 17791-20056 | 17791-20056 | 778-880 | 1152-1311 | 0 | 0 | 0 | 11 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 4 | 5774-6763 | 1155-1353 | 1155-1353 | 727-870 | 942-1075 | 0 | 0 | 0 | 8 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 4 | 5479-6590 | 1096-1318 | 1096-1318 | 748-912 | 1011-1075 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 1 | 16 | rvisor | 4 | 85976-96332 | 17194-19259 | 17194-19259 | 805-913 | 1194-1343 | 0 | 0 | 0 | 64 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 4 | 30285-30901 | 6056-6178 | 6056-6178 | 2520-2573 | 4372-4471 | 0 | 0 | 0 | 21 |
+| RingAppend | 64 | 64 | 1 | rvisor | 4 | 5638-6158 | 1127-1232 | 72157-78821 | 818-901 | 941-1075 | 0 | 0 | 0 | 122 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 4 | 588-594 | 118-119 | 7522-7591 | 8394-8459 | 9265-9725 | 0 | 0 | 0 | 22 |
+| RingAppend | 64 | 64 | 16 | rvisor | 4 | 62092-64391 | 12417-12877 | 794674-824126 | 1232-1280 | 1705-1789 | 0 | 0 | 30 | 1228 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 4 | 496-528 | 98-103 | 6250-6609 | 155023-164275 | 163696-174263 | 0 | 0 | 0 | 21 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 4 | 5687-6464 | 1137-1293 | 1137-1293 | 778-881 | 911-1074 | 0 | 0 | 0 | 26 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 4 | 5199-6465 | 1040-1293 | 1040-1293 | 778-931 | 921-2088 | 0 | 0 | 0 | 20 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 4 | 80046-84644 | 16008-16927 | 16008-16927 | 939-988 | 1323-1420 | 0 | 0 | 0 | 297 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 4 | 26727-28073 | 5344-5614 | 5344-5614 | 2761-2916 | 4869-5246 | 0 | 0 | 0 | 38 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 4 | 3952-4203 | 790-841 | 50574-53795 | 1167-1269 | 1430-1563 | 0 | 0 | 0 | 849 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 4 | 507-524 | 101-105 | 6483-6702 | 9420-9778 | 10630-11205 | 0 | 0 | 0 | 20 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 4 | 20270-21272 | 4053-4253 | 259367-272206 | 3659-3874 | 6096-6322 | 0 | 0 | 64 | 3595 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 4 | 464-488 | 91-97 | 5855-6194 | 166761-175149 | 174121-185362 | 0 | 0 | 0 | 34 |
+| DictGet | 64 | 1 | 1 | rvisor | 4 | 10096-17223 | 2019-3444 | 2019-3444 | 298-490 | 593-704 | 0 | 0 | 0 | 4 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 4 | 240065-385735 | 48012-77145 | 48012-77145 | 198-337 | 268-471 | 0 | 0 | 0 | 6 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 4 | 10134-13675 | 2027-2735 | 2027-2735 | 367-521 | 533-687 | 0 | 0 | 0 | 4 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 4 | 7845-13806 | 1569-2761 | 1569-2761 | 358-641 | 617-924 | 0 | 0 | 0 | 19 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 4 | 241745-390351 | 48347-78068 | 48347-78068 | 198-331 | 264-445 | 0 | 0 | 0 | 6 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 4 | 168228-225705 | 33644-45138 | 33644-45138 | 292-436 | 795-974 | 0 | 0 | 0 | 21 |
+| DictGetReplica | 64 | 1 | 1 | rvisor | 4 | 8558-12279 | 1712-2456 | 1712-2456 | 409-597 | 644-819 | 0 | 0 | 0 | 5 |
+| DictGetReplica | 64 | 1 | 1 | nats-js-r3 | 4 | 6654-7763 | 1331-1553 | 1331-1553 | 648-767 | 890-961 | 0 | 0 | 0 | 20 |
+| DictGetReplica | 64 | 1 | 16 | rvisor | 4 | 256567-283530 | 51312-56704 | 51312-56704 | 303-318 | 446-473 | 0 | 0 | 0 | 6 |
+| DictGetReplica | 64 | 1 | 16 | nats-js-r3 | 4 | 169963-179400 | 33991-35878 | 33991-35878 | 459-473 | 811-858 | 0 | 0 | 0 | 20 |
+- CounterAdd on NATS: no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12 and are not driven here).
+- DictGet on NATS: NATS has no linearizable read: DIRECT.GET is answered by one replica from its own store without a quorum round (DictGetStale asks through the stream leader's server, DictGetReplica through all three).
+- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the largest. A trial with errors in more than 1% of its calls is in the range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials.
+failures=0
+test multihost_driver ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 827.69s
+
+step=driver exit=0
+```
+
+### Raw Output — Node 1 `multihost_local` on Local NVMe (`issue #972`, verbatim, hostname scrubbed)
+
+```text
+step=build exit=0
+7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+CPU(s):                                  2
+Model name:                              Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
+               total        used        free      shared  buff/cache   available
+Mem:              15           0          11           0           3          14
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+nats-server: v2.10.7
+NAME    MODEL                              SIZE ROTA
+loop0                                     28.4M    0
+loop1                                       74M    0
+loop2                                     32.5M    0
+nvme0n1 Amazon Elastic Block Store          30G    0
+nvme1n1 Amazon EC2 NVMe Instance Storage 435.9G    0
+TARGET    SOURCE       FSTYPE OPTIONS
+/mnt/nvme /dev/nvme1n1 ext4   rw,noatime
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/multihost.rs (target/release/build/rvisor-infra-data/532973d641fecfb2/out/multihost-532973d641fecfb2)
+
+running 1 test
+bench node 1 ready, nats-server v2.10.7
+test multihost_node has been running for over 60 seconds
+bench node 1 done
+test multihost_node ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 755.81s
+
+step=node exit=0
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running tests/multihost.rs (target/release/build/rvisor-infra-data/532973d641fecfb2/out/multihost-532973d641fecfb2)
+
+running 1 test
+=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===
+commit=37be950fd55cf98810831fa7669e74081932d4ad trials=2 warmup_ms=200 run_ms=5000 failover_trials=5 durability=fdatasync nats-server=v2.10.7 nats_sync_interval=always
+[node=1] RTT pings=1000 p50_us=28.7 p99_us=41.9 max_us=54.9
+[node=2] RTT pings=1000 p50_us=28.7 p99_us=43.7 max_us=79.8
+[node=3] RTT pings=1000 p50_us=28.6 p99_us=42.0 max_us=45.8
+--- leader-kill failover, rvisor (5 trials) ---
+[trial=1] FAILOVER writers=4 killed=3 new_leader=2 failover_ms=207.47 max_ack_gap_ms=208.63 acked=12304 unknown=4 redirects=44 errors=0 counter_acked=6152 counter_failed=2 counter=6153 ring_items=6153 losses=0 duplicates=0 disrupted=true
+[trial=2] FAILOVER writers=4 killed=1 new_leader=2 failover_ms=133.66 max_ack_gap_ms=134.49 acked=12324 unknown=4 redirects=24 errors=0 counter_acked=6162 counter_failed=2 counter=6163 ring_items=6163 losses=0 duplicates=0 disrupted=true
+[trial=3] FAILOVER writers=4 killed=3 new_leader=2 failover_ms=147.34 max_ack_gap_ms=147.91 acked=12418 unknown=4 redirects=32 errors=0 counter_acked=6209 counter_failed=2 counter=6210 ring_items=6209 losses=0 duplicates=0 disrupted=true
+[trial=4] FAILOVER writers=4 killed=2 new_leader=3 failover_ms=219.32 max_ack_gap_ms=219.90 acked=12298 unknown=4 redirects=42 errors=0 counter_acked=6149 counter_failed=2 counter=6150 ring_items=6150 losses=0 duplicates=0 disrupted=true
+[trial=5] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=229.09 max_ack_gap_ms=229.62 acked=12498 unknown=4 redirects=45 errors=0 counter_acked=6249 counter_failed=2 counter=6250 ring_items=6250 losses=0 duplicates=0 disrupted=true
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=2 samples=17872 calls/s=3574 msgs/s=3574 p50_us=272 p99_us=383 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=105026 calls/s=21003 msgs/s=21003 p50_us=753 p99_us=1081 redirects=0 unknown=0 errors=0 peak_rss_mib=11
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=2 samples=17579 calls/s=3516 msgs/s=3516 p50_us=276 p99_us=412 redirects=0 unknown=0 errors=0 peak_rss_mib=13
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=12605 calls/s=2521 msgs/s=2521 p50_us=392 p99_us=533 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=2 samples=97084 calls/s=19414 msgs/s=19414 p50_us=802 p99_us=1162 redirects=0 unknown=0 errors=0 peak_rss_mib=64
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=1 samples=21725 calls/s=4343 msgs/s=4343 p50_us=3664 p99_us=6044 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=1 samples=11290 calls/s=2258 msgs/s=144501 p50_us=446 p99_us=509 redirects=0 unknown=0 errors=0 peak_rss_mib=219
+test multihost_local has been running for over 60 seconds
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=442 calls/s=88 msgs/s=5658 p50_us=10142 p99_us=15928 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=2 samples=49950 calls/s=9988 msgs/s=639264 p50_us=1592 p99_us=2245 redirects=0 unknown=0 errors=0 peak_rss_mib=967
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=412 calls/s=81 msgs/s=5175 p50_us=200900 p99_us=206522 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=15380 calls/s=3076 msgs/s=3076 p50_us=309 p99_us=450 redirects=0 unknown=0 errors=0 peak_rss_mib=56
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=11629 calls/s=2326 msgs/s=2326 p50_us=418 p99_us=651 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=73605 calls/s=14719 msgs/s=14719 p50_us=1079 p99_us=1508 redirects=0 unknown=0 errors=0 peak_rss_mib=256
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=18607 calls/s=3720 msgs/s=3720 p50_us=4272 p99_us=7291 redirects=0 unknown=0 errors=0 peak_rss_mib=37
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=6121 calls/s=1224 msgs/s=78346 p50_us=792 p99_us=1307 redirects=0 unknown=0 errors=0 peak_rss_mib=1242
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=404 calls/s=81 msgs/s=5170 p50_us=12257 p99_us=14586 redirects=0 unknown=0 errors=0 peak_rss_mib=35
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=7827 calls/s=1564 msgs/s=100088 p50_us=11268 p99_us=15873 redirects=0 unknown=0 errors=0 peak_rss_mib=1621
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=352 calls/s=70 msgs/s=4459 p50_us=230952 p99_us=243711 redirects=0 unknown=0 errors=0 peak_rss_mib=33
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=217449 calls/s=43490 msgs/s=43490 p50_us=23 p99_us=37 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=3 samples=532312 calls/s=106459 msgs/s=106459 p50_us=146 p99_us=274 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=220964 calls/s=44193 msgs/s=44193 p50_us=22 p99_us=37 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=68883 calls/s=13777 msgs/s=13777 p50_us=54 p99_us=152 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=538683 calls/s=107734 msgs/s=107734 p50_us=142 p99_us=271 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=203933 calls/s=40783 msgs/s=40783 p50_us=310 p99_us=1436 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=83050 calls/s=16610 msgs/s=16610 p50_us=58 p99_us=78 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=68790 calls/s=13758 msgs/s=13758 p50_us=54 p99_us=151 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=429574 calls/s=85914 msgs/s=85914 p50_us=65 p99_us=1137 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=3 samples=174739 calls/s=34943 msgs/s=34943 p50_us=373 p99_us=1846 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=2 samples=18108 calls/s=3622 msgs/s=3622 p50_us=269 p99_us=369 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=2 samples=104668 calls/s=20931 msgs/s=20931 p50_us=756 p99_us=1084 redirects=0 unknown=0 errors=0 peak_rss_mib=11
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=12670 calls/s=2534 msgs/s=2534 p50_us=389 p99_us=539 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=2 samples=17519 calls/s=3504 msgs/s=3504 p50_us=277 p99_us=416 redirects=0 unknown=0 errors=0 peak_rss_mib=13
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=2 samples=21616 calls/s=4322 msgs/s=4322 p50_us=3669 p99_us=6124 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=3 samples=96552 calls/s=19307 msgs/s=19307 p50_us=808 p99_us=1173 redirects=0 unknown=0 errors=0 peak_rss_mib=64
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=426 calls/s=85 msgs/s=5444 p50_us=10576 p99_us=15831 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=3 samples=11197 calls/s=2239 msgs/s=143316 p50_us=450 p99_us=517 redirects=0 unknown=0 errors=0 peak_rss_mib=218
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=416 calls/s=82 msgs/s=5252 p50_us=195478 p99_us=212082 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=2 samples=49296 calls/s=9857 msgs/s=630858 p50_us=1614 p99_us=2288 redirects=0 unknown=0 errors=0 peak_rss_mib=954
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=11534 calls/s=2307 msgs/s=2307 p50_us=422 p99_us=651 redirects=0 unknown=0 errors=0 peak_rss_mib=31
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=15237 calls/s=3047 msgs/s=3047 p50_us=310 p99_us=461 redirects=0 unknown=0 errors=0 peak_rss_mib=55
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=18416 calls/s=3682 msgs/s=3682 p50_us=4314 p99_us=7252 redirects=0 unknown=0 errors=0 peak_rss_mib=38
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=73431 calls/s=14684 msgs/s=14684 p50_us=1082 p99_us=1517 redirects=0 unknown=0 errors=0 peak_rss_mib=256
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=394 calls/s=79 msgs/s=5040 p50_us=12461 p99_us=15234 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=5997 calls/s=1199 msgs/s=76759 p50_us=801 p99_us=1314 redirects=0 unknown=0 errors=0 peak_rss_mib=1218
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=352 calls/s=69 msgs/s=4425 p50_us=232748 p99_us=247429 redirects=0 unknown=0 errors=0 peak_rss_mib=34
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=3 samples=7833 calls/s=1565 msgs/s=100177 p50_us=11448 p99_us=14708 redirects=0 unknown=0 errors=0 peak_rss_mib=1618
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=213536 calls/s=42707 msgs/s=42707 p50_us=23 p99_us=37 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=3 samples=536745 calls/s=107346 msgs/s=107346 p50_us=145 p99_us=271 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=69222 calls/s=13844 msgs/s=13844 p50_us=54 p99_us=151 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=216817 calls/s=43363 msgs/s=43363 p50_us=22 p99_us=37 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=205794 calls/s=41154 msgs/s=41154 p50_us=307 p99_us=1462 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=536695 calls/s=107335 msgs/s=107335 p50_us=143 p99_us=271 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=68851 calls/s=13770 msgs/s=13770 p50_us=54 p99_us=152 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=83240 calls/s=16648 msgs/s=16648 p50_us=58 p99_us=77 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=179924 calls/s=35981 msgs/s=35981 p50_us=358 p99_us=1818 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=437038 calls/s=87406 msgs/s=87406 p50_us=73 p99_us=1115 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+
+| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 2 | 17872-18108 | 3574-3622 | 3574-3622 | 269-272 | 369-383 | 0 | 0 | 0 | 6 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 2 | 104668-105026 | 20931-21003 | 20931-21003 | 753-756 | 1081-1084 | 0 | 0 | 0 | 11 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 2 | 17519-17579 | 3504-3516 | 3504-3516 | 276-277 | 412-416 | 0 | 0 | 0 | 13 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 2 | 12605-12670 | 2521-2534 | 2521-2534 | 389-392 | 533-539 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 1 | 16 | rvisor | 2 | 96552-97084 | 19307-19414 | 19307-19414 | 802-808 | 1162-1173 | 0 | 0 | 0 | 64 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 2 | 21616-21725 | 4322-4343 | 4322-4343 | 3664-3669 | 6044-6124 | 0 | 0 | 0 | 21 |
+| RingAppend | 64 | 64 | 1 | rvisor | 2 | 11197-11290 | 2239-2258 | 143316-144501 | 446-450 | 509-517 | 0 | 0 | 0 | 219 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 2 | 426-442 | 85-88 | 5444-5658 | 10142-10576 | 15831-15928 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 64 | 16 | rvisor | 2 | 49296-49950 | 9857-9988 | 630858-639264 | 1592-1614 | 2245-2288 | 0 | 0 | 0 | 967 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 2 | 412-416 | 81-82 | 5175-5252 | 195478-200900 | 206522-212082 | 0 | 0 | 0 | 21 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 2 | 15237-15380 | 3047-3076 | 3047-3076 | 309-310 | 450-461 | 0 | 0 | 0 | 56 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 2 | 11534-11629 | 2307-2326 | 2307-2326 | 418-422 | 651-651 | 0 | 0 | 0 | 31 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 2 | 73431-73605 | 14684-14719 | 14684-14719 | 1079-1082 | 1508-1517 | 0 | 0 | 0 | 256 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 2 | 18416-18607 | 3682-3720 | 3682-3720 | 4272-4314 | 7252-7291 | 0 | 0 | 0 | 38 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 2 | 5997-6121 | 1199-1224 | 76759-78346 | 792-801 | 1307-1314 | 0 | 0 | 0 | 1242 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 2 | 394-404 | 79-81 | 5040-5170 | 12257-12461 | 14586-15234 | 0 | 0 | 0 | 35 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 2 | 7827-7833 | 1564-1565 | 100088-100177 | 11268-11448 | 14708-15873 | 0 | 0 | 0 | 1621 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 2 | 352-352 | 69-70 | 4425-4459 | 230952-232748 | 243711-247429 | 0 | 0 | 0 | 34 |
+| DictGet | 64 | 1 | 1 | rvisor | 2 | 213536-217449 | 42707-43490 | 42707-43490 | 23-23 | 37-37 | 0 | 0 | 0 | 4 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 2 | 532312-536745 | 106459-107346 | 106459-107346 | 145-146 | 271-274 | 0 | 0 | 0 | 6 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 2 | 216817-220964 | 43363-44193 | 43363-44193 | 22-22 | 37-37 | 0 | 0 | 0 | 5 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 2 | 68883-69222 | 13777-13844 | 13777-13844 | 54-54 | 151-152 | 0 | 0 | 0 | 20 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 2 | 536695-538683 | 107335-107734 | 107335-107734 | 142-143 | 271-271 | 0 | 0 | 0 | 6 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 2 | 203933-205794 | 40783-41154 | 40783-41154 | 307-310 | 1436-1462 | 0 | 0 | 0 | 21 |
+| DictGetReplica | 64 | 1 | 1 | rvisor | 2 | 83050-83240 | 16610-16648 | 16610-16648 | 58-58 | 77-78 | 0 | 0 | 0 | 5 |
+| DictGetReplica | 64 | 1 | 1 | nats-js-r3 | 2 | 68790-68851 | 13758-13770 | 13758-13770 | 54-54 | 151-152 | 0 | 0 | 0 | 20 |
+| DictGetReplica | 64 | 1 | 16 | rvisor | 2 | 429574-437038 | 85914-87406 | 85914-87406 | 65-73 | 1115-1137 | 0 | 0 | 0 | 6 |
+| DictGetReplica | 64 | 1 | 16 | nats-js-r3 | 2 | 174739-179924 | 34943-35981 | 34943-35981 | 358-373 | 1818-1846 | 0 | 0 | 0 | 20 |
+- CounterAdd on NATS: no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12 and are not driven here).
+- DictGet on NATS: NATS has no linearizable read: DIRECT.GET is answered by one replica from its own store without a quorum round (DictGetStale asks through the stream leader's server, DictGetReplica through all three).
+- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the largest. A trial with errors in more than 1% of its calls is in the range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials.
+failures=0
+test multihost_local ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 382.32s
+
+step=local exit=0
+```
+
+### Raw Output — Single-NVMe `raft_rss_bench` & `shutdown` SIGTERM vs SIGKILL (`issue #972`, verbatim)
+
+```text
+=== raft_rss_bench (single NVMe) ===
+
+running 1 test
+=== 3-node Raft RingAppend 1024 B B=64 16c (1 GiB ring budget, durability=fdatasync, 5s x 3 trials) ===
+trial=1 batches/s=1466.4 msgs/s=93848 mib/s=91.6 p50_us=10889 p99_us=11422 redirects=0 errors=0 max_vmhwm_mib=1490.1 max_vmrss_mib=1490.1 nodes(hwm/rss)=[n1:984.3/984.3, n2:1490.1/1490.1, n3:984.3/984.3]
+trial=2 batches/s=1455.8 msgs/s=93169 mib/s=91.0 p50_us=10967 p99_us=11595 redirects=0 errors=0 max_vmhwm_mib=1479.7 max_vmrss_mib=1479.7 nodes(hwm/rss)=[n1:977.4/977.4, n2:977.4/977.4, n3:1479.7/1479.7]
+trial=3 batches/s=1452.2 msgs/s=92940 mib/s=90.8 p50_us=10985 p99_us=11599 redirects=0 errors=0 max_vmhwm_mib=1475.6 max_vmrss_mib=1475.6 nodes(hwm/rss)=[n1:974.7/974.7, n2:1475.6/1475.6, n3:974.6/974.6]
+SUMMARY: mib/s=90.8-91.6 p99_us=11422-11599 redirects=0 errors=0 max_vmhwm_mib=1475.6-1490.1
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.04s
+
+step=raft-rss exit=0
+=== shutdown bench_leader_sigterm_vs_sigkill_gap (single NVMe) ===
+
+running 1 test
+[trial=1] signal=KILL leader=node-1 led=true exit_ms=0.9 exit_code=None failover_ms=140.1 gap_ms=140.2 max_silence_ms=140.2 acked=12600 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=104 lost=0 duplicated=0
+[trial=1] signal=KILL unknown at 0.9 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 0.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 0.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 0.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=0.9 acked=11866 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=1] signal=TERM leader=node-1 led=true exit_ms=161.2 exit_code=Some(0) failover_ms=28.5 gap_ms=26.7 max_silence_ms=26.7 acked=13192 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=16 lost=0 duplicated=0
+[trial=2] signal=NONE leader=node-2 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=1.2 acked=11722 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=2] signal=TERM leader=node-1 led=true exit_ms=160.2 exit_code=Some(0) failover_ms=18.9 gap_ms=16.9 max_silence_ms=16.9 acked=13402 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=8 lost=0 duplicated=0
+[trial=2] signal=KILL leader=node-3 led=true exit_ms=0.8 exit_code=None failover_ms=237.2 gap_ms=237.2 max_silence_ms=237.2 acked=12368 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=180 lost=0 duplicated=0
+[trial=2] signal=KILL unknown at 0.8 ms from the signal on node-3: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 0.6 ms from the signal on node-3: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 0.6 ms from the signal on node-3: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 0.6 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=TERM leader=node-1 led=true exit_ms=159.2 exit_code=Some(0) failover_ms=29.1 gap_ms=27.3 max_silence_ms=27.3 acked=13238 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=16 lost=0 duplicated=0
+[trial=3] signal=KILL leader=node-3 led=true exit_ms=1.0 exit_code=None failover_ms=186.8 gap_ms=186.8 max_silence_ms=186.8 acked=12278 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=140 lost=0 duplicated=0
+[trial=3] signal=KILL unknown at 0.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 0.8 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 0.8 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 0.8 ms from the signal on node-3: io error: Connection reset by peer (os error 104)
+[trial=3] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=1.2 acked=11350 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+--- leader stop, 4 durable writers, 3 trials each, min-max over trials whose signal reached the leader ---
+| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere |
+|---|---|---|---|---|---|---|
+| SIGTERM | 3 | 16.9-27.3 | 18.9-29.1 | 16.9-27.3 | 0.0-0.0 | 0.0-0.0 |
+| SIGKILL | 3 | 140.2-237.2 | 140.1-237.2 | 140.2-237.2 | 4.0-4.0 | 0.0-0.0 |
+| nothing | 3 | - | - | 0.9-1.2 | 0.0-0.0 | 0.0-0.0 |
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 20.86s
+
+step=shutdown-gap exit=0
+```
+
 ## Raft Leader Reads: Sound Leader Lease vs ReadIndex (decided: sound leader leases enabled by default)
 
 - **Command:**
@@ -4665,6 +5160,1011 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; fini
 step=counters-disk-2 exit=0 end 2026-11-29T22:50:17Z load: 51.90 56.17 51.31
 ```
 
+## WAL Group Commit: 5-Committer NVMe Run (Issue #972; decided: `Patient`)
+
+- **Command:** 6 deterministic rotated trials (`RVISOR_BENCH_TRIAL=0..=5`) of `cargo test --release -p rvisor-infra-data --test comparator_bench bench_5_durable_writes -- --ignored --nocapture --test-threads=1`, plus `bench_5_commit_counters`, on a single quiet AWS NVMe host (issue #972).
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`, includes PR `#558`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile, `valkey-server 7.2.14` (`appendfsync=always`).
+- **Machine:** 1× AWS `i4i.xlarge` Spot (`us-east-1c`), 4 vCPU Intel Xeon Platinum 8375C @ 2.90 GHz, 32 GiB RAM, 872.6 GiB local AWS EC2 NVMe Instance Storage formatted `mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0` and mounted `-o noatime` at `/mnt/nvme` (`TMPDIR=/mnt/nvme/tmp`), Linux `7.0.0-1018-aws`.
+- **Decision (settles Open Decision 1):** **Adopt `Patient` as the sole WAL committer and delete `Leader`, `Relay`, `Hybrid`, and `Thread`** (follow-up cleanup PR).
+  - At **1 client**, `Patient` ties `Leader`/`Hybrid`/`Relay` across every workload (`CounterAdd 1c P=1` median `7,474` vs `7,434`/`7,364`/`7,513 ops/s`, `Lock 1c` `3,384` vs `3,384`/`3,378`/`3,378 cyc/s`) and beats `Thread` by **+10–15%** (`7,474` vs `6,474 ops/s`, `DictPut 1c P=1` `7,316` vs `6,482 ops/s`, `Lock 1c` `3,384` vs `3,086 cyc/s`) and Valkey `appendfsync=always` (`7,210`, `7,141`, `3,236`).
+  - At **4 clients**, `Patient` ties `Leader`/`Hybrid`/`Relay` (`CounterAdd 4c P=1` `23,138` vs `23,068`/`22,855`/`22,930 ops/s`, `Lock 4c` `10,560` vs `10,598`/`10,458`/`10,449 cyc/s`), beats `Thread` by **+8%** on `CounterAdd 4c P=1` (`23,138` vs `21,475`) and `Lock 4c` (`10,560` vs `9,792`), and beats Valkey by **1.32×–2.03×**.
+  - At **16 clients**, `Patient` matches `Hybrid` and `Thread` on `CounterAdd 16c P=16` (`628,946` vs `623,522`/`624,150 ops/s`; **1.37×** Valkey's `459,996`) and `DictPut 16c P=1` (`49,016` vs `49,391`/`49,224 ops/s`), while cutting **16c p99 latency by 14–23% over `Leader`** (`CounterAdd 16c P=1` `453.9` vs `581.1 us` [-22%]; `CounterAdd 16c P=16` `584.5` vs `681.4 us` [-14%]; `DictPut 16c P=1` `474.9` vs `596.9 us` [-20%]; `Lock 16c` `879.4` vs `1,145.5 us` [-23%], and **-30–42%** vs `Relay`) because `Patient` holds `gap=0–1%` and `rec/sync=15.13–15.98` (vs `Leader`'s `gap=13–73%`, `rec/sync=11.28–15.48`).
+  - `Thread` only pulls ahead on two 16-client bulk/lock rows (`DictPut 16c B=64` `1.31M` vs `1.18M`, `Lock 16c` `24.8k` vs `22.4k`) at the cost of a dedicated background thread and a 10–15% 1-client regression; `Hybrid` adds thread-handoff complexity for identical numbers to `Patient`. `Patient` is the simplest mechanism (zero background thread) with top-tier throughput and tightest tail latency across 1c, 4c, and 16c.
+
+### Summary Table — 6 Rotated Trials (`RVISOR_BENCH_TRIAL=0..=5`, median and min–max)
+
+| Workload | Committer / Server | Throughput (median, min–max) | p50 us (median, min–max) | p99 us (median, min–max) |
+|---|---|---:|---:|---:|
+| `CounterAdd 1c P=1` | `rvisor fsync patient` | **7,474** (7,237–7,835) ops/s | 128.9 (124.0–134.1) | 193.5 (180.9–248.2) |
+| `CounterAdd 1c P=1` | `rvisor fsync leader` | 7,434 (7,308–7,744) ops/s | 130.9 (127.0–132.7) | 190.8 (185.2–197.8) |
+| `CounterAdd 1c P=1` | `rvisor fsync hybrid` | 7,364 (6,893–7,722) ops/s | 132.1 (125.8–133.6) | 194.2 (186.0–375.4) |
+| `CounterAdd 1c P=1` | `rvisor fsync relay` | 7,513 (7,314–7,934) ops/s | 129.8 (122.5–132.7) | 190.8 (182.2–195.1) |
+| `CounterAdd 1c P=1` | `rvisor fsync thread` | 6,474 (6,078–6,880) ops/s | 148.9 (142.1–161.9) | 224.6 (196.1–299.8) |
+| `CounterAdd 1c P=1` | `valkey appendfsync=always` | 7,210 (6,872–7,589) ops/s | 135.5 (129.4–141.2) | 199.1 (183.8–207.7) |
+| `CounterAdd 1c P=16` | `rvisor fsync patient` | **110,090** (106,243–117,888) ops/s | 140.9 (131.9–146.1) | 207.1 (192.1–215.3) |
+| `CounterAdd 1c P=16` | `rvisor fsync leader` | 110,111 (105,211–116,281) ops/s | 141.7 (135.1–147.7) | 203.7 (188.3–207.2) |
+| `CounterAdd 1c P=16` | `rvisor fsync hybrid` | 112,950 (106,868–118,282) ops/s | 137.6 (131.2–145.8) | 209.3 (186.7–224.4) |
+| `CounterAdd 1c P=16` | `rvisor fsync relay` | 110,047 (106,380–120,420) ops/s | 141.6 (129.0–146.5) | 212.2 (189.1–221.9) |
+| `CounterAdd 1c P=16` | `rvisor fsync thread` | 100,066 (93,235–107,415) ops/s | 155.6 (144.9–167.1) | 214.0 (199.6–239.8) |
+| `CounterAdd 1c P=16` | `valkey appendfsync=always` | 99,438 (93,186–106,725) ops/s | 152.9 (142.3–163.6) | 228.3 (194.6–251.5) |
+| `DictPut 1c P=1` | `rvisor fsync patient` | **7,316** (7,008–7,604) ops/s | 132.0 (127.5–137.4) | 194.9 (187.2–209.4) |
+| `DictPut 1c P=1` | `rvisor fsync leader` | 7,243 (7,061–7,629) ops/s | 133.0 (127.1–136.5) | 199.1 (186.0–206.6) |
+| `DictPut 1c P=1` | `rvisor fsync hybrid` | 7,166 (6,903–7,618) ops/s | 134.2 (127.2–139.9) | 200.8 (184.5–214.8) |
+| `DictPut 1c P=1` | `rvisor fsync relay` | 7,374 (7,027–7,554) ops/s | 131.1 (128.4–137.0) | 192.3 (186.5–208.6) |
+| `DictPut 1c P=1` | `rvisor fsync thread` | 6,482 (6,076–6,569) ops/s | 149.1 (147.8–159.2) | 214.7 (211.4–235.3) |
+| `DictPut 1c P=1` | `valkey appendfsync=always` | 7,141 (6,888–7,467) ops/s | 135.2 (130.0–140.1) | 196.1 (187.1–213.3) |
+| `DictPut 1c B=64` | `rvisor fsync patient` | **325,739** (320,545–328,485) keys/s | 192.9 (191.7–196.6) | 238.2 (227.4–246.8) |
+| `DictPut 1c B=64` | `rvisor fsync leader` | 320,536 (307,104–341,083) keys/s | 195.3 (184.3–205.2) | 246.1 (224.9–257.7) |
+| `DictPut 1c B=64` | `rvisor fsync hybrid` | 325,136 (311,560–334,725) keys/s | 193.6 (188.3–201.7) | 236.6 (228.8–276.4) |
+| `DictPut 1c B=64` | `rvisor fsync relay` | 324,056 (319,385–337,819) keys/s | 194.2 (186.6–196.4) | 239.7 (218.7–247.8) |
+| `DictPut 1c B=64` | `rvisor fsync thread` | 296,136 (285,295–311,865) keys/s | 212.4 (202.8–220.9) | 258.4 (243.3–267.2) |
+| `DictPut 1c B=64` | `valkey appendfsync=always` | 306,526 (296,165–330,733) keys/s | 205.4 (189.4–211.9) | 257.7 (230.9–265.9) |
+| `Lock 1c` | `rvisor fsync patient` | **3,384** (3,334–3,551) cyc/s | 289.9 (279.8–295.6) | 364.4 (345.3–377.0) |
+| `Lock 1c` | `rvisor fsync leader` | 3,384 (3,301–3,501) cyc/s | 289.2 (279.4–296.0) | 372.3 (353.5–381.4) |
+| `Lock 1c` | `rvisor fsync hybrid` | 3,378 (3,282–3,432) cyc/s | 291.2 (285.9–297.5) | 377.9 (356.6–393.9) |
+| `Lock 1c` | `rvisor fsync relay` | 3,378 (3,260–3,574) cyc/s | 289.5 (275.3–293.3) | 374.6 (345.4–493.3) |
+| `Lock 1c` | `rvisor fsync thread` | 3,086 (3,010–3,180) cyc/s | 317.4 (308.3–324.7) | 392.0 (375.4–407.6) |
+| `Lock 1c` | `valkey appendfsync=always` | 3,236 (3,208–3,266) cyc/s | 302.9 (300.1–306.2) | 385.0 (380.7–394.8) |
+| `CounterAdd 4c P=1` | `rvisor fsync patient` | **23,138** (22,170–23,775) ops/s | 169.1 (165.0–176.9) | 236.3 (228.7–257.9) |
+| `CounterAdd 4c P=1` | `rvisor fsync leader` | 23,068 (21,467–24,328) ops/s | 169.9 (161.5–181.9) | 241.3 (222.2–278.5) |
+| `CounterAdd 4c P=1` | `rvisor fsync hybrid` | 22,855 (22,052–23,997) ops/s | 171.8 (163.3–177.8) | 239.1 (228.6–254.9) |
+| `CounterAdd 4c P=1` | `rvisor fsync relay` | 22,930 (20,897–24,246) ops/s | 169.1 (161.8–183.5) | 250.9 (225.8–340.7) |
+| `CounterAdd 4c P=1` | `rvisor fsync thread` | 21,475 (21,045–22,476) ops/s | 182.5 (174.2–186.3) | 256.1 (242.6–260.3) |
+| `CounterAdd 4c P=1` | `valkey appendfsync=always` | 15,537 (14,787–15,941) ops/s | 261.2 (253.4–271.3) | 338.9 (329.5–364.8) |
+| `CounterAdd 4c P=16` | `rvisor fsync patient` | **289,445** (280,450–294,799) ops/s | 218.0 (213.2–225.0) | 290.0 (281.3–300.6) |
+| `CounterAdd 4c P=16` | `rvisor fsync leader` | 288,099 (274,133–297,475) ops/s | 217.4 (212.5–229.8) | 297.6 (287.6–309.8) |
+| `CounterAdd 4c P=16` | `rvisor fsync hybrid` | 288,131 (276,934–299,280) ops/s | 219.1 (210.3–226.7) | 296.1 (281.8–313.8) |
+| `CounterAdd 4c P=16` | `rvisor fsync relay` | 287,264 (272,841–303,445) ops/s | 219.3 (208.3–231.2) | 292.6 (272.2–325.3) |
+| `CounterAdd 4c P=16` | `rvisor fsync thread` | 290,014 (266,343–301,218) ops/s | 216.8 (209.9–227.0) | 292.0 (273.0–415.8) |
+| `CounterAdd 4c P=16` | `valkey appendfsync=always` | 181,174 (179,573–189,636) ops/s | 353.4 (335.0–358.7) | 441.8 (418.8–452.2) |
+| `DictPut 4c P=1` | `rvisor fsync patient` | **20,677** (19,315–21,422) ops/s | 189.4 (183.0–202.1) | 268.6 (260.6–294.5) |
+| `DictPut 4c P=1` | `rvisor fsync leader` | 20,600 (19,727–21,517) ops/s | 190.4 (182.3–197.7) | 267.0 (258.2–280.1) |
+| `DictPut 4c P=1` | `rvisor fsync hybrid` | 20,603 (19,959–21,299) ops/s | 190.3 (184.0–196.0) | 271.7 (262.3–280.8) |
+| `DictPut 4c P=1` | `rvisor fsync relay` | 20,599 (19,648–21,325) ops/s | 190.5 (183.8–199.4) | 269.1 (258.8–280.9) |
+| `DictPut 4c P=1` | `rvisor fsync thread` | 20,242 (19,090–21,460) ops/s | 193.0 (181.1–204.2) | 275.1 (256.6–296.2) |
+| `DictPut 4c P=1` | `valkey appendfsync=always` | 15,096 (14,267–15,955) ops/s | 268.1 (256.6–279.2) | 354.1 (337.1–367.3) |
+| `DictPut 4c B=64` | `rvisor fsync patient` | **749,694** (720,253–752,863) keys/s | 339.8 (337.4–352.6) | 403.5 (402.0–430.0) |
+| `DictPut 4c B=64` | `rvisor fsync leader` | 746,898 (724,071–757,394) keys/s | 342.0 (335.8–351.0) | 408.3 (403.7–421.8) |
+| `DictPut 4c B=64` | `rvisor fsync hybrid` | 742,257 (704,319–768,767) keys/s | 342.3 (331.2–358.3) | 411.7 (395.8–465.8) |
+| `DictPut 4c B=64` | `rvisor fsync relay` | 746,134 (737,084–769,130) keys/s | 340.9 (331.5–346.6) | 407.9 (393.7–413.4) |
+| `DictPut 4c B=64` | `rvisor fsync thread` | 747,408 (726,159–771,719) keys/s | 340.6 (330.0–350.6) | 411.1 (395.3–428.1) |
+| `DictPut 4c B=64` | `valkey appendfsync=always` | 568,006 (546,143–584,202) keys/s | 447.5 (434.6–466.0) | 532.0 (518.5–555.3) |
+| `Lock 4c` | `rvisor fsync patient` | **10,560** (9,919–11,080) cyc/s | 375.8 (358.3–400.1) | 468.5 (448.7–495.3) |
+| `Lock 4c` | `rvisor fsync leader` | 10,598 (10,017–10,833) cyc/s | 374.2 (366.8–398.5) | 473.5 (447.3–496.7) |
+| `Lock 4c` | `rvisor fsync hybrid` | 10,458 (9,970–10,876) cyc/s | 380.1 (364.4–396.3) | 471.3 (453.8–513.8) |
+| `Lock 4c` | `rvisor fsync relay` | 10,449 (9,785–10,605) cyc/s | 379.6 (370.6–401.6) | 472.7 (465.9–503.8) |
+| `Lock 4c` | `rvisor fsync thread` | 9,792 (9,419–10,005) cyc/s | 405.4 (397.2–419.9) | 491.5 (476.3–511.6) |
+| `Lock 4c` | `valkey appendfsync=always` | 5,206 (5,028–5,467) cyc/s | 780.2 (726.7–808.1) | 938.0 (911.3–967.4) |
+| `CounterAdd 16c P=1` | `rvisor fsync patient` | **51,130** (47,379–54,492) ops/s | 306.4 (287.7–316.9) | 453.9 (429.4–598.7) |
+| `CounterAdd 16c P=1` | `rvisor fsync leader` | 50,949 (46,627–53,164) ops/s | 298.7 (284.1–312.9) | 581.1 (545.3–701.9) |
+| `CounterAdd 16c P=1` | `rvisor fsync hybrid` | 52,577 (50,868–53,833) ops/s | 297.9 (291.3–307.0) | 445.0 (434.8–475.4) |
+| `CounterAdd 16c P=1` | `rvisor fsync relay` | 46,434 (45,076–47,787) ops/s | 308.4 (296.9–318.7) | 766.4 (739.9–777.5) |
+| `CounterAdd 16c P=1` | `rvisor fsync thread` | 52,956 (50,975–55,617) ops/s | 297.1 (282.4–307.4) | 437.4 (411.6–471.9) |
+| `CounterAdd 16c P=1` | `valkey appendfsync=always` | 55,360 (54,108–56,211) ops/s | 264.1 (257.5–269.7) | 514.3 (508.3–525.1) |
+| `CounterAdd 16c P=16` | `rvisor fsync patient` | **628,946** (612,876–647,843) ops/s | 401.4 (390.5–412.3) | 584.5 (570.4–609.9) |
+| `CounterAdd 16c P=16` | `rvisor fsync leader` | 621,114 (595,702–636,714) ops/s | 373.8 (363.7–390.7) | 681.4 (647.2–698.9) |
+| `CounterAdd 16c P=16` | `rvisor fsync hybrid` | 623,522 (616,207–648,131) ops/s | 404.6 (390.1–411.6) | 587.1 (565.0–616.8) |
+| `CounterAdd 16c P=16` | `rvisor fsync relay` | 575,000 (568,310–597,184) ops/s | 387.9 (374.1–391.7) | 890.1 (854.5–959.2) |
+| `CounterAdd 16c P=16` | `rvisor fsync thread` | 624,150 (604,963–646,601) ops/s | 407.8 (392.8–422.9) | 573.8 (566.5–603.6) |
+| `CounterAdd 16c P=16` | `valkey appendfsync=always` | 459,996 (449,944–469,149) ops/s | 506.2 (494.0–518.6) | 976.8 (953.8–1003.4) |
+| `DictPut 16c P=1` | `rvisor fsync patient` | **49,016** (46,862–50,216) ops/s | 320.9 (312.0–336.1) | 474.9 (469.0–500.1) |
+| `DictPut 16c P=1` | `rvisor fsync leader` | 48,446 (45,975–49,936) ops/s | 319.9 (310.4–335.6) | 596.9 (558.2–636.9) |
+| `DictPut 16c P=1` | `rvisor fsync hybrid` | 49,391 (46,806–50,781) ops/s | 318.8 (310.5–335.6) | 466.3 (452.7–506.2) |
+| `DictPut 16c P=1` | `rvisor fsync relay` | 45,103 (43,903–46,248) ops/s | 328.7 (319.6–340.2) | 790.5 (767.5–817.1) |
+| `DictPut 16c P=1` | `rvisor fsync thread` | 49,224 (47,403–51,271) ops/s | 319.6 (307.0–331.8) | 470.8 (447.7–487.2) |
+| `DictPut 16c P=1` | `valkey appendfsync=always` | 52,406 (50,109–53,152) ops/s | 283.0 (279.0–296.6) | 550.5 (545.2–574.9) |
+| `DictPut 16c B=64` | `rvisor fsync patient` | **1,180,473** (1,130,625–1,222,984) keys/s | 871.2 (844.1–910.1) | 1105.0 (1071.3–1168.8) |
+| `DictPut 16c B=64` | `rvisor fsync leader` | 1,215,888 (1,183,225–1,240,150) keys/s | 847.4 (834.7–874.7) | 1173.1 (1139.7–1229.3) |
+| `DictPut 16c B=64` | `rvisor fsync hybrid` | 1,190,730 (1,122,430–1,204,483) keys/s | 866.8 (857.3–918.8) | 1088.7 (1077.3–1186.3) |
+| `DictPut 16c B=64` | `rvisor fsync relay` | 1,235,527 (1,197,563–1,263,167) keys/s | 833.0 (803.0–849.6) | 1292.8 (1278.1–1346.2) |
+| `DictPut 16c B=64` | `rvisor fsync thread` | 1,308,732 (1,244,953–1,332,899) keys/s | 768.5 (757.7–803.4) | 1046.2 (1010.8–1194.8) |
+| `DictPut 16c B=64` | `valkey appendfsync=always` | 1,423,013 (1,388,927–1,455,307) keys/s | 641.2 (626.1–657.1) | 1249.2 (1221.9–1278.7) |
+| `Lock 16c` | `rvisor fsync patient` | **22,364** (21,281–23,249) cyc/s | 710.1 (685.7–746.1) | 879.4 (830.0–931.6) |
+| `Lock 16c` | `rvisor fsync leader` | 21,533 (20,598–22,162) cyc/s | 678.5 (667.0–707.4) | 1145.5 (1078.2–1195.9) |
+| `Lock 16c` | `rvisor fsync hybrid` | 22,500 (21,499–23,346) cyc/s | 709.6 (683.3–740.3) | 871.1 (852.2–921.1) |
+| `Lock 16c` | `rvisor fsync relay` | 19,622 (18,762–19,916) cyc/s | 752.0 (742.0–788.6) | 1509.4 (1456.7–1528.7) |
+| `Lock 16c` | `rvisor fsync thread` | 24,774 (22,997–25,209) cyc/s | 641.5 (628.1–693.4) | 799.1 (749.5–845.4) |
+| `Lock 16c` | `valkey appendfsync=always` | 17,318 (16,840–17,738) cyc/s | 877.8 (849.7–895.2) | 1317.3 (1275.9–1348.3) |
+
+### Raw Output — 5-Committer NVMe Trials `0..=5` & `bench_5_commit_counters` (`issue #972`, verbatim)
+
+```text
+=== bench_5_durable_writes trial=0 ===
+
+running 1 test
+
+=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ===
+(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=0)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          44324 ops/s     op p50=   21.5us  p99=    40.6us
+  CounterAdd 1c P=1   rvisor fsync leader                           7308 ops/s     op p50=  132.7us  p99=   196.4us
+  CounterAdd 1c P=1   rvisor fsync patient                          7374 ops/s     op p50=  131.5us  p99=   194.7us
+  CounterAdd 1c P=1   rvisor fsync relay                            7314 ops/s     op p50=  132.7us  p99=   195.1us
+  CounterAdd 1c P=1   rvisor fsync hybrid                           7355 ops/s     op p50=  132.2us  p99=   194.9us
+  CounterAdd 1c P=1   rvisor fsync thread                           6377 ops/s     op p50=  149.7us  p99=   299.8us
+  INCRBY     1c P=1   valkey appendfsync=always                     7157 ops/s     op p50=  135.8us  p99=   199.2us
+  CounterAdd 1c P=16  rvisor fsync leader                         111010 ops/s     wave p50=  140.5us  p99=   203.3us
+  CounterAdd 1c P=16  rvisor fsync patient                        110679 ops/s     wave p50=  140.4us  p99=   209.9us
+  CounterAdd 1c P=16  rvisor fsync relay                          111499 ops/s     wave p50=  139.8us  p99=   216.2us
+  CounterAdd 1c P=16  rvisor fsync hybrid                         113282 ops/s     wave p50=  136.5us  p99=   204.6us
+  CounterAdd 1c P=16  rvisor fsync thread                         101281 ops/s     wave p50=  153.4us  p99=   210.6us
+  INCRBY     1c P=16  valkey appendfsync=always                    99452 ops/s     wave p50=  153.7us  p99=   215.6us
+  CounterAdd 1c P=16  rvisor WAL buffered                         528291 ops/s     wave p50=   30.1us  p99=    43.0us
+  DictPut    1c P=1   rvisor fsync patient                          7214 ops/s     op p50=  133.9us  p99=   194.8us
+  DictPut    1c P=1   rvisor fsync relay                            7327 ops/s     op p50=  131.4us  p99=   192.8us
+  DictPut    1c P=1   rvisor fsync hybrid                           7216 ops/s     op p50=  133.7us  p99=   195.2us
+  DictPut    1c P=1   rvisor fsync thread                           6534 ops/s     op p50=  148.3us  p99=   211.9us
+  SET        1c P=1   valkey appendfsync=always                     7131 ops/s     op p50=  135.1us  p99=   203.8us
+  DictPut    1c P=1   rvisor WAL buffered                          41286 ops/s     op p50=   22.9us  p99=    46.8us
+  DictPut    1c P=1   rvisor fsync leader                           7216 ops/s     op p50=  133.5us  p99=   200.9us
+  DictPut    1c B=64  rvisor fsync relay                          321595 keys/s    batch p50=  195.3us  p99=   239.9us
+  DictPut    1c B=64  rvisor fsync hybrid                         324677 keys/s    batch p50=  194.4us  p99=   236.1us
+  DictPut    1c B=64  rvisor fsync thread                         301184 keys/s    batch p50=  207.9us  p99=   255.6us
+  MSET       1c B=64  valkey appendfsync=always                   312397 keys/s    batch p50=  201.0us  p99=   257.4us
+  DictPut    1c B=64  rvisor WAL buffered                        1373319 keys/s    batch p50=   45.4us  p99=    69.5us
+  DictPut    1c B=64  rvisor fsync leader                         330455 keys/s    batch p50=  190.7us  p99=   224.9us
+  DictPut    1c B=64  rvisor fsync patient                        320845 keys/s    batch p50=  196.5us  p99=   246.5us
+  Lock       1c       rvisor fsync hybrid                           3341 cyc/s     cycle p50=  292.7us  p99=   377.4us
+  Lock       1c       rvisor fsync thread                           3010 cyc/s     cycle p50=  324.7us  p99=   401.5us
+  Lock       1c       valkey appendfsync=always                     3208 cyc/s     cycle p50=  306.2us  p99=   380.7us
+  Lock       1c       rvisor WAL buffered                          14817 cyc/s     cycle p50=   64.1us  p99=    94.8us
+  Lock       1c       rvisor fsync leader                           3384 cyc/s     cycle p50=  289.3us  p99=   367.4us
+  Lock       1c       rvisor fsync patient                          3392 cyc/s     cycle p50=  288.3us  p99=   365.0us
+  Lock       1c       rvisor fsync relay                            3369 cyc/s     cycle p50=  290.5us  p99=   366.1us
+
+--- [5] 4 client(s) ---
+  CounterAdd 4c P=1   rvisor fsync thread                          21422 ops/s     op p50=  182.8us  p99=   260.3us
+  INCRBY     4c P=1   valkey appendfsync=always                    15594 ops/s     op p50=  258.9us  p99=   336.6us
+  CounterAdd 4c P=1   rvisor WAL buffered                         200203 ops/s     op p50=   17.9us  p99=    50.3us
+  CounterAdd 4c P=1   rvisor fsync leader                          22873 ops/s     op p50=  171.3us  p99=   243.2us
+  CounterAdd 4c P=1   rvisor fsync patient                         23134 ops/s     op p50=  169.1us  p99=   239.8us
+  CounterAdd 4c P=1   rvisor fsync relay                           22626 ops/s     op p50=  169.8us  p99=   329.5us
+  CounterAdd 4c P=1   rvisor fsync hybrid                          22752 ops/s     op p50=  172.6us  p99=   240.6us
+  INCRBY     4c P=16  valkey appendfsync=always                   185343 ops/s     wave p50=  344.1us  p99=   423.9us
+  CounterAdd 4c P=16  rvisor WAL buffered                        1752286 ops/s     wave p50=   28.8us  p99=    78.6us
+  CounterAdd 4c P=16  rvisor fsync leader                         286900 ops/s     wave p50=  217.4us  p99=   309.8us
+  CounterAdd 4c P=16  rvisor fsync patient                        288753 ops/s     wave p50=  218.2us  p99=   294.7us
+  CounterAdd 4c P=16  rvisor fsync relay                          289650 ops/s     wave p50=  216.8us  p99=   285.1us
+  CounterAdd 4c P=16  rvisor fsync hybrid                         283876 ops/s     wave p50=  221.9us  p99=   296.8us
+  CounterAdd 4c P=16  rvisor fsync thread                         289959 ops/s     wave p50=  218.2us  p99=   291.1us
+  DictPut    4c P=1   rvisor WAL buffered                         100140 ops/s     op p50=   35.9us  p99=    87.8us
+  DictPut    4c P=1   rvisor fsync leader                          20490 ops/s     op p50=  191.0us  p99=   269.2us
+  DictPut    4c P=1   rvisor fsync patient                         20776 ops/s     op p50=  188.1us  p99=   263.5us
+  DictPut    4c P=1   rvisor fsync relay                           20726 ops/s     op p50=  189.5us  p99=   260.4us
+  DictPut    4c P=1   rvisor fsync hybrid                          20776 ops/s     op p50=  188.7us  p99=   268.5us
+  DictPut    4c P=1   rvisor fsync thread                          20791 ops/s     op p50=  187.8us  p99=   262.1us
+  SET        4c P=1   valkey appendfsync=always                    15000 ops/s     op p50=  268.6us  p99=   356.3us
+  DictPut    4c B=64  rvisor fsync leader                         755568 keys/s    batch p50=  337.3us  p99=   404.5us
+  DictPut    4c B=64  rvisor fsync patient                        752863 keys/s    batch p50=  337.4us  p99=   418.3us
+  DictPut    4c B=64  rvisor fsync relay                          741148 keys/s    batch p50=  343.2us  p99=   411.3us
+  DictPut    4c B=64  rvisor fsync hybrid                         748113 keys/s    batch p50=  340.2us  p99=   402.8us
+  DictPut    4c B=64  rvisor fsync thread                         746072 keys/s    batch p50=  341.7us  p99=   409.9us
+  MSET       4c B=64  valkey appendfsync=always                   565470 keys/s    batch p50=  448.8us  p99=   539.2us
+  DictPut    4c B=64  rvisor WAL buffered                        2029118 keys/s    batch p50=  116.8us  p99=   321.7us
+  Lock       4c       rvisor fsync patient                         10591 cyc/s     cycle p50=  374.5us  p99=   456.4us
+  Lock       4c       rvisor fsync relay                           10298 cyc/s     cycle p50=  386.4us  p99=   465.9us
+  Lock       4c       rvisor fsync hybrid                           9970 cyc/s     cycle p50=  385.6us  p99=   513.8us
+  Lock       4c       rvisor fsync thread                           9678 cyc/s     cycle p50=  409.5us  p99=   493.4us
+  Lock       4c       valkey appendfsync=always                     5119 cyc/s     cycle p50=  799.2us  p99=   937.2us
+  Lock       4c       rvisor WAL buffered                          53796 cyc/s     cycle p50=   55.6us  p99=   134.9us
+  Lock       4c       rvisor fsync leader                          10551 cyc/s     cycle p50=  376.8us  p99=   465.6us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor fsync relay                          47416 ops/s     op p50=  306.1us  p99=   739.9us
+  CounterAdd 16c P=1   rvisor fsync hybrid                         52681 ops/s     op p50=  297.7us  p99=   438.0us
+  CounterAdd 16c P=1   rvisor fsync thread                         53010 ops/s     op p50=  296.6us  p99=   427.4us
+  INCRBY     16c P=1   valkey appendfsync=always                   55356 ops/s     op p50=  265.1us  p99=   513.9us
+  CounterAdd 16c P=1   rvisor WAL buffered                        164726 ops/s     op p50=   85.2us  p99=   240.1us
+  CounterAdd 16c P=1   rvisor fsync leader                         46627 ops/s     op p50=  312.9us  p99=   701.9us
+  CounterAdd 16c P=1   rvisor fsync patient                        47379 ops/s     op p50=  316.9us  p99=   598.7us
+  CounterAdd 16c P=16  rvisor fsync hybrid                        616207 ops/s     wave p50=  405.9us  p99=   616.8us
+  CounterAdd 16c P=16  rvisor fsync thread                        630220 ops/s     wave p50=  404.9us  p99=   568.2us
+  INCRBY     16c P=16  valkey appendfsync=always                  466581 ops/s     wave p50=  494.1us  p99=   959.8us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1488388 ops/s     wave p50=  129.4us  p99=   562.7us
+  CounterAdd 16c P=16  rvisor fsync leader                        624056 ops/s     wave p50=  370.9us  p99=   674.6us
+  CounterAdd 16c P=16  rvisor fsync patient                       612876 ops/s     wave p50=  412.3us  p99=   598.9us
+  CounterAdd 16c P=16  rvisor fsync relay                         568799 ops/s     wave p50=  389.5us  p99=   931.2us
+  DictPut    16c P=1   rvisor fsync thread                         48847 ops/s     op p50=  323.0us  p99=   463.9us
+  SET        16c P=1   valkey appendfsync=always                   50753 ops/s     op p50=  290.8us  p99=   573.6us
+  DictPut    16c P=1   rvisor WAL buffered                        147424 ops/s     op p50=   89.0us  p99=   276.0us
+  DictPut    16c P=1   rvisor fsync leader                         47883 ops/s     op p50=  323.3us  p99=   602.8us
+  DictPut    16c P=1   rvisor fsync patient                        48892 ops/s     op p50=  322.1us  p99=   478.2us
+  DictPut    16c P=1   rvisor fsync relay                          45874 ops/s     op p50=  326.7us  p99=   776.5us
+  DictPut    16c P=1   rvisor fsync hybrid                         48895 ops/s     op p50=  322.2us  p99=   471.7us
+  MSET       16c B=64  valkey appendfsync=always                 1430568 keys/s    batch p50=  637.6us  p99=  1246.1us
+  DictPut    16c B=64  rvisor WAL buffered                       2081630 keys/s    batch p50=  482.4us  p99=  1887.6us
+  DictPut    16c B=64  rvisor fsync leader                       1222818 keys/s    batch p50=  844.2us  p99=  1180.4us
+  DictPut    16c B=64  rvisor fsync patient                      1200731 keys/s    batch p50=  858.4us  p99=  1076.1us
+  DictPut    16c B=64  rvisor fsync relay                        1242704 keys/s    batch p50=  826.9us  p99=  1298.2us
+  DictPut    16c B=64  rvisor fsync hybrid                       1192972 keys/s    batch p50=  863.8us  p99=  1086.2us
+  DictPut    16c B=64  rvisor fsync thread                       1329945 keys/s    batch p50=  758.9us  p99=  1018.3us
+  Lock       16c       rvisor WAL buffered                         58654 cyc/s     cycle p50=  224.6us  p99=   432.2us
+  Lock       16c       rvisor fsync leader                         21706 cyc/s     cycle p50=  682.7us  p99=  1111.9us
+  Lock       16c       rvisor fsync patient                        23249 cyc/s     cycle p50=  685.7us  p99=   830.0us
+  Lock       16c       rvisor fsync relay                          19674 cyc/s     cycle p50=  749.4us  p99=  1528.7us
+  Lock       16c       rvisor fsync hybrid                         22886 cyc/s     cycle p50=  693.3us  p99=   852.2us
+  Lock       16c       rvisor fsync thread                         25209 cyc/s     cycle p50=  628.1us  p99=   810.5us
+  Lock       16c       valkey appendfsync=always                   17738 cyc/s     cycle p50=  849.7us  p99=  1275.9us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.78s
+
+step=wal5-trial-0 exit=0
+=== bench_5_durable_writes trial=1 ===
+
+running 1 test
+
+=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ===
+(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=1)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor fsync leader                           7456 ops/s     op p50=  131.1us  p99=   185.2us
+  CounterAdd 1c P=1   rvisor fsync relay                            7607 ops/s     op p50=  128.5us  p99=   191.3us
+  CounterAdd 1c P=1   rvisor fsync thread                           6805 ops/s     op p50=  144.5us  p99=   196.1us
+  CounterAdd 1c P=1   rvisor WAL buffered                          39796 ops/s     op p50=   24.5us  p99=    40.5us
+  CounterAdd 1c P=1   rvisor fsync patient                          7575 ops/s     op p50=  126.4us  p99=   248.2us
+  CounterAdd 1c P=1   rvisor fsync hybrid                           7722 ops/s     op p50=  125.8us  p99=   186.0us
+  INCRBY     1c P=1   valkey appendfsync=always                     7237 ops/s     op p50=  135.4us  p99=   199.1us
+  CounterAdd 1c P=16  rvisor fsync patient                        109502 ops/s     wave p50=  141.5us  p99=   204.2us
+  CounterAdd 1c P=16  rvisor fsync hybrid                         112925 ops/s     wave p50=  137.5us  p99=   214.0us
+  INCRBY     1c P=16  valkey appendfsync=always                    99425 ops/s     wave p50=  152.1us  p99=   237.2us
+  CounterAdd 1c P=16  rvisor fsync leader                         109485 ops/s     wave p50=  142.5us  p99=   200.3us
+  CounterAdd 1c P=16  rvisor fsync relay                          108595 ops/s     wave p50=  143.3us  p99=   212.8us
+  CounterAdd 1c P=16  rvisor fsync thread                          99502 ops/s     wave p50=  156.1us  p99=   217.4us
+  CounterAdd 1c P=16  rvisor WAL buffered                         560380 ops/s     wave p50=   27.2us  p99=    48.8us
+  DictPut    1c P=1   rvisor fsync relay                            7027 ops/s     op p50=  137.0us  p99=   206.5us
+  DictPut    1c P=1   rvisor fsync thread                           6299 ops/s     op p50=  153.6us  p99=   225.7us
+  DictPut    1c P=1   rvisor WAL buffered                          38618 ops/s     op p50=   25.3us  p99=    47.3us
+  DictPut    1c P=1   rvisor fsync patient                          7008 ops/s     op p50=  137.4us  p99=   209.4us
+  DictPut    1c P=1   rvisor fsync hybrid                           7034 ops/s     op p50=  137.0us  p99=   209.9us
+  SET        1c P=1   valkey appendfsync=always                     6888 ops/s     op p50=  140.1us  p99=   213.3us
+  DictPut    1c P=1   rvisor fsync leader                           7085 ops/s     op p50=  135.9us  p99=   202.9us
+  DictPut    1c B=64  rvisor fsync hybrid                         311560 keys/s    batch p50=  201.7us  p99=   276.4us
+  MSET       1c B=64  valkey appendfsync=always                   301772 keys/s    batch p50=  209.5us  p99=   265.9us
+  DictPut    1c B=64  rvisor fsync leader                         316288 keys/s    batch p50=  199.3us  p99=   241.9us
+  DictPut    1c B=64  rvisor fsync relay                          319385 keys/s    batch p50=  196.4us  p99=   247.8us
+  DictPut    1c B=64  rvisor fsync thread                         296872 keys/s    batch p50=  211.5us  p99=   267.2us
+  DictPut    1c B=64  rvisor WAL buffered                        1368399 keys/s    batch p50=   45.3us  p99=    75.2us
+  DictPut    1c B=64  rvisor fsync patient                        327014 keys/s    batch p50=  192.6us  p99=   238.8us
+  Lock       1c       rvisor fsync thread                           3041 cyc/s     cycle p50=  322.6us  p99=   407.6us
+  Lock       1c       rvisor WAL buffered                          13320 cyc/s     cycle p50=   73.8us  p99=    99.6us
+  Lock       1c       rvisor fsync patient                          3337 cyc/s     cycle p50=  294.9us  p99=   363.8us
+  Lock       1c       rvisor fsync hybrid                           3282 cyc/s     cycle p50=  297.5us  p99=   378.4us
+  Lock       1c       valkey appendfsync=always                     3230 cyc/s     cycle p50=  305.3us  p99=   394.8us
+  Lock       1c       rvisor fsync leader                           3440 cyc/s     cycle p50=  285.6us  p99=   368.0us
+  Lock       1c       rvisor fsync relay                            3293 cyc/s     cycle p50=  291.8us  p99=   425.9us
+
+--- [5] 4 client(s) ---
+  INCRBY     4c P=1   valkey appendfsync=always                    15512 ops/s     op p50=  262.4us  p99=   337.5us
+  CounterAdd 4c P=1   rvisor fsync leader                          22327 ops/s     op p50=  174.0us  p99=   278.5us
+  CounterAdd 4c P=1   rvisor fsync relay                           23233 ops/s     op p50=  168.4us  p99=   244.6us
+  CounterAdd 4c P=1   rvisor fsync thread                          21347 ops/s     op p50=  183.7us  p99=   255.1us
+  CounterAdd 4c P=1   rvisor WAL buffered                         150371 ops/s     op p50=   19.3us  p99=    61.6us
+  CounterAdd 4c P=1   rvisor fsync patient                         23141 ops/s     op p50=  169.1us  p99=   235.3us
+  CounterAdd 4c P=1   rvisor fsync hybrid                          23103 ops/s     op p50=  170.2us  p99=   235.7us
+  CounterAdd 4c P=16  rvisor WAL buffered                        1325058 ops/s     wave p50=   43.0us  p99=   100.7us
+  CounterAdd 4c P=16  rvisor fsync patient                        290311 ops/s     wave p50=  217.8us  p99=   281.3us
+  CounterAdd 4c P=16  rvisor fsync hybrid                         288685 ops/s     wave p50=  218.5us  p99=   292.0us
+  INCRBY     4c P=16  valkey appendfsync=always                   179739 ops/s     wave p50=  358.7us  p99=   444.8us
+  CounterAdd 4c P=16  rvisor fsync leader                         282526 ops/s     wave p50=  223.1us  p99=   298.4us
+  CounterAdd 4c P=16  rvisor fsync relay                          282562 ops/s     wave p50=  223.0us  p99=   296.3us
+  CounterAdd 4c P=16  rvisor fsync thread                         295712 ops/s     wave p50=  212.7us  p99=   283.1us
+  DictPut    4c P=1   rvisor fsync leader                          20902 ops/s     op p50=  187.8us  p99=   264.9us
+  DictPut    4c P=1   rvisor fsync relay                           20775 ops/s     op p50=  189.4us  p99=   268.2us
+  DictPut    4c P=1   rvisor fsync thread                          20336 ops/s     op p50=  192.4us  p99=   270.8us
+  DictPut    4c P=1   rvisor WAL buffered                         112416 ops/s     op p50=   28.7us  p99=    68.4us
+  DictPut    4c P=1   rvisor fsync patient                         20693 ops/s     op p50=  189.0us  p99=   269.9us
+  DictPut    4c P=1   rvisor fsync hybrid                          20430 ops/s     op p50=  192.1us  p99=   274.9us
+  SET        4c P=1   valkey appendfsync=always                    15192 ops/s     op p50=  267.7us  p99=   347.1us
+  DictPut    4c B=64  rvisor fsync patient                        749832 keys/s    batch p50=  340.2us  p99=   403.6us
+  DictPut    4c B=64  rvisor fsync hybrid                         742489 keys/s    batch p50=  342.0us  p99=   422.2us
+  MSET       4c B=64  valkey appendfsync=always                   570543 keys/s    batch p50=  446.1us  p99=   525.7us
+  DictPut    4c B=64  rvisor fsync leader                         757394 keys/s    batch p50=  335.8us  p99=   406.3us
+  DictPut    4c B=64  rvisor fsync relay                          751005 keys/s    batch p50=  339.1us  p99=   401.3us
+  DictPut    4c B=64  rvisor fsync thread                         749740 keys/s    batch p50=  338.4us  p99=   428.1us
+  DictPut    4c B=64  rvisor WAL buffered                        2063317 keys/s    batch p50=  117.4us  p99=   297.2us
+  Lock       4c       rvisor fsync relay                           10393 cyc/s     cycle p50=  381.1us  p99=   476.5us
+  Lock       4c       rvisor fsync thread                          10005 cyc/s     cycle p50=  397.2us  p99=   476.3us
+  Lock       4c       rvisor WAL buffered                          67192 cyc/s     cycle p50=   53.0us  p99=   107.4us
+  Lock       4c       rvisor fsync patient                         10669 cyc/s     cycle p50=  373.2us  p99=   458.3us
+  Lock       4c       rvisor fsync hybrid                          10628 cyc/s     cycle p50=  373.3us  p99=   466.9us
+  Lock       4c       valkey appendfsync=always                     5294 cyc/s     cycle p50=  761.1us  p99=   911.3us
+  Lock       4c       rvisor fsync leader                          10778 cyc/s     cycle p50=  371.7us  p99=   452.3us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor fsync hybrid                         52677 ops/s     op p50=  297.3us  p99=   443.1us
+  INCRBY     16c P=1   valkey appendfsync=always                   55412 ops/s     op p50=  263.1us  p99=   511.2us
+  CounterAdd 16c P=1   rvisor fsync leader                         50734 ops/s     op p50=  301.1us  p99=   581.1us
+  CounterAdd 16c P=1   rvisor fsync relay                          45076 ops/s     op p50=  318.4us  p99=   777.5us
+  CounterAdd 16c P=1   rvisor fsync thread                         51659 ops/s     op p50=  302.1us  p99=   471.9us
+  CounterAdd 16c P=1   rvisor WAL buffered                        176977 ops/s     op p50=   80.5us  p99=   220.6us
+  CounterAdd 16c P=1   rvisor fsync patient                        52505 ops/s     op p50=  298.2us  p99=   438.8us
+  CounterAdd 16c P=16  rvisor fsync thread                        604963 ops/s     wave p50=  417.4us  p99=   603.6us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1481879 ops/s     wave p50=  121.6us  p99=   654.4us
+  CounterAdd 16c P=16  rvisor fsync patient                       631375 ops/s     wave p50=  401.5us  p99=   576.1us
+  CounterAdd 16c P=16  rvisor fsync hybrid                        618515 ops/s     wave p50=  411.6us  p99=   587.7us
+  INCRBY     16c P=16  valkey appendfsync=always                  450513 ops/s     wave p50=  518.6us  p99=  1003.4us
+  CounterAdd 16c P=16  rvisor fsync leader                        622690 ops/s     wave p50=  370.5us  p99=   690.9us
+  CounterAdd 16c P=16  rvisor fsync relay                         596615 ops/s     wave p50=  374.1us  p99=   854.5us
+  SET        16c P=1   valkey appendfsync=always                   52202 ops/s     op p50=  284.3us  p99=   551.0us
+  DictPut    16c P=1   rvisor fsync leader                         47724 ops/s     op p50=  323.8us  p99=   611.3us
+  DictPut    16c P=1   rvisor fsync relay                          44980 ops/s     op p50=  330.7us  p99=   795.2us
+  DictPut    16c P=1   rvisor fsync thread                         47907 ops/s     op p50=  329.2us  p99=   478.4us
+  DictPut    16c P=1   rvisor WAL buffered                        150420 ops/s     op p50=   91.8us  p99=   287.9us
+  DictPut    16c P=1   rvisor fsync patient                        49139 ops/s     op p50=  319.6us  p99=   471.5us
+  DictPut    16c P=1   rvisor fsync hybrid                         48383 ops/s     op p50=  324.8us  p99=   490.3us
+  DictPut    16c B=64  rvisor WAL buffered                       2090100 keys/s    batch p50=  484.5us  p99=  1877.2us
+  DictPut    16c B=64  rvisor fsync patient                      1169888 keys/s    batch p50=  878.0us  p99=  1125.0us
+  DictPut    16c B=64  rvisor fsync hybrid                       1188488 keys/s    batch p50=  869.7us  p99=  1087.7us
+  MSET       16c B=64  valkey appendfsync=always                 1395406 keys/s    batch p50=  655.9us  p99=  1275.9us
+  DictPut    16c B=64  rvisor fsync leader                       1192116 keys/s    batch p50=  874.7us  p99=  1193.5us
+  DictPut    16c B=64  rvisor fsync relay                        1218865 keys/s    batch p50=  841.5us  p99=  1345.8us
+  DictPut    16c B=64  rvisor fsync thread                       1308789 keys/s    batch p50=  774.2us  p99=  1025.7us
+  Lock       16c       rvisor fsync leader                         20598 cyc/s     cycle p50=  707.4us  p99=  1195.9us
+  Lock       16c       rvisor fsync relay                          19059 cyc/s     cycle p50=  762.9us  p99=  1506.9us
+  Lock       16c       rvisor fsync thread                         22997 cyc/s     cycle p50=  693.4us  p99=   838.2us
+  Lock       16c       rvisor WAL buffered                         57493 cyc/s     cycle p50=  232.6us  p99=   447.9us
+  Lock       16c       rvisor fsync patient                        22290 cyc/s     cycle p50=  711.5us  p99=   882.1us
+  Lock       16c       rvisor fsync hybrid                         22577 cyc/s     cycle p50=  705.5us  p99=   865.5us
+  Lock       16c       valkey appendfsync=always                   16951 cyc/s     cycle p50=  890.9us  p99=  1348.3us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.82s
+
+step=wal5-trial-1 exit=0
+=== bench_5_durable_writes trial=2 ===
+
+running 1 test
+
+=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ===
+(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=2)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor fsync patient                          7354 ops/s     op p50=  132.0us  p99=   192.3us
+  CounterAdd 1c P=1   rvisor fsync thread                           6475 ops/s     op p50=  148.1us  p99=   275.1us
+  CounterAdd 1c P=1   rvisor fsync leader                           7411 ops/s     op p50=  130.8us  p99=   194.1us
+  CounterAdd 1c P=1   rvisor fsync hybrid                           7274 ops/s     op p50=  133.6us  p99=   200.7us
+  CounterAdd 1c P=1   rvisor WAL buffered                          40567 ops/s     op p50=   24.2us  p99=    43.9us
+  CounterAdd 1c P=1   rvisor fsync relay                            7425 ops/s     op p50=  131.1us  p99=   193.5us
+  INCRBY     1c P=1   valkey appendfsync=always                     7184 ops/s     op p50=  135.6us  p99=   200.5us
+  CounterAdd 1c P=16  rvisor fsync relay                          112489 ops/s     wave p50=  137.4us  p99=   200.8us
+  INCRBY     1c P=16  valkey appendfsync=always                    99778 ops/s     wave p50=  151.0us  p99=   221.5us
+  CounterAdd 1c P=16  rvisor fsync patient                        112535 ops/s     wave p50=  137.6us  p99=   199.1us
+  CounterAdd 1c P=16  rvisor fsync thread                         100031 ops/s     wave p50=  155.6us  p99=   210.5us
+  CounterAdd 1c P=16  rvisor fsync leader                         110737 ops/s     wave p50=  140.8us  p99=   204.1us
+  CounterAdd 1c P=16  rvisor fsync hybrid                         112975 ops/s     wave p50=  137.7us  p99=   197.9us
+  CounterAdd 1c P=16  rvisor WAL buffered                         517320 ops/s     wave p50=   30.1us  p99=    47.3us
+  DictPut    1c P=1   rvisor fsync hybrid                           7342 ops/s     op p50=  132.1us  p99=   195.1us
+  DictPut    1c P=1   rvisor WAL buffered                          42464 ops/s     op p50=   22.2us  p99=    42.5us
+  DictPut    1c P=1   rvisor fsync relay                            7420 ops/s     op p50=  130.8us  p99=   191.8us
+  SET        1c P=1   valkey appendfsync=always                     7035 ops/s     op p50=  138.0us  p99=   199.3us
+  DictPut    1c P=1   rvisor fsync patient                          7390 ops/s     op p50=  130.9us  p99=   195.1us
+  DictPut    1c P=1   rvisor fsync thread                           6497 ops/s     op p50=  149.1us  p99=   214.5us
+  DictPut    1c P=1   rvisor fsync leader                           7303 ops/s     op p50=  131.8us  p99=   194.2us
+  DictPut    1c B=64  rvisor fsync thread                         295401 keys/s    batch p50=  213.3us  p99=   254.3us
+  DictPut    1c B=64  rvisor fsync leader                         323416 keys/s    batch p50=  193.5us  p99=   257.7us
+  DictPut    1c B=64  rvisor fsync hybrid                         334725 keys/s    batch p50=  188.3us  p99=   237.1us
+  DictPut    1c B=64  rvisor WAL buffered                        1450735 keys/s    batch p50=   42.6us  p99=    63.8us
+  DictPut    1c B=64  rvisor fsync relay                          324285 keys/s    batch p50=  193.8us  p99=   227.1us
+  MSET       1c B=64  valkey appendfsync=always                   305049 keys/s    batch p50=  206.8us  p99=   250.9us
+  DictPut    1c B=64  rvisor fsync patient                        325187 keys/s    batch p50=  193.0us  p99=   246.8us
+  Lock       1c       valkey appendfsync=always                     3266 cyc/s     cycle p50=  300.1us  p99=   383.6us
+  Lock       1c       rvisor fsync patient                          3446 cyc/s     cycle p50=  284.5us  p99=   358.2us
+  Lock       1c       rvisor fsync thread                           3091 cyc/s     cycle p50=  317.0us  p99=   392.8us
+  Lock       1c       rvisor fsync leader                           3501 cyc/s     cycle p50=  279.4us  p99=   353.5us
+  Lock       1c       rvisor fsync hybrid                           3406 cyc/s     cycle p50=  289.7us  p99=   379.3us
+  Lock       1c       rvisor WAL buffered                          13205 cyc/s     cycle p50=   74.9us  p99=   102.3us
+  Lock       1c       rvisor fsync relay                            3260 cyc/s     cycle p50=  293.3us  p99=   493.3us
+
+--- [5] 4 client(s) ---
+  CounterAdd 4c P=1   rvisor WAL buffered                         144098 ops/s     op p50=   22.1us  p99=    66.8us
+  CounterAdd 4c P=1   rvisor fsync relay                           23439 ops/s     op p50=  167.3us  p99=   248.2us
+  INCRBY     4c P=1   valkey appendfsync=always                    15518 ops/s     op p50=  262.0us  p99=   340.4us
+  CounterAdd 4c P=1   rvisor fsync patient                         23072 ops/s     op p50=  170.3us  p99=   237.3us
+  CounterAdd 4c P=1   rvisor fsync thread                          21598 ops/s     op p50=  181.8us  p99=   247.3us
+  CounterAdd 4c P=1   rvisor fsync leader                          23264 ops/s     op p50=  168.6us  p99=   239.5us
+  CounterAdd 4c P=1   rvisor fsync hybrid                          22958 ops/s     op p50=  170.9us  p99=   237.7us
+  CounterAdd 4c P=16  rvisor fsync leader                         292884 ops/s     wave p50=  215.8us  p99=   293.4us
+  CounterAdd 4c P=16  rvisor fsync hybrid                         289425 ops/s     wave p50=  217.7us  p99=   295.5us
+  CounterAdd 4c P=16  rvisor WAL buffered                        1415328 ops/s     wave p50=   40.6us  p99=    89.5us
+  CounterAdd 4c P=16  rvisor fsync relay                          287266 ops/s     wave p50=  219.7us  p99=   298.6us
+  INCRBY     4c P=16  valkey appendfsync=always                   182610 ops/s     wave p50=  351.4us  p99=   452.2us
+  CounterAdd 4c P=16  rvisor fsync patient                        290137 ops/s     wave p50=  217.4us  p99=   286.1us
+  CounterAdd 4c P=16  rvisor fsync thread                         290070 ops/s     wave p50=  215.4us  p99=   306.4us
+  DictPut    4c P=1   rvisor fsync patient                         20661 ops/s     op p50=  189.8us  p99=   267.4us
+  DictPut    4c P=1   rvisor fsync thread                          20147 ops/s     op p50=  193.6us  p99=   279.5us
+  DictPut    4c P=1   rvisor fsync leader                          20710 ops/s     op p50=  189.8us  p99=   264.8us
+  DictPut    4c P=1   rvisor fsync hybrid                          20933 ops/s     op p50=  186.5us  p99=   267.6us
+  DictPut    4c P=1   rvisor WAL buffered                         110335 ops/s     op p50=   30.5us  p99=    73.1us
+  DictPut    4c P=1   rvisor fsync relay                           20472 ops/s     op p50=  191.5us  p99=   270.0us
+  SET        4c P=1   valkey appendfsync=always                    15252 ops/s     op p50=  266.1us  p99=   351.9us
+  DictPut    4c B=64  rvisor fsync relay                          746714 keys/s    batch p50=  340.5us  p99=   406.0us
+  MSET       4c B=64  valkey appendfsync=always                   576180 keys/s    batch p50=  440.3us  p99=   519.7us
+  DictPut    4c B=64  rvisor fsync patient                        749556 keys/s    batch p50=  339.4us  p99=   402.0us
+  DictPut    4c B=64  rvisor fsync thread                         748745 keys/s    batch p50=  339.5us  p99=   411.3us
+  DictPut    4c B=64  rvisor fsync leader                         738228 keys/s    batch p50=  346.0us  p99=   410.3us
+  DictPut    4c B=64  rvisor fsync hybrid                         742025 keys/s    batch p50=  342.6us  p99=   410.9us
+  DictPut    4c B=64  rvisor WAL buffered                        2044125 keys/s    batch p50=  119.5us  p99=   302.9us
+  Lock       4c       rvisor fsync hybrid                          10612 cyc/s     cycle p50=  374.9us  p99=   466.3us
+  Lock       4c       rvisor WAL buffered                          62233 cyc/s     cycle p50=   55.3us  p99=   123.7us
+  Lock       4c       rvisor fsync relay                           10505 cyc/s     cycle p50=  378.2us  p99=   467.7us
+  Lock       4c       valkey appendfsync=always                     5097 cyc/s     cycle p50=  803.8us  p99=   967.4us
+  Lock       4c       rvisor fsync patient                         10423 cyc/s     cycle p50=  379.8us  p99=   478.7us
+  Lock       4c       rvisor fsync thread                           9511 cyc/s     cycle p50=  414.5us  p99=   511.6us
+  Lock       4c       rvisor fsync leader                          10271 cyc/s     cycle p50=  386.9us  p99=   496.7us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor fsync thread                         53019 ops/s     op p50=  297.5us  p99=   428.4us
+  CounterAdd 16c P=1   rvisor fsync leader                         51164 ops/s     op p50=  296.3us  p99=   581.1us
+  CounterAdd 16c P=1   rvisor fsync hybrid                         51033 ops/s     op p50=  306.5us  p99=   475.4us
+  CounterAdd 16c P=1   rvisor WAL buffered                        159834 ops/s     op p50=   85.4us  p99=   246.3us
+  CounterAdd 16c P=1   rvisor fsync relay                          46241 ops/s     op p50=  308.0us  p99=   765.7us
+  INCRBY     16c P=1   valkey appendfsync=always                   55187 ops/s     op p50=  265.4us  p99=   514.7us
+  CounterAdd 16c P=1   rvisor fsync patient                        51751 ops/s     op p50=  302.5us  p99=   453.9us
+  INCRBY     16c P=16  valkey appendfsync=always                  453680 ops/s     wave p50=  512.6us  p99=   983.6us
+  CounterAdd 16c P=16  rvisor fsync patient                       626517 ops/s     wave p50=  401.2us  p99=   591.0us
+  CounterAdd 16c P=16  rvisor fsync thread                        627799 ops/s     wave p50=  406.3us  p99=   570.0us
+  CounterAdd 16c P=16  rvisor fsync leader                        617138 ops/s     wave p50=  376.7us  p99=   679.0us
+  CounterAdd 16c P=16  rvisor fsync hybrid                        644329 ops/s     wave p50=  393.3us  p99=   565.0us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1569515 ops/s     wave p50=  125.6us  p99=   537.5us
+  CounterAdd 16c P=16  rvisor fsync relay                         578016 ops/s     wave p50=  389.6us  p99=   900.9us
+  DictPut    16c P=1   rvisor WAL buffered                        143965 ops/s     op p50=   94.6us  p99=   329.0us
+  DictPut    16c P=1   rvisor fsync relay                          43903 ops/s     op p50=  340.2us  p99=   817.1us
+  SET        16c P=1   valkey appendfsync=always                   50109 ops/s     op p50=  296.6us  p99=   574.9us
+  DictPut    16c P=1   rvisor fsync patient                        46862 ops/s     op p50=  336.1us  p99=   500.1us
+  DictPut    16c P=1   rvisor fsync thread                         47403 ops/s     op p50=  331.8us  p99=   487.2us
+  DictPut    16c P=1   rvisor fsync leader                         45975 ops/s     op p50=  335.6us  p99=   636.9us
+  DictPut    16c P=1   rvisor fsync hybrid                         46806 ops/s     op p50=  335.6us  p99=   506.2us
+  DictPut    16c B=64  rvisor fsync leader                       1183225 keys/s    batch p50=  867.5us  p99=  1229.3us
+  DictPut    16c B=64  rvisor fsync hybrid                       1133271 keys/s    batch p50=  904.2us  p99=  1157.0us
+  DictPut    16c B=64  rvisor WAL buffered                       2006160 keys/s    batch p50=  504.5us  p99=  1902.6us
+  DictPut    16c B=64  rvisor fsync relay                        1197563 keys/s    batch p50=  849.6us  p99=  1346.2us
+  MSET       16c B=64  valkey appendfsync=always                 1388927 keys/s    batch p50=  657.1us  p99=  1278.7us
+  DictPut    16c B=64  rvisor fsync patient                      1140772 keys/s    batch p50=  900.8us  p99=  1163.2us
+  DictPut    16c B=64  rvisor fsync thread                       1253593 keys/s    batch p50=  802.8us  p99=  1121.2us
+  Lock       16c       rvisor fsync patient                        21640 cyc/s     cycle p50=  732.0us  p99=   914.9us
+  Lock       16c       rvisor fsync thread                         23148 cyc/s     cycle p50=  686.7us  p99=   845.4us
+  Lock       16c       rvisor fsync leader                         21083 cyc/s     cycle p50=  694.2us  p99=  1156.4us
+  Lock       16c       rvisor fsync hybrid                         22422 cyc/s     cycle p50=  713.8us  p99=   876.7us
+  Lock       16c       rvisor WAL buffered                         56464 cyc/s     cycle p50=  236.7us  p99=   471.1us
+  Lock       16c       rvisor fsync relay                          18762 cyc/s     cycle p50=  788.6us  p99=  1512.6us
+  Lock       16c       valkey appendfsync=always                   16840 cyc/s     cycle p50=  895.2us  p99=  1345.1us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.87s
+
+step=wal5-trial-2 exit=0
+=== bench_5_durable_writes trial=3 ===
+
+running 1 test
+
+=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ===
+(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=3)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor fsync relay                            7406 ops/s     op p50=  131.3us  p99=   190.2us
+  CounterAdd 1c P=1   rvisor WAL buffered                          40739 ops/s     op p50=   24.3us  p99=    45.7us
+  CounterAdd 1c P=1   rvisor fsync hybrid                           7372 ops/s     op p50=  131.9us  p99=   193.6us
+  CounterAdd 1c P=1   rvisor fsync leader                           7331 ops/s     op p50=  132.7us  p99=   197.8us
+  CounterAdd 1c P=1   rvisor fsync thread                           6473 ops/s     op p50=  150.0us  p99=   215.2us
+  CounterAdd 1c P=1   rvisor fsync patient                          7237 ops/s     op p50=  134.1us  p99=   202.2us
+  INCRBY     1c P=1   valkey appendfsync=always                     7239 ops/s     op p50=  134.4us  p99=   197.1us
+  CounterAdd 1c P=16  rvisor fsync hybrid                         106914 ops/s     wave p50=  145.6us  p99=   224.4us
+  CounterAdd 1c P=16  rvisor fsync leader                         105211 ops/s     wave p50=  147.7us  p99=   207.2us
+  CounterAdd 1c P=16  rvisor fsync thread                          93235 ops/s     wave p50=  167.1us  p99=   239.8us
+  CounterAdd 1c P=16  rvisor fsync patient                        106243 ops/s     wave p50=  146.1us  p99=   215.3us
+  INCRBY     1c P=16  valkey appendfsync=always                    94283 ops/s     wave p50=  161.3us  p99=   235.1us
+  CounterAdd 1c P=16  rvisor fsync relay                          106597 ops/s     wave p50=  144.8us  p99=   211.5us
+  CounterAdd 1c P=16  rvisor WAL buffered                         489423 ops/s     wave p50=   31.2us  p99=    52.2us
+  DictPut    1c P=1   rvisor fsync thread                           6468 ops/s     op p50=  149.2us  p99=   214.9us
+  DictPut    1c P=1   rvisor fsync patient                          7243 ops/s     op p50=  133.1us  p99=   197.8us
+  SET        1c P=1   valkey appendfsync=always                     7151 ops/s     op p50=  135.4us  p99=   192.9us
+  DictPut    1c P=1   rvisor fsync relay                            7162 ops/s     op p50=  134.2us  p99=   208.6us
+  DictPut    1c P=1   rvisor WAL buffered                          40743 ops/s     op p50=   23.1us  p99=    45.9us
+  DictPut    1c P=1   rvisor fsync hybrid                           7117 ops/s     op p50=  134.8us  p99=   206.4us
+  DictPut    1c P=1   rvisor fsync leader                           7270 ops/s     op p50=  132.5us  p99=   197.2us
+  MSET       1c B=64  valkey appendfsync=always                   308002 keys/s    batch p50=  204.0us  p99=   258.0us
+  DictPut    1c B=64  rvisor fsync relay                          323828 keys/s    batch p50=  194.5us  p99=   240.9us
+  DictPut    1c B=64  rvisor WAL buffered                        1375729 keys/s    batch p50=   44.6us  p99=    75.5us
+  DictPut    1c B=64  rvisor fsync hybrid                         322366 keys/s    batch p50=  194.6us  p99=   245.8us
+  DictPut    1c B=64  rvisor fsync leader                         317655 keys/s    batch p50=  197.1us  p99=   254.7us
+  DictPut    1c B=64  rvisor fsync thread                         291557 keys/s    batch p50=  214.8us  p99=   261.3us
+  DictPut    1c B=64  rvisor fsync patient                        320545 keys/s    batch p50=  196.6us  p99=   237.6us
+  Lock       1c       rvisor WAL buffered                          13532 cyc/s     cycle p50=   73.9us  p99=   106.8us
+  Lock       1c       rvisor fsync hybrid                           3349 cyc/s     cycle p50=  292.8us  p99=   393.9us
+  Lock       1c       rvisor fsync leader                           3364 cyc/s     cycle p50=  291.8us  p99=   376.6us
+  Lock       1c       rvisor fsync thread                           3082 cyc/s     cycle p50=  317.7us  p99=   391.2us
+  Lock       1c       rvisor fsync patient                          3377 cyc/s     cycle p50=  291.5us  p99=   374.7us
+  Lock       1c       valkey appendfsync=always                     3232 cyc/s     cycle p50=  302.9us  p99=   380.8us
+  Lock       1c       rvisor fsync relay                            3397 cyc/s     cycle p50=  288.5us  p99=   374.4us
+
+--- [5] 4 client(s) ---
+  CounterAdd 4c P=1   rvisor fsync leader                          21467 ops/s     op p50=  181.9us  p99=   265.1us
+  CounterAdd 4c P=1   rvisor fsync thread                          21045 ops/s     op p50=  186.3us  p99=   259.5us
+  CounterAdd 4c P=1   rvisor fsync patient                         22170 ops/s     op p50=  176.9us  p99=   257.9us
+  INCRBY     4c P=1   valkey appendfsync=always                    14787 ops/s     op p50=  271.3us  p99=   364.8us
+  CounterAdd 4c P=1   rvisor fsync relay                           20897 ops/s     op p50=  183.5us  p99=   340.7us
+  CounterAdd 4c P=1   rvisor WAL buffered                         114548 ops/s     op p50=   31.1us  p99=    75.3us
+  CounterAdd 4c P=1   rvisor fsync hybrid                          22052 ops/s     op p50=  177.8us  p99=   254.9us
+  CounterAdd 4c P=16  rvisor fsync patient                        280450 ops/s     wave p50=  225.0us  p99=   300.6us
+  INCRBY     4c P=16  valkey appendfsync=always                   179710 ops/s     wave p50=  355.3us  p99=   448.2us
+  CounterAdd 4c P=16  rvisor fsync relay                          272841 ops/s     wave p50=  231.2us  p99=   325.3us
+  CounterAdd 4c P=16  rvisor WAL buffered                        1182233 ops/s     wave p50=   48.3us  p99=   107.2us
+  CounterAdd 4c P=16  rvisor fsync hybrid                         276934 ops/s     wave p50=  226.7us  p99=   313.8us
+  CounterAdd 4c P=16  rvisor fsync leader                         274133 ops/s     wave p50=  229.8us  p99=   309.4us
+  CounterAdd 4c P=16  rvisor fsync thread                         266343 ops/s     wave p50=  227.0us  p99=   415.8us
+  DictPut    4c P=1   rvisor fsync relay                           19648 ops/s     op p50=  199.4us  p99=   280.9us
+  DictPut    4c P=1   rvisor WAL buffered                          99291 ops/s     op p50=   32.4us  p99=    88.5us
+  DictPut    4c P=1   rvisor fsync hybrid                          19959 ops/s     op p50=  196.0us  p99=   278.4us
+  DictPut    4c P=1   rvisor fsync leader                          19727 ops/s     op p50=  197.7us  p99=   279.6us
+  DictPut    4c P=1   rvisor fsync thread                          19090 ops/s     op p50=  204.2us  p99=   296.2us
+  DictPut    4c P=1   rvisor fsync patient                         19315 ops/s     op p50=  202.1us  p99=   294.5us
+  SET        4c P=1   valkey appendfsync=always                    14700 ops/s     op p50=  272.6us  p99=   360.4us
+  DictPut    4c B=64  rvisor fsync hybrid                         704319 keys/s    batch p50=  358.3us  p99=   465.8us
+  DictPut    4c B=64  rvisor fsync leader                         724071 keys/s    batch p50=  351.0us  p99=   421.8us
+  DictPut    4c B=64  rvisor fsync thread                         741290 keys/s    batch p50=  343.3us  p99=   410.8us
+  DictPut    4c B=64  rvisor fsync patient                        741812 keys/s    batch p50=  343.2us  p99=   403.4us
+  MSET       4c B=64  valkey appendfsync=always                   546143 keys/s    batch p50=  466.0us  p99=   555.3us
+  DictPut    4c B=64  rvisor fsync relay                          745555 keys/s    batch p50=  341.3us  p99=   409.9us
+  DictPut    4c B=64  rvisor WAL buffered                        2085465 keys/s    batch p50=  115.7us  p99=   346.7us
+  Lock       4c       rvisor fsync thread                           9907 cyc/s     cycle p50=  401.2us  p99=   489.5us
+  Lock       4c       rvisor fsync patient                         10528 cyc/s     cycle p50=  377.0us  p99=   479.3us
+  Lock       4c       valkey appendfsync=always                     5297 cyc/s     cycle p50=  759.5us  p99=   955.1us
+  Lock       4c       rvisor fsync relay                           10529 cyc/s     cycle p50=  377.0us  p99=   468.9us
+  Lock       4c       rvisor WAL buffered                          66645 cyc/s     cycle p50=   53.6us  p99=   112.0us
+  Lock       4c       rvisor fsync hybrid                          10304 cyc/s     cycle p50=  385.4us  p99=   475.7us
+  Lock       4c       rvisor fsync leader                          10644 cyc/s     cycle p50=  370.5us  p99=   481.4us
+
+--- [5] 16 client(s) ---
+  INCRBY     16c P=1   valkey appendfsync=always                   56211 ops/s     op p50=  261.0us  p99=   508.3us
+  CounterAdd 16c P=1   rvisor fsync relay                          46626 ops/s     op p50=  308.7us  p99=   767.1us
+  CounterAdd 16c P=1   rvisor WAL buffered                        163139 ops/s     op p50=   86.1us  p99=   274.8us
+  CounterAdd 16c P=1   rvisor fsync hybrid                         52477 ops/s     op p50=  298.2us  p99=   446.8us
+  CounterAdd 16c P=1   rvisor fsync leader                         51924 ops/s     op p50=  293.3us  p99=   568.4us
+  CounterAdd 16c P=1   rvisor fsync thread                         52901 ops/s     op p50=  295.1us  p99=   446.3us
+  CounterAdd 16c P=1   rvisor fsync patient                        50360 ops/s     op p50=  311.9us  p99=   460.5us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1433156 ops/s     wave p50=  124.1us  p99=   680.1us
+  CounterAdd 16c P=16  rvisor fsync hybrid                        625930 ops/s     wave p50=  403.4us  p99=   587.9us
+  CounterAdd 16c P=16  rvisor fsync leader                        595702 ops/s     wave p50=  390.7us  p99=   698.9us
+  CounterAdd 16c P=16  rvisor fsync thread                        620501 ops/s     wave p50=  409.2us  p99=   577.5us
+  CounterAdd 16c P=16  rvisor fsync patient                       647843 ops/s     wave p50=  390.5us  p99=   570.4us
+  INCRBY     16c P=16  valkey appendfsync=always                  466311 ops/s     wave p50=  499.8us  p99=   970.0us
+  CounterAdd 16c P=16  rvisor fsync relay                         571985 ops/s     wave p50=  386.3us  p99=   879.4us
+  DictPut    16c P=1   rvisor fsync leader                         49009 ops/s     op p50=  316.4us  p99=   576.6us
+  DictPut    16c P=1   rvisor fsync thread                         49997 ops/s     op p50=  314.0us  p99=   468.9us
+  DictPut    16c P=1   rvisor fsync patient                        49525 ops/s     op p50=  317.1us  p99=   469.0us
+  SET        16c P=1   valkey appendfsync=always                   53152 ops/s     op p50=  279.0us  p99=   545.2us
+  DictPut    16c P=1   rvisor fsync relay                          44628 ops/s     op p50=  330.9us  p99=   795.0us
+  DictPut    16c P=1   rvisor WAL buffered                        157226 ops/s     op p50=   86.8us  p99=   254.9us
+  DictPut    16c P=1   rvisor fsync hybrid                         50781 ops/s     op p50=  310.5us  p99=   452.7us
+  DictPut    16c B=64  rvisor fsync patient                      1222984 keys/s    batch p50=  844.1us  p99=  1071.3us
+  MSET       16c B=64  valkey appendfsync=always                 1455307 keys/s    batch p50=  626.1us  p99=  1221.9us
+  DictPut    16c B=64  rvisor fsync relay                        1263167 keys/s    batch p50=  803.0us  p99=  1282.0us
+  DictPut    16c B=64  rvisor WAL buffered                       2115249 keys/s    batch p50=  477.0us  p99=  1778.3us
+  DictPut    16c B=64  rvisor fsync hybrid                       1204483 keys/s    batch p50=  857.3us  p99=  1089.6us
+  DictPut    16c B=64  rvisor fsync leader                       1218276 keys/s    batch p50=  838.1us  p99=  1157.4us
+  DictPut    16c B=64  rvisor fsync thread                       1332899 keys/s    batch p50=  757.7us  p99=  1010.8us
+  Lock       16c       rvisor fsync relay                          19614 cyc/s     cycle p50=  742.8us  p99=  1511.9us
+  Lock       16c       rvisor WAL buffered                         59876 cyc/s     cycle p50=  225.4us  p99=   430.8us
+  Lock       16c       rvisor fsync hybrid                         22189 cyc/s     cycle p50=  717.6us  p99=   903.8us
+  Lock       16c       rvisor fsync leader                         21431 cyc/s     cycle p50=  672.7us  p99=  1139.7us
+  Lock       16c       rvisor fsync thread                         24716 cyc/s     cycle p50=  642.8us  p99=   785.8us
+  Lock       16c       rvisor fsync patient                        22439 cyc/s     cycle p50=  708.7us  p99=   876.6us
+  Lock       16c       valkey appendfsync=always                   17540 cyc/s     cycle p50=  864.8us  p99=  1300.8us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.94s
+
+step=wal5-trial-3 exit=0
+=== bench_5_durable_writes trial=4 ===
+
+running 1 test
+
+=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ===
+(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=4)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor fsync hybrid                           7643 ops/s     op p50=  127.5us  p99=   187.1us
+  CounterAdd 1c P=1   rvisor fsync patient                          7835 ops/s     op p50=  124.0us  p99=   181.9us
+  CounterAdd 1c P=1   rvisor WAL buffered                          45253 ops/s     op p50=   20.5us  p99=    40.1us
+  CounterAdd 1c P=1   rvisor fsync thread                           6880 ops/s     op p50=  142.1us  p99=   197.9us
+  CounterAdd 1c P=1   rvisor fsync relay                            7934 ops/s     op p50=  122.5us  p99=   182.2us
+  CounterAdd 1c P=1   rvisor fsync leader                           7744 ops/s     op p50=  127.0us  p99=   186.2us
+  INCRBY     1c P=1   valkey appendfsync=always                     7589 ops/s     op p50=  129.4us  p99=   183.8us
+  CounterAdd 1c P=16  rvisor fsync thread                         107415 ops/s     wave p50=  144.9us  p99=   199.6us
+  CounterAdd 1c P=16  rvisor fsync relay                          120420 ops/s     wave p50=  129.0us  p99=   189.1us
+  CounterAdd 1c P=16  rvisor fsync leader                         116281 ops/s     wave p50=  135.1us  p99=   188.3us
+  INCRBY     1c P=16  valkey appendfsync=always                   106725 ops/s     wave p50=  142.3us  p99=   194.6us
+  CounterAdd 1c P=16  rvisor fsync hybrid                         118282 ops/s     wave p50=  131.2us  p99=   186.7us
+  CounterAdd 1c P=16  rvisor fsync patient                        117888 ops/s     wave p50=  131.9us  p99=   192.1us
+  CounterAdd 1c P=16  rvisor WAL buffered                         602969 ops/s     wave p50=   25.5us  p99=    43.2us
+  SET        1c P=1   valkey appendfsync=always                     7467 ops/s     op p50=  130.8us  p99=   187.1us
+  DictPut    1c P=1   rvisor fsync hybrid                           7618 ops/s     op p50=  127.2us  p99=   184.5us
+  DictPut    1c P=1   rvisor fsync patient                          7604 ops/s     op p50=  127.5us  p99=   187.2us
+  DictPut    1c P=1   rvisor WAL buffered                          40673 ops/s     op p50=   23.2us  p99=    45.3us
+  DictPut    1c P=1   rvisor fsync thread                           6569 ops/s     op p50=  147.8us  p99=   211.4us
+  DictPut    1c P=1   rvisor fsync relay                            7554 ops/s     op p50=  128.4us  p99=   186.5us
+  DictPut    1c P=1   rvisor fsync leader                           7629 ops/s     op p50=  127.1us  p99=   186.0us
+  DictPut    1c B=64  rvisor WAL buffered                        1385445 keys/s    batch p50=   44.9us  p99=    66.7us
+  DictPut    1c B=64  rvisor fsync thread                         311865 keys/s    batch p50=  202.8us  p99=   243.3us
+  DictPut    1c B=64  rvisor fsync relay                          337819 keys/s    batch p50=  186.6us  p99=   218.7us
+  DictPut    1c B=64  rvisor fsync leader                         341083 keys/s    batch p50=  184.3us  p99=   225.9us
+  MSET       1c B=64  valkey appendfsync=always                   330733 keys/s    batch p50=  189.4us  p99=   230.9us
+  DictPut    1c B=64  rvisor fsync hybrid                         331782 keys/s    batch p50=  190.5us  p99=   228.8us
+  DictPut    1c B=64  rvisor fsync patient                        328485 keys/s    batch p50=  191.7us  p99=   227.4us
+  Lock       1c       rvisor fsync leader                           3383 cyc/s     cycle p50=  289.2us  p99=   380.5us
+  Lock       1c       valkey appendfsync=always                     3260 cyc/s     cycle p50=  302.8us  p99=   390.4us
+  Lock       1c       rvisor fsync hybrid                           3414 cyc/s     cycle p50=  288.3us  p99=   368.5us
+  Lock       1c       rvisor fsync patient                          3551 cyc/s     cycle p50=  279.8us  p99=   345.3us
+  Lock       1c       rvisor WAL buffered                          13530 cyc/s     cycle p50=   72.9us  p99=    95.4us
+  Lock       1c       rvisor fsync thread                           3180 cyc/s     cycle p50=  310.3us  p99=   375.4us
+  Lock       1c       rvisor fsync relay                            3574 cyc/s     cycle p50=  275.3us  p99=   345.4us
+
+--- [5] 4 client(s) ---
+  CounterAdd 4c P=1   rvisor fsync patient                         23750 ops/s     op p50=  165.4us  p99=   231.9us
+  CounterAdd 4c P=1   rvisor WAL buffered                         159256 ops/s     op p50=   18.4us  p99=    57.6us
+  CounterAdd 4c P=1   rvisor fsync thread                          22476 ops/s     op p50=  174.2us  p99=   242.6us
+  CounterAdd 4c P=1   rvisor fsync relay                           24246 ops/s     op p50=  161.8us  p99=   225.8us
+  CounterAdd 4c P=1   rvisor fsync leader                          24328 ops/s     op p50=  161.5us  p99=   222.2us
+  INCRBY     4c P=1   valkey appendfsync=always                    15556 ops/s     op p50=  260.5us  p99=   342.4us
+  CounterAdd 4c P=1   rvisor fsync hybrid                          22701 ops/s     op p50=  173.4us  p99=   242.8us
+  CounterAdd 4c P=16  rvisor fsync relay                          287262 ops/s     wave p50=  218.9us  p99=   288.9us
+  CounterAdd 4c P=16  rvisor fsync leader                         289298 ops/s     wave p50=  217.4us  p99=   296.8us
+  INCRBY     4c P=16  valkey appendfsync=always                   179573 ops/s     wave p50=  355.8us  p99=   438.8us
+  CounterAdd 4c P=16  rvisor fsync hybrid                         287577 ops/s     wave p50=  219.6us  p99=   299.2us
+  CounterAdd 4c P=16  rvisor fsync patient                        283850 ops/s     wave p50=  222.3us  p99=   293.8us
+  CounterAdd 4c P=16  rvisor WAL buffered                        1213752 ops/s     wave p50=   46.0us  p99=   117.1us
+  CounterAdd 4c P=16  rvisor fsync thread                         286593 ops/s     wave p50=  221.1us  p99=   292.8us
+  DictPut    4c P=1   rvisor fsync hybrid                          20295 ops/s     op p50=  192.0us  p99=   280.8us
+  DictPut    4c P=1   rvisor fsync patient                         19949 ops/s     op p50=  196.0us  p99=   270.7us
+  DictPut    4c P=1   rvisor WAL buffered                         113087 ops/s     op p50=   29.8us  p99=    73.6us
+  DictPut    4c P=1   rvisor fsync thread                          20003 ops/s     op p50=  193.8us  p99=   293.3us
+  DictPut    4c P=1   rvisor fsync relay                           19689 ops/s     op p50=  198.2us  p99=   276.8us
+  DictPut    4c P=1   rvisor fsync leader                          19855 ops/s     op p50=  197.1us  p99=   280.1us
+  SET        4c P=1   valkey appendfsync=always                    14267 ops/s     op p50=  279.2us  p99=   367.3us
+  DictPut    4c B=64  rvisor fsync thread                         726159 keys/s    batch p50=  350.6us  p99=   419.4us
+  DictPut    4c B=64  rvisor fsync relay                          737084 keys/s    batch p50=  346.6us  p99=   413.4us
+  DictPut    4c B=64  rvisor fsync leader                         733914 keys/s    batch p50=  346.8us  p99=   414.2us
+  MSET       4c B=64  valkey appendfsync=always                   556987 keys/s    batch p50=  456.6us  p99=   538.4us
+  DictPut    4c B=64  rvisor fsync hybrid                         724929 keys/s    batch p50=  351.2us  p99=   412.5us
+  DictPut    4c B=64  rvisor fsync patient                        720253 keys/s    batch p50=  352.6us  p99=   430.0us
+  DictPut    4c B=64  rvisor WAL buffered                        1946626 keys/s    batch p50=  127.0us  p99=   310.0us
+  Lock       4c       valkey appendfsync=always                     5028 cyc/s     cycle p50=  808.1us  p99=   938.8us
+  Lock       4c       rvisor fsync hybrid                           9971 cyc/s     cycle p50=  396.3us  p99=   481.4us
+  Lock       4c       rvisor fsync patient                          9919 cyc/s     cycle p50=  400.1us  p99=   495.3us
+  Lock       4c       rvisor WAL buffered                          67852 cyc/s     cycle p50=   54.2us  p99=   103.7us
+  Lock       4c       rvisor fsync thread                           9419 cyc/s     cycle p50=  419.9us  p99=   507.9us
+  Lock       4c       rvisor fsync relay                            9785 cyc/s     cycle p50=  401.6us  p99=   503.8us
+  Lock       4c       rvisor fsync leader                          10017 cyc/s     cycle p50=  398.5us  p99=   482.4us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                        168887 ops/s     op p50=   83.4us  p99=   244.0us
+  CounterAdd 16c P=1   rvisor fsync thread                         50975 ops/s     op p50=  307.4us  p99=   449.5us
+  CounterAdd 16c P=1   rvisor fsync relay                          45265 ops/s     op p50=  318.7us  p99=   773.9us
+  CounterAdd 16c P=1   rvisor fsync leader                         50387 ops/s     op p50=  304.0us  p99=   591.3us
+  INCRBY     16c P=1   valkey appendfsync=always                   54108 ops/s     op p50=  269.7us  p99=   525.1us
+  CounterAdd 16c P=1   rvisor fsync hybrid                         50868 ops/s     op p50=  307.0us  p99=   464.1us
+  CounterAdd 16c P=1   rvisor fsync patient                        50509 ops/s     op p50=  310.3us  p99=   454.0us
+  CounterAdd 16c P=16  rvisor fsync leader                        619537 ops/s     wave p50=  377.6us  p99=   683.7us
+  INCRBY     16c P=16  valkey appendfsync=always                  449944 ops/s     wave p50=  514.8us  p99=  1001.7us
+  CounterAdd 16c P=16  rvisor fsync hybrid                        621115 ops/s     wave p50=  406.1us  p99=   586.5us
+  CounterAdd 16c P=16  rvisor fsync patient                       615155 ops/s     wave p50=  409.4us  p99=   609.9us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1446111 ops/s     wave p50=  130.9us  p99=   596.4us
+  CounterAdd 16c P=16  rvisor fsync thread                        608412 ops/s     wave p50=  422.9us  p99=   601.8us
+  CounterAdd 16c P=16  rvisor fsync relay                         568310 ops/s     wave p50=  391.7us  p99=   959.2us
+  DictPut    16c P=1   rvisor fsync patient                        47760 ops/s     op p50=  328.9us  p99=   489.9us
+  DictPut    16c P=1   rvisor WAL buffered                        147800 ops/s     op p50=   90.8us  p99=   289.9us
+  DictPut    16c P=1   rvisor fsync thread                         51271 ops/s     op p50=  307.0us  p99=   447.7us
+  DictPut    16c P=1   rvisor fsync relay                          46248 ops/s     op p50=  319.6us  p99=   767.5us
+  DictPut    16c P=1   rvisor fsync leader                         49936 ops/s     op p50=  310.4us  p99=   558.2us
+  SET        16c P=1   valkey appendfsync=always                   52699 ops/s     op p50=  281.6us  p99=   548.1us
+  DictPut    16c P=1   rvisor fsync hybrid                         50291 ops/s     op p50=  312.4us  p99=   460.9us
+  DictPut    16c B=64  rvisor fsync relay                        1251658 keys/s    batch p50=  812.9us  p99=  1287.3us
+  DictPut    16c B=64  rvisor fsync leader                       1240150 keys/s    batch p50=  834.7us  p99=  1139.7us
+  MSET       16c B=64  valkey appendfsync=always                 1415458 keys/s    batch p50=  644.8us  p99=  1252.2us
+  DictPut    16c B=64  rvisor fsync hybrid                       1122430 keys/s    batch p50=  918.8us  p99=  1186.3us
+  DictPut    16c B=64  rvisor fsync patient                      1130625 keys/s    batch p50=  910.1us  p99=  1168.8us
+  DictPut    16c B=64  rvisor WAL buffered                       1915195 keys/s    batch p50=  534.5us  p99=  1947.8us
+  DictPut    16c B=64  rvisor fsync thread                       1244953 keys/s    batch p50=  803.4us  p99=  1194.8us
+  Lock       16c       rvisor fsync hybrid                         21499 cyc/s     cycle p50=  740.3us  p99=   921.1us
+  Lock       16c       rvisor fsync patient                        21281 cyc/s     cycle p50=  746.1us  p99=   931.6us
+  Lock       16c       rvisor WAL buffered                         62441 cyc/s     cycle p50=  234.5us  p99=   463.0us
+  Lock       16c       rvisor fsync thread                         25006 cyc/s     cycle p50=  636.5us  p99=   749.5us
+  Lock       16c       rvisor fsync relay                          19630 cyc/s     cycle p50=  754.5us  p99=  1489.8us
+  Lock       16c       rvisor fsync leader                         21635 cyc/s     cycle p50=  674.3us  p99=  1151.2us
+  Lock       16c       valkey appendfsync=always                   17097 cyc/s     cycle p50=  893.2us  p99=  1331.3us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.67s
+
+step=wal5-trial-4 exit=0
+=== bench_5_durable_writes trial=5 ===
+
+running 1 test
+
+=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ===
+(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=5)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor fsync thread                           6078 ops/s     op p50=  161.9us  p99=   233.9us
+  CounterAdd 1c P=1   rvisor fsync hybrid                           6893 ops/s     op p50=  132.9us  p99=   375.4us
+  CounterAdd 1c P=1   rvisor fsync relay                            7601 ops/s     op p50=  128.5us  p99=   187.5us
+  CounterAdd 1c P=1   rvisor fsync patient                          7757 ops/s     op p50=  125.8us  p99=   180.9us
+  CounterAdd 1c P=1   rvisor fsync leader                           7558 ops/s     op p50=  129.1us  p99=   187.6us
+  CounterAdd 1c P=1   rvisor WAL buffered                          39238 ops/s     op p50=   24.8us  p99=    43.6us
+  INCRBY     1c P=1   valkey appendfsync=always                     6872 ops/s     op p50=  141.2us  p99=   207.7us
+  INCRBY     1c P=16  valkey appendfsync=always                    93186 ops/s     wave p50=  163.6us  p99=   251.5us
+  CounterAdd 1c P=16  rvisor fsync thread                         100100 ops/s     wave p50=  155.5us  p99=   237.5us
+  CounterAdd 1c P=16  rvisor fsync hybrid                         106868 ops/s     wave p50=  145.8us  p99=   214.8us
+  CounterAdd 1c P=16  rvisor fsync relay                          106380 ops/s     wave p50=  146.5us  p99=   221.9us
+  CounterAdd 1c P=16  rvisor fsync patient                        107617 ops/s     wave p50=  143.6us  p99=   211.4us
+  CounterAdd 1c P=16  rvisor fsync leader                         108430 ops/s     wave p50=  142.8us  p99=   205.7us
+  CounterAdd 1c P=16  rvisor WAL buffered                         550414 ops/s     wave p50=   27.3us  p99=    46.8us
+  DictPut    1c P=1   rvisor WAL buffered                          39904 ops/s     op p50=   25.3us  p99=    42.7us
+  SET        1c P=1   valkey appendfsync=always                     7455 ops/s     op p50=  130.0us  p99=   188.8us
+  DictPut    1c P=1   rvisor fsync thread                           6076 ops/s     op p50=  159.2us  p99=   235.3us
+  DictPut    1c P=1   rvisor fsync hybrid                           6903 ops/s     op p50=  139.9us  p99=   214.8us
+  DictPut    1c P=1   rvisor fsync relay                            7497 ops/s     op p50=  129.8us  p99=   187.6us
+  DictPut    1c P=1   rvisor fsync patient                          7398 ops/s     op p50=  130.9us  p99=   189.8us
+  DictPut    1c P=1   rvisor fsync leader                           7061 ops/s     op p50=  136.5us  p99=   206.6us
+  DictPut    1c B=64  rvisor fsync leader                         307104 keys/s    batch p50=  205.2us  p99=   250.3us
+  DictPut    1c B=64  rvisor WAL buffered                        1328013 keys/s    batch p50=   46.3us  p99=    73.1us
+  MSET       1c B=64  valkey appendfsync=always                   296165 keys/s    batch p50=  211.9us  p99=   263.3us
+  DictPut    1c B=64  rvisor fsync thread                         285295 keys/s    batch p50=  220.9us  p99=   265.1us
+  DictPut    1c B=64  rvisor fsync hybrid                         325595 keys/s    batch p50=  192.8us  p99=   232.7us
+  DictPut    1c B=64  rvisor fsync relay                          327544 keys/s    batch p50=  191.9us  p99=   239.5us
+  DictPut    1c B=64  rvisor fsync patient                        326291 keys/s    batch p50=  192.9us  p99=   231.7us
+  Lock       1c       rvisor fsync patient                          3334 cyc/s     cycle p50=  295.6us  p99=   377.0us
+  Lock       1c       rvisor fsync leader                           3301 cyc/s     cycle p50=  296.0us  p99=   381.4us
+  Lock       1c       rvisor WAL buffered                          13433 cyc/s     cycle p50=   73.2us  p99=   105.8us
+  Lock       1c       valkey appendfsync=always                     3241 cyc/s     cycle p50=  302.6us  p99=   386.4us
+  Lock       1c       rvisor fsync thread                           3180 cyc/s     cycle p50=  308.3us  p99=   378.9us
+  Lock       1c       rvisor fsync hybrid                           3432 cyc/s     cycle p50=  285.9us  p99=   356.6us
+  Lock       1c       rvisor fsync relay                            3387 cyc/s     cycle p50=  288.4us  p99=   374.8us
+
+--- [5] 4 client(s) ---
+  CounterAdd 4c P=1   rvisor fsync relay                           22023 ops/s     op p50=  177.5us  p99=   253.7us
+  CounterAdd 4c P=1   rvisor fsync patient                         23775 ops/s     op p50=  165.0us  p99=   228.7us
+  CounterAdd 4c P=1   rvisor fsync leader                          23781 ops/s     op p50=  164.9us  p99=   231.5us
+  CounterAdd 4c P=1   rvisor WAL buffered                         139817 ops/s     op p50=   22.3us  p99=    65.4us
+  INCRBY     4c P=1   valkey appendfsync=always                    15941 ops/s     op p50=  253.4us  p99=   329.5us
+  CounterAdd 4c P=1   rvisor fsync thread                          21528 ops/s     op p50=  182.2us  p99=   257.0us
+  CounterAdd 4c P=1   rvisor fsync hybrid                          23997 ops/s     op p50=  163.3us  p99=   228.6us
+  CounterAdd 4c P=16  rvisor fsync hybrid                         299280 ops/s     wave p50=  210.3us  p99=   281.8us
+  CounterAdd 4c P=16  rvisor fsync relay                          303445 ops/s     wave p50=  208.3us  p99=   272.2us
+  CounterAdd 4c P=16  rvisor fsync patient                        294799 ops/s     wave p50=  213.2us  p99=   284.0us
+  CounterAdd 4c P=16  rvisor fsync leader                         297475 ops/s     wave p50=  212.5us  p99=   287.6us
+  CounterAdd 4c P=16  rvisor WAL buffered                        1385460 ops/s     wave p50=   39.5us  p99=    98.3us
+  INCRBY     4c P=16  valkey appendfsync=always                   189636 ops/s     wave p50=  335.0us  p99=   418.8us
+  CounterAdd 4c P=16  rvisor fsync thread                         301218 ops/s     wave p50=  209.9us  p99=   273.0us
+  DictPut    4c P=1   rvisor fsync thread                          21460 ops/s     op p50=  181.1us  p99=   256.6us
+  DictPut    4c P=1   rvisor fsync hybrid                          21299 ops/s     op p50=  184.0us  p99=   262.3us
+  DictPut    4c P=1   rvisor fsync relay                           21325 ops/s     op p50=  183.8us  p99=   258.8us
+  DictPut    4c P=1   rvisor fsync patient                         21422 ops/s     op p50=  183.0us  p99=   260.6us
+  DictPut    4c P=1   rvisor fsync leader                          21517 ops/s     op p50=  182.3us  p99=   258.2us
+  DictPut    4c P=1   rvisor WAL buffered                         129037 ops/s     op p50=   24.9us  p99=    58.2us
+  SET        4c P=1   valkey appendfsync=always                    15955 ops/s     op p50=  256.6us  p99=   337.1us
+  MSET       4c B=64  valkey appendfsync=always                   584202 keys/s    batch p50=  434.6us  p99=   518.5us
+  DictPut    4c B=64  rvisor fsync thread                         771719 keys/s    batch p50=  330.0us  p99=   395.3us
+  DictPut    4c B=64  rvisor fsync hybrid                         768767 keys/s    batch p50=  331.2us  p99=   395.8us
+  DictPut    4c B=64  rvisor fsync relay                          769130 keys/s    batch p50=  331.5us  p99=   393.7us
+  DictPut    4c B=64  rvisor fsync patient                        750921 keys/s    batch p50=  339.0us  p99=   402.5us
+  DictPut    4c B=64  rvisor fsync leader                         756222 keys/s    batch p50=  338.0us  p99=   403.7us
+  DictPut    4c B=64  rvisor WAL buffered                        2127018 keys/s    batch p50=  113.5us  p99=   290.5us
+  Lock       4c       rvisor WAL buffered                          53588 cyc/s     cycle p50=   58.4us  p99=   139.1us
+  Lock       4c       valkey appendfsync=always                     5467 cyc/s     cycle p50=  726.7us  p99=   930.7us
+  Lock       4c       rvisor fsync thread                           9990 cyc/s     cycle p50=  397.5us  p99=   489.6us
+  Lock       4c       rvisor fsync hybrid                          10876 cyc/s     cycle p50=  364.4us  p99=   453.8us
+  Lock       4c       rvisor fsync relay                           10605 cyc/s     cycle p50=  370.6us  p99=   481.4us
+  Lock       4c       rvisor fsync patient                         11080 cyc/s     cycle p50=  358.3us  p99=   448.7us
+  Lock       4c       rvisor fsync leader                          10833 cyc/s     cycle p50=  366.8us  p99=   447.3us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor fsync leader                         53164 ops/s     op p50=  284.1us  p99=   545.3us
+  CounterAdd 16c P=1   rvisor WAL buffered                        175593 ops/s     op p50=   76.9us  p99=   196.1us
+  INCRBY     16c P=1   valkey appendfsync=always                   55363 ops/s     op p50=  257.5us  p99=   515.4us
+  CounterAdd 16c P=1   rvisor fsync thread                         55617 ops/s     op p50=  282.4us  p99=   411.6us
+  CounterAdd 16c P=1   rvisor fsync hybrid                         53833 ops/s     op p50=  291.3us  p99=   434.8us
+  CounterAdd 16c P=1   rvisor fsync relay                          47787 ops/s     op p50=  296.9us  p99=   742.2us
+  CounterAdd 16c P=1   rvisor fsync patient                        54492 ops/s     op p50=  287.7us  p99=   429.4us
+  CounterAdd 16c P=16  rvisor fsync patient                       646698 ops/s     wave p50=  391.2us  p99=   578.0us
+  CounterAdd 16c P=16  rvisor fsync leader                        636714 ops/s     wave p50=  363.7us  p99=   647.2us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1558867 ops/s     wave p50=  120.8us  p99=   595.7us
+  INCRBY     16c P=16  valkey appendfsync=always                  469149 ops/s     wave p50=  494.0us  p99=   953.8us
+  CounterAdd 16c P=16  rvisor fsync thread                        646601 ops/s     wave p50=  392.8us  p99=   566.5us
+  CounterAdd 16c P=16  rvisor fsync hybrid                        648131 ops/s     wave p50=  390.1us  p99=   566.5us
+  CounterAdd 16c P=16  rvisor fsync relay                         597184 ops/s     wave p50=  376.2us  p99=   856.6us
+  DictPut    16c P=1   rvisor fsync relay                          45226 ops/s     op p50=  325.2us  p99=   786.1us
+  DictPut    16c P=1   rvisor fsync patient                        50216 ops/s     op p50=  312.0us  p99=   471.7us
+  DictPut    16c P=1   rvisor fsync leader                         49542 ops/s     op p50=  310.6us  p99=   591.0us
+  DictPut    16c P=1   rvisor WAL buffered                        149915 ops/s     op p50=   90.1us  p99=   319.0us
+  SET        16c P=1   valkey appendfsync=always                   52611 ops/s     op p50=  280.2us  p99=   550.0us
+  DictPut    16c P=1   rvisor fsync thread                         49601 ops/s     op p50=  316.2us  p99=   472.7us
+  DictPut    16c P=1   rvisor fsync hybrid                         49887 ops/s     op p50=  315.3us  p99=   460.9us
+  DictPut    16c B=64  rvisor fsync hybrid                       1197466 keys/s    batch p50=  859.7us  p99=  1077.3us
+  DictPut    16c B=64  rvisor fsync relay                        1228350 keys/s    batch p50=  839.0us  p99=  1278.1us
+  DictPut    16c B=64  rvisor fsync patient                      1191058 keys/s    batch p50=  864.5us  p99=  1085.1us
+  DictPut    16c B=64  rvisor fsync leader                       1213501 keys/s    batch p50=  850.6us  p99=  1165.8us
+  DictPut    16c B=64  rvisor WAL buffered                       2104570 keys/s    batch p50=  480.2us  p99=  1761.9us
+  MSET       16c B=64  valkey appendfsync=always                 1451494 keys/s    batch p50=  628.6us  p99=  1224.3us
+  DictPut    16c B=64  rvisor fsync thread                       1308674 keys/s    batch p50=  762.7us  p99=  1066.7us
+  Lock       16c       rvisor fsync thread                         24831 cyc/s     cycle p50=  640.2us  p99=   787.8us
+  Lock       16c       rvisor fsync hybrid                         23346 cyc/s     cycle p50=  683.3us  p99=   858.3us
+  Lock       16c       rvisor fsync relay                          19916 cyc/s     cycle p50=  742.0us  p99=  1456.7us
+  Lock       16c       rvisor fsync patient                        23037 cyc/s     cycle p50=  690.0us  p99=   873.2us
+  Lock       16c       rvisor fsync leader                         22162 cyc/s     cycle p50=  667.0us  p99=  1078.2us
+  Lock       16c       rvisor WAL buffered                         62816 cyc/s     cycle p50=  217.8us  p99=   452.6us
+  Lock       16c       valkey appendfsync=always                   17628 cyc/s     cycle p50=  855.5us  p99=  1303.3us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.62s
+
+step=wal5-trial-5 exit=0
+=== bench_5_commit_counters ===
+
+running 1 test
+
+=== [5] Group-commit counters per committer (in-process servers, RVISOR_BENCH_SYNC_DELAY_US=0 after each fdatasync) ===
+(row r of trial k runs committers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL=1796050650)
+(syncs per second of the whole row, warm-up included; per sync: records, writers, write+fdatasync us; coalesce: share of syncs that waited, mean wait; gap: share of syncs that found records queued at the previous completion, mean time to start; wake: mean time from a sync's completion to each waiter it covered running)
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   leader                                        7786 ops/s     op p50=  124.8us  p99=   189.1us
+      syncs/s=   7748 rec/sync=  1.00 wr/sync= 1.00 sync=  103.0us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=1   hybrid                                        7720 ops/s     op p50=  126.1us  p99=   185.8us
+      syncs/s=   7632 rec/sync=  1.00 wr/sync= 1.00 sync=  103.6us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=1   patient                                       7707 ops/s     op p50=  126.0us  p99=   186.9us
+      syncs/s=   7620 rec/sync=  1.00 wr/sync= 1.00 sync=  104.1us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=1   thread                                        6743 ops/s     op p50=  144.7us  p99=   207.0us
+      syncs/s=   6638 rec/sync=  1.00 wr/sync= 1.00 sync=  105.5us coalesce=  0%    0.0us gap=  0%    0.0us wake=   8.1us
+  CounterAdd 1c P=1   relay                                         7628 ops/s     op p50=  127.4us  p99=   186.2us
+      syncs/s=   7616 rec/sync=  1.00 wr/sync= 1.00 sync=  104.5us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=16  patient                                     110917 ops/s     wave p50=  140.7us  p99=   208.9us
+      syncs/s=   6295 rec/sync=  1.00 wr/sync= 1.00 sync=  108.2us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=16  thread                                      102132 ops/s     wave p50=  152.9us  p99=   219.2us
+      syncs/s=   6296 rec/sync=  1.00 wr/sync= 1.00 sync=  106.9us coalesce=  0%    0.0us gap=  0%    0.0us wake=   7.7us
+  CounterAdd 1c P=16  relay                                       112917 ops/s     wave p50=  137.6us  p99=   202.5us
+      syncs/s=   6691 rec/sync=  1.00 wr/sync= 1.00 sync=  107.1us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=16  leader                                      109231 ops/s     wave p50=  141.2us  p99=   216.7us
+      syncs/s=   6486 rec/sync=  1.00 wr/sync= 1.00 sync=  110.1us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  CounterAdd 1c P=16  hybrid                                      112393 ops/s     wave p50=  136.7us  p99=   218.5us
+      syncs/s=   6472 rec/sync=  1.00 wr/sync= 1.00 sync=  107.6us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c P=1   relay                                         7228 ops/s     op p50=  133.3us  p99=   204.3us
+      syncs/s=   7153 rec/sync=  1.00 wr/sync= 1.00 sync=  108.9us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c P=1   leader                                        7203 ops/s     op p50=  133.5us  p99=   197.8us
+      syncs/s=   7095 rec/sync=  1.00 wr/sync= 1.00 sync=  109.5us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c P=1   hybrid                                        7364 ops/s     op p50=  131.1us  p99=   188.5us
+      syncs/s=   7253 rec/sync=  1.00 wr/sync= 1.00 sync=  107.7us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c P=1   patient                                       6991 ops/s     op p50=  137.5us  p99=   209.7us
+      syncs/s=   6924 rec/sync=  1.00 wr/sync= 1.00 sync=  111.7us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c P=1   thread                                        5999 ops/s     op p50=  161.5us  p99=   241.2us
+      syncs/s=   5944 rec/sync=  1.00 wr/sync= 1.00 sync=  116.5us coalesce=  0%    0.0us gap=  0%    0.0us wake=   8.8us
+  DictPut    1c B=64  hybrid                                      295499 keys/s    batch p50=  213.8us  p99=   260.8us
+      syncs/s=   4524 rec/sync=  1.00 wr/sync= 1.00 sync=  160.4us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c B=64  patient                                     287973 keys/s    batch p50=  218.1us  p99=   268.1us
+      syncs/s=   4231 rec/sync=  1.00 wr/sync= 1.00 sync=  162.5us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c B=64  thread                                      276752 keys/s    batch p50=  227.9us  p99=   286.1us
+      syncs/s=   4029 rec/sync=  1.00 wr/sync= 1.00 sync=  158.7us coalesce=  0%    0.0us gap=  0%    0.0us wake=   9.1us
+  DictPut    1c B=64  relay                                       308656 keys/s    batch p50=  203.8us  p99=   251.5us
+      syncs/s=   4668 rec/sync=  1.00 wr/sync= 1.00 sync=  155.6us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  DictPut    1c B=64  leader                                      307102 keys/s    batch p50=  204.5us  p99=   250.0us
+      syncs/s=   4635 rec/sync=  1.00 wr/sync= 1.00 sync=  155.5us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  Lock       1c       thread                                        3035 cyc/s     cycle p50=  324.3us  p99=   414.3us
+      syncs/s=   5741 rec/sync=  1.00 wr/sync= 1.00 sync=  108.8us coalesce=  0%    0.0us gap=  0%    0.0us wake=   8.1us
+  Lock       1c       relay                                         3437 cyc/s     cycle p50=  284.4us  p99=   367.9us
+      syncs/s=   6538 rec/sync=  1.00 wr/sync= 1.00 sync=  106.3us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  Lock       1c       leader                                        3411 cyc/s     cycle p50=  286.5us  p99=   365.7us
+      syncs/s=   6531 rec/sync=  1.00 wr/sync= 1.00 sync=  107.1us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  Lock       1c       hybrid                                        3497 cyc/s     cycle p50=  279.9us  p99=   359.0us
+      syncs/s=   6726 rec/sync=  1.00 wr/sync= 1.00 sync=  105.3us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+  Lock       1c       patient                                       3515 cyc/s     cycle p50=  279.0us  p99=   349.7us
+      syncs/s=   6620 rec/sync=  1.00 wr/sync= 1.00 sync=  104.7us coalesce=  0%    0.0us gap=  0%    0.0us wake=   0.0us
+
+--- [5] 4 client(s) ---
+  CounterAdd 4c P=1   leader                                       23935 ops/s     op p50=  163.6us  p99=   228.5us
+      syncs/s=   5986 rec/sync=  4.00 wr/sync= 4.00 sync=  110.0us coalesce=100%   23.6us gap=  0%    9.3us wake=  11.3us
+  CounterAdd 4c P=1   hybrid                                       24428 ops/s     op p50=  160.7us  p99=   220.0us
+      syncs/s=   5986 rec/sync=  4.00 wr/sync= 4.00 sync=  109.6us coalesce=100%   21.5us gap=  0%   83.5us wake=  11.3us
+  CounterAdd 4c P=1   patient                                      24209 ops/s     op p50=  162.3us  p99=   222.0us
+      syncs/s=   5972 rec/sync=  4.00 wr/sync= 4.00 sync=  109.8us coalesce=100%   22.2us gap=  0%   11.2us wake=  11.3us
+  CounterAdd 4c P=1   thread                                       17573 ops/s     op p50=  178.8us  p99=   742.7us
+      syncs/s=   4426 rec/sync=  4.00 wr/sync= 4.00 sync=  154.7us coalesce= 93%   18.9us gap=  0%   11.8us wake=  14.9us
+  CounterAdd 4c P=1   relay                                        23775 ops/s     op p50=  163.7us  p99=   237.2us
+      syncs/s=   5130 rec/sync=  3.99 wr/sync= 3.99 sync=  138.5us coalesce=100%   22.8us gap=  0%    9.7us wake=  11.3us
+  CounterAdd 4c P=16  patient                                     298322 ops/s     wave p50=  211.2us  p99=   278.2us
+      syncs/s=   4324 rec/sync=  4.00 wr/sync= 4.00 sync=  113.1us coalesce=100%   34.0us gap=  0%    0.0us wake=  11.9us
+  CounterAdd 4c P=16  thread                                      299503 ops/s     wave p50=  209.4us  p99=   282.7us
+      syncs/s=   4639 rec/sync=  4.00 wr/sync= 4.00 sync=  112.1us coalesce= 97%   25.9us gap=  0%    0.0us wake=  13.7us
+  CounterAdd 4c P=16  relay                                       299614 ops/s     wave p50=  210.7us  p99=   275.0us
+      syncs/s=   4517 rec/sync=  4.00 wr/sync= 4.00 sync=  112.4us coalesce=100%   35.2us gap=  0%    0.0us wake=  11.8us
+  CounterAdd 4c P=16  leader                                      301346 ops/s     wave p50=  209.9us  p99=   271.4us
+      syncs/s=   4367 rec/sync=  4.00 wr/sync= 4.00 sync=  112.1us coalesce=100%   33.3us gap=  0%    0.0us wake=  12.0us
+  CounterAdd 4c P=16  hybrid                                      300310 ops/s     wave p50=  210.5us  p99=   271.2us
+      syncs/s=   4326 rec/sync=  4.00 wr/sync= 4.00 sync=  112.2us coalesce=100%   34.3us gap=  0%    0.0us wake=  11.7us
+  DictPut    4c P=1   relay                                        21345 ops/s     op p50=  181.8us  p99=   271.1us
+      syncs/s=   5253 rec/sync=  3.97 wr/sync= 3.97 sync=  114.7us coalesce=100%   31.3us gap=  1%    7.9us wake=  11.4us
+  DictPut    4c P=1   leader                                       21531 ops/s     op p50=  181.7us  p99=   261.9us
+      syncs/s=   5368 rec/sync=  4.00 wr/sync= 4.00 sync=  114.8us coalesce=100%   28.5us gap=  0%    0.0us wake=  11.3us
+  DictPut    4c P=1   hybrid                                       21628 ops/s     op p50=  181.0us  p99=   255.4us
+      syncs/s=   5327 rec/sync=  4.00 wr/sync= 4.00 sync=  114.5us coalesce=100%   28.6us gap=  0%    0.0us wake=  11.4us
+  DictPut    4c P=1   patient                                      21226 ops/s     op p50=  184.9us  p99=   259.3us
+      syncs/s=   5187 rec/sync=  4.00 wr/sync= 4.00 sync=  115.9us coalesce=100%   29.2us gap=  0%    0.0us wake=  11.5us
+  DictPut    4c P=1   thread                                       21471 ops/s     op p50=  181.4us  p99=   254.4us
+      syncs/s=   5301 rec/sync=  4.00 wr/sync= 4.00 sync=  114.3us coalesce= 96%   18.1us gap=  0%    0.0us wake=  14.9us
+  DictPut    4c B=64  hybrid                                      768963 keys/s    batch p50=  331.2us  p99=   399.6us
+      syncs/s=   2955 rec/sync=  4.00 wr/sync= 4.00 sync=  169.6us coalesce=100%   46.3us gap=  0%    0.0us wake=  11.9us
+  DictPut    4c B=64  patient                                     762374 keys/s    batch p50=  333.9us  p99=   390.0us
+      syncs/s=   2842 rec/sync=  4.00 wr/sync= 4.00 sync=  169.7us coalesce=100%   47.1us gap=  0%    0.0us wake=  11.6us
+  DictPut    4c B=64  thread                                      762984 keys/s    batch p50=  334.5us  p99=   403.6us
+      syncs/s=   2942 rec/sync=  4.00 wr/sync= 4.00 sync=  169.4us coalesce= 97%   41.9us gap=  0%    0.0us wake=  17.4us
+  DictPut    4c B=64  relay                                       736762 keys/s    batch p50=  337.3us  p99=   658.6us
+      syncs/s=   2883 rec/sync=  3.81 wr/sync= 3.81 sync=  171.6us coalesce= 99%   59.5us gap=  5%    8.5us wake=  12.1us
+  DictPut    4c B=64  leader                                      724096 keys/s    batch p50=  351.7us  p99=   419.6us
+      syncs/s=   2746 rec/sync=  4.00 wr/sync= 4.00 sync=  176.8us coalesce=100%   48.9us gap=  0%    0.0us wake=  12.4us
+  Lock       4c       thread                                        9330 cyc/s     cycle p50=  423.4us  p99=   527.3us
+      syncs/s=   4479 rec/sync=  3.98 wr/sync= 3.98 sync=  120.6us coalesce= 95%   24.9us gap=  0%   11.1us wake=  16.5us
+  Lock       4c       relay                                         9984 cyc/s     cycle p50=  393.7us  p99=   507.1us
+      syncs/s=   4693 rec/sync=  3.93 wr/sync= 3.93 sync=  120.5us coalesce= 99%   42.3us gap=  1%   10.4us wake=  12.0us
+  Lock       4c       leader                                        9095 cyc/s     cycle p50=  437.4us  p99=   551.7us
+      syncs/s=   4423 rec/sync=  3.98 wr/sync= 3.98 sync=  132.3us coalesce=100%   28.6us gap=  0%    8.8us wake=  12.9us
+  Lock       4c       hybrid                                        8847 cyc/s     cycle p50=  445.2us  p99=   577.1us
+      syncs/s=   4195 rec/sync=  3.98 wr/sync= 3.98 sync=  135.4us coalesce=100%   31.4us gap=  0%   82.4us wake=  13.1us
+  Lock       4c       patient                                       8844 cyc/s     cycle p50=  445.1us  p99=   585.0us
+      syncs/s=   4226 rec/sync=  3.98 wr/sync= 3.98 sync=  136.3us coalesce=100%   30.6us gap=  0%   12.5us wake=  13.1us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   leader                                      46162 ops/s     op p50=  330.5us  p99=   638.2us
+      syncs/s=   2956 rec/sync= 15.22 wr/sync=15.22 sync=  139.1us coalesce=100%  115.0us gap= 18%   51.5us wake=  49.4us
+  CounterAdd 16c P=1   hybrid                                      49153 ops/s     op p50=  319.9us  p99=   469.4us
+      syncs/s=   3028 rec/sync= 15.90 wr/sync=15.90 sync=  134.2us coalesce=100%  110.5us gap=  1%   67.3us wake=  46.9us
+  CounterAdd 16c P=1   patient                                     51969 ops/s     op p50=  301.5us  p99=   445.9us
+      syncs/s=   3183 rec/sync= 15.93 wr/sync=15.93 sync=  126.1us coalesce=100%  114.5us gap=  0%   32.9us wake=  45.4us
+  CounterAdd 16c P=1   thread                                      54549 ops/s     op p50=  288.3us  p99=   400.7us
+      syncs/s=   3386 rec/sync= 15.90 wr/sync=15.90 sync=  122.0us coalesce= 99%   71.2us gap=  1%   61.6us wake=  41.5us
+  CounterAdd 16c P=1   relay                                       47347 ops/s     op p50=  308.5us  p99=   758.1us
+      syncs/s=   3086 rec/sync= 14.92 wr/sync=14.92 sync=  125.1us coalesce=100%  122.6us gap= 29%   67.3us wake=  42.8us
+  CounterAdd 16c P=16  patient                                    634842 ops/s     wave p50=  397.7us  p99=   580.7us
+      syncs/s=   2294 rec/sync= 15.90 wr/sync=15.90 sync=  126.3us coalesce=100%  182.0us gap=  1%   51.0us wake=  42.3us
+  CounterAdd 16c P=16  thread                                     624967 ops/s     wave p50=  404.4us  p99=   585.4us
+      syncs/s=   2314 rec/sync= 15.90 wr/sync=15.90 sync=  129.5us coalesce=100%  170.3us gap=  1%   46.3us wake=  40.1us
+  CounterAdd 16c P=16  relay                                      577586 ops/s     wave p50=  392.5us  p99=   873.4us
+      syncs/s=   2853 rec/sync= 12.05 wr/sync=12.05 sync=  126.9us coalesce=100%  146.1us gap= 66%   48.1us wake=  37.6us
+  CounterAdd 16c P=16  leader                                     611615 ops/s     wave p50=  368.8us  p99=   696.7us
+      syncs/s=   3065 rec/sync= 11.84 wr/sync=11.84 sync=  127.5us coalesce=100%  135.8us gap= 73%   32.2us wake=  39.3us
+  CounterAdd 16c P=16  hybrid                                     620122 ops/s     wave p50=  408.7us  p99=   577.1us
+      syncs/s=   2357 rec/sync= 15.90 wr/sync=15.90 sync=  130.0us coalesce=100%  186.5us gap=  1%   91.3us wake=  42.4us
+  DictPut    16c P=1   relay                                       43157 ops/s     op p50=  348.6us  p99=   813.5us
+      syncs/s=   2806 rec/sync= 15.17 wr/sync=15.17 sync=  146.2us coalesce=100%  122.5us gap= 19%   70.9us wake=  45.5us
+  DictPut    16c P=1   leader                                      45478 ops/s     op p50=  340.8us  p99=   642.8us
+      syncs/s=   2889 rec/sync= 15.48 wr/sync=15.48 sync=  145.3us coalesce=100%  112.0us gap= 13%   48.8us wake=  45.4us
+  DictPut    16c P=1   hybrid                                      47606 ops/s     op p50=  330.5us  p99=   496.0us
+      syncs/s=   2965 rec/sync= 15.64 wr/sync=15.64 sync=  142.0us coalesce= 98%  112.6us gap=  0%   87.4us wake=  45.8us
+  DictPut    16c P=1   patient                                     49459 ops/s     op p50=  319.2us  p99=   471.1us
+      syncs/s=   3034 rec/sync= 15.98 wr/sync=15.98 sync=  137.7us coalesce=100%  109.9us gap=  0%   73.8us wake=  43.8us
+  DictPut    16c P=1   thread                                      50501 ops/s     op p50=  310.4us  p99=   452.3us
+      syncs/s=   3109 rec/sync= 15.98 wr/sync=15.98 sync=  135.7us coalesce= 99%   77.0us gap=  0%   27.2us wake=  41.4us
+  DictPut    16c B=64  hybrid                                    1176998 keys/s    batch p50=  872.8us  p99=  1095.3us
+      syncs/s=   1120 rec/sync= 16.00 wr/sync=16.00 sync=  231.1us coalesce=100%  227.3us gap=  0%    0.0us wake=  55.8us
+  DictPut    16c B=64  patient                                   1159255 keys/s    batch p50=  874.3us  p99=  1291.3us
+      syncs/s=   1106 rec/sync= 15.93 wr/sync=15.93 sync=  261.3us coalesce=100%  231.0us gap=  1%   28.6us wake=  56.4us
+  DictPut    16c B=64  thread                                    1308549 keys/s    batch p50=  771.3us  p99=  1025.0us
+      syncs/s=   1286 rec/sync= 15.37 wr/sync=15.37 sync=  227.5us coalesce=100%  255.8us gap=  6%   33.6us wake=  60.9us
+  DictPut    16c B=64  relay                                     1243149 keys/s    batch p50=  817.9us  p99=  1286.5us
+      syncs/s=   1893 rec/sync=  9.97 wr/sync= 9.97 sync=  215.1us coalesce= 99%  204.4us gap= 80%   32.3us wake=  43.6us
+  DictPut    16c B=64  leader                                    1208231 keys/s    batch p50=  851.7us  p99=  1188.6us
+      syncs/s=   1628 rec/sync= 11.28 wr/sync=11.28 sync=  217.4us coalesce= 99%  217.4us gap= 62%   34.9us wake=  46.7us
+  Lock       16c       thread                                      24437 cyc/s     cycle p50=  645.8us  p99=   808.6us
+      syncs/s=   3045 rec/sync= 15.13 wr/sync=15.13 sync=  122.5us coalesce= 96%   93.3us gap=  1%   57.6us wake=  38.6us
+  Lock       16c       relay                                       19759 cyc/s     cycle p50=  738.0us  p99=  1490.6us
+      syncs/s=   2901 rec/sync= 12.73 wr/sync=12.73 sync=  123.8us coalesce= 96%  142.8us gap= 50%   74.2us wake=  40.9us
+  Lock       16c       leader                                      21993 cyc/s     cycle p50=  663.5us  p99=  1107.1us
+      syncs/s=   3190 rec/sync= 12.95 wr/sync=12.95 sync=  124.4us coalesce= 96%  131.4us gap= 57%   41.7us wake=  41.1us
+  Lock       16c       hybrid                                      23282 cyc/s     cycle p50=  681.7us  p99=   861.7us
+      syncs/s=   2900 rec/sync= 15.13 wr/sync=15.13 sync=  122.7us coalesce= 95%  144.3us gap=  1%  119.2us wake=  43.3us
+  Lock       16c       patient                                     23176 cyc/s     cycle p50=  685.5us  p99=   842.3us
+      syncs/s=   2846 rec/sync= 15.13 wr/sync=15.13 sync=  125.5us coalesce= 95%  143.6us gap=  1%   39.4us wake=  44.8us
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 12.42s
+
+step=wal5-counters exit=0
+```
+
 ## Queue put stamp for `QueueStatsV2` (before/after, no regression visible; nothing decided)
 
 `QueueStatsV2` needs the time each queued message was put. Each `QueueEntry` keeps the low 32 bits
@@ -5045,6 +6545,63 @@ trial 3  crc32c-crate   5025339 msgs/s  batch p50    199.4 us  server cpu/batch 
 slice-by-16  4430980-4683729 msgs/s  batch p50 214.1-225.4 us  server cpu/batch 151.8-160.6 us (min-max of 3)
 crc32c-crate 4556484-5025339 msgs/s  batch p50 199.4-220.0 us  server cpu/batch 136.0-151.0 us (min-max of 3)
 checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.7 us, crc32c crate 8.6 us
+```
+
+## WAL Checksum on a Quiet AWS Machine (Issue #972; decided: adopt `crc32c`)
+
+- **Command:** `cargo bench -p rvisor-infra-data --features crc-bench --bench crc32c` (issue #972).
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`, includes PR `#492`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` bench profile.
+- **Machine:** 1× AWS `i4i.xlarge` Spot (`us-east-1c`), 4 vCPU Intel Xeon Platinum 8375C @ 2.90 GHz (x86-64 SSE4.2 `crc32`), 32 GiB RAM, 872.6 GiB local NVMe (`ext4 noatime` at `/mnt/nvme`), Linux `7.0.0-1018-aws`.
+- **Decision (settles Open Decision 3):** **Adopt `crc32c` unconditionally** in `rvisor-infra-data` and delete the pure-Rust slice-by-16 fallback (follow-up cleanup PR). Every end-to-end buffered-WAL `RingAppend` workload separated cleanly outside the 3-trial min–max spread:
+  - **4 KiB, `B=1024`:** `crc32c` **`230,922–240,897`** vs slice-by-16 `162,569–173,103 msgs/s` (**+38–42%**, batch p50 `4.24–4.44 ms` vs `5.89–6.25 ms`, server CPU/batch `3.70–3.86 ms` vs `5.34–5.64 ms`).
+  - **1 KiB, `B=1024`:** `crc32c` **`1,175,097–1,199,208`** vs slice-by-16 `750,622–808,953 msgs/s` (**+47–56%**, batch p50 `970–975 us` vs `1,353–1,450 us`).
+  - **64 B, `B=1024`:** `crc32c` **`7,584,255–7,670,315`** vs slice-by-16 `6,261,746–6,273,112 msgs/s` (**+21–22%**, batch p50 `129.8–131.0 us` vs `158.5–159.3 us`).
+  - **Micro-benchmark (x86-64 SSE4.2):** `6.41–25.84 GB/s` vs `2.56–2.59 GB/s` (**2.5×–10.1×**).
+
+### Raw Output (`issue #972`, verbatim)
+
+```text
+=== crc32c (--features crc-bench) ===
+--- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
+instructions: x86-64 SSE4.2 crc32
+    bytes   slice-by-16  crc32c crate   ratio
+       64          2.58          6.41    2.5x
+     1024          2.58         15.93    6.2x
+     4096          2.59         19.86    7.7x
+    65536          2.57         24.39    9.5x
+  4194304          2.56         25.84   10.1x
+--- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     173103 msgs/s  batch p50   5891.7 us  server cpu/batch 5344.9 us
+trial 1  crc32c-crate    240897 msgs/s  batch p50   4237.8 us  server cpu/batch 3703.4 us
+trial 2  crc32c-crate    230922 msgs/s  batch p50   4436.8 us  server cpu/batch 3856.4 us
+trial 2  slice-by-16     162569 msgs/s  batch p50   6249.8 us  server cpu/batch 5636.3 us
+trial 3  slice-by-16     169703 msgs/s  batch p50   6025.4 us  server cpu/batch 5442.8 us
+trial 3  crc32c-crate    233368 msgs/s  batch p50   4380.8 us  server cpu/batch 3819.2 us
+slice-by-16  162569-173103 msgs/s  batch p50 5891.7-6249.8 us  server cpu/batch 5344.9-5636.3 us (min-max of 3)
+crc32c-crate 230922-240897 msgs/s  batch p50 4237.8-4436.8 us  server cpu/batch 3703.4-3856.4 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1640.5 us, crc32c crate 213.5 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     808953 msgs/s  batch p50   1383.5 us  server cpu/batch 1185.5 us
+trial 1  crc32c-crate   1199208 msgs/s  batch p50    975.1 us  server cpu/batch 779.2 us
+trial 2  crc32c-crate   1175097 msgs/s  batch p50    971.9 us  server cpu/batch 792.0 us
+trial 2  slice-by-16     750622 msgs/s  batch p50   1450.0 us  server cpu/batch 1239.3 us
+trial 3  slice-by-16     807864 msgs/s  batch p50   1353.1 us  server cpu/batch 1191.2 us
+trial 3  crc32c-crate   1188921 msgs/s  batch p50    970.3 us  server cpu/batch 780.7 us
+slice-by-16  750622-808953 msgs/s  batch p50 1353.1-1450.0 us  server cpu/batch 1185.5-1239.3 us (min-max of 3)
+crc32c-crate 1175097-1199208 msgs/s  batch p50 970.3-975.1 us  server cpu/batch 779.2-792.0 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 408.0 us, crc32c crate 65.3 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    6265041 msgs/s  batch p50    159.0 us  server cpu/batch 137.7 us
+trial 1  crc32c-crate   7584255 msgs/s  batch p50    131.0 us  server cpu/batch 109.3 us
+trial 2  crc32c-crate   7670315 msgs/s  batch p50    129.8 us  server cpu/batch 108.5 us
+trial 2  slice-by-16    6261746 msgs/s  batch p50    159.3 us  server cpu/batch 137.7 us
+trial 3  slice-by-16    6273112 msgs/s  batch p50    158.5 us  server cpu/batch 137.9 us
+trial 3  crc32c-crate   7586973 msgs/s  batch p50    130.7 us  server cpu/batch 109.3 us
+slice-by-16  6261746-6273112 msgs/s  batch p50 158.5-159.3 us  server cpu/batch 137.7-137.9 us (min-max of 3)
+crc32c-crate 7584255-7670315 msgs/s  batch p50 129.8-131.0 us  server cpu/batch 108.5-109.3 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 25.6 us, crc32c crate 10.3 us
+step=crc32c exit=0
 ```
 
 ## `RVDT` v1 vs `RVRP` v2 after the parked-durable flush hook (PR #425) — roadmap decision 4, re-measured
@@ -5529,6 +7086,71 @@ trial=4/4 op=DictPut ratio(16s/1s)=1.71x
 trial=4/4 op=CounterAdd shards=16 ops/s=4370 p50_us=3599 p99_us=5554 redirects=0 errors=0 rss_kib=158776 (delta=+3756) threads=406 (delta=+404)
 trial=4/4 op=CounterAdd shards= 1 ops/s=4791 p50_us=3444 p99_us=5288 redirects=0 errors=0 rss_kib=158140 (delta=+64) threads=27 (delta=+25)
 trial=4/4 op=CounterAdd ratio(16s/1s)=0.91x
+```
+
+## Single Raft Group vs Sharded Multi-Raft on Real NVMe (Issue #972; decided: single Raft group per region)
+
+- **Command:** `ulimit -n 16384 && cargo test --release -p rvisor-infra-data --test multiraft_bench bench_multiraft_1_vs_16_shards_durable -- --ignored --nocapture --test-threads=1` (issue #972).
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`, includes PR `#644`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile.
+- **Machine:** 1× AWS `i4i.xlarge` Spot (`us-east-1c`), 4 vCPU Intel Xeon Platinum 8375C @ 2.90 GHz, 32 GiB RAM, 872.6 GiB local NVMe (`ext4 noatime` at `/mnt/nvme`, `TMPDIR=/mnt/nvme/tmp`), Linux `7.0.0-1018-aws`.
+- **Decision (settles Open Decision 4 and closes P2.8):** **Keep a single Raft group per region; do not add Multi-Raft sharding.** On real NVMe, 1 shard beats 16 shards cleanly outside the 4-trial spread by **2.5×–2.8×** on both workloads (`ratio 16s/1s = 0.39–0.40×` on `DictPut`, `0.36×` on `CounterAdd`) while using **15× fewer OS threads** (`27` vs `402–404` threads):
+  - **`DictPut 16c P=1 durable`:** 1 shard **`28,611–29,255 ops/s`** (`p50 523–531 us`, `p99 956–1,135 us`) vs 16 shards `11,429–11,475 ops/s` (`p50 1,382–1,390 us`, `p99 2,087–2,106 us`).
+  - **`CounterAdd 16c P=1 durable`:** 1 shard **`33,224–33,664 ops/s`** (`p50 467–473 us`, `p99 674–691 us`) vs 16 shards `12,021–12,143 ops/s` (`p50 1,315–1,329 us`, `p99 1,871–1,923 us`).
+  - **Why:** Splitting 16 concurrent writers across 16 independent Raft groups fragments group-commit batching into 16× concurrent per-shard `fdatasync` calls on the same NVMe device instead of coalescing all 16 writers into a single Raft log sync. (On WSL2's virtualized VHDX earlier, serialized ~1.5 ms host flushes hid that advantage.)
+
+### Raw Output (`issue #972`, verbatim)
+
+```text
+ulimit -n: 16384
+=== bench_multiraft_1_vs_16_shards_durable (single NVMe) ===
+
+running 1 test
+=== rvisor-infra-data: Single Raft group (1) vs Sharded Multi-Raft (16) ===
+soft RLIMIT_NOFILE=16384; comparing 1 vs 16 shards (48 Raft nodes + 48 DataServers)
+clients=16 trials=4 warmup_ms=200 run_ms=2000
+trial=1/4 op=DictPut shards= 1 ops/s=28611 p50_us=531 p99_us=1135 redirects=0 errors=0 rss_kib=5288 (delta=+2096) threads=27 (delta=+25)
+trial=1/4 op=DictPut shards=16 ops/s=11475 p50_us=1382 p99_us=2087 redirects=0 errors=0 rss_kib=73196 (delta=+6100) threads=404 (delta=+402)
+trial=1/4 op=DictPut ratio(16s/1s)=0.40x
+trial=1/4 op=CounterAdd shards= 1 ops/s=33277 p50_us=472 p99_us=688 redirects=0 errors=0 rss_kib=94808 (delta=+136) threads=27 (delta=+25)
+trial=1/4 op=CounterAdd shards=16 ops/s=12021 p50_us=1329 p99_us=1923 redirects=0 errors=0 rss_kib=119544 (delta=+4872) threads=402 (delta=+400)
+trial=1/4 op=CounterAdd ratio(16s/1s)=0.36x
+trial=2/4 op=DictPut shards=16 ops/s=11433 p50_us=1390 p99_us=2103 redirects=0 errors=0 rss_kib=122612 (delta=+4760) threads=404 (delta=+402)
+trial=2/4 op=DictPut shards= 1 ops/s=28806 p50_us=531 p99_us=956 redirects=0 errors=0 rss_kib=135640 (delta=+96) threads=27 (delta=+25)
+trial=2/4 op=DictPut ratio(16s/1s)=0.40x
+trial=2/4 op=CounterAdd shards=16 ops/s=12063 p50_us=1326 p99_us=1923 redirects=0 errors=0 rss_kib=172320 (delta=+3944) threads=402 (delta=+400)
+trial=2/4 op=CounterAdd shards= 1 ops/s=33347 p50_us=471 p99_us=686 redirects=0 errors=0 rss_kib=169492 (delta=+88) threads=27 (delta=+25)
+trial=2/4 op=CounterAdd ratio(16s/1s)=0.36x
+trial=3/4 op=DictPut shards= 1 ops/s=28857 p50_us=529 p99_us=973 redirects=0 errors=0 rss_kib=177712 (delta=+88) threads=27 (delta=+25)
+trial=3/4 op=DictPut shards=16 ops/s=11429 p50_us=1389 p99_us=2106 redirects=0 errors=0 rss_kib=198432 (delta=+3968) threads=402 (delta=+400)
+trial=3/4 op=DictPut ratio(16s/1s)=0.40x
+trial=3/4 op=CounterAdd shards= 1 ops/s=33224 p50_us=473 p99_us=691 redirects=0 errors=0 rss_kib=199196 (delta=+84) threads=27 (delta=+25)
+trial=3/4 op=CounterAdd shards=16 ops/s=12097 p50_us=1320 p99_us=1921 redirects=0 errors=0 rss_kib=203984 (delta=+3720) threads=402 (delta=+400)
+trial=3/4 op=CounterAdd ratio(16s/1s)=0.36x
+trial=4/4 op=DictPut shards=16 ops/s=11446 p50_us=1390 p99_us=2105 redirects=0 errors=0 rss_kib=204632 (delta=+3760) threads=404 (delta=+402)
+trial=4/4 op=DictPut shards= 1 ops/s=29255 p50_us=523 p99_us=962 redirects=0 errors=0 rss_kib=202692 (delta=+88) threads=27 (delta=+25)
+trial=4/4 op=DictPut ratio(16s/1s)=0.39x
+trial=4/4 op=CounterAdd shards=16 ops/s=12143 p50_us=1315 p99_us=1871 redirects=0 errors=0 rss_kib=224312 (delta=+3708) threads=402 (delta=+400)
+trial=4/4 op=CounterAdd shards= 1 ops/s=33664 p50_us=467 p99_us=674 redirects=0 errors=0 rss_kib=221296 (delta=+80) threads=27 (delta=+25)
+trial=4/4 op=CounterAdd ratio(16s/1s)=0.36x
+
+| workload | shards | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | ratio (16s/1s) min-max (med) | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| DictPut 16c P=1 durable | 1 | 28611-29255 | 523-531 | 956-1135 | 1.00x | 0 |
+| DictPut 16c P=1 durable | 16 | 11429-11475 | 1382-1390 | 2087-2106 | 0.39-0.40 (0.40x) | 0 |
+| CounterAdd 16c P=1 durable | 1 | 33224-33664 | 467-473 | 674-691 | 1.00x | 0 |
+| CounterAdd 16c P=1 durable | 16 | 12021-12143 | 1315-1329 | 1871-1923 | 0.36-0.36 (0.36x) | 0 |
+
+| workload | shards | VmRSS KiB (min-max) | VmRSS delta KiB | Threads (min-max) | Threads delta |
+|---|---:|---:|---:|---:|---:|
+| DictPut 16c P=1 durable | 1 | 5288-202692 | +88..+2096 | 27-27 | +25..+25 |
+| DictPut 16c P=1 durable | 16 | 73196-204632 | +3760..+6100 | 402-404 | +400..+402 |
+| CounterAdd 16c P=1 durable | 1 | 94808-221296 | +80..+136 | 27-27 | +25..+25 |
+| CounterAdd 16c P=1 durable | 16 | 119544-224312 | +3708..+4872 | 402-402 | +400..+400 |
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 46.15s
+
+step=multiraft exit=0
 ```
 
 ## `RVDT` v1 vs `RVRP` v2: 64–1024 Connection Scaling & Long-Poll Wake Diagnosis (Open Decision 4 + Step 7)

@@ -1,6 +1,7 @@
 //! Per-sandbox VFS: the root filesystem ([`RootSource`]), the standard mounts
 //! (`/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`,
-//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console.
+//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
+//! or to a guest terminal ([`crate::tty`]) when the config asks for one.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -31,6 +32,7 @@ use rvisor_warden_snapshot::SnapshotError;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
 use crate::services::NicSource;
+use crate::tty::{TtyConsole, TtyHandle, TtySize};
 
 /// Where a sandbox's `/` comes from.
 #[derive(Clone, Default)]
@@ -67,6 +69,9 @@ pub struct SandboxFsConfig {
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`; `eth0` derives from its job id.
     pub guest: GuestFsConfig,
+    /// `--tty`: guest fds 0/1/2 are a terminal of this size instead of plain
+    /// console files.
+    pub tty: Option<TtySize>,
     /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
     pub gpus: Option<SandboxGpus>,
     /// Where to receive the switch's shared-memory NIC from (`eth0`).
@@ -83,6 +88,7 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+            tty: None,
             gpus: None,
             nic: None,
             arm64_hwcap: 0,
@@ -103,6 +109,14 @@ impl SandboxFsConfig {
         Self {
             guest: GuestFsConfig::new(job_id, "", "", JobTier::OnDemand),
             ..Self::default()
+        }
+    }
+
+    /// With `tty`, guest fds 0/1/2 are a 24x80 terminal, as with `--tty`.
+    pub fn with_tty(self, tty: bool) -> Self {
+        Self {
+            tty: tty.then(TtySize::default),
+            ..self
         }
     }
 }
@@ -131,6 +145,7 @@ pub struct SandboxFs {
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
+    tty: Option<TtyConsole>,
     guestfs_mount: Handle<Mount>,
     live: bool,
 }
@@ -182,7 +197,7 @@ impl SandboxFs {
         let fs_ctx = vfs
             .create_root_fs_context(thread, 0)
             .map_err(fs_err("create root fs context"))?;
-        let processes = ProcProcessRegistry::new();
+        let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
         let fd_table = FdTable::with_default_limit();
         let guestfs = GuestFs::new(
@@ -202,6 +217,7 @@ impl SandboxFs {
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
+            tty: None,
             guestfs_mount: Handle::INVALID,
             live: true,
         };
@@ -218,7 +234,10 @@ impl SandboxFs {
         if config.nic.is_some() {
             sandbox.install_resolv_conf(thread)?;
         }
-        sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
+        match config.tty {
+            Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
+            None => sandbox.install_console(thread, tasks, config.stderr_passthrough)?,
+        }
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
     }
@@ -532,6 +551,14 @@ impl SandboxFs {
             info.exe = Some(exe);
         }
         self.processes.upsert(tgid, info);
+        if let Some(tty) = &self.tty {
+            tty.attach_init(&self.vfs, tgid);
+        }
+    }
+
+    /// Resizes the sandbox's terminal, when it has one.
+    pub fn tty_handle(&self) -> Option<TtyHandle> {
+        self.tty.as_ref().map(TtyConsole::handle)
     }
 
     /// The init task's FD table and a pin on the root `FsContext`; the task
@@ -572,6 +599,7 @@ impl SandboxFs {
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
         FsSnapshotGuard {
+            tty: self.tty.is_some(),
             root_empty: self.root_empty,
             vfs: Arc::downgrade(&self.vfs),
             fs_ctx: self.fs_ctx,
@@ -606,6 +634,9 @@ impl SandboxFs {
     fn release(&mut self, thread: &RegisteredThread) {
         if !std::mem::take(&mut self.live) {
             return;
+        }
+        if let Some(tty) = self.tty.take() {
+            tty.shutdown(&self.vfs, thread);
         }
         self.vfs.close_all_fds(thread, &self.fd_table);
         self.vfs.release_file_contents(thread);
@@ -648,6 +679,7 @@ impl Drop for SandboxFs {
 /// console fds, and writes under `/run/rvisor`.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
+    tty: bool,
     root_empty: bool,
     vfs: Weak<Vfs>,
     fs_ctx: Handle<FsContext>,
@@ -670,6 +702,9 @@ impl FsSnapshotGuard {
     }
 
     fn uncaptured_state(&self) -> Option<&'static str> {
+        if self.tty {
+            return Some("the sandbox has a terminal");
+        }
         if !self.root_empty {
             return Some("the root filesystem is not captured");
         }
@@ -719,6 +754,7 @@ impl FsSnapshotGuard {
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
         Self {
+            tty: false,
             root_empty: true,
             vfs: Weak::new(),
             fs_ctx: Handle::INVALID,
@@ -946,6 +982,21 @@ impl FileOps for ConsoleOps {
     }
 }
 
+/// Told by the stdin pump thread when the warden's stdin has data or ended.
+pub(crate) trait StdinWake: Send + Sync {
+    fn wake(&self, events: PollEvents);
+}
+
+/// Subscribe to the process-wide stdin pump (starting it on first use).
+pub(crate) fn stdin_subscribe(waker: Weak<dyn StdinWake>) {
+    stdin_pump().lock().wakers.push(waker);
+}
+
+/// Take buffered stdin: `Ok(0)` at end of input, `EAGAIN` when there is none yet.
+pub(crate) fn stdin_read(buf: &mut [u8]) -> Result<usize, Errno> {
+    stdin_pump().read(buf)
+}
+
 /// Wakes one sandbox's stdin readers from the pump thread.
 struct StdinWaker {
     tasks: Arc<TaskTables>,
@@ -957,10 +1008,12 @@ struct StdinWaker {
 impl StdinWaker {
     fn subscribe(self: &Arc<Self>) {
         if !self.subscribed.swap(true, Ordering::AcqRel) {
-            stdin_pump().lock().wakers.push(Arc::downgrade(self));
+            stdin_subscribe(Arc::downgrade(self) as _);
         }
     }
+}
 
+impl StdinWake for StdinWaker {
     fn wake(&self, events: PollEvents) {
         let thread = self.tasks.quiescence().register();
         let mut deferred = DeferredList::new();
@@ -988,7 +1041,7 @@ struct StdinPump {
 struct StdinState {
     buf: VecDeque<u8>,
     eof: bool,
-    wakers: Vec<Weak<StdinWaker>>,
+    wakers: Vec<Weak<dyn StdinWake>>,
 }
 
 fn stdin_pump() -> &'static StdinPump {
@@ -1047,9 +1100,13 @@ impl StdinPump {
             let n = match stdin.read(&mut chunk) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    crate::tty::wait_stdin();
+                    continue;
+                }
                 Err(_) => 0,
             };
-            let wakers: Vec<Arc<StdinWaker>> = {
+            let wakers: Vec<Arc<dyn StdinWake>> = {
                 let mut st = self.lock();
                 if n == 0 {
                     st.eof = true;
@@ -1081,6 +1138,16 @@ mod tests {
         F_OFD_SETLK, F_SETLK, F_UNLCK, F_WRLCK, Flock, LOCK_EX, LOCK_NB, LOCK_UN, SEEK_SET,
     };
     use rvisor_kernel_table::QuiescenceDomain;
+
+    #[test]
+    fn live_snapshot_of_a_sandbox_with_a_terminal_is_refused() {
+        let guard = FsSnapshotGuard {
+            tty: true,
+            ..FsSnapshotGuard::detached()
+        };
+        let err = guard.check().unwrap_err().to_string();
+        assert!(err.contains("the sandbox has a terminal"), "{err}");
+    }
 
     struct NoopContentHost;
 

@@ -96,6 +96,7 @@ fn create(tag: u64) -> JobCreateRequest {
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 

@@ -316,6 +316,24 @@ impl LogBackend {
         }
     }
 
+    /// Remove `(tenant_id, manifest_digest)` ownership from the log and clear `last_snapshot` on
+    /// matching jobs belonging to `tenant_id`.
+    pub(crate) fn remove_manifest_owner(
+        &self,
+        tenant_id: TenantId,
+        manifest_digest: Digest,
+    ) -> Result<Result<bool, String>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => {
+                pool.execute(|c| c.remove_manifest_owner(tenant_id, manifest_digest))
+            }
+            LogBackendInner::Embedded(shared) => Ok(shared
+                .remove_manifest_owner(tenant_id, manifest_digest)
+                .map_err(|e| e.to_string())),
+            LogBackendInner::Multi(ms) => ms.remove_manifest_owner(tenant_id, manifest_digest),
+        }
+    }
+
     /// Query `shard_id`'s supported and effective state-machine versions.
     pub(crate) fn shard_capabilities(
         &self,

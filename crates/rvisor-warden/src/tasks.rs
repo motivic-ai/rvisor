@@ -137,4 +137,8 @@ impl<P: Platform + 'static> TaskSpawner for WardenSpawner<P> {
             },
         }
     }
+
+    fn spawn_service(&self, name: &'static str, f: Box<dyn FnOnce() + Send>) -> bool {
+        thread::Builder::new().name(name.into()).spawn(f).is_ok()
+    }
 }
