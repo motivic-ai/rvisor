@@ -20,7 +20,8 @@ use rvisor_infra_data::{
     RaftDataLog, SystemClock, write_addr_file,
 };
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, WalDurability,
+    BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
+    MIN_LEASE_MARGIN_MS, NodeId, RaftConfig, RaftNode, WalDurability,
 };
 
 const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
@@ -36,6 +37,8 @@ struct RaftArgs {
     listen: String,
     addr_file: Option<PathBuf>,
     peers: Vec<RaftPeer>,
+    lease_reads: bool,
+    lease_margin_ms: u64,
 }
 
 struct CliArgs {
@@ -71,12 +74,16 @@ fn usage() -> &'static str {
        --node-id <u64>                  This node's Raft ID (>= 1); enables Raft mode\n\
        --raft-listen <host:port>        Raft peer listen address (default: 127.0.0.1:0)\n\
        --raft-addr-file <path>          Atomically write the bound Raft address once listening\n\
-       --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\n\
+       --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\
+       --raft-lease-reads               Serve linearizable leader reads via sound leader leases when active (default: enabled)\n\
+       --no-raft-lease-reads            Disable leader leases and always pay a ReadIndex round per linearizable read\n\
+       --raft-lease-margin-ms <ms>      Leader lease safety margin in ms (default: 30; must be in 2..120 with lease reads)\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
-     In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads pay a\n\
-     ReadIndex round unless FLAG_STALE_OK, and a follower answers writes and non-stale reads with\n\
-     NotLeader carrying the leader's client address (empty while no leader is known).\n"
+     In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
+     sound leader lease (falling back to a ReadIndex round) unless FLAG_STALE_OK, and a follower\n\
+     answers writes and non-stale reads with NotLeader carrying the leader's client address (empty\n\
+     while no leader is known).\n"
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
@@ -109,6 +116,8 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut raft_listen: Option<String> = None;
     let mut raft_addr_file: Option<PathBuf> = None;
     let mut raft_peers: Vec<RaftPeer> = Vec::new();
+    let mut raft_lease_reads: Option<bool> = None;
+    let mut raft_lease_margin_ms: Option<u64> = None;
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
@@ -173,6 +182,25 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--raft-listen" => raft_listen = Some(next_val()?),
             "--raft-addr-file" => raft_addr_file = Some(PathBuf::from(next_val()?)),
             "--raft-peer" => raft_peers.push(parse_raft_peer(&next_val()?)?),
+            "--raft-lease-reads" => {
+                if inline_val.is_some() {
+                    return Err("--raft-lease-reads takes no value".into());
+                }
+                raft_lease_reads = Some(true);
+            }
+            "--no-raft-lease-reads" => {
+                if inline_val.is_some() {
+                    return Err("--no-raft-lease-reads takes no value".into());
+                }
+                raft_lease_reads = Some(false);
+            }
+            "--raft-lease-margin-ms" => {
+                let v = next_val()?;
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --raft-lease-margin-ms `{v}`"))?;
+                raft_lease_margin_ms = Some(ms);
+            }
             "--remote-region" => {
                 let spec = next_val()?;
                 let Some((rname, raddr)) = spec.split_once('=') else {
@@ -238,17 +266,35 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 }
                 seen.push(p.id);
             }
+            let lease_reads = raft_lease_reads.unwrap_or(true);
+            let lease_margin_ms = raft_lease_margin_ms.unwrap_or(DEFAULT_LEASE_MARGIN_MS);
+            if lease_reads
+                && !(MIN_LEASE_MARGIN_MS..DEFAULT_ELECTION_TIMEOUT_MIN_MS)
+                    .contains(&lease_margin_ms)
+            {
+                return Err(format!(
+                    "--raft-lease-margin-ms must be in {MIN_LEASE_MARGIN_MS}..{DEFAULT_ELECTION_TIMEOUT_MIN_MS} when lease reads are enabled (got {lease_margin_ms})"
+                ));
+            }
             Some(RaftArgs {
                 node_id,
                 listen: raft_listen.unwrap_or_else(|| "127.0.0.1:0".into()),
                 addr_file: raft_addr_file,
                 peers: raft_peers,
+                lease_reads,
+                lease_margin_ms,
             })
         }
         None => {
-            if raft_listen.is_some() || raft_addr_file.is_some() || !raft_peers.is_empty() {
+            if raft_listen.is_some()
+                || raft_addr_file.is_some()
+                || !raft_peers.is_empty()
+                || raft_lease_reads.is_some()
+                || raft_lease_margin_ms.is_some()
+            {
                 return Err(
-                    "--raft-listen, --raft-addr-file and --raft-peer require --node-id".into(),
+                    "--raft-listen, --raft-addr-file, --raft-peer, --raft-lease-reads, --no-raft-lease-reads and --raft-lease-margin-ms require --node-id"
+                        .into(),
                 );
             }
             None
@@ -328,7 +374,9 @@ fn start_raft(
         WalDurability::InMemory => None,
         _ => cli.state_dir.as_ref().map(|d| d.join("raft")),
     };
-    let cfg = RaftConfig::new(raft.node_id, cluster, durability, raft_dir);
+    let mut cfg = RaftConfig::new(raft.node_id, cluster, durability, raft_dir);
+    cfg.lease_reads = raft.lease_reads;
+    cfg.lease_margin_ms = raft.lease_margin_ms;
     let node = RaftNode::spawn(
         cfg,
         DataRaftStateMachine::new(cli.region.clone(), cli.region_id),
@@ -438,5 +486,58 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("rvisor-infra-data: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        parse_args(&owned)
+    }
+
+    #[test]
+    fn raft_lease_flags_default_and_validation() {
+        let cli = parse(&["--node-id", "1"])
+            .expect("default raft args")
+            .unwrap();
+        let raft = cli.raft.expect("raft config");
+        assert!(raft.lease_reads);
+        assert_eq!(raft.lease_margin_ms, DEFAULT_LEASE_MARGIN_MS);
+
+        let cli = parse(&["--node-id", "1", "--no-raft-lease-reads"])
+            .expect("disable lease reads")
+            .unwrap();
+        assert!(!cli.raft.unwrap().lease_reads);
+
+        let cli = parse(&[
+            "--node-id",
+            "1",
+            "--raft-lease-reads",
+            "--raft-lease-margin-ms",
+            "20",
+        ])
+        .expect("explicit lease margin")
+        .unwrap();
+        let raft = cli.raft.unwrap();
+        assert!(raft.lease_reads);
+        assert_eq!(raft.lease_margin_ms, 20);
+
+        // Margin below MIN_LEASE_MARGIN_MS or >= DEFAULT_ELECTION_TIMEOUT_MIN_MS is rejected.
+        assert!(parse(&["--node-id", "1", "--raft-lease-margin-ms", "1"]).is_err());
+        assert!(
+            parse(&[
+                "--node-id",
+                "1",
+                "--raft-lease-margin-ms",
+                &DEFAULT_ELECTION_TIMEOUT_MIN_MS.to_string(),
+            ])
+            .is_err()
+        );
+        // Raft lease flags require --node-id.
+        assert!(parse(&["--no-raft-lease-reads"]).is_err());
+        assert!(parse(&["--raft-lease-margin-ms", "30"]).is_err());
     }
 }
