@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{
     ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
-    MIN_BATCH_WITHIN_MS, stage_trace,
+    MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
@@ -24,7 +24,9 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{BackendError, LogBackend};
+use crate::cron::{self, CronTriggerStore};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
+use crate::functions::{self, FunctionPoolStore};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -83,9 +85,11 @@ pub(crate) struct ApiState {
     pub(crate) certs: CertificateKeySource,
     pub(crate) service_tokens: ServiceTokenStore,
     pub(crate) router_tokens: RouterTokenStore,
+    pub(crate) functions: std::sync::Arc<FunctionPoolStore>,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
+    pub(crate) cron_triggers: CronTriggerStore,
     pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
@@ -130,6 +134,13 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return routes_m5::dispatch_scoped_ingress_lookup(req, &scope, state);
     }
 
+    if req.path == "/v1/internal/ingress/wakeup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return internal_ingress::dispatch_scoped_ingress_wakeup(req, &scope, state);
+    }
+
     let auth = match authenticate_request(req, state, wants_json) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -151,6 +162,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return routes_m5::dispatch_aliases(req, auth, state, wants_json);
     }
 
+    if req.path == "/v1/triggers/cron" || req.path.starts_with("/v1/triggers/cron/") {
+        return cron::dispatch_cron_triggers(req, auth, state);
+    }
+
     if req.path == "/v1/ingress" || req.path.starts_with("/v1/ingress/") {
         return routes_m5::dispatch_ingress(req, auth, state);
     }
@@ -159,6 +174,9 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         || req.path.starts_with("/v1/service-tokens/")
     {
         return service_auth::dispatch_services(req, auth, state);
+    }
+    if req.path == "/v1/functions" || req.path.starts_with("/v1/functions/") {
+        return functions::dispatch_functions(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
@@ -1402,12 +1420,21 @@ pub(crate) fn execute_snapshot(
             q.exit.map(|e| e.reason),
         )));
     };
-    // A log too old to record a manifest's owner (or a stop) fails this query: refuse
-    // before the worker touches the sandbox.
-    state
+    // A log too old to record a manifest's owner (or a stop), or a mixed-version shard whose
+    // effective state-machine version is below v2, fails this check: refuse before the worker
+    // touches the sandbox.
+    let caps = state
         .backend
-        .manifest_owned(0, [0u8; 32])
+        .shard_capabilities(job_id.shard)
         .map_err(SnapshotOpError::BackendUnavailable)?;
+    if caps.effective_version < SHARD_SM_VERSION_V2 {
+        return Err(SnapshotOpError::BackendUnavailable(BackendError::new(
+            format!(
+                "shard {} effective state-machine version v{} does not support snapshots/stops (requires v{})",
+                job_id.shard, caps.effective_version, SHARD_SM_VERSION_V2
+            ),
+        )));
+    }
     let worker = match resolve_worker(state, job_id, placement.worker_id) {
         Ok(Ok(w)) => w,
         Ok(Err(msg)) => return Err(SnapshotOpError::WorkerNotFound(msg)),
