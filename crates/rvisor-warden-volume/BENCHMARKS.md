@@ -249,3 +249,103 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; fini
 - **Real NFS mount:** `RVISOR_NFS_BENCH_DIR` was unset on this host; the NFS column was skipped rather than fabricated.
 - **`arm64` Linux:** Measured on `x86_64` only.
 - **Multi-host network RTT & Raft consensus replication:** `VolumeServer` ran over loopback TCP (`127.0.0.1`) backed by single-node `LocalWalVolumeLog` and `LocalDirStore`, without cross-AZ network RTT, multi-node Raft quorum latency, or remote object-store (S3) upload latency.
+
+
+---
+
+## M9 V7 — Guest-VFS `VolumeFs` vs `ExtentFs` Comparator (`ffd02cf4`)
+
+Compares guest POSIX VFS syscalls (`open`, `write`, `pwrite`, `read`, `pread`, `fstat`, `stat`, `mkdir`, `readdir`, `unlink`, `close`) driven through `rvisor_kernel_fs::Vfs` side-by-side in the same invocation across 3 interleaved trials:
+
+- **`ExtentFs (local overlay)`:** Local ephemeral in-memory overlay (`ExtentFs::new_standalone` over an empty `MemoryImageSource`) mounted at `/mnt` inside `rvisor_kernel_fs::Vfs`.
+- **`VolumeFs (dir-lease, reval=off)`:** `VolumeFs` (`VolumeFsConfig::default().with_revalidate_dentries(false)`) over `SharedVolumeMount` (`VolumeFsyncMode::RemoteDurable`, root dir-lease) -> `RingVolumeTransport` (`RingPair`) -> `RingVolumePeer` (in-process metadata service) + durable content-addressed `LocalDirStore` (`rvisor-blob`).
+- **`VolumeFs (dir-lease, reval=on)`:** Same stack with default `VolumeFsConfig::default()` (`revalidate_dentries = true` for multi-client coherence) and a root dir-lease.
+- **`VolumeFs (unbatched, reval=on)`:** Same stack with default `VolumeFsConfig::default()` and no directory lease.
+
+### Command
+
+```sh
+cargo test --release -p rvisor-warden-volume --test vfs_workload_bench -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark source: [`tests/vfs_workload_bench.rs`](tests/vfs_workload_bench.rs).
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 78 GiB RAM visible in guest
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`opt-level = 3`)
+- **Commit:** `ffd02cf4` (branch `storage-volumefs-vfs-bench`)
+
+### Spread Summary (3 Interleaved Trials)
+
+#### Workload 1 — SQLite Rollback-Journal Transactions (`n = 100`, `16 × 4 KiB` DB, `DELETE` journal mode)
+
+| Column | Median Elapsed | Min–Max Spread | Median Latency | Median Throughput | RPCs |
+|---|---:|---:|---:|---:|---:|
+| `ExtentFs (local overlay)` | 0.0009 s | 0.0007–0.0010 s | 9.2 µs/tx | 108,312.4 tx/s | — |
+| `VolumeFs (dir-lease, reval=off)` | 0.0425 s | 0.0403–0.0429 s | 425.2 µs/tx | 2,352.0 tx/s | 503 (5.0/tx) |
+| `VolumeFs (dir-lease, reval=on)` | 0.0381 s | 0.0365–0.0392 s | 380.9 µs/tx | 2,625.3 tx/s | 503 (5.0/tx) |
+| `VolumeFs (unbatched, reval=on)` | 0.0404 s | 0.0382–0.0447 s | 404.2 µs/tx | 2,474.3 tx/s | 1,300 (13.0/tx) |
+
+#### Workload 2a — Small-File Unpack (`500` files × `512 B–4 KiB` across `25` nested subdirs + `sync_mount`)
+
+| Column | Median Elapsed | Min–Max Spread | Median Throughput | RPCs |
+|---|---:|---:|---:|---:|
+| `ExtentFs (local overlay)` | 3.75 ms | 2.51–5.94 ms | 133,307.1 files/s | — |
+| `VolumeFs (dir-lease, reval=off)` | 109.13 ms | 101.60–150.92 ms | 4,581.8 files/s | 2,498 (5.00/file) |
+| `VolumeFs (dir-lease, reval=on)` | 92.46 ms | 89.20–97.97 ms | 5,407.6 files/s | 2,498 (5.00/file) |
+| `VolumeFs (unbatched, reval=on)` | 121.58 ms | 104.22–152.98 ms | 4,112.6 files/s | 6,643 (13.29/file) |
+
+#### Workload 2b — Recursive `readdir` + `stat` + Full Readback Verify (`500` files, `25` nested subdirs)
+
+| Column | Median Elapsed | Min–Max Spread | Median Throughput | RPCs |
+|---|---:|---:|---:|---:|
+| `ExtentFs (local overlay)` | 2.17 ms | 1.47–2.19 ms | 230,213.7 files/s | — |
+| `VolumeFs (dir-lease, reval=off)` | 4.59 ms | 4.58–4.83 ms | 108,989.9 files/s | 562 (1.12/file) |
+| `VolumeFs (dir-lease, reval=on)` | 4.59 ms | 4.27–6.02 ms | 108,882.9 files/s | 562 (1.12/file) |
+| `VolumeFs (unbatched, reval=on)` | 13.47 ms | 12.82–13.68 ms | 37,124.7 files/s | 4,733 (9.47/file) |
+
+### Raw Output
+
+```text
+running 1 test
+test bench_vfs_volumefs_vs_extentfs ... 
+==================================================================================================
+M9 V7 Guest-VFS Comparator: ExtentFs vs VolumeFs (3 interleaved trials)
+VolumeFs stack: Vfs -> VolumeFs -> SharedVolumeMount(RemoteDurable) -> RingVolumeTransport(RingPair) -> RingVolumePeer + LocalDirStore
+==================================================================================================
+
+--- Workload 1: SQLite Rollback-Journal Transactions (n=100 txs, 16x4 KiB DB, DELETE journal) ---
+  ExtentFs (local overlay)          | med= 0.0009s [0.0007..0.0010s] |      9.2 us/tx |  108312.4 tx/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med= 0.0425s [0.0403..0.0429s] |    425.2 us/tx |    2352.0 tx/s | rpcs=  503 (5.0/tx)
+  VolumeFs (dir-lease, reval=on)    | med= 0.0381s [0.0365..0.0392s] |    380.9 us/tx |    2625.3 tx/s | rpcs=  503 (5.0/tx)
+  VolumeFs (unbatched, reval=on)    | med= 0.0404s [0.0382..0.0447s] |    404.2 us/tx |    2474.3 tx/s | rpcs= 1300 (13.0/tx)
+
+--- Workload 2a: Small-File Unpack (500 files x 512B..4KiB across 25 nested subdirs + sync_mount) ---
+  ExtentFs (local overlay)          | med=    3.75ms [  2.51..  5.94ms] |  133307.1 files/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med=  109.13ms [101.60..150.92ms] |    4581.8 files/s | rpcs= 2498 (5.00/file)
+  VolumeFs (dir-lease, reval=on)    | med=   92.46ms [ 89.20.. 97.97ms] |    5407.6 files/s | rpcs= 2498 (5.00/file)
+  VolumeFs (unbatched, reval=on)    | med=  121.58ms [104.22..152.98ms] |    4112.6 files/s | rpcs= 6643 (13.29/file)
+
+--- Workload 2b: Recursive readdir + stat + Full Readback Verify (500 files, 25 nested subdirs) ---
+  ExtentFs (local overlay)          | med=    2.17ms [  1.47..  2.19ms] |  230213.7 files/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med=    4.59ms [  4.58..  4.83ms] |  108989.9 files/s | rpcs=  562 (1.12/file)
+  VolumeFs (dir-lease, reval=on)    | med=    4.59ms [  4.27..  6.02ms] |  108882.9 files/s | rpcs=  562 (1.12/file)
+  VolumeFs (unbatched, reval=on)    | med=   13.47ms [ 12.82.. 13.68ms] |   37124.7 files/s | rpcs= 4733 (9.47/file)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.70s
+```
+
+### Engineering Takeaways
+
+1. **Dentry revalidation (`revalidate_dentries = true`) is free under an active root dir-lease:** Across all three workloads, `VolumeFs (dir-lease, reval=on)` emits the exact same RPC count as `reval=off` (`503` vs `503` for SQLite, `2,498` vs `2,498` for unpack, `562` vs `562` for verify) because `SharedVolumeMount::lookup` satisfies dir-lease lookups locally without sending an RPC. Without a dir-lease (`unbatched, reval=on`), RPC counts jump **2.58×** on SQLite (`1,300` vs `503`), **2.66×** on unpack (`6,643` vs `2,498`), and **8.42×** on recursive verify (`4,733` vs `562`, slowing verify by **2.93×** from `4.59 ms` to `13.47 ms`).
+2. **Warm readback/stat through `VolumeFs` is within `2.1×` of in-memory `ExtentFs`:** Recursive `readdir` + `stat` + full content readback of 500 files across 25 nested subdirectories runs at **108.9k files/s** (`4.59 ms`) on `VolumeFs (dir-lease)` vs **230.2k files/s** (`2.17 ms`) on pure in-memory `ExtentFs`.
+3. **Standout bottleneck identified for follow-up (`FileOps::flush` calling `mount.fsync` on every `close(2)`):** In `Workload 2a` (500-file unpack), `VolumeFs (dir-lease)` still issues **2,498 RPCs (`5.00/file`)** — far higher than the direct `SharedVolumeMount` unpack benchmark (`12` RPCs / `0.01/file` in `v7_workload_bench.rs`). The cause is that `VolumeFs`'s `FileOps::flush` currently calls `mount.fsync(open.handle)` unconditionally on every `Vfs::close()` of a writable FD, which triggers `B:F15.2` parent dir-batch flush + `Publish` on every single file close instead of letting `SharedVolumeMount::close` attach small-file extents to the dir-lease batch (up to `max_batch_ops = 256`). Separating explicit `fsync(2)`/`fdatasync(2)` (`FileOps::fsync`) from plain `close(2)` — alongside adopting lock-free fallible `FsBacking` mutation hooks once kernel lands `#719` (eliminating `DentryRow` write-lock-across-RPC overhead) — is the highest-leverage next optimization for `VolumeFs` unpack throughput.
+4. **SQLite `DELETE`-journal durability cost:** `ExtentFs` (`9.2 µs/tx`, `108.3k tx/s`) is an ephemeral in-memory overlay with zero persistence, whereas `VolumeFs` (`380.9–425.2 µs/tx`, `2,352–2,625 tx/s`) hashes and writes 3 content-addressed blobs per transaction (`journal` + 2 modified DB pages) to `LocalDirStore` on every `close()`. Over a local loopback ring (`~1 µs` RTT), `LocalDirStore::put_data` dominates wall time; over a remote replicated `VolumeService`, the dir-lease's **2.58×** RPC reduction (`13.0 -> 5.0/tx`) directly saves network RTTs.
+
+### Not Measured in Guest-VFS Run
+
+- **TCP + durable `LocalWalVolumeLog` / Raft quorum / S3 blob upload latency:** This comparator isolates the guest `Vfs -> VolumeFs -> SharedVolumeMount -> RingVolumeTransport` path with an in-process `RingVolumePeer` metadata service and local `LocalDirStore` (TCP + `LocalWalVolumeLog` fsync overhead is measured separately in `rvisor-infra-volume/tests/v7_workload_bench.rs` above).
+- **Bare-metal NVMe and `arm64` Linux:** Measured on WSL2 `x86_64` only.
