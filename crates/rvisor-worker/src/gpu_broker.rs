@@ -340,6 +340,61 @@ pub struct OrphanCleanupOutcome {
     pub error: Option<String>,
 }
 
+/// One live `gpuio` broker adopted by the green (standby) worker during live upgrade.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdoptedGpuBroker {
+    pub job_id: JobId,
+    pub pid: u32,
+    pub cgroup_path: PathBuf,
+    pub socket_path: PathBuf,
+}
+
+/// Summary of GPU broker adoption and orphan cleanup performed by a standby
+/// (green) worker during live self-upgrade handover.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BrokerAdoptionReport {
+    /// Handed-over brokers verified alive and adopted with cgroup, socket, and
+    /// persisted record left intact.
+    pub adopted: Vec<AdoptedGpuBroker>,
+    /// Handed-over brokers whose process had already exited before adoption;
+    /// cleaned up (`adopt -> kill -> remove cgroup -> remove socket -> remove record`)
+    /// so their GPU slot(s) can be marked `Dirty` and scrubbed.
+    pub dead_cleaned: Vec<OrphanCleanupOutcome>,
+    /// Persisted brokers NOT in `handed_over_jobs`; torn down as orphans.
+    pub orphans_cleaned: Vec<OrphanCleanupOutcome>,
+}
+
+/// Verify whether the broker described by `rec` is currently alive and reachable.
+///
+/// Requires `rec.pid > 0` and `rec.socket_path.exists()`. On Linux, also reads
+/// `/proc/<pid>/stat` and returns `false` if the process is gone or in zombie
+/// (`Z`) / dead (`X`/`x`) state.
+pub fn is_broker_alive(rec: &PersistedGpuBrokerRecord) -> bool {
+    if rec.pid == 0 || !rec.socket_path.exists() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{}/stat", rec.pid);
+        let Ok(stat) = fs::read_to_string(&stat_path) else {
+            return false;
+        };
+        // In `/proc/<pid>/stat`, field 2 `(comm)` can contain spaces or `)`,
+        // so locate the last `')'` and inspect the immediately following state char.
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let Some(state) = stat[rparen + 1..].trim_start().chars().next() else {
+            return false;
+        };
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Errors returned by [`GpuBrokerManager`].
 #[derive(Debug)]
 pub enum GpuBrokerError {
@@ -921,6 +976,88 @@ impl GpuBrokerManager {
         }
     }
 
+    /// Detach tracked [`Child`] handles for `handed_over_jobs` without killing
+    /// the broker processes, removing their device cgroups, removing their
+    /// sockets, or deleting their persisted records.
+    ///
+    /// Called by the outgoing (blue) worker after live-upgrade handover commits
+    /// (`HandedOff`) so the running `gpuio` brokers stay alive inside their
+    /// device cgroups while ownership passes to the standby (green) worker.
+    ///
+    /// Returns the number of tracked active children detached.
+    pub fn release_handover_ownership(&self, handed_over_jobs: &HashSet<JobId>) -> usize {
+        let mut guard = self
+            .active_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut detached = 0usize;
+        for job_id in handed_over_jobs {
+            if let Some(child) = guard.remove(job_id) {
+                // Dropping `std::process::Child` in Rust detaches the handle without
+                // signalling or terminating the running broker process.
+                drop(child);
+                detached += 1;
+            }
+        }
+        detached
+    }
+
+    /// Adopt live handed-over GPU brokers on the standby (green) worker and
+    /// clean up any dead handed-over brokers or unreferenced orphans.
+    ///
+    /// Uses [`is_broker_alive`] for liveness verification.
+    pub fn adopt_handover_brokers(
+        &self,
+        handed_over_jobs: &HashSet<JobId>,
+    ) -> BrokerAdoptionReport {
+        self.adopt_handover_brokers_with_probe(handed_over_jobs, is_broker_alive)
+    }
+
+    /// Variant of [`Self::adopt_handover_brokers`] accepting a custom liveness probe.
+    pub fn adopt_handover_brokers_with_probe<F>(
+        &self,
+        handed_over_jobs: &HashSet<JobId>,
+        is_alive: F,
+    ) -> BrokerAdoptionReport
+    where
+        F: Fn(&PersistedGpuBrokerRecord) -> bool,
+    {
+        let records = match self.list_persisted_records() {
+            Ok(records) => records,
+            Err(err) => {
+                eprintln!(
+                    "rvisor-worker: failed to scan persisted gpuio brokers in {} during handover adoption: {err}",
+                    self.config.state_dir.display()
+                );
+                return BrokerAdoptionReport::default();
+            }
+        };
+
+        let mut report = BrokerAdoptionReport::default();
+        for rec in records {
+            if handed_over_jobs.contains(&rec.job_id) {
+                if is_alive(&rec) {
+                    report.adopted.push(AdoptedGpuBroker {
+                        job_id: rec.job_id,
+                        pid: rec.pid,
+                        cgroup_path: rec.cgroup_path,
+                        socket_path: rec.socket_path,
+                    });
+                } else {
+                    report.dead_cleaned.push(self.cleanup_persisted_record(rec));
+                }
+            } else {
+                report
+                    .orphans_cleaned
+                    .push(self.cleanup_persisted_record(rec));
+            }
+        }
+        report.adopted.sort_by_key(|a| a.job_id);
+        report.dead_cleaned.sort_by_key(|o| o.job_id);
+        report.orphans_cleaned.sort_by_key(|o| o.job_id);
+        report
+    }
+
     /// Scan persisted broker records under `state_dir` after a worker restart and tear down
     /// every broker whose `JobId` is NOT in `reattached_jobs`.
     pub fn reconcile_orphaned_brokers(
@@ -943,56 +1080,60 @@ impl GpuBrokerManager {
             if reattached_jobs.contains(&rec.job_id) {
                 continue;
             }
-            let child = self
-                .active_children
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&rec.job_id);
-            let mut errors = Vec::new();
-            let cg = self.cgroup_factory.adopt(rec.cgroup_path.clone());
-            if let Err(err) = cg.kill()
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("cgroup.kill: {err}"));
-            }
-            if let Some(mut c) = child {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            if let Err(err) = cg.remove()
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("cgroup.remove: {err}"));
-            }
-            if let Err(err) = fs::remove_file(&rec.socket_path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("remove socket: {err}"));
-            }
-            if let Err(err) = self.remove_record_file(rec.job_id)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("remove record: {err}"));
-            }
-            let error = if errors.is_empty() {
-                None
-            } else {
-                let msg = errors.join("; ");
-                eprintln!(
-                    "rvisor-worker: orphan gpuio broker cleanup error for {:?}: {msg}",
-                    rec.job_id
-                );
-                Some(msg)
-            };
-            outcomes.push(OrphanCleanupOutcome {
-                job_id: rec.job_id,
-                cgroup_path: rec.cgroup_path,
-                socket_path: rec.socket_path,
-                error,
-            });
+            outcomes.push(self.cleanup_persisted_record(rec));
         }
         outcomes.sort_by_key(|o| o.job_id);
         outcomes
+    }
+
+    fn cleanup_persisted_record(&self, rec: PersistedGpuBrokerRecord) -> OrphanCleanupOutcome {
+        let child = self
+            .active_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rec.job_id);
+        let mut errors = Vec::new();
+        let cg = self.cgroup_factory.adopt(rec.cgroup_path.clone());
+        if let Err(err) = cg.kill()
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("cgroup.kill: {err}"));
+        }
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Err(err) = cg.remove()
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("cgroup.remove: {err}"));
+        }
+        if let Err(err) = fs::remove_file(&rec.socket_path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("remove socket: {err}"));
+        }
+        if let Err(err) = self.remove_record_file(rec.job_id)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("remove record: {err}"));
+        }
+        let error = if errors.is_empty() {
+            None
+        } else {
+            let msg = errors.join("; ");
+            eprintln!(
+                "rvisor-worker: orphan gpuio broker cleanup error for {:?}: {msg}",
+                rec.job_id
+            );
+            Some(msg)
+        };
+        OrphanCleanupOutcome {
+            job_id: rec.job_id,
+            cgroup_path: rec.cgroup_path,
+            socket_path: rec.socket_path,
+            error,
+        }
     }
 
     /// Read all currently persisted broker records under `state_dir`.
