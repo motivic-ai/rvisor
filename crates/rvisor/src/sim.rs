@@ -1694,6 +1694,7 @@ fn handle_create_sandbox(
                 batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
+                spec_digest: None,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
@@ -2517,6 +2518,7 @@ fn handle_fork(
         batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),
         image: src_image,
+        spec_digest: None,
         exit: None,
     };
     let src_resources = state
