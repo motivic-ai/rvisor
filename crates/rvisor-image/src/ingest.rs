@@ -746,7 +746,7 @@ trait ArchiveSource {
             && meta.len() > limit
         {
             return Err(ImageError::InvalidArchive(format!(
-                "metadata file {rel_path:?} ({} bytes) is larger than the max_archive_bytes budget of {limit} bytes",
+                "metadata file {rel_path:?} ({} bytes) is larger than the metadata budget of {limit} bytes",
                 meta.len()
             )));
         }
@@ -754,7 +754,7 @@ trait ArchiveSource {
         file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
         if buf.len() as u64 > limit {
             return Err(ImageError::InvalidArchive(format!(
-                "metadata file {rel_path:?} is larger than the max_archive_bytes budget of {limit} bytes"
+                "metadata file {rel_path:?} is larger than the metadata budget of {limit} bytes"
             )));
         }
         Ok(buf)
