@@ -11,7 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import select
 import socket
+import tempfile
 import threading
 import time
 from typing import Any
@@ -643,6 +645,10 @@ class _MockControlPlane:
                             "image_digest": payload.get("image_digest"),
                             "manifest_digest": payload.get("manifest_digest"),
                         }
+                        if payload.get("tier") == "batch" and payload.get("within_ms") is not None:
+                            sb["batch_start_deadline_unix_ms"] = int(time.time() * 1000) + int(
+                                payload["within_ms"]
+                            )
                         parent.sandboxes[jid] = sb
                         parent.sandbox_resources[jid] = (
                             int(payload.get("cpu_millis") or 1000),
@@ -1045,6 +1051,23 @@ class TestTypesAndConfig(unittest.TestCase):
         with self.assertRaises(rvisor.ConfigurationError):
             resolve_api_url(None, env)
 
+    def test_api_key_file_after_api_key(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-sdk-key-") as tmp:
+            good = os.path.join(tmp, "good.key")
+            bad = os.path.join(tmp, "bad.key")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("file-key\n")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("two keys\n")
+            self.assertEqual(resolve_api_key(None, {"RVISOR_API_KEY_FILE": good}), "file-key")
+            self.assertEqual(
+                resolve_api_key(None, {"RVISOR_API_KEY_FILE": good, "RVISOR_API_KEY": "env-key"}),
+                "env-key",
+            )
+            for path in (bad, os.path.join(tmp, "missing.key")):
+                with self.assertRaises(rvisor.ConfigurationError):
+                    resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
+
     def test_types_aliases_and_kv_parser(self) -> None:
         sb = SandboxInfo.from_dict({"sandbox_id": "2:99", "state": "running", "tier": "spot"})
         self.assertEqual(sb.id, "2:99")
@@ -1068,6 +1091,24 @@ class TestTypesAndConfig(unittest.TestCase):
         self.assertEqual(sb_kv.exit.exit_code, 0)
         self.assertEqual(sb_kv.exit.exit_count, 1)
         self.assertEqual(sb_kv.exit.reason, ExitReason.EXITED)
+
+        # Batch tier deadline parsing (JSON + KV) and to_dict roundtrip.
+        deadline = 1_700_000_060_000
+        sb_batch = SandboxInfo.from_dict(
+            {
+                "job_id": "0:9",
+                "state": "pending",
+                "tier": "batch",
+                "batch_start_deadline_unix_ms": deadline,
+            }
+        )
+        self.assertEqual(sb_batch.tier, JobTier.BATCH)
+        self.assertEqual(sb_batch.batch_start_deadline_unix_ms, deadline)
+        self.assertEqual(sb_batch.to_dict()["batch_start_deadline_unix_ms"], deadline)
+        sb_batch_kv = SandboxInfo.from_kv_text(
+            f"job_id=0:9\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+        )
+        self.assertEqual(sb_batch_kv, sb_batch)
 
     def test_image_builders_and_validation(self) -> None:
         img = rvisor.Image.ubuntu_slim()
@@ -1175,6 +1216,58 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
             # All sequential operations reused a single keep-alive TCP connection!
             self.assertEqual(srv.accepted_connections, 1)
+        finally:
+            srv.close()
+
+    def test_batch_tier_within_ms_and_deadline(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            os.environ["RVISOR_API_URL"] = srv.url
+
+            with rvisor.Client(srv.url) as client:
+                before_ms = int(time.time() * 1000)
+                info = client.create_sandbox(tier="batch", within_ms=60_000)
+                after_ms = int(time.time() * 1000)
+                self.assertEqual(info.tier, JobTier.BATCH)
+                self.assertIsNotNone(info.batch_start_deadline_unix_ms)
+                assert info.batch_start_deadline_unix_ms is not None
+                self.assertGreaterEqual(info.batch_start_deadline_unix_ms, before_ms + 60_000)
+                self.assertLessEqual(info.batch_start_deadline_unix_ms, after_ms + 60_000)
+
+                last_body = json.loads(srv.requests[-1]["body"])
+                self.assertEqual(last_body["tier"], "batch")
+                self.assertEqual(last_body["within_ms"], 60_000)
+
+                # Validation errors on non-batch tiers and invalid within_ms values.
+                for bad_kwargs in (
+                    {"tier": "spot", "within_ms": 60_000},
+                    {"tier": "on-demand", "within_ms": 60_000},
+                    {"tier": "batch", "within_ms": 0},
+                    {"tier": "batch", "within_ms": -5},
+                    {"tier": "batch", "within_ms": True},
+                    {"tier": "batch", "within_ms": 1.5},
+                ):
+                    with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_kwargs}"):
+                        client.create_sandbox(**bad_kwargs)  # type: ignore[arg-type]
+
+                # Even with an RVRP transport attached, batch + within_ms stays on HTTP.
+                class _FailRpc:
+                    def create_sandbox(self, **_kwargs: Any) -> SandboxInfo:
+                        raise AssertionError("batch create must bypass RVRP")
+
+                client._rpc = _FailRpc()  # type: ignore[assignment]
+                info_via_http = client.create_sandbox(tier=JobTier.BATCH, within_ms=60_000)
+                self.assertEqual(info_via_http.tier, JobTier.BATCH)
+                self.assertIsNotNone(info_via_http.batch_start_deadline_unix_ms)
+                client._rpc = None
+
+            sb1 = rvisor.Sandbox(tier="batch", within_ms=60_000)
+            self.assertEqual(sb1.info.tier, JobTier.BATCH)
+            self.assertIsNotNone(sb1.info.batch_start_deadline_unix_ms)
+
+            sb2 = rvisor.Sandbox.create(tier=JobTier.BATCH, within_ms=60_000)
+            self.assertEqual(sb2.info.tier, JobTier.BATCH)
+            self.assertIsNotNone(sb2.info.batch_start_deadline_unix_ms)
         finally:
             srv.close()
 
@@ -1330,6 +1423,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         exec_hits = 0
         drop_next_exec_after_recv = threading.Event()
         drop_next_body_midway = threading.Event()
+        three_at_once: threading.Barrier | None = threading.Barrier(3)
 
         def handle_peer(conn: socket.socket) -> None:
             nonlocal exec_hits
@@ -1383,6 +1477,8 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                             )
                             return
                         else:
+                            if three_at_once is not None:
+                                three_at_once.wait(timeout=10.0)
                             body = b'{"status":"ok"}'
                             resp = (
                                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -1410,40 +1506,36 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     idle_conns.append(c)
                 threading.Thread(target=handle_peer, args=(c,), daemon=True).start()
 
+        def close_idle_server_sockets() -> None:
+            with idle_lock:
+                for c in idle_conns:
+                    try:
+                        c.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                idle_conns.clear()
+            for pooled in client._transport._pool:
+                self.assertTrue(select.select([pooled.sock], [], [], 10.0)[0])
+
         t = threading.Thread(target=accept_loop, daemon=True)
         t.start()
         try:
             with rvisor.connect(f"http://{host}:{port}") as client:
-                # Populate >=2 idle pooled keep-alive sockets via parallel GET /healthz.
+                # The server answers only once three GET /healthz are in flight, so three sockets pool.
                 with ThreadPoolExecutor(max_workers=3) as ex:
                     self.assertTrue(all(ex.map(lambda _: client.health().ok, range(3))))
-                self.assertGreaterEqual(len(client._transport._pool), 2)
+                three_at_once = None
+                self.assertEqual(len(client._transport._pool), 3)
 
-                # Forcibly close ALL server-side sockets while idle in the client pool!
-                with idle_lock:
-                    for c in idle_conns:
-                        try:
-                            c.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        c.close()
-                    idle_conns.clear()
-                time.sleep(0.05)
+                # Close ALL server-side sockets while idle in the client pool, and wait for each FIN.
+                close_idle_server_sockets()
 
                 # 1. Idempotent GET recovers in 1 retry onto a FRESH socket even with >=2 stale pooled sockets!
                 self.assertTrue(client.health().ok)
 
                 # 2. Close server-side socket again while idle; non-idempotent POST /exec probes
                 #    and evicts stale socket BEFORE sending, so it succeeds on a fresh socket!
-                with idle_lock:
-                    for c in idle_conns:
-                        try:
-                            c.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        c.close()
-                    idle_conns.clear()
-                time.sleep(0.05)
+                close_idle_server_sockets()
                 res = client.exec_sandbox("0:1", ["echo", "ok"])
                 self.assertTrue(res.ok)
                 self.assertEqual(exec_hits, 1)

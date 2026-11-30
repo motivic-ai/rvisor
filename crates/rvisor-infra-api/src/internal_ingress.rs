@@ -37,6 +37,9 @@ use crate::directory::{
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
+use crate::router_tokens::{
+    RouterTokenScope, dispatch_internal_router_tokens, router_scope_forbidden,
+};
 use crate::routes::{ApiState, extract_bearer_token, format_job_id, get_non_null};
 use crate::routes_m5::{parse_json_body_object, require_admin};
 use crate::service_auth::{
@@ -635,6 +638,10 @@ pub(crate) fn dispatch_internal_admin(
         return handle_internal_ingress_wakeup(req, state);
     }
 
+    if req.path.starts_with("/v1/internal/services/") {
+        return dispatch_internal_router_tokens(req, auth, state);
+    }
+
     HttpResponse::error(
         true,
         404,
@@ -644,15 +651,32 @@ pub(crate) fn dispatch_internal_admin(
     )
 }
 
-/// Dispatch internal signer endpoints (`/v1/internal/ingress/certs/fetch`, `/v1/internal/ingress/sign`).
+enum InternalSignerAuth {
+    Unscoped,
+    ScopedRouter(RouterTokenScope),
+}
+
+impl InternalSignerAuth {
+    fn router_scope(&self) -> Option<&RouterTokenScope> {
+        match self {
+            Self::Unscoped => None,
+            Self::ScopedRouter(scope) => Some(scope),
+        }
+    }
+}
+
+/// Dispatch internal signer endpoints (`/v1/internal/ingress/certs/fetch`, `/v1/internal/ingress/sign`,
+/// `/v1/internal/ingress/service-auth`, `/v1/internal/ingress/service-auth/verify`).
 ///
 /// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
-/// configured) OR `AuthIdentity::Admin`. Never permits tenant API keys (`403`) or
-/// unauthenticated callers (`401`).
+/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot and `sign` only) a
+/// scoped service router credential. Never permits tenant API keys (`403`) or unauthenticated
+/// callers (`401`).
 pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
-    if let Err(resp) = authenticate_ingress_signer(req, state) {
-        return resp;
-    }
+    let signer_auth = match authenticate_ingress_signer(req, state) {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
+    };
 
     if req.path == SERVICE_AUTH_SNAPSHOT_PATH {
         if req.method != "GET" && req.method != "HEAD" {
@@ -665,7 +689,13 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
             )
             .with_header("Allow", "GET, HEAD");
         }
-        return handle_internal_service_auth_snapshot(req, state);
+        return handle_internal_service_auth_snapshot(req, state, signer_auth.router_scope());
+    }
+
+    if (req.path == "/v1/internal/ingress/certs/fetch" || req.path == SERVICE_AUTH_VERIFY_PATH)
+        && signer_auth.router_scope().is_some()
+    {
+        return router_scope_forbidden(Some(state.ingress.directory_version()));
     }
 
     if req.method != "POST" {
@@ -683,7 +713,7 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
         return handle_internal_cert_fetch(req, state);
     }
     if req.path == "/v1/internal/ingress/sign" {
-        return handle_internal_ingress_sign(req, state);
+        return handle_internal_ingress_sign(req, state, signer_auth.router_scope());
     }
     if req.path == SERVICE_AUTH_VERIFY_PATH {
         return handle_internal_service_auth_verify(req, state);
@@ -698,7 +728,10 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
     )
 }
 
-fn authenticate_ingress_signer(req: &HttpRequest, state: &ApiState) -> Result<(), HttpResponse> {
+fn authenticate_ingress_signer(
+    req: &HttpRequest,
+    state: &ApiState,
+) -> Result<InternalSignerAuth, HttpResponse> {
     let unauthorized = || {
         HttpResponse::error(
             true,
@@ -717,13 +750,17 @@ fn authenticate_ingress_signer(req: &HttpRequest, state: &ApiState) -> Result<()
     if let Some(ref signer_key) = state.ingress_signer_key
         && signer_key.verify(token)
     {
-        return Ok(());
+        return Ok(InternalSignerAuth::Unscoped);
     }
 
     if let Some(ref admin_key) = state.admin_key
         && admin_key.verify(token)
     {
-        return Ok(());
+        return Ok(InternalSignerAuth::Unscoped);
+    }
+
+    if let Some(scope) = state.router_tokens.authenticate(token) {
+        return Ok(InternalSignerAuth::ScopedRouter(scope));
     }
 
     if state.tenants.authenticate_token(token).is_some() {
@@ -1014,11 +1051,12 @@ fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpRespon
         );
     };
 
-    let (lookup, material) =
-        match resolve_verified_cert_for_internal_signer(state, hostname, tenant_id, cert_id) {
-            Ok(pair) => pair,
-            Err(resp) => return resp,
-        };
+    let (lookup, material) = match resolve_verified_cert_for_internal_signer(
+        state, hostname, tenant_id, cert_id, None,
+    ) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
 
     let mut out = JsonObject::new();
     out.insert("hostname".into(), JsonValue::from(lookup.hostname));
@@ -1043,7 +1081,11 @@ fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpRespon
 // Endpoint 3B: `POST /v1/internal/ingress/sign`
 // ----------------------------------------------------------------------------
 
-fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+fn handle_internal_ingress_sign(
+    req: &HttpRequest,
+    state: &ApiState,
+    scope: Option<&RouterTokenScope>,
+) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -1157,7 +1199,8 @@ fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResp
 
     // Fail-closed domain ownership & strict tenant/certificate verification.
     let (lookup, material) =
-        match resolve_verified_cert_for_internal_signer(state, hostname, tenant_id, cert_id) {
+        match resolve_verified_cert_for_internal_signer(state, hostname, tenant_id, cert_id, scope)
+        {
             Ok(pair) => pair,
             Err(resp) => return resp,
         };
@@ -1258,9 +1301,17 @@ fn resolve_verified_cert_for_internal_signer(
     raw_host: &str,
     req_tenant_id: TenantId,
     req_cert_id: u64,
+    scope: Option<&RouterTokenScope>,
 ) -> Result<(IngressLookupRecord, CertificateMaterial), HttpResponse> {
     let lookup = match state.ingress.lookup(raw_host) {
-        IngressLookupOutcome::Resolved(rec) => rec,
+        IngressLookupOutcome::Resolved(rec) => {
+            if let Some(scope) = scope
+                && !scope.allows_lookup(&rec)
+            {
+                return Err(router_scope_forbidden(Some(rec.directory_version)));
+            }
+            rec
+        }
         IngressLookupOutcome::InvalidHostname { directory_version } => {
             return Err(error_with_dir_version(
                 400,
@@ -1274,6 +1325,9 @@ fn resolve_verified_cert_for_internal_signer(
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return Err(router_scope_forbidden(Some(directory_version)));
+            }
             return Err(error_with_dir_version(
                 403,
                 "Forbidden",
@@ -1287,6 +1341,9 @@ fn resolve_verified_cert_for_internal_signer(
             directory_version,
             reason,
         } => {
+            if scope.is_some() {
+                return Err(router_scope_forbidden(Some(directory_version)));
+            }
             return Err(error_with_dir_version(
                 403,
                 "Forbidden",
@@ -1299,6 +1356,9 @@ fn resolve_verified_cert_for_internal_signer(
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return Err(router_scope_forbidden(Some(directory_version)));
+            }
             return Err(error_with_dir_version(
                 403,
                 "Forbidden",
@@ -1311,6 +1371,9 @@ fn resolve_verified_cert_for_internal_signer(
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return Err(router_scope_forbidden(Some(directory_version)));
+            }
             return Err(error_with_dir_version(
                 404,
                 "Not Found",
@@ -1330,6 +1393,9 @@ fn resolve_verified_cert_for_internal_signer(
             && lookup.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
             && req_tenant_id == PLATFORM_WILDCARD_TENANT_ID);
     if !tenant_allowed {
+        if scope.is_some() {
+            return Err(router_scope_forbidden(Some(lookup.directory_version)));
+        }
         return Err(error_with_dir_version(
             403,
             "Forbidden",
@@ -1358,6 +1424,11 @@ fn resolve_verified_cert_for_internal_signer(
                 && material.tenant_id == PLATFORM_WILDCARD_TENANT_ID
                 && req_tenant_id == lookup.tenant_id));
     if !mat_tenant_allowed {
+        if scope.is_some() {
+            return Err(router_scope_forbidden(Some(
+                state.ingress.directory_version(),
+            )));
+        }
         return Err(error_with_dir_version(
             403,
             "Forbidden",
@@ -1367,7 +1438,24 @@ fn resolve_verified_cert_for_internal_signer(
         ));
     }
 
+    if let Some(scope) = scope {
+        let still_owned = matches!(
+            state.ingress.lookup(&lookup.hostname),
+            IngressLookupOutcome::Resolved(ref cur) if scope.allows_lookup(cur)
+        );
+        if !still_owned {
+            return Err(router_scope_forbidden(Some(
+                state.ingress.directory_version(),
+            )));
+        }
+    }
+
     if req_cert_id != 0 && material.cert_id != req_cert_id {
+        if scope.is_some() {
+            return Err(router_scope_forbidden(Some(
+                state.ingress.directory_version(),
+            )));
+        }
         return Err(error_with_dir_version(
             404,
             "Not Found",

@@ -561,6 +561,7 @@ fn parse_handler_kind(name: &str) -> HandlerKind {
         "UvmInitialize" => HandlerKind::UvmInitialize,
         "UvmNoParams" => HandlerKind::UvmNoParams,
         "UvmHasFrontendFd" => HandlerKind::UvmHasFrontendFd,
+        "UvmHasUuid" => HandlerKind::UvmHasUuid,
         "UvmMmInitialize" => HandlerKind::UvmMmInitialize,
         other => panic!("unexpected handler `{other}` in snapshot"),
     }
@@ -1120,9 +1121,11 @@ fn version_tree_inheritance_and_qualification_policy() {
         abi_595.uvm_ioctl(UVM_FREE).unwrap().kind,
         IoctlKind::Simple { size: 16 }
     );
+    // 28 B carries the GPU UUID (checked by the proxy); 12 B does not.
+    let unreg_580 = abi_580.uvm_ioctl(UVM_UNREGISTER_CHANNEL).unwrap();
     assert_eq!(
-        abi_580.uvm_ioctl(UVM_UNREGISTER_CHANNEL).unwrap().kind,
-        IoctlKind::Simple { size: 28 }
+        (unreg_580.kind, unreg_580.max_payload),
+        (IoctlKind::Custom(HandlerKind::UvmHasUuid), 28)
     );
     assert_eq!(
         abi_595.uvm_ioctl(UVM_UNREGISTER_CHANNEL).unwrap().kind,

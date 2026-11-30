@@ -13,6 +13,7 @@ rvisor-rpc = { workspace = true }
 
 [dev-dependencies]
 ring = { workspace = true }
+socket2 = { workspace = true }
 
 [lints]
 workspace = true
