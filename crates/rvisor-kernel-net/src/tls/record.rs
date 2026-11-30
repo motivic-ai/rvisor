@@ -1189,6 +1189,100 @@ impl fmt::Debug for TlsTableSnapshotFull {
     }
 }
 
+/// Binary magic header for serialized [`TlsTableSnapshotFull`] payloads (`"RVTF"`).
+const TLS_TABLE_FULL_MAGIC: [u8; 4] = *b"RVTF";
+/// Binary magic header for serialized [`TlsTableSnapshotCompact`] payloads (`"RVTC"`).
+const TLS_TABLE_COMPACT_MAGIC: [u8; 4] = *b"RVTC";
+/// Wire format version for serialized TLS table snapshots.
+const TLS_TABLE_SNAPSHOT_VERSION: u16 = 1;
+
+fn encode_tls_table_rows<const N: usize>(
+    magic: [u8; 4],
+    kind: SnapshotKind,
+    entries: &[(TlsConnId, [u8; N], Vec<u8>)],
+) -> Vec<u8> {
+    let total_leftover: usize = entries.iter().map(|(_, _, l)| l.len()).sum();
+    let mut out = Vec::with_capacity(11 + entries.len() * (8 + N) + total_leftover);
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&TLS_TABLE_SNAPSHOT_VERSION.to_le_bytes());
+    out.push(match kind {
+        SnapshotKind::Transient => 0,
+        SnapshotKind::Durable => 1,
+    });
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (id, row, leftover) in entries {
+        out.extend_from_slice(&id.0.to_le_bytes());
+        out.extend_from_slice(row);
+        out.extend_from_slice(&(leftover.len() as u32).to_le_bytes());
+        out.extend_from_slice(leftover);
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_tls_table_rows<const N: usize>(
+    bytes: &[u8],
+    expected_magic: [u8; 4],
+) -> Result<(SnapshotKind, Vec<(TlsConnId, [u8; N], Vec<u8>)>), RecordLayerError> {
+    if bytes.len() < 11 {
+        return Err(RecordLayerError::CorruptSnapshot);
+    }
+    if bytes[0..4] != expected_magic {
+        return Err(RecordLayerError::CorruptSnapshot);
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != TLS_TABLE_SNAPSHOT_VERSION {
+        return Err(RecordLayerError::CorruptSnapshot);
+    }
+    let kind = match bytes[6] {
+        0 => SnapshotKind::Transient,
+        1 => SnapshotKind::Durable,
+        _ => return Err(RecordLayerError::CorruptSnapshot),
+    };
+    let count = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]) as usize;
+    if count > MAX_RESTORE_SLOT_INDEX {
+        return Err(RecordLayerError::CorruptSnapshot);
+    }
+    let mut pos = 11usize;
+    let mut entries = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let min_entry = 4 + N + 4;
+        if bytes.len().saturating_sub(pos) < min_entry {
+            return Err(RecordLayerError::CorruptSnapshot);
+        }
+        let id = TlsConnId(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+        pos += 4;
+        let mut row = [0u8; N];
+        row.copy_from_slice(&bytes[pos..pos + N]);
+        pos += N;
+        let leftover_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if bytes.len().saturating_sub(pos) < leftover_len {
+            return Err(RecordLayerError::CorruptSnapshot);
+        }
+        let leftover = bytes[pos..pos + leftover_len].to_vec();
+        pos += leftover_len;
+        entries.push((id, row, leftover));
+    }
+    if pos != bytes.len() {
+        return Err(RecordLayerError::CorruptSnapshot);
+    }
+    Ok((kind, entries))
+}
+
+impl TlsTableSnapshotFull {
+    /// Encode this full-row TLS table snapshot into a versioned binary payload.
+    pub fn encode(&self) -> Vec<u8> {
+        encode_tls_table_rows(TLS_TABLE_FULL_MAGIC, self.kind, &self.entries)
+    }
+
+    /// Decode a full-row TLS table snapshot from a versioned binary payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordLayerError> {
+        let (kind, entries) = decode_tls_table_rows::<FULL_ROW_BYTES>(bytes, TLS_TABLE_FULL_MAGIC)?;
+        Ok(Self { kind, entries })
+    }
+}
+
 /// Serialized compact-row table snapshot (`120` bytes/conn + optional partial RX ciphertext).
 ///
 /// Wipes all serialized row buffers on [`Drop`].
@@ -1215,6 +1309,20 @@ impl fmt::Debug for TlsTableSnapshotCompact {
             .field("len", &self.entries.len())
             .field("rows", &"[REDACTED]")
             .finish()
+    }
+}
+
+impl TlsTableSnapshotCompact {
+    /// Encode this compact-row TLS table snapshot into a versioned binary payload.
+    pub fn encode(&self) -> Vec<u8> {
+        encode_tls_table_rows(TLS_TABLE_COMPACT_MAGIC, self.kind, &self.entries)
+    }
+
+    /// Decode a compact-row TLS table snapshot from a versioned binary payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordLayerError> {
+        let (kind, entries) =
+            decode_tls_table_rows::<COMPACT_ROW_BYTES>(bytes, TLS_TABLE_COMPACT_MAGIC)?;
+        Ok(Self { kind, entries })
     }
 }
 
