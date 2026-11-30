@@ -13,7 +13,11 @@
 pub mod arm64;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use arm64::SeccompTrapPlatform;
+pub use arm64::{
+    LIVE_STUB_ARCH_ARM64, LIVE_STUB_EXPORT_MAGIC, LIVE_STUB_EXPORT_VERSION, LIVE_STUB_FD_COUNT,
+    LIVE_STUB_LIFELINE_SOCKET_PEEK, LiveStubExportV1, LiveStubSlotV1, SeccompTrapPlatform,
+    StagedLiveSpace, stub_abi_digest,
+};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod x86_64;
@@ -41,6 +45,14 @@ pub struct SeccompTrapConfig {
     /// times is rewritten into a jump to stub code that skips `SIGSYS` + `rt_sigreturn`.
     /// `0` disables patching (also when the host lacks `FSGSBASE`). arm64 ignores it.
     pub patch_threshold: u32,
+    /// Transferable stub lifeline probe period in nanoseconds for live warden handover.
+    ///
+    /// When `0` (default), stubs use `PR_SET_PDEATHSIG(SIGKILL)` with zero idle wakeups
+    /// and cannot survive warden exit for live handover. When non-zero, stubs skip
+    /// `PR_SET_PDEATHSIG` on the stub leader and probe their control socket every
+    /// `handover_lifeline_ns` nanoseconds, exiting on EOF once the last warden holding
+    /// the socket exits.
+    pub handover_lifeline_ns: u64,
 }
 
 impl SeccompTrapConfig {
@@ -63,6 +75,7 @@ impl SeccompTrapConfig {
             spin_ns,
             adaptive: false,
             patch_threshold: Self::DEFAULT_PATCH_THRESHOLD,
+            handover_lifeline_ns: 0,
         }
     }
 
@@ -81,6 +94,16 @@ impl SeccompTrapConfig {
     pub const fn with_patch_threshold(self, threshold: u32) -> Self {
         Self {
             patch_threshold: threshold,
+            ..self
+        }
+    }
+
+    /// Enable (non-zero) or disable (`0`) the transferable stub lifeline for live
+    /// warden handover (see [`Self::handover_lifeline_ns`]).
+    #[inline]
+    pub const fn with_handover_lifeline_ns(self, ns: u64) -> Self {
+        Self {
+            handover_lifeline_ns: ns,
             ..self
         }
     }
@@ -121,6 +144,12 @@ mod tests {
                 .with_patch_threshold(0)
                 .patch_threshold,
             0
+        );
+        assert_eq!(def.handover_lifeline_ns, 0);
+        assert_eq!(
+            def.with_handover_lifeline_ns(100_000_000)
+                .handover_lifeline_ns,
+            100_000_000
         );
     }
 }

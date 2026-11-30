@@ -1,6 +1,6 @@
 # Network Swath Roadmap
 
-Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all `#![forbid(unsafe_code)]` in crate roots, tests and benches). Updated on 2026-11-30 against `origin/main` at `7aed3376` (recording hardware runs `#969` and `#970`, and all Phase 2 merges through `#986`); pull request numbers are the source for anything this file summarises, and `docs/swaths/network.md` is the handbook other swaths read.
+Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all `#![forbid(unsafe_code)]` in crate roots, tests and benches). Updated on 2026-11-30 against `origin/main` at `42bd35ab` (recording hardware runs `#969`, `#970`, and `#1059`, and all Phase 2 merges through `#1057`); pull request numbers are the source for anything this file summarises, and `docs/swaths/network.md` is the handbook other swaths read.
 
 Every number below was measured on one shared x86-64 host (AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Ubuntu 24.04 under WSL2, Linux 6.18, nested KVM) unless a line says otherwise. The host is loaded by other swaths' builds, so absolute latencies move between runs; each `BENCHMARKS.md` section carries its own command, commit, raw output and spread.
 
@@ -23,21 +23,25 @@ No network-crate test is `#[ignore]`d. Proof for everything in this section: `ca
   - **Two-host `c7i.xlarge` real-NIC `guest_tcp_3col` run (issue `#930`, `crates/rvisor-infra-edge/BENCHMARKS.md` §15, `9e836b29`):** rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256, MSS 1448) **467.34 us** `[381.26–554.77]` 64 B echo RTT p50 (vs native Linux jumbo MSS 8949 **438.83 us** `[377.47–613.13]`) and **933.9 Mbps** `[892.6–1,401.1]` 2 MiB echo goodput, **0** retransmits, **0** SHM drops, **0** UDP drops across 3 trials.
   - **Three-host `c7i.large` real-NIC Raft `port_block_failover` run (issue `#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16, `9e836b29`):** `election_ms=200.35`, **271.60 ops/s** steady-state (`3.70 ms` p50 / `4.08 ms` p99 commit on `gp3` EBS), hard `SIGKILL` failover **158.80 ms** (`4.09 ms` p50 / `4.58 ms` p99 post-failover), `double_alloc_count=0`, `idempotent_ok=true`.
   - **Two-host native arm64 `c7g.xlarge` `multihost_tunnel` run (issue `#969`, `crates/rvisor-infra-edge/BENCHMARKS.md` §17, `37be950f`):** default `UDP_SEGMENT` + `UDP_GRO` (`spin`) hits **3.50 [3.12–4.17] Gbit/s** (2.36× baseline `1.48 Gbit/s`) and **117.73 [116.25–118.33] us** 64 B RTT p50 (+19.56 us over native UDP `98.17 us`), cutting edge CPU `5.28 -> 2.28 s/GB`; production `Switch::run` delivers **3.28 [3.13–3.29] Gbit/s** and **124.33 [123.38–124.53] us** p50 RTT at `1.91 s/GB` switch CPU.
-  - **Two-host `c7i.xlarge` real-NIC `service_router_bench` remote TLS 1.3 signer run (issue `#970`, `crates/rvisor-infra-edge/BENCHMARKS.md` §18, `37be950f`):** `RemoteSigner` (`workers=4`, 0.30 ms inter-VM hop) sustains **3,545.7 [3,511.2–3,547.5] new TLS 1.3 + H2 conns/s** per router thread (81.5% of local key `4,353.2 conns/s`) at **4.44 [4.34–4.51] ms** p50 (+0.90 ms vs `3.54 ms` local key) and **7.18 ms** p99 with **0** signer errors across all 1,200 handshakes (settles Open Decision 4).
+  - **Two-host `c7i.xlarge` real-NIC `service_router_bench` remote TLS 1.3 signer run (issue `#970`, `crates/rvisor-infra-edge/BENCHMARKS.md` §18, `37be950f`):** `RemoteSigner` (`workers=4`, 0.30 ms inter-VM hop) sustains **3,545.7 [3,511.2–3,547.5] new TLS 1.3 + H2 conns/s** per router thread (81.5% of local key `4,353.2 conns/s`) at **4.44 [4.34–4.51] ms** p50 (+0.90 ms vs `3.54 ms` local key) and **7.18 ms** p99 with **0** signer errors across all 1,200 handshakes (settles Made Decision 13).
+  - **Quiet x86-64 nested-KVM `c8i.2xlarge` run (issue `#1059`, `6fa6f10f`, Granite Rapids Intel Xeon 6975P-C, `Linux 7.0.0-1018-aws`):**
+    - **Cell 1 (`l2_wakeup_bench`, `crates/rvisor-worker-switch/BENCHMARKS.md`, settles Made Decision 14):** `inline TX` (`rx_spin = 0`) hits **30.12 us** p50 RTT, **0.090%** idle CPU, and **7.27%** trickle CPU across 100 pumps vs **4.71 us** p50 RTT and **31.88%** trickle CPU (`4.4x` cost) at `rx_spin = 25 us`; 100 idle pumps require `1,436` FDs (`ulimit -n 16384`).
+    - **Cell 2 (`guest_tcp_3col`, `crates/rvisor-infra-edge/BENCHMARKS.md` §19):** `rvisor-warden (SeccompTrap)` loopback **15.74 us** / **6,497.0 Mbps** (vs `runsc --platform=systrap` **48.79 us** / **163.5 Mbps**); `rvisor` Layer 2 (`SeccompTrap`) **69.64 us** / **3,982.0 Mbps** beats `runsc --network=sandbox` (**98.59 us** / **3,793.5 Mbps**) on both RTT and bulk; `rvisor-warden` Layer 2 **92.73 us** / **3,406.8 Mbps** (`SeccompTrap`) and **120.04 us** / **1,943.2 Mbps** (nested `Kvm`); `rvisor` Layer 4 HMAC-SHA256 **133.55 us** / **1,745.2 Mbps** (`SeccompTrap`) and **177.99 us** / **1,488.0 Mbps** (nested `Kvm`); **`0 / 0`** retransmits across every row.
+    - **Cell 3 (`EdgeTunNode` M6 Demo 3, `crates/rvisor-infra-edge/BENCHMARKS.md` §20):** `live_tun_egress_and_move` **3 passed; 0 failed** in `0.28s` on real Linux kernel `/dev/net/tun`.
   - **Native arm64 Neoverse-V1 micro-benchmarks (issue `#373`, PR `#398`):** `t2_tcp_bench`, `tls_split`, `nic_ring_bench`, `tunnel_mac_bench`, `l2_wakeup_bench`, `m6_e2e_bench` recorded under "Native arm64 Run" in the three crates' `BENCHMARKS.md`.
 
 ---
 
 ## 2. In flight
 
-One row per open pull request or active local branch, read at 2026-11-30 15:12Z (`#334`, `#486`, `#534`, `#701`, `#887`, `#898`, `#919`, `#922`, `#938`, `#954`, `#967`, `#979`, `#986` all merged on `main`). States move by the hour; GitHub is the source.
+One row per open pull request or active local branch, read at 2026-11-30 against `origin/main` `42bd35ab` (`#334`, `#486`, `#534`, `#701`, `#887`, `#898`, `#919`, `#922`, `#938`, `#954`, `#967`, `#979`, `#986`, `#1057` all merged on `main`; CI OOM issue `#1054` fixed in `#1071`). States move by the hour; GitHub is the source.
 
 | What | Branch | PR | State | Next |
 |---|---|---|---|---|
-| `rvisor-kernel-net` TCP clock-base snapshot rebasing, RFC 5961 §7 challenge-ACK limit, loopback serialization (Step 9) | `net-step9-tcp-hardening` | `#892` `[network]` | Approved, mergeable on `main`, locally green; blocked on fleet CI Step 14 outage `#1054` | Re-run CI once `#1054` lands, queue `/trunk merge` |
-| Worker `SpawnItem::tenant_id` isolation & `--egress-uplink host` (Step 1) | `net-worker-tenant` | `#977` `[network][control]` | Network review approved, mergeable on `main`; blocked on `#1054` + control lead review | Ping control lead once CI green; land to unblock Step 2 M6 Demo 1 |
+| `rvisor-kernel-net` TCP clock-base snapshot rebasing, RFC 5961 §7 challenge-ACK limit, loopback serialization (Step 9) | `net-step9-tcp-hardening` | `#892` `[network]` | Approved, mergeable on `main`, locally green | Re-run CI on `main` post-`#1071`, queue `/trunk merge` |
+| Worker `SpawnItem::tenant_id` isolation & `--egress-uplink host` (Step 1) | `net-worker-tenant` | `#977` `[network][control]` | Network review approved, mergeable on `main`; awaiting control lead review | Ping control lead once CI green; land to unblock Step 2 M6 Demo 1 |
 | Hermetic M6 Demo 1 (`apt-get` HTTP + TLS 1.3 HTTPS under stock Ubuntu 24.04) | `net-step2-m6-demo1` | local; stacked on `#977` | Passing locally (`5.91s`) | Rebase onto `main` after `#977`, add 3-col measurement, open PR |
-| Record `#969` (arm64 `multihost_tunnel`) & `#970` (remote TLS signer) + roadmap refresh | `net-record-hw-969-970` | opening | Docs-only | Review and queue `/trunk merge` |
+| Record `#1059` (quiet x86-64 nested-KVM `l2_wakeup_bench`, `guest_tcp_3col`, `live_tun_egress_and_move`) + roadmap refresh | `net-step3-hw-1059-docs` | local | Docs-only | Review and queue `/trunk merge` |
 
 ---
 
@@ -54,13 +58,13 @@ Phase 1 delivered the crate-level dataplane (`T1`–`T10`, `L4`, `L10`), `rvisor
    - **Action:** Rebase and land `#534` (deadline-driven `warden-net-timers` so idle sandboxes have 0 network wakeups) and `#334` (`rvisor-warden` binary rows in `guest_tcp_3col`, filling `cargo xtask bench net` `#192`). Build a committed E2E test executing `apt-get update` + package install + `curl` HTTPS from a stock Ubuntu root under `rvisor-worker` + `rvisor-warden` against a local mirror and local HTTPS server (no internet in CI), plus record one manual 3-column run against the real internet.
    - **Done when:** Committed local-mirror M6 Demo 1 test passes in CI, `#534` and `#334` are on `main`, and `crates/rvisor-infra-edge/BENCHMARKS.md` + `cargo xtask bench net` carry the 3-column warden rows.
 
-3. **Multi-host real-NIC benchmarks & rented hardware runs (`net-guest-3col-multihost`, issue `#229`).**
-   - **Action:** Complete `net-guest-3col-multihost` (env-supplied 2-host real-hop mode in `guest_tcp_3col`) and merge it. Then file targeted rented-hardware requests under `#229` with one committed command per machine:
-     1. 3 small VMs: `portblock_failover` (`#666`) with cross-process Raft leader kill;
-     2. 2 x86-64 VMs (root): 2-host `guest_tcp_3col`, `EdgeTunNode` (`#701`) real-NIC M6 Demo 3, and 2-host `service_router_bench` with `TlsKeySource::RemoteSigner` (`#650`);
-     3. 1 quiet x86-64 KVM VM: `l2_wakeup_bench` and `guest_tcp_3col` away from shared-host contention (resolving Open Decision 2 and Layer 2/4 latency targets);
-     4. 2 arm64 VMs: `multihost_tunnel` (`#549`) + 10-25 Gbit/s `ring::hmac` vs AES-128-GCM evaluation (Open Decision 1).
-   - **Done when:** `net-guest-3col-multihost` is merged and every `#229` run's verbatim output is recorded in `BENCHMARKS.md`.
+3. **Multi-host real-NIC benchmarks & rented hardware runs (`#887` merged, issue `#229`).**
+   - **Status:** `guest_tcp_3col` 2-host mode (`#887`) is merged on `main`, and all initial rented-hardware cells have landed and been recorded:
+     1. ~~3 small VMs: `portblock_failover` (`#666`) with cross-process Raft leader kill~~ — **done** (`#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16);
+     2. ~~2 x86-64 VMs: 2-host `guest_tcp_3col` and 2-host `service_router_bench` with `TlsKeySource::RemoteSigner` (`#650`)~~ — **done** (`#930` §15, `#970` §18); single-host kernel `/dev/net/tun` `EdgeTunNode` M6 Demo 3 **done** (`#1059` Cell 3 §20); 2-host physical-NIC `EdgeTunNode` M6 Demo 3 remains optional follow-up;
+     3. ~~1 quiet x86-64 nested-KVM VM (`c8i.2xlarge`): `l2_wakeup_bench` and 3-column `guest_tcp_3col` (`KvmPlatform` + `rvisor-warden`)~~ — **done** (`#1059` Cells 1–2, settling Made Decision 14); bare-metal KVM without nested VM-exit overhead remains open;
+     4. ~~2 arm64 VMs: `multihost_tunnel` (`#549`)~~ — **done** (`#969`, §17); 10–25 Gbit/s `ring::hmac` vs AES-128-GCM evaluation remains open (Open Decision 1).
+   - **Done when:** Remaining bare-metal KVM and 10–25 Gbit/s runs (when hardware is available) are recorded in `BENCHMARKS.md`.
 
 4. **M8 live upgrade end-to-end integration: warden `RVHO` handover (`#671`, `#800`) and worker `SCM_RIGHTS` switch handover (`#707`, `#799`).**
    - **Action:**
@@ -164,16 +168,19 @@ Phase 1 delivered the crate-level dataplane (`T1`–`T10`, `L4`, `L10`), `rvisor
     - **Settled by:** Two-host `c7i.xlarge` real-NIC run (`#970`, `crates/rvisor-infra-edge/BENCHMARKS.md` §18): **`3,545.7 [3,511.2–3,547.5]` new TLS 1.3 + H2 conns/s** per thread (`81.5%` of local key `4,353.2`), **`+0.90 ms` p50** (`3.54 -> 4.44 ms`), **`+2.27 ms` p99** (`4.91 -> 7.18 ms`), **`0` signer errors** across `1,200` handshakes.
     - **What would reopen it:** Cross-region WAN RTT between edge POPs and signer exceeding SLA (>20 ms), requiring per-region signer replicas or HSM-backed edge caches.
 
+14. **`WardenShmNicPump` wakeup strategy — `inline TX` with `rx_spin = 0` default, `rx_spin = 25 us` opt-in (Issue `#1059`):**
+    - **Choice:** Keep `WardenNicPumpConfig::rx_spin = 0` (`inline TX`) as the dense multi-tenant default, and keep `rx_spin = 25 us` as the documented opt-in for latency-sensitive / dedicated-core sandboxes. Configure production workers with `ulimit -n >= 16384` (100 idle pumps consume `1,436` FDs).
+    - **Settled by:** Quiet x86-64 Granite Rapids `c8i.2xlarge` run (`#1059` Cell 1, `crates/rvisor-worker-switch/BENCHMARKS.md`, confirming arm64 `#373`): `inline TX` (`rx_spin = 0`) delivers **`30.12 us`** p50 RTT, **`0.090%`** idle CPU, and **`7.27%`** trickle CPU across 100 pumps vs **`31.88%`** trickle CPU at `rx_spin = 25 us` (**`4.4×`** higher trickle CPU, saving **`24.6%`** of a core per 100 trickling sandboxes). Opting into `rx_spin = 25 us` cuts p50 RTT **`6.4×`** (`30.12 -> 4.71 us`) at **`0.091%`** idle CPU; `50 us` spin adds zero p50 benefit (`4.71 us`) for **`56.96%`** trickle CPU.
+    - **What would reopen it:** Hardware or kernel wakeup primitives (e.g., `UMWAIT`/`TPAUSE` or `io_uring` registered rings) delivering sub-10 us RTT without multi-tenant trickle CPU burn.
+
 ### Open
 
 1. **Cross-worker `RVTN` tunnel MAC at 10–25 Gbps (`ring::hmac` vs AES-128-GCM / `RVTN` v3):**
    - At 5 Gbit/s with `UDP_SEGMENT`/`UDP_GRO` (`#549`/`#550` x86-64; `#969` arm64 `c7g.xlarge`), `ring::hmac` delivers `4.38 Gbit/s` (x86-64, `0.00%` loss) and `3.50 Gbit/s` (`3.28 Gbit/s` under `Switch::run`, 1 Graviton3 reactor saturating at `2.28 s/GB`). Still open at 10–25 Gbit/s (multi-reactor `SO_REUSEPORT` vs AES-128-GCM `~22 Gbps`/core).
-2. **`WardenShmNicPump` wakeup strategy (`rx_spin = 0` vs short adaptive spin on quiet bare metal):**
-   - Interim answer stands (`rx_spin = 0`; on WSL2 and arm64 `#373`, spin cost `2–7.4x` trickle CPU). Settle on a quiet KVM host (`#229`).
-3. **Sandbox-to-sandbox IPv4 reachability (M6 Decision 1, open for owner):**
+2. **Sandbox-to-sandbox IPv4 reachability (M6 Decision 1, open for owner):**
    - IPv6-only + DNS names (current) vs per-tenant private IPv4 allocation for IPv4-only peer programs.
-4. **Quiet KVM 3-column end-to-end numbers & 2-host real-NIC `EdgeTunNode` M6 Demo 3:**
-   - Settle with `#229` rented runs of 1 quiet KVM VM (`l2_wakeup_bench` + `guest_tcp_3col`) and 2-host `EdgeTunNode` M6 Demo 3 (`#701` now on `main`).
+3. **Bare-metal KVM 3-column end-to-end numbers & 2-host physical-NIC `EdgeTunNode` M6 Demo 3:**
+   - `#1059` settled quiet nested-KVM `c8i.2xlarge` 3-column `guest_tcp_3col` (§19) and single-host Linux `/dev/net/tun` `EdgeTunNode` M6 Demo 3 (§20). Bare-metal KVM (without AWS Nitro nested VM-exit overhead), `arm64` 3-column `guest_tcp_3col`, `rvisor-warden` Layer 3/4, `runsc --platform=kvm`, and 2-host physical-NIC `EdgeTunNode` M6 Demo 3 remain to be measured.
 
 ---
 
@@ -213,12 +220,12 @@ An open issue means somebody still owes something (`AGENTS.md`).
 - **control — issue `#216`:** service create routes / `@app.server` pool record (once ready, coordinate autoscaler polling of `ServiceRouter::signals()`).
 - **kernel — issue `#980`:** 6 `rvisor-kernel-sys` blockers behind remaining gVisor `tier3` (`net-sockets`) crashes/timeouts (~2,400 `not_run` subtests); kernel lead invited a network PR for items 2–5.
 - **kernel — issue `#1001`:** `SYS_msync` (`ENOSYS` during stock Ubuntu 24.04 `apt-get install`, M6 Demo 1); kernel lead acknowledged. (`#800` closed via `#922` + `#986`.)
-- **devex — issues `#1002`, `#1054`:** pass `--net` and `--egress-uplink host` from `rvisor local up --worker real` (`#1002`, part of `#356`); post-`#1032` Step 14 CI regression (`#1054`). (`#903` landed `rvisor-conformance` `net-sockets` preset.)
-- **project owner:** sandbox-to-sandbox IPv4 (Open Decision 3); dedicated production `service_domain` separate from API domain outside local stack.
+- **devex — issue `#1002`:** pass `--net` and `--egress-uplink host` from `rvisor local up --worker real` (`#1002`, part of `#356`). (`#903` landed `rvisor-conformance` `net-sockets` preset; `#1054` CI OOM resolved via `#1071`.)
+- **project owner:** sandbox-to-sandbox IPv4 (Open Decision 2); dedicated production `service_domain` separate from API domain outside local stack.
 
 ### Hardware (Phase 2 Step 3, under `#229`)
 
 1. ~~3 small x86-64 VMs: `portblock_failover` (`#666`) with cross-process Raft leader kill~~ — **done** (`#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16).
-2. 2 x86-64 VMs (root): ~~2-host `guest_tcp_3col` (`#887`)~~ — **done** (`#930`, §15); ~~2-host `service_router_bench` remote signer (`#650`)~~ — **done** (`#970`, §18); remaining: `EdgeTunNode` (`#701`) real-NIC M6 Demo 3 and 3-column `runsc` + `KvmPlatform` run.
-3. 1 quiet x86-64 KVM VM: `l2_wakeup_bench` and `guest_tcp_3col` away from shared-host noise.
+2. ~~2 x86-64 VMs (root): 2-host `guest_tcp_3col` (`#887`) & 2-host `service_router_bench` remote signer (`#650`)~~ — **done** (`#930` §15, `#970` §18); single-host Linux `/dev/net/tun` `EdgeTunNode` M6 Demo 3 **done** (`#1059` Cell 3 §20); 2-host physical-NIC `EdgeTunNode` M6 Demo 3 remains optional follow-up.
+3. ~~1 quiet x86-64 nested-KVM VM (`c8i.2xlarge`): `l2_wakeup_bench` and 3-column `guest_tcp_3col` (`KvmPlatform` + `rvisor-warden`)~~ — **done** (`#1059` Cells 1–2, `crates/rvisor-worker-switch/BENCHMARKS.md` & `crates/rvisor-infra-edge/BENCHMARKS.md` §19); bare-metal KVM without nested VM-exit overhead remains open.
 4. ~~2 arm64 VMs: `multihost_tunnel` (`#549`)~~ — **done** (`#969`, `crates/rvisor-infra-edge/BENCHMARKS.md` §17); 10–25 Gbit/s MAC comparison remains open.
