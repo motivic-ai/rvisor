@@ -573,6 +573,9 @@ class Sandbox:
         manifest_digest: str | None = None,
         spec_digest: str | None = None,
         image_digest: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        tty: bool | None = None,
         wait_ready: bool | None = None,
         app: App | None = None,
         client: Client | None = None,
@@ -606,6 +609,9 @@ class Sandbox:
                 spec_digest=s_dig,
                 image_digest=i_dig,
                 image=img_name,
+                argv=argv,
+                env=env,
+                tty=tty,
                 tier=tier,
                 within_ms=within_ms,
                 preemption_outcome=preemption_outcome,
@@ -635,6 +641,9 @@ class Sandbox:
         manifest_digest: str | None = None,
         spec_digest: str | None = None,
         image_digest: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        tty: bool | None = None,
         wait_ready: bool | None = None,
         app: App | None = None,
         client: Client | None = None,
@@ -653,6 +662,9 @@ class Sandbox:
             manifest_digest=manifest_digest,
             spec_digest=spec_digest,
             image_digest=image_digest,
+            argv=argv,
+            env=env,
+            tty=tty,
             wait_ready=wait_ready,
             app=app,
             client=client,
@@ -853,12 +865,15 @@ class Sandbox:
         *,
         timeout: float | None = 30.0,
         poll_interval: float = 0.05,
+        wait_through_blackout: bool = False,
     ) -> SandboxInfo:
-        """Wait for the sandbox to exit and return the final `SandboxInfo`."""
+        """Wait for the sandbox to reach a terminal state (or `region_blackout`
+        unless `wait_through_blackout=True`) and return the latest `SandboxInfo`."""
         self._info = self._client.wait_for_exit(
             self._info.job_id,
             timeout=timeout,
             poll_interval=poll_interval,
+            wait_through_blackout=wait_through_blackout,
         )
         return self._info
 
@@ -866,13 +881,16 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._info.is_missing:
+            return
         try:
             self.terminate()
         except NotFoundError:
             pass
         except RvisorError:
-            # Never mask an active exception raised inside the `with` block.
-            if exc_type is None:
+            # Never mask an active exception raised inside the `with` block,
+            # and do not fail cleanup when the sandbox is in region_blackout.
+            if exc_type is None and not self._info.is_region_blackout:
                 raise
 
     def __repr__(self) -> str:
@@ -989,7 +1007,7 @@ class App:
             frame.run_cleanups()
             if self._cleanup_on_exit:
                 for sb in reversed(frame.snapshot_tracked()):
-                    if sb._terminated_locally or sb.info.is_exited:
+                    if sb._terminated_locally or sb.info.is_terminal:
                         continue
                     try:
                         sb.terminate()

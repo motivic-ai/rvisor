@@ -588,8 +588,9 @@ impl Client {
         })
     }
 
-    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state
-    /// or `options.timeout` expires.
+    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal state
+    /// (`exited`, `failed`, `missing`), enters `region_blackout` (unless
+    /// `options.wait_through_blackout` is `true`), or `options.timeout` expires.
     pub fn wait_for_exit(&self, id: JobId, options: WaitOptions) -> Result<SandboxInfo> {
         let deadline = options.timeout.map(|d| Instant::now() + d);
         let poll_interval = if options.poll_interval.is_zero() {
@@ -600,7 +601,7 @@ impl Client {
 
         loop {
             let info = self.get_sandbox(id)?;
-            if info.is_exited() {
+            if info.is_terminal() || (info.is_region_blackout() && !options.wait_through_blackout) {
                 return Ok(info);
             }
             if let Some(dl) = deadline {
@@ -1059,8 +1060,8 @@ impl Client {
     }
 }
 
-/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, deadline, or
-/// batch `within_ms`; requests using those stay on HTTP.
+/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, deadline,
+/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
         && req.job_id.is_none()
@@ -1068,6 +1069,9 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
         && req.within_ms.is_none()
+        && req.argv.is_none()
+        && req.env.is_none()
+        && req.tty.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {

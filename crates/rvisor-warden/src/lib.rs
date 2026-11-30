@@ -11,8 +11,10 @@ pub mod error;
 pub mod fs_mount;
 pub mod handover_transport;
 pub mod image;
+pub mod pager_session;
 pub mod rootfs;
 pub mod runtime;
+mod services;
 pub mod snapshot;
 mod tasks;
 
