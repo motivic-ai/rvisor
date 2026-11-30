@@ -1798,13 +1798,15 @@ struct LiveFileEntry {
     pending_unlink_reclaim: bool,
 }
 
+type DirOverlayEntries = HashMap<Vec<u8>, (u64, Handle<Inode>)>;
+
 #[derive(Default)]
 struct OverlayState {
     /// Whiteouts per directory `dir_ino`: child names hidden from the base image.
     whiteouts: HashMap<u64, HashSet<Vec<u8>>>,
     /// Entries the overlay holds per directory `dir_ino` (created, linked or renamed there):
     /// `name -> (child ino, child inode)`, for [`ExtentFs::overlay_changes`].
-    entries: HashMap<u64, HashMap<Vec<u8>, (u64, Handle<Inode>)>>,
+    entries: HashMap<u64, DirOverlayEntries>,
     /// Known base `(dir_ino, name)` entries discovered outside kernel locks so
     /// `on_entry_removed` / `on_entry_renamed` can check base presence with zero I/O.
     known_base_entries: HashSet<(u64, Vec<u8>)>,
