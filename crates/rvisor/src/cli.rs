@@ -1,7 +1,7 @@
 //! Command-line interface for `rvisor`.
 
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,7 +13,10 @@ use rvisor_sdk::{
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
-use crate::local::{LocalMode, LocalStack, LocalUpOptions, WorkerKind, run_local_smoke};
+use crate::local::{
+    LocalMode, LocalStack, LocalUpOptions, WorkerKind, create_api_key_file_if_missing,
+    run_local_smoke,
+};
 #[cfg(unix)]
 use crate::shell;
 
@@ -2147,6 +2150,27 @@ fn parse_local_opts(
                     .parse::<u16>()
                     .map_err(|_| CliExit::usage(format!("invalid --port `{raw}`")))?;
             }
+            "--listen" => {
+                let raw = next_value(args, &mut i, "--listen")?;
+                let addr = raw
+                    .parse::<SocketAddr>()
+                    .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 0)))
+                    .map_err(|_| {
+                        CliExit::usage(format!("invalid --listen `{raw}`: expected IP or IP:PORT"))
+                    })?;
+                opts.bind_host = addr.ip();
+                opts.port = addr.port();
+            }
+            "--api-key-file" => {
+                opts.api_key_file =
+                    Some(PathBuf::from(next_value(args, &mut i, "--api-key-file")?));
+            }
+            "--insecure-no-auth" => {
+                opts.insecure_no_auth = true;
+            }
+            "--client-env" => {
+                opts.client_env = Some(PathBuf::from(next_value(args, &mut i, "--client-env")?));
+            }
             "--env-file" => {
                 opts.env_file = Some(PathBuf::from(next_value(args, &mut i, "--env-file")?));
             }
@@ -2193,6 +2217,15 @@ fn parse_local_opts(
         i += 1;
     }
 
+    if let Some(ref path) = opts.api_key_file {
+        if opts.api_key.is_some() {
+            return Err(CliExit::usage(
+                "pass only one of `--api-key` and `--api-key-file`",
+            ));
+        }
+        create_api_key_file_if_missing(path).map_err(CliExit::usage)?;
+        opts.api_key = Some(rvisor_sdk::read_api_key_file(path).map_err(CliExit::from_sdk)?);
+    }
     Ok(Some(opts))
 }
 
@@ -2343,7 +2376,7 @@ fn print_root_help() {
          \x20                              an rvrp:// or rvrps:// URL talks RVRP only\n\
          \x20                              (env RVISOR_RPC_URL routes create/ls/get/wait/terminate over RVRP;\n\
          \x20                              RVISOR_RPC_CA_CERT, RVISOR_RPC_SERVER_NAME for rvrps://)\n\
-         \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY)\n\
+         \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY, or RVISOR_API_KEY_FILE naming a file)\n\
          \x20 --json                       Emit machine-readable JSON output\n\
          \x20 --request-timeout-ms <MS>    HTTP request timeout in milliseconds\n\
          \x20 -h, --help                   Show help\n\
@@ -2505,6 +2538,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
              \x20 --worker <real|null>         Worker for real mode: rvisor-worker + rvisor-warden, or rvisor-bench null-worker (default: real)\n\
+             \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
              \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL) atomically to PATH\n\
@@ -2513,7 +2547,12 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
              \x20 --fixtures-dir <DIR>         Musl guest fixtures seeded for --worker real (default: target/fixtures/<arch>-linux-musl)\n\
              \x20 --strict-g1                  Return HTTP 501 for M2/M3 endpoints in sim mode\n\
-             \x20 --api-key <KEY>              Require Bearer auth key in sim mode / smoke client\n\
+             \x20 --api-key <KEY>              Require Bearer auth key (API, sim, smoke client)\n\
+             \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\
+             \x20                              the env file names PATH, never the key\n\
+             \x20 --insecure-no-auth           Allow a non-loopback --listen without a key\n\
+             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
+             \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
              \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
