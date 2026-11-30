@@ -296,6 +296,37 @@ impl MembershipNode {
         decode_worker_record_reply(&receipt.response)
     }
 
+    /// Ops-cordon a worker (`Active -> Cordoned`): stops new placements while leaving
+    /// existing jobs undisturbed and without triggering autoscaler drain or termination.
+    pub fn mark_cordoned(
+        &self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Result<WorkerRecord, MembershipError> {
+        let payload = MembershipCommand::MarkCordoned {
+            worker_id,
+            lease_term,
+        }
+        .encode()?;
+        let receipt = self.node.propose(payload)?;
+        decode_worker_record_reply(&receipt.response)
+    }
+
+    /// Uncordon an ops-cordoned worker (`Cordoned -> Active`) without requiring a rejoin.
+    pub fn uncordon_worker(
+        &self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Result<WorkerRecord, MembershipError> {
+        let payload = MembershipCommand::UncordonWorker {
+            worker_id,
+            lease_term,
+        }
+        .encode()?;
+        let receipt = self.node.propose(payload)?;
+        decode_worker_record_reply(&receipt.response)
+    }
+
     /// Fast-path departure bypassing lease expiration when AWS/cloud confirms
     /// the instance has been terminated. Emits `WorkerDeparted` immediately.
     pub fn mark_cloud_terminated(
