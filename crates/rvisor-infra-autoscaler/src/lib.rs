@@ -5,6 +5,7 @@
 //! spot-aware rollout controller, and service/function replica-pool scaling (`rvisor-infra-autoscaler`).
 
 pub mod cloud;
+pub mod des;
 pub mod drain;
 pub mod error;
 pub mod fleet_cloud;
@@ -27,6 +28,10 @@ pub use cloud::{
     HttpResponse, InstanceState, NoticeSource, RebalanceRecommendation, ReclaimNotice, SpotAction,
     StaticDriver, TerminationConfirmation, parse_eventbridge_event, parse_eventbridge_value,
     parse_imds_rebalance, parse_imds_spot_action,
+};
+pub use des::{
+    DesScorecard, DesSimulator, InstanceClassProfile, LatencyRange, PolicyComparison,
+    SimCloudProfile, SplitMix64, TraceEvent, TraceEventKind, WorkloadScenario, compare_policies,
 };
 pub use drain::{
     CommittedPass, CordonAck, DEFAULT_DRAIN_RESERVE_MS, DEFAULT_MIN_REBALANCE_PASS_INTERVAL_MS,
