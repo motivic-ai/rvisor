@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
     SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
     WardenTerminate,
 };
@@ -32,6 +32,10 @@ use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args, run_broker_cli};
+use rvisor_warden_snapshot::{
+    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
+    SnapshotParts as ManifestSnapshotParts,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const BROKER_ENV: &str = "RVISOR_WARDEN_GPU_BROKER";
@@ -568,14 +572,39 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     conn.write_all(&snapshot.encode_frame(2).unwrap()).unwrap();
     match read_frame(&mut conn) {
         WardenControlMessage::Error { message, .. } => assert!(
-            message.contains("snapshots of sandboxes with GPUs are not supported yet"),
+            message.contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU"),
             "{message}"
         ),
         other => panic!("the snapshot must be refused, got {other:?}"),
     }
 
+    let snapshot_gpu_no_mem = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts(SnapshotParts::FILESYSTEM.0 | SnapshotParts::GPU.0),
+    });
+    assert!(
+        snapshot_gpu_no_mem.encode_frame(3).is_err(),
+        "wire protocol must reject SnapshotParts::GPU without SnapshotParts::MEMORY"
+    );
+
+    let snapshot_all = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+    });
+    conn.write_all(&snapshot_all.encode_frame(3).unwrap())
+        .unwrap();
+    match read_frame(&mut conn) {
+        WardenControlMessage::Error { message, .. } => assert!(
+            message.contains("live GPU checkpoint driver unavailable on this host"),
+            "{message}"
+        ),
+        other => panic!("live GPU snapshot without host driver must be refused, got {other:?}"),
+    }
+
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-    conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
+    conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
     let exit = loop {
         if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
             break rec.reason;
@@ -593,6 +622,33 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
 #[test]
 fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-manifest");
+    let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
+    let non_gpu_manifest = SnapshotManifest {
+        format_version: SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 1,
+        min_build: 1,
+        arch: HostArch::X86_64,
+        job_id: JobId::new(1, 2),
+        parts: ManifestSnapshotParts::MEMORY,
+        mode: ManifestSnapshotMode::Full,
+        durable: true,
+        family_id: 1,
+        parent_manifest: None,
+        sandbox_epoch: 1,
+        saved_clocks: SavedClocks::default(),
+        table_entries: Vec::new(),
+        memory_tree_root: None,
+        memory_spaces: Vec::new(),
+        file_contents: Vec::new(),
+        fs_roots: Vec::new(),
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: Vec::new(),
+        guest_cpu: None,
+        guestfs_state: None,
+    };
+    let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
+
     let broker = tmp.0.join("absent.sock");
     let flags = [
         "--gpu-broker",
@@ -601,22 +657,29 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         "0:1",
     ];
     let (mut guard, mut conn, _lines) = control_warden(&tmp, &flags);
-    for mode in [SpawnMode::Resume, SpawnMode::Clone] {
+    for (seq, (mode, job_id)) in [
+        (SpawnMode::Resume, JobId::new(1, 2)),
+        (SpawnMode::Clone, JobId::new(1, 3)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let start = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
-            job_id: JobId::new(1, 2),
+            job_id,
             worker_id: 1,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
-            manifest: BlobId::ZERO,
-            spec_blob: BlobId::ZERO,
+            manifest: manifest_id,
+            spec_blob: rvisor_protocol::BlobId::ZERO,
             mode,
             lease_deadline_ms: 60_000,
         });
-        conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+        conn.write_all(&start.encode_frame((seq + 1) as u64).unwrap())
+            .unwrap();
         match read_frame(&mut conn) {
             WardenControlMessage::Error { message, .. } => {
                 assert!(
-                    message.contains("with GPUs are not supported yet"),
+                    message.contains("manifest has no GPU snapshot metadata for a GPU sandbox"),
                     "{message}"
                 )
             }
@@ -624,7 +687,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         }
     }
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-    conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
+    conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
     assert!(guard.wait_timeout(Duration::from_secs(10)).success());
 }
 
