@@ -1385,6 +1385,9 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             attaches: crate::console::AttachSlots::new(1),
             peer_key: None,
+            attach_ticket_issuer: None,
+            attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
+            attach_ticket_edge_addr: None,
         }
     }
 
