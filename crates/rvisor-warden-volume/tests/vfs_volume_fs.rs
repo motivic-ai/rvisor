@@ -3305,3 +3305,243 @@ fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
     );
     assert!(handle.take_last_error().is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Test 17: Local symlink rename overwriting real file / symlink & real file overwriting symlink
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_symlink_and_real_file_cross_overwrites_stay_consistent() {
+    let server = SharedMockVolumeServer::new(1701);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let transport_a = CheckedTransport::new(Arc::clone(&server));
+    let handle_a = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport_a),
+        &blobs,
+        1701,
+        JobId::new(17, 1),
+        false,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1701, JobId::new(17, 2));
+
+    // 1. rename(local_symlink, real_file): must unlink the replaced real volume file on the
+    //    server (no ghost file visible to Sandbox B) and clean up replaced_ino locally.
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/real_victim.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd, b"victim-bytes")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+
+    sb_a.vfs
+        .symlink(&sb_a.thread, sb_a.ctx, b"new-target", b"/vol/sym_src")
+        .unwrap();
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/sym_src",
+            b"/vol/real_victim.txt",
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        sb_a.vfs
+            .readlink(&sb_a.thread, sb_a.ctx, b"/vol/real_victim.txt")
+            .unwrap(),
+        b"new-target"
+    );
+    assert_eq!(
+        sb_b.vfs
+            .stat(&sb_b.thread, sb_b.ctx, b"/vol/real_victim.txt"),
+        Err(Errno::ENOENT),
+        "overwritten real volume file must be unlinked on the server"
+    );
+
+    // 2. rename(local_symlink_1, local_symlink_2): replaces destination symlink cleanly.
+    sb_a.vfs
+        .symlink(&sb_a.thread, sb_a.ctx, b"sym2-target", b"/vol/sym_2")
+        .unwrap();
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/sym_2",
+            b"/vol/real_victim.txt",
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .readlink(&sb_a.thread, sb_a.ctx, b"/vol/real_victim.txt")
+            .unwrap(),
+        b"sym2-target"
+    );
+
+    // 3. rename(real_file, local_symlink): replaces local symlink with the real volume file,
+    //    removing the local symlink tracking so both mounts see the real file at the dst path.
+    let fd2 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/real_mover.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd2, b"mover-payload")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd2).unwrap();
+
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/real_mover.txt",
+            b"/vol/real_victim.txt",
+            0,
+        )
+        .unwrap();
+    let rfd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/real_victim.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(rfd_a), b"mover-payload");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, rfd_a).unwrap();
+
+    let rfd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/real_victim.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd_b), b"mover-payload");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd_b).unwrap();
+    assert!(handle_a.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 18: Concurrent renames to the same destination never cross-wire inode mappings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn concurrent_renames_to_same_destination_do_not_cross_wire_inodes() {
+    let server = SharedMockVolumeServer::new(1801);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1801,
+        JobId::new(18, 1),
+        false,
+    );
+
+    for round in 0..16u32 {
+        let path_a = format!("/vol/src_a_{round}.txt");
+        let path_b = format!("/vol/src_b_{round}.txt");
+        let path_dst = format!("/vol/dst_{round}.txt");
+        let payload_a = format!("payload-A-round-{round:02}");
+        let payload_b = format!("payload-B-round-{round:02}!!");
+
+        for (p, data) in [(&path_a, &payload_a), (&path_b, &payload_b)] {
+            let fd = sb
+                .vfs
+                .open(
+                    &sb.thread,
+                    sb.ctx,
+                    &sb.fds,
+                    p.as_bytes(),
+                    OpenFlags::CREAT | OpenFlags::RDWR,
+                    0o644,
+                )
+                .unwrap();
+            sb.vfs
+                .write(&sb.thread, &sb.fds, fd, data.as_bytes())
+                .unwrap();
+            sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+        }
+        let st_a = sb.vfs.stat(&sb.thread, sb.ctx, path_a.as_bytes()).unwrap();
+        let st_b = sb.vfs.stat(&sb.thread, sb.ctx, path_b.as_bytes()).unwrap();
+        assert_ne!(st_a.ino, st_b.ino);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::with_capacity(2);
+        for src in [path_a.clone(), path_b.clone()] {
+            let domain = Arc::clone(&sb.domain);
+            let vfs = Arc::clone(&sb.vfs);
+            let ctx = sb.ctx;
+            let dst = path_dst.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let thread = domain.register();
+                barrier.wait();
+                vfs.rename(&thread, ctx, src.as_bytes(), dst.as_bytes(), 0)
+            }));
+        }
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+
+        let dst_st = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, path_dst.as_bytes())
+            .unwrap();
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                path_dst.as_bytes(),
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        let bytes = sb.read_all(rfd);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        if dst_st.ino == st_a.ino {
+            assert_eq!(bytes, payload_a.as_bytes());
+            assert_eq!(handle.resolve_vol_ino(st_a.ino), Some(st_a.ino));
+        } else {
+            assert_eq!(dst_st.ino, st_b.ino);
+            assert_eq!(bytes, payload_b.as_bytes());
+            assert_eq!(handle.resolve_vol_ino(st_b.ino), Some(st_b.ino));
+        }
+    }
+    assert!(handle.take_last_error().is_none());
+}

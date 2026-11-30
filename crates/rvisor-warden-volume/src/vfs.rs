@@ -498,6 +498,8 @@ struct CachedEntryMeta {
     attr: InodeAttr,
 }
 
+type PendingRenameKey = (u64, Vec<u8>, u64, Vec<u8>);
+
 #[derive(Default)]
 struct InodeMapState {
     /// Maps VFS `InodeMeta::ino` -> volume `InodeId`.
@@ -522,9 +524,11 @@ struct InodeMapState {
     /// Maps `(parent_vfs_ino, name)` -> symlink `vfs_ino` so lock-free `remove_entry_in_backing`
     /// and `rename_entry_in_backing` recognize local-only symlinks without issuing a volume RPC.
     local_symlink_names: HashMap<(u64, Vec<u8>), u64>,
-    /// Resulting `(new_parent_vol_ino, attr)` stashed by `rename_entry_in_backing` and consumed
-    /// purely in memory by `on_entry_renamed` (zero RPCs under `DentryRow` locks).
-    pending_rename_attrs: HashMap<(u64, Vec<u8>), (InodeId, InodeAttr)>,
+    /// Resulting `(new_parent_vol_ino, attr)` stashed by `rename_entry_in_backing` (keyed by
+    /// `(old_parent_ino, old_name, new_parent_ino, new_name)` so concurrent lock-free renames
+    /// to the same destination never collide) and consumed purely in memory by
+    /// `on_entry_renamed` (zero RPCs under `DentryRow` locks).
+    pending_rename_attrs: HashMap<PendingRenameKey, (InodeId, InodeAttr)>,
     /// Prepared directory non-emptiness results for `rmdir` / dir-replacing `rename`.
     dir_non_empty: HashMap<u64, bool>,
 }
@@ -838,9 +842,10 @@ impl FileOps for VolumeFsRegistry {
             .resolve_backend_id(inode_backend_id)
             .ok_or(Errno::ENOENT)?;
 
-        // Note: `Vfs::open_target_pinned` already invokes `FsBacking::truncate_inode(..., 0)`
-        // for `O_TRUNC` on regular files before calling `on_open`, so we pass `truncate: false`
-        // here to avoid issuing a redundant `Truncate` RPC.
+        // Note: `Vfs::open_target_pinned` already invokes `setattr_in_backing(..., size: Some(0))`
+        // followed by `FsBacking::truncate_inode(..., 0)` for `O_TRUNC` on regular files before
+        // calling `on_open`, so we pass `truncate: false` here to avoid issuing a redundant
+        // `Truncate` RPC.
         let vol_flags = VolOpenFlags {
             read: flags.is_readable(),
             write: flags.is_writable(),
@@ -1491,14 +1496,33 @@ impl FsBacking for VolumeFsBacking {
         if (flags & RENAME_NOREPLACE) != 0 && self.exists_in_backing(new_parent_ino, new_name)? {
             return Err(Errno::EEXIST);
         }
-        {
+        let (old_is_local_symlink, new_is_local_symlink) = {
             let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .local_symlink_names
-                .contains_key(&(old_parent_ino, old_name.to_vec()))
-            {
-                return Ok(());
+            (
+                guard
+                    .local_symlink_names
+                    .contains_key(&(old_parent_ino, old_name.to_vec())),
+                guard
+                    .local_symlink_names
+                    .contains_key(&(new_parent_ino, new_name.to_vec())),
+            )
+        };
+        if old_is_local_symlink {
+            // Local-only symlinks live only in the local VFS table. However, if the rename
+            // replaces an existing real volume entry at `(new_parent_ino, new_name)`, unlink
+            // that real entry on the volume server so it is not left behind as a ghost.
+            if !new_is_local_symlink && self.exists_in_backing(new_parent_ino, new_name)? {
+                let new_name_str = core::str::from_utf8(new_name).map_err(|_| Errno::EINVAL)?;
+                let new_parent_vol = self
+                    .state
+                    .resolve_vol_ino(new_parent_ino)
+                    .ok_or(Errno::ENOENT)?;
+                match self.state.mount.unlink(new_parent_vol, new_name_str, false) {
+                    Ok(()) | Err(VolumeClientError::NotFound(_)) => {}
+                    Err(err) => return Err(volume_err_to_errno(err)),
+                }
             }
+            return Ok(());
         }
         let old_name_str = core::str::from_utf8(old_name).map_err(|_| Errno::EINVAL)?;
         let new_name_str = core::str::from_utf8(new_name).map_err(|_| Errno::EINVAL)?;
@@ -1516,9 +1540,15 @@ impl FsBacking for VolumeFsBacking {
             .rename(old_parent_vol, old_name_str, new_parent_vol, new_name_str)
             .map_err(volume_err_to_errno)?;
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-        guard
-            .pending_rename_attrs
-            .insert((new_parent_ino, new_name.to_vec()), (new_parent_vol, attr));
+        guard.pending_rename_attrs.insert(
+            (
+                old_parent_ino,
+                old_name.to_vec(),
+                new_parent_ino,
+                new_name.to_vec(),
+            ),
+            (new_parent_vol, attr),
+        );
         Ok(())
     }
 
@@ -1651,6 +1681,14 @@ impl FsBacking for VolumeFsBacking {
         _is_dir: bool,
     ) {
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(r_ino) = replaced_ino {
+            guard.local_symlinks.remove(&r_ino);
+            guard
+                .local_symlink_names
+                .remove(&(new_parent_ino, new_name.to_vec()));
+            guard.entry_meta.remove(&r_ino);
+            guard.dir_non_empty.remove(&r_ino);
+        }
         if guard.local_symlinks.contains(&moved_ino) {
             guard
                 .local_symlink_names
@@ -1660,33 +1698,33 @@ impl FsBacking for VolumeFsBacking {
                 .insert((new_parent_ino, new_name.to_vec()), moved_ino);
             return;
         }
-        if let Some(r_ino) = replaced_ino {
-            guard.local_symlinks.remove(&r_ino);
-            guard
-                .local_symlink_names
-                .remove(&(new_parent_ino, new_name.to_vec()));
-            guard.entry_meta.remove(&r_ino);
-            guard.dir_non_empty.remove(&r_ino);
-        }
-        if let Some((new_parent_vol, attr)) = guard
-            .pending_rename_attrs
-            .remove(&(new_parent_ino, new_name.to_vec()))
-        {
-            let new_name_str = core::str::from_utf8(new_name)
-                .unwrap_or_default()
-                .to_owned();
-            let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
-            guard.link_vfs_to_vol(moved_ino, attr.inode);
-            guard.entry_meta.insert(
-                moved_ino,
-                CachedEntryMeta {
-                    inode: prev_inode,
-                    vol_ino: attr.inode,
-                    parent_vol_ino: new_parent_vol,
-                    name: new_name_str,
-                    attr,
-                },
-            );
+        if let Some((new_parent_vol, attr)) = guard.pending_rename_attrs.remove(&(
+            old_parent_ino,
+            old_name.to_vec(),
+            new_parent_ino,
+            new_name.to_vec(),
+        )) {
+            let matches_moved = guard
+                .vfs_to_vol
+                .get(&moved_ino)
+                .is_none_or(|&existing_vol| existing_vol == attr.inode);
+            if matches_moved {
+                let new_name_str = core::str::from_utf8(new_name)
+                    .unwrap_or_default()
+                    .to_owned();
+                let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
+                guard.link_vfs_to_vol(moved_ino, attr.inode);
+                guard.entry_meta.insert(
+                    moved_ino,
+                    CachedEntryMeta {
+                        inode: prev_inode,
+                        vol_ino: attr.inode,
+                        parent_vol_ino: new_parent_vol,
+                        name: new_name_str,
+                        attr,
+                    },
+                );
+            }
         }
     }
 

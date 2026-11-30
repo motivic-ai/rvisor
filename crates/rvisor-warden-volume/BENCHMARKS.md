@@ -445,7 +445,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 
 Follow-up after kernel PR `#1089` (`48d59075`, closing `#719` and `#884`) landed on `main`:
 
-1. **Real `Vfs::fsync` -> `FileOps::fsync` dispatch (`#884`):** `VolumeFileOps::fsync` now routes guest `fsync(2)`/`fdatasync(2)` straight through `SharedVolumeMount::fsync_file` (flushing any pending dir-lease batch, publishing dirty extents, and invoking `uploader.sync_durable()`), and `run_sqlite_rollback_journal` in `vfs_workload_bench.rs` now calls `Vfs::fsync` directly instead of bypassing to `VolumeFs::sync_file`.
+1. **Real `Vfs::fsync` -> `FileOps::fsync` dispatch (`#884`):** `VolumeFsRegistry::fsync` now routes guest `fsync(2)`/`fdatasync(2)` straight through `SharedVolumeMount::fsync_file` (flushing any pending dir-lease batch, publishing dirty extents, and invoking `uploader.sync_durable()`), and `run_sqlite_rollback_journal` in `vfs_workload_bench.rs` now calls `Vfs::fsync` directly instead of bypassing to `VolumeFs::sync_file`.
 2. **Lock-free fallible `FsBacking` mutation hooks (`#719`):** `VolumeFsBacking` now enables `has_backing_mutations() == true` and runs `create_entry_in_backing`, `remove_entry_in_backing`, `rename_entry_in_backing`, and `setattr_in_backing` strictly outside all VFS/table locks (`held_lock_count() == 0`), propagating backing errors directly to guest syscalls without phantom dentries and issuing a single volume RPC per `truncate`/`ftruncate`/`open(O_TRUNC)` (with `SharedVolumeMount::truncate` also fixed to preserve local dirty pages/size if the `Truncate` RPC fails).
 
 ### Command
