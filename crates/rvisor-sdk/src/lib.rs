@@ -20,6 +20,7 @@ pub mod client;
 pub mod console;
 pub mod error;
 mod http;
+pub mod ingress_certs;
 pub mod json;
 mod rpc;
 pub mod types;
@@ -32,6 +33,9 @@ pub use console::{
     AttachOptions, ConsoleEvent, ConsoleExit, ConsoleSession, ConsoleWriter, SandboxOutput,
 };
 pub use error::{Error, Result};
+pub use ingress_certs::{
+    AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
+};
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
 pub use rpc::is_rpc_url;
 pub use rvisor_protocol::{
