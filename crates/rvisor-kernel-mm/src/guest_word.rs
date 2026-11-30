@@ -85,7 +85,7 @@ impl<P: Platform> MmManager<P> {
                 return None;
             }
             let run = active.find(uaddr)?;
-            if !run.vma_prot.read() {
+            if !crate::space::prot_allows_read(run.vma_prot) {
                 return None;
             }
             let page_va = uaddr & !(page_size - 1);
