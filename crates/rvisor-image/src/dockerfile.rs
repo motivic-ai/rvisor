@@ -1134,9 +1134,11 @@ fn parse_heredoc_token(tok: &str, allow_filename_chars: bool) -> Option<PendingH
     }
 
     if allow_filename_chars {
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        // The name becomes a file name under the COPY destination, so `.` / `..` would escape it.
+        if matches!(name, "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
         {
             return None;
         }

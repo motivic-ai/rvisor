@@ -1971,14 +1971,32 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     let mem = Arc::new(AtomicGuestMemory::new(0x55_0000, 32 * 1024));
 
     // -----------------------------------------------------------------------
-    // 1. `_IOWR('F', NV_ESC_CARD_INFO, ...)` MUST be normalized and filtered!
+    // 1. `_IOWR('F', NV_ESC_CARD_INFO, ...)` MUST be normalized and filtered! The flat
+    //    1024 B table is refused on an ABI-wired proxy and filtered on a legacy one.
     // -----------------------------------------------------------------------
     let card_info_iowr = nv_iowr(nv_abi_const::NV_ESC_CARD_INFO, 1024);
     let card_len = NV_MAX_DEVICES * NvCardInfoEntry::WIRE_LEN;
-    proxy
-        .ioctl(
+    assert!(matches!(
+        proxy.ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
+            card_info_iowr,
+            0x55_0000,
+            card_len,
+            mem.as_ref(),
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    let legacy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![unassigned_gpu.clone(), assigned_gpu.clone()]),
+        vec![assigned_gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let legacy_ctl = legacy.open_ctl(0).unwrap();
+    legacy
+        .ioctl(
+            IoctlCaller::Guest,
+            legacy_ctl.guest_fd,
             card_info_iowr,
             0x55_0000,
             card_len,
@@ -2559,17 +2577,22 @@ fn nvidia_proxy_wired_to_generated_driver_abi_versions() {
         Err(PassthroughError::IoctlDenied { .. })
     ));
 
-    // Frontend `NV_ESC_CARD_INFO` succeeds with ABI-wired proxy (1024 <= 2304 B).
-    proxy_620
-        .ioctl(
+    // Frontend `NV_ESC_CARD_INFO` on an ABI-wired proxy takes exactly the driver's 2304 B.
+    let card_info = |len| {
+        proxy_620.ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
             NV_ESC_CARD_INFO,
             0x50_3000,
-            1024,
+            len,
             &mem,
         )
-        .unwrap();
+    };
+    assert!(matches!(
+        card_info(1024),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    card_info(2304).unwrap();
 }
 
 #[test]

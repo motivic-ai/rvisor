@@ -8,6 +8,11 @@
 //! Each registration carries a unique monotonic `u64` generation token stored in
 //! `epoll_event.u64` (`token -> BrokerFd`) so a late `epoll` event from a closed descriptor
 //! can never ABA-latch onto a newly opened descriptor that reused the same OS FD number.
+//!
+//! Whenever a latch is set, one byte goes to the `Active` warden's notification pipe
+//! ([`PollMonitor::set_notifier`]) so a warden thread blocked reading it wakes its guest
+//! waiters, which then `TakePollLatch`. The latch is set before the byte is written, so a
+//! waiter that registers, then takes, then sleeps never misses an event.
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -39,12 +44,22 @@ struct PollState {
     token_to_fd: HashMap<u64, BrokerFd>,
 }
 
+/// Write end of the `Active` warden's notification pipe, if it asked for one.
+type NotifierSlot = Mutex<Option<Arc<OwnedFd>>>;
+
+fn notify(slot: &NotifierSlot) {
+    if let Some(pipe) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        sys::signal_pipe(pipe.as_raw_fd());
+    }
+}
+
 /// Dedicated `epoll` monitor that latches edge-triggered readiness for armed broker FDs.
 pub struct PollMonitor {
     epfd: OwnedFd,
     wakeup_fd: OwnedFd,
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<PollState>>,
+    notifier: Arc<NotifierSlot>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -68,9 +83,11 @@ impl PollMonitor {
             token_to_fd: HashMap::new(),
         }));
 
+        let notifier = Arc::new(Mutex::new(None));
         let ep_raw = epfd.as_raw_fd();
         let stop_bg = Arc::clone(&shutdown);
         let state_bg = Arc::clone(&state);
+        let notifier_bg = Arc::clone(&notifier);
 
         let handle = thread::Builder::new()
             .name("gpuio-poll".into())
@@ -84,6 +101,7 @@ impl PollMonitor {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
+                    let mut latched = false;
                     let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                     for ev in &events[..count] {
                         let token = ev.u64;
@@ -98,7 +116,12 @@ impl PollMonitor {
                         {
                             entry.latched_events |= poll_bits;
                             entry.latch_count = entry.latch_count.saturating_add(1);
+                            latched = true;
                         }
+                    }
+                    drop(guard);
+                    if latched {
+                        notify(&notifier_bg);
                     }
                 }
             })
@@ -109,8 +132,24 @@ impl PollMonitor {
             wakeup_fd,
             shutdown,
             state,
+            notifier,
             thread: Some(handle),
         })
+    }
+
+    /// Routes latch notifications to `pipe` (the new `Active` warden's, or nobody for `None`)
+    /// and signals it once so it re-checks latches set before it took over.
+    pub fn set_notifier(&self, pipe: Option<Arc<OwnedFd>>) {
+        *self.notifier.lock().unwrap_or_else(|e| e.into_inner()) = pipe;
+        notify(&self.notifier);
+    }
+
+    /// Stops notifying `pipe` if it is the current target (its connection is ending).
+    pub fn clear_notifier(&self, pipe: &Arc<OwnedFd>) {
+        let mut slot = self.notifier.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, pipe)) {
+            *slot = None;
+        }
     }
 
     /// Arms (or re-arms) edge-triggered monitoring for `bfd` (`raw_fd`) on `events`.
