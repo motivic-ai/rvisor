@@ -1558,3 +1558,152 @@ fn peer_auth_input_and_mac_test_vector() {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[test]
+fn binary_version_and_scheduling_default_constants() {
+    use rvisor_protocol::{
+        BINARY_VERSION, BINARY_VERSION_TAG, DEFAULT_ATTACH_TICKET_TTL_MS, MIN_DISK_MIB,
+        MIN_RAM_MIB, MIN_VCPU_MILLIS,
+    };
+
+    assert_eq!(BINARY_VERSION, 1);
+    assert_eq!(BINARY_VERSION_TAG, format!("v{BINARY_VERSION}"));
+    assert_eq!(MIN_VCPU_MILLIS, 125);
+    assert_eq!(MIN_RAM_MIB, 256);
+    assert_eq!(MIN_DISK_MIB, 10_240);
+    assert_eq!(DEFAULT_ATTACH_TICKET_TTL_MS, 60_000);
+}
+
+#[test]
+fn job_id_region_local_shard_partitioning_and_wire_bytes() {
+    use rvisor_protocol::{
+        JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, MAX_JOB_LOCAL_SHARD,
+        MAX_JOB_REGION_ID, pack_shard_id, shard_local_id, shard_region_id,
+    };
+
+    assert_eq!(JOB_ID_REGION_BITS, 6);
+    assert_eq!(JOB_ID_LOCAL_SHARD_BITS, 10);
+    assert_eq!(JOB_ID_REGION_BITS + JOB_ID_LOCAL_SHARD_BITS, 16);
+    assert_eq!(MAX_JOB_REGION_ID, 63);
+    assert_eq!(MAX_JOB_LOCAL_SHARD, 1023);
+    assert_eq!(JOB_ID_LOCAL_SHARD_MASK, 0x03FF);
+    assert_eq!(JobId::WIRE_LEN, 10);
+
+    // Boundary and representative round-trips.
+    for region_id in [0u8, 1, 31, MAX_JOB_REGION_ID] {
+        for local_shard in [0u16, 1, 512, MAX_JOB_LOCAL_SHARD] {
+            let shard = pack_shard_id(region_id, local_shard).unwrap();
+            assert_eq!(shard_region_id(shard), region_id);
+            assert_eq!(shard_local_id(shard), local_shard);
+
+            let seq = 0x0123_4567_89AB_CDEFu64 ^ (u64::from(shard) << 16);
+            let job = JobId::with_region(region_id, local_shard, seq).unwrap();
+            assert_eq!(job, JobId::new(shard, seq));
+            assert_eq!(job.region_id(), region_id);
+            assert_eq!(job.local_shard(), local_shard);
+            assert_eq!(job.sequence, seq);
+
+            // Exact 10-byte wire layout preserved.
+            let bytes = job.to_le_bytes();
+            assert_eq!(bytes.len(), 10);
+            assert_eq!(&bytes[0..2], &shard.to_le_bytes());
+            assert_eq!(&bytes[2..10], &seq.to_le_bytes());
+            assert_eq!(JobId::from_le_bytes(bytes), job);
+        }
+    }
+
+    // Single-region shards (0..=1023) naturally decode with region_id == 0.
+    for legacy_shard in [0u16, 7, 1023] {
+        let job = JobId::new(legacy_shard, 42);
+        assert_eq!(job.region_id(), 0);
+        assert_eq!(job.local_shard(), legacy_shard);
+        assert_eq!(JobId::with_region(0, legacy_shard, 42), Ok(job));
+    }
+
+    // Out-of-range region_id or local_shard rejected with InvalidField.
+    for bad_region in [MAX_JOB_REGION_ID + 1, 100, u8::MAX] {
+        assert!(matches!(
+            pack_shard_id(bad_region, 0),
+            Err(WireError::InvalidField(_))
+        ));
+        assert!(matches!(
+            JobId::with_region(bad_region, 0, 1),
+            Err(WireError::InvalidField(_))
+        ));
+    }
+    for bad_local in [MAX_JOB_LOCAL_SHARD + 1, 4096, u16::MAX] {
+        assert!(matches!(
+            pack_shard_id(0, bad_local),
+            Err(WireError::InvalidField(_))
+        ));
+        assert!(matches!(
+            JobId::with_region(0, bad_local, 1),
+            Err(WireError::InvalidField(_))
+        ));
+    }
+}
+
+#[test]
+fn create_flags_sensitive_bit_and_reserved_bits() {
+    let base = CreateFlags::new(
+        CreateMode::Create,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        true,
+    );
+    assert!(!base.is_sensitive());
+    assert_eq!(base.raw() & (1 << 2), 0);
+    assert_eq!(base.validate(), Ok(()));
+
+    let sensitive = base.with_sensitive(true);
+    assert!(sensitive.is_sensitive());
+    assert_eq!(sensitive.raw(), base.raw() | (1 << 2));
+    assert_eq!(sensitive.mode(), CreateMode::Create);
+    assert_eq!(sensitive.tier(), Ok(JobTier::Spot));
+    assert_eq!(sensitive.preemption_outcome(), Ok(PreemptionOutcome::Stop));
+    assert!(sensitive.region_pinned());
+    assert_eq!(sensitive.validate(), Ok(()));
+
+    let cleared = sensitive.with_sensitive(false);
+    assert!(!cleared.is_sensitive());
+    assert_eq!(cleared, base);
+
+    // Round-trip through JobCreateRequest::encode / decode for both false and true.
+    for is_sensitive in [false, true] {
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.flags = base.with_sensitive(is_sensitive);
+        let bytes = req.encode().unwrap();
+        let decoded = JobCreateRequest::decode(&bytes).unwrap();
+        assert_eq!(decoded, req);
+        assert_eq!(decoded.flags.is_sensitive(), is_sensitive);
+    }
+
+    // Reserved bits 3..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
+    let valid_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
+        .encode()
+        .unwrap();
+    for bit in (3u32..=7).chain(20u32..=31) {
+        let bad_flags = CreateFlags(sensitive.raw() | (1u32 << bit));
+        assert_eq!(
+            bad_flags.validate(),
+            Err(WireError::NonZeroReserved("create_flags")),
+            "reserved bit {bit} must be rejected"
+        );
+
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.flags = bad_flags;
+        assert_eq!(
+            req.encode(),
+            Err(WireError::NonZeroReserved("create_flags")),
+            "encode must reject reserved bit {bit}"
+        );
+
+        let mut wire = valid_wire;
+        wire[112..116].copy_from_slice(&bad_flags.raw().to_le_bytes());
+        assert_eq!(
+            JobCreateRequest::decode(&wire),
+            Err(WireError::NonZeroReserved("create_flags")),
+            "decode must reject reserved bit {bit}"
+        );
+    }
+}
