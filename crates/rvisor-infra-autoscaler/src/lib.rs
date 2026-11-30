@@ -5,7 +5,9 @@
 //! spot-aware rollout controller, and service/function replica-pool scaling (`rvisor-infra-autoscaler`).
 
 pub mod cloud;
+pub mod des;
 pub mod drain;
+pub mod ec2_fleet;
 pub mod error;
 pub mod fleet_cloud;
 pub mod fleet_core;
@@ -15,7 +17,9 @@ pub mod json;
 pub mod membership_adapter;
 pub mod policy;
 pub mod pool_scaler;
+pub mod reconcile;
 pub mod rollout;
+pub mod shadow;
 pub mod signals;
 pub mod state_machine;
 
@@ -26,12 +30,25 @@ pub use cloud::{
     StaticDriver, TerminationConfirmation, parse_eventbridge_event, parse_eventbridge_value,
     parse_imds_rebalance, parse_imds_spot_action,
 };
+pub use des::{
+    DesScorecard, DesSimulator, InstanceClassProfile, LatencyRange, PolicyComparison,
+    SimCloudProfile, SplitMix64, TraceEvent, TraceEventKind, WorkloadScenario, compare_policies,
+};
 pub use drain::{
     CommittedPass, CordonAck, DEFAULT_DRAIN_RESERVE_MS, DEFAULT_MIN_REBALANCE_PASS_INTERVAL_MS,
     DrainBackend, DrainConfig, DrainOrchestrator, DrainReport, DrainTrigger, DrainTriggerKind,
     ExposureBudget, HardLossTrigger, HostedJob, JobDrainDisposition, JobDrainOutcome,
     MaintenanceKind, MaintenanceNotice, PreemptionDemand, RebalanceOutcome, SnapshotUploadOutcome,
     SourceWorkerState, WorkerDrainLifecycle, WorkerDrainTarget,
+};
+pub use ec2_fleet::{
+    AwsCredentials, AwsEc2FleetDriver, AwsSigV4Headers, DEFAULT_EC2_REQUEST_TIMEOUT,
+    DEFAULT_LAUNCH_TEMPLATE_VERSION, DEFAULT_ON_DEMAND_ALLOCATION_STRATEGY,
+    DEFAULT_SPOT_ALLOCATION_STRATEGY, EC2_API_VERSION, Ec2FleetConfig, Ec2HttpResponse,
+    Ec2HttpTransport, StdHttpEc2Transport, build_create_fleet_params,
+    build_describe_instances_params, build_terminate_instances_params, encode_form_params,
+    parse_create_fleet_xml, parse_describe_instances_xml, parse_terminate_instances_xml,
+    percent_encode_rfc3986, sign_ec2_post_request,
 };
 pub use error::AutoscalerError;
 pub use fleet_cloud::{

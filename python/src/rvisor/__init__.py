@@ -92,6 +92,7 @@ from .errors import (
     TxConflictError,
     UnsupportedOperationError,
 )
+from .registry import RegistryClient
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
 from .types import (
     AcmeChallenge,
@@ -101,8 +102,12 @@ from .types import (
     CertificateList,
     CertificateMetadata,
     CreateMode,
+    CronTrigger,
+    CronTriggerList,
     CustomDomainRecord,
     DeleteAliasResponse,
+    DeleteCronTriggerResponse,
+    DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
     ExecResult,
     ExitReason,
@@ -113,6 +118,8 @@ from .types import (
     FrontendSandboxesSummary,
     FrontendWorkersResponse,
     FrontendWorkersSummary,
+    FunctionPool,
+    FunctionPoolList,
     HealthStatus,
     IngressLookupResponse,
     IngressRouteRecord,
@@ -151,6 +158,7 @@ __all__ = [
     "Snapshot",
     "ExecResult",
     "Client",
+    "RegistryClient",
     "ConsoleExit",
     "ConsoleSession",
     "ConsoleStart",
@@ -222,6 +230,12 @@ __all__ = [
     "StoreCertificateRequest",
     "CertificateMetadata",
     "CertificateList",
+    "FunctionPool",
+    "FunctionPoolList",
+    "DeleteFunctionPoolResponse",
+    "CronTrigger",
+    "CronTriggerList",
+    "DeleteCronTriggerResponse",
     # Data primitives & client
     "Ring",
     "Queue",

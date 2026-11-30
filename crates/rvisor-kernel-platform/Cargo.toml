@@ -55,6 +55,10 @@ name = "systrap_mt"
 harness = false
 
 [[bench]]
+name = "systrap_wait"
+harness = false
+
+[[bench]]
 name = "trap_split"
 harness = false
 
@@ -64,4 +68,8 @@ harness = false
 
 [[bench]]
 name = "fork_cost"
+harness = false
+
+[[bench]]
+name = "kvm_dirty_log"
 harness = false

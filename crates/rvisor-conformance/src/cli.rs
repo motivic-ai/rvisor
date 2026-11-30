@@ -58,7 +58,7 @@ pub fn print_usage() {
          \x20 rvisor-conformance verify  <binary-or-dir> [--arch x86_64|aarch64]\n\
          \x20 rvisor-conformance triage  [--bins-dir <dir>] [--rvisor-json <matrix.json>] [--jobs <n>] [--timeout <secs>] [--top <n>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>]\n\n\
          Catalog tiers: g1-adjacent, single-thread, threaded\n\
-         Presets:       tier0 (g1-adjacent), tier1 (vfs-proc), tier2 (threads-readiness-pty)\n\
+         Presets:       tier0 (g1-adjacent), tier1 (vfs-proc), tier2 (threads-readiness-pty), tier3 (net-sockets)\n\
          Categories:    fs, net, cgroup, privileged, signal, mm, process, ipc, time, arch-specific, needs-helpers"
     );
 }
@@ -80,7 +80,7 @@ fn parse_tier_or_preset_flag(
         Ok(())
     } else {
         Err(format!(
-            "unknown tier/preset `{val}` (expected `g1-adjacent`, `single-thread`, `threaded`, or preset `tier0`/`tier1`/`vfs-proc`/`tier2`/`threads-readiness-pty`)"
+            "unknown tier/preset `{val}` (expected `g1-adjacent`, `single-thread`, `threaded`, or preset `tier0`/`tier1`/`vfs-proc`/`tier2`/`threads-readiness-pty`/`tier3`/`net-sockets`)"
         ))
     }
 }
@@ -955,4 +955,26 @@ fn default_target_dir() -> PathBuf {
         return ws.join("target");
     }
     PathBuf::from("target")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tier_or_preset_accepts_tier3_aliases() {
+        for alias in ["tier3", "tier-3", "net-sockets", "tier3:net-sockets"] {
+            let mut tier = None;
+            let mut preset = None;
+            parse_tier_or_preset_flag(alias, &mut tier, &mut preset).unwrap();
+            assert_eq!(tier, None);
+            assert_eq!(preset, Some(Preset::NetSockets));
+        }
+
+        let mut tier = None;
+        let mut preset = None;
+        let err = parse_tier_or_preset_flag("bogus", &mut tier, &mut preset).unwrap_err();
+        assert!(err.contains("tier3"));
+        assert!(err.contains("net-sockets"));
+    }
 }

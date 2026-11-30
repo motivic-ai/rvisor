@@ -394,6 +394,7 @@ fn query_all_gc_roots_client_rejects_malformed_server_pages() {
             VolumeResponse::AllGcRoots {
                 roots: vec![id1, id2],
                 has_more: false,
+                root_set_epoch: 1,
             },
         ),
         // Non-strictly-ascending (duplicate).
@@ -403,6 +404,7 @@ fn query_all_gc_roots_client_rejects_malformed_server_pages() {
             VolumeResponse::AllGcRoots {
                 roots: vec![id1, id1],
                 has_more: false,
+                root_set_epoch: 1,
             },
         ),
         // Non-strictly-ascending (decreasing).
@@ -412,6 +414,7 @@ fn query_all_gc_roots_client_rejects_malformed_server_pages() {
             VolumeResponse::AllGcRoots {
                 roots: vec![id3, id2],
                 has_more: false,
+                root_set_epoch: 1,
             },
         ),
         // ID <= cursor.
@@ -421,6 +424,7 @@ fn query_all_gc_roots_client_rejects_malformed_server_pages() {
             VolumeResponse::AllGcRoots {
                 roots: vec![id2, id3],
                 has_more: false,
+                root_set_epoch: 1,
             },
         ),
         // Empty page with has_more == true.
@@ -430,6 +434,7 @@ fn query_all_gc_roots_client_rejects_malformed_server_pages() {
             VolumeResponse::AllGcRoots {
                 roots: vec![],
                 has_more: true,
+                root_set_epoch: 1,
             },
         ),
     ];

@@ -308,6 +308,11 @@ struct ServiceState {
     /// when `k` recalls expire, without touching non-recalled leases.
     recall_heap: BinaryHeap<Reverse<RecallExpiryEntry>>,
     recall_heap_compact_at: usize,
+    /// Monotonic counter (starting at 1) bumped whenever any volume's committed tree root,
+    /// retained snapshot root, or unflushed tail blob set changes. Included in
+    /// `VolumeResponse::AllGcRoots` so multi-page GC root walks detect concurrent root-set
+    /// mutations and retry or fail closed instead of observing torn pages.
+    root_set_epoch: u64,
 }
 
 impl ServiceState {
@@ -315,8 +320,13 @@ impl ServiceState {
         Self {
             next_session_id: 1,
             recall_heap_compact_at: MIN_RECALL_HEAP_COMPACT_THRESHOLD,
+            root_set_epoch: 1,
             ..Self::default()
         }
+    }
+
+    fn bump_root_set_epoch(&mut self) {
+        self.root_set_epoch = self.root_set_epoch.saturating_add(1);
     }
 
     fn schedule_recall_expiry(
@@ -1571,6 +1581,15 @@ impl VolumeService {
         }
     }
 
+    /// Return the current monotonic `root_set_epoch` (starting at 1) bumped whenever any
+    /// volume's committed tree root, snapshot root, or unflushed tail blob set changes.
+    pub fn root_set_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .root_set_epoch
+    }
+
     /// Return one sorted, deduplicated page of all live garbage-collection root [`BlobId`]s
     /// across every volume hosted by this service (`committed_root` + retained snapshots +
     /// unflushed tail blobs), strictly greater than `cursor` and bounded by `limit`
@@ -1585,7 +1604,11 @@ impl VolumeService {
             seq: 0,
             request: VolumeRequest::QueryAllGcRoots { cursor, limit },
         })? {
-            VolumeResponse::AllGcRoots { roots, has_more } => Ok((roots, has_more)),
+            VolumeResponse::AllGcRoots {
+                roots,
+                has_more,
+                root_set_epoch: _,
+            } => Ok((roots, has_more)),
             other => Err(VolumeError::InvalidArgument(format!(
                 "unexpected response to QueryAllGcRoots: {other:?}"
             ))),
@@ -1789,7 +1812,11 @@ impl VolumeService {
                 let limit_usize = limit as usize;
                 let has_more = all.len() > limit_usize;
                 let roots = all.into_iter().take(limit_usize).collect();
-                Ok(VolumeResponse::AllGcRoots { roots, has_more })
+                Ok(VolumeResponse::AllGcRoots {
+                    roots,
+                    has_more,
+                    root_set_epoch: guard.root_set_epoch,
+                })
             }
             VolumeRequest::PollRecalls { volume_id, job_id } => {
                 let notices = guard
@@ -3013,6 +3040,7 @@ fn apply_log_command(
             };
             let vol = VolumeState::new(vol_cfg, created_unix_ms, cow_tree);
             state.volumes.insert(volume_id, vol);
+            state.bump_root_set_epoch();
             Ok(VolumeResponse::VolumeCreated {
                 volume_id,
                 root_inode: ROOT_INODE,
@@ -3089,7 +3117,11 @@ fn apply_log_command(
                 .volumes
                 .get_mut(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let tail_len_before = vol.unflushed_tail_blobs.len();
             let resp = apply_volume_mutation(vol, config, job_id, now_unix_ms, &request)?;
+            if vol.unflushed_tail_blobs.len() != tail_len_before {
+                state.bump_root_set_epoch();
+            }
 
             if seq > 0
                 && !matches!(
@@ -3342,6 +3374,7 @@ fn apply_log_command(
                     vol.cow_tree.committed_log_index = snap_log_index;
                 }
             }
+            state.bump_root_set_epoch();
             Ok(VolumeResponse::Snapshot {
                 snapshot_id,
                 root_blob,
@@ -3368,6 +3401,7 @@ fn apply_log_command(
                     vol.cow_tree.committed_log_index = flushed_idx;
                 }
             }
+            state.bump_root_set_epoch();
             Ok(VolumeResponse::Unit)
         }
         LogCommand::RevokeFileLease {
@@ -3419,6 +3453,7 @@ fn apply_log_command(
                 .volumes
                 .get_mut(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let tail_len_before = vol.unflushed_tail_blobs.len();
             let (uid, gid) = vol.config.ownership.map_to_canonical(0, 0)?;
             let mut files_imported = 0u64;
             let mut dirs_created = 0u64;
@@ -3543,6 +3578,10 @@ fn apply_log_command(
                 bytes_imported += file.size;
             }
 
+            let tail_changed = vol.unflushed_tail_blobs.len() != tail_len_before;
+            if tail_changed {
+                state.bump_root_set_epoch();
+            }
             let _ = log_index;
             Ok(VolumeResponse::ImportBucket {
                 files_imported,
@@ -3554,16 +3593,23 @@ fn apply_log_command(
             rewritten_snapshots,
             materialized_extents,
         } => {
+            let mut roots_changed = false;
             for (vid, sid, new_root) in rewritten_snapshots {
                 if let Some(vol) = state.volumes.get_mut(&vid)
                     && let Some(snap) = vol.snapshots.iter_mut().find(|s| s.snapshot_id == sid)
+                    && snap.root_blob != new_root
                 {
                     snap.root_blob = new_root;
+                    roots_changed = true;
                 }
             }
             for m in materialized_extents {
                 if let Some(vol) = state.volumes.get_mut(&m.volume_id) {
+                    let tail_len_before = vol.unflushed_tail_blobs.len();
                     vol.record_backing_blobs(&m.new_backing);
+                    if vol.unflushed_tail_blobs.len() != tail_len_before {
+                        roots_changed = true;
+                    }
                     if let Some(node) = vol.inodes.get_mut(&m.inode)
                         && let Some(ext) = node.extents.get_mut(&m.file_offset)
                     {
@@ -3572,6 +3618,9 @@ fn apply_log_command(
                     }
                     vol.mark_dirty_inode(m.inode);
                 }
+            }
+            if roots_changed {
+                state.bump_root_set_epoch();
             }
             Ok(VolumeResponse::Unit)
         }

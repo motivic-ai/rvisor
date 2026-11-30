@@ -37,6 +37,7 @@ use crate::runtime::{
     LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
     monotonic_nanos, now_unix_ms,
 };
+use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
@@ -117,7 +118,8 @@ impl Drop for ControlCleanupGuard {
 /// Run `rvisor-warden` in standard control-socket mode using the host's native
 /// guest platform backend.
 pub fn run_control_socket(args: &ControlSocketArgs) -> Result<ControlRunOutcome, WardenError> {
-    run_control_socket_with_fs_launcher(args, |boot, fs| {
+    run_control_socket_with_fs_launcher(args, |boot, mut fs| {
+        fs.gpus = args.gpus.clone();
         RunningSandbox::launch_with_fs(args.platform, boot, fs)
     })
 }
@@ -143,6 +145,13 @@ pub fn run_control_socket_with_fs_launcher<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
+    // Bound before the control socket, so a worker that reached the control socket can
+    // already connect here to hand over the NIC.
+    let nic = args
+        .nic_socket
+        .as_deref()
+        .map(NicSource::listen)
+        .transpose()?;
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
@@ -165,7 +174,7 @@ where
         match server.recv_command_timeout(MAX_MONITOR_SLICE) {
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
-                match start_sandbox_from_blob_dir(args, &req, &mut launcher) {
+                match start_sandbox_from_blob_dir(args, &req, &nic, &mut launcher) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
@@ -174,12 +183,20 @@ where
                 }
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
-                match start_sandbox_from_manifest(
-                    args.platform,
-                    &args.blob_dir,
-                    &req,
-                    server.lease_fence(),
-                ) {
+                let start = if args.gpus.is_some() {
+                    Err(WardenError::Gpu(
+                        "restore and clone of sandboxes with GPUs are not supported yet".into(),
+                    ))
+                } else {
+                    start_sandbox_from_manifest(
+                        args.platform,
+                        &args.blob_dir,
+                        &req,
+                        &nic,
+                        server.lease_fence(),
+                    )
+                };
+                match start {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
@@ -292,6 +309,7 @@ where
         blob_dir: args.blob_dir.clone(),
         identity: start_req,
         snapshotter: sandbox.live_snapshotter(),
+        gpus: args.gpus.is_some(),
         ending: Arc::clone(&term_state.ending),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
@@ -448,6 +466,7 @@ fn start_sandbox_from_manifest(
     platform: PlatformBackend,
     blob_dir: &Path,
     req: &WardenStartFromManifest,
+    nic: &Option<NicSource>,
     fence: Option<LeaseFence>,
 ) -> Result<RunningSandbox, WardenError> {
     if fence.is_some_and(|f| f.is_expired()) {
@@ -468,14 +487,20 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
-    let (sandbox, _info) =
-        RunningSandbox::restore_on_backend(platform, &store, &req.manifest, options)?;
+    let (sandbox, _info) = RunningSandbox::restore_on_backend_with_nic(
+        platform,
+        &store,
+        &req.manifest,
+        options,
+        nic.clone(),
+    )?;
     Ok(sandbox)
 }
 
 fn start_sandbox_from_blob_dir<F>(
     args: &ControlSocketArgs,
     req: &WardenStartColdBoot,
+    nic: &Option<NicSource>,
     launcher: &mut F,
 ) -> Result<RunningSandbox, WardenError>
 where
@@ -486,7 +511,11 @@ where
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    launcher(boot, SandboxFsConfig::for_job(req.job_id))
+    let fs = SandboxFsConfig {
+        nic: nic.clone(),
+        ..SandboxFsConfig::for_job(req.job_id)
+    };
+    launcher(boot, fs)
 }
 
 /// Identity of the started sandbox, stamped on its [`ExitRecord`].
@@ -535,6 +564,10 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
+        ControlCommand::ConsoleResize { rows, cols } => {
+            // Forward to `RunningSandbox::resize_tty` once kernel #422 lands (#391).
+            let _ = (rows, cols);
+        }
         _ => {}
     }
 }
@@ -546,6 +579,7 @@ struct SnapshotRunner {
     blob_dir: PathBuf,
     identity: StartIdentity,
     snapshotter: LiveSnapshotter,
+    gpus: bool,
     ending: Arc<SandboxEnding>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -557,6 +591,8 @@ impl SnapshotRunner {
             Some("stale placement epoch")
         } else if request.parts.contains(SnapshotParts::GPU) {
             Some("GPU snapshots are not supported")
+        } else if self.gpus {
+            Some("snapshots of sandboxes with GPUs are not supported yet")
         } else if self.busy.swap(true, Ordering::AcqRel) {
             Some("snapshot already in progress")
         } else {
