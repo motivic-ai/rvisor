@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_FDCWD, O_CREAT, O_NONBLOCK, O_RDWR};
+use rvisor_kernel_abi::signal::{SIGUSR1, SigInfo};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
 use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
@@ -35,11 +36,11 @@ use rvisor_kernel_sys::process::{
     CLONE_NEWUSER, CLONE_NEWUTS, CLONE_SYSVSEM,
 };
 use rvisor_kernel_sys::{
-    SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64, dispatch_syscall_x86_64,
-    lookup_syscall_arm64, lookup_syscall_x86_64, sys,
+    RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
+    dispatch_syscall_x86_64, lookup_syscall_arm64, lookup_syscall_x86_64, sys,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
-use rvisor_kernel_task::{CAP_FULL_SET, CapSets, SpawnedTask, TaskHandleSet, TaskTables};
+use rvisor_kernel_task::{CAP_FULL_SET, CapSets, ClockId, SpawnedTask, TaskHandleSet, TaskTables};
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
 const PAGE: u64 = 4096;
@@ -964,5 +965,241 @@ fn unshare_flags_capabilities_and_user_namespace() {
             SyscallOutcome::Return(0)
         );
         assert_eq!(env.tasks.caps(env.task_handle).effective, CAP_FULL_SET);
+    }
+}
+
+// ============================================================================
+// 6. Regression tests: splice partial-space zero data loss & recvmmsg restart/STW
+// ============================================================================
+
+const F_SETPIPE_SZ: u64 = 1031;
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+
+#[test]
+fn splice_partial_space_pipe_to_pipe_zero_data_loss() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let splice_nr = env.nr_by_name("splice");
+        let fcntl_nr = env.nr_by_name("fcntl");
+
+        let (in_r, in_w) = env.pipe2(0);
+        let (out_r, out_w) = env.pipe2(0);
+
+        // Shrink output pipe to 4096 bytes and fill to capacity - 16 (4080 bytes).
+        assert_eq!(
+            env.call_nr(fcntl_nr, [out_w, F_SETPIPE_SZ, 4096, 0, 0, 0]),
+            SyscallOutcome::Return(4096)
+        );
+        let filler = vec![0xAAu8; 4096 - 16];
+        assert_eq!(env.write_fd(out_w, &filler), 4080);
+
+        // Write 64 distinct bytes to the input pipe.
+        let payload: Vec<u8> = (0u8..64).collect();
+        assert_eq!(env.write_fd(in_w, &payload), 64);
+
+        // Non-blocking splice of 64 bytes into an output pipe with 16 bytes free:
+        // must transfer exactly 16 bytes and leave the remaining 48 bytes untouched in `in_r`.
+        assert_eq!(
+            env.call_nr(splice_nr, [in_r, 0, out_w, 0, 64, SPLICE_F_NONBLOCK]),
+            SyscallOutcome::Return(16)
+        );
+
+        // Output pipe is now completely full: another non-blocking splice must return EAGAIN
+        // without draining any bytes from `in_r`.
+        assert_eq!(
+            env.call_nr(splice_nr, [in_r, 0, out_w, 0, 48, SPLICE_F_NONBLOCK]),
+            SyscallOutcome::Error(Errno::EAGAIN)
+        );
+
+        // Verify all 48 remaining bytes are still intact in `in_r`.
+        assert_eq!(env.read_fd(in_r, 48), &payload[16..64]);
+
+        // Verify the 16 spliced bytes arrived at the tail of `out_r`.
+        let drained = env.read_fd(out_r, 4096);
+        assert_eq!(drained.len(), 4096);
+        assert_eq!(&drained[4080..4096], &payload[0..16]);
+
+        for fd in [in_r, in_w, out_r, out_w] {
+            env.close_fd(fd);
+        }
+    }
+}
+
+#[test]
+fn splice_partial_space_file_to_pipe_advances_offset_by_written_only() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let splice_nr = env.nr_by_name("splice");
+        let fcntl_nr = env.nr_by_name("fcntl");
+        let lseek_nr = env.nr_by_name("lseek");
+
+        let file_fd = env.open_tmp(b"/tmp/splice_partial_file");
+        let payload: Vec<u8> = (0u8..64).collect();
+        assert_eq!(env.write_fd(file_fd, &payload), 64);
+
+        let (out_r, out_w) = env.pipe2(0);
+        assert_eq!(
+            env.call_nr(fcntl_nr, [out_w, F_SETPIPE_SZ, 4096, 0, 0, 0]),
+            SyscallOutcome::Return(4096)
+        );
+
+        // 1. Explicit `off_in`: fill pipe to capacity - 16, splice 48 bytes from offset 4.
+        let filler = vec![0xBBu8; 4096 - 16];
+        assert_eq!(env.write_fd(out_w, &filler), 4080);
+        let off_in_ptr = env.put(&4u64.to_le_bytes());
+        assert_eq!(
+            env.call_nr(
+                splice_nr,
+                [file_fd, off_in_ptr, out_w, 0, 48, SPLICE_F_NONBLOCK],
+            ),
+            SyscallOutcome::Return(16)
+        );
+        assert_eq!(env.get_u64(off_in_ptr), 20);
+        let drained = env.read_fd(out_r, 4096);
+        assert_eq!(&drained[4080..4096], &payload[4..20]);
+
+        // 2. Implicit file offset (`off_in == NULL`): seek to 8, refill pipe to capacity - 16.
+        assert_eq!(
+            env.call_nr(lseek_nr, [file_fd, 8, SEEK_SET, 0, 0, 0]),
+            SyscallOutcome::Return(8)
+        );
+        assert_eq!(env.write_fd(out_w, &filler), 4080);
+        assert_eq!(
+            env.call_nr(splice_nr, [file_fd, 0, out_w, 0, 48, SPLICE_F_NONBLOCK]),
+            SyscallOutcome::Return(16)
+        );
+        assert_eq!(
+            env.call_nr(lseek_nr, [file_fd, 0, SEEK_CUR, 0, 0, 0]),
+            SyscallOutcome::Return(24)
+        );
+        let drained = env.read_fd(out_r, 4096);
+        assert_eq!(&drained[4080..4096], &payload[8..24]);
+
+        for fd in [file_fd, out_r, out_w] {
+            env.close_fd(fd);
+        }
+    }
+}
+
+#[test]
+fn recvmmsg_timeout_signal_uses_nohand_and_stw_preserves_guest_timespec() {
+    for arch in ARCHES {
+        // Part A: signal interrupt with non-NULL timeout must return RestartKind::NoHand.
+        {
+            let mut env = Env::new(arch);
+            let recvmmsg_nr = env.nr_by_name("recvmmsg");
+            let (s0, s1) = env.socketpair(SOCK_DGRAM);
+
+            let rbuf = env.alloc(16);
+            let riov = env.put(
+                &LinuxIovec {
+                    iov_base: rbuf,
+                    iov_len: 16,
+                }
+                .encode(),
+            );
+            let recv_vec_ptr = env.put(&encode_mmsghdr(riov, 1));
+            let mut ts_raw = [0u8; 16];
+            ts_raw[0..8].copy_from_slice(&5i64.to_le_bytes());
+            ts_raw[8..16].copy_from_slice(&123_456_789i64.to_le_bytes());
+            let ts_ptr = env.put(&ts_raw);
+
+            env.tasks
+                .queue_task_signal(env.task_handle, SIGUSR1, SigInfo::default(), &env.thread)
+                .unwrap();
+
+            assert_eq!(
+                env.call_nr(recvmmsg_nr, [s1, recv_vec_ptr, 1, 0, ts_ptr, 0]),
+                SyscallOutcome::Restart(RestartKind::NoHand)
+            );
+
+            env.close_fd(s0);
+            env.close_fd(s1);
+        }
+
+        // Part B: STW interrupt with non-NULL timeout must NOT mutate guest `*timeout`,
+        // must persist the monotonic deadline in `RestartRecord`, and must resume cleanly.
+        {
+            let mut env = Env::new(arch);
+            let recvmmsg_nr = env.nr_by_name("recvmmsg");
+            let sendmmsg_nr = env.nr_by_name("sendmmsg");
+            let (s0, s1) = env.socketpair(SOCK_DGRAM);
+
+            let rbuf = env.alloc(16);
+            let riov = env.put(
+                &LinuxIovec {
+                    iov_base: rbuf,
+                    iov_len: 16,
+                }
+                .encode(),
+            );
+            let recv_vec_ptr = env.put(&encode_mmsghdr(riov, 1));
+            let mut ts_raw = [0u8; 16];
+            ts_raw[0..8].copy_from_slice(&5i64.to_le_bytes());
+            ts_raw[8..16].copy_from_slice(&123_456_789i64.to_le_bytes());
+            let ts_ptr = env.put(&ts_raw);
+
+            // Set a deterministic PC for restart-record matching and request STW.
+            {
+                let owner = env.owner.as_mut().unwrap();
+                env.tasks.general_regs_mut(owner).pc = 0x4000_1004;
+            }
+            env.tasks.request_stop_all();
+
+            assert_eq!(
+                env.call_nr(recvmmsg_nr, [s1, recv_vec_ptr, 1, 0, ts_ptr, 0]),
+                SyscallOutcome::Restart(RestartKind::StopTheWorld)
+            );
+
+            // Guest `*timeout` must be completely untouched on STW!
+            assert_eq!(env.get(ts_ptr, 16), ts_raw);
+
+            // RestartRecord must be armed with the persisted monotonic deadline.
+            {
+                let owner = env.owner.as_ref().unwrap();
+                let rec = *env.tasks.restart_record(owner);
+                assert!(rec.is_active());
+                assert!(rec.bypass_seccomp());
+                let saved = rec.deadline().expect("STW must persist deadline");
+                assert_eq!(saved.clock, ClockId::Monotonic);
+            }
+
+            // Unpark, overwrite guest `*timeout` with an invalid negative timespec to prove
+            // resume uses the persisted deadline instead of re-reading guest memory, send a
+            // datagram, and resume `recvmmsg` at the same PC.
+            env.tasks.unpark_all();
+            let mut bad_ts = [0u8; 16];
+            bad_ts[0..8].copy_from_slice(&(-1i64).to_le_bytes());
+            bad_ts[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+            env.mm.copy_out(env.as_handle, ts_ptr, &bad_ts).unwrap();
+
+            let msg = env.put(b"ping");
+            let siov = env.put(
+                &LinuxIovec {
+                    iov_base: msg,
+                    iov_len: 4,
+                }
+                .encode(),
+            );
+            let send_vec_ptr = env.put(&encode_mmsghdr(siov, 1));
+            assert_eq!(
+                env.call_nr(sendmmsg_nr, [s0, send_vec_ptr, 1, 0, 0, 0]),
+                SyscallOutcome::Return(1)
+            );
+
+            assert_eq!(
+                env.call_nr(recvmmsg_nr, [s1, recv_vec_ptr, 1, 0, ts_ptr, 0]),
+                SyscallOutcome::Return(1)
+            );
+            assert_eq!(&env.get(rbuf, 4), b"ping");
+            {
+                let owner = env.owner.as_ref().unwrap();
+                assert!(!env.tasks.restart_record(owner).is_active());
+            }
+
+            env.close_fd(s0);
+            env.close_fd(s1);
+        }
     }
 }

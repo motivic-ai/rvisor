@@ -2,15 +2,20 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
-use rvisor_kernel_core::kind::{WaitEntry, WaitQueue};
-use rvisor_kernel_fs::{FileKind, PollEvents};
+use rvisor_kernel_core::kind::{FileDescription, WaitEntry, WaitQueue};
+use rvisor_kernel_fs::{FileKind, PinnedFile, PollEvents, Vfs};
 use rvisor_kernel_net::abi::{MsgFlags, net_errno};
 use rvisor_kernel_net::sockabi::LinuxMsgHdr;
-use rvisor_kernel_table::Handle;
-use rvisor_kernel_task::{ClockId, Deadline, WaitKind, WaitResult, WakeKind, timespec_to_nanos};
+use rvisor_kernel_table::{Handle, RegisteredThread};
+use rvisor_kernel_task::{
+    ClockId, Deadline, TaskTables, WaitKind, WaitResult, WakeKind, timespec_to_nanos,
+};
 
-use crate::sys::_fs::{file_info, tri};
-use crate::sys::_sock::{fd_from_arg, is_fd_nonblock, require_net};
+use crate::sys::_fs::file_info;
+use crate::sys::_sock::{
+    arm_stw_deadline_restart, clear_matching_restart_record, fd_from_arg, is_fd_nonblock,
+    require_net, resumed_restart_deadline,
+};
 use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "recvmmsg";
@@ -40,6 +45,77 @@ fn host_err_to_errno(err: HostError) -> Errno {
         HostError::Unsupported => Errno::ENOSYS,
         HostError::Io(raw) if raw > 0 => Errno(raw),
         HostError::Io(_) => Errno::EIO,
+    }
+}
+
+/// Panic-safe RAII unpin guard for a pinned [`FileDescription`] across blocking waits.
+struct PinnedFileGuard<'a> {
+    vfs: &'a Vfs,
+    file: Option<PinnedFile>,
+}
+
+impl<'a> PinnedFileGuard<'a> {
+    fn new(vfs: &'a Vfs, file: PinnedFile) -> Self {
+        Self {
+            vfs,
+            file: Some(file),
+        }
+    }
+
+    #[inline]
+    fn handle(&self) -> Handle<FileDescription> {
+        self.file.as_ref().expect("pinned file active").handle()
+    }
+
+    fn unpin(mut self, thread: &RegisteredThread) {
+        if let Some(pinned) = self.file.take() {
+            self.vfs.unpin_file(thread, pinned);
+        }
+    }
+}
+
+impl Drop for PinnedFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(pinned) = self.file.take() {
+            let tmp = self.vfs.quiescence().register();
+            self.vfs.unpin_file(&tmp, pinned);
+        }
+    }
+}
+
+/// Panic-safe RAII detach guard for attached [`WaitEntry`] rows across blocking waits.
+struct WaitEntriesGuard<'a> {
+    tasks: &'a TaskTables,
+    entries: Vec<(Handle<WaitQueue>, Handle<WaitEntry>)>,
+}
+
+impl<'a> WaitEntriesGuard<'a> {
+    fn new(tasks: &'a TaskTables, capacity: usize) -> Self {
+        Self {
+            tasks,
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push(&mut self, queue: Handle<WaitQueue>, entry: Handle<WaitEntry>) {
+        self.entries.push((queue, entry));
+    }
+
+    fn detach_all(mut self, thread: &RegisteredThread) {
+        for (q, e) in self.entries.drain(..) {
+            let _ = self.tasks.wait_table().detach(q, e, thread);
+        }
+    }
+}
+
+impl Drop for WaitEntriesGuard<'_> {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let tmp = self.tasks.quiescence().register();
+            for (q, e) in self.entries.drain(..) {
+                let _ = self.tasks.wait_table().detach(q, e, &tmp);
+            }
+        }
     }
 }
 
@@ -88,24 +164,25 @@ fn recv_one_with_deadline(
         Ok(p) => p,
         Err(err) => return err.into(),
     };
-    let file_h = pinned.handle();
+    let pinned_guard = PinnedFileGuard::new(vfs, pinned);
+    let file_h = pinned_guard.handle();
     let queues =
         match vfs.with_pinned_file_ops(ctx.thread, file_h, |ops, fctx| Ok(ops.wait_queues(fctx))) {
             Ok(q) => q,
             Err(err) => {
-                vfs.unpin_file(ctx.thread, pinned);
+                pinned_guard.unpin(ctx.thread);
                 return err.into();
             }
         };
     if queues.is_empty() {
-        vfs.unpin_file(ctx.thread, pinned);
+        pinned_guard.unpin(ctx.thread);
         return Errno::EAGAIN.into();
     }
 
     let ready_mask =
         PollEvents::IN | PollEvents::ERR | PollEvents::HUP | PollEvents::NVAL | PollEvents::RDHUP;
     let task = ctx.owner.handle();
-    let mut attached: Vec<(Handle<WaitQueue>, Handle<WaitEntry>)> = Vec::with_capacity(queues.len());
+    let mut entries_guard = WaitEntriesGuard::new(ctx.tasks, queues.len());
     for q in queues {
         match ctx.tasks.wait_table().attach(
             q,
@@ -114,12 +191,10 @@ fn recv_one_with_deadline(
             0,
             ctx.thread,
         ) {
-            Ok(entry) => attached.push((q, entry)),
+            Ok(entry) => entries_guard.push(q, entry),
             Err(err) => {
-                for (aq, ae) in attached.drain(..) {
-                    let _ = ctx.tasks.wait_table().detach(aq, ae, ctx.thread);
-                }
-                vfs.unpin_file(ctx.thread, pinned);
+                entries_guard.detach_all(ctx.thread);
+                pinned_guard.unpin(ctx.thread);
                 return host_err_to_errno(err).into();
             }
         }
@@ -143,32 +218,60 @@ fn recv_one_with_deadline(
         ) {
             WaitResult::Woken => continue,
             WaitResult::TimedOut => break Errno::EAGAIN.into(),
-            WaitResult::InterruptedBySignal => break SyscallOutcome::Restart(RestartKind::Sys),
+            // Per Linux `signal(7)`, `recvmmsg` with non-NULL `timeout` never auto-restarts
+            // under `SA_RESTART` (`ERESTARTNOHAND` -> `EINTR` when a handler runs).
+            WaitResult::InterruptedBySignal => break SyscallOutcome::Restart(RestartKind::NoHand),
             WaitResult::InterruptedByStop => {
                 break SyscallOutcome::Restart(RestartKind::StopTheWorld);
             }
         }
     };
 
-    for (aq, ae) in attached {
-        let _ = ctx.tasks.wait_table().detach(aq, ae, ctx.thread);
-    }
-    vfs.unpin_file(ctx.thread, pinned);
+    entries_guard.detach_all(ctx.thread);
+    pinned_guard.unpin(ctx.thread);
     outcome
 }
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
-    let (vfs, fd_table, _net) = tri!(require_net(ctx));
-    let fd = tri!(fd_from_arg(args.args[0]));
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+    let (vfs, fd_table, _net) = match require_net(ctx) {
+        Ok(v) => v,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return err.into();
+        }
+    };
+    let fd = match fd_from_arg(args.args[0]) {
+        Ok(f) => f,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return err.into();
+        }
+    };
     let msgvec = args.args[1];
     let vlen = (args.args[2] as u32) as usize;
     let flags = args.args[3] as u32;
     let timeout_ptr = args.args[4];
 
-    // Validate timeout first if provided.
-    let deadline = if timeout_ptr != 0 {
-        let ts = tri!(ctx.read_timespec(timeout_ptr));
-        let ns = tri!(timespec_to_nanos(ts));
+    // Resume any deadline persisted across a transparent STW pause; otherwise validate
+    // and compute the monotonic deadline from guest memory.
+    let deadline = if let Some(saved) = resumed_restart_deadline(ctx, current_pc) {
+        Some(saved)
+    } else if timeout_ptr != 0 {
+        let ts = match ctx.read_timespec(timeout_ptr) {
+            Ok(t) => t,
+            Err(err) => {
+                clear_matching_restart_record(ctx, current_pc);
+                return err.into();
+            }
+        };
+        let ns = match timespec_to_nanos(ts) {
+            Ok(n) => n,
+            Err(err) => {
+                clear_matching_restart_record(ctx, current_pc);
+                return err.into();
+            }
+        };
         if ns == 0 {
             Some(Deadline::new(ClockId::Monotonic, 0))
         } else {
@@ -183,12 +286,20 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     };
 
     // Validate the descriptor so `vlen == 0` still reports `EBADF` / `ENOTSOCK`.
-    let info = tri!(file_info(vfs, ctx.thread, fd_table, fd));
+    let info = match file_info(vfs, ctx.thread, fd_table, fd) {
+        Ok(i) => i,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return err.into();
+        }
+    };
     if !is_socket_kind(info.kind) {
+        clear_matching_restart_record(ctx, current_pc);
         return net_errno::ENOTSOCK.into();
     }
 
     if vlen == 0 {
+        clear_matching_restart_record(ctx, current_pc);
         return SyscallOutcome::Return(0);
     }
 
@@ -237,6 +348,20 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             }
         }
     }
+
+    // Transparent stop-the-world pause with zero messages received: persist the remaining
+    // monotonic deadline in `RestartRecord` and do NOT mutate guest `*timeout`.
+    if received == 0
+        && matches!(
+            final_outcome,
+            Some(SyscallOutcome::Restart(RestartKind::StopTheWorld))
+        )
+    {
+        arm_stw_deadline_restart(ctx, current_pc, deadline);
+        return SyscallOutcome::Restart(RestartKind::StopTheWorld);
+    }
+
+    clear_matching_restart_record(ctx, current_pc);
 
     // Update remaining timeout in guest memory before returning, matching Linux `recvmmsg`.
     if timeout_ptr != 0

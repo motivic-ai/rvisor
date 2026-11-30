@@ -6,7 +6,8 @@ use rvisor_kernel_table::RegisteredThread;
 
 use crate::sys::_fs::{file_info, offset_from_arg, tri};
 use crate::sys::_sock::{
-    MAX_RW_COUNT, fd_from_arg, queue_sigpipe, require_vfs, retry_fd_blocking,
+    MAX_RW_COUNT, fd_from_arg, is_fd_nonblock, queue_sigpipe, require_vfs, retry_fd_blocking,
+    wait_for_fd_readiness,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -100,22 +101,50 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return SyscallOutcome::Return(0);
     }
 
-    // Avoid draining a pipe/socket input if a non-blocking or broken output cannot accept data.
-    if in_pos.is_none()
-        && let Ok(ev) = poll_fd_readiness(vfs, ctx.thread, fd_table, fd_out)
-    {
-        if out_is_pipe && ev.contains(PollEvents::ERR) {
-            queue_sigpipe(ctx);
-            return Errno::EPIPE.into();
+    // Ensure `fd_out` has writable space before draining `fd_in`, and bound pipe outputs to
+    // available free space so partial writes / interrupted waits never lose drained bytes.
+    let out_space = if out_is_pipe {
+        loop {
+            match vfs.pipe_store().writable_bytes(out_info.meta.backend_id) {
+                Ok(space) if space > 0 => break space,
+                Ok(_) => {
+                    let nonblock = splice_nonblock
+                        || is_fd_nonblock(vfs, ctx.thread, fd_table, fd_out).unwrap_or(true);
+                    if nonblock {
+                        return Errno::EAGAIN.into();
+                    }
+                    if let Err(outcome) = wait_for_fd_readiness(ctx, fd_out, PollEvents::OUT) {
+                        return outcome;
+                    }
+                }
+                Err(Errno::EPIPE) => {
+                    queue_sigpipe(ctx);
+                    return Errno::EPIPE.into();
+                }
+                Err(err) => return err.into(),
+            }
         }
-        if (splice_nonblock || out_info.flags.contains(OpenFlags::NONBLOCK))
-            && (ev & (PollEvents::OUT | PollEvents::ERR | PollEvents::HUP)).is_empty()
-        {
-            return Errno::EAGAIN.into();
+    } else {
+        if in_pos.is_none() && out_pos.is_none() {
+            loop {
+                let ev = tri!(poll_fd_readiness(vfs, ctx.thread, fd_table, fd_out));
+                if !(ev & (PollEvents::OUT | PollEvents::ERR | PollEvents::HUP)).is_empty() {
+                    break;
+                }
+                let nonblock = splice_nonblock
+                    || is_fd_nonblock(vfs, ctx.thread, fd_table, fd_out).unwrap_or(true);
+                if nonblock {
+                    return Errno::EAGAIN.into();
+                }
+                if let Err(outcome) = wait_for_fd_readiness(ctx, fd_out, PollEvents::OUT) {
+                    return outcome;
+                }
+            }
         }
-    }
+        SPLICE_CHUNK
+    };
 
-    let want = len.min(SPLICE_CHUNK);
+    let want = len.min(SPLICE_CHUNK).min(out_space);
     let mut buf = vec![0u8; want];
 
     let read_n = if let Some(pos) = in_pos {
@@ -135,11 +164,27 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     };
 
     let written = if let Some(pos) = out_pos {
-        match vfs.pwrite(ctx.thread, fd_table, fd_out, pos, &buf[..read_n]) {
-            Ok(w) => w,
-            Err(err) => return err.into(),
+        let mut total = 0usize;
+        while total < read_n {
+            match vfs.pwrite(
+                ctx.thread,
+                fd_table,
+                fd_out,
+                pos + total as u64,
+                &buf[total..read_n],
+            ) {
+                Ok(0) => break,
+                Ok(w) => total += w,
+                Err(err) => {
+                    if total > 0 {
+                        break;
+                    }
+                    return err.into();
+                }
+            }
         }
-    } else {
+        total
+    } else if in_pos.is_some() {
         match retry_fd_blocking(ctx, fd_out, PollEvents::OUT, splice_nonblock, |ctx| {
             vfs.write(ctx.thread, fd_table, fd_out, &buf[..read_n])
         }) {
@@ -150,6 +195,30 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             }
             Err(outcome) => return outcome,
         }
+    } else {
+        let mut total = 0usize;
+        while total < read_n {
+            match retry_fd_blocking(ctx, fd_out, PollEvents::OUT, splice_nonblock, |ctx| {
+                vfs.write(ctx.thread, fd_table, fd_out, &buf[total..read_n])
+            }) {
+                Ok(0) => break,
+                Ok(w) => total += w,
+                Err(SyscallOutcome::Error(Errno::EPIPE)) => {
+                    queue_sigpipe(ctx);
+                    if total > 0 {
+                        break;
+                    }
+                    return Errno::EPIPE.into();
+                }
+                Err(outcome) => {
+                    if total > 0 {
+                        break;
+                    }
+                    return outcome;
+                }
+            }
+        }
+        total
     };
 
     if let Some(pos) = in_pos {
