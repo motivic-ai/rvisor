@@ -594,6 +594,11 @@ impl NetStack {
     /// Drain all queued outbound external TX frames into `sink` without holding `tx_queue` across
     /// sink I/O (ring pushes / `eventfd` wakeups). Unsent frames on sink backpressure are prepended
     /// back to the front of `tx_queue` in FIFO order.
+    ///
+    /// # Concurrency
+    /// Callers must serialize concurrent invocations of `drain_tx_batch` (single-drainer
+    /// contract, satisfied by `WardenShmNicPump`'s `shared.tx` lock) to preserve strict FIFO
+    /// frame ordering.
     pub fn drain_tx_batch(
         &self,
         sink: &mut impl TxFrameSink,
@@ -627,8 +632,8 @@ impl NetStack {
         (drained, actions)
     }
 
-    /// Move all queued outbound external TX frames into `out` in O(1) without copying payloads or
-    /// holding `tx_queue` during subsequent NIC ring emission.
+    /// Move all queued outbound external TX frames into `out` without copying payloads or
+    /// holding `tx_queue` during subsequent NIC ring emission (`O(1)` swap when `out` is empty).
     pub fn drain_tx_frames(
         &self,
         out: &mut VecDeque<CapturedFrame>,
@@ -637,7 +642,11 @@ impl NetStack {
         let (_, actions) = self.with_tx(now_us, |tx| self.tcp.flush_all_pending_tx(now_us, tx));
         let mut q = self.tx_queue.lock().unwrap();
         let n = q.len();
-        out.append(&mut *q);
+        if out.is_empty() {
+            core::mem::swap(out, &mut *q);
+        } else {
+            out.append(&mut *q);
+        }
         (n, actions)
     }
 

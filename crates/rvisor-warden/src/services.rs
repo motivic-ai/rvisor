@@ -157,14 +157,43 @@ fn shm(e: ShmNicError) -> WardenError {
     WardenError::Internal(format!("guest network: shared-memory NIC: {e}"))
 }
 
-/// Bridges `NetSubsystem` to `WardenShmNicPump`. Frames are moved out of `NetStack`'s TX queue
-/// in O(1) without holding `tx_queue` across shared-memory ring writes or `eventfd` wakeups; any
-/// frames the ring refuses stay at the front of `pending_tx` for the next wakeup. Timers run on
-/// [`TimerThread`], so the pump's TX thread only wakes for TX backpressure.
+/// Bridges `NetSubsystem` to `WardenShmNicPump`. Frames are swapped out of `NetStack`'s TX queue
+/// without copying payloads or holding `tx_queue` across shared-memory ring writes or `eventfd`
+/// wakeups; any frames the ring refuses stay at the front of `pending_tx` for the next wakeup,
+/// and `tx_queue` is only drained again once `pending_tx` empties so total queued frames remain
+/// bounded by `TX_QUEUE_MAX_FRAMES`. Timers run on [`TimerThread`], so the pump's TX thread only
+/// wakes for TX backpressure.
 struct NetNicDriver {
     net: Arc<NetSubsystem>,
     closed: AtomicBool,
     pending_tx: Mutex<VecDeque<CapturedFrame>>,
+}
+
+impl NetNicDriver {
+    #[allow(clippy::type_complexity)]
+    fn emit_pending(
+        &self,
+        pending: &mut VecDeque<CapturedFrame>,
+        emit: &mut dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> (usize, bool) {
+        let mut emitted = 0usize;
+        while let Some(frame) = pending.pop_front() {
+            let meta = RingMeta::new(frame.meta.flags, frame.meta.gso_mss, frame.meta.payload_len);
+            match emit(meta, &frame.bytes) {
+                Ok(()) => emitted += 1,
+                Err(e) => {
+                    if e.is_closed() && !self.closed.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "rvisor-warden: the switch closed eth0's NIC rings; eth0 sends nothing from now on"
+                        );
+                    }
+                    pending.push_front(frame);
+                    return (emitted, true);
+                }
+            }
+        }
+        (emitted, false)
+    }
 }
 
 impl WardenNicDriver for NetNicDriver {
@@ -193,24 +222,16 @@ impl WardenNicDriver for NetNicDriver {
         emit: &mut dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
         let mut pending = self.pending_tx.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.net.drain_nic_tx_frames(&mut pending);
-
-        let mut emitted = 0usize;
-        while let Some(frame) = pending.pop_front() {
-            let meta = RingMeta::new(frame.meta.flags, frame.meta.gso_mss, frame.meta.payload_len);
-            match emit(meta, &frame.bytes) {
-                Ok(()) => emitted += 1,
-                Err(e) => {
-                    if e.is_closed() && !self.closed.swap(true, Ordering::Relaxed) {
-                        eprintln!(
-                            "rvisor-warden: the switch closed eth0's NIC rings; eth0 sends nothing from now on"
-                        );
-                    }
-                    pending.push_front(frame);
-                    break;
-                }
-            }
+        let (mut emitted, backpressured) = self.emit_pending(&mut pending, emit);
+        if backpressured {
+            // Do not drain `NetStack::tx_queue` while the ring is still refusing previously
+            // buffered frames, so `TX_QUEUE_MAX_FRAMES` stays enforced under sustained stalls.
+            return emitted;
         }
+
+        let _ = self.net.drain_nic_tx_frames(&mut pending);
+        let (more, _) = self.emit_pending(&mut pending, emit);
+        emitted += more;
         emitted
     }
 
@@ -346,15 +367,34 @@ mod tests {
         assert_eq!(n1, 1);
         assert_eq!(first_batch.len(), 1);
 
-        // Second drain must emit the retained 2nd frame without losing it.
+        // Queue a 3rd frame while the ring is still backpressured; repeated drains while full
+        // must NOT pull the 3rd frame out of `tx_queue` into `pending_tx` (preserving the
+        // `TX_QUEUE_MAX_FRAMES` bound).
+        let sock3 = stack.tcp_socket(AF_INET).expect("tcp_socket 3");
+        let _ = stack.tcp_connect(
+            sock3,
+            NetSocketAddr::new(IpAddrBytes::v4(198, 51, 100, 12), 82),
+            1_000_002,
+        );
+        let n_stalled = driver.drain_tx_batch(&mut |_, _| Err(ShmNicError::Ring(RingError::Full)));
+        assert_eq!(n_stalled, 0);
+        assert_eq!(
+            driver.pending_tx.lock().unwrap().len(),
+            1,
+            "stalled drain must not pull additional frames from tx_queue into pending_tx"
+        );
+
+        // Once the ring accepts frames again, drain emits the retained 2nd frame followed by the
+        // 3rd frame in strict FIFO order.
         let mut second_batch = Vec::new();
         let n2 = driver.drain_tx_batch(&mut |meta, bytes| {
             second_batch.push((meta.payload_len, bytes.to_vec()));
             Ok(())
         });
-        assert_eq!(n2, 1);
-        assert_eq!(second_batch.len(), 1);
+        assert_eq!(n2, 2);
+        assert_eq!(second_batch.len(), 2);
         assert_ne!(first_batch[0].1, second_batch[0].1);
+        assert_ne!(second_batch[0].1, second_batch[1].1);
 
         // Process empty and small RX batches cleanly without panicking.
         driver.process_rx_batch(&[]);

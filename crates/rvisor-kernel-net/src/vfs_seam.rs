@@ -988,8 +988,8 @@ impl NetSubsystem {
         n
     }
 
-    /// Move queued outbound external NIC TX frames into `out` in O(1) without copying payloads,
-    /// delivering any deferred wakes.
+    /// Move queued outbound external NIC TX frames into `out` without copying payloads (`O(1)`
+    /// swap when `out` is empty), delivering any deferred wakes.
     pub fn drain_nic_tx_frames(
         &self,
         out: &mut std::collections::VecDeque<crate::wire::nic::CapturedFrame>,

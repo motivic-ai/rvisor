@@ -455,7 +455,8 @@ impl TcpEngine {
         let shard_idx = self.shard_for_tuple(&local_ip, local_port, &remote_ip, remote_port);
         let epoch = self.sandbox_epoch();
         let mut shard = self.lock_shard(shard_idx);
-        let h = shard.insert_established(
+        self.shard_active[shard_idx].store(true, Ordering::SeqCst);
+        shard.insert_established(
             local_ip,
             local_port,
             remote_ip,
@@ -464,9 +465,7 @@ impl TcpEngine {
             irs,
             epoch,
             now_us,
-        );
-        self.shard_active[shard_idx].store(true, Ordering::Release);
-        h
+        )
     }
 
     // ========================================================================
@@ -792,6 +791,10 @@ impl TcpEngine {
         let epoch = self.sandbox_epoch();
         let h = {
             let mut shard = self.lock_shard(shard_idx);
+            // Publish `shard_active` with `SeqCst` *before* `initiate_connect` arms any RTO timer
+            // so `park_timers` (`reset_timer_armed(SeqCst)` + `next_timer_deadline_us` `SeqCst`
+            // load) can never observe `shard_active == false` after `arm_timer` runs.
+            self.shard_active[shard_idx].store(true, Ordering::SeqCst);
             let h = shard.alloc_slot(rcvbuf, sndbuf);
             let _ = shard.set_opts_row(h, opts_row, now_us, sink);
             let _ = shard.set_congestion_algo(h, cc_algo);
@@ -807,7 +810,6 @@ impl TcpEngine {
                 now_us,
                 sink,
             )?;
-            self.shard_active[shard_idx].store(true, Ordering::Release);
             h
         };
 
@@ -1540,7 +1542,8 @@ impl TcpEngine {
             let epoch = self.sandbox_epoch();
             let child = {
                 let mut shard = self.lock_shard(shard_idx);
-                let child = shard.accept_passive_syn(
+                self.shard_active[shard_idx].store(true, Ordering::SeqCst);
+                shard.accept_passive_syn(
                     lid,
                     domain,
                     seg,
@@ -1552,9 +1555,7 @@ impl TcpEngine {
                     epoch,
                     now_us,
                     sink,
-                );
-                self.shard_active[shard_idx].store(true, Ordering::Release);
-                child
+                )
             };
             let mut ctrl = self.control.write().unwrap();
             if let Some(l) = ctrl.sockets.get_mut(&lid) {
@@ -1584,7 +1585,8 @@ impl TcpEngine {
                 let epoch = self.sandbox_epoch();
                 let child = {
                     let mut shard = self.lock_shard(shard_idx);
-                    let child = shard.accept_syn_cookie_ack(
+                    self.shard_active[shard_idx].store(true, Ordering::SeqCst);
+                    shard.accept_syn_cookie_ack(
                         lid,
                         domain,
                         seg,
@@ -1601,9 +1603,7 @@ impl TcpEngine {
                         now_us,
                         sink,
                         actions,
-                    );
-                    self.shard_active[shard_idx].store(true, Ordering::Release);
-                    child
+                    )
                 };
                 let mut ctrl = self.control.write().unwrap();
                 if let Some(l) = ctrl.sockets.get_mut(&lid) {
@@ -1766,7 +1766,7 @@ impl TcpEngine {
     pub fn next_timer_deadline_us(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
         for i in 0..self.shards.len() {
-            if !self.shard_active[i].load(Ordering::Acquire) {
+            if !self.shard_active[i].load(Ordering::SeqCst) {
                 continue;
             }
             if let Some(d) = self.lock_shard(i).next_timer_deadline_us() {
