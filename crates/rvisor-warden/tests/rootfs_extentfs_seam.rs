@@ -751,10 +751,10 @@ mod live {
         assert_eq!(done.live_frames_after_teardown, 0);
     }
 
-    /// An entry program whose inode claims 1 TiB (a hole past its extents) is refused at boot
-    /// instead of being read into memory.
+    /// An entry program whose inode claims 1 TiB (a hole past its extents) boots: the loader
+    /// maps it from the image like `execve` does and never reads the whole file into memory.
     #[test]
-    fn oversized_sparse_entry_program_is_refused() {
+    fn oversized_sparse_entry_program_boots_without_being_read() {
         let tmp = TempDir::new("live-huge");
         let (store, source) = image_with_cat(&tmp, "/");
         let reader = source.reader();
@@ -763,13 +763,16 @@ mod live {
         index.inodes[entry.0 as usize - 1].size = 1 << 40;
         let (image_id, _) = store.put_index(&index.to_envelope().unwrap()).unwrap();
 
-        let boot = resolve_image_boot(&store, &image_id, vec!["/bin/busybox".into()], &[]).unwrap();
-        let _console = Console::capture();
-        match RunningSandbox::launch_native(boot) {
-            Err(WardenError::ImageResolve(msg)) => assert!(msg.contains("larger than"), "{msg}"),
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("booted a 1 TiB entry program"),
-        }
+        let argv = ["/bin/busybox", "/etc/greeting"].map(String::from).to_vec();
+        let boot = resolve_image_boot(&store, &image_id, argv, &[]).unwrap();
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_native(boot).expect("launch");
+        let done = sandbox
+            .recv_completion_timeout(GUEST_TIMEOUT)
+            .expect("guest finished");
+        assert_eq!(done.result.ok(), Some(TaskExit::GroupExited(0)));
+        assert_eq!(console.bytes(), GREETING);
+        assert_eq!(done.live_frames_after_teardown, 0);
     }
 
     /// The guest maps files of the image (`MAP_PRIVATE`, read-only) and reads them through
