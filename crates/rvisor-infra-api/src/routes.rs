@@ -13,28 +13,33 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{
-    JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS, MIN_BATCH_WITHIN_MS, stage_trace,
+    ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
+    MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
 use rvisor_protocol::{
-    AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
+    AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
     ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
-    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
-    TerminateRequest, TerminateStatus, WorkerId,
+    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, SnapshotMode,
+    SnapshotParts, SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::{BackendError, LogBackend};
+use crate::console;
+use crate::cron::{self, CronTriggerStore};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
+use crate::functions::{self, FunctionPoolStore};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
+use crate::router_tokens::{RouterTokenStore, router_scope_forbidden};
 use crate::routes_m5;
 use crate::service_auth::{self, ServiceTokenStore};
 use crate::tenancy::{
     AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
     salted_key_hash, scope_request_id_for_tenant,
 };
-use crate::worker_rpc::send_terminate_request;
+use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
 /// Owner of every `bare` job: the fleet operator. `create_tenant` refuses 0, so no key holds it.
@@ -46,7 +51,7 @@ const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
 pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
-const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
+pub(crate) const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
 
@@ -80,15 +85,21 @@ pub(crate) struct ApiState {
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
     pub(crate) service_tokens: ServiceTokenStore,
+    pub(crate) router_tokens: RouterTokenStore,
+    pub(crate) functions: std::sync::Arc<FunctionPoolStore>,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
+    pub(crate) cron_triggers: CronTriggerStore,
     pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
     pub(crate) enable_batch_tier: bool,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
+    pub(crate) attaches: console::AttachSlots,
+    /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
+    pub(crate) peer_key: Option<ring::hmac::Key>,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
@@ -120,6 +131,20 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return internal_ingress::dispatch_internal_signer(req, state);
     }
 
+    if req.path == "/v1/ingress/lookup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return routes_m5::dispatch_scoped_ingress_lookup(req, &scope, state);
+    }
+
+    if req.path == "/v1/internal/ingress/wakeup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return internal_ingress::dispatch_scoped_ingress_wakeup(req, &scope, state);
+    }
+
     let auth = match authenticate_request(req, state, wants_json) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -141,6 +166,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return routes_m5::dispatch_aliases(req, auth, state, wants_json);
     }
 
+    if req.path == "/v1/triggers/cron" || req.path.starts_with("/v1/triggers/cron/") {
+        return cron::dispatch_cron_triggers(req, auth, state);
+    }
+
     if req.path == "/v1/ingress" || req.path.starts_with("/v1/ingress/") {
         return routes_m5::dispatch_ingress(req, auth, state);
     }
@@ -149,6 +178,9 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         || req.path.starts_with("/v1/service-tokens/")
     {
         return service_auth::dispatch_services(req, auth, state);
+    }
+    if req.path == "/v1/functions" || req.path.starts_with("/v1/functions/") {
+        return functions::dispatch_functions(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
@@ -214,7 +246,35 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                     }
                     handle_terminate(id_str, req, auth, state, wants_json)
                 }
-                "exec" | "snapshot" | "fork" => {
+                "attach" | "output" => {
+                    if req.method != "GET" {
+                        return HttpResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use GET",
+                        );
+                    }
+                    if action == "attach" {
+                        console::handle_attach(id_str, req, auth, state, wants_json)
+                    } else {
+                        console::handle_output(id_str, req, auth, state, wants_json)
+                    }
+                }
+                "snapshot" => {
+                    if req.method != "POST" {
+                        return HttpResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_snapshot(id_str, req, auth, state, wants_json)
+                }
+                "exec" | "fork" => {
                     if req.method != "POST" {
                         return HttpResponse::error(
                             wants_json,
@@ -284,17 +344,21 @@ fn authenticate_request(
     let has_admin = state.admin_key.is_some();
     let has_tenants = state.tenants.has_tenants();
     if !has_admin && !has_tenants {
-        if let Some(ref signer_key) = state.ingress_signer_key
-            && let Some(token) = extract_bearer_token(req)
-            && signer_key.verify(token)
-        {
-            return Err(HttpResponse::error(
-                wants_json,
-                403,
-                "Forbidden",
-                "forbidden",
-                "ingress signer token is restricted to internal cert fetch and signing endpoints",
-            ));
+        if let Some(token) = extract_bearer_token(req) {
+            if let Some(ref signer_key) = state.ingress_signer_key
+                && signer_key.verify(token)
+            {
+                return Err(HttpResponse::error(
+                    wants_json,
+                    403,
+                    "Forbidden",
+                    "forbidden",
+                    "ingress signer token is restricted to internal cert fetch and signing endpoints",
+                ));
+            }
+            if state.router_tokens.authenticate(token).is_some() {
+                return Err(router_scope_forbidden(None));
+            }
         }
         return Ok(AuthIdentity::Unauthenticated);
     }
@@ -347,6 +411,10 @@ fn authenticate_request(
         ));
     }
 
+    if state.router_tokens.authenticate(token).is_some() {
+        return Err(router_scope_forbidden(None));
+    }
+
     Err(unauthorized())
 }
 
@@ -365,6 +433,7 @@ struct ParsedCreate {
     tenant_id: u64,
     explicit_tenant_id: bool,
     mode: CreateMode,
+    clone: bool,
     job_id: Option<JobId>,
     spec_digest: Digest,
     manifest_digest: Digest,
@@ -390,6 +459,7 @@ impl Default for ParsedCreate {
             tenant_id: DEFAULT_TENANT_ID,
             explicit_tenant_id: false,
             mode: CreateMode::Create,
+            clone: false,
             job_id: None,
             spec_digest: [0u8; 32],
             manifest_digest: [0u8; 32],
@@ -467,6 +537,11 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         })?);
     }
 
+    if out.clone && out.manifest_digest == [0u8; 32] {
+        return Err(CreateParseError::InvalidRequest(
+            "manifest_digest is required when mode is `clone`".to_owned(),
+        ));
+    }
     match out.mode {
         CreateMode::Create => {
             if let Some(id) = out.job_id
@@ -552,6 +627,31 @@ fn batch_start_deadline(
     }
 }
 
+/// `deadline_unix_ms` for a create accepted at `now_ms`.
+///
+/// Batch jobs may wait until `batch_start_deadline_unix_ms` before placement, so omitting
+/// `deadline_unix_ms` gives them `DEFAULT_DEADLINE_OFFSET_MS` of start-up budget after that
+/// start deadline rather than after `now_ms`. An explicit `deadline_unix_ms` earlier than
+/// `batch_start_deadline_unix_ms` is rejected.
+fn create_deadline(
+    tier: JobTier,
+    explicit_deadline_unix_ms: Option<u64>,
+    batch_start_deadline_unix_ms: u64,
+    now_ms: u64,
+) -> Result<u64, String> {
+    match tier {
+        JobTier::Batch => match explicit_deadline_unix_ms {
+            Some(d) if d < batch_start_deadline_unix_ms => {
+                Err("`deadline_unix_ms` cannot precede `batch_start_deadline_unix_ms`".to_owned())
+            }
+            Some(d) => Ok(d),
+            None => Ok(batch_start_deadline_unix_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS)),
+        },
+        JobTier::OnDemand | JobTier::Spot => Ok(explicit_deadline_unix_ms
+            .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS))),
+    }
+}
+
 fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = val
@@ -588,7 +688,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
         let s = v
             .as_str()
             .ok_or_else(|| "`mode` must be a string".to_owned())?;
-        out.mode = parse_create_mode(s)?;
+        (out.mode, out.clone) = parse_create_mode(s)?;
     }
     if let Some(v) = get_non_null(obj, "job_id").or_else(|| get_non_null(obj, "sandbox_id")) {
         let s = v
@@ -703,7 +803,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
         out.explicit_tenant_id = true;
     }
     if let Some(s) = kv.get("mode") {
-        out.mode = parse_create_mode(s)?;
+        (out.mode, out.clone) = parse_create_mode(s)?;
     }
     if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
         out.job_id = Some(parse_job_id(s)?);
@@ -855,6 +955,17 @@ fn handle_create_sandbox(
                 );
             }
         };
+    let deadline_unix_ms = match create_deadline(
+        parsed.tier,
+        parsed.deadline_unix_ms,
+        batch_start_deadline_unix_ms,
+        now_ms,
+    ) {
+        Ok(d) => d,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
 
     match (parsed.runtime, auth) {
         (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
@@ -891,33 +1002,25 @@ fn handle_create_sandbox(
         }
     };
 
-    // Enforce fail-closed tenant isolation on resume before hitting the shard log (B5).
-    if parsed.mode == CreateMode::Resume
-        && let (AuthIdentity::Tenant(auth_tid), Some(resume_id)) = (auth, parsed.job_id)
-    {
-        let existing = match state.backend.query_job(resume_id) {
-            Ok(st) => st,
+    // Fail-closed tenant isolation on resume before hitting the shard log (B5).
+    let resumed = match (parsed.mode, parsed.job_id) {
+        (CreateMode::Resume, Some(id)) => match resume_target(state, auth, id) {
+            Ok(Some(t)) => Some(t),
+            Ok(None) => {
+                return HttpResponse::error(
+                    wants_json,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    &format!("sandbox {} not found", format_job_id(id)),
+                );
+            }
             Err(err) => return backend_unavailable_response(&err, wants_json),
-        };
-        if !existing.found
-            || existing
-                .create_request
-                .is_none_or(|r| r.tenant_id != auth_tid)
-        {
-            return HttpResponse::error(
-                wants_json,
-                404,
-                "Not Found",
-                "not_found",
-                &format!("sandbox {} not found", format_job_id(resume_id)),
-            );
-        }
-    }
+        },
+        _ => None,
+    };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
-    let deadline_unix_ms = parsed
-        .deadline_unix_ms
-        .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS));
 
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
@@ -938,6 +1041,58 @@ fn handle_create_sandbox(
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
         batch_start_deadline_unix_ms,
     };
+    if let Some(t) = resumed {
+        if let Err(msg) = t.resumable() {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
+        }
+        if t.stopped && parsed.manifest_digest == [0u8; 32] {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "manifest_digest is required to resume a stopped sandbox",
+            );
+        }
+        job_req = t.apply(job_req);
+    }
+    match manifest_allowed(state, &job_req) {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::error(
+                wants_json,
+                404,
+                "Not Found",
+                "not_found",
+                &manifest_not_found(&job_req.manifest_digest),
+            );
+        }
+        Err(err) => return backend_unavailable_response(&err, wants_json),
+    }
+    let effective_tenant_id = job_req.tenant_id;
+    let (Ok(tier), Ok(preemption)) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
+    else {
+        return HttpResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "unsupported_tier",
+            "the resumed job's tier or preemption outcome is not served by this API",
+        );
+    };
+    match tier {
+        JobTier::OnDemand | JobTier::Spot => {}
+        JobTier::Batch if state.enable_batch_tier => {}
+        JobTier::Batch => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "unsupported_tier",
+                "the resumed job's tier or preemption outcome is not served by this API",
+            );
+        }
+    }
 
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
     // Route deterministically on the caller's request_id before domain-separating the
@@ -955,8 +1110,8 @@ fn handle_create_sandbox(
         effective_tenant_id,
         target_shard,
         log_request_id,
-        parsed.tier,
-        parsed.memory_mib,
+        tier,
+        job_req.memory_mib,
         deadline_unix_ms,
         shard_count,
         now_ms,
@@ -1044,7 +1199,7 @@ fn handle_create_sandbox(
             );
         }
 
-        let (tier, preemption, batch_deadline) = if outcome.deduplicated {
+        let (runtime, tier, preemption, batch_deadline) = if outcome.deduplicated {
             let dedup_create_req = verified_dedup_status
                 .and_then(|q| q.create_request)
                 .or_else(|| {
@@ -1054,25 +1209,30 @@ fn handle_create_sandbox(
                         .ok()
                         .and_then(|q| q.create_request)
                 });
-            dedup_create_req.map_or((parsed.tier, parsed.preemption_outcome, 0), |r| {
+            dedup_create_req.map_or((parsed.runtime, tier, preemption, 0), |r| {
                 (
-                    r.flags.tier().unwrap_or(parsed.tier),
-                    r.flags
-                        .preemption_outcome()
-                        .unwrap_or(parsed.preemption_outcome),
+                    r.runtime,
+                    r.flags.tier().unwrap_or(tier),
+                    r.flags.preemption_outcome().unwrap_or(preemption),
                     r.batch_start_deadline_unix_ms,
                 )
             })
         } else {
             (
-                parsed.tier,
-                parsed.preemption_outcome,
+                parsed.runtime,
+                tier,
+                preemption,
                 job_req.batch_start_deadline_unix_ms,
             )
         };
 
-        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption))
-            .with_batch_start_deadline(batch_deadline);
+        let view = SandboxView::from_ready_status(
+            &ready_status,
+            Some(runtime),
+            Some(tier),
+            Some(preemption),
+        )
+        .with_batch_start_deadline(batch_deadline);
         return format_sandbox_response(&view, status_code, reason, wants_json, false);
     }
 
@@ -1082,18 +1242,312 @@ fn handle_create_sandbox(
         } else {
             match state.backend.query_job(outcome.job_id) {
                 Ok(q) if q.found => SandboxView::from_query_status(&q),
-                Ok(_) => {
-                    SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
-                }
+                Ok(_) => SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption),
                 Err(err) => return backend_unavailable_response(&err, wants_json),
             }
         }
     } else {
-        SandboxView::pending(outcome.job_id, parsed.tier, parsed.preemption_outcome)
+        SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
             .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
+}
+
+fn handle_snapshot(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let job_id = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+    let mode = match parse_snapshot_mode(req) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "not_implemented",
+                "snapshot modes `template` and `pass` are not served by the API yet",
+            );
+        }
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
+    let ok = match execute_snapshot(job_id, mode, auth, state) {
+        Ok(ok) => ok,
+        Err(err) => return snapshot_error_response(job_id, err, wants_json),
+    };
+    let digest = hex_string(&ok.manifest.digest);
+    if wants_json {
+        let mut obj = JsonObject::new();
+        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("mode".into(), JsonValue::from(snapshot_mode_str(mode)));
+        obj.insert("snapshot_id".into(), JsonValue::from(digest.as_str()));
+        obj.insert("manifest_digest".into(), JsonValue::from(digest));
+        obj.insert(
+            "captured_parts".into(),
+            JsonValue::from(u64::from(ok.captured_parts.0)),
+        );
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+    } else {
+        HttpResponse::text(
+            200,
+            "OK",
+            format!(
+                "job_id={}\nmode={}\nsnapshot_id={digest}\nmanifest_digest={digest}\ncaptured_parts={}\n",
+                format_job_id(job_id),
+                snapshot_mode_str(mode),
+                ok.captured_parts.0
+            ),
+        )
+    }
+}
+
+/// `fork` (keep running, the default) or `stop`; `None` for the SDK's `template` and `pass`.
+fn parse_snapshot_mode(req: &HttpRequest) -> Result<Option<SnapshotMode>, String> {
+    let body = std::str::from_utf8(&req.body)
+        .map_err(|_| "request body must be valid UTF-8".to_owned())?
+        .trim();
+    let raw = if body.is_empty() {
+        None
+    } else if body.starts_with('{') {
+        let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "snapshot body must be a JSON object".to_owned())?;
+        match get_non_null(obj, "mode") {
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| "`mode` must be a string".to_owned())?
+                    .to_owned(),
+            ),
+            None => None,
+        }
+    } else {
+        parse_kv_lines(body)?.get("mode").cloned()
+    };
+    match raw
+        .as_deref()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("fork") => Ok(Some(SnapshotMode::Fork)),
+        Some("stop") => Ok(Some(SnapshotMode::Stop)),
+        Some("template" | "pass") => Ok(None),
+        Some(other) => Err(format!(
+            "invalid snapshot mode `{other}`: expected `fork` (keep running) or `stop`"
+        )),
+    }
+}
+
+pub(crate) const fn snapshot_mode_str(mode: SnapshotMode) -> &'static str {
+    match mode {
+        SnapshotMode::Fork => "fork",
+        SnapshotMode::Stop => "stop",
+        SnapshotMode::Pass => "pass",
+        SnapshotMode::Move => "move",
+    }
+}
+
+fn snapshot_error_response(job_id: JobId, err: SnapshotOpError, wants_json: bool) -> HttpResponse {
+    let id = format_job_id(job_id);
+    match err {
+        SnapshotOpError::NotFound => HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {id} not found"),
+        ),
+        SnapshotOpError::NotRunning(st) => HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "not_running",
+            &format!("sandbox {id} is {st}"),
+        ),
+        SnapshotOpError::Refused(status, msg) => {
+            let (code, reason, error) = match status {
+                SnapshotStatus::Committed | SnapshotStatus::Failed => {
+                    (500, "Internal Server Error", "snapshot_failed")
+                }
+                SnapshotStatus::NotFound => (409, "Conflict", "worker_job_not_found"),
+                SnapshotStatus::AlreadyExited => (409, "Conflict", "not_running"),
+                SnapshotStatus::StaleTerm => (409, "Conflict", "stale_term"),
+            };
+            HttpResponse::error(wants_json, code, reason, error, &msg)
+        }
+        SnapshotOpError::StopNotRecorded(msg) => {
+            HttpResponse::error(wants_json, 409, "Conflict", "stop_not_recorded", &msg)
+        }
+        SnapshotOpError::WorkerNotFound(msg) => HttpResponse::error(
+            wants_json,
+            503,
+            "Service Unavailable",
+            "worker_not_found",
+            &msg,
+        ),
+        SnapshotOpError::WorkerUnreachable(msg) => {
+            HttpResponse::error(wants_json, 502, "Bad Gateway", "worker_unreachable", &msg)
+        }
+        SnapshotOpError::BackendUnavailable(err) => backend_unavailable_response(&err, wants_json),
+    }
+}
+
+/// Time a worker may take to answer a snapshot: the warden's snapshot timeout plus a stop's
+/// exit wait, with headroom.
+const SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+
+pub(crate) struct SnapshotOk {
+    pub(crate) manifest: BlobId,
+    pub(crate) captured_parts: SnapshotParts,
+}
+
+pub(crate) enum SnapshotOpError {
+    NotFound,
+    NotRunning(&'static str),
+    Refused(SnapshotStatus, String),
+    StopNotRecorded(String),
+    WorkerNotFound(String),
+    WorkerUnreachable(String),
+    BackendUnavailable(BackendError),
+}
+
+/// Shared snapshot workflow for HTTP `POST /v1/sandboxes/<id>/snapshot` and `RVRP`
+/// `METHOD_SNAPSHOT_SANDBOX`: ask the hosting worker for a memory+filesystem snapshot at the
+/// job's current placement and return the committed manifest, recorded in the log as owned
+/// by the job's tenant. A `Stop` snapshot answers after the sandbox exited; its `Moved` exit
+/// is committed here, before returning, so a resume sent right after cannot find the job
+/// still live.
+pub(crate) fn execute_snapshot(
+    job_id: JobId,
+    mode: SnapshotMode,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> Result<SnapshotOk, SnapshotOpError> {
+    let q = state
+        .backend
+        .query_job(job_id)
+        .map_err(SnapshotOpError::BackendUnavailable)?;
+    let owned = q.create_request.is_some_and(|r| match auth {
+        AuthIdentity::Tenant(tid) => r.tenant_id == tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => true,
+    });
+    if !q.found || !owned {
+        return Err(SnapshotOpError::NotFound);
+    }
+    let Some(placement) = q.placement else {
+        return Err(SnapshotOpError::NotRunning(sandbox_state_str(
+            q.state,
+            q.exit.map(|e| e.reason),
+        )));
+    };
+    // A log too old to record a manifest's owner (or a stop), or a mixed-version shard whose
+    // effective state-machine version is below v2, fails this check: refuse before the worker
+    // touches the sandbox.
+    let caps = state
+        .backend
+        .shard_capabilities(job_id.shard)
+        .map_err(SnapshotOpError::BackendUnavailable)?;
+    if caps.effective_version < SHARD_SM_VERSION_V2 {
+        return Err(SnapshotOpError::BackendUnavailable(BackendError::new(
+            format!(
+                "shard {} effective state-machine version v{} does not support snapshots/stops (requires v{})",
+                job_id.shard, caps.effective_version, SHARD_SM_VERSION_V2
+            ),
+        )));
+    }
+    let worker = match resolve_worker(job_id, &placement, state) {
+        Ok(w) => w,
+        Err(WorkerLookupError::Backend(err)) => {
+            return Err(SnapshotOpError::BackendUnavailable(err));
+        }
+        Err(WorkerLookupError::NotFound(msg)) => {
+            return Err(SnapshotOpError::WorkerNotFound(msg));
+        }
+    };
+    let (_, leader_term, _) = state
+        .backend
+        .ping_shard(job_id.shard)
+        .map_err(SnapshotOpError::BackendUnavailable)?;
+    let req = SnapshotRequest {
+        leader_term,
+        lease_term: worker.lease_term,
+        job_id,
+        epoch: placement.epoch,
+        mode,
+        parts: SnapshotParts::FS_AND_MEMORY,
+    };
+    let resp = send_snapshot_request(&worker.listen_addr, req, SNAPSHOT_RPC_TIMEOUT)
+        .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
+    if resp.status != SnapshotStatus::Committed {
+        return Err(SnapshotOpError::Refused(resp.status, resp.message));
+    }
+    if resp.manifest.tag != BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index) {
+        return Err(SnapshotOpError::Refused(
+            SnapshotStatus::Failed,
+            format!(
+                "manifest {:?} is not a sha256 index blob",
+                resp.manifest.tag
+            ),
+        ));
+    }
+    state
+        .backend
+        .record_manifest_owner(job_id, resp.manifest.digest)
+        .and_then(|recorded| recorded.map_err(BackendError::new))
+        .map_err(SnapshotOpError::BackendUnavailable)?;
+    if mode == SnapshotMode::Stop {
+        // The worker reports the same exit on its own, so an error here only delays when
+        // a resume is accepted. A log that answers but did not stop the job is a failure.
+        let stop = state.backend.append_exit(ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: placement.worker_id,
+            epoch: placement.epoch,
+            attempt: placement.attempt,
+            exit_code: 0,
+            exited_at_unix_ms: now_unix_ms(),
+        });
+        if let Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) = stop {
+            return Err(SnapshotOpError::StopNotRecorded(format!(
+                "sandbox {} stopped at manifest {} but the log did not record the stop \
+                 (a move is open, or the log predates stops)",
+                format_job_id(job_id),
+                hex_string(&resp.manifest.digest)
+            )));
+        }
+    }
+    Ok(SnapshotOk {
+        manifest: resp.manifest,
+        captured_parts: resp.captured_parts,
+    })
+}
+
+/// API state label: a job whose last exit is `Moved` is `stopped` (resumable), not `exited`.
+pub(crate) const fn sandbox_state_str(state: JobState, exit: Option<ExitReason>) -> &'static str {
+    match (state, exit) {
+        (JobState::Exited, Some(ExitReason::Moved)) => "stopped",
+        _ => state.as_str(),
+    }
+}
+
+pub(crate) fn hex_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> HttpResponse {
@@ -1333,9 +1787,10 @@ fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool)
         for job in &jobs {
             let _ = write!(
                 out,
-                "job_id={} state={}",
+                "job_id={} state={} runtime={}",
                 format_job_id(job.job_id),
-                job.state.as_str()
+                sandbox_state_str(job.state, job.exit_reason),
+                job_runtime_str(job.runtime),
             );
             if job.worker_id != 0 {
                 let _ = write!(out, " worker_id={}", job.worker_id);
@@ -1581,11 +2036,15 @@ pub(crate) fn execute_terminate(
         return Err(TerminateOpError::NotFound);
     }
 
+    let call = TerminateCall {
+        job_id,
+        grace_ms,
+        auth,
+        state,
+        deadline_at,
+    };
     if initial.state == JobState::Exited {
-        return Ok(TerminateOpSuccess {
-            status: TerminateStatus::AlreadyExited,
-            exit_code: initial.exit.map_or(0, |e| e.exit_code),
-        });
+        return call.already_exited(initial.exit);
     }
 
     let (placement, was_running) = if let Some(p) = initial.placement {
@@ -1595,10 +2054,10 @@ pub(crate) fn execute_terminate(
             .map_err(TerminateOpError::BackendUnavailable)?
         {
             TerminateWait::Placed(p, ready) => (p, ready),
-            TerminateWait::AlreadyExited(exit_code) => {
+            TerminateWait::AlreadyExited(exit) => {
                 return Ok(TerminateOpSuccess {
                     status: TerminateStatus::AlreadyExited,
-                    exit_code,
+                    exit_code: exit.map_or(0, |e| e.exit_code),
                 });
             }
             TerminateWait::NotFound => return Err(TerminateOpError::NotFound),
@@ -1631,30 +2090,134 @@ pub(crate) fn execute_terminate(
             .wait_ready(job_id, retry_wait_ms, &state.stop)
             .map_err(TerminateOpError::BackendUnavailable)?;
         if st.state == JobState::Exited {
-            return Ok(TerminateOpSuccess {
-                status: TerminateStatus::AlreadyExited,
-                exit_code: st.exit.map_or(0, |e| e.exit_code),
-            });
+            return call.already_exited(st.exit);
         }
         if let Some(refreshed) = st.placement {
             let retried =
                 deliver_terminate_to_worker(job_id, refreshed, grace_ms, state, deadline_at);
-            return finalize_terminate_outcome(job_id, retried, state);
+            return call.finalize(retried);
         }
     }
 
-    finalize_terminate_outcome(job_id, outcome, state)
+    call.finalize(outcome)
 }
 
-enum TerminateWait {
+#[derive(Copy, Clone)]
+struct TerminateCall<'a> {
+    job_id: JobId,
+    grace_ms: u32,
+    auth: AuthIdentity,
+    state: &'a ApiState,
+    deadline_at: Option<Instant>,
+}
+
+impl TerminateCall<'_> {
+    /// The job is seen exited: a stop (also one that raced this terminate) is cancelled so it
+    /// cannot be resumed, any other exit is already terminal.
+    fn already_exited(
+        self,
+        exit: Option<ExitRecord>,
+    ) -> Result<TerminateOpSuccess, TerminateOpError> {
+        match exit.filter(|e| e.reason == ExitReason::Moved) {
+            Some(stop) => cancel_stopped(
+                self.job_id,
+                stop,
+                self.grace_ms,
+                self.auth,
+                self.state,
+                self.deadline_at,
+            ),
+            None => Ok(TerminateOpSuccess {
+                status: TerminateStatus::AlreadyExited,
+                exit_code: exit.map_or(0, |e| e.exit_code),
+            }),
+        }
+    }
+
+    fn finalize(
+        self,
+        outcome: TerminateDeliveryOutcome,
+    ) -> Result<TerminateOpSuccess, TerminateOpError> {
+        let exited = || {
+            self.state
+                .backend
+                .query_job(self.job_id)
+                .ok()
+                .filter(|q| q.found && q.state == JobState::Exited)
+        };
+        match outcome {
+            TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
+                status: TerminateStatus::AlreadyExited,
+                ..
+            })) => match exited() {
+                Some(q) => self.already_exited(q.exit),
+                None => Ok(TerminateOpSuccess {
+                    status: TerminateStatus::AlreadyExited,
+                    exit_code: 0,
+                }),
+            },
+            TerminateDeliveryOutcome::Done(res) => res,
+            TerminateDeliveryOutcome::WorkerNotFound => match exited() {
+                Some(q) => self.already_exited(q.exit),
+                None => Err(TerminateOpError::WorkerJobNotFound),
+            },
+        }
+    }
+}
+
+/// Cancel a stopped job: no warden is left, so a terminal `Killed` exit for the stopped
+/// placement is committed directly and the job will not be resumed for it. A resume that
+/// won the race makes the exit stale; the job is then live and terminated as usual.
+fn cancel_stopped(
+    job_id: JobId,
+    stop: ExitRecord,
+    grace_ms: u32,
+    auth: AuthIdentity,
+    state: &ApiState,
+    deadline_at: Option<Instant>,
+) -> Result<TerminateOpSuccess, TerminateOpError> {
+    let cancel = ExitRecord {
+        reason: ExitReason::Killed,
+        exited_at_unix_ms: now_unix_ms(),
+        ..stop
+    };
+    match state
+        .backend
+        .append_exit(cancel)
+        .map_err(TerminateOpError::BackendUnavailable)?
+    {
+        Ok(ExitOutcome::Recorded { .. }) => Ok(TerminateOpSuccess {
+            status: TerminateStatus::Delivered,
+            exit_code: cancel.exit_code,
+        }),
+        Ok(ExitOutcome::Deduplicated { record, .. }) => Ok(TerminateOpSuccess {
+            status: TerminateStatus::AlreadyExited,
+            exit_code: record.exit_code,
+        }),
+        Ok(ExitOutcome::NonTerminalMoved { .. }) => Err(TerminateOpError::StaleTerm),
+        Err(msg) if msg.starts_with("stale exit") => {
+            let now = state
+                .backend
+                .query_job(job_id)
+                .map_err(TerminateOpError::BackendUnavailable)?;
+            if now.state == JobState::Exited {
+                return Err(TerminateOpError::StaleTerm);
+            }
+            execute_terminate(job_id, grace_ms, auth, state, deadline_at)
+        }
+        Err(msg) => Err(TerminateOpError::BackendUnavailable(BackendError::new(msg))),
+    }
+}
+
+pub(crate) enum TerminateWait {
     Placed(PlacementRecord, bool),
-    AlreadyExited(i32),
+    AlreadyExited(Option<ExitRecord>),
     NotFound,
     TimedOut,
     DeadlineExceeded,
 }
 
-fn wait_for_placement_for_terminate(
+pub(crate) fn wait_for_placement_for_terminate(
     job_id: JobId,
     state: &ApiState,
     call_deadline: Option<Instant>,
@@ -1681,9 +2244,7 @@ fn wait_for_placement_for_terminate(
             return Ok(TerminateWait::NotFound);
         }
         if st.state == JobState::Exited {
-            return Ok(TerminateWait::AlreadyExited(
-                st.exit.map_or(0, |e| e.exit_code),
-            ));
+            return Ok(TerminateWait::AlreadyExited(st.exit));
         }
         if let Some(placement) = st.placement {
             return Ok(TerminateWait::Placed(
@@ -1724,49 +2285,15 @@ fn deliver_terminate_to_worker(
         }
     };
 
-    let shard_workers = match state.backend.list_workers_for_shard(job_id.shard) {
+    let worker = match resolve_worker(job_id, &placement, state) {
         Ok(w) => w,
-        Err(err) => {
+        Err(WorkerLookupError::Backend(err)) => {
             return TerminateDeliveryOutcome::Done(Err(TerminateOpError::BackendUnavailable(err)));
         }
+        Err(WorkerLookupError::NotFound(msg)) => {
+            return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(msg)));
+        }
     };
-
-    let worker = shard_workers
-        .into_iter()
-        .find(|w| w.worker_id == placement.worker_id)
-        .or_else(|| {
-            state
-                .backend
-                .list_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-        })
-        .or_else(|| {
-            state
-                .membership
-                .as_ref()?
-                .list_membership_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-                .map(|w| w.to_worker_summary())
-        });
-
-    let Some(worker) = worker else {
-        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(format!(
-            "hosting worker {} for sandbox {} is not registered",
-            placement.worker_id,
-            format_job_id(job_id)
-        ))));
-    };
-
-    if worker.listen_addr.trim().is_empty() {
-        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(format!(
-            "worker {} has no listen_addr registered",
-            worker.worker_id
-        ))));
-    }
 
     let rpc_timeout = match deadline_at {
         Some(d) => {
@@ -1794,15 +2321,9 @@ fn deliver_terminate_to_worker(
                 exit_code: 0,
             })),
             TerminateStatus::AlreadyExited => {
-                let exit_code = state
-                    .backend
-                    .query_job(job_id)
-                    .ok()
-                    .and_then(|q| q.exit)
-                    .map_or(0, |e| e.exit_code);
                 TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
                     status: TerminateStatus::AlreadyExited,
-                    exit_code,
+                    exit_code: 0,
                 }))
             }
             TerminateStatus::StaleTerm => {
@@ -1822,26 +2343,155 @@ fn deliver_terminate_to_worker(
     }
 }
 
-fn finalize_terminate_outcome(
+pub(crate) enum WorkerLookupError {
+    Backend(BackendError),
+    NotFound(String),
+}
+
+/// The registered worker hosting `placement`, with a non-empty `listen_addr`.
+pub(crate) fn resolve_worker(
     job_id: JobId,
-    outcome: TerminateDeliveryOutcome,
+    placement: &PlacementRecord,
     state: &ApiState,
-) -> Result<TerminateOpSuccess, TerminateOpError> {
-    match outcome {
-        TerminateDeliveryOutcome::Done(res) => res,
-        TerminateDeliveryOutcome::WorkerNotFound => {
-            if let Ok(q) = state.backend.query_job(job_id)
-                && q.found
-                && q.state == JobState::Exited
-            {
-                return Ok(TerminateOpSuccess {
-                    status: TerminateStatus::AlreadyExited,
-                    exit_code: q.exit.map_or(0, |e| e.exit_code),
-                });
-            }
-            Err(TerminateOpError::WorkerJobNotFound)
+) -> Result<WorkerSummary, WorkerLookupError> {
+    let shard_workers = state
+        .backend
+        .list_workers_for_shard(job_id.shard)
+        .map_err(WorkerLookupError::Backend)?;
+
+    let worker = shard_workers
+        .into_iter()
+        .find(|w| w.worker_id == placement.worker_id)
+        .or_else(|| {
+            state
+                .backend
+                .list_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+        })
+        .or_else(|| {
+            state
+                .membership
+                .as_ref()?
+                .list_membership_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+                .map(|w| w.to_worker_summary())
+        });
+
+    let Some(worker) = worker else {
+        return Err(WorkerLookupError::NotFound(format!(
+            "hosting worker {} for sandbox {} is not registered",
+            placement.worker_id,
+            format_job_id(job_id)
+        )));
+    };
+
+    if worker.listen_addr.trim().is_empty() {
+        return Err(WorkerLookupError::NotFound(format!(
+            "worker {} has no listen_addr registered",
+            worker.worker_id
+        )));
+    }
+    Ok(worker)
+}
+
+const RESUME_FLAG: CreateFlags = CreateFlags::new(
+    CreateMode::Resume,
+    JobTier::OnDemand,
+    PreemptionOutcome::Move,
+    false,
+);
+
+/// The job a resume names, as the log has it.
+pub(crate) struct ResumeTarget {
+    prev: JobCreateRequest,
+    remembered_worker: WorkerId,
+    /// Its last exit is a stop: only a snapshot manifest brings its state back.
+    pub(crate) stopped: bool,
+}
+
+impl ResumeTarget {
+    /// Only a job that ran under a warden has a snapshot to come back from.
+    pub(crate) const fn resumable(&self) -> Result<(), &'static str> {
+        match self.prev.runtime {
+            JobRuntime::Rvisor => Ok(()),
+            JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
         }
     }
+
+    /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
+    /// worker it last ran on first (then that worker's AZ, then its region).
+    pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
+        let prev = self.prev;
+        JobCreateRequest {
+            kind: prev.kind,
+            shape_class: prev.shape_class,
+            tenant_id: prev.tenant_id,
+            spec_digest: if req.spec_digest == [0u8; 32] {
+                prev.spec_digest
+            } else {
+                req.spec_digest
+            },
+            cpu_millis: prev.cpu_millis,
+            memory_mib: prev.memory_mib,
+            flags: CreateFlags(prev.flags.raw() | RESUME_FLAG.raw()),
+            policy_id: prev.policy_id,
+            affinity_hint: AffinityHint {
+                worker_id: self.remembered_worker,
+                ..prev.affinity_hint
+            },
+            batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
+            ..req
+        }
+    }
+}
+
+/// Look up the job a resume names; `None` when it does not exist or belongs to another tenant.
+pub(crate) fn resume_target(
+    state: &ApiState,
+    auth: AuthIdentity,
+    job_id: JobId,
+) -> Result<Option<ResumeTarget>, BackendError> {
+    let q = state.backend.query_job(job_id)?;
+    let prev = q.create_request.filter(|r| {
+        q.found
+            && match auth {
+                AuthIdentity::Tenant(tid) => r.tenant_id == tid,
+                AuthIdentity::Admin | AuthIdentity::Unauthenticated => true,
+            }
+    });
+    Ok(prev.map(|prev| ResumeTarget {
+        prev,
+        remembered_worker: q
+            .placement
+            .map(|p| p.worker_id)
+            .or(q.exit.map(|e| e.worker_id))
+            .unwrap_or(0),
+        stopped: q.state == JobState::Exited
+            && q.exit.is_some_and(|e| e.reason == ExitReason::Moved),
+    }))
+}
+
+/// A job starts from a snapshot manifest only when the log records the manifest as owned by
+/// the job's own tenant, whoever asks (an admin key included). `Ok(false)` is an unknown
+/// manifest and another tenant's alike: one lookup, one answer.
+pub(crate) fn manifest_allowed(
+    state: &ApiState,
+    req: &JobCreateRequest,
+) -> Result<bool, BackendError> {
+    if req.manifest_digest == [0u8; 32] {
+        return Ok(true);
+    }
+    state
+        .backend
+        .manifest_owned(req.tenant_id, req.manifest_digest)
+}
+
+pub(crate) fn manifest_not_found(manifest: &Digest) -> String {
+    format!("snapshot manifest {} not found", hex_string(manifest))
 }
 
 fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpResponse {
@@ -1882,6 +2532,7 @@ pub(crate) fn membership_unavailable_response(
 pub(crate) struct SandboxView {
     job_id: JobId,
     state: JobState,
+    runtime: Option<JobRuntime>,
     worker_id: Option<WorkerId>,
     attempt: Option<Attempt>,
     epoch: Option<PlacementEpoch>,
@@ -1899,10 +2550,16 @@ impl SandboxView {
         self
     }
 
-    fn pending(job_id: JobId, tier: JobTier, preemption_outcome: PreemptionOutcome) -> Self {
+    fn pending(
+        job_id: JobId,
+        runtime: JobRuntime,
+        tier: JobTier,
+        preemption_outcome: PreemptionOutcome,
+    ) -> Self {
         Self {
             job_id,
             state: JobState::Pending,
+            runtime: Some(runtime),
             worker_id: None,
             attempt: None,
             epoch: None,
@@ -1917,6 +2574,7 @@ impl SandboxView {
 
     fn from_ready_status(
         st: &JobReadyStatus,
+        runtime: Option<JobRuntime>,
         tier: Option<JobTier>,
         preemption_outcome: Option<PreemptionOutcome>,
     ) -> Self {
@@ -1926,6 +2584,7 @@ impl SandboxView {
         Self {
             job_id: st.job_id,
             state: st.state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -1942,6 +2601,7 @@ impl SandboxView {
         let (worker_id, attempt, epoch) = extract_placement_ids(st.placement, st.exit);
         let control_endpoint =
             (!st.control_endpoint.is_empty()).then(|| st.control_endpoint.clone());
+        let runtime = st.create_request.map(|r| r.runtime);
         let tier = st.create_request.and_then(|r| r.flags.tier().ok());
         let preemption_outcome = st
             .create_request
@@ -1949,6 +2609,7 @@ impl SandboxView {
         Self {
             job_id: st.job_id,
             state: st.state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -1966,7 +2627,13 @@ impl SandboxView {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
-        obj.insert("state".into(), JsonValue::from(self.state.as_str()));
+        obj.insert(
+            "state".into(),
+            JsonValue::from(sandbox_state_str(self.state, self.exit.map(|e| e.reason))),
+        );
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(w) = self.worker_id {
             obj.insert("worker_id".into(), JsonValue::from(w));
         }
@@ -2014,7 +2681,14 @@ impl SandboxView {
     fn to_kv_text(&self, always_include_exit_count: bool) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "job_id={}", format_job_id(self.job_id));
-        let _ = writeln!(out, "state={}", self.state.as_str());
+        let _ = writeln!(
+            out,
+            "state={}",
+            sandbox_state_str(self.state, self.exit.map(|e| e.reason))
+        );
+        if let Some(rt) = self.runtime {
+            let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
+        }
         if let Some(w) = self.worker_id {
             let _ = writeln!(out, "worker_id={w}");
         }
@@ -2082,7 +2756,14 @@ fn format_sandbox_response(
 pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("job_id".into(), JsonValue::from(format_job_id(job.job_id)));
-    obj.insert("state".into(), JsonValue::from(job.state.as_str()));
+    obj.insert(
+        "state".into(),
+        JsonValue::from(sandbox_state_str(job.state, job.exit_reason)),
+    );
+    obj.insert(
+        "runtime".into(),
+        JsonValue::from(job_runtime_str(job.runtime)),
+    );
     if job.worker_id != 0 {
         obj.insert("worker_id".into(), JsonValue::from(job.worker_id));
     }
@@ -2306,12 +2987,14 @@ fn parse_job_runtime(s: &str) -> Result<JobRuntime, String> {
     }
 }
 
-fn parse_create_mode(s: &str) -> Result<CreateMode, String> {
+/// `clone` is a create (new job id) that must name a snapshot manifest.
+fn parse_create_mode(s: &str) -> Result<(CreateMode, bool), String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "create" => Ok(CreateMode::Create),
-        "resume" => Ok(CreateMode::Resume),
+        "create" => Ok((CreateMode::Create, false)),
+        "clone" => Ok((CreateMode::Create, true)),
+        "resume" => Ok((CreateMode::Resume, false)),
         other => Err(format!(
-            "invalid mode `{other}`: expected `create` or `resume`"
+            "invalid mode `{other}`: expected `create`, `clone` or `resume`"
         )),
     }
 }
@@ -2335,6 +3018,13 @@ fn parse_preemption_outcome(s: &str) -> Result<PreemptionOutcome, String> {
         other => Err(format!(
             "invalid preemption_outcome `{other}`: expected `move`, `stop`, or `terminate`"
         )),
+    }
+}
+
+pub(crate) const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
+    match runtime {
+        JobRuntime::Rvisor => "rvisor",
+        JobRuntime::Bare => "bare",
     }
 }
 

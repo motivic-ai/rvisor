@@ -24,13 +24,13 @@ use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
-    LockMode, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind,
-    Opcode, negotiate_data_version,
+    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
 };
 use crate::queue::QueueObject;
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
 use crate::replication::RemoteRegionPool;
-use crate::ring::{MAX_LONG_POLL_WAIT_MS, RingObject};
+use crate::ring::{AsyncRingWaiter, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
 };
@@ -71,6 +71,20 @@ const WAL_CMD_SESSION_OPEN: u8 = 21;
 const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
 
+/// Default automatic Raft log compaction threshold in applied log payload bytes (64 MiB).
+/// Set [`DataServiceConfig::raft_compact_bytes`] to `0` to disable automatic Raft log compaction.
+pub const DEFAULT_RAFT_COMPACT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default automatic Raft log compaction threshold in applied log entries since the last
+/// snapshot (50,000 entries). Ignored when `raft_compact_bytes == 0`; set to `0` to trigger
+/// solely on `raft_compact_bytes`.
+pub const DEFAULT_RAFT_COMPACT_ENTRIES: u64 = 50_000;
+
+/// Default number of trailing Raft log entries kept uncompacted when computing the compaction
+/// target index so healthy slightly-lagging followers avoid spurious `InstallSnapshot` RPCs
+/// when the underlying log supports partial prefix compaction.
+pub const DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES: u64 = 256;
+
 /// Configuration for [`DataService`].
 #[derive(Clone, Debug)]
 pub struct DataServiceConfig {
@@ -79,6 +93,19 @@ pub struct DataServiceConfig {
     pub server_id: u64,
     pub blob_spill_threshold: usize,
     pub remote_regions: HashMap<String, String>,
+    /// Automatic Raft log compaction threshold in applied log bytes since the last snapshot.
+    /// Defaults to [`DEFAULT_RAFT_COMPACT_BYTES`] (64 MiB). Setting this to `0` disables
+    /// automatic Raft log compaction completely.
+    pub raft_compact_bytes: u64,
+    /// Automatic Raft log compaction threshold in applied log entries since the last snapshot.
+    /// Defaults to [`DEFAULT_RAFT_COMPACT_ENTRIES`] (50,000). Setting this to `0` disables the
+    /// entry-count trigger (byte-threshold compaction remains active while
+    /// `raft_compact_bytes > 0`).
+    pub raft_compact_entries: u64,
+    /// Trailing entries to leave uncompacted when computing the target compaction index
+    /// (`applied_index.saturating_sub(raft_compact_trailing_entries)`). Defaults to
+    /// [`DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES`] (256).
+    pub raft_compact_trailing_entries: u64,
 }
 
 impl Default for DataServiceConfig {
@@ -89,6 +116,9 @@ impl Default for DataServiceConfig {
             server_id: generate_server_id(),
             blob_spill_threshold: DEFAULT_BLOB_SPILL_THRESHOLD,
             remote_regions: HashMap::new(),
+            raft_compact_bytes: DEFAULT_RAFT_COMPACT_BYTES,
+            raft_compact_entries: DEFAULT_RAFT_COMPACT_ENTRIES,
+            raft_compact_trailing_entries: DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES,
         }
     }
 }
@@ -270,6 +300,13 @@ impl DurableApplyQueue {
 
 /// Complete buffered request frame eligible for pipelined durable-burst coalescing in
 /// `DataServer::handle_connection`.
+/// Outcome of [`DataService::try_ring_fetch_or_park`].
+pub(crate) enum TryRingFetch {
+    Ready,
+    Parked,
+    FallbackToWorker,
+}
+
 pub(crate) struct BufferedBurstFrame {
     pub hdr: FrameHeader,
     pub payload: Vec<u8>,
@@ -403,6 +440,12 @@ struct CatalogState {
     by_name: HashMap<(String, String), u64, FastBuildHasher>,
 }
 
+struct RaftCompactionTracker {
+    last_snapshot_index: u64,
+    bytes_at_last_snapshot: u64,
+    next_retry_at: Option<Instant>,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -419,6 +462,8 @@ pub struct DataService {
     synced_leader_term: AtomicU64,
     /// Serializes leader-takeover linearization + state sync across concurrent RPCs.
     failover_sync_mu: Mutex<()>,
+    /// Tracks automatic Raft log compaction baseline and serializes background compactions.
+    raft_compaction: Mutex<RaftCompactionTracker>,
     /// Active in-flight cancellable streams scoped by `(conn_id, stream_id)`.
     inflight_streams: Mutex<HashMap<(u64, u64), Arc<AtomicBool>, FastBuildHasher>>,
     /// Fast-path hint indicating whether any object with `durable_default == true` exists.
@@ -437,6 +482,7 @@ impl DataService {
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
         let remote_regions = RemoteRegionPool::new(cfg.remote_regions.clone());
+        let initial_snap_index = log.compaction_status().map_or(0, |(_, snap, _)| snap);
 
         let svc = Self {
             cfg,
@@ -453,6 +499,11 @@ impl DataService {
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
             failover_sync_mu: Mutex::new(()),
+            raft_compaction: Mutex::new(RaftCompactionTracker {
+                last_snapshot_index: initial_snap_index,
+                bytes_at_last_snapshot: 0,
+                next_retry_at: None,
+            }),
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
             any_durable_default: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
@@ -647,6 +698,20 @@ impl DataService {
         roots.into_iter().collect()
     }
 
+    /// The `limit` smallest of [`Self::live_blob_roots`] above `after`, ascending, and whether
+    /// none remain past them.
+    pub fn blob_roots_page(&self, after: BlobId, limit: usize) -> (Vec<BlobId>, bool) {
+        let mut ids = self.live_blob_roots();
+        ids.retain(|id| *id > after);
+        let done = ids.len() <= limit;
+        if !done {
+            ids.select_nth_unstable(limit);
+            ids.truncate(limit);
+        }
+        ids.sort_unstable();
+        (ids, done)
+    }
+
     /// Returns `true` if dispatching `(opcode, flags, req_payload)` may block or perform slow
     /// disk/network I/O (so the server MUST flush any buffered pipelined responses beforehand).
     pub fn may_block_or_slow_op(&self, opcode: Opcode, flags: u16, req_payload: &[u8]) -> bool {
@@ -752,11 +817,118 @@ impl DataService {
         Ok(())
     }
 
-    /// Periodic maintenance tick: expire sessions + ephemeral objects, queue visibility timeouts,
-    /// and lock TTL leases.
+    /// Trigger automatic Raft log compaction when applied log bytes or entries since the last
+    /// snapshot exceed `cfg.raft_compact_bytes` / `cfg.raft_compact_entries`.
+    ///
+    /// Safe to invoke on both Raft leaders and followers without holding any `DataService` object
+    /// or catalog locks. Returns `true` if a compaction succeeded.
+    pub fn maybe_compact_raft_log(&self) -> bool {
+        if self.cfg.raft_compact_bytes == 0 || !self.log.is_replicated() || self.is_shutdown() {
+            return false;
+        }
+        let Some((applied_index, snapshot_index, applied_bytes)) = self.log.compaction_status()
+        else {
+            return false;
+        };
+        if applied_index <= snapshot_index {
+            return false;
+        }
+
+        let Ok(mut tracker) = self.raft_compaction.try_lock() else {
+            return false;
+        };
+
+        if snapshot_index > tracker.last_snapshot_index {
+            tracker.last_snapshot_index = snapshot_index;
+            tracker.bytes_at_last_snapshot = applied_bytes;
+            tracker.next_retry_at = None;
+        }
+
+        if let Some(retry_at) = tracker.next_retry_at
+            && Instant::now() < retry_at
+        {
+            return false;
+        }
+
+        let uncompacted_entries = applied_index.saturating_sub(snapshot_index);
+        let uncompacted_bytes = applied_bytes.saturating_sub(tracker.bytes_at_last_snapshot);
+
+        let bytes_exceeded = uncompacted_bytes >= self.cfg.raft_compact_bytes;
+        let entries_exceeded = self.cfg.raft_compact_entries > 0
+            && uncompacted_entries >= self.cfg.raft_compact_entries;
+
+        if !bytes_exceeded && !entries_exceeded {
+            return false;
+        }
+
+        let mut target = applied_index.saturating_sub(self.cfg.raft_compact_trailing_entries);
+        if target <= snapshot_index {
+            if bytes_exceeded {
+                target = applied_index;
+            } else {
+                return false;
+            }
+        }
+        let target = target.min(applied_index);
+        if target <= snapshot_index {
+            return false;
+        }
+
+        match self.log.compact_up_to(target) {
+            Ok(()) => {
+                let (new_snap, new_bytes) = self
+                    .log
+                    .compaction_status()
+                    .map_or((target, applied_bytes), |(_, s, b)| (s, b));
+                tracker.last_snapshot_index = new_snap.max(target);
+                tracker.bytes_at_last_snapshot = applied_bytes.min(new_bytes);
+                tracker.next_retry_at = None;
+                true
+            }
+            Err(DataError::Draining(_)) => {
+                tracker.next_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                false
+            }
+            Err(_) => {
+                tracker.next_retry_at = Some(Instant::now() + Duration::from_millis(250));
+                false
+            }
+        }
+    }
+
+    /// Periodic maintenance tick: expire local async ring waiters, run automatic Raft log
+    /// compaction (leaders and followers), plus leader-only session + ephemeral object expiry,
+    /// queue visibility timeouts, and lock TTL leases.
     pub fn tick_reaper(&self) {
-        // Only a Raft leader that has synced its term reaps: until then its local session
-        // expiries and object set may predate committed heartbeats.
+        // Reap local async ring long-poll waiters (timeouts and cancellations) on every node
+        // regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` calls may park on followers
+        // or stepped-down leaders, and this only touches local connection state (no WAL writes).
+        {
+            let ring_entries: Vec<Arc<ObjectEntry>> = {
+                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.by_id
+                    .values()
+                    .filter(|entry| matches!(entry.body, PrimitiveBody::Ring(_)))
+                    .cloned()
+                    .collect()
+            };
+            if !ring_entries.is_empty() {
+                let now = Instant::now();
+                for entry in ring_entries {
+                    if let PrimitiveBody::Ring(r) = &entry.body {
+                        r.reap_async_waiters(now);
+                    }
+                }
+            }
+        }
+
+        // Automatic Raft log compaction runs on BOTH leaders and followers before the
+        // leader-only session/TTL reaping gate, without holding any DataService object or
+        // catalog locks.
+        self.maybe_compact_raft_log();
+
+        // Only a Raft leader that has synced its term reaps replicated state: until then its
+        // local session expiries and object set may predate committed heartbeats.
         if self.log.is_replicated()
             && (!self.log.is_leader() || self.ensure_leader_synced().is_err())
         {
@@ -1116,6 +1288,7 @@ impl DataService {
                 false
             }
         };
+        let mut cancelled_async = 0usize;
         if found {
             let entries: Vec<Arc<ObjectEntry>> = {
                 let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
@@ -1123,9 +1296,122 @@ impl DataService {
             };
             for e in entries {
                 e.wake_waiters();
+                if let PrimitiveBody::Ring(r) = &e.body {
+                    cancelled_async +=
+                        r.cancel_async_waiters_for_conn(conn_id, Some(target_stream_id));
+                }
+            }
+        } else {
+            let entries: Vec<Arc<ObjectEntry>> = {
+                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.by_id.values().cloned().collect()
+            };
+            for e in entries {
+                if let PrimitiveBody::Ring(r) = &e.body {
+                    cancelled_async +=
+                        r.cancel_async_waiters_for_conn(conn_id, Some(target_stream_id));
+                }
             }
         }
-        found
+        found || cancelled_async > 0
+    }
+
+    /// Cancel all direct-parked async ring waiters belonging to `conn_id` (e.g. on disconnect).
+    pub(crate) fn cancel_async_waiters_for_conn(&self, conn_id: u64) {
+        let entries: Vec<Arc<ObjectEntry>> = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id.values().cloned().collect()
+        };
+        for e in entries {
+            if let PrimitiveBody::Ring(r) = &e.body {
+                r.cancel_async_waiters_for_conn(conn_id, None);
+            }
+        }
+    }
+
+    /// Non-blocking `RingFetch` fast path for `RvrpServer`:
+    /// - Returns `Ok(Ok(TryRingFetch::Ready))` if encoded directly into `out`.
+    /// - Returns `Ok(Ok(TryRingFetch::Parked))` if registered directly on the `RingObject`.
+    /// - Returns `Ok(Ok(TryRingFetch::FallbackToWorker))` if this request requires remote
+    ///   forwarding or replicated `ReadIndex` (so the caller should park on `ConnWorker`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_ring_fetch_or_park<F, E>(
+        &self,
+        flags: u16,
+        payload: &[u8],
+        out: &mut BinWriter,
+        make_waiter: F,
+    ) -> Result<Result<TryRingFetch, DataError>, E>
+    where
+        F: FnOnce(
+            String,
+            u64,
+            u64,
+            usize,
+            usize,
+            Instant,
+            BlobSpiller,
+        ) -> Result<AsyncRingWaiter, E>,
+    {
+        if self.log.is_replicated() && (flags & FLAG_STALE_OK) == 0 {
+            return Ok(Ok(TryRingFetch::FallbackToWorker));
+        }
+        let mut r = BinReader::new(payload);
+        let (object_id, reader_id, from_seq, max_items, max_bytes, wait_ms) = match (|| {
+            let object_id = r.read_u64()?;
+            let reader_id = r.read_str_slice()?;
+            let from_seq = r.read_u64()?;
+            let max_items = r.read_u32()?;
+            let max_bytes = r.read_u32()?;
+            let wait_ms = r.read_u32()?;
+            r.finish()?;
+            Ok::<_, DataError>((
+                object_id, reader_id, from_seq, max_items, max_bytes, wait_ms,
+            ))
+        })() {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+
+        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+            Ok(e) => e,
+            Err(e) => return Ok(Err(e)),
+        };
+        if entry.is_remote_global(&self.cfg.region_name) {
+            return Ok(Ok(TryRingFetch::FallbackToWorker));
+        }
+
+        let PrimitiveBody::Ring(ref ring) = entry.body else {
+            unreachable!();
+        };
+        out.clear();
+        let spiller = self.spiller.clone();
+        match ring.try_fetch_or_register_waiter(
+            reader_id,
+            from_seq,
+            max_items,
+            max_bytes,
+            wait_ms,
+            &self.spiller,
+            &self.shutdown,
+            out,
+            |start_seq, item_limit, byte_budget, deadline| {
+                make_waiter(
+                    reader_id.to_owned(),
+                    from_seq,
+                    start_seq,
+                    item_limit,
+                    byte_budget,
+                    deadline,
+                    spiller,
+                )
+            },
+        ) {
+            Ok(Ok(true)) => Ok(Ok(TryRingFetch::Ready)),
+            Ok(Ok(false)) => Ok(Ok(TryRingFetch::Parked)),
+            Ok(Err(e)) => Ok(Err(e)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Cancellable streams currently registered under `stream_id`, across all connections.
@@ -1258,6 +1544,7 @@ impl DataService {
             Opcode::DeleteObject => self.handle_delete_object(&req_payload, out),
             Opcode::ListObjects => self.handle_list_objects(&req_payload, out),
             Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
+            Opcode::BlobRoots => self.handle_blob_roots(&req_payload, out),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, flags, stream_id, &req_payload, out)
@@ -2014,7 +2301,8 @@ impl DataService {
         }
         let sync_res = self.log.wait_synced(*max_sync_tok);
         *max_sync_tok = 0;
-        // After a failed sync, runs whose own token was already durable still succeed.
+        // After a failed sync, runs whose own token was already durable still succeed, and
+        // every other run is told the outcome of its own token, not of the newest one.
         let synced_opt = self.log.synced_token();
         let mut failed_slots = Vec::new();
         let mut need_wait = Vec::new();
@@ -2022,9 +2310,14 @@ impl DataService {
             if drain.applied.load(Ordering::Acquire) {
                 continue;
             }
-            let durable = sync_res.is_ok() || synced_opt.is_some_and(|t| t >= drain.sync_tok);
-            let done = if !durable {
-                failed_slots.extend(drain.slots);
+            let own_err = match sync_res {
+                Err(_) if !synced_opt.is_some_and(|t| t >= drain.sync_tok) => {
+                    self.log.wait_synced(drain.sync_tok).err()
+                }
+                _ => None,
+            };
+            let done = if let Some(err) = own_err {
+                failed_slots.extend(drain.slots.into_iter().map(|slot| (slot, err.clone())));
                 drain
                     .entry
                     .pending_applies
@@ -2047,10 +2340,10 @@ impl DataService {
         for (entry, wal_idx) in need_wait {
             entry.pending_applies.wait_drained(wal_idx);
         }
-        if let Err(wal_err) = sync_res {
+        if !failed_slots.is_empty() {
             let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-            for slot_idx in failed_slots {
-                outs[slot_idx].get_or_insert_with(|| Err(wal_err.clone()));
+            for (slot_idx, err) in failed_slots {
+                outs[slot_idx].get_or_insert(Err(err));
             }
         }
     }
@@ -2519,6 +2812,23 @@ impl DataService {
             out.write_u8(1);
         } else {
             out.write_u8(0);
+        }
+        Ok(())
+    }
+
+    fn handle_blob_roots(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let after = r.read_blob_id()?;
+        let limit = match r.read_u32()? as usize {
+            0 => MAX_BLOB_ROOTS_PAGE,
+            n => n.min(MAX_BLOB_ROOTS_PAGE),
+        };
+        r.finish()?;
+        let (ids, done) = self.blob_roots_page(after, limit);
+        out.write_u8(u8::from(done));
+        out.write_u32(ids.len() as u32);
+        for id in &ids {
+            out.write_raw(&id.to_bytes());
         }
         Ok(())
     }
@@ -5265,4 +5575,168 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::LockCheck
             | Opcode::FutureAwait
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::StatusCode;
+    use crate::proto::{FRAME_HEADER_LEN, RawFrameHeader, write_frame};
+    use crate::server::{BoundAddress, DataServer, DataServerHandle, ListenEndpoint};
+    use crate::{DataClient, DurabilityMode};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fresh_dir(tag: &str) -> TempDir {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rvisor-data-svc-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    struct Node {
+        log: Arc<LocalWalDataLog>,
+        srv: DataServerHandle,
+        client: DataClient,
+        counter: u64,
+    }
+
+    fn start(dir: &Path) -> Node {
+        let log =
+            Arc::new(LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap();
+        let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(svc))
+            .unwrap()
+            .spawn();
+        let mut client = DataClient::connect(srv.bound_addr()).unwrap();
+        let req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "c");
+        let counter = client.create_or_open(&req).unwrap().object_id;
+        Node {
+            log,
+            srv,
+            client,
+            counter,
+        }
+    }
+
+    impl Node {
+        fn counter(&mut self) -> i64 {
+            self.client.counter_get(self.counter, false).unwrap()
+        }
+
+        fn counter_after_restart(self, dir: &Path) -> i64 {
+            self.srv.shutdown();
+            drop(self.log);
+            let mut node = start(dir);
+            let value = node.counter();
+            node.srv.shutdown();
+            value
+        }
+
+        /// Durable `CounterAdd`s pipelined in one write; returns each reply's status.
+        fn pipelined_adds(&self, deltas: &[i64]) -> Vec<StatusCode> {
+            let BoundAddress::Tcp(addr) = self.srv.bound_addr() else {
+                panic!("tcp listener");
+            };
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut wire = Vec::new();
+            for (stream_id, delta) in (1..).zip(deltas) {
+                let mut w = BinWriter::with_capacity(16);
+                w.write_u64(self.counter);
+                w.write_i64(*delta);
+                let hdr = FrameHeader::request(
+                    Opcode::CounterAdd,
+                    FLAG_DURABLE,
+                    stream_id,
+                    w.len() as u32,
+                );
+                write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+            }
+            stream.write_all(&wire).unwrap();
+            deltas
+                .iter()
+                .map(|_| {
+                    let mut raw = [0u8; FRAME_HEADER_LEN];
+                    stream.read_exact(&mut raw).unwrap();
+                    let hdr = RawFrameHeader::decode(&raw).validate(true).unwrap();
+                    let mut body = vec![0u8; hdr.payload_len as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    hdr.status
+                })
+                .collect()
+        }
+    }
+
+    /// One failed sync: the batch is cut off the log and reported not applied. Two (the cut
+    /// fails too): reported unknown, and a restart does replay it.
+    #[test]
+    fn failed_durable_write_is_reported_truly_and_never_applied_twice() {
+        for (fails, unknown, after_restart) in [(1, false, 7), (2, true, 47)] {
+            let dir = fresh_dir("single");
+            let mut node = start(&dir.0);
+            assert_eq!(node.client.counter_add(node.counter, 7, true).unwrap(), 7);
+            node.log.fail_next_syncs(fails);
+
+            let failed = node.client.counter_add(node.counter, 40, true).unwrap_err();
+            assert_eq!(failed.outcome_unknown(), unknown, "{failed:?}");
+            let refused = node
+                .client
+                .counter_add(node.counter, 100, true)
+                .unwrap_err();
+            assert_eq!(
+                refused.status_code(),
+                StatusCode::InternalError,
+                "{refused:?}"
+            );
+            assert!(!refused.outcome_unknown());
+            assert_eq!(node.counter(), 7);
+
+            assert_eq!(node.counter_after_restart(&dir.0), after_restart);
+        }
+    }
+
+    #[test]
+    fn failed_pipelined_durable_burst_is_reported_truly_and_never_applied_twice() {
+        for (fails, status, after_restart) in [
+            (1, StatusCode::InternalError, 7),
+            (2, StatusCode::Timeout, 47),
+        ] {
+            let dir = fresh_dir("burst");
+            let mut node = start(&dir.0);
+            let before = node.log.sync_count();
+            assert_eq!(node.pipelined_adds(&[3, 4]), [StatusCode::Ok; 2]);
+            assert_eq!(node.log.sync_count() - before, 1, "one burst, one sync");
+            node.log.fail_next_syncs(fails);
+
+            assert_eq!(node.pipelined_adds(&[10; 4]), [status; 4]);
+            assert_eq!(
+                node.pipelined_adds(&[100; 2]),
+                [StatusCode::InternalError; 2]
+            );
+            assert_eq!(node.counter(), 7);
+
+            assert_eq!(node.counter_after_restart(&dir.0), after_restart);
+        }
+    }
 }

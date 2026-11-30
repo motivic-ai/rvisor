@@ -20,11 +20,12 @@ use crate::log::VolumeLog;
 use crate::proto::{
     BinReader, BinWriter, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
     ExtentBacking, ExtentDelta, ExternalExtentRef, FileKind, HeldLease, ImportedBucketObject,
-    InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockResult, ROOT_INODE, RecallNotice,
-    RecallReason, SessionId, SnapshotId, VolumeConfig, VolumeGcRoots, VolumeId, VolumeRequest,
-    VolumeRequestEnvelope, VolumeResponse, decode_extent_backing, decode_extent_delta,
-    decode_held_lease, decode_request, decode_volume_config, encode_extent_backing,
-    encode_extent_delta, encode_held_lease, encode_request, encode_volume_config,
+    InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockResult, MAX_GC_ROOTS_PAGE, ROOT_INODE,
+    RecallNotice, RecallReason, SessionId, SnapshotId, VolumeConfig, VolumeGcRoots, VolumeId,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, decode_extent_backing,
+    decode_extent_delta, decode_held_lease, decode_request, decode_volume_config,
+    encode_extent_backing, encode_extent_delta, encode_held_lease, encode_request,
+    encode_volume_config,
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
@@ -1570,6 +1571,27 @@ impl VolumeService {
         }
     }
 
+    /// Return one sorted, deduplicated page of all live garbage-collection root [`BlobId`]s
+    /// across every volume hosted by this service (`committed_root` + retained snapshots +
+    /// unflushed tail blobs), strictly greater than `cursor` and bounded by `limit`
+    /// (`1..=MAX_GC_ROOTS_PAGE`), along with `has_more`.
+    pub fn all_gc_roots_page(
+        &self,
+        cursor: Option<BlobId>,
+        limit: u32,
+    ) -> Result<(Vec<BlobId>, bool), VolumeError> {
+        match self.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::QueryAllGcRoots { cursor, limit },
+        })? {
+            VolumeResponse::AllGcRoots { roots, has_more } => Ok((roots, has_more)),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to QueryAllGcRoots: {other:?}"
+            ))),
+        }
+    }
+
     /// Drain pending [`RecallNotice`] events queued for `(volume_id, job_id)`.
     pub fn poll_recalls(&self, volume_id: VolumeId, job_id: JobId) -> Vec<RecallNotice> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1736,6 +1758,38 @@ impl VolumeService {
                     root_index_blobs: roots.into_iter().collect(),
                     unflushed_tail_blobs: vol.unflushed_tail_blobs.iter().copied().collect(),
                 }))
+            }
+            VolumeRequest::QueryAllGcRoots { cursor, limit } => {
+                if limit == 0 || limit > MAX_GC_ROOTS_PAGE {
+                    return Err(VolumeError::InvalidArgument(format!(
+                        "QueryAllGcRoots limit {limit} out of range 1..={MAX_GC_ROOTS_PAGE}"
+                    )));
+                }
+                let mut all = BTreeSet::new();
+                let mut insert_if_after = |id: BlobId| {
+                    if id.is_zero() {
+                        return;
+                    }
+                    if let Some(c) = cursor
+                        && id <= c
+                    {
+                        return;
+                    }
+                    all.insert(id);
+                };
+                for vol in guard.volumes.values() {
+                    insert_if_after(vol.cow_tree.committed_root);
+                    for snap in &vol.snapshots {
+                        insert_if_after(snap.root_blob);
+                    }
+                    for &tail_id in &vol.unflushed_tail_blobs {
+                        insert_if_after(tail_id);
+                    }
+                }
+                let limit_usize = limit as usize;
+                let has_more = all.len() > limit_usize;
+                let roots = all.into_iter().take(limit_usize).collect();
+                Ok(VolumeResponse::AllGcRoots { roots, has_more })
             }
             VolumeRequest::PollRecalls { volume_id, job_id } => {
                 let notices = guard

@@ -317,7 +317,9 @@ impl PortBlockCluster {
                     Ok(val) => return Ok(val),
                     Err(ReplicatedAllocatorError::Allocator(err)) => return Err(err),
                     Err(ReplicatedAllocatorError::Raft(
-                        RaftError::NotLeader { .. } | RaftError::Timeout,
+                        RaftError::NotLeader { .. }
+                        | RaftError::OutcomeUnknown { .. }
+                        | RaftError::Timeout,
                     )) => {
                         thread::sleep(Duration::from_millis(10));
                         continue;

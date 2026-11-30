@@ -997,9 +997,86 @@ impl PipeStore {
         let Some(pipe) = self.pipes.write().unwrap().remove(&pipe_id) else {
             return;
         };
+        if let Some(key) = pipe.fifo {
+            let mut fifos = self.fifos.lock().unwrap();
+            if fifos.get(&key).copied() == Some(pipe_id) {
+                fifos.remove(&key);
+            }
+        }
         self.tasks.wait_table().destroy_queue(pipe.read_wq, thread);
         self.tasks.wait_table().destroy_queue(pipe.write_wq, thread);
     }
+
+    /// Snapshot pipe buffer contents, capacity, FIFO identity, and counters for VFS snapshotting.
+    pub(crate) fn snapshot_pipe(&self, pipe_id: u64) -> Option<PipeSnapshotState> {
+        let pipe = self.get(pipe_id)?;
+        let _guard = pipe.lock.read();
+        let inner = pipe.inner.lock().unwrap();
+        let cap = inner.ring.capacity();
+        let len = inner.ring.len();
+        let mut data = vec![0u8; len];
+        if len > 0 {
+            let first = (cap - inner.ring.head).min(len);
+            data[..first]
+                .copy_from_slice(&inner.ring.buf[inner.ring.head..inner.ring.head + first]);
+            let second = len - first;
+            if second > 0 {
+                data[first..len].copy_from_slice(&inner.ring.buf[..second]);
+            }
+        }
+        Some(PipeSnapshotState {
+            capacity: cap,
+            data,
+            fifo_key: pipe.fifo,
+            r_counter: inner.r_counter,
+            w_counter: inner.w_counter,
+        })
+    }
+
+    /// Restore a pipe (anonymous or FIFO) with exact capacity, unread bytes, open end counts,
+    /// and counters for VFS snapshot restore.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_pipe(
+        &self,
+        thread: &RegisteredThread,
+        capacity: usize,
+        data: &[u8],
+        fifo: Option<FifoKey>,
+        readers: u32,
+        writers: u32,
+        r_counter: u64,
+        w_counter: u64,
+    ) -> Result<u64, Errno> {
+        let pipe = self.alloc_pipe(thread, capacity, fifo)?;
+        {
+            let _guard = pipe.lock.write();
+            let mut inner = pipe.inner.lock().unwrap();
+            let written = inner.ring.write_from(data);
+            if written != data.len() {
+                drop(inner);
+                drop(_guard);
+                self.destroy_pipe(pipe.id, thread);
+                return Err(Errno::EINVAL);
+            }
+            inner.readers = readers;
+            inner.writers = writers;
+            inner.r_counter = r_counter;
+            inner.w_counter = w_counter;
+        }
+        if let Some(key) = fifo {
+            self.fifos.lock().unwrap().insert(key, pipe.id);
+        }
+        Ok(pipe.id)
+    }
+}
+
+/// Internal snapshot view of a live [`Pipe`].
+pub(crate) struct PipeSnapshotState {
+    pub capacity: usize,
+    pub data: Vec<u8>,
+    pub fifo_key: Option<FifoKey>,
+    pub r_counter: u64,
+    pub w_counter: u64,
 }
 
 impl FileOps for PipeStore {

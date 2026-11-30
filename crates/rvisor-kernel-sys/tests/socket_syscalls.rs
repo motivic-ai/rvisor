@@ -464,6 +464,7 @@ impl SocketTestEnv {
             syscall_nr: nr as u64,
             orig_arg0: a[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.vfs),
             fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
