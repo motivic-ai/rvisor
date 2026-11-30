@@ -14,7 +14,7 @@ All three implement `rvisor_kernel_core::Platform` and enforce the same `X86_64_
 | Guest runs in | one stub process per address space, one stub thread per vCPU, under two seccomp filters | a VM per platform, guest in ring 3, warden on the host | one traced stub per address space |
 | Syscall cost | lowest without KVM; glibc-shaped sites are patched to skip the signal ([#350](https://github.com/motivic-ai/rvisor/pull/350)) | a VM exit per syscall (nested here: slow; bare metal unmeasured) | two context switches through the tracer |
 | Guest `CPUID` | the host's (no masking) | masked; `XCR0` is x87+SSE only, so no AVX in the guest | the host's |
-| Dirty pages | `PAGEMAP_SCAN` through `Host::dirty_pages` | `KVM_GET_DIRTY_LOG`, exact at 4 KiB | as systrap |
+| Dirty pages | `PAGEMAP_SCAN` through `Host::dirty_pages` | `KVM_GET_DIRTY_LOG` on `main` (`KVM_CAP_DIRTY_LOG_RING` with legacy fallback in PR #653), exact at 4 KiB | as systrap |
 | vCPU may move between host threads | yes | yes | no: create, run and destroy on one thread |
 | Use it for | everything, unless told otherwise | function tests of the KVM path; not the default until measured on bare metal | a reference when the other two disagree |
 
@@ -34,9 +34,8 @@ All three implement `rvisor_kernel_core::Platform` and enforce the same `X86_64_
 ## Known limits
 
 - `KvmPlatform` guests have no AVX on `main` yet (an x86-64-v3 binary gets `SIGILL`; pass-through implemented on `platform-x86-kvm-avx` awaiting PR #466), and every KVM number we have is from nested virtualisation.
-- Guest `CPUID` cannot be masked on systrap and ptrace on this host (`ARCH_SET_CPUID` is unavailable), so a snapshot taken on one CPU model is only safe to restore on a host with at least the same features. The CPU-feature baseline for moves between hosts is future work (roadmap).
-- On `main` before PR #576 lands, a guest `fork` is slow on systrap; PR #576 cuts it to `1.81–1.93×` of `runsc` at 0 dirty pages and `1.51–1.58×` faster than `runsc` at 1024 dirty pages (`fork_cost`).
-- Device mappings (`MapSource::Device`) are ptrace-only on `main` until PR #503 (enqueued in merge queue, issue 365) lands on systrap.
+- Guest `CPUID` cannot be masked on systrap and ptrace on this host (`ARCH_SET_CPUID` is unavailable), so a snapshot taken on one CPU model is only safe to restore on a host with at least the same features. `host_cpu_features()`, `CpuFeatures::guest_view()`, and `docs/designs/x86-64-cpu-baseline.md` are enqueued in PR #625.
+- Device mappings (`MapSource::Device`) are ptrace-only on `main` until PR #503 (approved, issue 365) lands on systrap.
 
 ## Numbers
 
@@ -45,7 +44,7 @@ Every number is in a `BENCHMARKS.md` beside the code that produced it, with the 
 - [`crates/rvisor-kernel-platform/BENCHMARKS.md`](../../crates/rvisor-kernel-platform/BENCHMARKS.md): trap cost, page faults, MM operations, dirty-page scanning, multi-vCPU systrap, syscall-site patching, vDSO `clock_gettime`, the K2 ring-0 prototypes, and the warden scoreboard (native | `runsc` | rvisor) recorded after each platform change.
 - [`crates/rvisor-bench/BENCHMARKS.md`](../../crates/rvisor-bench/BENCHMARKS.md) (devex): the end-to-end runtime scoreboard, `cargo xtask bench runtime --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace`.
 
-One command per benchmark: `cargo bench -p rvisor-kernel-platform --bench <trap_cost|runsc_scoreboard|systrap_mt|dirty_pages|k2_ring0|k3_patch_and_k4>`.
+One command per benchmark: `cargo bench -p rvisor-kernel-platform --bench <trap_cost|runsc_scoreboard|systrap_mt|fork_cost|dirty_pages|k2_ring0|k3_patch_and_k4>`.
 
 ## Design notes
 
