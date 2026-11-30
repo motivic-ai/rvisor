@@ -1626,7 +1626,7 @@ impl EdgeUdpNode {
         let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
         let tunnel_batch = router.tunnel_rx_batch();
         let tunnel_threads = router.config.tunnel_rx_threads.max(1);
-        let tunnel_key = router.config.intra_region_key;
+        let tunnel_key = router.intra_region_key();
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
         let tunnel_sock = UdpSocket::bind(tunnel_bind)?;
