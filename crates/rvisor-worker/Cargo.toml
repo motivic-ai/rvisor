@@ -16,6 +16,7 @@ rvisor-ring = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 rvisor-worker-switch = { workspace = true }
 rvisor-worker-data = { workspace = true }
+rvisor-warden-gpu = { workspace = true }
 rvisor-warden-gpuio = { workspace = true }
 rvisor-warden-control = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
