@@ -4042,3 +4042,70 @@ ceiling saving at the platform layer, spin (F1 - P1)          724.9
 2. **The filters and the FP state are not where the time goes:** the vCPU-shaped filter costs about 14 ns on a native `svc` and a second one about 2 ns, both inside the spread; the frame carries one 528-byte `fpsimd` record whether or not the guest has just written `v0`-`v31` (no SVE here, so no `sve` record), and writing them changes the trap by 10 ns, inside the spread. The stub handler's own register copying is about 22 ns, also inside the spread.
 3. **The ceiling:** a patched site that keeps the same hand-off measures 282 ns (P1) against 950 ns for the whole trap (F1), 3.4× less and 668 ns saved per syscall at the platform layer. That is the loose bound: P1 has no `Platform::run` bookkeeping, which stays with patching, so by this section's own accounting the ceiling is 950 / (282 + 120) ≈ 2.4×. P1 is indistinguishable from the bare hand-off (H1), so the trampoline's register save, `x8` check and trylock cost nothing measurable here. P1 also leaves out the per-thread lookup that multi-threaded guests need (design note section 2); with one extra filtered `svc` for it (`gettid`, about K2 = 159 ns) a real patched site would be about 560 ns, 41 % under F1. These are ceilings on a Docker VM, not a prediction of the warden's number.
 4. **Open:** all of it on native hardware (the rented Neoverse-V1 machine of the section "Native arm64 Linux" above measured `trap_cost` at 2.36 µs p50 there, with a 0.23 µs native `svc`, so the split may differ a lot); whether an SVE CPU puts an `sve` record with register payload in the `SIGSYS` frame when the guest has just used SVE (K0s / K3s, SVE hosts only); and the futex rows (22 to 36 µs, wake-up latency of a busy VM; the spread swallows every difference between them, so nothing is decided by them).
+
+
+---
+
+# LinuxHost vDSO Clock Reads (`trap_cost`, issue #479)
+
+`LinuxHost::monotonic_nanos`, `LinuxHost::boottime_nanos`, and `LinuxHost::realtime_nanos` (as well as `systrap::{arm64,x86_64}::monotonic_nanos`) previously issued raw `SYS_clock_gettime` syscalls. `sys::clock_gettime` now calls the host C library `clock_gettime(2)` symbol via `extern "C"` (zero new dependencies; glibc and musl dispatch directly into the host kernel vDSO on both arm64 and x86-64), falling back to `sys::clock_gettime_raw` only on error so callers still receive the exact kernel errno.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release`).
+- **Commit:** `35674e39` (branch `arm64-linuxhost-vdso-clock`).
+- **Not run:** x86-64 Linux execution (compiled cleanly via `cargo clippy -p rvisor-kernel-platform --target x86_64-unknown-linux-musl --all-targets -- -D warnings`; x86-64 CI and `platform-x86` review will verify runtime).
+
+## Reproducible Command
+
+```sh
+for i in 1 2 3; do echo "=== RUN $i ==="; cargo bench -p rvisor-kernel-platform --bench trap_cost; done
+```
+
+## Three-run summary at `35674e39` (mean ns/call: median (min–max), warmup=10,000, n=500,000)
+
+| Clock / operation | `LinuxHost` (vDSO) | raw `SYS_clock_gettime` | Speedup (medians) |
+|---|---:|---:|---:|
+| `CLOCK_MONOTONIC` | 16.2 (16.2–16.8) | 151.3 (149.9–160.6) | 9.3x |
+| `CLOCK_BOOTTIME` | 16.0 (15.9–17.0) | 154.0 (152.5–163.8) | 9.6x |
+| `CLOCK_REALTIME` | 16.1 (15.9–17.4) | 149.0 (147.7–158.0) | 9.3x |
+| `std::time::Instant::now()` (ref) | 14.2 (14.0–15.0) | — | — |
+
+## Decision
+
+Keep the `extern "C"` `clock_gettime` wrapper over `Instant`-plus-epoch: it achieves within ~2 ns of `std::time::Instant::now()`, speeds up all three clocks (`CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`, `CLOCK_REALTIME`) by >9x with non-overlapping spreads, adds zero external dependencies, and preserves the exact kernel clock epochs (verified by `linux_host_vdso_clocks_match_raw_syscall_epoch_and_fallback`).
+
+<details><summary>Raw output, 3 runs (<code>35674e39</code>)</summary>
+
+```text
+=== RUN 1 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   151.3 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   154.0 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.1 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   149.0 ns/call
+std::time::Instant::now() (ref)      | mean=    14.2 ns/call
+=== RUN 2 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.8 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   160.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   163.8 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.4 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   158.0 ns/call
+std::time::Instant::now() (ref)      | mean=    15.0 ns/call
+=== RUN 3 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   149.9 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   152.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   147.7 ns/call
+std::time::Instant::now() (ref)      | mean=    14.0 ns/call
+```
+
+</details>
