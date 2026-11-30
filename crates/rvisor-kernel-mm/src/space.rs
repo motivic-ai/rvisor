@@ -47,6 +47,8 @@ pub struct MmConfig {
     pub file_content_table_config: TableConfig,
     /// Signal-return trampoline byte source.
     pub trampoline: TrampolineConfig,
+    /// Optional guest vDSO mapped into every address space (`None` maps nothing).
+    pub vdso: Option<VdsoConfig>,
     /// Demand-zero anonymous faults back and install the unbacked run of up to this
     /// many pages around the fault (aligned window, clipped to the VMA) in one
     /// `Platform::map`. `1` disables fault-around. See `BENCHMARKS.md` (`fault_path`).
@@ -77,11 +79,87 @@ impl Default for MmConfig {
             mapping_table_config: TableConfig::default(),
             file_content_table_config: TableConfig::default(),
             trampoline: TrampolineConfig::DefaultForArch,
+            vdso: None,
             fault_around_pages: DEFAULT_FAULT_AROUND_PAGES,
             fault_around_max_pages: DEFAULT_FAULT_AROUND_MAX_PAGES,
             file_fault_around_pages: DEFAULT_FILE_FAULT_AROUND_PAGES,
         }
     }
+}
+
+/// A one-page vDSO image and its one-page `vvar` data page, both placed inside
+/// `layout.vdso_reserved` and shared read-only by every address space.
+///
+/// The `vvar` page starts zeroed; its writer is the warden (see
+/// [`MmManager::vvar_slice`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VdsoConfig {
+    /// Guest address of the read-only `vvar` page.
+    pub vvar_va: u64,
+    /// Guest address of the read+exec vDSO ELF image (`AT_SYSINFO_EHDR`).
+    pub vdso_va: u64,
+    /// vDSO ELF image bytes (at most one page).
+    pub image: Vec<u8>,
+}
+
+/// Immutable page mapped into every address space next to the trampoline.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct KernelPage {
+    va: u64,
+    slice: ExtentSlice,
+    prot: Prot,
+    kind: MappingKind,
+}
+
+fn validate_kernel_page(layout: &AddressSpaceLayout, va: u64) -> Result<(), MmError> {
+    let ps = layout.page_size;
+    if !va.is_multiple_of(ps)
+        || !layout.vdso_reserved.contains_range(va, ps)
+        || layout.is_user_mappable(va, ps)
+        || va == layout.sigreturn_trampoline_page
+    {
+        return Err(MmError::InvalidLayout);
+    }
+    Ok(())
+}
+
+fn alloc_vdso_pages(
+    pool: &ExtentPool,
+    layout: &AddressSpaceLayout,
+    cfg: &VdsoConfig,
+) -> Result<Vec<KernelPage>, MmError> {
+    validate_kernel_page(layout, cfg.vvar_va)?;
+    validate_kernel_page(layout, cfg.vdso_va)?;
+    if cfg.vvar_va == cfg.vdso_va || cfg.image.is_empty() || cfg.image.len() > PAGE_SIZE {
+        return Err(MmError::InvalidLayout);
+    }
+    let vvar = pool.alloc_extent(1)?;
+    let vdso = match pool.alloc_extent(1) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = pool.release_range(vvar);
+            return Err(e.into());
+        }
+    };
+    if pool.copy_to_guest(vdso.extent, 0, &cfg.image).is_err() {
+        let _ = pool.release_range(vvar);
+        let _ = pool.release_range(vdso);
+        return Err(MmError::InvalidLayout);
+    }
+    Ok(vec![
+        KernelPage {
+            va: cfg.vvar_va,
+            slice: vvar,
+            prot: Prot::READ,
+            kind: MappingKind::Vvar,
+        },
+        KernelPage {
+            va: cfg.vdso_va,
+            slice: vdso,
+            prot: Prot::READ.union(Prot::EXEC),
+            kind: MappingKind::Vdso,
+        },
+    ])
 }
 
 /// Per-address-space side state (platform handle + derived VMA index + active page map).
@@ -133,6 +211,7 @@ pub struct MmManager<P: Platform> {
     pub(crate) layout: AddressSpaceLayout,
     pub(crate) trampoline_bytes: Vec<u8>,
     pub(crate) trampoline_slice: ExtentSlice,
+    pub(crate) kernel_pages: Vec<KernelPage>,
     pub(crate) fault_around_pages: u32,
     pub(crate) fault_around_max_pages: u32,
     pub(crate) file_fault_around_pages: u32,
@@ -263,6 +342,16 @@ impl<P: Platform> MmManager<P> {
                 return Err(MmError::from(e));
             }
         };
+        let kernel_pages = match &config.vdso {
+            Some(cfg) => match alloc_vdso_pages(&pool, &layout, cfg) {
+                Ok(pages) => pages,
+                Err(e) => {
+                    let _ = pool.release_range(trampoline_slice);
+                    return Err(e);
+                }
+            },
+            None => Vec::new(),
+        };
 
         Ok(Self {
             quiescence: Arc::clone(table_set.quiescence()),
@@ -290,6 +379,7 @@ impl<P: Platform> MmManager<P> {
             layout,
             trampoline_bytes,
             trampoline_slice,
+            kernel_pages,
             fault_around_pages: config.fault_around_pages.max(1),
             fault_around_max_pages: config
                 .fault_around_max_pages
@@ -370,6 +460,20 @@ impl<P: Platform> MmManager<P> {
         self.trampoline_slice
     }
 
+    /// Guest address of the vDSO image (`AT_SYSINFO_EHDR`), if one is configured.
+    pub fn vdso_base(&self) -> Option<u64> {
+        self.kernel_page(MappingKind::Vdso).map(|p| p.va)
+    }
+
+    /// Shared extent backing the `vvar` page, if a vDSO is configured.
+    pub fn vvar_slice(&self) -> Option<ExtentSlice> {
+        self.kernel_page(MappingKind::Vvar).map(|p| p.slice)
+    }
+
+    fn kernel_page(&self, kind: MappingKind) -> Option<&KernelPage> {
+        self.kernel_pages.iter().find(|p| p.kind == kind)
+    }
+
     /// Retrieve the platform-side [`SpaceId`] backing a live `Handle<AddressSpace>`.
     pub fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
         let slot = self.get_slot(as_handle)?;
@@ -420,7 +524,8 @@ impl<P: Platform> MmManager<P> {
 
     /// Allocate a fresh [`AddressSpace`] row and platform address space, eagerly
     /// mapping the immutable Rule H2 signal-return trampoline page `Prot::READ | Prot::EXEC`
-    /// at `layout.sigreturn_trampoline_page`.
+    /// at `layout.sigreturn_trampoline_page` (and, when configured, the shared `vvar` and
+    /// vDSO pages).
     pub fn create_address_space(
         &self,
         thread: &RegisteredThread,
@@ -457,10 +562,26 @@ impl<P: Platform> MmManager<P> {
             return Err(MmError::from(e));
         }
 
+        let mut extras: Vec<(KernelPage, ExtentSlice)> =
+            Vec::with_capacity(self.kernel_pages.len());
+        for page in &self.kernel_pages {
+            match self.map_kernel_page(platform_space, page) {
+                Ok(slice) => extras.push((*page, slice)),
+                Err(e) => {
+                    self.unmap_kernel_pages(platform_space, &extras);
+                    let _ = self.platform.unmap(platform_space, tramp_range);
+                    let _ = self.pool.release_range(tramp_slice);
+                    let _ = self.platform.destroy_address_space(platform_space);
+                    return Err(e);
+                }
+            }
+        }
+
         // Allocate the AddressSpace table row.
         let mut draft = match self.as_table.alloc_draft(thread) {
             Ok(d) => d,
             Err(e) => {
+                self.unmap_kernel_pages(platform_space, &extras);
                 let _ = self.platform.unmap(platform_space, tramp_range);
                 let _ = self.platform.destroy_address_space(platform_space);
                 let _ = self.pool.release_range(tramp_slice);
@@ -486,15 +607,15 @@ impl<P: Platform> MmManager<P> {
             &mut draft,
             AddressSpaceActiveMeta {
                 active_seq: 1,
-                backed_pages: 1,
-                installed_pages: 1,
+                backed_pages: 1 + extras.len() as u64,
+                installed_pages: 1 + extras.len() as u64,
                 trampoline_extent: tramp_slice.extent.0,
                 trampoline_va: tramp_va,
             },
         );
         let as_handle = draft.publish();
 
-        // Build side slot with the trampoline ActiveRun installed.
+        // Build side slot with the trampoline (and vDSO) ActiveRuns installed.
         let tramp_flags = MappingFlags::PRIVATE.union(MappingFlags::IMMUTABLE);
         let mut active_state = ActiveState::new();
         active_state.insert(ActiveRun::new(
@@ -504,6 +625,15 @@ impl<P: Platform> MmManager<P> {
             Some(tramp_prot),
             tramp_flags,
         ));
+        for (page, slice) in &extras {
+            active_state.insert(ActiveRun::new(
+                page.va,
+                *slice,
+                page.prot,
+                Some(page.prot),
+                tramp_flags,
+            ));
+        }
         let slot = Arc::new(SpaceSlot {
             generation: as_handle.generation,
             platform_space,
@@ -519,7 +649,7 @@ impl<P: Platform> MmManager<P> {
                 .mapping_lock
                 .write(&self.as_table, as_handle)
                 .ok_or(MmError::InvalidAddressSpace)?;
-            self.insert_vma_locked(
+            let mut res = self.insert_vma_locked(
                 thread,
                 &mut map_w,
                 &slot,
@@ -528,7 +658,23 @@ impl<P: Platform> MmManager<P> {
                 tramp_prot,
                 MappingKind::Trampoline,
                 tramp_flags,
-            )
+            );
+            for (page, _) in &extras {
+                if res.is_err() {
+                    break;
+                }
+                res = self.insert_vma_locked(
+                    thread,
+                    &mut map_w,
+                    &slot,
+                    page.va,
+                    page.va + self.layout.page_size,
+                    page.prot,
+                    page.kind,
+                    tramp_flags,
+                );
+            }
+            res
         };
         if let Err(e) = insert_res {
             let _ = self.destroy_address_space(thread, as_handle);
@@ -536,6 +682,39 @@ impl<P: Platform> MmManager<P> {
         }
 
         Ok(as_handle)
+    }
+
+    /// Take a reference on `page`'s shared extent and map it into `space`.
+    fn map_kernel_page(&self, space: SpaceId, page: &KernelPage) -> Result<ExtentSlice, MmError> {
+        let slice = self.pool.share_range(page.slice)?;
+        let mapped = self
+            .pool
+            .extent_run(slice)
+            .map_err(MmError::from)
+            .and_then(|run| {
+                self.platform
+                    .map_extent(
+                        space,
+                        GuestRange::new(page.va, self.layout.page_size),
+                        run,
+                        page.prot,
+                    )
+                    .map_err(MmError::from)
+            });
+        if let Err(e) = mapped {
+            let _ = self.pool.release_range(slice);
+            return Err(e);
+        }
+        Ok(slice)
+    }
+
+    fn unmap_kernel_pages(&self, space: SpaceId, pages: &[(KernelPage, ExtentSlice)]) {
+        for (page, slice) in pages {
+            let _ = self
+                .platform
+                .unmap(space, GuestRange::new(page.va, self.layout.page_size));
+            let _ = self.pool.release_range(*slice);
+        }
     }
 
     /// Tear down an [`AddressSpace`]: unmap all installed platform mappings, release
@@ -4199,6 +4378,9 @@ impl<P: Platform> Drop for MmManager<P> {
             }
         }
         let _ = self.pool.release_range(self.trampoline_slice);
+        for page in &self.kernel_pages {
+            let _ = self.pool.release_range(page.slice);
+        }
     }
 }
 
