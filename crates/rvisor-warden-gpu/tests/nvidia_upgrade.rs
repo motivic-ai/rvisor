@@ -852,8 +852,9 @@ mod linux_broker {
     use rvisor_warden_gpu::abi::structs::{
         Nv0000CtrlGpuGetAttachedIdsParams, Nv0000CtrlGpuGetIdInfoV2Params,
         Nv0000CtrlGpuGetUuidFromGpuIdParams, Nv0080AllocParameters, Nv2080AllocParameters,
-        NvIoctlCardInfo, NvIoctlNvos02ParametersWithFd, Nvos00Parameters, Nvos02Parameters,
-        Nvos54Parameters, Nvos64Parameters, UvmInitializeParams, UvmRegisterGpuParams,
+        NvIoctlCardInfo, NvIoctlNvos02ParametersWithFd, NvIoctlRegisterFd, Nvos00Parameters,
+        Nvos02Parameters, Nvos54Parameters, Nvos64Parameters, UvmInitializeParams,
+        UvmRegisterGpuParams,
     };
     use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, NvHandle, NvP64, NvUuid};
     use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
@@ -864,7 +865,7 @@ mod linux_broker {
     };
     use rvisor_warden_gpu::passthrough::{
         AtomicGuestMemory, BrokerRole, BrokerTransport, CapabilityMask, GuestMemory, GuestPin,
-        PassthroughError,
+        PassthroughError, identity_fd_table,
     };
     use rvisor_warden_gpu::pinned::AddressSpaceId;
     use rvisor_warden_gpuio::{BrokerConfig, BrokerServer, BrokerShutdownHandle};
@@ -1047,9 +1048,19 @@ mod linux_broker {
         let dir = TempDir::new("live-nv");
         let broker = InProcessBroker::start(&dir, "/dev");
 
-        // Backing file for a real 2 MiB OS-descriptor pinned extent.
+        // Backing file in shmem (/dev/shm) for a real 2 MiB OS-descriptor pinned extent.
+        // Linux `pin_user_pages(FOLL_LONGTERM)` (used by nvidia.ko's `os_lock_user_pages`)
+        // accepts shmem/memfd-backed mappings just like real rvisor guest RAM, whereas
+        // ext4-backed files are rejected by the kernel.
         let pin_len: u64 = 2 * 1024 * 1024;
-        let backing_path = dir.path().join("os_desc_2m.bin");
+        let shm_dir_path = Path::new("/dev/shm").join(format!(
+            "rvisor-nv-upgrade-shm-{}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&shm_dir_path).unwrap();
+        let _shm_guard = TempDir(shm_dir_path.clone());
+        let backing_path = shm_dir_path.join("os_desc_2m.bin");
         let backing_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1125,10 +1136,30 @@ mod linux_broker {
             len: pin_len,
         };
 
-        // 1. Warden A opens real /dev/nvidiactl, /dev/nvidia0, /dev/nvidia-uvm.
+        // 1. Warden A opens real /dev/nvidiactl, /dev/nvidia0, /dev/nvidia-uvm,
+        //    and registers `ctl` on `gpu` via NV_ESC_REGISTER_FD (as libcuda does).
         let ctl = proxy_a.open_ctl(2).unwrap();
         let gpu = proxy_a.open_gpu(0, 2).unwrap();
         let uvm = proxy_a.open_uvm(2).unwrap();
+
+        let reg_fd = NvIoctlRegisterFd {
+            ctl_fd: ctl.guest_fd.0 as i32,
+        };
+        mem.write_bytes(A, &reg_fd.to_bytes()).unwrap();
+        assert_eq!(
+            proxy_a
+                .ioctl_with_fds(
+                    IoctlCaller::Guest,
+                    gpu.guest_fd,
+                    nv_iowr(c::NV_ESC_REGISTER_FD, NvIoctlRegisterFd::SIZE),
+                    A,
+                    NvIoctlRegisterFd::SIZE,
+                    &mem,
+                    &identity_fd_table,
+                )
+                .unwrap(),
+            0
+        );
 
         // 2. Warden A allocates real NV01_ROOT_CLIENT.
         let root_req = Nvos64Parameters {
