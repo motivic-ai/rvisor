@@ -2664,3 +2664,123 @@ fn dst_leadership_transfer_catches_up_preserves_lease_safety_and_aborts_cleanly(
         assert!(sim.core(target).commit_index() >= resumed_idx);
     }
 }
+
+/// Regression test for Lease Safety across an aborted leadership transfer when a previously
+/// emitted `TimeoutNow` is delayed in the network and delivered after `abort_transfer_leadership()`.
+#[test]
+fn dst_delayed_timeout_now_after_abort_preserves_lease_safety() {
+    let mut sim = Simulator::new(50_999, quiet_scenario());
+    for id in 1..=3 {
+        let node = sim.nodes.get_mut(&id).unwrap();
+        node.core_cfg.pre_vote = true;
+        node.core_cfg.check_quorum = true;
+        node.core_cfg.lease_reads = true;
+        node.core_cfg.election_timeout_min_ms = 400;
+        node.core_cfg.election_timeout_max_ms = 600;
+        node.core_cfg.heartbeat_interval_ms = 20;
+        node.core_cfg.lease_margin_ms = 50;
+        sim.crash_node(id);
+        sim.restart_node(id);
+    }
+    let leader = sim.run_until_leader();
+    let followers: Vec<NodeId> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+    let target = followers[0];
+
+    // Establish leader lease and ensure target is caught up.
+    let settle_idx = sim.propose_on(leader, b"settle");
+    for _ in 0..400 {
+        sim.step_ms(1);
+        if sim.core(leader).applied_index() >= settle_idx
+            && sim.core(target).last_log_index() >= settle_idx
+            && sim.holds_lease(leader)
+        {
+            break;
+        }
+    }
+    assert!(sim.holds_lease(leader), "leader should hold initial lease");
+
+    // Start transfer so leader emits TimeoutNow, but intercept and hold the TimeoutNow RPC
+    // to simulate an arbitrary network delay until AFTER abort_transfer_leadership().
+    let old_term = sim.core(leader).current_term();
+    let mut effects = Vec::new();
+    let local_now = sim.local_ms(leader);
+    sim.nodes
+        .get_mut(&leader)
+        .and_then(|n| n.core.as_mut())
+        .unwrap()
+        .start_transfer_leadership(Some(target), local_now, &mut effects)
+        .expect("start transfer");
+
+    let mut held_timeout_now = None;
+    let mut rest = Vec::new();
+    for eff in effects {
+        match eff {
+            RaftEffect::SendRpc {
+                to,
+                rpc: rpc @ RaftRpc::TimeoutNow { .. },
+            } if to == target => {
+                held_timeout_now = Some(rpc);
+            }
+            other => rest.push(other),
+        }
+    }
+    let delayed_rpc = held_timeout_now.expect("caught-up target should receive TimeoutNow");
+    sim.process_effects(leader, rest);
+
+    // Abort transfer before the delayed TimeoutNow arrives, then let heartbeats flow so the
+    // leader would otherwise re-establish a term-T lease.
+    sim.nodes
+        .get_mut(&leader)
+        .and_then(|n| n.core.as_mut())
+        .unwrap()
+        .abort_transfer_leadership();
+    for _ in 0..80 {
+        sim.step_ms(1);
+        assert!(
+            !sim.holds_lease(leader),
+            "leader must not regain a term-T lease after TimeoutNow was emitted"
+        );
+    }
+
+    // Leader can still accept proposals and serve ReadIndex after abort.
+    let post_abort = sim.propose_on(leader, b"still-writable");
+    for _ in 0..100 {
+        sim.step_ms(1);
+        assert!(!sim.holds_lease(leader));
+        if sim.core(leader).commit_index() >= post_abort {
+            break;
+        }
+    }
+    assert!(sim.core(leader).commit_index() >= post_abort);
+
+    // Now deliver the delayed TimeoutNow to `target` while blocking leader <-> target so
+    // `target` can win term T+1 via the third node before the old leader hears about term T+1.
+    sim.block_both(leader, target);
+    let mut target_effects = Vec::new();
+    let target_now = sim.local_ms(target);
+    sim.nodes
+        .get_mut(&target)
+        .and_then(|n| n.core.as_mut())
+        .unwrap()
+        .handle_rpc(delayed_rpc, target_now, &mut target_effects);
+    sim.process_effects(target, target_effects);
+
+    let mut target_elected = false;
+    for _ in 0..200 {
+        sim.step_ms(1);
+        if sim.core(target).is_leader() && sim.core(target).current_term() > old_term {
+            // Lease Safety invariant: at the moment target leads term T+1, the old leader
+            // (still in term T, partitioned from target) MUST NOT hold a lease.
+            assert!(
+                !sim.holds_lease(leader),
+                "Lease Safety violated: old leader held term-T lease while target led term T+1"
+            );
+            target_elected = true;
+            break;
+        }
+    }
+    assert!(
+        target_elected,
+        "delayed TimeoutNow should still allow target to elect in term T+1"
+    );
+}

@@ -334,6 +334,10 @@ pub struct RaftCore {
     /// Raft §3.10 active leadership transfer target (`Some` only while leader and transferring).
     /// While `Some`, new proposals are rejected and `lease_until_ms()` returns `None`.
     lead_transferee: Option<NodeId>,
+    /// Set to `true` once this leader emits `TimeoutNow` in `current_term`; cleared only in
+    /// `become_leader()`. Prevents an aborted transfer from re-enabling a term-`T` leader lease
+    /// while a delayed `TimeoutNow` could still trigger a forced term-`T+1` election.
+    lease_revoked_for_term: bool,
 }
 
 impl RaftCore {
@@ -411,6 +415,7 @@ impl RaftCore {
             read_ctx_sent: VecDeque::new(),
             pending_reads: VecDeque::new(),
             lead_transferee: None,
+            lease_revoked_for_term: false,
         };
         core.rebuild_effective_config();
         core.reset_election_deadline(now_ms);
@@ -593,6 +598,7 @@ impl RaftCore {
         if !self.cfg.lease_reads
             || self.role != Role::Leader
             || self.lead_transferee.is_some()
+            || self.lease_revoked_for_term
             || !self.cfg.check_quorum
             || self.applied_index < self.leader_noop_index
         {
@@ -657,18 +663,8 @@ impl RaftCore {
                     if let Some(target) = self.lead_transferee {
                         if !self.config.is_voter(target) {
                             self.lead_transferee = None;
-                        } else if self
-                            .peers
-                            .get(&target)
-                            .is_some_and(|p| p.match_index >= self.last_log_index())
-                        {
-                            effects.push(RaftEffect::SendRpc {
-                                to: target,
-                                rpc: RaftRpc::TimeoutNow {
-                                    term: self.current_term,
-                                    from: self.cfg.id,
-                                },
-                            });
+                        } else {
+                            self.maybe_send_timeout_now(target, effects);
                         }
                     }
                     self.last_heartbeat_sent_ms = now_ms;
@@ -1164,28 +1160,38 @@ impl RaftCore {
         };
 
         self.lead_transferee = Some(chosen);
-        let caught_up = self
-            .peers
-            .get(&chosen)
-            .is_some_and(|p| p.match_index >= self.last_log_index());
-        if caught_up {
-            effects.push(RaftEffect::SendRpc {
-                to: chosen,
-                rpc: RaftRpc::TimeoutNow {
-                    term: self.current_term,
-                    from: self.cfg.id,
-                },
-            });
-        } else {
+        if !self.maybe_send_timeout_now(chosen, effects) {
             self.send_to_peer(chosen, false, now_ms, effects);
         }
         Ok(chosen)
     }
 
-    /// Abort an in-flight leadership transfer (e.g. on timeout) so this leader accepts
-    /// proposals and serves leases again if it is still leader.
+    /// Abort an in-flight leadership transfer (e.g. on timeout) so this leader resumes accepting
+    /// proposals if it is still leader. If `TimeoutNow` was already emitted in this term,
+    /// `lease_revoked_for_term` stays `true` so a delayed `TimeoutNow` cannot violate Lease Safety
+    /// (reads fall back to `ReadIndex` for the remainder of the term).
     pub fn abort_transfer_leadership(&mut self) {
         self.lead_transferee = None;
+    }
+
+    fn maybe_send_timeout_now(&mut self, target: NodeId, effects: &mut Vec<RaftEffect>) -> bool {
+        if self
+            .peers
+            .get(&target)
+            .is_some_and(|p| p.match_index >= self.last_log_index())
+        {
+            self.lease_revoked_for_term = true;
+            effects.push(RaftEffect::SendRpc {
+                to: target,
+                rpc: RaftRpc::TimeoutNow {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                },
+            });
+            true
+        } else {
+            false
+        }
     }
 
     // --- Internal RPC handlers ---
@@ -1686,21 +1692,8 @@ impl RaftCore {
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
-        if success
-            && self.role == Role::Leader
-            && self.lead_transferee == Some(from)
-            && self
-                .peers
-                .get(&from)
-                .is_some_and(|p| p.match_index >= self.last_log_index())
-        {
-            effects.push(RaftEffect::SendRpc {
-                to: from,
-                rpc: RaftRpc::TimeoutNow {
-                    term: self.current_term,
-                    from: self.cfg.id,
-                },
-            });
+        if success && self.role == Role::Leader && self.lead_transferee == Some(from) {
+            self.maybe_send_timeout_now(from, effects);
         }
     }
 
@@ -1886,21 +1879,8 @@ impl RaftCore {
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
-        if success
-            && self.role == Role::Leader
-            && self.lead_transferee == Some(from)
-            && self
-                .peers
-                .get(&from)
-                .is_some_and(|p| p.match_index >= self.last_log_index())
-        {
-            effects.push(RaftEffect::SendRpc {
-                to: from,
-                rpc: RaftRpc::TimeoutNow {
-                    term: self.current_term,
-                    from: self.cfg.id,
-                },
-            });
+        if success && self.role == Role::Leader && self.lead_transferee == Some(from) {
+            self.maybe_send_timeout_now(from, effects);
         }
     }
 
@@ -2008,6 +1988,7 @@ impl RaftCore {
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.id);
         self.lead_transferee = None;
+        self.lease_revoked_for_term = false;
         self.last_leader_heard_ms = None;
         self.leader_elected_ms = now_ms;
         self.last_heartbeat_sent_ms = now_ms;
