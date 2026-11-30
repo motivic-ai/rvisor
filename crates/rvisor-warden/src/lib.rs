@@ -17,6 +17,7 @@ pub mod pass_driver;
 pub mod rootfs;
 pub mod runtime;
 mod services;
+pub use services::NicSource;
 pub mod snapshot;
 mod tasks;
 
