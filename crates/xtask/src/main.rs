@@ -10,7 +10,8 @@
 //! - `conform [args...]`: runs the conformance harness (`rvisor-conformance`, release build)
 //! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build);
 //!   `bench net` runs `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`;
-//!   `bench storage` runs the storage swath's `storage_runsc_bench` and `snapshot_runsc_bench`
+//!   `bench storage [suite...]` runs the storage swath's `storage_runsc_bench` (rootfs/volume),
+//!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
 //! - `fixtures [--arch arm64|x86_64|all] [--ubuntu]`: builds the musl-static gate test binaries under
@@ -115,7 +116,7 @@ fn print_usage() {
          \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
          \x20 bench net [args...]                    Run the network swath's guest TCP bench (`guest_tcp_3col`)\n\
-         \x20 bench storage                          Run the storage swath's 3-column benches (rootfs/volume, snapshot)\n\
+         \x20 bench storage [suite...]               Run the storage swath's benches (rootfs/volume, snapshot, shared-volume V7)\n\
          \x20 local-stack [up|smoke] [--no-build] [--release] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
@@ -397,17 +398,39 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     run_checked(&mut cmd, "cargo xtask bench (--release)")
 }
 
-const STORAGE_BENCHES: [(&str, &str); 2] = [
+const STORAGE_BENCHES: [(&str, &str); 3] = [
     ("rvisor-image", "storage_runsc_bench"),
     ("rvisor-warden", "snapshot_runsc_bench"),
+    ("rvisor-infra-volume", "v7_workload_bench"),
 ];
 
-fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("usage: cargo xtask bench storage (takes no arguments)".into());
+fn select_storage_benches(args: &[String]) -> Result<Vec<(&'static str, &'static str)>, String> {
+    if args.is_empty() {
+        return Ok(STORAGE_BENCHES.to_vec());
     }
+    let valid_names = STORAGE_BENCHES
+        .iter()
+        .map(|(_, test)| *test)
+        .collect::<Vec<_>>()
+        .join("|");
+    let mut selected = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(&entry) = STORAGE_BENCHES.iter().find(|(_, test)| *test == arg) else {
+            return Err(format!(
+                "unknown storage bench `{arg}`; usage: cargo xtask bench storage [{valid_names}] (omit to run all)"
+            ));
+        };
+        if !selected.contains(&entry) {
+            selected.push(entry);
+        }
+    }
+    Ok(selected)
+}
+
+fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
+    let benches = select_storage_benches(args)?;
     let mut failed = Vec::new();
-    for (pkg, test) in STORAGE_BENCHES {
+    for (pkg, test) in benches {
         let target = ["test", "--release", "-p", pkg, "--test", test];
         let mut build = Command::new("cargo");
         build.current_dir(root).args(target).arg("--no-run");
@@ -2427,5 +2450,46 @@ mod tests {
                 "a1_signal",
             ]
         );
+    }
+
+    #[test]
+    fn select_storage_benches_defaults_filters_dedups_and_rejects_unknown() {
+        let select = |args: &[&str]| {
+            select_storage_benches(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        };
+
+        assert_eq!(
+            select(&[]).unwrap(),
+            vec![
+                ("rvisor-image", "storage_runsc_bench"),
+                ("rvisor-warden", "snapshot_runsc_bench"),
+                ("rvisor-infra-volume", "v7_workload_bench"),
+            ]
+        );
+        assert_eq!(
+            select(&["v7_workload_bench"]).unwrap(),
+            vec![("rvisor-infra-volume", "v7_workload_bench")]
+        );
+        assert_eq!(
+            select(&[
+                "v7_workload_bench",
+                "storage_runsc_bench",
+                "v7_workload_bench",
+            ])
+            .unwrap(),
+            vec![
+                ("rvisor-infra-volume", "v7_workload_bench"),
+                ("rvisor-image", "storage_runsc_bench"),
+            ]
+        );
+
+        let err = select(&["--no-such-bench"]).unwrap_err();
+        assert!(err.contains("--no-such-bench"), "unexpected error: {err}");
+        for (_, name) in STORAGE_BENCHES {
+            assert!(
+                err.contains(name),
+                "expected error to list `{name}`, got: {err}"
+            );
+        }
     }
 }
