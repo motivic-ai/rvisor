@@ -10,12 +10,16 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls_pki_types::ServerName;
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 
 use crate::error::PagerError;
@@ -36,6 +40,15 @@ const VOLUME_FRAME_HEADER_LEN: usize = 20;
 const MSG_HELLO: u16 = 1;
 const MSG_REQUEST: u16 = 3;
 const MSG_RESPONSE: u16 = 4;
+
+/// `VolumeError::NotLeader` wire error code (from `rvisor-infra-volume`).
+const WIRE_CODE_NOT_LEADER: u16 = 27;
+
+/// Maximum full passes across configured volume cluster endpoints during Raft failover / election.
+const MAX_FAILOVER_ROUNDS: usize = 4;
+
+/// Base backoff between full cluster retry rounds when all endpoints report `NotLeader`.
+const FAILOVER_ROUND_BACKOFF_MS: u64 = 25;
 
 /// `VolumeRequest` wire discriminants (from `rvisor-infra-volume::proto`).
 const REQ_OPEN_SESSION: u16 = 3;
@@ -159,20 +172,69 @@ impl VolumeRelayEndpoint {
     }
 }
 
+#[derive(Clone)]
+struct RelayTlsConfig {
+    server_name: ServerName<'static>,
+    client_config: Arc<ClientConfig>,
+}
+
+impl fmt::Debug for RelayTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayTlsConfig")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
+}
+
 enum RelayStream {
     Tcp(TcpStream),
+    TcpTls(Box<StreamOwned<ClientConnection, TcpStream>>),
     Unix(UnixStream),
 }
 
+fn complete_client_handshake(
+    conn: &mut ClientConnection,
+    stream: &mut TcpStream,
+) -> io::Result<()> {
+    while conn.is_handshaking() {
+        match conn.complete_io(stream) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl RelayStream {
-    fn connect(endpoint: &VolumeRelayEndpoint, timeout: Duration) -> io::Result<Self> {
+    fn connect(
+        endpoint: &VolumeRelayEndpoint,
+        timeout: Duration,
+        tls: Option<&RelayTlsConfig>,
+    ) -> io::Result<Self> {
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "volume relay connect deadline exceeded",
+            ));
+        }
         match endpoint {
             VolumeRelayEndpoint::Tcp(addr) => {
+                let deadline = Instant::now() + timeout;
                 let mut last_err = None;
                 let mut addrs = addr.to_socket_addrs()?;
-                let stream = loop {
+                let mut stream = loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(last_err.unwrap_or_else(|| {
+                            io::Error::new(
+                                ErrorKind::TimedOut,
+                                format!("timed out connecting to volume endpoint {addr:?}"),
+                            )
+                        }));
+                    }
                     match addrs.next() {
-                        Some(sa) => match TcpStream::connect_timeout(&sa, timeout) {
+                        Some(sa) => match TcpStream::connect_timeout(&sa, remaining) {
                             Ok(s) => break s,
                             Err(e) => last_err = Some(e),
                         },
@@ -187,15 +249,57 @@ impl RelayStream {
                     }
                 };
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
-                Ok(Self::Tcp(stream))
+                let io_rem = deadline.saturating_duration_since(Instant::now());
+                if io_rem.is_zero() {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!("timed out before TLS handshake with volume endpoint {addr:?}"),
+                    ));
+                }
+                let _ = stream.set_read_timeout(Some(io_rem));
+                let _ = stream.set_write_timeout(Some(io_rem));
+                match tls {
+                    Some(tls_cfg) => {
+                        let mut conn = ClientConnection::new(
+                            Arc::clone(&tls_cfg.client_config),
+                            tls_cfg.server_name.clone(),
+                        )
+                        .map_err(io::Error::other)?;
+                        complete_client_handshake(&mut conn, &mut stream)?;
+                        Ok(Self::TcpTls(Box::new(StreamOwned::new(conn, stream))))
+                    }
+                    None => Ok(Self::Tcp(stream)),
+                }
             }
             VolumeRelayEndpoint::Unix(path) => {
+                if tls.is_some() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "TLS is only supported for TCP volume endpoints, not Unix domain sockets",
+                    ));
+                }
                 let s = UnixStream::connect(path)?;
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
                 Ok(Self::Unix(s))
+            }
+        }
+    }
+
+    fn set_timeouts(&self, timeout: Duration) {
+        let dur = Some(timeout);
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.set_read_timeout(dur);
+                let _ = s.set_write_timeout(dur);
+            }
+            Self::TcpTls(s) => {
+                let _ = s.get_ref().set_read_timeout(dur);
+                let _ = s.get_ref().set_write_timeout(dur);
+            }
+            Self::Unix(s) => {
+                let _ = s.set_read_timeout(dur);
+                let _ = s.set_write_timeout(dur);
             }
         }
     }
@@ -205,6 +309,7 @@ impl Read for RelayStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            Self::TcpTls(s) => s.read(buf),
             Self::Unix(s) => s.read(buf),
         }
     }
@@ -214,6 +319,7 @@ impl Write for RelayStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
+            Self::TcpTls(s) => s.write(buf),
             Self::Unix(s) => s.write(buf),
         }
     }
@@ -221,6 +327,7 @@ impl Write for RelayStream {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            Self::TcpTls(s) => s.flush(),
             Self::Unix(s) => s.flush(),
         }
     }
@@ -299,7 +406,8 @@ impl From<RoundTripError> for PagerError {
 }
 
 /// [`VolumeRelayBackend`] that authorizes and forwards `RVVM`-framed volume RPC payloads directly
-/// to a running `rvisor-infra-volume` server over TCP or Unix domain sockets.
+/// to a single `rvisor-infra-volume` server or a multi-node Raft cluster over TCP, TLS 1.3 mTLS,
+/// or Unix domain sockets.
 ///
 /// Enforces tenant/job/volume/epoch isolation on every outbound frame:
 /// - Rejects admin-only `VolumeRequest` discriminants (`CreateVolume`, `GetVolumeInfo`,
@@ -308,20 +416,26 @@ impl From<RoundTripError> for PagerError {
 ///   `PollRecalls`, and `AnnouncePause`.
 /// - Binds every `SessionOpened.session_id` to `(job_id, volume_id)` and rejects session-scoped
 ///   RPCs targeting any unowned `session_id` or mismatched `seq`.
-/// - Pools idle connections without holding locks across network I/O and bounds reply sizes to
-///   [`MAX_VOLUME_RELAY_PAYLOAD`].
+/// - Pools idle connections per endpoint without holding locks across network I/O, bounds reply
+///   sizes to [`MAX_VOLUME_RELAY_PAYLOAD`], and when configured with multiple Raft endpoints,
+///   follows configured `NotLeader` leader hints (ignoring unconfigured/untrusted addresses) and
+///   fails over across cluster endpoints within the overall RPC timeout.
 pub struct SocketVolumeRelayBackend {
-    endpoint: VolumeRelayEndpoint,
+    endpoints: Vec<VolumeRelayEndpoint>,
+    active_idx: AtomicUsize,
     timeout: Duration,
-    pool: Mutex<Vec<RelayStream>>,
+    tls: Option<RelayTlsConfig>,
+    pools: Vec<Mutex<Vec<RelayStream>>>,
     sessions: RwLock<SessionOwnership>,
 }
 
 impl fmt::Debug for SocketVolumeRelayBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SocketVolumeRelayBackend")
-            .field("endpoint", &self.endpoint)
+            .field("endpoints", &self.endpoints)
+            .field("active_idx", &self.active_idx.load(Ordering::Relaxed))
             .field("timeout", &self.timeout)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -332,30 +446,144 @@ impl SocketVolumeRelayBackend {
         Self::with_timeout(endpoint, RELAY_IO_TIMEOUT)
     }
 
-    /// Parse `spec` via [`VolumeRelayEndpoint::parse`] and construct a [`SocketVolumeRelayBackend`].
+    /// Construct a relay backend targeting one or more Raft volume-service endpoints with the
+    /// default 10-second timeout.
+    pub fn new_cluster(endpoints: Vec<VolumeRelayEndpoint>) -> Result<Self, PagerError> {
+        Self::with_cluster_timeout(endpoints, RELAY_IO_TIMEOUT)
+    }
+
+    /// Parse `spec` (either a single endpoint or a comma-separated list of Raft cluster endpoints)
+    /// via [`VolumeRelayEndpoint::parse`] and construct a [`SocketVolumeRelayBackend`].
     pub fn parse(spec: &str) -> Result<Self, PagerError> {
-        Ok(Self::new(VolumeRelayEndpoint::parse(spec)?))
+        Self::parse_list(&[spec.to_owned()])
+    }
+
+    /// Parse one or more `--volume-addr` values (each of which may itself be comma-separated)
+    /// into a multi-endpoint [`SocketVolumeRelayBackend`].
+    pub fn parse_list(specs: &[String]) -> Result<Self, PagerError> {
+        let mut endpoints = Vec::new();
+        for raw in specs {
+            if raw.trim().is_empty() {
+                return Err(PagerError::InvalidConfig(
+                    "--volume-addr endpoint cannot be empty".into(),
+                ));
+            }
+            for part in raw.split(',') {
+                let ep = VolumeRelayEndpoint::parse(part)?;
+                if !endpoints.contains(&ep) {
+                    endpoints.push(ep);
+                }
+            }
+        }
+        Self::new_cluster(endpoints)
     }
 
     /// Construct a relay backend with an explicit socket read/write/connect timeout.
     pub fn with_timeout(endpoint: VolumeRelayEndpoint, timeout: Duration) -> Self {
         Self {
-            endpoint,
+            endpoints: vec![endpoint],
+            active_idx: AtomicUsize::new(0),
             timeout,
-            pool: Mutex::new(Vec::new()),
+            tls: None,
+            pools: vec![Mutex::new(Vec::new())],
             sessions: RwLock::new(SessionOwnership::default()),
         }
     }
 
-    fn pop_pooled(&self) -> Option<RelayStream> {
-        self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    /// Construct a multi-endpoint relay backend with an explicit overall RPC timeout.
+    pub fn with_cluster_timeout(
+        endpoints: Vec<VolumeRelayEndpoint>,
+        timeout: Duration,
+    ) -> Result<Self, PagerError> {
+        if endpoints.is_empty() {
+            return Err(PagerError::InvalidConfig(
+                "SocketVolumeRelayBackend requires at least one volume endpoint".into(),
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(PagerError::InvalidConfig(
+                "SocketVolumeRelayBackend timeout must be non-zero".into(),
+            ));
+        }
+        let pools = (0..endpoints.len())
+            .map(|_| Mutex::new(Vec::new()))
+            .collect();
+        Ok(Self {
+            endpoints,
+            active_idx: AtomicUsize::new(0),
+            timeout,
+            tls: None,
+            pools,
+            sessions: RwLock::new(SessionOwnership::default()),
+        })
     }
 
-    fn return_pooled(&self, stream: RelayStream) {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+    /// Enable TLS 1.3 mTLS on all outbound TCP volume relay connections.
+    ///
+    /// Fails closed if any configured endpoint is a Unix domain socket.
+    pub fn with_tls_config(
+        mut self,
+        server_name: ServerName<'static>,
+        client_config: Arc<ClientConfig>,
+    ) -> Result<Self, PagerError> {
+        if self
+            .endpoints
+            .iter()
+            .any(|ep| matches!(ep, VolumeRelayEndpoint::Unix(_)))
+        {
+            return Err(PagerError::InvalidConfig(
+                "TLS is only supported for TCP --volume-addr endpoints, not Unix domain sockets"
+                    .into(),
+            ));
+        }
+        self.tls = Some(RelayTlsConfig {
+            server_name,
+            client_config,
+        });
+        Ok(self)
+    }
+
+    /// Return the configured volume-service endpoints.
+    pub fn endpoints(&self) -> &[VolumeRelayEndpoint] {
+        &self.endpoints
+    }
+
+    /// Return whether outbound TLS 1.3 mTLS is enabled on this relay backend.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    fn pop_pooled(&self, idx: usize) -> Option<RelayStream> {
+        self.pools[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+    }
+
+    fn return_pooled(&self, idx: usize, stream: RelayStream) {
+        let mut guard = self.pools[idx].lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < MAX_POOLED_CONNS {
             guard.push(stream);
         }
+    }
+
+    /// Match a `NotLeader` `leader_hint` string strictly against configured endpoints (never
+    /// dialing an unconfigured or untrusted address advertised over the wire).
+    fn resolve_configured_hint_idx(&self, hint: &str) -> Option<usize> {
+        if let Some(pos) = self
+            .endpoints
+            .iter()
+            .position(|ep| matches!(ep, VolumeRelayEndpoint::Tcp(s) if s == hint))
+        {
+            return Some(pos);
+        }
+        let hint_sa = hint.parse::<SocketAddr>().ok()?;
+        self.endpoints.iter().position(|ep| {
+            matches!(
+                ep,
+                VolumeRelayEndpoint::Tcp(s) if s.parse::<SocketAddr>().ok() == Some(hint_sa)
+            )
+        })
     }
 
     fn authorize_outbound_frame(
@@ -586,6 +814,115 @@ fn classify_read_err(err: io::Error) -> RoundTripError {
     }
 }
 
+/// If `reply` is an `RVVM` `Response::Err(WireVolumeError { code: 27, message })` (`NotLeader`),
+/// return `Some(optional_leader_hint)`; otherwise return `None`.
+fn parse_not_leader_reply(reply: &[u8]) -> Option<Option<String>> {
+    if reply.len() < VOLUME_FRAME_HEADER_LEN + 7 {
+        return None;
+    }
+    let msg_type = u16::from_le_bytes([reply[6], reply[7]]);
+    if msg_type != MSG_RESPONSE {
+        return None;
+    }
+    let body = &reply[VOLUME_FRAME_HEADER_LEN..];
+    // Response::Err tag = 1, code: u16, msg_len: u32, msg: [u8; msg_len]
+    if body[0] != 1 {
+        return None;
+    }
+    let code = u16::from_le_bytes([body[1], body[2]]);
+    if code != WIRE_CODE_NOT_LEADER {
+        return None;
+    }
+    let msg_len = u32::from_le_bytes(body[3..7].try_into().expect("4 bytes")) as usize;
+    if 7usize.checked_add(msg_len) != Some(body.len()) {
+        return Some(None);
+    }
+    let Ok(msg) = std::str::from_utf8(&body[7..]) else {
+        return Some(None);
+    };
+    let hint = msg
+        .split_once("(leader hint: ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned);
+    Some(hint)
+}
+
+enum EndpointAttempt {
+    Reply(Vec<u8>),
+    /// Connect failed before any bytes were transmitted — safe to try another endpoint for all frames.
+    ConnectIo(io::Error),
+    /// Socket I/O error during write/read on a fresh connection — retryable on another endpoint only
+    /// when `inspected.is_idempotent_retryable()`.
+    RoundTripIo(io::Error),
+    /// Non-retryable timeout or protocol error.
+    Fatal(PagerError),
+}
+
+impl SocketVolumeRelayBackend {
+    fn try_endpoint(
+        &self,
+        idx: usize,
+        inspected: InspectedFrame,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> EndpointAttempt {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return EndpointAttempt::Fatal(PagerError::Io(io::Error::new(
+                ErrorKind::TimedOut,
+                "volume relay RPC timed out",
+            )));
+        }
+
+        // Try a pooled connection first (never holding the pool lock across network I/O).
+        if let Some(mut pooled) = self.pop_pooled(idx) {
+            pooled.set_timeouts(remaining);
+            match Self::round_trip_on(&mut pooled, payload) {
+                Ok(reply) => {
+                    self.return_pooled(idx, pooled);
+                    return EndpointAttempt::Reply(reply);
+                }
+                Err(RoundTripError::WriteIo(_)) => {
+                    // Dead idle pooled socket failed before reply; reconnect and retry once.
+                }
+                Err(RoundTripError::ReadIo(_)) if inspected.is_idempotent_retryable() => {
+                    // Idempotent request lost its pooled socket; reconnect and retry once.
+                }
+                Err(other) => {
+                    // Do not return broken/timed-out/desynced stream to pool; do not blindly retry.
+                    return EndpointAttempt::Fatal(other.into());
+                }
+            }
+        }
+
+        let rem_connect = deadline.saturating_duration_since(Instant::now());
+        let mut fresh =
+            match RelayStream::connect(&self.endpoints[idx], rem_connect, self.tls.as_ref()) {
+                Ok(s) => s,
+                Err(e) => return EndpointAttempt::ConnectIo(e),
+            };
+        let rem_io = deadline.saturating_duration_since(Instant::now());
+        if rem_io.is_zero() {
+            return EndpointAttempt::Fatal(PagerError::Io(io::Error::new(
+                ErrorKind::TimedOut,
+                "volume relay RPC timed out after connect",
+            )));
+        }
+        fresh.set_timeouts(rem_io);
+        match Self::round_trip_on(&mut fresh, payload) {
+            Ok(reply) => {
+                self.return_pooled(idx, fresh);
+                EndpointAttempt::Reply(reply)
+            }
+            Err(RoundTripError::WriteIo(e) | RoundTripError::ReadIo(e)) => {
+                EndpointAttempt::RoundTripIo(e)
+            }
+            Err(other) => EndpointAttempt::Fatal(other.into()),
+        }
+    }
+}
+
 impl VolumeRelayBackend for SocketVolumeRelayBackend {
     fn forward(
         &self,
@@ -597,37 +934,101 @@ impl VolumeRelayBackend for SocketVolumeRelayBackend {
         payload: &[u8],
     ) -> Result<Vec<u8>, PagerError> {
         let inspected = self.authorize_outbound_frame(job_id, epoch, volume_id, seq, payload)?;
+        let deadline = Instant::now() + self.timeout;
+        let n = self.endpoints.len();
 
-        // Try a pooled connection first (never holding the pool lock across network I/O).
-        if let Some(mut pooled) = self.pop_pooled() {
-            match Self::round_trip_on(&mut pooled, payload) {
-                Ok(reply) => {
-                    self.return_pooled(pooled);
+        if n == 1 {
+            return match self.try_endpoint(0, inspected, payload, deadline) {
+                EndpointAttempt::Reply(reply) => {
                     if inspected == InspectedFrame::OpenSession {
                         self.record_session_opened_if_applicable(job_id, volume_id, &reply);
                     }
-                    return Ok(reply);
+                    Ok(reply)
                 }
-                Err(RoundTripError::WriteIo(_)) => {
-                    // Dead idle pooled socket failed before reply; reconnect and retry once.
+                EndpointAttempt::ConnectIo(e) | EndpointAttempt::RoundTripIo(e) => {
+                    Err(PagerError::Io(e))
                 }
-                Err(RoundTripError::ReadIo(_)) if inspected.is_idempotent_retryable() => {
-                    // Idempotent request lost its pooled socket; reconnect and retry once.
+                EndpointAttempt::Fatal(err) => Err(err),
+            };
+        }
+
+        let mut last_not_leader: Option<Vec<u8>> = None;
+        let mut last_io_err: Option<io::Error> = None;
+
+        for round in 0..MAX_FAILOVER_ROUNDS {
+            let start_idx = self.active_idx.load(Ordering::Relaxed) % n;
+            let mut tried = vec![false; n];
+            let mut next_idx: Option<usize> = Some(start_idx);
+            let mut saw_not_leader_this_round = false;
+
+            while let Some(idx) = next_idx {
+                tried[idx] = true;
+                let mut hinted_idx: Option<usize> = None;
+
+                match self.try_endpoint(idx, inspected, payload, deadline) {
+                    EndpointAttempt::Reply(reply) => {
+                        if let Some(hint) = parse_not_leader_reply(&reply) {
+                            saw_not_leader_this_round = true;
+                            last_not_leader = Some(reply);
+                            if let Some(hint_str) = hint
+                                && let Some(target) = self.resolve_configured_hint_idx(&hint_str)
+                                && !tried[target]
+                            {
+                                hinted_idx = Some(target);
+                            }
+                        } else {
+                            self.active_idx.store(idx, Ordering::Relaxed);
+                            if inspected == InspectedFrame::OpenSession {
+                                self.record_session_opened_if_applicable(job_id, volume_id, &reply);
+                            }
+                            return Ok(reply);
+                        }
+                    }
+                    EndpointAttempt::ConnectIo(e) => {
+                        last_io_err = Some(e);
+                    }
+                    EndpointAttempt::RoundTripIo(e) => {
+                        if inspected.is_idempotent_retryable() {
+                            last_io_err = Some(e);
+                        } else {
+                            return Err(PagerError::Io(e));
+                        }
+                    }
+                    EndpointAttempt::Fatal(err) => return Err(err),
                 }
-                Err(other) => {
-                    // Do not return broken/timed-out/desynced stream to pool; do not blindly retry.
-                    return Err(other.into());
+
+                next_idx = hinted_idx.or_else(|| {
+                    (1..=n)
+                        .map(|off| (idx + off) % n)
+                        .find(|&cand| !tried[cand])
+                });
+            }
+
+            if !saw_not_leader_this_round {
+                break;
+            }
+            if round + 1 < MAX_FAILOVER_ROUNDS {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
                 }
+                let backoff = Duration::from_millis(
+                    FAILOVER_ROUND_BACKOFF_MS.saturating_mul((round + 1) as u64),
+                )
+                .min(remaining);
+                thread::sleep(backoff);
             }
         }
 
-        let mut fresh = RelayStream::connect(&self.endpoint, self.timeout)?;
-        let reply = Self::round_trip_on(&mut fresh, payload).map_err(PagerError::from)?;
-        self.return_pooled(fresh);
-        if inspected == InspectedFrame::OpenSession {
-            self.record_session_opened_if_applicable(job_id, volume_id, &reply);
+        if let Some(reply) = last_not_leader {
+            return Ok(reply);
         }
-        Ok(reply)
+        Err(PagerError::Io(last_io_err.unwrap_or_else(|| {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                "volume relay failover exhausted all endpoints",
+            )
+        })))
     }
 
     fn revoke_sandbox(&self, job_id: JobId) {

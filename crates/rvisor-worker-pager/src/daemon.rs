@@ -30,6 +30,10 @@ use crate::error::{ErrorCode, PagerError};
 use crate::external::{
     ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, SandboxRegistration,
 };
+use crate::mtls::{
+    DEFAULT_VOLUME_TLS_SERVER_NAME, build_volume_relay_client_tls, load_svid_from_pem_files,
+    parse_server_name,
+};
 use crate::peer::PeerRegistry;
 use crate::proto::{
     PAGER_PROTO_VERSION, PagerRequest, PagerResponse, decode_request, encode_response,
@@ -1025,7 +1029,14 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut admin_socket_path: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
-    let mut volume_addr: Option<String> = None;
+    let mut volume_addrs: Vec<String> = Vec::new();
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_trust_bundle: Option<PathBuf> = None;
+    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_region: Option<String> = None;
+    let mut tls_volume_cluster: Option<String> = None;
+    let mut tls_volume_server_name: Option<String> = None;
     let mut s3_endpoint: Option<String> = None;
     let mut s3_bucket: Option<String> = None;
     let mut s3_region: String = "us-east-1".into();
@@ -1051,7 +1062,9 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                     "rvisor-worker-pager ({BINARY_VERSION_TAG})\n\n\
                      USAGE:\n  \
                      rvisor-worker-pager --cache-dir <PATH> [--socket <PATH>] [--admin-socket <PATH>] [--addr-file <PATH>]\n                      \
-                     [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT|unix:///PATH>]\n                      \
+                     [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT[,...]|unix:///PATH>]...\n                      \
+                     [--tls-cert <PEM> --tls-key <PEM> --tls-trust-bundle <PEM> --tls-trust-domain <DOM> --tls-region <REG>\n                       \
+                     [--tls-volume-cluster <CLUSTER>] [--tls-volume-server-name <SNI>]]\n                      \
                      [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
                      [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-tenant-bytes <N>] [--sparse-accounting]\n                      \
                      [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
@@ -1089,7 +1102,29 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 store_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--volume-addr" => {
-                volume_addr = Some(next_arg(args, &mut i, "--volume-addr")?);
+                volume_addrs.push(next_arg(args, &mut i, "--volume-addr")?);
+            }
+            "--tls-cert" => {
+                tls_cert = Some(PathBuf::from(next_arg(args, &mut i, "--tls-cert")?));
+            }
+            "--tls-key" => {
+                tls_key = Some(PathBuf::from(next_arg(args, &mut i, "--tls-key")?));
+            }
+            "--tls-trust-bundle" => {
+                tls_trust_bundle =
+                    Some(PathBuf::from(next_arg(args, &mut i, "--tls-trust-bundle")?));
+            }
+            "--tls-trust-domain" => {
+                tls_trust_domain = Some(next_arg(args, &mut i, "--tls-trust-domain")?);
+            }
+            "--tls-region" => {
+                tls_region = Some(next_arg(args, &mut i, "--tls-region")?);
+            }
+            "--tls-volume-cluster" => {
+                tls_volume_cluster = Some(next_arg(args, &mut i, "--tls-volume-cluster")?);
+            }
+            "--tls-volume-server-name" => {
+                tls_volume_server_name = Some(next_arg(args, &mut i, "--tls-volume-server-name")?);
             }
             "--s3-endpoint" => {
                 s3_endpoint = Some(next_arg(args, &mut i, "--s3-endpoint")?);
@@ -1195,9 +1230,66 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             addr_path.display()
         )));
     }
-    let volume_backend = match volume_addr {
-        Some(vol_spec) => Some(Arc::new(SocketVolumeRelayBackend::parse(&vol_spec)?)),
-        None => None,
+    let any_tls_flag = tls_cert.is_some()
+        || tls_key.is_some()
+        || tls_trust_bundle.is_some()
+        || tls_trust_domain.is_some()
+        || tls_region.is_some()
+        || tls_volume_cluster.is_some()
+        || tls_volume_server_name.is_some();
+    let volume_tls = if any_tls_flag {
+        let cert_path = tls_cert.ok_or_else(|| {
+            PagerError::InvalidConfig(
+                "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
+            )
+        })?;
+        let key_path = tls_key.ok_or_else(|| {
+            PagerError::InvalidConfig(
+                "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
+            )
+        })?;
+        let trust_bundle_path = tls_trust_bundle.ok_or_else(|| {
+            PagerError::InvalidConfig(
+                "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
+            )
+        })?;
+        let trust_domain = tls_trust_domain.ok_or_else(|| {
+            PagerError::InvalidConfig(
+                "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
+            )
+        })?;
+        let region = tls_region.ok_or_else(|| {
+            PagerError::InvalidConfig(
+                "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
+            )
+        })?;
+        let sni = parse_server_name(
+            tls_volume_server_name
+                .as_deref()
+                .unwrap_or(DEFAULT_VOLUME_TLS_SERVER_NAME),
+        )?;
+        let material =
+            load_svid_from_pem_files(&cert_path, &key_path, &trust_bundle_path, &trust_domain)?;
+        let client_cfg = build_volume_relay_client_tls(
+            material.resolver,
+            material.trust_bundle,
+            trust_domain,
+            region,
+            tls_volume_cluster,
+        )?;
+        Some((sni, client_cfg))
+    } else {
+        None
+    };
+
+    let volume_backend = if volume_addrs.is_empty() {
+        None
+    } else {
+        let mut backend = SocketVolumeRelayBackend::parse_list(&volume_addrs)?;
+        if let Some((sni, client_cfg)) = volume_tls {
+            backend = backend.with_tls_config(sni, client_cfg)?;
+        }
+        Some(Arc::new(backend))
     };
 
     let store: Arc<dyn PagerBlobStore> = match (store_dir, s3_endpoint, s3_bucket) {
