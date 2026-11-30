@@ -22,6 +22,8 @@ const PR_SET_NAME: i32 = 15;
 const PR_GET_NAME: i32 = 16;
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
+const PR_SET_NO_NEW_PRIVS: i32 = 38;
+const PR_GET_NO_NEW_PRIVS: i32 = 39;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let arg2 = args.args[1];
@@ -46,6 +48,20 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         PR_GET_CHILD_SUBREAPER => {
             let on = ctx.tasks.is_child_subreaper(ctx.thread_group).unwrap_or(false);
             ctx.write_i32(arg2, i32::from(on)).map(|()| 0)
+        }
+        PR_SET_NO_NEW_PRIVS => {
+            if arg2 != 1 || args.args[2] != 0 || args.args[3] != 0 || args.args[4] != 0 {
+                Err(Errno::EINVAL)
+            } else {
+                ctx.tasks.set_no_new_privs(task).map(|()| 0)
+            }
+        }
+        PR_GET_NO_NEW_PRIVS => {
+            if arg2 != 0 || args.args[2] != 0 || args.args[3] != 0 || args.args[4] != 0 {
+                Err(Errno::EINVAL)
+            } else {
+                Ok(u64::from(ctx.tasks.no_new_privs(task)))
+            }
         }
         _ => Err(Errno::EINVAL),
     };
