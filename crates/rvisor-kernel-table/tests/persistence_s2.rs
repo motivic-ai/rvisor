@@ -3886,6 +3886,7 @@ fn s2_audit_6_lazy_header_chunk_free_state_reconstruction_and_corruption_rejecti
 
 #[test]
 fn s2_audit_7_and_8_oom_bomb_initial_gen_dup_schema_placement_and_pre_transform_checks() {
+    let _host = router_host();
     let domain = QuiescenceDomain::new();
     let mut thread = domain.register();
 
