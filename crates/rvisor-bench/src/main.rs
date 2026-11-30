@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
+use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
     CreateBenchConfig, DrainConfig, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier,
     NullWorkerConfig, RuntimeBenchConfig, run_create_scoreboard, run_drain_scoreboard, run_loadgen,
@@ -19,6 +20,7 @@ fn print_usage() {
          \x20 join [options]            Run the worker join scoreboard (--live, --ssh, --json, --save, --compare)\n\
          \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --jobs, --notice-ms, --json, --save, --compare)\n\
          \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
+         \x20 workloads [options]       Run real-workload rows (busybox, glibc, bash prompt) in the same 3 columns\n\
          \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
          \x20 loadgen [options]         Run the control-plane load generator (package N5)"
@@ -71,6 +73,22 @@ fn print_runtime_usage() {
     );
 }
 
+fn print_workloads_usage() {
+    eprintln!(
+        "Usage: rvisor-bench workloads [options]\n\n\
+         Options:\n\
+         \x20 --iters <n>               Measured runs per cell, one sandbox each, after one warm-up (default: 10)\n\
+         \x20 --busybox <path>          Static busybox (default: target/fixtures/<arch>-linux-musl/busybox)\n\
+         \x20 --ubuntu-rootfs <dir>     Ubuntu root (default: target/fixtures/<arch>-linux-gnu/ubuntu-rootfs)\n\
+         \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
+         \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
+         \x20 --skip-runsc              Skip runsc column\n\
+         \x20 --warden-bin <path>       Path to rvisor-warden binary (--rootfs <dir> --run <path>)\n\
+         \x20 --json                    Emit compact JSON report\n\
+         \x20 --save <path>             Save JSON report to path"
+    );
+}
+
 fn print_create_usage() {
     eprintln!(
         "Usage: rvisor-bench create [options]\n\n\
@@ -83,6 +101,8 @@ fn print_create_usage() {
          \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc              Skip runsc column\n\
+         \x20 --restores <n>            runsc checkpoint+restore cycles per trial beside the clone/resume rows (default: 100, the same n as --creates)\n\
+         \x20 --skip-snapshot           Skip the clone, stop, resume and runsc checkpoint/restore rows\n\
          \x20 --bin-dir <dir>           Directory with scheduler/api/worker/warden binaries (default: own dir)"
     );
 }
@@ -320,6 +340,10 @@ fn cmd_create(args: &[String]) {
                 cfg.runsc_platform = next_arg(args, &mut i, "--runsc-platform").to_owned();
             }
             "--skip-runsc" => cfg.skip_runsc = true,
+            "--restores" => {
+                cfg.restores = parse_usize(next_arg(args, &mut i, "--restores"), "--restores");
+            }
+            "--skip-snapshot" => cfg.skip_snapshot = true,
             "--bin-dir" => cfg.bin_dir = Some(PathBuf::from(next_arg(args, &mut i, "--bin-dir"))),
             other => {
                 eprintln!("error: unknown `create` option: {other}");
@@ -432,6 +456,62 @@ fn cmd_runtime(args: &[String]) {
                 process::exit(1);
             }
         }
+    }
+}
+
+fn cmd_workloads(args: &[String]) {
+    let mut cfg = WorkloadBenchConfig::default();
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_workloads_usage();
+                return;
+            }
+            "--iters" => cfg.iters = parse_usize(next_arg(args, &mut i, "--iters"), "--iters"),
+            "--busybox" => cfg.busybox = PathBuf::from(next_arg(args, &mut i, "--busybox")),
+            "--ubuntu-rootfs" => {
+                cfg.ubuntu_rootfs = Some(PathBuf::from(next_arg(args, &mut i, "--ubuntu-rootfs")));
+            }
+            "--runsc-bin" => {
+                cfg.runsc_bin = Some(PathBuf::from(next_arg(args, &mut i, "--runsc-bin")));
+            }
+            "--runsc-platform" => {
+                cfg.runsc_platform = next_arg(args, &mut i, "--runsc-platform").to_owned();
+            }
+            "--skip-runsc" => cfg.skip_runsc = true,
+            "--warden-bin" => {
+                cfg.warden_bin = Some(PathBuf::from(next_arg(args, &mut i, "--warden-bin")));
+            }
+            "--json" => json = true,
+            "--save" => save = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
+            other => {
+                eprintln!("error: unknown `workloads` option: {other}");
+                print_workloads_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let report = match run_workloads(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench workloads error: {e}");
+            process::exit(1);
+        }
+    };
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving workloads report: {e}");
+        process::exit(1);
+    }
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_table());
     }
 }
 
@@ -608,6 +688,7 @@ fn main() {
                 "drain        Spot worker drain scoreboard (completeness first, speed second)"
             );
             println!("runtime      Three-column runtime scoreboard (native | runsc | rvisor)");
+            println!("workloads    Real-workload rows in the same three columns (issue 353)");
             println!(
                 "create       End-to-end create latency through the control plane, with stages"
             );
@@ -617,6 +698,7 @@ fn main() {
         "join" => cmd_join(&args),
         "drain" => cmd_drain(&args),
         "runtime" => cmd_runtime(&args),
+        "workloads" => cmd_workloads(&args),
         "create" => cmd_create(&args),
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),

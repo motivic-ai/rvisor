@@ -727,6 +727,7 @@ static int run_main(int argc, char **argv) {
         for (uint64_t i = 0; i < pages; i++) {
             buf[i * 4096ULL] = (uint8_t)(((i ^ 0x5AU) & 0xffU) | 1U);
         }
+        uint64_t naps = (argc >= 4) ? parse_u64(argv[3], 200ULL) : 200ULL;
         p = append_str(p, "ready pages=");
         p = append_u64(p, pages);
         *p++ = '\n';
@@ -734,7 +735,7 @@ static int run_main(int argc, char **argv) {
         struct timespec_k req;
         req.tv_sec = 0;
         req.tv_nsec = 50000000L;
-        for (int i = 0; i < 200; i++) {
+        for (uint64_t i = 0; i < naps; i++) {
             int64_t sr = raw_syscall2(SYS_NANOSLEEP, (int64_t)&req, 0);
             if (sr < 0) break;
         }
@@ -890,10 +891,11 @@ int main(int argc, char **argv) {
         for (long i = 0; i < pages; i++) {
             vbuf[(size_t)i * 4096ULL] = (char)(((i ^ 0x5A) & 0xff) | 1);
         }
+        long naps = (argc >= 4) ? strtol(argv[3], NULL, 10) : 200;
         printf("ready pages=%ld\n", pages);
         fflush(stdout);
         struct timespec req = {0, 50000000L};
-        for (int i = 0; i < 200; i++) {
+        for (long i = 0; i < naps; i++) {
             if (nanosleep(&req, NULL) < 0) break;
         }
         munmap(buf, len);
@@ -1574,7 +1576,10 @@ pub(crate) fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Duration), String> {
+pub(crate) fn run_cmd_capture(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<(String, Duration), String> {
     use std::io::Read;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2087,9 +2092,70 @@ fn measure_runsc_snapshot_restore(
         let reason = "requires static C probe (`snapshot` mode)";
         return (MetricCell::empty(reason), MetricCell::empty(reason));
     };
-
     let pages = cfg.pagefault_pages;
-    let pages_s = pages.to_string();
+    let samples = match runsc_checkpoint_restore_samples(
+        runsc_path,
+        platform,
+        bin_path,
+        pages,
+        200,
+        SNAPSHOT_BENCH_TRIALS,
+        tmp_dir,
+    ) {
+        Ok(s) => s,
+        Err(msg) => return (MetricCell::empty(msg.clone()), MetricCell::empty(msg)),
+    };
+    let mut snap_samples: Vec<f64> = samples.iter().map(|s| s.checkpoint_ms).collect();
+    let mut rest_samples: Vec<f64> = samples.iter().map(|s| s.restore_ms).collect();
+    let last_ckpt_bytes = samples.last().map_or(0, |s| s.checkpoint_bytes);
+
+    snap_samples.sort_by(|a, b| a.total_cmp(b));
+    rest_samples.sort_by(|a, b| a.total_cmp(b));
+    let snap_p50 = percentile(&snap_samples, 50.0);
+    let snap_min = snap_samples.first().copied().unwrap_or(0.0);
+    let snap_max = snap_samples.last().copied().unwrap_or(0.0);
+    let rest_p50 = percentile(&rest_samples, 50.0);
+    let rest_min = rest_samples.first().copied().unwrap_or(0.0);
+    let rest_max = rest_samples.last().copied().unwrap_or(0.0);
+    let ckpt_kib = last_ckpt_bytes / 1024;
+
+    (
+        MetricCell::measured(
+            snap_p50,
+            "ms",
+            Some(format!(
+                "min={snap_min:.2}, max={snap_max:.2}, pages={pages}, ckpt={ckpt_kib} KiB, unshare -Urm"
+            )),
+        ),
+        MetricCell::measured(
+            rest_p50,
+            "ms",
+            Some(format!(
+                "min={rest_min:.2}, max={rest_max:.2}, background=true, unshare -Urm"
+            )),
+        ),
+    )
+}
+
+/// One rootless `runsc checkpoint` + `runsc restore` of `probe snapshot <pages> <naps>`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunscCheckpointSample {
+    pub(crate) checkpoint_ms: f64,
+    pub(crate) restore_ms: f64,
+    pub(crate) checkpoint_bytes: u64,
+}
+
+/// Run `samples` checkpoint/restore cycles of the static probe under `runsc`, each in its own
+/// bundle and `--root`, inside `unshare -Urm` (see [`measure_runsc_snapshot_restore`]).
+pub(crate) fn runsc_checkpoint_restore_samples(
+    runsc_path: &Path,
+    platform: &str,
+    bin_path: &Path,
+    pages: usize,
+    naps: u64,
+    samples: usize,
+    tmp_dir: &Path,
+) -> Result<Vec<RunscCheckpointSample>, String> {
     let oci_config = format!(
         concat!(
             "{{\n",
@@ -2097,7 +2163,7 @@ fn measure_runsc_snapshot_restore(
             "  \"process\": {{\n",
             "    \"terminal\": false,\n",
             "    \"user\": {{ \"uid\": 0, \"gid\": 0 }},\n",
-            "    \"args\": [\"/probe\", \"snapshot\", \"{pages}\"],\n",
+            "    \"args\": [\"/probe\", \"snapshot\", \"{pages}\", \"{naps}\"],\n",
             "    \"env\": [\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"],\n",
             "    \"cwd\": \"/\",\n",
             "    \"capabilities\": {{ \"bounding\": [], \"effective\": [], \"inheritable\": [], \"permitted\": [] }},\n",
@@ -2121,7 +2187,8 @@ fn measure_runsc_snapshot_restore(
             "  }}\n",
             "}}\n"
         ),
-        pages = pages_s
+        pages = pages,
+        naps = naps
     );
 
     const SCRIPT: &str = r#"
@@ -2187,11 +2254,8 @@ REST_NS=$((T3 - T2))
 echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
 "#;
 
-    let mut snap_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
-    let mut rest_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
-    let mut last_ckpt_bytes = 0u64;
-
-    for trial in 0..SNAPSHOT_BENCH_TRIALS {
+    let mut out = Vec::with_capacity(samples);
+    for trial in 0..samples {
         let trial_dir = tmp_dir.join(format!("runsc-ckpt-t{trial}"));
         let bundle_dir = trial_dir.join("bundle");
         let rootfs_dir = bundle_dir.join("rootfs");
@@ -2212,8 +2276,7 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
             Ok(())
         })();
         if let Err(err) = setup_res {
-            let msg = format!("OCI bundle setup failed: {err}");
-            return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+            return Err(format!("OCI bundle setup failed: {err}"));
         }
 
         let mut cmd = Command::new("unshare");
@@ -2234,18 +2297,17 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
                 let ckpt_bytes = parse_kv_f64(&stdout, "ckpt_bytes=");
                 match (ckpt_ns, rest_ns) {
                     (Some(c), Some(r)) if c > 0.0 && r > 0.0 => {
-                        snap_samples.push(c / 1_000_000.0);
-                        rest_samples.push(r / 1_000_000.0);
-                        if let Some(b) = ckpt_bytes {
-                            last_ckpt_bytes = b as u64;
-                        }
+                        out.push(RunscCheckpointSample {
+                            checkpoint_ms: c / 1_000_000.0,
+                            restore_ms: r / 1_000_000.0,
+                            checkpoint_bytes: ckpt_bytes.map_or(0, |b| b as u64),
+                        });
                     }
                     _ => {
-                        let msg = format!(
+                        return Err(format!(
                             "unexpected runsc checkpoint/restore output: {}",
                             stdout.trim()
-                        );
-                        return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+                        ));
                     }
                 }
             }
@@ -2259,38 +2321,11 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
                     None => err,
                 };
                 let short = full_err.lines().next().unwrap_or(&full_err);
-                let msg = format!("unshare -Urm OCI checkpoint unavailable: {short}");
-                return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+                return Err(format!("unshare -Urm OCI checkpoint unavailable: {short}"));
             }
         }
     }
-
-    snap_samples.sort_by(|a, b| a.total_cmp(b));
-    rest_samples.sort_by(|a, b| a.total_cmp(b));
-    let snap_p50 = percentile(&snap_samples, 50.0);
-    let snap_min = snap_samples.first().copied().unwrap_or(0.0);
-    let snap_max = snap_samples.last().copied().unwrap_or(0.0);
-    let rest_p50 = percentile(&rest_samples, 50.0);
-    let rest_min = rest_samples.first().copied().unwrap_or(0.0);
-    let rest_max = rest_samples.last().copied().unwrap_or(0.0);
-    let ckpt_kib = last_ckpt_bytes / 1024;
-
-    (
-        MetricCell::measured(
-            snap_p50,
-            "ms",
-            Some(format!(
-                "min={snap_min:.2}, max={snap_max:.2}, pages={pages}, ckpt={ckpt_kib} KiB, unshare -Urm"
-            )),
-        ),
-        MetricCell::measured(
-            rest_p50,
-            "ms",
-            Some(format!(
-                "min={rest_min:.2}, max={rest_max:.2}, background=true, unshare -Urm"
-            )),
-        ),
-    )
+    Ok(out)
 }
 
 /// Measure live `rvisor-warden` snapshot and lazy restore via
