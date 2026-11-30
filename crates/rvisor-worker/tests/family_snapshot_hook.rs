@@ -529,6 +529,7 @@ fn make_in_process_worker_config(
         cgroup_root: None,
         spec_validator: None,
         snapshot_committed_hook: None,
+        net: None,
         job_lifecycle_hooks: Vec::new(),
     }
 }

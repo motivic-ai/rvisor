@@ -11,7 +11,8 @@ use rvisor_kernel_core::{
     Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, SpaceId, VcpuConfig,
 };
 use rvisor_kernel_platform::{
-    LinuxHost, PtracePlatform, SeccompTrapPlatform, guest_pac_keys_disabled, host_cpu_features,
+    LinuxHost, PtracePlatform, SeccompTrapPlatform, arm64_ami_cpu_caps_mask, arm64_host_info,
+    guest_pac_keys_disabled, host_cpu_features,
 };
 
 const HWCAP_FP: u64 = 1 << 0;
@@ -121,6 +122,41 @@ fn arm64_host_cpu_features_describe_this_host() {
             matches!(f.id_aa64pfr0 & 0xF, 1 | 2),
             "EL0 field of ID_AA64PFR0_EL1"
         );
+    }
+}
+
+/// `arm64_host_info()` agrees with the individual probes and reports sane geometry, a running
+/// generic timer, and an AMI caps mask (`rvisor_infra_ami::cpu_caps::ARM64_*`) with NEON set.
+#[test]
+fn arm64_host_info_reports_geometry_counter_and_ami_caps() {
+    let info = arm64_host_info();
+    println!("host info: {info:#x?}");
+    assert_eq!(info.features, host_cpu_features());
+    assert_eq!(info.guest_view, info.features.guest_view());
+    assert_eq!(info.pac_keys_disabled, guest_pac_keys_disabled());
+    assert!(info.cntfrq_hz > 0, "CNTFRQ_EL0 must be programmed");
+    assert!(
+        info.page_size_bytes.is_power_of_two() && info.page_size_bytes >= 4096,
+        "page size {}",
+        info.page_size_bytes
+    );
+    assert!(
+        info.ctr_dminline_bytes.is_power_of_two() && info.ctr_dminline_bytes >= 16,
+        "DminLine {}",
+        info.ctr_dminline_bytes
+    );
+    assert!(
+        info.ctr_iminline_bytes.is_power_of_two() && info.ctr_iminline_bytes >= 16,
+        "IminLine {}",
+        info.ctr_iminline_bytes
+    );
+    assert_ne!(info.ami_cpu_caps_mask & (1 << 32), 0, "ARM64_NEON");
+    assert_eq!(
+        info.ami_cpu_caps_mask,
+        arm64_ami_cpu_caps_mask(&info.features)
+    );
+    if let Some(b) = info.dczid_block_bytes {
+        assert!(b.is_power_of_two() && b >= 4, "DC ZVA block {b}");
     }
 }
 

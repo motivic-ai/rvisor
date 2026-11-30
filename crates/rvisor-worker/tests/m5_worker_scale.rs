@@ -1902,6 +1902,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             blob_dir: pool_blobs.clone(),
             socket_dir: pool_socks.clone(),
             inherit_stdout: false,
+            nic_socket: false,
         })
         .unwrap();
 
@@ -2868,6 +2869,7 @@ fn make_in_process_worker_config(
         inherit_warden_stdout: false,
         peer_key_file: None,
         cgroup_root: None,
+        net: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),

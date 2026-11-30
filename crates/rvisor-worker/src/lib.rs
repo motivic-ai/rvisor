@@ -24,6 +24,7 @@ pub mod family_hook;
 pub mod hooks;
 pub mod imds;
 pub mod journal;
+pub mod net;
 pub mod peer_auth;
 pub mod pool;
 pub mod probe;
@@ -57,6 +58,7 @@ pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
 };
+pub use net::NetConfig;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{

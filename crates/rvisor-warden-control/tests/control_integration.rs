@@ -974,3 +974,73 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
     let after_shorter = handle.lease_fence().expect("monotonic lease fence");
     assert_eq!(after_shorter.deadline(), extended_fence.deadline());
 }
+
+#[test]
+fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() {
+    let tmp = TempDir::new("rvisor-wc-console-resize");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    let mut conn = connect_client(&sock_path);
+
+    let send_v3_resize = |conn: &mut UnixStream, corr_id: u64, rows: u16, cols: u16| {
+        let frame = WardenControlMessage::ConsoleResize { rows, cols }
+            .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, corr_id)
+            .unwrap();
+        conn.write_all(&frame).unwrap();
+    };
+
+    // ConsoleResize while Idle is a silent no-op and keeps the connection open.
+    send_v3_resize(&mut conn, 1, 24, 80);
+    write_frame(&mut conn, 2, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (2, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+    assert_eq!(
+        server
+            .recv_command_timeout(Duration::from_millis(50))
+            .unwrap(),
+        None
+    );
+
+    // Start the sandbox, then send ConsoleResize while Starting.
+    write_frame(
+        &mut conn,
+        3,
+        &WardenControlMessage::StartColdBoot(sample_start(15_000)),
+    )
+    .unwrap();
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::StartColdBoot(_))
+    ));
+    send_v3_resize(&mut conn, 4, 40, 120);
+    assert_eq!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::ConsoleResize {
+            rows: 40,
+            cols: 120,
+        })
+    );
+
+    // Transition to Running and send another ConsoleResize.
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut conn), (3, WardenControlMessage::Ready));
+
+    send_v3_resize(&mut conn, 5, 55, 200);
+    assert_eq!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::ConsoleResize {
+            rows: 55,
+            cols: 200,
+        })
+    );
+
+    // Connection remains synchronized for subsequent requests.
+    write_frame(&mut conn, 6, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (6, WardenControlMessage::Status(WardenStatus::Running))
+    );
+}

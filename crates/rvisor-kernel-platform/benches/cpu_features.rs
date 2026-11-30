@@ -70,6 +70,21 @@ fn main() {
         .arg(&guest)
         .arg(&src));
 
+    let info = rvisor_kernel_platform::arm64_host_info();
+    let dczid = info
+        .dczid_block_bytes
+        .map_or_else(|| "prohibited".to_owned(), |b| b.to_string());
+    println!(
+        "host: cntfrq_hz={} page_size_bytes={} dczid_block_bytes={dczid} ctr_dminline_bytes={} \
+         ctr_iminline_bytes={} pac_keys_disabled={} ami_cpu_caps_mask={:#x}",
+        info.cntfrq_hz,
+        info.page_size_bytes,
+        info.ctr_dminline_bytes,
+        info.ctr_iminline_bytes,
+        info.pac_keys_disabled,
+        info.ami_cpu_caps_mask
+    );
+
     for i in 1..=5 {
         println!(
             "=== run {i}: native ===\n{}",
