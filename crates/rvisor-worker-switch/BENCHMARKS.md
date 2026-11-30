@@ -1449,3 +1449,39 @@ bulk delivered % (median [min–max]):
   epoll run, 100 us spin             1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
 exit 0
 ```
+
+## Egress destinations no tenant rule can allow: per-packet cost (issue 527)
+
+`SwitchConfig::refused_egress` runs on every external egress packet before the sandbox's policy
+(`SwitchConfig::egress_denied`, then the protected metadata, link-local, loopback and unspecified
+ranges). Question: does it change the steady-state verdict cost?
+
+- **Command**: `cargo test -p rvisor-worker-switch --release --test acceptance_t6 bench_ -- --nocapture`,
+  the "remembered-verdict steady-state" line: 50,000 x 1,400 B TCP packets on an authorised flow.
+  At this branch the loop also runs `refused_egress` with four `egress_denied` entries (a listen
+  address and three control-plane addresses), as a worker will configure it. Three binaries built
+  back to back, run interleaved (before, after, after2, six rounds): "before" is
+  `crates/rvisor-worker-switch` from `origin/main` (`31392da`, no check); "after" is a first
+  version that compared each entry as an `IpCidr` and checked the IPv4-mapped form separately;
+  "after2" is the committed version, which keeps each entry as a 128-bit network and mask in the
+  IPv4-mapped space and compares the destination once.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58, shared with other agents (1-minute load average 21 before and after).
+
+| binary | ns/pkt, six interleaved runs (sorted) | median |
+|---|---|---:|
+| before (no check) | 70.2, 70.5, 72.0, 75.8, 102.3, 110.7 | 73.9 |
+| after (first version) | 77.3, 78.1, 79.0, 80.2, 84.1, 104.3 | 79.6 |
+| after2 (committed) | 70.4, 70.7, 72.7, 75.1, 76.6, 83.1 | 73.9 |
+
+An earlier three-pair run of before against after, at a 1-minute load of about 11, gave
+69.3 / 74.8, 69.0 / 74.4 and 68.9 / 76.4 ns/pkt.
+
+**Decided**:
+- The first version cost about 6 ns per packet, about 8 % of the verdict. The committed
+  precompiled matcher shows no difference from no check at all: the medians are equal, and the
+  spread is wider than any gap. So the steady-state verdict cost is unchanged within what this host
+  can resolve.
+- Not measured: lists longer than four entries. The check is linear in the list, and a worker
+  configures a handful of entries.

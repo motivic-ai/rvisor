@@ -55,13 +55,13 @@ pub use nic::{
     VirtNicFrameHeader, WardenNicHandle, is_supported_nic_version, negotiate_nic_version,
 };
 pub use policy::{
-    CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock,
-    EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState, ExportedVerdict,
-    FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES, MAX_FIRST_FLIGHT_PACKETS,
-    ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC, STATE_TOKEN_VERSION,
-    SandboxPolicyEngine, StateTokenError, build_tls_client_hello, extract_http_host,
-    extract_tls_sni, is_special_protected_ip, normalize_domain, seal_sandbox_state,
-    unseal_sandbox_state, validate_egress_source,
+    CidrProto, CidrRule, DedicatedIngressIp, DeniedDestination, DomainPattern, DomainRule,
+    EgressBlock, EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState,
+    ExportedVerdict, FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES,
+    MAX_FIRST_FLIGHT_PACKETS, ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC,
+    STATE_TOKEN_VERSION, SandboxPolicyEngine, StateTokenError, build_tls_client_hello,
+    extract_http_host, extract_tls_sni, is_special_protected_ip, normalize_domain,
+    seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
 };
 pub use ratelimit::{RateLimits, SandboxRateLimiter};
 pub use shm_nic::{
@@ -73,9 +73,9 @@ pub use shm_nic::{
     nic_frame_meta_from_header, nic_frame_to_meta,
 };
 pub use switch::{
-    CaptureEgressSink, EgressPacket, EgressReturn, EgressSink, EgressUplink, ImportedSandboxState,
-    ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError, SandboxRegistration,
-    Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
+    CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
+    ImportedSandboxState, ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError,
+    SandboxRegistration, Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,
