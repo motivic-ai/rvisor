@@ -203,6 +203,28 @@ def validate_digest(digest: str, label: str = "digest") -> str:
     return trimmed.lower()
 
 
+def validate_snapshot_manifest_digest(digest: str, label: str = "manifest_digest") -> str:
+    """Validate a non-zero 64-hex-character snapshot manifest digest for path interpolation.
+
+    Rejects non-strings, empty strings, path separators/traversal (`/` or `..`),
+    whitespace, non-hex characters, wrong lengths, and the all-zero digest.
+    """
+    if not isinstance(digest, str):
+        raise ValueError(f"invalid {label} {digest!r} (expected 64-hex string)")
+    if not digest:
+        raise ValueError(f"{label} must not be empty")
+    if "/" in digest or "\\" in digest or ".." in digest:
+        raise ValueError(
+            f"invalid {label} {digest!r}: path separators and traversal are not allowed"
+        )
+    if not _HEX64_RE.match(digest):
+        raise ValueError(f"invalid {label} {digest!r} (expected 64 hex chars)")
+    lowered = digest.lower()
+    if lowered == "0" * 64:
+        raise ValueError(f"{label} must be non-zero")
+    return lowered
+
+
 def parse_kv_lines(text: str) -> dict[str, str]:
     """Parse step-0 `key=value\\n` plain-text responses."""
     out: dict[str, str] = {}
@@ -664,6 +686,7 @@ class SandboxInfo:
     exit: SandboxExit | None = None
     batch_start_deadline_unix_ms: int | None = None
     region: str | None = None
+    last_snapshot: str | None = None
 
     @property
     def id(self) -> str:
@@ -734,6 +757,18 @@ class SandboxInfo:
                 exit_count=int(data.get("exit_count", 1)),
             )
 
+        raw_last_snapshot = data.get("last_snapshot")
+        if raw_last_snapshot is None:
+            last_snapshot: str | None = None
+        elif not isinstance(raw_last_snapshot, str):
+            raise ValueError(
+                f"invalid last_snapshot {raw_last_snapshot!r} (expected 64-hex string)"
+            )
+        elif not raw_last_snapshot.strip():
+            last_snapshot = None
+        else:
+            last_snapshot = validate_digest(raw_last_snapshot, "last_snapshot")
+
         return cls(
             job_id=job_id,
             state=state,
@@ -751,6 +786,7 @@ class SandboxInfo:
             exit=exit_info,
             batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
             region=_opt_str(data, "region"),
+            last_snapshot=last_snapshot,
         )
 
     @classmethod
@@ -974,6 +1010,48 @@ class Snapshot:
         if self.captured_parts is not None:
             out["captured_parts"] = self.captured_parts
         return out
+
+
+@dataclass(frozen=True)
+class ApiDeletedSnapshot:
+    """Response from control-plane `DELETE /v1/snapshots/<manifest_hex64>` (Issue #402).
+
+    Distinct from `rvisor.registry.DeleteSnapshotResponse`, which models the registry's
+    `DELETE /v1/snapshots/<id>` response.
+    """
+
+    deleted: bool
+    manifest_digest: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApiDeletedSnapshot:
+        deleted = data.get("deleted")
+        if not isinstance(deleted, bool):
+            raise ValueError("delete snapshot response missing boolean 'deleted'")
+        raw_digest = _opt_str(data, "manifest_digest")
+        if not raw_digest:
+            raise ValueError("delete snapshot response missing 'manifest_digest'")
+        return cls(
+            deleted=deleted,
+            manifest_digest=validate_digest(raw_digest, "manifest_digest"),
+        )
+
+    @classmethod
+    def from_text(cls, text: str) -> ApiDeletedSnapshot:
+        trimmed = text.strip()
+        if not trimmed.startswith("deleted "):
+            raise ValueError(f"unexpected plain-text delete snapshot response: {trimmed!r}")
+        raw_digest = trimmed[len("deleted ") :].strip()
+        return cls(
+            deleted=True,
+            manifest_digest=validate_digest(raw_digest, "manifest_digest"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "deleted": self.deleted,
+            "manifest_digest": self.manifest_digest,
+        }
 
 
 @dataclass(frozen=True)
