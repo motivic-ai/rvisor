@@ -938,13 +938,14 @@ fn raft_rolling_restart_under_load_loses_nothing() {
             .any(|&(idx, from, to)| (u.node == idx) == same_node && from <= u.at && u.at <= to)
     };
     // From a member between its SIGTERM and its return: the shutdown's doing, unless it is the
-    // ambiguous `not leader` of a leader that lost its quorum to a slow disk (issue 301); the
-    // stop itself never deposes a leader, it stops the node once no request is dispatching.
+    // ambiguous leadership-loss error (`not leader` / `OutcomeUnknown` "leadership was lost") of
+    // a leader that lost its quorum to a slow disk (issue 301); the stop itself never deposes a
+    // leader, it stops the node once no request is dispatching.
     let (deposed_in_window, from_shutdown): (Vec<String>, Vec<String>) = unknown
         .iter()
         .filter(|u| in_window(u, true))
         .map(|u| format!("node {}: {}", cluster.members[u.node].id, u.err))
-        .partition(|e| e.contains("not leader"));
+        .partition(|e| is_deposed_unknown(e));
     // From another member while one was away: a leader that lost its quorum to a slow disk.
     let beside_shutdown = unknown.iter().filter(|u| in_window(u, false)).count();
     eprintln!(
@@ -984,6 +985,24 @@ fn raft_rolling_restart_under_load_loses_nothing() {
     );
 }
 
+/// Returns true when an `unknown` error string represents a leader that lost quorum / leadership
+/// after appending a proposal (legacy `"not leader"` or post-#434 `RaftError::OutcomeUnknown`'s
+/// `"appended, then leadership was lost"`). Any other unknown error (such as an I/O drop or
+/// shutdown-induced timeout) returns false so the test still fails on real shutdown bugs.
+fn is_deposed_unknown(err: &str) -> bool {
+    err.contains("not leader") || err.contains("leadership was lost")
+}
+
+#[test]
+fn deposed_unknown_matcher_recognizes_outcome_unknown_and_rejects_other_errors() {
+    assert!(is_deposed_unknown(
+        "Timeout(\"proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)\")"
+    ));
+    assert!(is_deposed_unknown("Timeout(\"not leader\")"));
+    assert!(!is_deposed_unknown("Timeout(\"raft operation timed out\")"));
+    assert!(!is_deposed_unknown("Io(\"connection reset by peer\")"));
+}
+
 /// The reviewer's case: a client connected to the leader that never reads keeps the leader's
 /// drain open until `--shutdown-timeout-ms`, but not its Raft node, so the writers fail over
 /// to a new leader before the deadline and the stopping leader leaves none of them with an
@@ -993,11 +1012,11 @@ fn raft_rolling_restart_under_load_loses_nothing() {
 /// did not stick (the leader exits 0 before the deadline), when the member signalled had not
 /// acknowledged the last write before the signal (leadership had moved), when the leader logs
 /// that real requests were still dispatching at the deadline, or when a write on it ended with
-/// the ambiguous `not leader` of a leader that lost its quorum to a slow host (issue 301). A
-/// stop held by the non-reading client's own request fails the test, and so does any other
-/// unknown outcome. The leader logs when it stopped its Raft node: a stop at the deadline fails
-/// the test, and a failover past the deadline after an early stop (an election the host slowed
-/// down) is inconclusive.
+/// the ambiguous leadership-loss error (`not leader` / `OutcomeUnknown` "leadership was lost")
+/// of a leader that lost its quorum to a slow host (issue 301). A stop held by the non-reading
+/// client's own request fails the test, and so does any other unknown outcome. The leader logs
+/// when it stopped its Raft node: a stop at the deadline fails the test, and a failover past
+/// the deadline after an early stop (an election the host slowed down) is inconclusive.
 #[test]
 fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
     const DEADLINE: Duration = Duration::from_millis(3_000);
@@ -1048,7 +1067,7 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             .filter(|u| u.node == leader && u.at >= sent)
             .map(|u| &u.err)
             .collect();
-        let deposed = unknown.iter().any(|e| e.contains("not leader"));
+        let deposed = unknown.iter().any(|e| is_deposed_unknown(e));
         let stuck = status.code() == Some(1) && exit >= DEADLINE;
         let cut = stderr
             .lines()
@@ -1084,10 +1103,7 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
         } else if cut.is_some() {
             Some("real requests were still dispatching at the deadline")
         } else if deposed {
-            assert!(
-                unknown.iter().all(|e| e.contains("not leader")),
-                "{unknown:?}"
-            );
+            assert!(unknown.iter().all(|e| is_deposed_unknown(e)), "{unknown:?}");
             Some("the leader lost its quorum to the host before its Raft stop")
         } else {
             None
