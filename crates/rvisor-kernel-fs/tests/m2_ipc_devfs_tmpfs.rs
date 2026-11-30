@@ -24,17 +24,19 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGWINCH, SigInfo};
 use rvisor_kernel_core::kind::{FsContext, Task};
-use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, enter_scoped_host, init_host};
+use rvisor_kernel_core::{
+    CacheMode, Host, HostError, HostRegion, RegionId, enter_scoped_host, init_host,
+};
 use rvisor_kernel_fs::{
-    AttrTree, CallerFile, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC,
-    EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
-    EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EpollEvent, EpollWaitOutcome,
-    EventCounterAttr, FD_CLOEXEC, FIONREAD, FdTable, FileKind, FileOpContext, FileOps,
-    GuestMemoryIo, ICANON, IoctlFileContext, MAX_FILE_KINDS, MemFs, MountFlags, O_CLOEXEC,
-    O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF, PollEvents, PollFd, PollOutcome, PtyIoctl,
-    PtyIoctlResult, PtySignalEvent, PtySignalSink, S_IFCHR, S_IFIFO, S_IFMT, S_ISVTX, SeekFrom,
-    TIOCGPGRP, TIOCGPTN, TIOCSPGRP, TIOCSPTLCK, Termios, TmpFsConfig, UtimeSpec, VERASE, VMIN,
-    VTIME, Vfs, Winsize, major, makedev, minor,
+    AttrTree, CallerFile, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, DeviceMapping, ECHO, ECHONL,
+    EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EpollEvent,
+    EpollWaitOutcome, EventCounterAttr, FD_CLOEXEC, FIONREAD, FdTable, FileKind, FileOpContext,
+    FileOps, GuestMemoryIo, ICANON, IoctlFileContext, MAX_FILE_KINDS, MemFs, MmapRequest,
+    MountFlags, O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF, PollEvents, PollFd, PollOutcome,
+    PtyIoctl, PtyIoctlResult, PtySignalEvent, PtySignalSink, S_IFCHR, S_IFIFO, S_IFMT, S_ISVTX,
+    SeekFrom, TIOCGPGRP, TIOCGPTN, TIOCSPGRP, TIOCSPTLCK, Termios, TmpFsConfig, UtimeSpec, VERASE,
+    VMIN, VTIME, Vfs, Winsize, major, makedev, minor,
 };
 use rvisor_kernel_table::{
     Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, held_lock_count,
@@ -4188,9 +4190,8 @@ fn devfs_custom_char_dev_ioctl_pins_caller_descriptors_until_it_returns() {
     };
     assert_eq!(pin(dev, other_dup), (Ok(0), Ok(seam(101, OpenFlags::RDWR))));
     assert_eq!(pin(dev, dev), (Ok(0), Ok(seam(100, OpenFlags::RDWR))));
-    // An `O_PATH` descriptor never went through `on_open`: the device tells by the flags.
-    let (_, path_file) = pin(dev, path_fd);
-    assert!(path_file.unwrap().flags.contains(OpenFlags::PATH));
+    // An `O_PATH` descriptor never went through `on_open`: `pin_fd` refuses it, as `fget`.
+    assert_eq!(pin(dev, path_fd), (Err(Errno::EBADF), Err(Errno::EBADF)));
     assert_eq!(pin(dev, null_fd).1.unwrap().kind, FileKind::CHAR_DEV);
     for closed in [other, 9999] {
         assert_eq!(pin(dev, closed), (Err(Errno::EBADF), Err(Errno::EBADF)));
@@ -4644,4 +4645,80 @@ fn blocking_device_ioctl_offline_bracket_does_not_stall_stw_or_reclamation() {
 
     env.vfs.close(&env.thread, &env.fds, dev_fd).unwrap();
     assert_eq!(*ops.releases.lock().unwrap(), vec![88, 77]);
+}
+
+const MAP_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 8);
+
+/// Grants every `mmap` of its file the device named by the open's `backend_id`.
+struct MapDevOps;
+
+impl FileOps for MapDevOps {
+    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn mmap(&self, ctx: &FileOpContext<'_>, req: &MmapRequest) -> Result<DeviceMapping, Errno> {
+        Ok(DeviceMapping {
+            device_id: ctx.backend_id as u32,
+            offset: req.offset,
+            cache_mode: CacheMode::Uncached,
+            path: None,
+            hold: Arc::new(()),
+        })
+    }
+}
+
+#[test]
+fn devfs_custom_char_dev_mmap_hook_defaults_to_enodev() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+    env.vfs
+        .register_file_ops(SEAM_KIND, Arc::new(SeamDevOps::default()));
+    env.vfs.register_file_ops(MAP_KIND, Arc::new(MapDevOps));
+    let fs = devfs.filesystem();
+    for (name, kind) in [(&b"seam"[..], SEAM_KIND), (b"mapdev", MAP_KIND)] {
+        let spec = CreateInodeSpec::char_dev(0o666, makedev(241, 9), kind, SEAM_NODE_OK);
+        fs.create_entry(&env.thread, fs.root_dentry(), name, &spec, false)
+            .unwrap();
+    }
+    let open = |path: &[u8], flags| {
+        env.vfs
+            .open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0)
+            .unwrap()
+    };
+    let req = MmapRequest {
+        addr: 0,
+        len: 8192,
+        prot: 3,
+        flags: 1,
+        offset: 4096,
+        page_size: 4096,
+    };
+    let mmap = |fd| env.vfs.mmap_device(&env.thread, &env.fds, fd, &req);
+
+    let mapdev = open(b"/dev/mapdev", OpenFlags::RDWR);
+    let map = mmap(mapdev).unwrap();
+    assert_eq!((map.device_id, map.offset), (SEAM_NODE_OK as u32, 4096));
+    // A device that does not name itself is named by its file's path.
+    assert_eq!(map.path.as_deref(), Some("/dev/mapdev"));
+    let seam = open(b"/dev/seam", OpenFlags::RDWR);
+    assert_eq!(mmap(seam).unwrap_err(), Errno::ENODEV);
+    let null_fd = open(b"/dev/null", OpenFlags::RDWR);
+    assert_eq!(mmap(null_fd).unwrap_err(), Errno::ENODEV);
+    let path_fd = open(b"/dev/mapdev", OpenFlags::PATH);
+    assert_eq!(mmap(path_fd).unwrap_err(), Errno::EBADF);
+    assert_eq!(mmap(999).unwrap_err(), Errno::EBADF);
+    for fd in [mapdev, seam, null_fd, path_fd] {
+        env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    }
 }
