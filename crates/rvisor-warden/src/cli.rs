@@ -51,6 +51,9 @@ pub struct ControlSocketArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// via `DataScope` (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
+    /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
+    pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
 }
@@ -72,6 +75,9 @@ pub struct DirectRunArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
+    /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
+    pub guest_cgroup: Option<PathBuf>,
     /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
@@ -118,6 +124,9 @@ pub struct DirectImageArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
+    /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
+    pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
@@ -159,6 +168,7 @@ where
     let mut data_socket: Option<PathBuf> = None;
     let mut data_worker_socket: Option<PathBuf> = None;
     let mut data_namespace: Option<String> = None;
+    let mut guest_cgroup: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut tty = false;
     let mut tty_size: Option<PathBuf> = None;
@@ -269,6 +279,11 @@ where
                     set_once(&mut nic_socket, "--nic-socket", val)?;
                     continue;
                 }
+                "--guest-cgroup" => {
+                    let val = take_path_value("--guest-cgroup", iter.next())?;
+                    set_once(&mut guest_cgroup, "--guest-cgroup", val)?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -316,6 +331,8 @@ where
             set_once(&mut job_id, "--job-id", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--nic-socket=") {
             set_once(&mut nic_socket, "--nic-socket", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--guest-cgroup=") {
+            set_once(&mut guest_cgroup, "--guest-cgroup", val)?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -400,6 +417,7 @@ where
             data_socket,
             data_worker_socket,
             data_namespace,
+            guest_cgroup,
             gpus,
             guest_args,
         }));
@@ -444,6 +462,7 @@ where
             data_socket,
             data_worker_socket,
             data_namespace,
+            guest_cgroup,
             snapshot_roundtrip_dir,
             tty,
             gpus,
@@ -519,6 +538,7 @@ where
         data_socket,
         data_worker_socket,
         data_namespace,
+        guest_cgroup,
         gpus,
     }))
 }
@@ -616,12 +636,13 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
      --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
+     --guest-cgroup <path> mirrors host nested cgroup v2 limits, PSI, and memory.events into /sys/fs/cgroup\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -669,6 +690,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 gpus: None,
             })
         );
@@ -696,6 +718,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 snapshot_roundtrip_dir: None,
                 tty: None,
                 gpus: None,
@@ -724,6 +747,7 @@ mod tests {
                 data_socket: Some(PathBuf::from("/tmp/data.sock")),
                 data_worker_socket: None,
                 data_namespace: Some("tenant-a".into()),
+                guest_cgroup: None,
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 tty: None,
                 gpus: None,
@@ -754,6 +778,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 tty: None,
                 gpus: None,
                 guest_args: vec![],
@@ -990,6 +1015,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 gpus: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
@@ -1012,6 +1038,7 @@ mod tests {
                 data_socket: Some(PathBuf::from("/tmp/d.sock")),
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 gpus: None,
                 guest_args: vec![],
             })
@@ -1107,6 +1134,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 gpus: None,
                 guest_args: vec![],
             })
@@ -1188,6 +1216,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 gpus: None,
             })
         );
@@ -1317,6 +1346,79 @@ mod tests {
                 "--data-socket=/tmp/a",
                 "--data-namespace=a",
                 "--data-namespace=b"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_guest_cgroup_flag_in_all_modes_and_rejects_duplicates() {
+        // Control-socket mode: `--guest-cgroup <path>`
+        let WardenCommand::ControlSocket(ctrl) = parse_args([
+            "--job-dir",
+            "/run/rvisor/jobs/job-1",
+            "--blob-dir",
+            "/var/lib/rvisor/blobs",
+            "--guest-cgroup",
+            "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl.guest_cgroup,
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest"
+            ))
+        );
+
+        // Direct run mode: `--guest-cgroup=<path>`
+        let WardenCommand::DirectRun(run) = parse_args([
+            "--run",
+            "/bin/guest",
+            "--guest-cgroup=/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest",
+        ])
+        .unwrap() else {
+            panic!("expected DirectRun");
+        };
+        assert_eq!(
+            run.guest_cgroup,
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest"
+            ))
+        );
+
+        // Direct image mode: `--guest-cgroup <path>`
+        let hex = format!("01{}", "ab".repeat(32));
+        let WardenCommand::DirectImage(img) = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--guest-cgroup",
+            "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(
+            img.guest_cgroup,
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest"
+            ))
+        );
+
+        // Missing value, empty value, and duplicates rejected.
+        assert!(parse_args(["--run", "/bin/guest", "--guest-cgroup"]).is_err());
+        assert!(parse_args(["--run", "/bin/guest", "--guest-cgroup", ""]).is_err());
+        assert!(parse_args(["--run", "/bin/guest", "--guest-cgroup="]).is_err());
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--guest-cgroup",
+                "/sys/fs/cgroup/a/guest",
+                "--guest-cgroup=/sys/fs/cgroup/b/guest",
             ])
             .is_err()
         );

@@ -3,6 +3,7 @@
 //! Per-sandbox `rvisor-warden` runtime, CLI, cold-boot spec/image resolver,
 //! control-socket lifecycle manager, and direct `--run` execution mode (Package R8).
 
+pub mod cgroup;
 pub mod cli;
 pub mod control;
 pub mod cpu_snapshot;
