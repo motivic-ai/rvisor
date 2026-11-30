@@ -520,6 +520,7 @@ mod tests {
             candidate_id: 1,
             last_log_index: 0,
             last_log_term: LeaderTerm(0),
+            force: false,
         };
         let frame = rpc.encode_frame().expect("encode");
 

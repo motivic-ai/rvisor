@@ -1285,3 +1285,82 @@ fn cluster_lease_reads_are_off_by_default_and_margin_is_checked() {
         Err(RaftError::InvalidConfig(_))
     ));
 }
+
+/// Issue #426: planned leadership transfer completes well under an election timeout, drops the
+/// old leader's lease, rejects non-leader/self calls, and resumes proposals after timeout.
+#[test]
+fn cluster_leadership_transfer_is_fast_and_resumes_after_timeout() {
+    let nodes = spawn_noop_cluster(|c| {
+        c.election_timeout_min_ms = 500;
+        c.election_timeout_max_ms = 750;
+        c.heartbeat_interval_ms = 25;
+        c.lease_reads = true;
+        c.lease_margin_ms = 30;
+    });
+    let old = wait_noop_leader(&nodes, None);
+    let old_id = old.node_id();
+    old.propose(b"before-transfer".to_vec()).expect("commit");
+
+    // Wait for lease to establish on old leader.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !old.has_lease() {
+        assert!(Instant::now() < deadline, "leader never got a lease");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let followers: Vec<NodeId> = nodes.keys().copied().filter(|&id| id != old_id).collect();
+    let target = followers[0];
+    let other = followers[1];
+
+    // Follower and self transfers are refused immediately.
+    assert!(matches!(
+        nodes[&target].transfer_leadership(None, Duration::from_secs(1)),
+        Err(RaftError::NotLeader { .. })
+    ));
+    assert!(matches!(
+        old.transfer_leadership(Some(old_id), Duration::from_secs(1)),
+        Err(RaftError::InvalidConfig(_))
+    ));
+
+    // Explicit target transfer completes well under the 500 ms minimum election timeout.
+    let t0 = Instant::now();
+    let elected = old
+        .transfer_leadership(Some(target), Duration::from_secs(2))
+        .expect("transfer to explicit target");
+    let elapsed = t0.elapsed();
+    assert_eq!(elected, target);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "transfer took {elapsed:?}, expected well below 500 ms election timeout"
+    );
+    assert!(!old.has_lease(), "old leader must no longer hold a lease");
+
+    // New leader commits immediately.
+    let new_leader = &nodes[&target];
+    new_leader
+        .propose(b"after-explicit-transfer".to_vec())
+        .expect("new leader commits");
+
+    // Auto-select (`None`) transfer hands off cleanly to another caught-up voter.
+    let elected2 = new_leader
+        .transfer_leadership(None, Duration::from_secs(2))
+        .expect("transfer with target=None");
+    assert_ne!(elected2, target);
+    let leader2 = &nodes[&elected2];
+    leader2
+        .propose(b"after-auto-transfer".to_vec())
+        .expect("second leader commits");
+
+    // Transfer to a partitioned target times out, and the leader resumes accepting proposals.
+    let dead_target = if other != elected2 { other } else { old_id };
+    nodes[&dead_target].set_partitioned(true);
+    let res = leader2.transfer_leadership(Some(dead_target), Duration::from_millis(80));
+    assert!(
+        matches!(res, Err(RaftError::Timeout)),
+        "transfer to partitioned target must time out, got {res:?}"
+    );
+    leader2
+        .propose(b"after-timeout-abort".to_vec())
+        .expect("leader resumes proposals after transfer timeout");
+    nodes[&dead_target].set_partitioned(false);
+}
