@@ -113,15 +113,12 @@
 //!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
 //!     a mapping, are not seen by the copy until the page's mapping changes. Known cases:
 //!     (1) kernel-mm `write_file` (`write(2)`) and `ftruncate`'s end-of-file tail zeroing
-//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`; (2) a private page
-//!     that is writable and executable in its VMA but mapped `R|X` here because kernel-mm
-//!     write-protected it (fork, or a live snapshot's `write_protect_address_space`) and
-//!     it is unshared again: once a hot site in it is patched, anything kernel-mm
-//!     `copy_out`/`zero_user` writes into that page (syscall out-buffers, signal frames,
-//!     `clear_child_tid`, robust-futex words) goes to the unshared frame in place and does
-//!     not reach the guest. The guest's own writes to such a page fault and drop the
-//!     patch. The platform sees installed protections, not VMA protections. Case (2)'s fix
-//!     belongs in kernel-mm; case (1) needs a `Platform` hook that kernel-mm calls (issue 360).
+//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`. These need a
+//!     `Platform` hook that kernel-mm calls (issue 360). Kernel writes through `copy_out`
+//!     and `zero_user` are not affected: before writing an executable page that the
+//!     writing space has installed without write (fork or a live snapshot write-protected
+//!     it), or a `MAP_SHARED` one it has not installed, kernel-mm takes a write fault, and
+//!     its `protect` or writable `map` drops the copy.
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
