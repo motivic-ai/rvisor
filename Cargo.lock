@@ -1548,6 +1548,12 @@ name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
  "mio",
+ "rustls",
+ "rustls-pki-types",
+ "rvisor-blob",
+ "rvisor-infra-data",
+ "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-fs",

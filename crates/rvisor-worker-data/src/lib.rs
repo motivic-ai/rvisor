@@ -17,18 +17,25 @@
 
 pub mod daemon;
 pub mod error;
+pub mod mtls;
 pub mod proto;
 pub mod shm_queue;
 pub mod shm_ring;
+pub mod upstream;
 
 pub use daemon::{
-    DEFAULT_HELLO_TIMEOUT, DEFAULT_MAX_QUEUE_CAPACITY, DEFAULT_MAX_QUEUES,
+    CliParseOutcome, DEFAULT_HELLO_TIMEOUT, DEFAULT_MAX_QUEUE_CAPACITY, DEFAULT_MAX_QUEUES,
     DEFAULT_MAX_READERS_PER_RING, DEFAULT_MAX_RING_CAPACITY, DEFAULT_MAX_RINGS,
-    DEFAULT_MAX_SESSIONS, DEFAULT_SHUTDOWN_TIMEOUT, NamedQueueSnapshot, NamedRingSnapshot,
-    PeerCredValidator, UpstreamDataRelay, WorkerDataConfig, WorkerDataDaemon, WorkerDataHandle,
-    WorkerDataSnapshot, WorkerDataStats, run_data_relay_main,
+    DEFAULT_MAX_SESSIONS, DEFAULT_SHUTDOWN_TIMEOUT, DataRelayCliArgs, DataRelayTlsCliConfig,
+    NamedQueueSnapshot, NamedRingSnapshot, PeerCredValidator, UpstreamDataRelay, WorkerDataConfig,
+    WorkerDataDaemon, WorkerDataHandle, WorkerDataSnapshot, WorkerDataStats, parse_cli_args,
+    run_data_relay_main,
 };
 pub use error::{StatusCode, WorkerDataError};
+pub use mtls::{
+    DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, build_data_upstream_client_tls,
+    load_svid_from_pem_files, parse_server_name,
+};
 pub use proto::{
     BatchSliceIter, DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS,
     DataResponse, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN, MIN_WORKER_DATA_PROTO_VERSION,
@@ -47,4 +54,11 @@ pub use shm_queue::{
 };
 pub use shm_ring::{
     LocalRing, LocalRingCursorSnapshot, LocalRingFetch, LocalRingInfo, LocalRingSnapshot,
+};
+pub use upstream::{
+    DEFAULT_MAX_REDIRECT_HOPS, DEFAULT_UPSTREAM_FAILOVER_TIMEOUT,
+    DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT, DEFAULT_UPSTREAM_IO_TIMEOUT, MAX_RVDT_FRAME_LEN,
+    RVDT_FLAG_RESPONSE, RVDT_HEADER_LEN, RVDT_MAGIC, RVDT_STATUS_DRAINING, RVDT_STATUS_NOT_LEADER,
+    RVDT_VERSION, SocketDataUpstreamRelay, UpstreamEndpoint, is_idempotent_read_opcode,
+    parse_endpoint_list,
 };

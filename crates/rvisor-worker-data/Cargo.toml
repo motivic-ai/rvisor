@@ -10,6 +10,9 @@ readme.workspace = true
 [dependencies]
 rvisor-ring = { workspace = true }
 rvisor-lease = { workspace = true }
+rvisor-infra-svid = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
 # tests include rvisor-warden-data's source via #[path]; these are its guest-file deps.
@@ -19,6 +22,10 @@ rvisor-kernel-table = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 mio = { workspace = true }
+# Dev-only dependencies for real 3-node mTLS 1.3 Raft integration tests (ZERO runtime dep on rvisor-infra-data).
+rvisor-infra-data = { workspace = true }
+rvisor-infra-log = { workspace = true }
+rvisor-blob = { workspace = true }
 
 [lints]
 workspace = true
