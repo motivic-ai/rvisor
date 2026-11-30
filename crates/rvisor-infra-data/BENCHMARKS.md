@@ -1073,3 +1073,73 @@ Queue put+get single-reader (64B, batch=256):    1221923 msgs/s
 Queue put+get+ack multi-reader (64B, batch=256):     769702 msgs/s (single-reader speedup: 1.59x)
 exit 0
 ```
+
+
+## Single Raft Group vs Sharded Multi-Raft (1 vs 16 Shards) — roadmap open decision 5
+
+- **Commit:** `7dc3e1b7942cc079278f0fd0f0e9e970b2288213`
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a single shared WSL2 VHDX, not real NVMe. Shared host; 1-minute load average `6.93` at start and `16.11` at end (32 logical CPUs).
+- **Command:**
+  ```sh
+  ulimit -n 16384 && cargo test --release -p rvisor-infra-data --test multiraft_bench bench_multiraft_1_vs_16_shards_durable -- --ignored --nocapture --test-threads=1
+  ```
+- **What it measures:** 1 three-node Raft group vs 16 independent three-node Raft groups (48 Raft nodes + 48 `DataServer` TCP listeners in-process on `127.0.0.1:0`), every node running `WalDurability::Fdatasync` in a fresh temp directory per cell. Sixteen concurrent client threads each own one object (`shard = client_id % shards`) and issue durable `P=1` writes (`DictPut` with distinct 16 B keys + 64 B values, and `CounterAdd 1`) for 2 s after 200 ms warm-up. Four trials in one invocation, alternating `(1, 16)` on odd trials and `(16, 1)` on even trials.
+
+### Summary (4 trials, min-max; ratio = 16-shard / 1-shard within the same trial)
+
+| workload | shards | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | ratio (16s/1s) min-max (med) | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| DictPut 16c P=1 durable | 1 | 2196-3772 | 4103-5960 | 6774-20196 | 1.00x | 0 |
+| DictPut 16c P=1 durable | 16 | 3839-4315 | 3589-3656 | 5646-10328 | 1.12-1.84 (1.56x) | 0 |
+| CounterAdd 16c P=1 durable | 1 | 3160-4791 | 3444-4353 | 5288-16073 | 1.00x | 0 |
+| CounterAdd 16c P=1 durable | 16 | 3855-4370 | 3595-3654 | 5554-9186 | 0.91-1.22 (1.14x) | 0 |
+
+### Process footprint (`/proc/self/status` sampled before and after starting each topology)
+
+| workload | shards | VmRSS KiB (min-max) | VmRSS delta KiB | Threads (min-max) | Threads delta |
+|---|---:|---:|---:|---:|---:|
+| DictPut 16c P=1 durable | 1 | 4924-145648 | +76..+1752 | 27-29 | +25..+27 |
+| DictPut 16c P=1 durable | 16 | 22772-136532 | +3760..+7836 | 402-410 | +400..+408 |
+| CounterAdd 16c P=1 durable | 1 | 41792-158140 | +64..+132 | 27-29 | +25..+27 |
+| CounterAdd 16c P=1 durable | 16 | 57504-158776 | +3756..+5340 | 402-406 | +400..+404 |
+
+### Reading it (not yet settled for multi-host production)
+
+- **`DictPut 16c P=1 durable`:** 16 shards wins in all 4 trials outside the spread (`3839-4315` vs `2196-3772 ops/s`, same-trial ratio `1.12x-1.84x`, median `1.56x`), with lower and tighter latency (`p50 3.59-3.66 ms` vs `4.10-5.96 ms`, `p99 5.65-10.33 ms` vs `6.77-20.20 ms`).
+- **`CounterAdd 16c P=1 durable`:** spreads overlap (`3855-4370` vs `3160-4791 ops/s`, same-trial ratio `0.91x-1.22x`, median `1.14x`, 3/4 trials >= 1.10x and trial 4 at 0.91x). Nothing is decided here on this host.
+- **Why scaling is sub-linear on this host:** in 1-shard mode, Raft group-commits up to 16 concurrent client proposals into one 3-node `fdatasync` round; in 16-shard mode, each shard has 1 client (`P=1`), issuing up to 16 independent 3-node `fdatasync` rounds concurrently against the **same single WSL2 VHDX**. Zero redirects and zero errors occurred across all 16 cells.
+- **Resource cost:** each 3-node Raft group + `DataServer`s adds ~25 threads (`+25..+27` for 1 shard vs `+400..+408` for 16 shards) and ~3.8–7.8 MiB startup RSS for 16 shards (cumulative `VmRSS` grows across sequential cells as the allocator retains freed arenas). Running 16 in-process shards requires raising the default soft `RLIMIT_NOFILE=1024` (e.g., `ulimit -n 16384`).
+- **Not verified here:** a rented 3-host NVMe cluster with independent local NVMe devices and real cross-host network RTT is required to make the final Roadmap Open Decision 5 call on single Raft group vs sharded Multi-Raft.
+
+### Raw output (`7dc3e1b7`)
+
+```text
+=== rvisor-infra-data: Single Raft group (1) vs Sharded Multi-Raft (16) ===
+soft RLIMIT_NOFILE=16384; comparing 1 vs 16 shards (48 Raft nodes + 48 DataServers)
+clients=16 trials=4 warmup_ms=200 run_ms=2000
+trial=1/4 op=DictPut shards= 1 ops/s=2196 p50_us=5842 p99_us=20196 redirects=0 errors=0 rss_kib=4924 (delta=+1752) threads=27 (delta=+25)
+trial=1/4 op=DictPut shards=16 ops/s=4049 p50_us=3589 p99_us=9567 redirects=0 errors=0 rss_kib=22772 (delta=+7836) threads=410 (delta=+408)
+trial=1/4 op=DictPut ratio(16s/1s)=1.84x
+trial=1/4 op=CounterAdd shards= 1 ops/s=3160 p50_us=4353 p99_us=16073 redirects=0 errors=0 rss_kib=41792 (delta=+132) threads=27 (delta=+25)
+trial=1/4 op=CounterAdd shards=16 ops/s=3855 p50_us=3654 p99_us=9186 redirects=0 errors=0 rss_kib=57504 (delta=+5340) threads=404 (delta=+402)
+trial=1/4 op=CounterAdd ratio(16s/1s)=1.22x
+trial=2/4 op=DictPut shards=16 ops/s=4230 p50_us=3653 p99_us=5999 redirects=0 errors=0 rss_kib=63576 (delta=+4764) threads=404 (delta=+402)
+trial=2/4 op=DictPut shards= 1 ops/s=3772 p50_us=4103 p99_us=6774 redirects=0 errors=0 rss_kib=77976 (delta=+120) threads=29 (delta=+27)
+trial=2/4 op=DictPut ratio(16s/1s)=1.12x
+trial=2/4 op=CounterAdd shards=16 ops/s=4178 p50_us=3644 p99_us=6355 redirects=0 errors=0 rss_kib=94348 (delta=+4536) threads=404 (delta=+402)
+trial=2/4 op=CounterAdd shards= 1 ops/s=3781 p50_us=3890 p99_us=9112 redirects=0 errors=0 rss_kib=95340 (delta=+124) threads=29 (delta=+27)
+trial=2/4 op=CounterAdd ratio(16s/1s)=1.10x
+trial=3/4 op=DictPut shards= 1 ops/s=2705 p50_us=5020 p99_us=15263 redirects=0 errors=0 rss_kib=101140 (delta=+76) threads=27 (delta=+25)
+trial=3/4 op=DictPut shards=16 ops/s=3839 p50_us=3656 p99_us=10328 redirects=0 errors=0 rss_kib=115140 (delta=+4224) threads=402 (delta=+400)
+trial=3/4 op=DictPut ratio(16s/1s)=1.42x
+trial=3/4 op=CounterAdd shards= 1 ops/s=3539 p50_us=3935 p99_us=13318 redirects=0 errors=0 rss_kib=124992 (delta=+100) threads=27 (delta=+25)
+trial=3/4 op=CounterAdd shards=16 ops/s=4163 p50_us=3595 p99_us=9128 redirects=0 errors=0 rss_kib=132840 (delta=+3828) threads=402 (delta=+400)
+trial=3/4 op=CounterAdd ratio(16s/1s)=1.18x
+trial=4/4 op=DictPut shards=16 ops/s=4315 p50_us=3599 p99_us=5646 redirects=0 errors=0 rss_kib=136532 (delta=+3760) threads=402 (delta=+400)
+trial=4/4 op=DictPut shards= 1 ops/s=2529 p50_us=5960 p99_us=12650 redirects=0 errors=0 rss_kib=145648 (delta=+80) threads=27 (delta=+25)
+trial=4/4 op=DictPut ratio(16s/1s)=1.71x
+trial=4/4 op=CounterAdd shards=16 ops/s=4370 p50_us=3599 p99_us=5554 redirects=0 errors=0 rss_kib=158776 (delta=+3756) threads=406 (delta=+404)
+trial=4/4 op=CounterAdd shards= 1 ops/s=4791 p50_us=3444 p99_us=5288 redirects=0 errors=0 rss_kib=158140 (delta=+64) threads=27 (delta=+25)
+trial=4/4 op=CounterAdd ratio(16s/1s)=0.91x
+```
