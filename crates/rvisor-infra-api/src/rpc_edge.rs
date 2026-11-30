@@ -1381,6 +1381,8 @@ mod tests {
             default_wait_timeout_ms: 1000,
             enable_batch_tier: false,
             stop: Arc::new(AtomicBool::new(false)),
+            attaches: crate::console::AttachSlots::new(1),
+            peer_key: None,
         }
     }
 
