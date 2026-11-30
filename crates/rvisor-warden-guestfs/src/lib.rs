@@ -645,6 +645,23 @@ impl GuestFs {
         open_id_map: &HashMap<u64, u64>,
         resolve_tg: impl Fn(u32) -> Option<Handle<ThreadGroup>>,
     ) -> Result<Vec<u64>, Errno> {
+        state.validate().map_err(|_| Errno::EINVAL)?;
+        for hold in &state.holds {
+            if !open_id_map.contains_key(&hold.open_id) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for &(open_id, _) in &state.events_open_seen {
+            if !open_id_map.contains_key(&open_id) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for tx in &state.transactions {
+            if !open_id_map.contains_key(&tx.open_id) {
+                return Err(Errno::EINVAL);
+            }
+        }
+
         self.events
             .restore_state(state.events, &state.events_open_seen, open_id_map);
         self.lifetime.set(state.lifetime);

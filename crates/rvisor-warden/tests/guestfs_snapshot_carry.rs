@@ -34,10 +34,13 @@ mod linux_x86_64 {
     const SYS_WRITE: u64 = 1;
     const SYS_CLOSE: u64 = 3;
     const SYS_LSEEK: u64 = 8;
+    const SYS_DUP2: u64 = 33;
     const SYS_NANOSLEEP: u64 = 35;
     const SYS_FCNTL: u64 = 72;
     const SYS_EXIT_GROUP: u64 = 231;
     const SYS_OPENAT: u64 = 257;
+    const SYS_PRLIMIT64: u64 = 302;
+    const RLIMIT_NOFILE: u64 = 7;
 
     const AT_FDCWD: u64 = (-100i64) as u64;
     const O_RDONLY: u64 = 0;
@@ -832,5 +835,142 @@ mod linux_x86_64 {
             }
         );
         assert_eq!(ccomp.live_frames_after_teardown, 0);
+    }
+
+    /// Guest that opens `/run/rvisor/events`, moves it to high FD 64 via `dup2`,
+    /// lowers `RLIMIT_NOFILE` to 16 via `prlimit64`, prints `NOFILE_READY\n`,
+    /// sleeps briefly for snapshot, and after restore reads FD 64 to prove it
+    /// survived restoration despite the lowered `RLIMIT_NOFILE`.
+    fn build_high_fd_lowered_nofile_elf() -> Vec<u8> {
+        let mut a = X86Asm::new();
+        let path_events = a.add_rodata(b"/run/rvisor/events\0");
+        let lbl_fail = a.label();
+
+        // Reserve stack space: [rsp..rsp+16] = rlimit64, [rsp+32..rsp+288] = read buffer
+        a.sub_rsp_imm32(320);
+
+        // openat(AT_FDCWD, "/run/rvisor/events", O_RDONLY, 0)
+        a.mov_imm64(0, SYS_OPENAT);
+        a.mov_imm64(7, AT_FDCWD);
+        a.lea_rodata(6, path_events);
+        a.mov_imm64(2, O_RDONLY);
+        a.mov_imm64(10, 0);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+        a.mov_rr(12, 0);
+
+        // dup2(events_fd, 64)
+        a.mov_imm64(0, SYS_DUP2);
+        a.mov_rr(7, 12);
+        a.mov_imm64(6, 64);
+        a.syscall();
+        a.cmp_rax_imm32(64);
+        a.jl(lbl_fail);
+
+        // close(events_fd)
+        a.mov_imm64(0, SYS_CLOSE);
+        a.mov_rr(7, 12);
+        a.syscall();
+
+        // prlimit64(0, RLIMIT_NOFILE, {cur: 16, max: 64}, NULL)
+        a.mov_imm64(0, 16);
+        a.store_rsp_off(0, 0);
+        a.mov_imm64(0, 64);
+        a.store_rsp_off(8, 0);
+        a.mov_imm64(0, SYS_PRLIMIT64);
+        a.mov_imm64(7, 0);
+        a.mov_imm64(6, RLIMIT_NOFILE);
+        a.lea_rsp_off(2, 0);
+        a.mov_imm64(10, 0);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+
+        a.emit_write_rodata(b"NOFILE_READY\n");
+        a.emit_nanosleep_ms(200);
+
+        // After restore, read from high FD 64 and write contents to stdout.
+        a.mov_imm64(0, SYS_READ);
+        a.mov_imm64(7, 64);
+        a.lea_rsp_off(6, 32);
+        a.mov_imm64(2, 256);
+        a.syscall();
+        a.cmp_rax_imm32(1);
+        a.jl(lbl_fail);
+        a.mov_rr(2, 0);
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_imm64(7, 1);
+        a.lea_rsp_off(6, 32);
+        a.syscall();
+
+        a.emit_write_rodata(b"HIGH_FD_OK\n");
+        a.add_rsp_imm32(320);
+        a.emit_exit(0);
+
+        a.bind(lbl_fail);
+        a.add_rsp_imm32(320);
+        a.emit_exit(46);
+        a.build_elf()
+    }
+
+    #[test]
+    fn guestfs_restore_preserves_high_fd_after_lowered_rlimit_nofile() {
+        let console = ConsoleTestGuard::install();
+        let tmp = TempDirGuard::new("rvisor-guestfs-nofile-659");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
+        let orig_job = JobId::new(6, 594);
+
+        let elf = build_high_fd_lowered_nofile_elf();
+        let mut parent = RunningSandbox::launch_on_backend(
+            PlatformBackend::Auto,
+            cold_boot(elf, "nofile-guest"),
+        )
+        .expect("launch nofile-guest");
+
+        assert!(
+            console
+                .capture
+                .wait_for("NOFILE_READY\n", Duration::from_secs(5)),
+            "guest should open fd 64 and lower RLIMIT_NOFILE; console:\n{}",
+            console.capture.text()
+        );
+
+        let committed = parent
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(orig_job, HostArch::X86_64),
+            )
+            .expect("live snapshot with high guestfs fd and lowered RLIMIT_NOFILE");
+        assert!(committed.manifest.guestfs_state.is_some());
+
+        let _ = parent.send_sigkill();
+        let pcomp = parent
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("parent teardown");
+        assert_eq!(pcomp.live_frames_after_teardown, 0);
+
+        console.capture.clear();
+        let (mut resumed, _) = RunningSandbox::restore_on_backend(
+            PlatformBackend::Auto,
+            &store,
+            &committed.manifest_id,
+            RestoreOptions::resume(1),
+        )
+        .expect("resume restore with high fd above lowered RLIMIT_NOFILE");
+        let rcomp = resumed
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("resumed completion");
+        let out = console.capture.text();
+        assert_eq!(
+            rcomp.result.expect("resumed run loop ok"),
+            TaskExit::GroupExited(0),
+            "resumed console:\n{out}"
+        );
+        assert_eq!(rcomp.live_frames_after_teardown, 0);
+        assert!(
+            out.contains("resumed 1") && out.contains("HIGH_FD_OK"),
+            "resumed guest should read fd 64 successfully:\n{out}"
+        );
     }
 }

@@ -957,30 +957,34 @@ impl RunningSandbox {
         let nofile = nofile
             .cur
             .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
-        let _ = fs.fd_table().set_nofile_limit(nofile);
 
         // Restore `/run/rvisor/*` open FDs, signal registrations, active holds, and
-        // pending transaction state BEFORE `spawn_runner` fires `record_resume` /
-        // `on_clone_restore` (Issue #659).
-        if let Some(guestfs_bytes) = restored.manifest.guestfs_state.as_deref()
-            && let Err(err) =
+        // pending transaction state BEFORE applying a potentially lowered `RLIMIT_NOFILE`
+        // and BEFORE `spawn_runner` fires `record_resume` / `on_clone_restore` (Issue #659).
+        if let Some(guestfs_bytes) = restored.manifest.guestfs_state.as_deref() {
+            let _ = fs
+                .fd_table()
+                .set_nofile_limit(rvisor_kernel_fs::MAX_FD_LIMIT);
+            if let Err(err) =
                 fs.restore_guestfs_state(&setup_thread, thread_group, tgid, guestfs_bytes)
-        {
-            teardown_task_and_mm(
-                &tasks,
-                mm.as_ref(),
-                Some(owner),
-                0,
-                thread_group,
-                as_handle,
-                &restored.lazy_backing_files,
-                &restored.restored_files,
-                &setup_thread,
-            );
-            fs.teardown(&setup_thread);
-            drop(mm);
-            return Err(WardenError::Snapshot(err));
+            {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &restored.lazy_backing_files,
+                    &restored.restored_files,
+                    &setup_thread,
+                );
+                fs.teardown(&setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(err));
+            }
         }
+        let _ = fs.fd_table().set_nofile_limit(nofile);
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,

@@ -2301,7 +2301,8 @@ fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
             open_flags: OpenFlags::RDWR.bits(),
             cloexec: false,
             offset: 0,
-            open_id: hold_open_id,
+            desc_id: 1,
+            attr_open_id: Some(hold_open_id),
         },
         GuestFsOpenFd {
             fd: snap_fd,
@@ -2309,7 +2310,8 @@ fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
             open_flags: OpenFlags::RDWR.bits(),
             cloexec: false,
             offset: 0,
-            open_id: snap_open_id,
+            desc_id: 2,
+            attr_open_id: Some(snap_open_id),
         },
     ];
     let exported = fx
@@ -2421,6 +2423,17 @@ fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
     let sink_c = Arc::new(RecordingSink(Mutex::new(Vec::new())));
     fx_c.guestfs.set_signal_sink(Some(Arc::clone(&sink_c) as _));
 
+    let c_hold_fd = fx_c
+        .vfs
+        .open(
+            &fx_c.thread,
+            fx_c.ctx,
+            &fx_c.fds,
+            b"/run/rvisor/hold",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
     let c_snap_fd = fx_c
         .vfs
         .open(
@@ -2432,15 +2445,25 @@ fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
             0,
         )
         .unwrap();
-    let c_snap_oid = {
+    let (c_hold_oid, c_snap_oid) = {
         let pin = fx_c.thread.pin();
-        fx_c.vfs
+        let c_list = fx_c.fds.list_open_fds();
+        let c_hold_oid = fx_c
+            .vfs
             .file_table()
-            .meta_lockfree(&pin, fx_c.fds.list_open_fds()[0].1)
+            .meta_lockfree(&pin, c_list[0].1)
             .unwrap()
-            .backend_id
+            .backend_id;
+        let c_snap_oid = fx_c
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, c_list[1].1)
+            .unwrap()
+            .backend_id;
+        (c_hold_oid, c_snap_oid)
     };
     let mut c_map = HashMap::new();
+    c_map.insert(hold_open_id, c_hold_oid);
     c_map.insert(snap_open_id, c_snap_oid);
 
     let tg_c = Handle::<ThreadGroup>::from_raw_parts(3, 1);
@@ -2472,9 +2495,49 @@ fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
         Some("cloned")
     );
 
+    fx_c.vfs.close(&fx_c.thread, &fx_c.fds, c_hold_fd).unwrap();
     fx_c.vfs.close(&fx_c.thread, &fx_c.fds, c_snap_fd).unwrap();
     fx.vfs.close(&fx.thread, &fx.fds, hold_fd).unwrap();
     fx.vfs.close(&fx.thread, &fx.fds, snap_fd).unwrap();
+}
+
+#[test]
+fn restore_snapshot_state_rejects_mismatched_open_id_binding() {
+    use rvisor_warden_guestfs::{GuestFsOpenFd, GuestFsSnapshotState, SavedHold};
+    use std::collections::BTreeSet;
+
+    let fx = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(1, 77),
+        "tpl",
+        "us-east",
+        JobTier::OnDemand,
+    ));
+    let mismatched = GuestFsSnapshotState {
+        holds: vec![SavedHold {
+            open_id: 42,
+            kind: MaintenanceKind::Pause,
+            max_ms: 1000,
+            acked_events: BTreeSet::new(),
+        }],
+        open_fds: vec![GuestFsOpenFd {
+            fd: 3,
+            rel_path: "events".into(),
+            open_flags: OpenFlags::RDONLY.bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 1,
+            attr_open_id: Some(42),
+        }],
+        ..GuestFsSnapshotState::default()
+    };
+    let mut oid_map = HashMap::new();
+    oid_map.insert(42, 100);
+    assert_eq!(
+        fx.guestfs
+            .restore_snapshot_state(&mismatched, &oid_map, |_| None),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(fx.guestfs.active_hold_count(), 0);
 }
 
 #[test]

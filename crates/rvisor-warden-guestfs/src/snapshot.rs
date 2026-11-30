@@ -6,7 +6,8 @@
 //! - `/run/rvisor/signal` per-thread-group catchable signal registrations (keyed by `tgid`)
 //! - `/run/rvisor/hold` open-FD-scoped maintenance holds
 //! - Open `/run/rvisor/*` file descriptors (exact FD number, relative path, open flags,
-//!   `O_CLOEXEC`, seek offset, and pre-snapshot `open_id` for `dup()` correlation)
+//!   `O_CLOEXEC`, seek offset, per-OFD `desc_id` for `dup()` correlation, and optional
+//!   pre-snapshot `attr_open_id` for non-`O_PATH` `FileKind::ATTR` files)
 //! - `/run/rvisor/snapshot` and `/run/rvisor/fork` per-open transaction states (pending,
 //!   ready, or failed) so pending transactions resolve cleanly as `resumed` or `cloned`
 //!   on restore without returning `EBADF`.
@@ -15,6 +16,7 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_fs::OpenFlags;
 use rvisor_kernel_task::{is_uncatchable, is_valid_signal};
 
 use crate::events::{EventCounters, EventKey};
@@ -74,9 +76,13 @@ pub struct GuestFsOpenFd {
     pub cloexec: bool,
     /// Current file seek offset.
     pub offset: u64,
-    /// Pre-snapshot `AttrFileStore` `open_id` (`FileDescMeta::backend_id`), used to
-    /// correlate `dup()`ed FDs, holds, `events` `seen_generation`, and transactions.
-    pub open_id: u64,
+    /// Per-open-file-description identifier assigned at capture time so `dup()`ed FDs
+    /// share one open file description regardless of file kind (`ATTR`, `DIR`, or `O_PATH`),
+    /// while independent opens always receive distinct `desc_id`s.
+    pub desc_id: u64,
+    /// Pre-snapshot `AttrFileStore` `open_id` (`FileDescMeta::backend_id`) for non-`O_PATH`
+    /// `FileKind::ATTR` open file descriptions; `None` for directories and `O_PATH` FDs.
+    pub attr_open_id: Option<u64>,
 }
 
 /// Persisted status of an open `/run/rvisor/snapshot` or `/run/rvisor/fork` transaction.
@@ -176,7 +182,14 @@ impl GuestFsSnapshotState {
             out.extend_from_slice(&fd.open_flags.to_le_bytes());
             out.push(u8::from(fd.cloexec));
             out.extend_from_slice(&fd.offset.to_le_bytes());
-            out.extend_from_slice(&fd.open_id.to_le_bytes());
+            out.extend_from_slice(&fd.desc_id.to_le_bytes());
+            match fd.attr_open_id {
+                None => out.push(0u8),
+                Some(open_id) => {
+                    out.push(1u8);
+                    out.extend_from_slice(&open_id.to_le_bytes());
+                }
+            }
         }
 
         // Events per-open seen_generation
@@ -312,14 +325,21 @@ impl GuestFsSnapshotState {
             let open_flags = r.read_u32()?;
             let cloexec = r.read_bool("open_fd.cloexec")?;
             let offset = r.read_u64()?;
-            let open_id = r.read_u64()?;
+            let desc_id = r.read_u64()?;
+            let has_attr_open_id = r.read_bool("open_fd.has_attr_open_id")?;
+            let attr_open_id = if has_attr_open_id {
+                Some(r.read_u64()?)
+            } else {
+                None
+            };
             open_fds.push(GuestFsOpenFd {
                 fd,
                 rel_path,
                 open_flags,
                 cloexec,
                 offset,
-                open_id,
+                desc_id,
+                attr_open_id,
             });
         }
 
@@ -421,7 +441,7 @@ impl GuestFsSnapshotState {
             )));
         }
 
-        Ok(Self {
+        let state = Self {
             events,
             lifetime,
             next_tx_gen,
@@ -430,7 +450,148 @@ impl GuestFsSnapshotState {
             open_fds,
             events_open_seen,
             transactions,
-        })
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Validate all structural invariants and cross-table `open_id` bindings.
+    pub fn validate(&self) -> Result<(), GuestFsSnapshotDecodeError> {
+        let mut seen_signals: BTreeSet<(u32, EventKey)> = BTreeSet::new();
+        for sig in &self.signals {
+            if !is_valid_signal(sig.signo) || is_uncatchable(sig.signo) {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "invalid or uncatchable signal {} in GuestFsSnapshotState",
+                    sig.signo
+                )));
+            }
+            if !seen_signals.insert((sig.tgid, sig.event)) {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "duplicate signal registration for tgid {} event {:?}",
+                    sig.tgid, sig.event
+                )));
+            }
+        }
+
+        let mut seen_fds: BTreeSet<u32> = BTreeSet::new();
+        let mut desc_specs: BTreeMap<u64, &GuestFsOpenFd> = BTreeMap::new();
+        let mut attr_open_fds: BTreeMap<u64, &GuestFsOpenFd> = BTreeMap::new();
+
+        for fd in &self.open_fds {
+            validate_rel_path(&fd.rel_path)?;
+            if !seen_fds.insert(fd.fd) {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "duplicate fd {} in GuestFsSnapshotState",
+                    fd.fd
+                )));
+            }
+            let is_opath = OpenFlags::from_bits(fd.open_flags).contains(OpenFlags::PATH);
+            if is_opath && fd.attr_open_id.is_some() {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "O_PATH fd {} cannot carry attr_open_id",
+                    fd.fd
+                )));
+            }
+            if let Some(first) = desc_specs.get(&fd.desc_id) {
+                if first.rel_path != fd.rel_path
+                    || first.open_flags != fd.open_flags
+                    || first.offset != fd.offset
+                    || first.attr_open_id != fd.attr_open_id
+                {
+                    return Err(GuestFsSnapshotDecodeError(format!(
+                        "duplicated open_fds sharing desc_id {} disagree (fd {} vs fd {})",
+                        fd.desc_id, first.fd, fd.fd
+                    )));
+                }
+            } else {
+                desc_specs.insert(fd.desc_id, fd);
+                if let Some(oid) = fd.attr_open_id
+                    && attr_open_fds.insert(oid, fd).is_some()
+                {
+                    return Err(GuestFsSnapshotDecodeError(format!(
+                        "attr_open_id {oid} claimed by multiple distinct desc_ids"
+                    )));
+                }
+            }
+        }
+
+        let mut seen_hold_open_ids: BTreeSet<u64> = BTreeSet::new();
+        for hold in &self.holds {
+            if !seen_hold_open_ids.insert(hold.open_id) {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "duplicate hold open_id {}",
+                    hold.open_id
+                )));
+            }
+            match attr_open_fds.get(&hold.open_id) {
+                Some(fd) if fd.rel_path == "hold" => {}
+                _ => {
+                    return Err(GuestFsSnapshotDecodeError(format!(
+                        "hold open_id {} does not match a non-O_PATH open FD for \"hold\"",
+                        hold.open_id
+                    )));
+                }
+            }
+        }
+
+        let mut seen_events_open_ids: BTreeSet<u64> = BTreeSet::new();
+        for &(open_id, _) in &self.events_open_seen {
+            if !seen_events_open_ids.insert(open_id) {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "duplicate events_open_seen open_id {open_id}"
+                )));
+            }
+            match attr_open_fds.get(&open_id) {
+                Some(fd) if fd.rel_path == "events" => {}
+                _ => {
+                    return Err(GuestFsSnapshotDecodeError(format!(
+                        "events_open_seen open_id {open_id} does not match a non-O_PATH open FD for \"events\""
+                    )));
+                }
+            }
+        }
+
+        let mut seen_tx_open_ids: BTreeSet<u64> = BTreeSet::new();
+        for tx in &self.transactions {
+            if !seen_tx_open_ids.insert(tx.open_id) {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "duplicate transaction open_id {}",
+                    tx.open_id
+                )));
+            }
+            match (tx.kind, &tx.request) {
+                (TxKind::Snapshot, TxRequest::Snapshot(_)) | (TxKind::Fork, TxRequest::Fork(_)) => {
+                }
+                _ => {
+                    return Err(GuestFsSnapshotDecodeError(format!(
+                        "TxKind/TxRequest mismatch for open_id {}",
+                        tx.open_id
+                    )));
+                }
+            }
+            if let SavedTxStatus::Failed(raw) = tx.status
+                && raw <= 0
+            {
+                return Err(GuestFsSnapshotDecodeError(format!(
+                    "invalid errno {raw} in failed tx status"
+                )));
+            }
+            let expected_path = match tx.kind {
+                TxKind::Snapshot => "snapshot",
+                TxKind::Fork => "fork",
+            };
+            match attr_open_fds.get(&tx.open_id) {
+                Some(fd) if fd.rel_path == expected_path => {}
+                _ => {
+                    return Err(GuestFsSnapshotDecodeError(format!(
+                        "transaction open_id {} does not match a non-O_PATH open FD for {expected_path:?}",
+                        tx.open_id
+                    )));
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -662,7 +823,8 @@ mod tests {
                     open_flags: OpenFlags::RDONLY.bits(),
                     cloexec: true,
                     offset: 0,
-                    open_id: 9,
+                    desc_id: 1,
+                    attr_open_id: Some(9),
                 },
                 GuestFsOpenFd {
                     fd: 4,
@@ -670,7 +832,8 @@ mod tests {
                     open_flags: OpenFlags::RDWR.bits(),
                     cloexec: false,
                     offset: 0,
-                    open_id: 10,
+                    desc_id: 2,
+                    attr_open_id: Some(10),
                 },
                 GuestFsOpenFd {
                     fd: 5,
@@ -678,7 +841,8 @@ mod tests {
                     open_flags: OpenFlags::RDWR.bits(),
                     cloexec: false,
                     offset: 0,
-                    open_id: 11,
+                    desc_id: 3,
+                    attr_open_id: Some(11),
                 },
                 GuestFsOpenFd {
                     fd: 6,
@@ -686,7 +850,36 @@ mod tests {
                     open_flags: OpenFlags::RDWR.bits(),
                     cloexec: true,
                     offset: 4,
-                    open_id: 12,
+                    desc_id: 4,
+                    attr_open_id: Some(12),
+                },
+                GuestFsOpenFd {
+                    fd: 7,
+                    rel_path: "".into(),
+                    open_flags: OpenFlags::RDONLY.bits(),
+                    cloexec: false,
+                    offset: 0,
+                    desc_id: 5,
+                    attr_open_id: None,
+                },
+                GuestFsOpenFd {
+                    fd: 8,
+                    rel_path: "meta".into(),
+                    open_flags: (OpenFlags::RDONLY | OpenFlags::PATH).bits(),
+                    cloexec: true,
+                    offset: 0,
+                    desc_id: 6,
+                    attr_open_id: None,
+                },
+                // dup() of fd 4 (`hold`): same desc_id and OFD fields, different cloexec
+                GuestFsOpenFd {
+                    fd: 9,
+                    rel_path: "hold".into(),
+                    open_flags: OpenFlags::RDWR.bits(),
+                    cloexec: true,
+                    offset: 0,
+                    desc_id: 2,
+                    attr_open_id: Some(10),
                 },
             ],
             events_open_seen: vec![(9, 8)],
@@ -765,5 +958,126 @@ mod tests {
         let mut abs_path = state.clone();
         abs_path.open_fds[0].rel_path = "/events".into();
         assert!(GuestFsSnapshotState::decode_bytes(&abs_path.encode_bytes()).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_duplicates_disagreeing_dups_and_mismatched_open_id_bindings() {
+        let base = sample_state();
+
+        // 1. Duplicate fd number
+        let mut dup_fd = base.clone();
+        dup_fd.open_fds.push(GuestFsOpenFd {
+            fd: 3,
+            rel_path: "meta".into(),
+            open_flags: OpenFlags::RDONLY.bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 99,
+            attr_open_id: None,
+        });
+        assert!(GuestFsSnapshotState::decode_bytes(&dup_fd.encode_bytes()).is_err());
+
+        // 2. Duplicate (tgid, event) in signals
+        let mut dup_sig = base.clone();
+        dup_sig.signals.push(SavedSignalRegistration {
+            tgid: 1,
+            event: EventKey::Resumed,
+            signo: SIGUSR2,
+        });
+        assert!(GuestFsSnapshotState::decode_bytes(&dup_sig.encode_bytes()).is_err());
+
+        // 3. Duplicate open_id in holds
+        let mut dup_hold = base.clone();
+        let hold0 = dup_hold.holds[0].clone();
+        dup_hold.holds.push(hold0);
+        assert!(GuestFsSnapshotState::decode_bytes(&dup_hold.encode_bytes()).is_err());
+
+        // 4. Duplicate open_id in events_open_seen
+        let mut dup_seen = base.clone();
+        dup_seen.events_open_seen.push((9, 9));
+        assert!(GuestFsSnapshotState::decode_bytes(&dup_seen.encode_bytes()).is_err());
+
+        // 5. Duplicate open_id in transactions
+        let mut dup_tx = base.clone();
+        let tx0 = dup_tx.transactions[0].clone();
+        dup_tx.transactions.push(tx0);
+        assert!(GuestFsSnapshotState::decode_bytes(&dup_tx.encode_bytes()).is_err());
+
+        // 6. dup()ed open_fds sharing desc_id disagreeing on rel_path / open_flags / offset / attr_open_id
+        let mut bad_dup_path = base.clone();
+        bad_dup_path.open_fds[6].rel_path = "events".into();
+        assert!(GuestFsSnapshotState::decode_bytes(&bad_dup_path.encode_bytes()).is_err());
+
+        let mut bad_dup_flags = base.clone();
+        bad_dup_flags.open_fds[6].open_flags = OpenFlags::RDONLY.bits();
+        assert!(GuestFsSnapshotState::decode_bytes(&bad_dup_flags.encode_bytes()).is_err());
+
+        let mut bad_dup_offset = base.clone();
+        bad_dup_offset.open_fds[6].offset = 123;
+        assert!(GuestFsSnapshotState::decode_bytes(&bad_dup_offset.encode_bytes()).is_err());
+
+        let mut bad_dup_attr = base.clone();
+        bad_dup_attr.open_fds[6].attr_open_id = Some(999);
+        assert!(GuestFsSnapshotState::decode_bytes(&bad_dup_attr.encode_bytes()).is_err());
+
+        // 7. Distinct desc_ids claiming the same attr_open_id
+        let mut aliased_attr = base.clone();
+        aliased_attr.open_fds.push(GuestFsOpenFd {
+            fd: 10,
+            rel_path: "hold".into(),
+            open_flags: OpenFlags::RDWR.bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 77,
+            attr_open_id: Some(10),
+        });
+        assert!(GuestFsSnapshotState::decode_bytes(&aliased_attr.encode_bytes()).is_err());
+
+        // 8. O_PATH FD carrying attr_open_id
+        let mut opath_attr = base.clone();
+        opath_attr.open_fds.push(GuestFsOpenFd {
+            fd: 10,
+            rel_path: "hold".into(),
+            open_flags: (OpenFlags::RDONLY | OpenFlags::PATH).bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 78,
+            attr_open_id: Some(777),
+        });
+        assert!(GuestFsSnapshotState::decode_bytes(&opath_attr.encode_bytes()).is_err());
+
+        // 9. Mismatched open_id bindings:
+        //    - SavedHold pointing to "events" (open_id 9)
+        let mut hold_on_events = base.clone();
+        hold_on_events.holds[0].open_id = 9;
+        assert!(GuestFsSnapshotState::decode_bytes(&hold_on_events.encode_bytes()).is_err());
+
+        //    - SavedHold pointing to an O_PATH FD (no attr_open_id)
+        let mut hold_on_opath = base.clone();
+        hold_on_opath.open_fds[1].open_flags |= OpenFlags::PATH.bits();
+        hold_on_opath.open_fds[1].attr_open_id = None;
+        hold_on_opath.open_fds[6].open_flags |= OpenFlags::PATH.bits();
+        hold_on_opath.open_fds[6].attr_open_id = None;
+        assert!(GuestFsSnapshotState::decode_bytes(&hold_on_opath.encode_bytes()).is_err());
+
+        //    - events_open_seen pointing to "hold" (open_id 10)
+        let mut seen_on_hold = base.clone();
+        seen_on_hold.events_open_seen[0].0 = 10;
+        assert!(GuestFsSnapshotState::decode_bytes(&seen_on_hold.encode_bytes()).is_err());
+
+        //    - Snapshot tx pointing to "fork" (open_id 12)
+        let mut snap_on_fork = base.clone();
+        snap_on_fork.transactions[0].open_id = 12;
+        assert!(GuestFsSnapshotState::decode_bytes(&snap_on_fork.encode_bytes()).is_err());
+
+        //    - Fork tx pointing to "snapshot" (open_id 11)
+        let mut fork_on_snap = base.clone();
+        fork_on_snap.transactions[1].open_id = 11;
+        assert!(GuestFsSnapshotState::decode_bytes(&fork_on_snap.encode_bytes()).is_err());
+
+        //    - Dangling open_id not present in open_fds
+        let mut dangling_hold = base;
+        dangling_hold.holds[0].open_id = 9999;
+        assert!(GuestFsSnapshotState::decode_bytes(&dangling_hold.encode_bytes()).is_err());
     }
 }
