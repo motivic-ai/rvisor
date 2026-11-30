@@ -3297,3 +3297,82 @@ fn rebase_subpage_handles_server_truncate_full_page_fast_path_retry_cap_and_resu
     );
     mount_a.close(h_r).unwrap();
 }
+
+#[test]
+fn flush_dir_batch_sets_snapshot_barrier_for_concurrent_writes_before_rebase() {
+    struct HookedTransport {
+        inner: Arc<MockVolumeServer>,
+        on_publish_dir_batch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl VolumeTransport for HookedTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            if matches!(envelope.request, VolumeRequest::PublishDirBatch { .. })
+                && let Some(hook) = self.on_publish_dir_batch.lock().unwrap().take()
+            {
+                hook();
+            }
+            self.inner.send_request(envelope)
+        }
+    }
+
+    let srv = MockVolumeServer::new(104);
+    let blobs = MockBlobStore::new();
+    let hooked = Arc::new(HookedTransport {
+        inner: Arc::clone(&srv),
+        on_publish_dir_batch: Mutex::new(None),
+    });
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(104, JobId::new(0, 1), PlacementEpoch(1)),
+            Arc::clone(&hooked),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(104, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create a file under a directory lease and write [0..128) locally (`gen = 1`).
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let f = mount_a
+        .create(ROOT_INODE, "batched.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_a.write(h_a, 0, &[b'1'; 128]).unwrap();
+
+    // Inject a concurrent local write to [128..256) (`gen = 2`) while `PublishDirBatch` is in flight!
+    let mount_a_hook = Arc::clone(&mount_a);
+    *hooked.on_publish_dir_batch.lock().unwrap() = Some(Box::new(move || {
+        mount_a_hook.write(h_a, 128, &[b'2'; 128]).unwrap();
+    }));
+
+    // Flush the dir batch: commits [0..128) at v1 while [128..256) stays dirty with `base_version=1`.
+    mount_a.flush_dir_batch(ROOT_INODE).unwrap();
+    assert_eq!(mount_a.dirty_bytes(f.inode), 256);
+
+    // Mount B now opens the published file and updates [0..128) to 'B' (v1 -> v2).
+    let h_b = mount_b.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_b.write(h_b, 0, &[b'B'; 128]).unwrap();
+    mount_b.close(h_b).unwrap();
+
+    // Mount A now publishes its remaining dirty write [128..256):
+    // RebaseSubPage MUST re-apply ONLY [128..256) and preserve Mount B's [0..128) = 'B'!
+    mount_a.close(h_a).unwrap();
+
+    let h_r = mount_b.open(f.inode, OpenFlags::READ_ONLY).unwrap();
+    let final_bytes = mount_b.read(h_r, 0, 256).unwrap();
+    mount_b.close(h_r).unwrap();
+    assert_eq!(&final_bytes[0..128], &vec![b'B'; 128][..]);
+    assert_eq!(&final_bytes[128..256], &vec![b'2'; 128][..]);
+}

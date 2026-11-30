@@ -698,11 +698,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 } = op
                 {
                     let snap_opt = {
-                        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache.inodes.get(inode).and_then(|e| {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.inodes.get_mut(inode).and_then(|e| {
                             if e.has_dirty_data() {
                                 Some((
-                                    e.snapshot_all_dirty(),
+                                    e.snapshot_dirty_chunk_for_publish(usize::MAX),
                                     e.local_size,
                                     e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
                                 ))

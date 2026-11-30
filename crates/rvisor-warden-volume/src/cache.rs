@@ -464,9 +464,9 @@ impl InodeCacheEntry {
             let remove_dirty = match self.dirty_pages.get_mut(&file_offset) {
                 Some(dirty) if dirty.write_gen == snap_gen => true,
                 Some(dirty) => {
-                    // Concurrent write landed while publish was in flight; rebase its base
-                    // version and retain ONLY dirty ranges written after `snap_gen`.
-                    dirty.base_version = new_ver;
+                    // Concurrent write landed while publish was in flight; advance base version
+                    // monotonically and retain ONLY dirty ranges written after `snap_gen`.
+                    dirty.base_version = dirty.base_version.max(new_ver);
                     dirty.dirty_ranges.retain(|r| r.write_gen > snap_gen);
                     false
                 }
@@ -757,7 +757,9 @@ fn slice_backing(backing: &ExtentBacking, rel_offset: u64, new_len: u64) -> Opti
 }
 
 /// Insert `[start, end)` at `write_gen` into sorted non-overlapping `ranges`, splitting any
-/// overlapping intervals and coalescing adjacent ranges on the same side of `snapshot_barrier_gen`.
+/// overlapping intervals and coalescing adjacent ranges only when both are strictly newer than
+/// `snapshot_barrier_gen` (or carry the exact same `write_gen`), so distinct pre-barrier
+/// snapshot generations can never merge and defeat `retain(|r| r.write_gen > snap_gen)`.
 fn record_dirty_range(
     ranges: &mut Vec<DirtyRange>,
     start: u16,
@@ -769,13 +771,23 @@ fn record_dirty_range(
         return;
     }
 
+    let can_coalesce = |a_gen: u64, b_gen: u64| -> bool {
+        a_gen == b_gen || (a_gen > snapshot_barrier_gen && b_gen > snapshot_barrier_gen)
+    };
+
     // Fast path 1: empty or pure tail append / coalesce (common sequential write case).
+    if ranges.is_empty() {
+        ranges.push(DirtyRange {
+            start,
+            end,
+            write_gen,
+        });
+        return;
+    }
     if let Some(last) = ranges.last_mut()
         && start >= last.end
     {
-        if start == last.end
-            && (last.write_gen > snapshot_barrier_gen) == (write_gen > snapshot_barrier_gen)
-        {
+        if start == last.end && can_coalesce(last.write_gen, write_gen) {
             last.end = end;
             last.write_gen = last.write_gen.max(write_gen);
         } else {
@@ -851,7 +863,7 @@ fn record_dirty_range(
     for r in next {
         if let Some(prev) = ranges.last_mut()
             && prev.end == r.start
-            && (prev.write_gen > snapshot_barrier_gen) == (r.write_gen > snapshot_barrier_gen)
+            && can_coalesce(prev.write_gen, r.write_gen)
         {
             prev.end = r.end;
             prev.write_gen = prev.write_gen.max(r.write_gen);
@@ -989,5 +1001,98 @@ mod tests {
         entry.dirty_pages.get_mut(&0).unwrap().strict_version_check = true;
         assert!(!entry.rebase_dirty_page(0, 0, b"server-v2", 9, 2));
         assert_eq!(entry.dirty_pages.get(&0).unwrap().base_version, 0);
+    }
+
+    #[test]
+    fn pre_barrier_ranges_from_distinct_snapshots_never_coalesce() {
+        let mut entry = test_entry(0);
+
+        // Write 1: [0..128) at gen=1, then snapshot A captures gen=1 (`last_snapshot_gen = 1`).
+        entry.write_dirty_page(0, 0, &[b'1'; 128], None, 10);
+        let snap_a = entry.snapshot_dirty_chunk_for_publish(usize::MAX);
+        assert_eq!(snap_a.len(), 1);
+        assert_eq!(snap_a[0].write_gen, 1);
+
+        // Write 2: [128..256) at gen=2, then snapshot B captures gen=2 (`last_snapshot_gen = 2`).
+        entry.write_dirty_page(0, 128, &[b'2'; 128], None, 11);
+        let snap_b = entry.snapshot_dirty_chunk_for_publish(usize::MAX);
+        assert_eq!(snap_b[0].write_gen, 2);
+
+        // Write 3: [0..64) at gen=3 enters general overlap path with barrier=2.
+        // Adjacent pre-barrier ranges {64..128, gen=1} and {128..256, gen=2} MUST NOT coalesce!
+        entry.write_dirty_page(0, 0, &[b'3'; 64], None, 12);
+        assert_eq!(
+            entry.dirty_pages.get(&0).unwrap().dirty_ranges,
+            vec![
+                DirtyRange {
+                    start: 0,
+                    end: 64,
+                    write_gen: 3,
+                },
+                DirtyRange {
+                    start: 64,
+                    end: 128,
+                    write_gen: 1,
+                },
+                DirtyRange {
+                    start: 128,
+                    end: 256,
+                    write_gen: 2,
+                },
+            ]
+        );
+
+        // Snapshot A (gen=1) commits v1 -> mark_published MUST drop {64..128, gen=1} while keeping
+        // {0..64, gen=3} and {128..256, gen=2}, so a subsequent rebase onto another sandbox's v2
+        // write to [64..128) NEVER clobbers [64..128)!
+        entry.mark_published(
+            vec![(
+                0,
+                snap_a[0].write_gen,
+                Extent {
+                    file_offset: 0,
+                    len: 128,
+                    backing: ExtentBacking::Blob(BlobSlice {
+                        blob_id: rvisor_protocol::BlobId::new(
+                            rvisor_protocol::BlobTag::new(
+                                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                                rvisor_protocol::BlobClass::Data,
+                            ),
+                            [1u8; 32],
+                        ),
+                        offset: 0,
+                        len: 128,
+                    }),
+                    version: 1,
+                },
+                snap_a[0].bytes.clone(),
+            )],
+            128,
+            10,
+        );
+        assert_eq!(
+            entry.dirty_pages.get(&0).unwrap().dirty_ranges,
+            vec![
+                DirtyRange {
+                    start: 0,
+                    end: 64,
+                    write_gen: 3,
+                },
+                DirtyRange {
+                    start: 128,
+                    end: 256,
+                    write_gen: 2,
+                },
+            ]
+        );
+
+        // Remote sandbox updates [64..128) to 'R' at v2; local rebase MUST preserve 'R' in [64..128)!
+        let mut server_v2 = vec![b'1'; 128];
+        server_v2[64..128].fill(b'R');
+        assert!(entry.rebase_dirty_page(0, 1, &server_v2, 128, 2));
+        let page = entry.dirty_pages.get(&0).unwrap();
+        assert_eq!(&page.data[0..64], &vec![b'3'; 64][..]);
+        assert_eq!(&page.data[64..128], &vec![b'R'; 64][..]);
+        assert_eq!(&page.data[128..256], &vec![b'2'; 128][..]);
     }
 }
