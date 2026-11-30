@@ -9,8 +9,8 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, LeaderTerm,
-    LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
 use crate::log::{
@@ -158,6 +158,7 @@ pub struct PendingCreate {
 pub struct JobSummary {
     pub job_id: JobId,
     pub tenant_id: TenantId,
+    pub runtime: JobRuntime,
     pub state: JobState,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
@@ -602,6 +603,7 @@ impl ControlMessage {
                 for s in jobs {
                     payload.extend_from_slice(&s.job_id.to_le_bytes());
                     put_u64(&mut payload, s.tenant_id);
+                    payload.push(s.runtime as u8);
                     payload.push(s.state as u8);
                     put_u64(&mut payload, s.worker_id);
                     put_u32(&mut payload, s.attempt.0);
@@ -1033,6 +1035,7 @@ impl ControlMessage {
                 for _ in 0..count {
                     let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                     let tenant_id = cur.get_u64()?;
+                    let runtime = JobRuntime::from_u8(cur.get_u8()?)?;
                     let state = JobState::from_u8(cur.get_u8()?)?;
                     let worker_id = cur.get_u64()?;
                     let attempt = Attempt(cur.get_u32()?);
@@ -1061,6 +1064,7 @@ impl ControlMessage {
                     jobs.push(JobSummary {
                         job_id,
                         tenant_id,
+                        runtime,
                         state,
                         worker_id,
                         attempt,
