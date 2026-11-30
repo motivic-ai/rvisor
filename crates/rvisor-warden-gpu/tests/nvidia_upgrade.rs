@@ -1284,15 +1284,15 @@ mod linux_broker {
             "real NV20_SUBDEVICE_0 alloc failed"
         );
 
-        // 4. Warden A allocates real NV01_MEMORY_SYSTEM_OS_DESCRIPTOR (pins 2 MiB in broker!).
+        // 4. Warden A allocates real NV01_MEMORY_SYSTEM_OS_DESCRIPTOR on /dev/nvidia0
+        //    (pins 2 MiB in broker; flags = MAPPING_NO_MAP | COHERENCY_CACHED | PHYSICALITY_NONCONTIGUOUS).
         let os_desc = NvIoctlNvos02ParametersWithFd {
             params: Nvos02Parameters {
                 h_root: NvHandle(h_client),
                 h_object_parent: NvHandle(H_DEV),
                 h_object_new: NvHandle(H_OSDESC),
                 h_class: c::NV01_MEMORY_SYSTEM_OS_DESCRIPTOR,
-                flags: (c::NVOS02_FLAGS_MAPPING_NO_MAP << c::NVOS02_FLAGS_MAPPING_SHIFT)
-                    | (c::NVOS02_FLAGS_ALLOC_NONE << c::NVOS02_FLAGS_ALLOC_SHIFT),
+                flags: 0x4000_1010,
                 p_memory: NvP64(PIN_VA),
                 limit: pin_len - 1,
                 status: 0,
@@ -1304,7 +1304,7 @@ mod linux_broker {
             proxy_a
                 .ioctl(
                     IoctlCaller::Guest,
-                    ctl.guest_fd,
+                    gpu.guest_fd,
                     nv_iowr(
                         c::NV_ESC_RM_ALLOC_MEMORY,
                         NvIoctlNvos02ParametersWithFd::SIZE
