@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use ring::hmac;
 use rvisor_protocol::{
-    CONSOLE_PROTOCOL_VERSION, ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse,
-    ConsoleStatus, DEFAULT_FRAME_VERSION, FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN,
-    SnapshotRequest, SnapshotResponse, TerminateRequest, TerminateResponse, WorkerMessage,
+    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CONSOLE_PROTOCOL_VERSION,
+    ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus,
+    DEFAULT_FRAME_VERSION, FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN, SnapshotRequest,
+    SnapshotResponse, TerminateRequest, TerminateResponse, WorkerMessage,
 };
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
@@ -63,20 +64,23 @@ impl From<io::Error> for WorkerRpcError {
 }
 
 /// Deliver a single [`TerminateRequest`] over TCP (`RVSP` framing) to `listen_addr`
-/// and read the correlated [`TerminateResponse`].
+/// and read the correlated [`TerminateResponse`]. When `peer_key` is `Some`, wraps the
+/// request in [`AuthenticatedTerminateRequest`] signed with HMAC-SHA256.
 pub(crate) fn send_terminate_request(
     listen_addr: &str,
     req: TerminateRequest,
     timeout: Duration,
+    peer_key: Option<&hmac::Key>,
 ) -> Result<TerminateResponse, WorkerRpcError> {
-    match call(
-        listen_addr,
-        WorkerMessage::TerminateRequest(req),
-        timeout,
-        None,
-    )?
-    .1
-    {
+    let msg = if peer_key.is_some() {
+        WorkerMessage::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest {
+            req,
+            auth: [0; 32],
+        })
+    } else {
+        WorkerMessage::TerminateRequest(req)
+    };
+    match call(listen_addr, msg, timeout, peer_key)?.1 {
         WorkerMessage::TerminateResponse(resp) if resp.job_id == req.job_id => Ok(resp),
         other => Err(unexpected_reply("TerminateRequest", req.job_id, &other)),
     }
@@ -84,20 +88,24 @@ pub(crate) fn send_terminate_request(
 
 /// Deliver a single [`SnapshotRequest`] to `listen_addr` and read the correlated
 /// [`SnapshotResponse`]; the worker answers after the snapshot commits (and, for a stop,
-/// after the sandbox exited), so `timeout` has to cover the whole snapshot.
+/// after the sandbox exited), so `timeout` has to cover the whole snapshot. When
+/// `peer_key` is `Some`, wraps the request in [`AuthenticatedSnapshotRequest`] signed
+/// with HMAC-SHA256.
 pub(crate) fn send_snapshot_request(
     listen_addr: &str,
     req: SnapshotRequest,
     timeout: Duration,
+    peer_key: Option<&hmac::Key>,
 ) -> Result<SnapshotResponse, WorkerRpcError> {
-    match call(
-        listen_addr,
-        WorkerMessage::SnapshotRequest(req),
-        timeout,
-        None,
-    )?
-    .1
-    {
+    let msg = if peer_key.is_some() {
+        WorkerMessage::AuthenticatedSnapshotRequest(AuthenticatedSnapshotRequest {
+            req,
+            auth: [0; 32],
+        })
+    } else {
+        WorkerMessage::SnapshotRequest(req)
+    };
+    match call(listen_addr, msg, timeout, peer_key)?.1 {
         WorkerMessage::SnapshotResponse(resp)
             if resp.job_id == req.job_id && resp.epoch == req.epoch =>
         {
