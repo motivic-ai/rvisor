@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    SEGV_ACCERR, SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet,
+    SEGV_ACCERR, SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSTOP, SIGTERM, SigInfo, SigSet,
 };
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
@@ -861,14 +861,18 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             if let Some(siginfo) = err.to_siginfo() {
                                 // If a synchronous fault occurs while attempting to re-execute a
                                 // rewound `StopTheWorld` syscall instruction, clear the STW
-                                // restart record so `SIGSEGV` is delivered immediately.
+                                // restart record so the fault signal is delivered immediately.
                                 if tasks.restart_record(&owner).kind()
                                     == rvisor_kernel_task::RestartKind::StopTheWorld
                                 {
                                     tasks.restart_record_mut(&mut owner).clear();
                                 }
-                                let _ =
-                                    tasks.force_task_signal(&mut owner, SIGSEGV, siginfo, thread);
+                                let _ = tasks.force_task_signal(
+                                    &mut owner,
+                                    siginfo.signo,
+                                    siginfo,
+                                    thread,
+                                );
                             } else {
                                 return Err(RunLoopError::Fault(err));
                             }
