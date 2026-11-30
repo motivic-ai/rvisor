@@ -2503,7 +2503,7 @@ impl<P: Platform> MmManager<P> {
             if vma.prot == Prot::NONE {
                 return Err(FaultError::access_error(addr));
             }
-            if access == Access::READ && !vma.prot.read() {
+            if access == Access::READ && !prot_allows_read(vma.prot) {
                 return Err(FaultError::access_error(addr));
             }
             if access == Access::WRITE && !vma.prot.write() {
@@ -2605,8 +2605,8 @@ impl<P: Platform> MmManager<P> {
                     vma.flags.is_private() && self.is_slice_externally_shared(&slot, page_slice);
                 if shared_private && vma.prot.write() {
                     let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
-                    // Break CoW immediately if explicit WRITE fault or write-only VMA.
-                    if access == Access::WRITE || ro_prot == Prot::NONE {
+                    // Break CoW immediately if explicit WRITE fault or `ro_prot` cannot satisfy `access`.
+                    if access == Access::WRITE || ro_prot_needs_write(ro_prot, access) {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
                             slot.platform_space,
@@ -2685,9 +2685,12 @@ impl<P: Platform> MmManager<P> {
 
             // Case 3: ALREADY mapped in Platform with `cur_prot`.
             Some((page_slice, Some(cur_prot))) => {
+                let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
                 let wants_write = vma.prot.write()
                     && !cur_prot.write()
-                    && (access == Access::WRITE || access.is_imprecise());
+                    && (access == Access::WRITE
+                        || access.is_imprecise()
+                        || ro_prot_needs_write(ro_prot, access));
 
                 if wants_write {
                     // Infer (or confirm) write fault!
@@ -2831,7 +2834,7 @@ impl<P: Platform> MmManager<P> {
                     let remaining = dst.len() - copied;
                     match active.find(cur_va) {
                         Some(run) => {
-                            if !run.vma_prot.read() {
+                            if !prot_allows_read(run.vma_prot) {
                                 return Err(MmError::Fault {
                                     addr: cur_va,
                                     copied,
@@ -2860,7 +2863,7 @@ impl<P: Platform> MmManager<P> {
                                 .try_read()
                                 .expect("active_lock guarantees reader safety");
                             if let Some(dev_run) = devices.find(cur_va) {
-                                if !dev_run.prot.read() {
+                                if !prot_allows_read(dev_run.prot) {
                                     return Err(MmError::Fault {
                                         addr: cur_va,
                                         copied,
@@ -4573,10 +4576,30 @@ fn stale_exec_view(run: &ActiveRun) -> bool {
         }
 }
 
+/// Whether a mapping with `prot` permits a read access.
+///
+/// On both Linux x86-64 (without PKU) and Linux arm64 (`AP[2:1]` has no EL0
+/// write-only encoding), hardware page tables have no write-only permission bit,
+/// so `PROT_WRITE` implies read permission for page faults and guest reads while
+/// `VmaEntry.prot` (and `/proc/<pid>/maps`) preserves the requested `w` without `r`.
+#[inline]
+pub(crate) const fn prot_allows_read(prot: Prot) -> bool {
+    prot.read() || prot.write()
+}
+
+/// Whether stripping `Prot::WRITE` (`ro_prot`) cannot satisfy `access` — true
+/// when the VMA is pure `PROT_WRITE` (`ro_prot == Prot::NONE`) or when a read
+/// faults on `PROT_WRITE | PROT_EXEC` (`-wx`, where `ro_prot == Prot::EXEC`
+/// does not permit `Access::READ`).
+#[inline]
+pub(crate) const fn ro_prot_needs_write(ro_prot: Prot, access: Access) -> bool {
+    ro_prot.0 == Prot::NONE.0 || (access.0 == Access::READ.0 && !ro_prot.read())
+}
+
 #[inline]
 pub(crate) const fn prot_satisfies_access(prot: Prot, access: Access) -> bool {
     if access.0 == Access::READ.0 {
-        prot.read()
+        prot_allows_read(prot)
     } else if access.0 == Access::WRITE.0 {
         prot.write()
     } else if access.0 == Access::EXEC.0 {
