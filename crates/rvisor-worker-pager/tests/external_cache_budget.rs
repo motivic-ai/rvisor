@@ -11,8 +11,26 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+/// Serializes `Command::spawn()` (`fork` + `execve`) against tests that rely on `drop(File)`
+/// immediately releasing a shared `flock` for eviction. Even though Rust sets `O_CLOEXEC`, a
+/// concurrent `fork()` in another test thread briefly duplicates every open file description in
+/// the process until `execve()` finishes; if `drop(File)` + eviction probe land inside that
+/// window, the pre-`execve` child still holds the shared `flock`.
+static FORK_FLOCK_LOCK: RwLock<()> = RwLock::new(());
+
+fn spawn_python_lease_helper(py_script: &str, path: &Path) -> std::io::Result<Child> {
+    let _fork_guard = FORK_FLOCK_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    Command::new("python3")
+        .args(["-c", py_script])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+}
 
 use rvisor_blob::{BlobError, BucketMountGrant, ExternalPin, MemoryStore, S3Credentials};
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
@@ -179,6 +197,7 @@ fn read_all(file: &mut File) -> Vec<u8> {
 
 #[test]
 fn startup_scan_counts_preexisting_files_and_evicts_on_growth() {
+    let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = UniqueTempDir::new("startup-scan");
     let ext_t1 = tmp.path().join("ext").join("101");
     let ext_t2 = tmp.path().join("ext").join("202");
@@ -233,6 +252,7 @@ fn startup_scan_counts_preexisting_files_and_evicts_on_growth() {
 
 #[test]
 fn global_budget_evicts_lru_unlocked_and_preserves_mru() {
+    let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = UniqueTempDir::new("global-lru");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "a.bin", vec![0xA1u8; 4096]);
@@ -291,6 +311,7 @@ fn global_budget_evicts_lru_unlocked_and_preserves_mru() {
 
 #[test]
 fn per_tenant_budget_isolates_tenant_a_churn_from_tenant_b() {
+    let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = UniqueTempDir::new("per-tenant-cap");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "t1-a.bin", vec![0x11u8; 4096]);
@@ -358,6 +379,7 @@ fn per_tenant_budget_isolates_tenant_a_churn_from_tenant_b() {
 
 #[test]
 fn eviction_skips_locked_files_and_refuses_with_quota_exceeded_without_orphans() {
+    let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = UniqueTempDir::new("locked-quota");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "obj1.bin", vec![0x01u8; 4096]);
@@ -553,14 +575,7 @@ print("LEASED", flush=True)
 sys.stdin.readline()
 os.close(fd)
 "#;
-        if let Ok(child) = Command::new("python3")
-            .args(["-c", py_script])
-            .arg(&leased_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        if let Ok(child) = spawn_python_lease_helper(py_script, &leased_path) {
             let mut guard = ChildGuard::new(child);
             let mut reader = BufReader::new(guard.child_mut().stdout.take().unwrap());
             let mut line = String::new();
@@ -596,6 +611,7 @@ os.close(fd)
 
 #[test]
 fn pager_config_wires_external_cache_budgets() {
+    let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = UniqueTempDir::new("pager-cfg-wire");
     let mut cfg = PagerConfig::new(tmp.path().join("cache"));
     cfg.max_ext_cache_bytes = Some(16 * 1024);
@@ -887,14 +903,7 @@ print("LEASED", flush=True)
 sys.stdin.readline()
 os.close(fd)
 "#;
-        if let Ok(child) = Command::new("python3")
-            .args(["-c", py_script])
-            .arg(&path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        if let Ok(child) = spawn_python_lease_helper(py_script, &path) {
             let mut guard = ChildGuard::new(child);
             let mut reader = BufReader::new(guard.child_mut().stdout.take().unwrap());
             let mut line = String::new();
