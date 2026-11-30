@@ -15,6 +15,7 @@ pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_GET_ROBUST_LIST_ARM64 as us
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_GET_ROBUST_LIST_X86_64 as usize);
 
 const CAP_SYS_PTRACE: u32 = 19;
+const SUID_DUMP_USER: u32 = 1;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let pid = args.args[0] as i32;
@@ -37,11 +38,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             .tasks
             .caps(ctx.owner.handle())
             .has_effective(CAP_SYS_PTRACE);
+        // Only SUID_DUMP_USER (1) permits cross-thread-group access without CAP_SYS_PTRACE
+        // (UID/GID equality holds trivially under the sandbox's fixed root identity).
         let dumpable = ctx
             .tasks
             .dumpable(target_meta.thread_group)
             .unwrap_or(0)
-            != 0;
+            == SUID_DUMP_USER;
         if !same_tg && !has_ptrace && !dumpable {
             return Errno::EPERM.into();
         }

@@ -952,10 +952,12 @@ fn exit_robust_list_guest(
     let Some(pending_raw) = read_guest_u64(mm, as_handle, pending_ptr_addr) else {
         return;
     };
+    let pending_is_pi = (pending_raw & 1) != 0;
     let pending_addr = pending_raw & !1u64;
 
     let mut count = 0usize;
     while (entry & !1u64) != head && count < rvisor_kernel_task::ROBUST_LIST_LIMIT {
+        let entry_is_pi = (entry & 1) != 0;
         let curr = entry & !1u64;
         if curr == 0 {
             break;
@@ -965,7 +967,7 @@ fn exit_robust_list_guest(
         };
         if curr != pending_addr {
             let uaddr = curr.wrapping_add(futex_offset as u64);
-            handle_robust_futex_death_guest(tasks, mm, as_handle, tid, uaddr);
+            handle_robust_futex_death_guest(tasks, mm, as_handle, tid, uaddr, entry_is_pi);
         }
         if (next_entry & !1u64) == curr {
             break;
@@ -976,7 +978,7 @@ fn exit_robust_list_guest(
 
     if pending_addr != 0 && pending_addr != head {
         let uaddr = pending_addr.wrapping_add(futex_offset as u64);
-        handle_robust_futex_death_guest(tasks, mm, as_handle, tid, uaddr);
+        handle_robust_futex_death_guest(tasks, mm, as_handle, tid, uaddr, pending_is_pi);
     }
 }
 
@@ -986,6 +988,7 @@ fn handle_robust_futex_death_guest(
     as_handle: Handle<AddressSpace>,
     tid: u32,
     uaddr: u64,
+    is_pi: bool,
 ) {
     if (uaddr & 3) != 0 {
         return;
@@ -993,27 +996,28 @@ fn handle_robust_futex_death_guest(
     let Ok(key) = resolve_futex_key(mm, as_handle, uaddr, false) else {
         return;
     };
+    let alt_key = match key {
+        FutexKey::SharedPrivate {
+            address_space,
+            uaddr,
+        } => Some(FutexKey::Private {
+            address_space,
+            uaddr,
+        }),
+        _ => None,
+    };
     let futex = tasks.futex_table();
 
     for _ in 0..64 {
         let mut res = None;
         match mm.with_writable_u32_word(as_handle, uaddr, &mut |load, cas| {
             let mem = RobustWordMem { load, cas, uaddr };
-            res = Some(futex.mark_robust_futex_died_locked(tid, key, uaddr, &mem));
+            res = Some(futex.mark_robust_futex_died_locked(tid, key, alt_key, is_pi, uaddr, &mem));
         }) {
             Ok(true) => match res.expect("callback ran") {
-                Ok((marked, to_wake)) => {
+                Ok((_, to_wake)) => {
                     if let Some(task) = to_wake {
                         let _ = tasks.wake_task(task);
-                    } else if marked && matches!(key, FutexKey::SharedPrivate { .. }) {
-                        let _ = futex.futex_wake(
-                            tasks,
-                            FutexKey::Private {
-                                address_space: as_handle,
-                                uaddr,
-                            },
-                            1,
-                        );
                     }
                     return;
                 }

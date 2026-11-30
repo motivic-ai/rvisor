@@ -35,9 +35,10 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain};
 use rvisor_kernel_task::{
-    FUTEX_BITSET_MATCH_ANY, FUTEX_LOCK_PI, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
-    FUTEX_TID_MASK, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAITERS, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, FutexKey, ROBUST_LIST_HEAD_SIZE, SpawnedTask, TaskHandleSet, TaskTables,
+    CapSets, FUTEX_BITSET_MATCH_ANY, FUTEX_LOCK_PI, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG,
+    FUTEX_REQUEUE, FUTEX_TID_MASK, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAITERS,
+    FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, FutexKey, ROBUST_LIST_HEAD_SIZE, SpawnedTask,
+    TaskHandleSet, TaskTables,
 };
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
@@ -718,6 +719,14 @@ fn pi_futex_basic_handoff_and_ordinary_mutual_exclusion() {
                     ),
                     err(Errno::EINVAL)
                 );
+                assert_eq!(
+                    env.call(
+                        &mut init,
+                        "futex",
+                        [word, u64::from(FUTEX_WAKE_OP | priv_flag), 1, 1, word, 0]
+                    ),
+                    err(Errno::EINVAL)
+                );
 
                 // Unlock hands off to peer_tid and wakes peer.
                 assert_eq!(
@@ -907,6 +916,196 @@ fn robust_list_cross_tid_and_exit_walk_marks_owner_died_without_lock_order_panic
             "{arch:?}: exiting robust-list owner must mark FUTEX_OWNER_DIED"
         );
 
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn robust_pi_futex_owner_death_hands_off_ownership_and_wakes_waiter_dual_arch() {
+    for arch in ARCHES {
+        let (env, mut init) = Env::new(arch);
+        let init_tid = env.tid_of(&init);
+        let page = env.mmap_anon(init.address_space, PAGE, MAP_PRIVATE);
+
+        // Test both non-private (SharedPrivate) and FUTEX_PRIVATE_FLAG (Private) PI waiters.
+        for (idx, priv_flag) in [0u32, FUTEX_PRIVATE_FLAG].into_iter().enumerate() {
+            let base = page + 0x100 + (idx as u64) * 0x100;
+            let peer_head = base;
+            let node = base + 0x40;
+            let futex_word = node + 8;
+
+            let mut peer = env.clone_thread(&mut init, page + 0x900 + (idx as u64) * 0x100);
+            let peer_tid = env.tid_of(&peer);
+
+            // Peer acquires PI futex and records it on its robust list with the PI bit (bit 0) set.
+            env.write_u32(init.address_space, futex_word, 0);
+            assert_eq!(
+                env.call(
+                    &mut peer,
+                    "futex",
+                    [futex_word, u64::from(FUTEX_LOCK_PI | priv_flag), 0, 0, 0, 0]
+                ),
+                SyscallOutcome::Return(0),
+                "{arch:?} priv={priv_flag}"
+            );
+            assert_eq!(env.read_u32(init.address_space, futex_word), peer_tid);
+
+            env.write_u64(init.address_space, peer_head, node | 1); // list.next -> node | PI bit
+            env.write_u64(init.address_space, peer_head + 8, 8); // futex_offset = +8
+            env.write_u64(init.address_space, peer_head + 16, 0);
+            env.write_u64(init.address_space, node, peer_head);
+            assert_eq!(
+                env.call(
+                    &mut peer,
+                    "set_robust_list",
+                    [peer_head, ROBUST_LIST_HEAD_SIZE, 0, 0, 0, 0]
+                ),
+                SyscallOutcome::Return(0)
+            );
+
+            let key = if priv_flag != 0 {
+                FutexKey::Private {
+                    address_space: init.address_space,
+                    uaddr: futex_word,
+                }
+            } else {
+                FutexKey::SharedPrivate {
+                    address_space: init.address_space,
+                    uaddr: futex_word,
+                }
+            };
+
+            let init_as = init.address_space;
+            std::thread::scope(|s| {
+                let env_ref = &env;
+                let init_ref = &mut init;
+                let waiter = s.spawn(move || {
+                    env_ref.call(
+                        init_ref,
+                        "futex",
+                        [futex_word, u64::from(FUTEX_LOCK_PI | priv_flag), 0, 0, 0, 0],
+                    )
+                });
+                env.wait_for_queued(key);
+                assert_eq!(
+                    env.read_u32(init_as, futex_word),
+                    peer_tid | FUTEX_WAITERS,
+                    "{arch:?} priv={priv_flag}"
+                );
+                // Dying owner exits while init is blocked in FUTEX_LOCK_PI: must atomically hand
+                // off ownership to init with FUTEX_OWNER_DIED and wake init without deadlock.
+                env.exit_task(peer, TaskExit::Exited(0));
+                assert_eq!(
+                    waiter.join().unwrap(),
+                    SyscallOutcome::Return(0),
+                    "{arch:?} priv={priv_flag}"
+                );
+            });
+
+            assert_eq!(
+                env.read_u32(init.address_space, futex_word),
+                init_tid | FUTEX_OWNER_DIED,
+                "{arch:?} priv={priv_flag}: PI handoff on owner death must set next_tid | FUTEX_OWNER_DIED"
+            );
+            // Init now owns the PI futex and can unlock it cleanly.
+            assert_eq!(
+                env.call(
+                    &mut init,
+                    "futex",
+                    [
+                        futex_word,
+                        u64::from(FUTEX_UNLOCK_PI | priv_flag),
+                        0,
+                        0,
+                        0,
+                        0
+                    ]
+                ),
+                SyscallOutcome::Return(0),
+                "{arch:?} priv={priv_flag}"
+            );
+            assert_eq!(env.read_u32(init.address_space, futex_word), 0);
+        }
+
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn get_robust_list_denies_suid_dump_root_without_cap_sys_ptrace_dual_arch() {
+    for arch in ARCHES {
+        let (env, mut init) = Env::new(arch);
+        let init_tid = env.tid_of(&init);
+        let page = env.mmap_anon(init.address_space, PAGE, MAP_PRIVATE);
+        let head = page + 0x100;
+        env.write_u64(init.address_space, head, head);
+        assert_eq!(
+            env.call(
+                &mut init,
+                "set_robust_list",
+                [head, ROBUST_LIST_HEAD_SIZE, 0, 0, 0, 0]
+            ),
+            SyscallOutcome::Return(0)
+        );
+
+        let mut child = env.fork(&mut init);
+        let head_out = page + 0x200;
+        let len_out = page + 0x208;
+
+        // Drop all capabilities (including CAP_SYS_PTRACE) on the child caller.
+        let _ = env.tasks.set_caps(
+            child.owner.handle(),
+            CapSets {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+                bounding: 0,
+                ambient: 0,
+            },
+        );
+
+        // SUID_DUMP_DISABLE (0) -> EPERM.
+        let _ = env.tasks.set_dumpable(init.thread_group, 0);
+        assert_eq!(
+            env.call(
+                &mut child,
+                "get_robust_list",
+                [u64::from(init_tid), head_out, len_out, 0, 0, 0]
+            ),
+            err(Errno::EPERM),
+            "{arch:?}: dumpable=0 must deny cross-TG get_robust_list"
+        );
+
+        // SUID_DUMP_ROOT (2) -> EPERM without CAP_SYS_PTRACE.
+        let _ = env.tasks.set_dumpable(init.thread_group, 2);
+        assert_eq!(
+            env.call(
+                &mut child,
+                "get_robust_list",
+                [u64::from(init_tid), head_out, len_out, 0, 0, 0]
+            ),
+            err(Errno::EPERM),
+            "{arch:?}: dumpable=2 (SUID_DUMP_ROOT) must deny cross-TG get_robust_list without CAP_SYS_PTRACE"
+        );
+
+        // SUID_DUMP_USER (1) -> allowed.
+        let _ = env.tasks.set_dumpable(init.thread_group, 1);
+        assert_eq!(
+            env.call(
+                &mut child,
+                "get_robust_list",
+                [u64::from(init_tid), head_out, len_out, 0, 0, 0]
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: dumpable=1 (SUID_DUMP_USER) must allow cross-TG get_robust_list"
+        );
+        assert_eq!(env.read_u64(child.address_space, head_out), head);
+        assert_eq!(
+            env.read_u64(child.address_space, len_out),
+            ROBUST_LIST_HEAD_SIZE
+        );
+
+        env.exit_task(child, TaskExit::Exited(0));
         env.teardown(init);
     }
 }

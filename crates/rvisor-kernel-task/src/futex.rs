@@ -443,6 +443,13 @@ pub enum PiLockBegin {
     Queued(Handle<FutexWaiterKind>),
 }
 
+#[derive(Copy, Clone)]
+struct PiWaiterEntry {
+    waiter: Handle<FutexWaiterKind>,
+    tid: u32,
+    task: Handle<Task>,
+}
+
 /// Summary of work performed by [`FutexTable::exit_robust_list`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct RobustListExitReport {
@@ -1442,6 +1449,12 @@ impl FutexTable {
 
         let woken_total = if idx1 == idx2 {
             let mut guard = self.lock_bucket(idx1);
+            if self.bucket_key_waiter_kinds(&guard, key1).1
+                || self.bucket_key_waiter_kinds(&guard, key2).1
+            {
+                drop(guard);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
             let oldval = match apply_futex_wake_op_atomic(mem, uaddr2, op, oparg_u32) {
                 Ok(v) => v,
                 Err(FutexMemError::WouldFault) => {
@@ -1486,6 +1499,22 @@ impl FutexTable {
                 .try_write_pair_checked(&self.buckets, b1, b2)
                 .expect("ascending bucket pair lock must follow LockLevel::FutexBucket order")
                 .expect("pre-allocated futex buckets must stay live");
+            let (has_pi_1, has_pi_2) = if b1.index < b2.index {
+                (
+                    self.bucket_key_waiter_kinds(&g_lo, key1).1,
+                    self.bucket_key_waiter_kinds(&g_hi, key2).1,
+                )
+            } else {
+                (
+                    self.bucket_key_waiter_kinds(&g_hi, key1).1,
+                    self.bucket_key_waiter_kinds(&g_lo, key2).1,
+                )
+            };
+            if has_pi_1 || has_pi_2 {
+                drop(g_hi);
+                drop(g_lo);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
 
             let oldval = match apply_futex_wake_op_atomic(mem, uaddr2, op, oparg_u32) {
                 Ok(v) => v,
@@ -1967,15 +1996,76 @@ impl FutexTable {
         }
     }
 
+    fn find_first_pi_waiter_in_bucket(
+        &self,
+        guard: &RowWriteGuard<'_, FutexBucketKind>,
+        key: FutexKey,
+    ) -> (Option<PiWaiterEntry>, bool) {
+        let mut first_pi: Option<PiWaiterEntry> = None;
+        let mut has_more_pi = false;
+        let mut cur = guard.read(&self.bucket_head).head;
+        while cur.is_valid() {
+            let next = self
+                .waiter_links
+                .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            if let Ok(st) =
+                self.waiter_state
+                    .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
+                && st.matches_key(key)
+                && st.is_pi()
+            {
+                if first_pi.is_none() {
+                    first_pi = Some(PiWaiterEntry {
+                        waiter: cur,
+                        tid: st.pi_waiter_tid(),
+                        task: st.task,
+                    });
+                } else {
+                    has_more_pi = true;
+                }
+            }
+            cur = next;
+        }
+        (first_pi, has_more_pi)
+    }
+
+    fn dequeue_pi_waiter_in_bucket(
+        &self,
+        guard: &mut RowWriteGuard<'_, FutexBucketKind>,
+        waiter_h: Handle<FutexWaiterKind>,
+    ) {
+        let mut list = *guard.read(&self.bucket_head);
+        list.remove_container(
+            guard,
+            &self.waiter_owner,
+            &self.waiters,
+            &self.waiter_links,
+            waiter_h,
+        );
+        *guard.write(&self.bucket_head) = list;
+        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, waiter_h) {
+            flag.store(1, Ordering::Release);
+        }
+    }
+
     /// Mark a single robust futex word as `FUTEX_OWNER_DIED` if currently owned
-    /// by `tid`, and dequeue up to one waiter on `key` (returning it for the
-    /// caller to wake after releasing `AddressSpaceActive`).
+    /// by `tid`, and dequeue up to one waiter on `key` (or `alt_key`, e.g.
+    /// `FutexKey::Private` for `MAP_PRIVATE` robust futexes), returning it for
+    /// the caller to wake after releasing `AddressSpaceActive`.
+    ///
+    /// Handles both ordinary robust futexes and PI robust futexes: when a PI
+    /// waiter is queued on `key` or `alt_key`, atomically hands ownership to
+    /// `next_tid | FUTEX_OWNER_DIED | (FUTEX_WAITERS if more PI waiters)` and
+    /// dequeues that PI waiter.
     ///
     /// Safe to call while holding `LockLevel::AddressSpaceActive` shared (100 < 140).
     pub fn mark_robust_futex_died_locked(
         &self,
         tid: u32,
         key: FutexKey,
+        alt_key: Option<FutexKey>,
+        is_pi: bool,
         uaddr: u64,
         mem: &impl GuestFutexMemory,
     ) -> Result<(bool, Option<Handle<Task>>), FutexError> {
@@ -1985,45 +2075,128 @@ impl FutexTable {
         }
 
         let entry_locks = held_lock_count();
-        let bucket_idx = self.bucket_index(key);
-        let mut guard = self.lock_bucket(bucket_idx);
-        let mut to_wake = Vec::new();
+        let idx1 = self.bucket_index(key);
+        let alt = alt_key.filter(|k| *k != key);
+        let idx2 = alt.map(|k| self.bucket_index(k));
 
-        loop {
-            let uval = match mem.load_u32_nonfaulting(uaddr) {
-                Ok(v) => v,
-                Err(FutexMemError::WouldFault) => {
-                    drop(guard);
-                    debug_assert_eq!(held_lock_count(), entry_locks);
-                    return Err(FutexError::WouldFault(uaddr));
+        let run_cas = |g1: &mut RowWriteGuard<'_, FutexBucketKind>,
+                       g2: Option<&mut RowWriteGuard<'_, FutexBucketKind>>|
+         -> Result<(bool, Option<Handle<Task>>), FutexError> {
+            let (pi_from_primary, first_pi, has_more_pi) = {
+                let (fp1, more1) = self.find_first_pi_waiter_in_bucket(g1, key);
+                if fp1.is_some() {
+                    (true, fp1, more1)
+                } else if let Some(ak) = alt {
+                    let (fp2, more2) = match g2.as_deref() {
+                        Some(g_alt) => self.find_first_pi_waiter_in_bucket(g_alt, ak),
+                        None => self.find_first_pi_waiter_in_bucket(g1, ak),
+                    };
+                    (false, fp2, more2)
+                } else {
+                    (true, None, false)
                 }
-                Err(_) => return Ok((false, None)),
             };
-            if (uval & FUTEX_TID_MASK) != target_tid {
-                return Ok((false, None));
-            }
-            let nval = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-            match mem.cmpxchg_u32_nonfaulting(uaddr, uval, nval) {
-                Ok(Ok(_)) => {
-                    let _ = self.wake_in_locked_bucket(
-                        &mut guard,
-                        key,
-                        1,
-                        FUTEX_BITSET_MATCH_ANY,
-                        &mut to_wake,
-                    );
-                    drop(guard);
-                    return Ok((true, to_wake.pop()));
+
+            loop {
+                let uval = match mem.load_u32_nonfaulting(uaddr) {
+                    Ok(v) => v,
+                    Err(FutexMemError::WouldFault) => {
+                        return Err(FutexError::WouldFault(uaddr));
+                    }
+                    Err(_) => return Ok((false, None)),
+                };
+                if (uval & FUTEX_TID_MASK) != target_tid {
+                    return Ok((false, None));
                 }
-                Ok(Err(_)) => continue,
-                Err(FutexMemError::WouldFault) => {
-                    drop(guard);
-                    debug_assert_eq!(held_lock_count(), entry_locks);
-                    return Err(FutexError::WouldFault(uaddr));
+                let nval = if let Some(pi) = first_pi {
+                    pi.tid | FUTEX_OWNER_DIED | if has_more_pi { FUTEX_WAITERS } else { 0 }
+                } else if is_pi {
+                    FUTEX_OWNER_DIED
+                } else {
+                    (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED
+                };
+                match mem.cmpxchg_u32_nonfaulting(uaddr, uval, nval) {
+                    Ok(Ok(_)) => {
+                        if let Some(pi) = first_pi {
+                            if pi_from_primary {
+                                self.dequeue_pi_waiter_in_bucket(g1, pi.waiter);
+                            } else if let Some(g_alt) = g2 {
+                                self.dequeue_pi_waiter_in_bucket(g_alt, pi.waiter);
+                            } else {
+                                self.dequeue_pi_waiter_in_bucket(g1, pi.waiter);
+                            }
+                            return Ok((true, Some(pi.task)));
+                        }
+                        if is_pi {
+                            return Ok((true, None));
+                        }
+                        let mut to_wake = Vec::new();
+                        let _ = self.wake_in_locked_bucket(
+                            g1,
+                            key,
+                            1,
+                            FUTEX_BITSET_MATCH_ANY,
+                            &mut to_wake,
+                        );
+                        if to_wake.is_empty()
+                            && let Some(ak) = alt
+                        {
+                            if let Some(g_alt) = g2 {
+                                let _ = self.wake_in_locked_bucket(
+                                    g_alt,
+                                    ak,
+                                    1,
+                                    FUTEX_BITSET_MATCH_ANY,
+                                    &mut to_wake,
+                                );
+                            } else {
+                                let _ = self.wake_in_locked_bucket(
+                                    g1,
+                                    ak,
+                                    1,
+                                    FUTEX_BITSET_MATCH_ANY,
+                                    &mut to_wake,
+                                );
+                            }
+                        }
+                        return Ok((true, to_wake.pop()));
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(FutexMemError::WouldFault) => {
+                        return Err(FutexError::WouldFault(uaddr));
+                    }
+                    Err(_) => return Ok((false, None)),
                 }
-                Err(_) => return Ok((false, None)),
             }
-        }
+        };
+
+        let result = match idx2 {
+            Some(i2) if i2 != idx1 => {
+                let b1 = self.bucket_handles[idx1];
+                let b2 = self.bucket_handles[i2];
+                let (mut g_lo, mut g_hi) = self
+                    .bucket_lock
+                    .try_write_pair_checked(&self.buckets, b1, b2)
+                    .expect("ascending bucket pair lock must follow LockLevel::FutexBucket order")
+                    .expect("pre-allocated futex buckets must stay live");
+                let r = if b1.index < b2.index {
+                    run_cas(&mut g_lo, Some(&mut g_hi))
+                } else {
+                    run_cas(&mut g_hi, Some(&mut g_lo))
+                };
+                drop(g_hi);
+                drop(g_lo);
+                r
+            }
+            _ => {
+                let mut guard = self.lock_bucket(idx1);
+                let r = run_cas(&mut guard, None);
+                drop(guard);
+                r
+            }
+        };
+        debug_assert_eq!(held_lock_count(), entry_locks);
+        result
     }
 
     // =========================================================================
