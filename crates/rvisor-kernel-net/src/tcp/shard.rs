@@ -8,6 +8,9 @@
 //!   up to 64 KiB GSO frames).
 //! - Explicit deferred wake events (`DeferredActions`) returned to callers after unlocking.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{DeferredActions, Readiness, SandboxEpoch, SnapshotError, net_errno};
@@ -59,6 +62,18 @@ pub const CHALLENGE_ACK_LIMIT_PER_SEC: u32 = 1000;
 const PAWS_IDLE_EXEMPT_US: u64 = 24 * 86_400 * 1_000_000;
 /// Linux `TCP_PAWS_WINDOW`: a TSval this many ticks behind `TS.Recent` still passes PAWS.
 const PAWS_WINDOW: u32 = 1;
+
+/// Compute `TCP_USER_TIMEOUT` abort deadline in microseconds, or `0` if unarmed.
+#[inline]
+fn user_timeout_deadline_us(timers: &TimersRow, opts: &TcpOptsRow) -> u64 {
+    if opts.user_timeout_ms > 0 && timers.user_timeout_start_us > 0 {
+        timers
+            .user_timeout_start_us
+            .saturating_add((opts.user_timeout_ms as u64) * 1_000)
+    } else {
+        0
+    }
+}
 
 /// Per-shard TCP configuration parameters.
 #[derive(Copy, Clone, Debug)]
@@ -305,6 +320,9 @@ pub struct TcpShard {
     /// Tracks slots with any armed timer deadline so `poll_timers` avoids scanning idle sockets!
     timer_active: Vec<u32>,
     timer_tracked: Vec<bool>,
+    /// Lowered to every deadline armed (shared by the engine's shards); see
+    /// [`crate::stack::NetStack::timer_armed`].
+    pub timer_armed: Arc<AtomicU64>,
 
     /// O(1) open-addressing 4-tuple demux map (rebuilt from frozen `tuples` on restore).
     flow_map: FlowMap,
@@ -356,6 +374,7 @@ impl TcpShard {
             tx_queued: Vec::with_capacity(c.min(1024)),
             timer_active: Vec::new(),
             timer_tracked: Vec::with_capacity(c.min(1024)),
+            timer_armed: Arc::new(AtomicU64::new(u64::MAX)),
             flow_map: FlowMap::with_capacity(c * 2),
             free_list: Vec::new(),
             next_slot: 0,
@@ -536,11 +555,17 @@ impl TcpShard {
         }
     }
 
+    /// Track `idx` for `poll_timers` and lower `timer_armed` to `deadline_us`, the earliest
+    /// deadline the caller armed. Runs under the shard lock: a parked timer thread's wakeup
+    /// protocol relies on that.
     #[inline]
-    fn mark_timer_active(&mut self, idx: usize) {
+    fn arm_timer(&mut self, idx: usize, deadline_us: u64) {
         if !self.timer_tracked[idx] {
             self.timer_tracked[idx] = true;
             self.timer_active.push(idx as u32);
+        }
+        if deadline_us > 0 && deadline_us < self.timer_armed.load(Ordering::SeqCst) {
+            self.timer_armed.fetch_min(deadline_us, Ordering::SeqCst);
         }
     }
 
@@ -838,7 +863,7 @@ impl TcpShard {
             timers.user_timeout_start_us = now_us;
         }
         timers.encode(self.timers.row_bytes_mut(idx));
-        self.mark_timer_active(idx);
+        self.arm_timer(idx, self.slot_deadline_us(idx).unwrap_or(0));
 
         self.flow_map.insert(
             FlowKey::new(&local_ip, local_port, &remote_ip, remote_port),
@@ -981,7 +1006,7 @@ impl TcpShard {
             ..TimersRow::default()
         };
         timers.encode(self.timers.row_bytes_mut(idx));
-        self.mark_timer_active(idx);
+        self.arm_timer(idx, timers.rto_deadline_us);
 
         self.aux[idx].scoreboard = SackScoreboard::new(eff_mss);
         self.aux[idx].last_ts_update_us = now_us;
@@ -1497,8 +1522,8 @@ impl TcpShard {
                     .sent
                     .rack_detect_loss(&warm, &aux.scoreboard, una, now_us);
                 aux.rack_reo_deadline_us = wait.unwrap_or(0);
-                if wait.is_some() {
-                    self.mark_timer_active(idx);
+                if let Some(w) = wait {
+                    self.arm_timer(idx, w);
                 }
                 lost
             } else {
@@ -1512,10 +1537,12 @@ impl TcpShard {
             // Reset keepalive / user timeout activity.
             timers.last_activity_us = now_us;
             opts.keepalive_probes_sent = 0;
-            if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0 {
+            if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0
+                && matches!(hot.tcp_state(), TcpState::Established | TcpState::CloseWait)
+            {
                 timers.keepalive_deadline_us =
                     now_us.saturating_add((opts.keepidle_secs as u64) * 1_000_000);
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, timers.keepalive_deadline_us);
             }
 
             // Window update (RFC 9293 §3.10.7.4).
@@ -1671,7 +1698,7 @@ impl TcpShard {
                             timers.rto_deadline_us = 0;
                             timers.timewait_deadline_us =
                                 now_us.saturating_add(self.config.timewait_us);
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.timewait_deadline_us);
                         }
                         TcpState::LastAck => {
                             hot.state = TcpState::Closed as u8;
@@ -1757,7 +1784,8 @@ impl TcpShard {
                             now_us,
                         );
                     }
-                    self.mark_timer_active(idx);
+                    let tlp = Some(timers.tlp_deadline_us).filter(|&d| d > 0);
+                    self.arm_timer(idx, tlp.unwrap_or(u64::MAX).min(timers.rto_deadline_us));
                 }
             } else if seg.ack == hot.snd_una
                 && seq_lt(hot.snd_una, hot.snd_nxt)
@@ -2032,7 +2060,7 @@ impl TcpShard {
                         hot.flags |= HOT_FLAG_NEED_ACK;
                         if timers.delack_deadline_us == 0 {
                             timers.delack_deadline_us = now_us.saturating_add(DEFAULT_DELACK_US);
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.delack_deadline_us);
                         }
                     }
                 }
@@ -2052,7 +2080,7 @@ impl TcpShard {
                             timers.timewait_deadline_us =
                                 now_us.saturating_add(self.config.timewait_us);
                             timers.rto_deadline_us = 0;
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.timewait_deadline_us);
                         }
                         _ => {}
                     }
@@ -2239,7 +2267,7 @@ impl TcpShard {
             if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0 {
                 timers.keepalive_deadline_us =
                     now_us.saturating_add((opts.keepidle_secs as u64) * 1_000_000);
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, timers.keepalive_deadline_us);
             }
             self.emit_ack(idx, tuple, hot, &mut meta, &mut timers, now_us, sink);
             actions.push_wake(h.wait_token(), Readiness::OUT);
@@ -2247,7 +2275,7 @@ impl TcpShard {
             // Simultaneous open / self-connect: SYN_SENT + bare SYN -> SYN_RECEIVED!
             hot.state = TcpState::SynReceived as u8;
             timers.rto_deadline_us = now_us.saturating_add(DEFAULT_INITIAL_RTO_US as u64);
-            self.mark_timer_active(idx);
+            self.arm_timer(idx, timers.rto_deadline_us);
             self.emit_syn(idx, tuple, hot, now_us, true, sink);
         }
 
@@ -2299,7 +2327,7 @@ impl TcpShard {
         if (seg.flags & TCP_FIN) != 0 {
             timers.timewait_deadline_us = now_us.saturating_add(self.config.timewait_us);
             timers.encode(self.timers.row_bytes_mut(idx));
-            self.mark_timer_active(idx);
+            self.arm_timer(idx, timers.timewait_deadline_us);
         }
         self.emit_ack(idx, tuple, hot, &mut meta, &mut timers, now_us, sink);
         hot.encode(self.hot.row_bytes_mut(idx));
@@ -2361,7 +2389,9 @@ impl TcpShard {
         let orig_opts = opts;
 
         if (opts.opt_flags & OPT_FLAG_CORK) != 0 && self.aux[idx].cork_since_us == 0 {
-            self.aux[idx].cork_since_us = now_us.max(1);
+            let start = now_us.max(1);
+            self.aux[idx].cork_since_us = start;
+            self.arm_timer(idx, start.saturating_add(DEFAULT_CORK_TIMEOUT_US));
         }
 
         self.emit_pending_for_conn(
@@ -3189,20 +3219,108 @@ impl TcpShard {
                 self.emit_keepalive_probe(idx, &tuple, &hot, now_us, sink);
             }
 
+            // Clear deadlines that `poll_timers` never services in the current state/options so
+            // `next_timer_deadline_us` and `poll_timers` agree and a past deadline can never spin.
+            if state != TcpState::TimeWait {
+                timers.timewait_deadline_us = 0;
+            }
+            if (opts.opt_flags & OPT_FLAG_CORK) == 0 {
+                self.aux[idx].cork_since_us = 0;
+            }
+            if !self.config.enable_tlp
+                || !seq_lt(hot.snd_una, hot.snd_nxt)
+                || !matches!(
+                    state,
+                    TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+                )
+            {
+                timers.tlp_deadline_us = 0;
+            }
+            if (opts.opt_flags & OPT_FLAG_KEEPALIVE) == 0
+                || !matches!(state, TcpState::Established | TcpState::CloseWait)
+            {
+                timers.keepalive_deadline_us = 0;
+            }
+
             hot.encode(self.hot.row_bytes_mut(idx));
             warm.encode(self.sack_cubic_rack.row_bytes_mut(idx));
             meta.encode(self.buf_meta.row_bytes_mut(idx));
             timers.encode(self.timers.row_bytes_mut(idx));
             opts.encode(self.opts.row_bytes_mut(idx));
 
-            if timers.earliest_deadline().is_some()
-                || self.aux[idx].rack_reo_deadline_us > 0
-                || (opts.user_timeout_ms > 0 && timers.user_timeout_start_us > 0)
-            {
-                self.mark_timer_active(idx);
+            if let Some(next_us) = self.slot_deadline_us_parts(state, &hot, &timers, &opts, idx) {
+                self.arm_timer(idx, next_us);
             }
         }
         fired
+    }
+
+    fn slot_deadline_us_parts(
+        &self,
+        state: TcpState,
+        hot: &TcpHotRow,
+        timers: &TimersRow,
+        opts: &TcpOptsRow,
+        idx: usize,
+    ) -> Option<u64> {
+        if state == TcpState::Closed {
+            return None;
+        }
+        let timewait = if state == TcpState::TimeWait {
+            timers.timewait_deadline_us
+        } else {
+            0
+        };
+        let user_timeout = user_timeout_deadline_us(timers, opts);
+        let cork = if (opts.opt_flags & OPT_FLAG_CORK) != 0 && self.aux[idx].cork_since_us > 0 {
+            self.aux[idx]
+                .cork_since_us
+                .saturating_add(DEFAULT_CORK_TIMEOUT_US)
+        } else {
+            0
+        };
+        let tlp = if self.config.enable_tlp
+            && seq_lt(hot.snd_una, hot.snd_nxt)
+            && matches!(
+                state,
+                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+            ) {
+            timers.tlp_deadline_us
+        } else {
+            0
+        };
+        let keepalive = if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0
+            && matches!(state, TcpState::Established | TcpState::CloseWait)
+        {
+            timers.keepalive_deadline_us
+        } else {
+            0
+        };
+        [
+            timewait,
+            user_timeout,
+            timers.delack_deadline_us,
+            cork,
+            self.aux[idx].rack_reo_deadline_us,
+            tlp,
+            timers.persist_deadline_us,
+            timers.rto_deadline_us,
+            keepalive,
+        ]
+        .into_iter()
+        .filter(|&d| d > 0)
+        .min()
+    }
+
+    fn slot_deadline_us(&self, idx: usize) -> Option<u64> {
+        let hot = TcpHotRow::decode(self.hot.row_bytes(idx));
+        let state = hot.tcp_state();
+        if state == TcpState::Closed {
+            return None;
+        }
+        let timers = TimersRow::decode(self.timers.row_bytes(idx));
+        let opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+        self.slot_deadline_us_parts(state, &hot, &timers, &opts, idx)
     }
 
     /// Return the earliest armed timer deadline in this shard (for event-loop sleep scheduling).
@@ -3213,9 +3331,7 @@ impl TcpShard {
             if (self.read_generation(idx) & 1) == 0 {
                 continue;
             }
-            let timers = TimersRow::decode(self.timers.row_bytes(idx));
-            let reo = Some(self.aux[idx].rack_reo_deadline_us).filter(|&d| d > 0);
-            if let Some(d) = timers.earliest_deadline().into_iter().chain(reo).min() {
+            if let Some(d) = self.slot_deadline_us(idx) {
                 best = Some(match best {
                     Some(prev) => prev.min(d),
                     None => d,
@@ -3384,7 +3500,7 @@ impl TcpShard {
                         self.emit_fin_only(idx, tuple, hot, fin_seq, now_us, sink);
                         if timers.rto_deadline_us == 0 {
                             timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.rto_deadline_us);
                         }
                         emitted_any = true;
                     }
@@ -3399,7 +3515,7 @@ impl TcpShard {
                     opts.persist_probes_sent = 0;
                     timers.persist_deadline_us = now_us
                         .saturating_add((hot.rto_us as u64).max(self.config.min_rto_us as u64));
-                    self.mark_timer_active(idx);
+                    self.arm_timer(idx, timers.persist_deadline_us);
                 }
                 break;
             }
@@ -3520,11 +3636,11 @@ impl TcpShard {
 
             if timers.rto_deadline_us == 0 {
                 timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, timers.rto_deadline_us);
             }
             if opts.user_timeout_ms > 0 && timers.user_timeout_start_us == 0 {
                 timers.user_timeout_start_us = now_us;
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, user_timeout_deadline_us(timers, opts));
             }
             if self.config.enable_tlp && !self.tlp_blocked(idx, hot) {
                 let flight = hot.snd_nxt.wrapping_sub(hot.snd_una);
@@ -3537,7 +3653,7 @@ impl TcpShard {
                     now_us,
                 );
                 if timers.tlp_deadline_us > 0 {
-                    self.mark_timer_active(idx);
+                    self.arm_timer(idx, timers.tlp_deadline_us);
                 }
             }
             emitted_any = true;
@@ -4417,10 +4533,13 @@ impl TcpShard {
             timers.keepalive_deadline_us =
                 now_us.saturating_add((opts.keepidle_secs as u64).max(1) * 1_000_000);
             timers.encode(self.timers.row_bytes_mut(idx));
-            self.mark_timer_active(idx);
+            self.arm_timer(idx, timers.keepalive_deadline_us);
         } else if (opts.opt_flags & OPT_FLAG_KEEPALIVE) == 0 && timers.keepalive_deadline_us != 0 {
             timers.keepalive_deadline_us = 0;
             timers.encode(self.timers.row_bytes_mut(idx));
+        }
+        if opts.user_timeout_ms != prev.user_timeout_ms {
+            self.arm_timer(idx, user_timeout_deadline_us(&timers, &opts));
         }
 
         // Flush immediately if TCP_CORK was cleared or TCP_NODELAY enabled!
@@ -4946,6 +5065,7 @@ impl TcpShard {
             tx_queued,
             timer_active,
             timer_tracked,
+            timer_armed: Arc::new(AtomicU64::new(u64::MAX)),
             flow_map,
             free_list,
             next_slot: snap.next_slot,

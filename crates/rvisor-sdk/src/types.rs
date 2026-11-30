@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, CreateMode, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome,
-    RequestId, ShapeClassId, WorkerId,
+    Attempt, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome, RequestId,
+    ShapeClassId, WorkerId,
 };
 
 use crate::error::{Error, Result};
@@ -153,10 +153,29 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Create, clone, or resume mode for `POST /v1/sandboxes` and `RVRP` `CreateSandbox`/`RestoreSandbox`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum CreateMode {
+    #[default]
+    Create,
+    Clone,
+    Resume,
+}
+
+impl From<rvisor_protocol::CreateMode> for CreateMode {
+    fn from(mode: rvisor_protocol::CreateMode) -> Self {
+        match mode {
+            rvisor_protocol::CreateMode::Create => Self::Create,
+            rvisor_protocol::CreateMode::Resume => Self::Resume,
+        }
+    }
+}
+
 /// Convert [`CreateMode`] to its wire string.
 pub const fn create_mode_str(mode: CreateMode) -> &'static str {
     match mode {
         CreateMode::Create => "create",
+        CreateMode::Clone => "clone",
         CreateMode::Resume => "resume",
     }
 }
@@ -165,9 +184,10 @@ pub const fn create_mode_str(mode: CreateMode) -> &'static str {
 pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "create" => Ok(CreateMode::Create),
+        "clone" => Ok(CreateMode::Clone),
         "resume" => Ok(CreateMode::Resume),
         other => Err(Error::InvalidInput(format!(
-            "invalid mode `{other}`: expected `create` or `resume`"
+            "invalid mode `{other}`: expected `create`, `clone`, or `resume`"
         ))),
     }
 }
@@ -255,7 +275,7 @@ impl HealthResponse {
     }
 }
 
-/// Request payload for `POST /v1/sandboxes`.
+/// Request payload for `POST /v1/sandboxes` and `RVRP` `CreateSandbox` / `RestoreSandbox`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CreateSandboxRequest {
     pub request_id: Option<RequestId>,
@@ -279,6 +299,7 @@ pub struct CreateSandboxRequest {
     pub shape_class: Option<ShapeClassId>,
     pub deadline_unix_ms: Option<u64>,
     pub wait_ready: Option<bool>,
+    pub name: Option<String>,
 }
 
 impl CreateSandboxRequest {
@@ -286,10 +307,27 @@ impl CreateSandboxRequest {
         Self::default()
     }
 
+    pub fn clone_from(manifest_digest: Digest) -> Self {
+        Self {
+            mode: CreateMode::Clone,
+            manifest_digest: Some(manifest_digest),
+            ..Self::default()
+        }
+    }
+
     pub fn resume(job_id: JobId) -> Self {
         Self {
             mode: CreateMode::Resume,
             job_id: Some(job_id),
+            ..Self::default()
+        }
+    }
+
+    pub fn resume_from(job_id: JobId, manifest_digest: Digest) -> Self {
+        Self {
+            mode: CreateMode::Resume,
+            job_id: Some(job_id),
+            manifest_digest: Some(manifest_digest),
             ..Self::default()
         }
     }
@@ -395,7 +433,17 @@ impl CreateSandboxRequest {
         self
     }
 
-    pub(crate) fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if matches!(self.mode, CreateMode::Clone) && self.manifest_digest.is_none() {
+            return Err(Error::InvalidInput(
+                "manifest_digest is required when mode is `clone`".into(),
+            ));
+        }
         if matches!(self.mode, CreateMode::Resume) && self.job_id.is_none() {
             return Err(Error::InvalidInput(
                 "job_id is required when mode is `resume`".into(),
@@ -422,6 +470,11 @@ impl CreateSandboxRequest {
                 ));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
+        self.validate()?;
 
         let mut obj = JsonObject::new();
         obj.insert(
@@ -482,6 +535,9 @@ impl CreateSandboxRequest {
         }
         if let Some(v) = self.wait_ready {
             obj.insert("wait_ready".into(), JsonValue::from(v));
+        }
+        if let Some(ref name) = self.name {
+            obj.insert("name".into(), JsonValue::from(name.as_str()));
         }
         Ok(JsonValue::Object(obj))
     }
@@ -564,6 +620,11 @@ impl SandboxInfo {
     /// Canonical `<shard>:<sequence>` ID string.
     pub fn id_string(&self) -> String {
         format_job_id(self.job_id)
+    }
+
+    /// Returns `true` if this sandbox is in the `stopped` (resumable) state.
+    pub fn is_stopped(&self) -> bool {
+        self.state.eq_ignore_ascii_case("stopped")
     }
 
     /// Returns `true` if this sandbox has reached an actual exit state (`exited` or `failed`).
@@ -1235,16 +1296,25 @@ impl SnapshotRequest {
     }
 }
 
-/// Response from `POST /v1/sandboxes/<id>/snapshot`.
+/// Response from `POST /v1/sandboxes/<id>/snapshot` or `RVRP` `SnapshotSandbox`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotResponse {
+    pub job_id: Option<JobId>,
+    pub mode: Option<SnapshotMode>,
     pub snapshot_id: String,
     pub manifest_digest: String,
+    pub captured_parts: Option<u8>,
 }
 
 impl SnapshotResponse {
     pub fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
+        if let Some(id) = self.job_id {
+            obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
+        }
+        if let Some(mode) = self.mode {
+            obj.insert("mode".into(), JsonValue::from(mode.as_str()));
+        }
         obj.insert(
             "snapshot_id".into(),
             JsonValue::from(self.snapshot_id.as_str()),
@@ -1253,6 +1323,9 @@ impl SnapshotResponse {
             "manifest_digest".into(),
             JsonValue::from(self.manifest_digest.as_str()),
         );
+        if let Some(parts) = self.captured_parts {
+            obj.insert("captured_parts".into(), JsonValue::from(u64::from(parts)));
+        }
         JsonValue::Object(obj)
     }
 
@@ -1260,11 +1333,14 @@ impl SnapshotResponse {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for snapshot response".into()))?;
-        let snapshot_id = obj
-            .get("snapshot_id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `snapshot_id` in snapshot response".into()))?
-            .to_owned();
+        let job_id = match obj.get("job_id").and_then(JsonValue::as_str) {
+            Some(s) => Some(parse_job_id(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
+        let mode = match obj.get("mode").and_then(JsonValue::as_str) {
+            Some(s) => Some(SnapshotMode::parse(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
         let manifest_digest = obj
             .get("manifest_digest")
             .and_then(JsonValue::as_str)
@@ -1272,10 +1348,81 @@ impl SnapshotResponse {
                 Error::Protocol("missing `manifest_digest` in snapshot response".into())
             })?
             .to_owned();
+        let snapshot_id = obj
+            .get("snapshot_id")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| manifest_digest.clone());
+        let captured_parts = match obj.get("captured_parts") {
+            Some(v) if !v.is_null() => Some(
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::Protocol("invalid `captured_parts` in snapshot response".into())
+                    })?,
+            ),
+            _ => None,
+        };
         Ok(Self {
+            job_id,
+            mode,
             snapshot_id,
             manifest_digest,
+            captured_parts,
         })
+    }
+
+    /// Parse plain-text `key=value\n` snapshot response.
+    pub fn from_kv_text(text: &str) -> Result<Self> {
+        let map = parse_kv_lines(text);
+        let job_id = match map.get("job_id") {
+            Some(s) => Some(parse_job_id(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
+        let mode = match map.get("mode") {
+            Some(s) => Some(SnapshotMode::parse(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
+        let manifest_digest = map.get("manifest_digest").cloned().ok_or_else(|| {
+            Error::Protocol("missing `manifest_digest=` in plain-text snapshot response".into())
+        })?;
+        let snapshot_id = map
+            .get("snapshot_id")
+            .cloned()
+            .unwrap_or_else(|| manifest_digest.clone());
+        let captured_parts = match map.get("captured_parts") {
+            Some(s) => Some(s.parse::<u8>().map_err(|_| {
+                Error::Protocol(format!(
+                    "invalid `captured_parts` `{s}` in plain-text snapshot response"
+                ))
+            })?),
+            None => None,
+        };
+        Ok(Self {
+            job_id,
+            mode,
+            snapshot_id,
+            manifest_digest,
+            captured_parts,
+        })
+    }
+
+    /// Format as plain-text `key=value\n` lines.
+    pub fn to_kv_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        if let Some(id) = self.job_id {
+            let _ = writeln!(out, "job_id={}", format_job_id(id));
+        }
+        if let Some(mode) = self.mode {
+            let _ = writeln!(out, "mode={}", mode.as_str());
+        }
+        let _ = writeln!(out, "snapshot_id={}", self.snapshot_id);
+        let _ = writeln!(out, "manifest_digest={}", self.manifest_digest);
+        if let Some(parts) = self.captured_parts {
+            let _ = writeln!(out, "captured_parts={parts}");
+        }
+        out
     }
 }
 
