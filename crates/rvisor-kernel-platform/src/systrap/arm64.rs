@@ -110,7 +110,7 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -4229,6 +4229,14 @@ struct MmInner {
 /// Spawn sequence number of slot 0, the first spawn of every stub.
 const SLOT0_SPAWN_SEQ: u32 = 1;
 
+/// Live handover state machine for [`StubProcess::handover_state`].
+const HANDOVER_IDLE: u8 = 0;
+const HANDOVER_EXPORTING: u8 = 1;
+const HANDOVER_FENCED: u8 = 2;
+const HANDOVER_ABORTING: u8 = 3;
+const HANDOVER_COMMITTED: u8 = 4;
+const HANDOVER_STAGED: u8 = 5;
+
 /// Lock order:
 /// `vcpu.binding` -> `stub.mm_lock` -> `stub.slots`, and
 /// `slot.run` -> `vcpu.kick_mu` -> `slot.notif_mu`; `vcpu.inner` and `stub.reap_lock` are leaves.
@@ -4243,12 +4251,13 @@ struct StubProcess {
     /// `false` if this stub was adopted via live handover (reaping is owned by subreaper/init,
     /// liveness is checked strictly via `pidfd` `POLLIN`).
     is_child: bool,
-    /// `true` once ownership has been transferred to a successor warden (or while staged
-    /// before activation on Green): `Drop` only unmaps and closes fds without killing/reaping.
-    handed_off: AtomicBool,
-    /// `true` while a live handover export is in progress: `map`/`protect`/`unmap`/`run`/
-    /// `bind_slot` fail fast with `EBUSY`.
-    fenced: AtomicBool,
+    /// Atomic live-handover state machine (`HANDOVER_*`), transitioned via `compare_exchange`:
+    /// - `Idle`: normal execution and teardown ownership.
+    /// - `Exporting` / `Fenced` / `Aborting`: fenced against `map`/`protect`/`unmap`/`run`/
+    ///   `bind_slot`/`get_fp_state`/`pull_fp_from_other_space_slow`/`destroy_address_space` (`EBUSY`).
+    /// - `Committed` / `Staged`: ownership transferred (Blue) or not yet activated (Green);
+    ///   teardown/drop only unmaps and closes fds without killing or reaping the stub.
+    handover_state: AtomicU8,
     /// Lifeline probe interval in nanoseconds (`0` = `PR_SET_PDEATHSIG` mode, non-handoverable).
     lifeline_ns: u64,
     /// Kernel process handle (Linux 5.3+) preventing PID-reuse signal delivery even
@@ -4412,8 +4421,7 @@ impl StubProcess {
             pid,
             stub_base: 0,
             is_child: true,
-            handed_off: AtomicBool::new(false),
-            fenced: AtomicBool::new(false),
+            handover_state: AtomicU8::new(HANDOVER_IDLE),
             lifeline_ns: config.handover_lifeline_ns,
             pidfd,
             reap_lock: Mutex::new(false),
@@ -5218,7 +5226,7 @@ impl StubProcess {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.fenced.load(Ordering::Acquire) {
+        if self.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         if mm.slot0_pending {
@@ -5452,13 +5460,30 @@ impl StubProcess {
             .clone()
     }
 
+    #[inline]
+    fn is_fenced(&self) -> bool {
+        self.handover_state.load(Ordering::Acquire) != HANDOVER_IDLE
+    }
+
+    #[inline]
+    fn skips_teardown(&self) -> bool {
+        matches!(
+            self.handover_state.load(Ordering::Acquire),
+            HANDOVER_COMMITTED | HANDOVER_STAGED
+        )
+    }
+
     /// Unmap everything below the stub window (`[0, stub_base)`) on Thread 0, then send
     /// `SIGKILL` to every vCPU process and the stub without waiting for `wait4`.
     ///
     /// `munmap` returns only after every CPU running the stub's mm has flushed its TLB, so
     /// no stub thread can touch any guest page afterwards. Returns `false` if either step
-    /// fails (caller falls back to synchronous [`Self::terminate_and_reap`]).
+    /// fails or if this stub is `Committed`/`Staged` (caller falls back to synchronous
+    /// [`Self::terminate_and_reap`]).
     fn revoke_guest_memory_and_kill(&self) -> bool {
+        if self.skips_teardown() {
+            return false;
+        }
         let revoked = {
             let mut mm = self
                 .mm_lock
@@ -5475,16 +5500,18 @@ impl StubProcess {
         }
         if let Some(ref pidfd) = self.pidfd {
             pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL).is_ok()
-        } else {
+        } else if self.is_child {
             sys::kill(self.pid, SIGKILL).is_ok()
+        } else {
+            false
         }
     }
 
     /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
     /// the stub child under `reap_lock` (or wait via bounded `pidfd` `POLLIN` for an adopted
-    /// non-child stub). Idempotent, and a no-op when `handed_off` is true.
+    /// non-child stub). Idempotent, and a no-op when `Committed` or `Staged`.
     fn terminate_and_reap(&self) {
-        if self.handed_off.load(Ordering::Acquire) {
+        if self.skips_teardown() {
             return;
         }
         for slot in self.all_slots() {
@@ -5551,7 +5578,7 @@ fn lock_or_kill<'a>(
 impl Drop for StubProcess {
     fn drop(&mut self) {
         self.unregister_notif();
-        if !self.handed_off.load(Ordering::Acquire) {
+        if !self.skips_teardown() {
             self.terminate_and_reap();
         }
         // SAFETY: `shm_ptr` and `ro_ptr` came from successful `mmap`s owned by `StubProcess`.
@@ -5903,7 +5930,7 @@ impl LiveStubExportV1 {
         let reply_fd_idx = read_u32(84);
         let notif_fd_idx = read_u32(88);
         let slot_count = read_u32(92) as usize;
-        if slot_count as u64 > MAX_VCPU_SLOTS {
+        if slot_count == 0 || slot_count as u64 > MAX_VCPU_SLOTS || spawn_seq == 0 {
             return Err(PlatformError::InvalidArgument);
         }
         let expected_len = LIVE_STUB_EXPORT_HEADER_LEN
@@ -6508,33 +6535,29 @@ impl SeccompTrapPlatform {
         if stub.lifeline_ns == 0 || stub.pidfd.is_none() || stub.notif_fd.is_none() {
             return Err(PlatformError::Unsupported);
         }
-        if stub.handed_off.load(Ordering::Acquire) {
-            return Err(PlatformError::InvalidArgument);
-        }
-        if stub.fenced.swap(true, Ordering::AcqRel) {
-            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        if let Err(cur) = stub.handover_state.compare_exchange(
+            HANDOVER_IDLE,
+            HANDOVER_EXPORTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            return Err(match cur {
+                HANDOVER_COMMITTED | HANDOVER_STAGED => PlatformError::InvalidArgument,
+                _ => PlatformError::Backend(Errno::EBUSY.raw()),
+            });
         }
 
-        let rollback = |stub: &Arc<StubProcess>, notif_unregistered: bool| {
-            if notif_unregistered
-                && let Some(ref notif_fd) = stub.notif_fd
-                && let Ok(token) = stub
-                    .notif_watcher
-                    .register(Arc::clone(notif_fd), Arc::downgrade(stub))
-            {
-                stub.notif_token.store(token, Ordering::Release);
-            }
-            stub.fenced.store(false, Ordering::Release);
-        };
-
-        // Unregister notif_fd from Blue's watcher before exporting.
-        stub.unregister_notif();
+        let mut notif_unregistered = false;
 
         let res: Result<(LiveStubExportV1, Vec<std::os::fd::OwnedFd>), PlatformError> = (|| {
             let mut mm = stub
                 .mm_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
 
             // Adopt pending slot 0 so Green always sees `slot0_pending == false`.
             if mm.slot0_pending {
@@ -6549,20 +6572,10 @@ impl SeccompTrapPlatform {
                 table.free.push(0);
             }
 
-            // Evict every occupied entry in the stub fd cache so Green starts clean.
-            for i in 0..FD_CACHE_SLOTS {
-                if mm.fd_cache[i].take().is_some() {
-                    stub.rpc_mm_prepare_locked(
-                        &mm,
-                        CMD_CLOSE,
-                        [0, 0, 0, 0, 0, FD_CACHE_BASE + i as u64],
-                    );
-                    stub.rpc_mm_submit_locked(&mut mm)?;
-                }
-            }
-            mm.next_victim = 0;
-
-            // Verify every live slot is parked (no `run()` in flight, even `run_gen`).
+            // Verify every live slot is parked (`try_lock`, even `run_gen`, alive) BEFORE
+            // unregistering `notif_fd` or evicting `fd_cache`. Because `handover_state` is
+            // already `Exporting` (`!= Idle`), no concurrent `run()`, `bind_slot()`, or
+            // `CMD_GET_FP` can enter any slot after these checks pass.
             let slots_snapshot = stub.all_slots();
             let mut exported_slots = Vec::with_capacity(slots_snapshot.len());
             for slot in &slots_snapshot {
@@ -6585,6 +6598,27 @@ impl SeccompTrapPlatform {
                     tid: slot.tid,
                 });
             }
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+
+            // Unregister notif_fd from Blue's watcher only after slot/liveness checks pass.
+            stub.unregister_notif();
+            notif_unregistered = true;
+
+            // Evict every occupied entry in the stub fd cache so Green starts clean.
+            for i in 0..FD_CACHE_SLOTS {
+                if mm.fd_cache[i].take().is_some() {
+                    stub.rpc_mm_prepare_locked(
+                        &mm,
+                        CMD_CLOSE,
+                        [0, 0, 0, 0, 0, FD_CACHE_BASE + i as u64],
+                    );
+                    stub.rpc_mm_submit_locked(&mut mm)?;
+                }
+            }
+            mm.next_victim = 0;
 
             if stub.poll_stub_exited() {
                 return Err(PlatformError::Backend(Errno::ESRCH.raw()));
@@ -6632,8 +6666,23 @@ impl SeccompTrapPlatform {
         })(
         );
 
-        if res.is_err() {
-            rollback(&stub, true);
+        if res.is_ok() {
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
+        } else if !notif_unregistered {
+            stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+        } else if let Some(ref notif_fd) = stub.notif_fd
+            && let Ok(token) = stub
+                .notif_watcher
+                .register(Arc::clone(notif_fd), Arc::downgrade(&stub))
+        {
+            stub.notif_token.store(token, Ordering::Release);
+            stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+        } else {
+            // Rollback failed to re-register `notif_fd`: keep the space Fenced rather than
+            // returning to `Idle` with `NOTIF_TOKEN_NONE`.
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
         }
         res
     }
@@ -6642,10 +6691,18 @@ impl SeccompTrapPlatform {
     /// and drop Blue's mappings/fds without killing or reaping the live stub.
     pub fn commit_space_handoff(&self, space: SpaceId) -> Result<(), PlatformError> {
         let stub = self.get_space(space)?;
-        if !stub.fenced.load(Ordering::Acquire) || stub.handed_off.load(Ordering::Acquire) {
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_FENCED,
+                HANDOVER_COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return Err(PlatformError::InvalidArgument);
         }
-        stub.handed_off.store(true, Ordering::Release);
         let removed = self.spaces.remove(space, space.0 as usize);
         if let Some(removed_stub) = removed {
             // Clear any vCPU bindings/live-FP pointers referring to `space`.
@@ -6689,19 +6746,38 @@ impl SeccompTrapPlatform {
     /// with Blue's `NotifWatcher` and clear the fence so Blue can resume running `space`.
     pub fn abort_space_handoff(&self, space: SpaceId) -> Result<(), PlatformError> {
         let stub = self.get_space(space)?;
-        if !stub.fenced.load(Ordering::Acquire) || stub.handed_off.load(Ordering::Acquire) {
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_FENCED,
+                HANDOVER_ABORTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return Err(PlatformError::InvalidArgument);
         }
-        let notif_fd = stub
-            .notif_fd
-            .as_ref()
-            .ok_or(PlatformError::InvalidArgument)?;
-        let token = stub
+        let Some(ref notif_fd) = stub.notif_fd else {
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
+            return Err(PlatformError::InvalidArgument);
+        };
+        match stub
             .notif_watcher
-            .register(Arc::clone(notif_fd), Arc::downgrade(&stub))?;
-        stub.notif_token.store(token, Ordering::Release);
-        stub.fenced.store(false, Ordering::Release);
-        Ok(())
+            .register(Arc::clone(notif_fd), Arc::downgrade(&stub))
+        {
+            Ok(token) => {
+                stub.notif_token.store(token, Ordering::Release);
+                stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                stub.handover_state
+                    .store(HANDOVER_FENCED, Ordering::Release);
+                Err(e)
+            }
+        }
     }
 
     /// Passively validate and stage a live stub space on Green before `Commit`.
@@ -6721,6 +6797,8 @@ impl SeccompTrapPlatform {
             || export.lifeline_mode != LIVE_STUB_LIFELINE_SOCKET_PEEK
             || export.stub_abi_digest != stub_abi_digest()
             || export.stub_pid <= 0
+            || export.spawn_seq == 0
+            || export.slots.is_empty()
             || export.slots.len() as u64 > MAX_VCPU_SLOTS
         {
             return Err(PlatformError::InvalidArgument);
@@ -6912,8 +6990,7 @@ impl SeccompTrapPlatform {
             stub_base: export.stub_base,
             is_child: false,
             // Staged: dropping before `activate` MUST NOT kill Blue's live stub.
-            handed_off: AtomicBool::new(true),
-            fenced: AtomicBool::new(false),
+            handover_state: AtomicU8::new(HANDOVER_STAGED),
             lifeline_ns: imported_lifeline_ns,
             pidfd: Some(pidfd),
             reap_lock: Mutex::new(false),
@@ -6963,16 +7040,36 @@ impl SeccompTrapPlatform {
         }
         let stub = Arc::new(staged.stub);
         // Green now owns teardown after `Commit`.
-        stub.handed_off.store(false, Ordering::Release);
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_STAGED,
+                HANDOVER_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
 
         // Apply Green's spin/lifeline settings to stub-RO `MmReqPage`.
+        // Order the two volatile stores with a Release fence so the pair is never
+        // transiently observed as `(0, 0)` by the stub's MM thread.
         let req = stub.mm_req();
         let (life_sec, life_nsec) = ns_to_timespec(stub.lifeline_ns);
         // SAFETY: Green is now the sole writer of `MmReqPage` after `Commit`.
         unsafe {
             core::ptr::write_volatile(&raw mut (*req).spin_ticks, stub.spin_ticks);
-            core::ptr::write_volatile(&raw mut (*req).lifeline_tv_sec, life_sec);
-            core::ptr::write_volatile(&raw mut (*req).lifeline_tv_nsec, life_nsec);
+            if life_sec > 0 {
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_sec, life_sec);
+                core::sync::atomic::fence(Ordering::Release);
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_nsec, life_nsec);
+            } else {
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_nsec, life_nsec);
+                core::sync::atomic::fence(Ordering::Release);
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_sec, life_sec);
+            }
             raw_atomic(&raw const (*req).mm_spin_hint)
                 .store(u32::from(!stub.spin_adaptive), Ordering::Relaxed);
         }
@@ -7018,7 +7115,7 @@ impl Drop for SeccompTrapPlatform {
         let remaining = self.spaces.drain_values();
         for stub in remaining {
             stub.unregister_notif();
-            if !stub.handed_off.load(Ordering::Acquire) {
+            if !stub.skips_teardown() {
                 stub.terminate_and_reap();
             }
         }
@@ -7053,9 +7150,32 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        {
+            let stub = self.get_space(space)?;
+            match stub.handover_state.load(Ordering::Acquire) {
+                HANDOVER_EXPORTING | HANDOVER_FENCED | HANDOVER_ABORTING => {
+                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                }
+                HANDOVER_COMMITTED | HANDOVER_STAGED => {
+                    let _ = self.spaces.remove(space, space.0 as usize);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let Some(stub) = self.spaces.remove(space, space.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
+        match stub.handover_state.load(Ordering::Acquire) {
+            HANDOVER_EXPORTING | HANDOVER_FENCED | HANDOVER_ABORTING => {
+                self.spaces.insert(space, space.0 as usize, stub);
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
+            HANDOVER_COMMITTED | HANDOVER_STAGED => {
+                return Ok(());
+            }
+            _ => {}
+        }
 
         // Pull every vCPU's live FP state out of this stub's signal frames before killing.
         // Skip once the stub is dead/reaped; otherwise `rpc_get_fp_locked` enforces
@@ -7195,7 +7315,7 @@ impl Platform for SeccompTrapPlatform {
     ) -> Result<(), PlatformError> {
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
-        if stub.fenced.load(Ordering::Acquire) {
+        if stub.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC.
@@ -7217,7 +7337,7 @@ impl Platform for SeccompTrapPlatform {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stub.fenced.load(Ordering::Acquire) {
+        if stub.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         let res = stub.rpc_mmap_locked(
@@ -7243,7 +7363,7 @@ impl Platform for SeccompTrapPlatform {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stub.fenced.load(Ordering::Acquire) {
+        if stub.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         stub.rpc_mprotect_locked(&mut mm, at.start, at.len, prot_to_linux(prot) as u64)
@@ -7256,7 +7376,7 @@ impl Platform for SeccompTrapPlatform {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stub.fenced.load(Ordering::Acquire) {
+        if stub.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         stub.rpc_munmap_locked(&mut mm, at.start, at.len)
@@ -7265,7 +7385,7 @@ impl Platform for SeccompTrapPlatform {
     fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
         let vcpu_state = self.get_vcpu(vcpu)?;
         let stub = self.get_space(space)?;
-        if stub.fenced.load(Ordering::Acquire) {
+        if stub.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
 
@@ -7336,6 +7456,9 @@ impl Platform for SeccompTrapPlatform {
                 .run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
             if run.fp_owner == Some(vcpu) {
                 let live_fp = stub.rpc_get_fp_locked(index, &mut run)?;
                 let mut vi = vcpu_state
@@ -7506,6 +7629,9 @@ impl SeccompTrapPlatform {
                 .run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if other_stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
             if run.fp_owner == Some(vcpu) {
                 let pulled = other_stub.rpc_get_fp_locked(index, &mut run)?;
                 run.fp_owner = None;
@@ -7544,7 +7670,7 @@ impl SeccompTrapPlatform {
             .run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stub.fenced.load(Ordering::Acquire) {
+        if stub.is_fenced() {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
 
@@ -8518,6 +8644,20 @@ mod tests {
         );
         assert_eq!(
             LiveStubExportV1::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(PlatformError::InvalidArgument)
+        );
+
+        // Empty slots and `spawn_seq == 0` must be rejected by `from_bytes`.
+        let mut empty_slots = export.clone();
+        empty_slots.slots.clear();
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&empty_slots.to_bytes()),
+            Err(PlatformError::InvalidArgument)
+        );
+        let mut zero_spawn_seq = export;
+        zero_spawn_seq.spawn_seq = 0;
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&zero_spawn_seq.to_bytes()),
             Err(PlatformError::InvalidArgument)
         );
     }

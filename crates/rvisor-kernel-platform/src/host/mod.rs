@@ -163,6 +163,23 @@ impl BackingRegistry {
         guard.insert(id, StoredBacking { entry, fd_guard });
     }
 
+    /// Atomically register a backing descriptor with an optional `OwnedFd` guard only
+    /// if `id` is not already present. Returns `true` if inserted, `false` on collision.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_register_owned(
+        &self,
+        id: RegionId,
+        entry: BackingEntry,
+        fd_guard: Option<Arc<OwnedFd>>,
+    ) -> bool {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(&id) {
+            return false;
+        }
+        guard.insert(id, StoredBacking { entry, fd_guard });
+        true
+    }
+
     /// Remove and return the backing descriptor for `id`, if present.
     pub fn unregister(&self, id: RegionId) -> Option<BackingEntry> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
@@ -279,13 +296,38 @@ impl BackingRegistry {
         Ok(out)
     }
 
-    /// Import a host device descriptor under an exact `device_id` during live handover.
+    /// Import a host character-device descriptor under an exact `device_id` during live handover.
     ///
-    /// Fails closed with [`std::io::ErrorKind::InvalidInput`] if `device_id == 0` or
+    /// Anything that is not a character device is refused with
+    /// [`std::io::ErrorKind::InvalidInput`] (matching [`Self::register_device`]).
+    /// Also fails closed with [`std::io::ErrorKind::InvalidInput`] if `device_id == 0` or
     /// [`std::io::ErrorKind::AlreadyExists`] if `device_id` is already registered, and
     /// advances `last_id` so future [`Self::register_device`] calls never collide.
     #[cfg(target_os = "linux")]
     pub fn import_device(&self, device_id: u32, fd: std::os::fd::OwnedFd) -> std::io::Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.insert_device_exact(device_id, file.into())
+    }
+
+    /// [`Self::import_device`] without the character-device check, for a
+    /// stand-in device (a `memfd`) in this crate's tests and benchmarks.
+    #[doc(hidden)]
+    #[cfg(all(target_os = "linux", feature = "test-device"))]
+    pub fn import_device_for_test(
+        &self,
+        device_id: u32,
+        fd: std::os::fd::OwnedFd,
+    ) -> std::io::Result<()> {
+        self.insert_device_exact(device_id, fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn insert_device_exact(&self, device_id: u32, fd: std::os::fd::OwnedFd) -> std::io::Result<()> {
         use std::os::fd::IntoRawFd;
 
         if device_id == 0 {

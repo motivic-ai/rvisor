@@ -299,7 +299,13 @@ impl LinuxHost {
         }
         let map_flags = match exported.kind {
             RegionKind::SharedMemfd => MAP_SHARED as usize,
-            RegionKind::PrivateFile => MAP_PRIVATE as usize,
+            RegionKind::PrivateFile => {
+                let flags = sys::fcntl_getfl(exported.fd.as_raw_fd()).map_err(errno_to_host)?;
+                if flags & sys::O_ACCMODE != sys::O_RDONLY {
+                    return Err(HostError::InvalidArgument);
+                }
+                MAP_PRIVATE as usize
+            }
             RegionKind::PrivateAnon => return Err(HostError::InvalidArgument),
         };
 
@@ -333,16 +339,14 @@ impl LinuxHost {
         }
 
         let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
-        if regions.contains_key(&exported.region_id)
-            || self.registry.get(exported.region_id).is_some()
-        {
+        if regions.contains_key(&exported.region_id) {
             // SAFETY: Unmap the mapping we just created on race collision.
             let _ = unsafe { sys::munmap(base, len) };
             return Err(HostError::Io(Errno::EEXIST.raw()));
         }
 
         let owned_fd = Arc::new(OwnedFd::new(exported.fd.into_raw_fd()));
-        self.registry.register_owned(
+        if !self.registry.try_register_owned(
             exported.region_id,
             BackingEntry {
                 fd: owned_fd.as_raw_fd(),
@@ -352,7 +356,11 @@ impl LinuxHost {
                 kind: exported.kind,
             },
             Some(Arc::clone(&owned_fd)),
-        );
+        ) {
+            // SAFETY: Unmap the mapping we just created on registry collision.
+            let _ = unsafe { sys::munmap(base, len) };
+            return Err(HostError::Io(Errno::EEXIST.raw()));
+        }
         regions.insert(
             exported.region_id,
             OwnedRegion {

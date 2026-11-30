@@ -300,6 +300,14 @@ fn recv_msg_with_fds(sock: &UnixStream, expected_fds: usize) -> (Vec<u8>, Vec<Ow
     let expected_payload_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     assert_eq!(n, 4 + expected_payload_len, "payload length mismatch");
 
+    const MSG_CTRUNC: c_int = 0x8;
+    assert_eq!(
+        msg.msg_flags & MSG_CTRUNC,
+        0,
+        "recvmsg control data truncated (MSG_CTRUNC set): msg_flags={:#x}",
+        msg.msg_flags
+    );
+
     let mut received_fds = Vec::new();
     if msg.msg_controllen >= hdr_len {
         let ptr = cmsg_buf.as_ptr().cast::<u8>();
@@ -347,23 +355,33 @@ fn dup_inheritable(fd: RawFd) -> OwnedFd {
 
 fn poll_in(fd: RawFd, timeout_ns: u64) -> bool {
     const POLLIN: i16 = 1;
-    let mut pfd = PollFd {
-        fd,
-        events: POLLIN,
-        revents: 0,
-    };
-    let ts = Timespec {
-        tv_sec: (timeout_ns / 1_000_000_000) as i64,
-        tv_nsec: (timeout_ns % 1_000_000_000) as i64,
-    };
-    let rc = raw_syscall4(
-        SYS_PPOLL,
-        (&raw mut pfd) as usize,
-        1,
-        (&raw const ts) as usize,
-        0,
-    );
-    rc > 0 && (pfd.revents & POLLIN) != 0
+    let deadline = Instant::now() + std::time::Duration::from_nanos(timeout_ns);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let ts = Timespec {
+            tv_sec: rem.as_secs() as i64,
+            tv_nsec: rem.subsec_nanos() as i64,
+        };
+        let rc = raw_syscall4(
+            SYS_PPOLL,
+            (&raw mut pfd) as usize,
+            1,
+            (&raw const ts) as usize,
+            0,
+        );
+        if rc == -(Errno::EINTR.raw() as isize) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            continue;
+        }
+        return rc > 0 && (pfd.revents & POLLIN) != 0;
+    }
 }
 
 #[cfg(feature = "test-device")]
@@ -721,18 +739,29 @@ fn in_process_live_handover_device_and_notif_continuity() {
 
     // Import device into Green's BackingRegistry under exact device_id + test fail-closed cases.
     let reg_green = Arc::new(BackingRegistry::new());
+    let dup_non_char = dup_cloexec(dev_fd_green.as_raw_fd());
+    assert_eq!(
+        reg_green
+            .import_device(device_id, dup_non_char)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
     let dup_dev = dup_cloexec(dev_fd_green.as_raw_fd());
     let dup_zero = dup_cloexec(dev_fd_green.as_raw_fd());
     assert_eq!(
-        reg_green.import_device(0, dup_zero).unwrap_err().kind(),
+        reg_green
+            .import_device_for_test(0, dup_zero)
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::InvalidInput
     );
     reg_green
-        .import_device(device_id, dev_fd_green)
-        .expect("import_device");
+        .import_device_for_test(device_id, dev_fd_green)
+        .expect("import_device_for_test");
     assert_eq!(
         reg_green
-            .import_device(device_id, dup_dev)
+            .import_device_for_test(device_id, dup_dev)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::AlreadyExists
@@ -1205,20 +1234,93 @@ fn cross_process_blue_exit_survives_and_lifeline_kills_orphan() {
             Ok(Exit::Syscall)
         );
 
-        let (mut export, export_fds) = plat_blue
+        let (export, export_fds) = plat_blue
             .export_space_live(space_blue)
             .expect("export_space_live");
-        export.stub_abi_digest[0] ^= 0xFF;
+
+        // While fenced, `destroy_address_space` and `get_fp_state` must fail closed with EBUSY.
+        assert_eq!(
+            plat_blue.destroy_address_space(space_blue),
+            Err(PlatformError::Backend(Errno::EBUSY.raw()))
+        );
+        let mut fp_buf = vec![0u8; plat_blue.caps().fp_state.size as usize];
+        assert_eq!(
+            plat_blue.get_fp_state(vcpu_blue, &mut fp_buf),
+            Err(PlatformError::Backend(Errno::EBUSY.raw()))
+        );
 
         let plat_green = SeccompTrapPlatform::with_registry_and_config(
             Arc::new(BackingRegistry::new()),
             SeccompTrapConfig::default().with_handover_lifeline_ns(LIFELINE_NS),
         )
         .expect("Green platform");
+
+        // Empty `slots`, `spawn_seq == 0`, and digest mismatch must all be rejected cleanly.
+        let mut bad_empty_slots = export.clone();
+        bad_empty_slots.slots.clear();
+        assert_eq!(
+            plat_green
+                .import_space_live(&bad_empty_slots, Vec::new())
+                .err(),
+            Some(PlatformError::InvalidArgument)
+        );
+        let mut bad_spawn_seq = export.clone();
+        bad_spawn_seq.spawn_seq = 0;
+        assert_eq!(
+            plat_green
+                .import_space_live(&bad_spawn_seq, Vec::new())
+                .err(),
+            Some(PlatformError::InvalidArgument)
+        );
+        let mut bad_digest = export;
+        bad_digest.stub_abi_digest[0] ^= 0xFF;
         assert!(matches!(
-            plat_green.import_space_live(&export, export_fds),
+            plat_green.import_space_live(&bad_digest, export_fds),
             Err(PlatformError::InvalidArgument)
         ));
+
+        // Verify `BackingRegistry::import_device` rejects a non-char-device regular file,
+        // and `LinuxHost::import_region` rejects a writable fd for `RegionKind::PrivateFile`.
+        struct ScopedTempDir(std::path::PathBuf);
+        impl Drop for ScopedTempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_dir = ScopedTempDir(std::env::temp_dir().join(format!(
+            "rvisor-handover-import-checks-{}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&tmp_dir.0).expect("create temp dir");
+        let reg_path = tmp_dir.0.join("rw.bin");
+        let rw_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&reg_path)
+            .expect("open rw file");
+        rw_file.set_len(PAGE).expect("set_len");
+        let reg_check = Arc::new(BackingRegistry::new());
+        assert_eq!(
+            reg_check
+                .import_device(1, dup_cloexec(rw_file.as_raw_fd()))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let host_check = LinuxHost::with_registry(Arc::clone(&reg_check));
+        assert_eq!(
+            host_check.import_region(ExportedRegion {
+                region_id: RegionId(999),
+                kind: RegionKind::PrivateFile,
+                fd_offset: 0,
+                len: PAGE,
+                source_id: None,
+                fd: rw_file.into(),
+            }),
+            Err(HostError::InvalidArgument)
+        );
 
         plat_blue
             .abort_space_handoff(space_blue)
