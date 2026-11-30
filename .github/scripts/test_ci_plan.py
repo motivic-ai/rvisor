@@ -57,6 +57,12 @@ class Plan(unittest.TestCase):
 
     def test_python_alone_runs_the_stack_steps_and_the_checks(self):
         self.assertEqual(ci_plan.plan(["python/src/rvisor/__init__.py"]), (True, "none", "", True, False, False))
+        self.assertEqual(ci_plan.plan(["e2e/run_e2e.py"]), (True, "none", "", True, False, False))
+
+    def test_ci_workflow_avoids_per_crate_cargo_test_p_rebuilds(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            workflow = f.read()
+        self.assertNotIn("cargo test -p", workflow)
 
     def test_gpu_crates_and_e2e_select_gpu_step(self):
         for path in ("crates/rvisor-warden-gpu/src/lib.rs", "crates/rvisor-warden-gpuio/src/lib.rs"):
