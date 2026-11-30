@@ -63,6 +63,8 @@ impl SysFs {
         let max_cpus = config.max_cpus.unwrap_or(num_cpus).max(num_cpus);
 
         let tree = AttrTree::new(quiescence, thread, "sysfs", store)?;
+        let fs = tree.filesystem();
+        let _ = fs.update_inode_meta(fs.root_inode(), |m| m.mode = crate::abi::S_IFDIR | 0o555);
 
         let online_str: Arc<str> = Arc::from(format_cpu_list(num_cpus));
         let possible_str: Arc<str> = Arc::from(format_cpu_list(max_cpus));
