@@ -91,7 +91,11 @@ impl WardenError {
             Self::Host(_) | Self::Platform(_) | Self::Mm(_) | Self::Fs { .. } | Self::Gpu(_) => {
                 warden_error_codes::RUNTIME_INIT_FAILED
             }
-            Self::Snapshot(_) | Self::SandboxExited => warden_error_codes::SNAPSHOT_FAILED,
+            Self::Snapshot(_)
+            | Self::SandboxExited
+            | Self::Control(ControlError::IncompatibleBuild { .. }) => {
+                warden_error_codes::SNAPSHOT_FAILED
+            }
             Self::Cli(_)
             | Self::Io { .. }
             | Self::Control(_)

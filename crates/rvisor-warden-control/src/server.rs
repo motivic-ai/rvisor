@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::Shutdown;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -270,7 +271,7 @@ impl WardenControlServer {
         }
 
         let socket_path = socket_path.as_ref().to_path_buf();
-        let listener = UnixListener::bind(&socket_path)?;
+        let listener = bind_unix_listener(&socket_path)?;
 
         if let Err(err) = listener.set_nonblocking(true) {
             drop(listener);
@@ -653,6 +654,12 @@ fn reap_finished_threads(shared: &Shared) {
 }
 
 fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
+    // Fail closed on Linux if the connecting peer's effective UID does not match ours.
+    if !verify_peer_uid(&stream) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
     // Ensure blocking mode (accepted sockets inherit O_NONBLOCK on some Unix platforms).
     if stream.set_nonblocking(false).is_err() {
         return;
@@ -953,6 +960,46 @@ fn handle_client_message(
             )
             .is_ok(),
     }
+}
+
+/// Bind `socket_path`, unlinking a stale (unconnected) Unix socket left behind by a
+/// crashed process while refusing to disturb an actively listening socket or non-socket file.
+fn bind_unix_listener(socket_path: &Path) -> io::Result<UnixListener> {
+    match UnixListener::bind(socket_path) {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+            let is_socket = fs::symlink_metadata(socket_path)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false);
+            if !is_socket {
+                return Err(err);
+            }
+            match UnixStream::connect(socket_path) {
+                Ok(_) => Err(err),
+                Err(probe_err) if probe_err.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(socket_path)?;
+                    UnixListener::bind(socket_path)
+                }
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Verify via `SO_PEERCRED` on Linux that the connecting peer runs under the same
+/// effective UID as this warden process (fail closed).
+#[cfg(target_os = "linux")]
+fn verify_peer_uid(stream: &UnixStream) -> bool {
+    let Ok(peer) = rustix::net::sockopt::socket_peercred(stream) else {
+        return false;
+    };
+    peer.uid == rustix::process::geteuid()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_peer_uid(_stream: &UnixStream) -> bool {
+    true
 }
 
 /// Move an `Idle` warden to `Starting` and hand `command` to the runtime.
