@@ -59,7 +59,7 @@ use rustls_pki_types::{
 use rvisor_protocol::{JobId, TenantId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::api_client::{AsyncRemoteSignerPool, RemoteSignScheme, SignRequest};
@@ -355,9 +355,15 @@ struct InstalledSnapshot {
 }
 
 /// Live, swappable state behind [`ServiceAuthConfig::HashedTokens`]. Starts empty: deny all.
-#[derive(Default)]
 pub struct HashedServiceAuth {
     current: RwLock<Option<InstalledSnapshot>>,
+    version: watch::Sender<u64>,
+}
+
+impl Default for HashedServiceAuth {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for HashedServiceAuth {
@@ -372,10 +378,14 @@ impl fmt::Debug for HashedServiceAuth {
 
 impl HashedServiceAuth {
     pub fn new() -> Self {
-        Self::default()
+        let (version, _) = watch::channel(0u64);
+        Self {
+            current: RwLock::new(None),
+            version,
+        }
     }
 
-    /// Replace the current snapshot.
+    /// Replace the current snapshot and notify any active WebSocket watchers.
     pub fn install(&self, snapshot: ServiceAuthSnapshot) {
         let installed = InstalledSnapshot {
             auth_required: snapshot.auth_required,
@@ -387,11 +397,13 @@ impl HashedServiceAuth {
             deny_after: snapshot.fetched_at + snapshot.max_age,
         };
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(installed);
+        self.version.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// Drop the current snapshot: every request is denied until the next [`Self::install`].
     pub fn clear(&self) {
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.version.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// Issue 278: accept iff a fresh snapshot says the service is public, or `bearer` is
@@ -407,18 +419,98 @@ impl HashedServiceAuth {
         if !snap.auth_required {
             return true;
         }
-        let Some(token) = bearer else {
-            return false;
-        };
-        let Some(token_id) = parse_service_token_id(token) else {
-            return false;
-        };
-        let Some((salt, expected)) = snap.tokens.get(token_id) else {
-            return false;
-        };
-        let computed = service_token_hash(salt, token);
+        verify_bearer_against_snapshot(snap, bearer).is_some()
+    }
+
+    /// Authenticate a request and return a non-secret authorization witness for long-lived
+    /// connections (WebSockets): `Some(None)` if admitted because `auth_required == false`,
+    /// `Some(Some((token_id, hash)))` if admitted via a matching token, or `None` if denied.
+    pub fn authenticate(
+        &self,
+        bearer: Option<&[u8]>,
+        now: Instant,
+    ) -> Option<Option<(String, [u8; 32])>> {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.as_ref()?;
+        if now >= snap.deny_after {
+            return None;
+        }
+        if !snap.auth_required {
+            return Some(None);
+        }
+        let (token_id, hash) = verify_bearer_against_snapshot(snap, bearer)?;
+        Some(Some((token_id.to_owned(), hash)))
+    }
+
+    /// Check whether a non-secret authorization witness captured at connection admission is
+    /// still authorized at `now`. Returns `Some(deny_after)` if still valid, or `None` if
+    /// the token was revoked, `auth_required` flipped to `true` for a `None` witness, or
+    /// the snapshot is missing or expired.
+    pub fn witness_valid_until(
+        &self,
+        witness: &Option<(String, [u8; 32])>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.as_ref()?;
+        if now >= snap.deny_after {
+            return None;
+        }
+        if !snap.auth_required {
+            return Some(snap.deny_after);
+        }
+        let (token_id, expected_hash) = witness.as_ref()?;
+        let (_, current_hash) = snap.tokens.get(token_id)?;
         #[allow(deprecated)]
-        ring::constant_time::verify_slices_are_equal(&computed, expected).is_ok()
+        if ring::constant_time::verify_slices_are_equal(current_hash, expected_hash).is_ok() {
+            Some(snap.deny_after)
+        } else {
+            None
+        }
+    }
+
+    /// Wait until `witness` is no longer authorized — waking immediately when a new snapshot
+    /// revokes the token, flips `auth_required` to `true` for an unauthenticated witness, or
+    /// clears the snapshot, or when `deny_after` elapses without a refresh.
+    pub async fn wait_until_revoked(&self, witness: Option<(String, [u8; 32])>) {
+        let mut rx = self.version.subscribe();
+        loop {
+            // Mark the current version as seen BEFORE reading `self.current` so any
+            // `install`/`clear` racing with `witness_valid_until` wakes `rx.changed()`.
+            let _ = *rx.borrow_and_update();
+            let Some(deny_after) = self.witness_valid_until(&witness, Instant::now()) else {
+                return;
+            };
+            let deadline = tokio::time::Instant::from_std(deny_after);
+            match race_biased(rx.changed(), tokio::time::sleep_until(deadline)).await {
+                Either::Left(Ok(())) => {
+                    // Snapshot updated; re-evaluate witness on the next iteration.
+                }
+                Either::Left(Err(_)) => {
+                    // Sender dropped; fail closed.
+                    return;
+                }
+                Either::Right(()) => {
+                    // `deny_after` elapsed; loop to re-check in case a refresh raced.
+                }
+            }
+        }
+    }
+}
+
+fn verify_bearer_against_snapshot<'a>(
+    snap: &InstalledSnapshot,
+    bearer: Option<&'a [u8]>,
+) -> Option<(&'a str, [u8; 32])> {
+    let token = bearer?;
+    let token_id = parse_service_token_id(token)?;
+    let (salt, expected) = snap.tokens.get(token_id)?;
+    let computed = service_token_hash(salt, token);
+    #[allow(deprecated)]
+    if ring::constant_time::verify_slices_are_equal(&computed, expected).is_ok() {
+        Some((token_id, *expected))
+    } else {
+        None
     }
 }
 
@@ -1638,6 +1730,8 @@ impl Drop for HeldRequestGuard<'_> {
     }
 }
 
+type WsAuthWatch = (Arc<HashedServiceAuth>, Option<(String, [u8; 32])>);
+
 impl RouterCore {
     async fn handle_request(
         self: Arc<Self>,
@@ -1669,10 +1763,33 @@ impl RouterCore {
         }
 
         // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
-        if !self.config.auth.allows(req.headers()) {
-            self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
-            return build_401_response();
-        }
+        let ws_upgrade = is_websocket_upgrade(&req);
+        let ws_auth_watch = if ws_upgrade {
+            match &self.config.auth {
+                ServiceAuthConfig::HashedTokens(auth) => {
+                    let Some(witness) =
+                        auth.authenticate(bearer_credential(req.headers()), Instant::now())
+                    else {
+                        self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                        return build_401_response();
+                    };
+                    Some((Arc::clone(auth), witness))
+                }
+                other => {
+                    if !other.allows(req.headers()) {
+                        self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                        return build_401_response();
+                    }
+                    None
+                }
+            }
+        } else {
+            if !self.config.auth.allows(req.headers()) {
+                self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                return build_401_response();
+            }
+            None
+        };
         // An API service token can open other services of the tenant: never hand it to a replica.
         if bearer_credential(req.headers()).is_some_and(|c| c.starts_with(SERVICE_TOKEN_PREFIX)) {
             req.headers_mut().remove(header::AUTHORIZATION);
@@ -1702,9 +1819,9 @@ impl RouterCore {
         let (item_guard, cancel) = self.active.register(replica_id);
 
         // 5. Route WebSocket upgrades vs streaming HTTP/2 & HTTP/1.1 requests.
-        if is_websocket_upgrade(&req) {
+        if ws_upgrade {
             return self
-                .forward_websocket(req, meta, lease, item_guard, cancel)
+                .forward_websocket(req, meta, lease, item_guard, cancel, ws_auth_watch)
                 .await;
         }
 
@@ -2041,6 +2158,7 @@ impl RouterCore {
         lease: InFlightLease,
         item_guard: ActiveItemGuard,
         cancel: Arc<DrainCancelToken>,
+        ws_auth_watch: Option<WsAuthWatch>,
     ) -> Response<RouterBody> {
         let replica_addr = lease.addr();
         let mut stream = match connect_tcp_with_timeout(
@@ -2114,7 +2232,18 @@ impl RouterCore {
             tokio::spawn(async move {
                 let _lease = lease;
                 let _guard = item_guard;
-                let upgraded = race_biased(cancel.cancelled(), async move {
+                let stop = async {
+                    match ws_auth_watch {
+                        Some((auth, witness)) => {
+                            let _ =
+                                race_biased(cancel.cancelled(), auth.wait_until_revoked(witness))
+                                    .await;
+                        }
+                        None => cancel.cancelled().await,
+                    }
+                };
+                let mut stop = std::pin::pin!(stop);
+                let upgraded = race_biased(stop.as_mut(), async move {
                     let c = client_upgrade.await.ok()?;
                     let u = upstream_upgrade.await.ok()?;
                     Some((c, u))
@@ -2125,11 +2254,8 @@ impl RouterCore {
                 };
                 let mut c_io = TokioIo::new(c_up);
                 let mut u_io = TokioIo::new(u_up);
-                let _ = race_biased(
-                    cancel.cancelled(),
-                    tokio::io::copy_bidirectional(&mut c_io, &mut u_io),
-                )
-                .await;
+                let _ =
+                    race_biased(stop, tokio::io::copy_bidirectional(&mut c_io, &mut u_io)).await;
                 let _ = c_io.shutdown().await;
                 let _ = u_io.shutdown().await;
             });
