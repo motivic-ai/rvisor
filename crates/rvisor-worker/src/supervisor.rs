@@ -26,6 +26,7 @@ use rvisor_warden_control::{
 
 use crate::console::{self, Console};
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
+use crate::net;
 use crate::pool::PrestartedWarden;
 use crate::stage_trace;
 use crate::wire::{FrameRead, FrameWriter, WardenFrameReader, write_warden_frame_with_version};
@@ -846,6 +847,10 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         }
         let console_hub = shared.consoles().filter(|_| spec.console.is_some());
         let mut child = match cmd
+            .args(net::warden_nic_args(
+                job_net(&shared, &spec).is_some(),
+                &spec.socket_path,
+            ))
             .arg("--control-socket")
             .arg(&spec.socket_path)
             .arg("--blob-dir")
@@ -914,6 +919,22 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             "lease fence expired before StartColdBoot".into(),
         );
         return;
+    }
+    if let Some(net) = job_net(&shared, &spec) {
+        let lease = Instant::now() + Duration::from_millis(effective_lease_ms);
+        let nic_socket = net::nic_socket_path(&spec.socket_path);
+        stage_trace::emit("nic_attach", spec.item.job_id);
+        if let Err(msg) = net.attach(
+            spec.item.job_id,
+            spec.item.epoch,
+            lease,
+            &nic_socket,
+            child.id(),
+        ) {
+            fail_startup(&shared, &spec, Some(child), -1, msg);
+            return;
+        }
+        stage_trace::emit("nic_attached", spec.item.job_id);
     }
 
     let start_msg = match spec.item.source {
@@ -1190,6 +1211,11 @@ fn connect_warden_socket(
     }
 }
 
+/// The worker's switch, for a job that gets a NIC: every warden job, no bare job.
+fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
+    shared.net().filter(|_| spec.bare_job_dir.is_none())
+}
+
 fn fail_startup(
     shared: &WorkerShared,
     spec: &FreshLaunchSpec,
@@ -1205,6 +1231,7 @@ fn fail_startup(
     kill_supervised(&spec.control, runtime, child);
     spec.control.mark_closed();
     let _ = fs::remove_file(&spec.socket_path);
+    let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
     let _ = fs::remove_file(&spec.exit_journal_path);
     if let Some(ref dir) = spec.bare_job_dir {
         let _ = fs::remove_dir_all(dir);
