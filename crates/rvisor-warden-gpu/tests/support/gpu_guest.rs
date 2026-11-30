@@ -953,6 +953,133 @@ fn devcopy_steps() -> Result<(), c_int> {
     Ok(())
 }
 
+#[allow(dead_code)]
+#[repr(C)]
+struct Nvos21 {
+    h_root: u32,
+    h_object_parent: u32,
+    h_object_new: u32,
+    h_class: u32,
+    p_alloc_parms: u64,
+    params_size: u32,
+    status: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct Nvos00 {
+    h_root: u32,
+    h_object_parent: u32,
+    h_object_old: u32,
+    status: u32,
+}
+
+const NV_ESC_RM_ALLOC: u32 = iowr(NV_MAGIC, 0x2b, size_of::<Nvos21>() as u32);
+const NV_ESC_RM_FREE: u32 = iowr(NV_MAGIC, 0x29, size_of::<Nvos00>() as u32);
+const NV01_ROOT_CLIENT: u32 = 0x41;
+const NV01_MEMORY_SYSTEM_OS_DESCRIPTOR: u32 = 0x71;
+const OSDESC_CLIENT: u32 = 0xC100_0001;
+const OSDESC_VA: usize = 0x3300_0000;
+const OSDESC_VA2: usize = 0x3310_0000;
+
+/// Exercises `NV_ESC_RM_ALLOC_MEMORY(NV01_MEMORY_SYSTEM_OS_DESCRIPTOR)` end-to-end
+/// through `NvidiaDeviceFile` + `MmManager::pin_backing`: allocates a root client on
+/// `ctl`, pins two anonymous buffers, frees one via `NV_ESC_RM_FREE`, and lets the
+/// second release via client cascade on `close(ctl)`.
+fn osdesc_steps() -> Result<(), c_int> {
+    let ctl = open_dev(b"/dev/nvidiactl\0");
+    if ctl < 0 {
+        return Err(260);
+    }
+
+    // Allocate root client OSDESC_CLIENT through ctl so close(ctl) cascades its free.
+    let mut client_req = [0u8; size_of::<Nvos21>()];
+    put_u32(&mut client_req, offset_of!(Nvos21, h_object_new), OSDESC_CLIENT);
+    put_u32(&mut client_req, offset_of!(Nvos21, h_class), NV01_ROOT_CLIENT);
+    if ioctl_ptr(ctl, NV_ESC_RM_ALLOC, client_req.as_mut_ptr()) != 0
+        || u32_at(&client_req, offset_of!(Nvos21, status)) != 0
+    {
+        return Err(259);
+    }
+
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    if map_dev(OSDESC_VA, 2 * PAGE, PROT_RW, anon, -1, 0) != OSDESC_VA as isize {
+        return Err(261);
+    }
+    if map_dev(OSDESC_VA2, PAGE, PROT_RW, anon, -1, 0) != OSDESC_VA2 as isize {
+        return Err(262);
+    }
+
+    // Write pre-pin data into page 0 (leave page 1 unbacked so pin_backing coalesces!).
+    for (i, &b) in b"OS_DESC_PIN_DATA".iter().enumerate() {
+        unsafe { ((OSDESC_VA + i) as *mut u8).write_volatile(b) };
+    }
+
+    // Pin 2-page buffer at OSDESC_VA via NV01_MEMORY_SYSTEM_OS_DESCRIPTOR (handle 0x71).
+    let mut alloc = [0u8; size_of::<Nvos02WithFd>()];
+    put_u32(&mut alloc, offset_of!(Nvos02, h_root), OSDESC_CLIENT);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_object_parent), OSDESC_CLIENT);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_object_new), 0x71);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_class), NV01_MEMORY_SYSTEM_OS_DESCRIPTOR);
+    let p_mem = offset_of!(Nvos02, p_memory);
+    alloc[p_mem..p_mem + 8].copy_from_slice(&(OSDESC_VA as u64).to_le_bytes());
+    let limit = offset_of!(Nvos02, limit);
+    alloc[limit..limit + 8].copy_from_slice(&((2 * PAGE - 1) as u64).to_le_bytes());
+    put_u32(&mut alloc, offset_of!(Nvos02WithFd, fd), (-1i32) as u32);
+    if ioctl_ptr(ctl, NV_ESC_RM_ALLOC_MEMORY, alloc.as_mut_ptr()) != 0
+        || u32_at(&alloc, offset_of!(Nvos02, status)) != 0
+    {
+        return Err(263);
+    }
+    // Broker VA must never leak back to guest: p_memory stays OSDESC_VA.
+    let ret_pmem = u64::from_le_bytes(alloc[p_mem..p_mem + 8].try_into().unwrap());
+    if ret_pmem != OSDESC_VA as u64 {
+        return Err(264);
+    }
+    // Pre-pin data must remain intact after coalescing/pinning, and post-pin writes work.
+    for (i, &want) in b"OS_DESC_PIN_DATA".iter().enumerate() {
+        if unsafe { ((OSDESC_VA + i) as *const u8).read_volatile() } != want {
+            return Err(265);
+        }
+    }
+    for (i, &b) in b"POST_PIN_GUEST!!".iter().enumerate() {
+        unsafe { ((OSDESC_VA + PAGE + i) as *mut u8).write_volatile(b) };
+    }
+
+    // Pin a second 1-page unbacked buffer at OSDESC_VA2 (handle 0x72), left for close(ctl).
+    let mut alloc2 = [0u8; size_of::<Nvos02WithFd>()];
+    put_u32(&mut alloc2, offset_of!(Nvos02, h_root), OSDESC_CLIENT);
+    put_u32(&mut alloc2, offset_of!(Nvos02, h_object_parent), OSDESC_CLIENT);
+    put_u32(&mut alloc2, offset_of!(Nvos02, h_object_new), 0x72);
+    put_u32(&mut alloc2, offset_of!(Nvos02, h_class), NV01_MEMORY_SYSTEM_OS_DESCRIPTOR);
+    alloc2[p_mem..p_mem + 8].copy_from_slice(&(OSDESC_VA2 as u64).to_le_bytes());
+    alloc2[limit..limit + 8].copy_from_slice(&((PAGE - 1) as u64).to_le_bytes());
+    put_u32(&mut alloc2, offset_of!(Nvos02WithFd, fd), (-1i32) as u32);
+    if ioctl_ptr(ctl, NV_ESC_RM_ALLOC_MEMORY, alloc2.as_mut_ptr()) != 0
+        || u32_at(&alloc2, offset_of!(Nvos02, status)) != 0
+    {
+        return Err(266);
+    }
+
+    // Free handle 0x71 explicitly via NV_ESC_RM_FREE.
+    let mut free_req = [0u8; size_of::<Nvos00>()];
+    put_u32(&mut free_req, offset_of!(Nvos00, h_root), OSDESC_CLIENT);
+    put_u32(&mut free_req, offset_of!(Nvos00, h_object_parent), OSDESC_CLIENT);
+    put_u32(&mut free_req, offset_of!(Nvos00, h_object_old), 0x71);
+    if ioctl_ptr(ctl, NV_ESC_RM_FREE, free_req.as_mut_ptr()) != 0
+        || u32_at(&free_req, offset_of!(Nvos00, status)) != 0
+    {
+        return Err(267);
+    }
+
+    // Closing ctl releases handle 0x72's transient mapping and kernel pin.
+    if unsafe { close(ctl) } != 0 {
+        return Err(268);
+    }
+    say("OSDESC DONE\n");
+    Ok(())
+}
+
 /// A blocking wait must have slept at least this long (the host raises after 200 ms).
 const MIN_BLOCK_NS: u64 = 50_000_000;
 const EARLY_SLEEP_MS: c_int = 300;
@@ -1128,6 +1255,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
         b"fds" => fd_steps(),
         b"mmap" => mmap_steps(),
         b"devcopy" => devcopy_steps(),
+        b"osdesc" => osdesc_steps(),
         b"nvidia" => nvidia_steps(),
         b"dxg" => dxg_steps(),
         b"bench" => bench_steps(parse(2, 2000), parse(3, 3)),
