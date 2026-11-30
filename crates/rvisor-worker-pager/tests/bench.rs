@@ -5,6 +5,8 @@
 //! 2. Warm cache-hit vs cold-fetch latency across fetch-unit sizes (`64 KiB`..`1024 KiB`)
 //!    over `rvisor-ring::RingPair` + `SCM_RIGHTS`.
 //! 3. `PutMemfd` private-copy upload vs freshness-window `F` dedupe-hit latency.
+//! 5. Warm cache-hit resolves from 2, 8 and 32 concurrent jobs on one blob or one blob each,
+//!    over `RingPair` sessions and as direct `PagerCache::resolve` calls.
 //!
 //! Run in release mode for settlement measurements:
 //! ```sh
@@ -13,8 +15,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
@@ -357,4 +360,88 @@ fn bench_cold_vs_prefetched_latency_injected_s3() {
         "  cold sequential faults: {cold_ms:7.2} ms | after WorkingSetList prefetch: {warm_ms:7.2} ms ({:.1}x speedup)",
         cold_ms / warm_ms.max(0.001)
     );
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1"]
+fn bench_concurrent_warm_resolve() {
+    const UNIT: usize = 256 * 1024;
+    const UNITS: usize = 4;
+    #[cfg(debug_assertions)]
+    let (ring_iters, direct_iters) = (50usize, 200usize);
+    #[cfg(not(debug_assertions))]
+    let (ring_iters, direct_iters) = (2_000usize, 20_000usize);
+
+    let store = Arc::new(MemoryStore::new());
+    let blobs: Vec<BlobId> = (0..32u8)
+        .map(|i| seed_blob(store.as_ref(), &fill_pattern(UNIT * UNITS, 0x90 + i)))
+        .collect();
+
+    println!("\n=== 5. CONCURRENT WARM CACHE-HIT RESOLVE (distinct jobs, 256 KiB units) ===");
+    println!(
+        "  {:6} | {:8} | {:>4} | {:>12} | {:>10} | {:>10}",
+        "path", "blobs", "jobs", "resolves/s", "p50 (us)", "p99 (us)"
+    );
+    for ring in [true, false] {
+        for same in [true, false] {
+            for jobs in [2usize, 8, 32] {
+                let tmp = BenchTempDir::new("concurrent-warm");
+                let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+                cfg.fetch_unit_bytes = UNIT;
+                cfg.max_cache_bytes = (blobs.len() * UNIT * UNITS) as u64 * 2;
+                let daemon =
+                    PagerDaemon::new(cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+                let iters = if ring { ring_iters } else { direct_iters };
+                let barrier = Arc::new(Barrier::new(jobs + 1));
+                let handles: Vec<_> = (0..jobs)
+                    .map(|j| {
+                        let job = JobId::new(5, j as u64 + 1);
+                        daemon
+                            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+                            .unwrap();
+                        let blob = blobs[if same { 0 } else { j }];
+                        let cache = Arc::clone(daemon.cache());
+                        let mut client = ring.then(|| {
+                            let (c_ep, s_ep) =
+                                RingPair::create(default_pager_ring_config()).unwrap();
+                            daemon.attach_session(job, s_ep).unwrap();
+                            PagerClient::connect_endpoint(job, c_ep).unwrap()
+                        });
+                        let barrier = Arc::clone(&barrier);
+                        thread::spawn(move || {
+                            let mut resolve = |i: usize| {
+                                let off = ((i % UNITS) * UNIT) as u64;
+                                match client.as_mut() {
+                                    Some(c) => drop(c.resolve_blob(blob, off, 4096).unwrap()),
+                                    None => drop(cache.resolve(job, blob, off, 4096).unwrap()),
+                                }
+                            };
+                            (0..UNITS).for_each(&mut resolve);
+                            barrier.wait();
+                            let mut samples = Vec::with_capacity(iters);
+                            for i in 0..iters {
+                                let t0 = Instant::now();
+                                resolve(i);
+                                samples.push(t0.elapsed().as_nanos() as u64);
+                            }
+                            samples
+                        })
+                    })
+                    .collect();
+                barrier.wait();
+                let t0 = Instant::now();
+                let samples: Vec<u64> = handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect();
+                let rate = samples.len() as f64 / t0.elapsed().as_secs_f64();
+                let (_mean, p50, _p95, p99) = summarize_ns(samples);
+                println!(
+                    "  {:6} | {:8} | {jobs:4} | {rate:12.0} | {p50:10.2} | {p99:10.2}",
+                    if ring { "ring" } else { "direct" },
+                    if same { "one" } else { "one each" }
+                );
+            }
+        }
+    }
 }
