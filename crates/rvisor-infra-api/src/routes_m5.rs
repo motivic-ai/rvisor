@@ -484,6 +484,15 @@ fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState)
         },
         None => TierQuota::default_spot(),
     };
+    let batch = match get_non_null(&obj, "batch") {
+        Some(v) => match parse_tier_quota_json(v, TierQuota::default_batch()) {
+            Ok(q) => q,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => TierQuota::default_batch(),
+    };
     let global_rate_limit = match get_non_null(&obj, "global_rate_limit") {
         Some(v) => match v.as_object() {
             Some(gobj) => {
@@ -544,6 +553,7 @@ fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState)
         enabled,
         on_demand,
         spot,
+        batch,
         global_rate_limit,
         created_at_unix_ms: now_unix_ms(),
     };
@@ -1977,6 +1987,7 @@ fn tenant_record_to_json_obj(t: &TenantRecord) -> JsonObject {
     obj.insert("enabled".into(), JsonValue::from(t.enabled));
     obj.insert("on_demand".into(), tier_quota_to_json(&t.on_demand));
     obj.insert("spot".into(), tier_quota_to_json(&t.spot));
+    obj.insert("batch".into(), tier_quota_to_json(&t.batch));
     if let Some((rate, burst)) = t.global_rate_limit {
         let mut g = JsonObject::new();
         g.insert("rate_per_sec".into(), JsonValue::from(rate));
@@ -2069,6 +2080,7 @@ fn quota_snapshot_to_json(snap: &TenantQuotaSnapshot) -> JsonValue {
         tier_quota_usage_to_json(&snap.on_demand),
     );
     obj.insert("spot".into(), tier_quota_usage_to_json(&snap.spot));
+    obj.insert("batch".into(), tier_quota_usage_to_json(&snap.batch));
     JsonValue::Object(obj)
 }
 

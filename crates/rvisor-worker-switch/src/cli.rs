@@ -3,8 +3,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use crate::address::{AddressConfig, parse_ipv6_prefix48};
 use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
@@ -129,7 +127,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let stop = AtomicBool::new(false);
-    switch.run_until(&stop, Duration::from_millis(1));
+    switch.run();
     Ok(())
 }

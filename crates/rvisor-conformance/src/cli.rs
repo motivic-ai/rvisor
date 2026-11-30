@@ -48,7 +48,7 @@ pub fn print_usage() {
          \x20 rvisor-conformance catalog --gvisor-dir <path> [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--json] [--out <file>]\n\
          \x20 rvisor-conformance presets\n\
          \x20 rvisor-conformance build   --gvisor-dir <path> [--out-dir <dir>] [--cache-dir <dir>] [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--jobs <n>] [--cxx <compiler>] [--force] [--rebuild-deps]\n\
-         \x20 rvisor-conformance run     [--bins-dir <dir>] [--runner native|rvisor|runsc] [--compare-runners native,runsc,rvisor|all] [--warden-bin <path>] [--warden-mode direct|control-socket] [--rvisor-platform systrap|kvm|ptrace|auto] [--runsc-bin <path>] [--runsc-platform <plat>] [--jobs <n>] [--timeout <secs>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--gtest-filter <pat>] [--matrix-md <path>] [--matrix-json <path>] [--compare <baseline.json>] [--fail-on-regression] [--no-verify-static]\n\
+         \x20 rvisor-conformance run     [--bins-dir <dir>] [--runner native|rvisor|runsc] [--compare-runners native,runsc,rvisor|all] [--warden-bin <path>] [--warden-mode direct|control-socket] [--rvisor-platform systrap|kvm|ptrace|auto] [--busybox <path>] [--runsc-bin <path>] [--runsc-platform <plat>] [--jobs <n>] [--timeout <secs>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--gtest-filter <pat>] [--matrix-md <path>] [--matrix-json <path>] [--compare <baseline.json>] [--fail-on-regression] [--no-verify-static]\n\
          \x20 rvisor-conformance compare [--native <json>] [--runsc <json>] [--rvisor <json>] [--native-reason <str>] [--runsc-reason <str>] [--rvisor-reason <str>] [--out-md <path>] [--out-json <path>]\n\
          \x20 rvisor-conformance diff    <baseline.json> <current.json> [--fail-on-regression]\n\
          \x20 rvisor-conformance verify  <binary-or-dir> [--arch x86_64|aarch64]\n\
@@ -314,6 +314,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut warden_bin: Option<PathBuf> = None;
     let mut warden_mode = WardenMode::Direct;
     let mut rvisor_platform: Option<String> = None;
+    let mut busybox = default_target_dir()
+        .join("fixtures")
+        .join(format!("{}-linux-musl", arch.as_str()))
+        .join("busybox");
+    let mut busybox_flag = false;
     let mut runsc_bin = PathBuf::from("runsc");
     let mut runsc_platform: Option<String> = None;
     let mut jobs = std::thread::available_parallelism()
@@ -351,6 +356,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
             "--rvisor-platform" => {
                 rvisor_platform = Some(next_arg(args, &mut i, "--rvisor-platform")?.to_string());
+            }
+            "--busybox" => {
+                busybox = PathBuf::from(next_arg(args, &mut i, "--busybox")?);
+                busybox_flag = true;
             }
             "--runsc-bin" => {
                 runsc_bin = PathBuf::from(next_arg(args, &mut i, "--runsc-bin")?);
@@ -408,15 +417,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
 
+    let wants_rvisor = match &compare_runners {
+        Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
+        None => runner_name == "rvisor",
+    };
     if let Some(p) = &rvisor_platform {
-        let wants_rvisor = match &compare_runners {
-            Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
-            None => runner_name == "rvisor",
-        };
         if !wants_rvisor {
             return Err("`--rvisor-platform` only applies to the rvisor runner".into());
         }
         resolve_rvisor_platform(Some(p))?;
+    }
+    if busybox_flag {
+        if !wants_rvisor || warden_mode != WardenMode::Direct {
+            return Err("`--busybox` only applies to the rvisor runner in direct mode".into());
+        }
+        if !busybox.is_file() {
+            return Err(format!("`--busybox`: no file at {}", busybox.display()));
+        }
     }
 
     if let Some(spec) = compare_runners {
@@ -474,6 +491,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                         warden_bin: wb,
                         mode: warden_mode,
                         platform: rvisor_platform.clone(),
+                        busybox: Some(busybox.clone()),
                     })
                 },
             ),
@@ -524,6 +542,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 warden_bin: wb,
                 mode: warden_mode,
                 platform: rvisor_platform,
+                busybox: Some(busybox),
             }
         }
         "runsc" => RunnerKind::Runsc {
@@ -563,7 +582,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     println!(
         "\nConformance run summary (runner={}, wall={}):\n\
          \x20 Binaries: {} total | {} passed | {} failed | {} skipped | {} crashed | {} timed_out | {} error\n\
-         \x20 Subtests: {} total | {} passed | {} failed | {} skipped | {} crashed",
+         \x20 Subtests: {} total | {} passed | {} failed | {} skipped | {} crashed | {} not_run",
         matrix.host.runner,
         format_duration_ms(matrix.wall_elapsed_ms),
         s.binaries_total,
@@ -577,7 +596,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         s.subtests_passed,
         s.subtests_failed,
         s.subtests_skipped,
-        s.subtests_crashed
+        s.subtests_crashed,
+        s.subtests_not_run
     );
 
     if let Some(json_path) = &matrix_json {

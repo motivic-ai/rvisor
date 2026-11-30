@@ -3,7 +3,7 @@
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
 use core::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
@@ -31,10 +31,11 @@ use crate::fd_table::FdTable;
 use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
 use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
 use crate::fs_context::FsContextTable;
+use crate::lock::FileLocks;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
-    FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
@@ -62,6 +63,7 @@ pub struct Vfs {
     pipes: Arc<PipeStore>,
     eventfds: Arc<EventFdStore>,
     ptys: Arc<PtyRegistry>,
+    locks: Arc<FileLocks>,
     walk_stats: WalkStats,
 }
 
@@ -106,7 +108,10 @@ impl Vfs {
         let eventfds = EventFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
 
+        let locks = FileLocks::new(Arc::clone(&tasks));
+
         files.register_release_hook(Arc::clone(&epoll) as Arc<dyn FileReleaseHook>);
+        files.register_release_hook(Arc::clone(&locks) as Arc<dyn FileReleaseHook>);
 
         ops.register(
             FileKind::REGULAR,
@@ -145,6 +150,7 @@ impl Vfs {
             pipes,
             eventfds,
             ptys,
+            locks,
             walk_stats: WalkStats::default(),
         }))
     }
@@ -186,6 +192,12 @@ impl Vfs {
     #[inline]
     pub fn pty_registry(&self) -> &Arc<PtyRegistry> {
         &self.ptys
+    }
+
+    /// Sandbox-wide advisory file locks (`fcntl` record/OFD locks, `flock`).
+    #[inline]
+    pub fn locks(&self) -> &Arc<FileLocks> {
+        &self.locks
     }
 
     #[inline]
@@ -2574,7 +2586,8 @@ impl Vfs {
         })
     }
 
-    /// [`Self::ioctl`] with the caller's guest memory, for devices that copy a parameter block.
+    /// [`Self::ioctl`] with the caller's guest memory and descriptor table, for devices that
+    /// copy a parameter block (which may name other descriptors of the caller).
     pub fn ioctl_with_memory(
         &self,
         thread: &RegisteredThread,
@@ -2584,11 +2597,56 @@ impl Vfs {
         arg: u64,
         mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
+        struct Caller<'a> {
+            vfs: &'a Vfs,
+            thread: &'a RegisteredThread,
+            fd_table: &'a FdTable,
+            mem: &'a dyn GuestMemoryIo,
+            pins: Mutex<Vec<PinnedFile>>,
+        }
+        impl GuestMemoryIo for Caller<'_> {
+            fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+                self.mem.copy_in(addr, dst)
+            }
+            fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+                self.mem.copy_out(addr, src)
+            }
+            fn pin_fd(&self, fd: u32) -> Result<CallerFile, Errno> {
+                let files = &self.vfs.files;
+                let pinned = self.fd_table.get_and_pin(self.thread, files, fd)?;
+                let file = pinned.handle();
+                self.pins.lock().unwrap().push(pinned);
+                let pin = self.thread.pin();
+                let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
+                Ok(CallerFile {
+                    kind: FileKind::from_raw(meta.kind),
+                    flags: files.status_flags(&pin, file).ok_or(Errno::EBADF)?,
+                    backend_id: meta.backend_id,
+                    backend_aux: meta.backend_aux,
+                })
+            }
+        }
+        // Dropped after `with_file_ops` returns, so a last unpin releases outside the call.
+        impl Drop for Caller<'_> {
+            fn drop(&mut self) {
+                for pinned in self.pins.get_mut().unwrap().drain(..) {
+                    self.vfs.unpin_file(self.thread, pinned);
+                }
+            }
+        }
+
+        let caller = Caller {
+            vfs: self,
+            thread,
+            fd_table,
+            mem,
+            pins: Mutex::new(Vec::new()),
+        };
         self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
             if ctx.flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            ops.ioctl_with_memory(ctx, cmd, arg, mem)
+            ops.ioctl_with_memory(ctx, cmd, arg, &caller)
         })
     }
 
@@ -2639,10 +2697,7 @@ impl Vfs {
     ) -> Result<u32, Errno> {
         let (fd, replaced) = fd_table.dup2(thread, &self.files, old_fd, new_fd)?;
         if let Some(old_file) = replaced {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, old_file);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, old_file);
+            let _ = self.close_file(thread, fd_table, old_file);
         }
         Ok(fd)
     }
@@ -2657,10 +2712,7 @@ impl Vfs {
     ) -> Result<u32, Errno> {
         let (fd, replaced) = fd_table.dup3(thread, &self.files, old_fd, new_fd, flags)?;
         if let Some(old_file) = replaced {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, old_file);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, old_file);
+            let _ = self.close_file(thread, fd_table, old_file);
         }
         Ok(fd)
     }
@@ -2674,11 +2726,22 @@ impl Vfs {
         fd: u32,
     ) -> Result<(), Errno> {
         let file = fd_table.remove_fd(fd)?;
-        let flush_res = self.files.flush(thread, &self.mounts, &self.ops, file);
+        self.close_file(thread, fd_table, file)
+    }
+
+    /// Release what one fd held on `file`: the table's POSIX locks on it, then flush and unpin.
+    fn close_file(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        file: Handle<FileDescription>,
+    ) -> Result<(), Errno> {
+        self.release_posix_locks(thread, fd_table, file);
+        let res = self.files.flush(thread, &self.mounts, &self.ops, file);
         let _ = self
             .files
             .unpin_and_release(thread, &self.mounts, &self.ops, file);
-        flush_res
+        res
     }
 
     /// Close all `FD_CLOEXEC` descriptors in `fd_table` (on `execve`).
@@ -2686,22 +2749,15 @@ impl Vfs {
         let files = fd_table.take_close_on_exec();
         let count = files.len();
         for f in files {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, f);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, f);
+            let _ = self.close_file(thread, fd_table, f);
         }
         count
     }
 
     /// Close all descriptors in `fd_table` (on process exit).
     pub fn close_all_fds(&self, thread: &RegisteredThread, fd_table: &FdTable) {
-        let files = fd_table.drain_all();
-        for f in files {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, f);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, f);
+        for f in fd_table.drain_all() {
+            let _ = self.close_file(thread, fd_table, f);
         }
     }
 

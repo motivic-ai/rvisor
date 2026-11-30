@@ -17,6 +17,7 @@
 //! without RVRP use HTTP/1.1 with pooled keep-alive connections. See `BENCHMARKS.md`.
 
 pub mod client;
+pub mod console;
 pub mod error;
 mod http;
 pub mod json;
@@ -26,6 +27,9 @@ pub mod types;
 pub use client::{
     Client, ClientConfig, resolve_api_key_from_env, resolve_api_key_with, resolve_api_url_from_env,
     resolve_api_url_with,
+};
+pub use console::{
+    AttachOptions, ConsoleEvent, ConsoleExit, ConsoleSession, ConsoleWriter, SandboxOutput,
 };
 pub use error::{Error, Result};
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
