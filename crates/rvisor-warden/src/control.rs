@@ -37,6 +37,7 @@ use crate::runtime::{
     LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
     monotonic_nanos, now_unix_ms,
 };
+use crate::snapshot::connect_pager_blob_store;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -164,7 +165,7 @@ where
         match server.recv_command_timeout(MAX_MONITOR_SLICE) {
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
-                match start_sandbox_from_blob_dir(&args.blob_dir, &req, &mut launcher) {
+                match start_sandbox_from_blob_dir(args, &req, &mut launcher) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
@@ -473,14 +474,17 @@ fn start_sandbox_from_manifest(
 }
 
 fn start_sandbox_from_blob_dir<F>(
-    blob_dir: &std::path::Path,
+    args: &ControlSocketArgs,
     req: &WardenStartColdBoot,
     launcher: &mut F,
 ) -> Result<RunningSandbox, WardenError>
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
+    let store: Arc<dyn BlobStore> = match &args.pager_socket {
+        Some(socket) => connect_pager_blob_store(req.job_id, socket)?,
+        None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     launcher(boot, SandboxFsConfig::for_job(req.job_id))
 }

@@ -904,7 +904,6 @@ impl RunningSandbox {
         drop(setup_thread);
 
         let vcpu_id = next_vcpu_id();
-        let init_task = owner.handle();
         let spawner = WardenSpawner::new(Arc::clone(&platform), Arc::clone(&quiescence));
         let kernel = Kernel::new(KernelConfig {
             platform: Arc::clone(&platform) as Arc<dyn Platform>,
@@ -1096,9 +1095,7 @@ impl RunningSandbox {
             tasks,
             quiescence: Arc::clone(&quiescence),
             mm: runner_mm_weak,
-            as_handle,
             as_raw_id,
-            init_task,
             vcpus,
             stw: StopTheWorldCoordinator::new(),
             exited,

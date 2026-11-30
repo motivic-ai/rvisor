@@ -1,7 +1,8 @@
 """A sandbox's console over `GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`.
 
 After the `101` both directions carry frames `[type: u8][len: u32 LE][payload]`,
-`len <= 65536`. Either side ignores a type it does not know.
+`len <= 65536`. Either side ignores a type it does not know. A server sends an empty
+`Output` frame on a stream that carried nothing for a while (a heartbeat).
 """
 
 from __future__ import annotations
@@ -71,12 +72,25 @@ class SandboxOutput:
 
 class ConsoleSession:
     """An attached console. `recv` belongs to one thread; the send methods may be called
-    from any thread, and each frame is written whole."""
+    from any thread, and each frame is written whole.
 
-    def __init__(self, sock: socket.socket, initial: bytes = b"") -> None:
+    With `heartbeat_timeout` (seconds), once the server has sent a heartbeat, a `recv` that
+    sees no frame for that long raises `TransportError`: a server that sends no heartbeats
+    is never declared dead for being quiet. On TLS a connection that dies in the middle of a
+    record is not noticed: the wait sees the first part as readable and the read then blocks.
+    """
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        initial: bytes = b"",
+        heartbeat_timeout: float | None = None,
+    ) -> None:
         self._sock = sock
         self._buf = bytearray(initial)
         self._send_lock = threading.Lock()
+        self._heartbeat_timeout = heartbeat_timeout if heartbeat_timeout else None
+        self.heartbeat_armed = False
 
     def fileno(self) -> int:
         return self._sock.fileno()
@@ -88,8 +102,27 @@ class ConsoleSession:
         _, length = _HEADER.unpack_from(self._buf)
         return len(self._buf) >= _HEADER.size + length
 
+    def _wait_readable(self) -> None:
+        """Wait for the socket under the armed heartbeat timeout. The socket itself stays
+        blocking, so sends from other threads keep waiting as backpressure."""
+        if not self.heartbeat_armed or getattr(self._sock, "pending", lambda: 0)():
+            return
+        timeout = self._heartbeat_timeout
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(self._sock, select.POLLIN)
+            ready = poller.poll(timeout * 1000.0)
+        else:
+            ready = select.select([self._sock], [], [], timeout)[0]
+        if not ready:
+            raise TransportError(
+                f"no frame from the server for {timeout} s although it sends heartbeats: "
+                "the connection is dead"
+            )
+
     def _fill(self, n: int) -> None:
         while len(self._buf) < n:
+            self._wait_readable()
             chunk = self._sock.recv(max(65536, n - len(self._buf)))
             if not chunk:
                 raise TransportError("console stream ended without an exit frame")
@@ -119,6 +152,8 @@ class ConsoleSession:
                 return ConsoleExit(reason, code)
             if frame_type == FRAME_OUTPUT and payload:
                 return payload
+            if frame_type == FRAME_OUTPUT and self._heartbeat_timeout:
+                self.heartbeat_armed = True
 
     def _send(self, frame_type: int, payload: bytes = b"") -> None:
         frame = _HEADER.pack(frame_type, len(payload)) + payload
