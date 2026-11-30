@@ -1091,13 +1091,22 @@ pub fn load_arm64_fixture(name: &str) -> Vec<u8> {
             fallback.display()
         ),
     };
+    struct BuildDir(PathBuf);
+    impl Drop for BuildDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let src = workspace_root.join(src_rel);
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_out = std::env::temp_dir().join(format!(
+    let build_dir = BuildDir(std::env::temp_dir().join(format!(
         "rvisor-sys-fixture-{name}-{}-{seq}",
         std::process::id()
-    ));
+    )));
+    fs::create_dir_all(&build_dir.0).expect("create arm64 fixture build dir");
+    let tmp_out = build_dir.0.join(name);
 
     let status = std::process::Command::new("rustc")
         .current_dir(&workspace_root)
@@ -1122,17 +1131,12 @@ pub fn load_arm64_fixture(name: &str) -> Vec<u8> {
                 "failed to invoke rustc to build arm64 fixture `{name}` (run `cargo xtask fixtures`): {e}"
             )
         });
-    let bytes = if status.success() {
-        fs::read(&tmp_out)
-    } else {
-        let _ = fs::remove_file(&tmp_out);
-        panic!(
-            "arm64 fixture `{name}` missing at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
-            fallback.display()
-        );
-    };
-    let _ = fs::remove_file(&tmp_out);
-    bytes.unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
+    assert!(
+        status.success(),
+        "arm64 fixture `{name}` missing at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
+        fallback.display()
+    );
+    fs::read(&tmp_out).unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
 }
 
 /// Build a valid static `ET_EXEC` arm64 ELF64 binary containing `code` at `entry_vaddr`.
