@@ -77,12 +77,15 @@ pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,
     CommitReply, DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN,
     DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind,
-    IoctlResult, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES, MAX_PATCH_OFFSET,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult,
-    Request, Response, TransientMapInfo, TransientMappingId, WardenRole, is_supported_version,
-    negotiate_version,
+    IoctlResult, MAP_TRANSIENT_SCATTER_MIN_VERSION, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES,
+    MAX_PATCH_OFFSET, MAX_TRANSIENT_SCATTER_RUNS, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PATCHES_PROTOCOL_VERSION, POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult,
+    Request, Response, TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole,
+    is_supported_version, negotiate_version,
 };
 #[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};
 #[cfg(target_os = "linux")]
-pub use server::{BrokerServer, BrokerShutdownHandle, IoctlExecutor, RealIoctlExecutor};
+pub use server::{
+    BrokerServer, BrokerShutdownHandle, FnExecutor, IoctlExecutor, RealIoctlExecutor,
+};

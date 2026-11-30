@@ -85,6 +85,7 @@ pub struct Seen {
 }
 
 type Hook = Box<dyn FnMut(u64, &mut [u8]) -> Option<i32> + Send>;
+pub type MapEntry = (Vec<ExtentRun>, Prot, u64);
 
 pub struct FakeRm {
     next_fd: AtomicU32,
@@ -98,7 +99,7 @@ pub struct FakeRm {
     /// Pointers handed to the driver that were not inside the staged block.
     pub stray_pointers: AtomicU32,
     /// Live broker mappings of region extents, by id.
-    pub maps: Mutex<BTreeMap<u64, (ExtentRun, Prot, u64)>>,
+    pub maps: Mutex<BTreeMap<u64, MapEntry>>,
     hook: Mutex<Option<Hook>>,
 }
 
@@ -127,7 +128,7 @@ pub fn uuid_string(uuid: &[u8; 16]) -> Vec<u8> {
 }
 
 impl FakeRm {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_fd: AtomicU32::new(500),
             next_handle: AtomicU32::new(0xC1D0_0001),
@@ -398,14 +399,27 @@ impl BrokerTransport for FakeRm {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMapping, PassthroughError> {
+        self.map_transient_runs(&[extent], prot)
+    }
+    fn map_transient_runs(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        if extents.is_empty() {
+            return Err(PassthroughError::InvalidArgument(
+                "map_transient_runs requires at least one extent".into(),
+            ));
+        }
         let mut maps = self.maps.lock().unwrap();
         let id = maps.keys().last().map_or(1, |k| k + 1);
         let broker_va = MAP_BASE + id * 0x1000_0000;
-        maps.insert(id, (extent, prot, broker_va));
+        let total_len: u64 = extents.iter().map(|e| e.len).sum();
+        maps.insert(id, (extents.to_vec(), prot, broker_va));
         Ok(TransientMapping {
             id: TransientMapId(id),
             broker_va,
-            len: extent.len,
+            len: total_len,
         })
     }
     fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError> {

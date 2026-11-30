@@ -627,7 +627,29 @@ impl NetStack {
     }
 
     pub fn next_timer_deadline_us(&self) -> Option<u64> {
-        self.tcp.next_timer_deadline_us()
+        let tcp = self.tcp.next_timer_deadline_us();
+        let reasm = self.reasm.lock().unwrap().next_expiry_us();
+        match (tcp, reasm) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Reset the earliest-armed-timer watermark before scanning shards to park.
+    #[inline]
+    pub fn reset_timer_armed(&self) {
+        self.tcp
+            .timer_armed()
+            .store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Earliest timer deadline armed since [`Self::reset_timer_armed`], or `u64::MAX` if none.
+    #[inline]
+    pub fn earliest_timer_armed(&self) -> u64 {
+        self.tcp
+            .timer_armed()
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Run `emit` with a sink that routes every frame as it is produced, then deliver any
@@ -802,20 +824,27 @@ impl NetStack {
 
         // Handle IPv4 fragment reassembly!
         let reassembled;
-        let (ip_pkt, full_frame) = if ip.version == 4
-            && (ip.more_fragments || ip.frag_offset_bytes > 0)
-        {
-            let Some(complete) = self.reasm.lock().unwrap().insert(frame_slice, &ip, now_us) else {
-                return;
+        let (ip_pkt, full_frame) =
+            if ip.version == 4 && (ip.more_fragments || ip.frag_offset_bytes > 0) {
+                let mut reasm = self.reasm.lock().unwrap();
+                let Some(complete) = reasm.insert(frame_slice, &ip, now_us) else {
+                    if let Some(d) = reasm.next_expiry_us() {
+                        let armed = self.tcp.timer_armed();
+                        if d < armed.load(std::sync::atomic::Ordering::SeqCst) {
+                            armed.fetch_min(d, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    return;
+                };
+                drop(reasm);
+                reassembled = complete;
+                let Some(reparsed) = parse_ip_packet(&reassembled, csum_mode) else {
+                    return;
+                };
+                (reparsed, reassembled.as_slice())
+            } else {
+                (ip, frame_slice)
             };
-            reassembled = complete;
-            let Some(reparsed) = parse_ip_packet(&reassembled, csum_mode) else {
-                return;
-            };
-            (reparsed, reassembled.as_slice())
-        } else {
-            (ip, frame_slice)
-        };
 
         match ip_pkt.protocol {
             IP_PROTO_TCP => {

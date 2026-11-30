@@ -71,9 +71,9 @@ pub use region::{
 };
 pub use registry::{ManifestRegistry, MarkLease};
 pub use roots::{
-    CompositeLiveRootSource, DataServiceLiveRootSource, InMemoryLiveRootSource,
-    InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource, ShardLogLiveRootSource,
-    VolumeRootSource, VolumeRoots,
+    CompositeLiveRootSource, CompositeVolumeRootSource, DataServiceLiveRootSource,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
+    ShardLogLiveRootSource, VolumeRootSource, VolumeRoots, VolumeServiceRootSource,
 };
 pub use staging::{
     BlobCollector, CollectionSummary, CondemnOutcome, CondemnPhaseResult, LocalStagingTier,

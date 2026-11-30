@@ -9,15 +9,18 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use rvisor_infra_log::raft::{RaftNode, StateMachine};
 
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
-    RawFrameHeader, write_frame, write_raw_error_frame,
+    RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
 };
+use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
 
 /// Default upper bound on concurrent accepted client connections.
@@ -25,8 +28,14 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// A draining connection is closed once its client has sent nothing for this long.
+const DRAIN_QUIET: Duration = Duration::from_millis(50);
+/// A client that keeps sending to a draining connection is refused for at most this long.
+const DRAIN_REFUSE_MAX: Duration = Duration::from_secs(1);
 const ACTIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const REAPER_INTERVAL: Duration = Duration::from_millis(25);
+/// Accepts tried beyond `max_connections` when the drain empties the backlog.
+const BACKLOG_DRAIN_SLACK: usize = 1024;
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 const MAX_RETAINED_REQ_BUF_CAP: usize = 1024 * 1024;
 const MAX_DURABLE_BURST_FRAMES: usize = 64;
@@ -126,12 +135,55 @@ enum Listener {
     Unix(UnixListener, PathBuf),
 }
 
+impl Listener {
+    fn accept(&self) -> io::Result<ConnStream> {
+        match self {
+            Self::Tcp(tcp) => {
+                let (stream, _peer) = tcp.accept()?;
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                Ok(ConnStream::Tcp(stream))
+            }
+            #[cfg(unix)]
+            Self::Unix(unix, _) => {
+                let (stream, _peer) = unix.accept()?;
+                let _ = stream.set_nonblocking(false);
+                Ok(ConnStream::Unix(stream))
+            }
+        }
+    }
+}
+
+type ShutdownHook = Box<dyn FnOnce(Option<Duration>) + Send>;
+
+/// Cap the Raft leadership-transfer timeout so planned transfer has plenty of time for several
+/// RTTs while leaving slack for `raft_log.shutdown()` before the process's `--shutdown-timeout-ms`
+/// deadline even if all followers are dead or partitioned.
+fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
+    const MAX_TRANSFER_BUDGET: Duration = Duration::from_millis(500);
+    const SHUTDOWN_SLACK: Duration = Duration::from_millis(100);
+    match remaining {
+        None => MAX_TRANSFER_BUDGET,
+        Some(rem) => rem
+            .saturating_sub(SHUTDOWN_SLACK)
+            .max(rem / 2)
+            .min(MAX_TRANSFER_BUDGET),
+    }
+}
+
 /// Pipelined binary `RVDT` v1 server exposing a [`DataService`] over TCP or Unix domain sockets.
+///
+/// Shutdown (the `stop` flag of [`Self::serve_until`]) is a drain: new requests are refused
+/// with `Draining`, requests already running are answered, every connection is told with a
+/// stream-0 `Draining` frame that nothing more will run on it, and the listener is closed once
+/// the connections already in its backlog are taken, so a later connect is refused.
 pub struct DataServer {
     listener: Listener,
     bound: BoundAddress,
     service: Arc<DataService>,
     max_connections: usize,
+    shutdown_timeout: Option<Duration>,
+    on_writes_stopped: Option<ShutdownHook>,
 }
 
 impl DataServer {
@@ -147,6 +199,8 @@ impl DataServer {
                     bound: BoundAddress::Tcp(local),
                     service,
                     max_connections: DEFAULT_MAX_CONNECTIONS,
+                    shutdown_timeout: None,
+                    on_writes_stopped: None,
                 })
             }
             #[cfg(unix)]
@@ -166,6 +220,8 @@ impl DataServer {
                     bound: BoundAddress::Unix(path),
                     service,
                     max_connections: DEFAULT_MAX_CONNECTIONS,
+                    shutdown_timeout: None,
+                    on_writes_stopped: None,
                 })
             }
         }
@@ -182,6 +238,58 @@ impl DataServer {
         self.max_connections
     }
 
+    /// Bound the drain: when connections are still open this long after `stop` was seen,
+    /// [`Self::serve_until`] gives up on them and returns `Timeout` (default: wait for all).
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = Some(timeout);
+        self
+    }
+
+    /// Run `hook` during shutdown once new requests are refused, no connection is dispatching a
+    /// request and the reaper has stopped: the point at which a Raft member can stop without
+    /// cutting off a proposal. A connection blocked writing to a client that does not read, or
+    /// idle in a read, does not hold it.
+    pub fn on_writes_stopped(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.on_writes_stopped = Some(Box::new(move |_| hook()));
+        self
+    }
+
+    /// Attach a [`RaftDataLog`] to be gracefully stopped during server shutdown once all
+    /// in-flight requests and the reaper have stopped.
+    ///
+    /// If this replica is currently the Raft leader and shutdown budget remains, it attempts a
+    /// bounded Raft §3.10 planned leadership transfer (`transfer_leadership(None, budget)`) so
+    /// the group hands off leadership in ~1 RTT without waiting for an election timeout, then
+    /// unconditionally calls `raft_log.shutdown()`.
+    pub fn with_raft_shutdown<S: StateMachine + 'static>(
+        mut self,
+        raft_log: Arc<RaftDataLog<RaftNode<S>>>,
+    ) -> Self {
+        self.on_writes_stopped = Some(Box::new(move |remaining| {
+            let budget = leadership_transfer_budget(remaining);
+            if !budget.is_zero() && raft_log.is_leader() {
+                let started = Instant::now();
+                match raft_log.transfer_leadership(None, budget) {
+                    Ok(new_leader) => {
+                        eprintln!(
+                            "rvisor-infra-data: transferred Raft leadership to node {} in {} ms",
+                            new_leader,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "rvisor-infra-data: Raft leadership transfer did not complete after {} ms: {err}",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                }
+            }
+            raft_log.shutdown();
+        }));
+        self
+    }
+
     /// Return the actual bound address (resolving ephemeral TCP port `0`).
     pub fn bound_addr(&self) -> &BoundAddress {
         &self.bound
@@ -192,7 +300,7 @@ impl DataServer {
         write_addr_file(path, &self.bound)
     }
 
-    /// Run the accept loop and background reaper until `stop` becomes `true`.
+    /// Run the accept loop and background reaper until `stop` becomes `true`, then drain.
     pub fn serve_until(self, stop: Arc<AtomicBool>) -> Result<(), DataError> {
         let reaper_svc = Arc::clone(&self.service);
         let reaper_stop = Arc::clone(&stop);
@@ -202,6 +310,9 @@ impl DataServer {
             Arc::clone(&self.service),
             Arc::clone(&stop),
             self.max_connections,
+            self.shutdown_timeout,
+            self.on_writes_stopped,
+            &reaper,
         );
         stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
@@ -322,89 +433,177 @@ impl Drop for ConnSlotGuard {
     }
 }
 
+/// The opcode a connection is dispatching (`0` when none), kept when a Raft stop waits on it.
+/// The connection raises it and then reads `shutdown`; the stopper sets `shutdown` and then reads
+/// every flag; all four are SeqCst, so either the stopper sees the flag and waits, or the request
+/// sees `shutdown` and is refused before it can propose.
+type DispatchFlag = Arc<AtomicU16>;
+
+struct InDispatch<'a>(&'a AtomicU16);
+
+impl<'a> InDispatch<'a> {
+    fn raise(flag: &'a AtomicU16, opcode: Opcode) -> Self {
+        flag.store(opcode as u16, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for InDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Wait until no connection is dispatching and the reaper has stopped, or until `until`. Giving
+/// up is logged: the requests still running may be cut off with an unknown outcome.
+fn wait_for_dispatches(
+    workers: &[(JoinHandle<()>, Option<DispatchFlag>)],
+    reaper: &JoinHandle<()>,
+    until: Option<Instant>,
+) {
+    let began = Instant::now();
+    let running = || -> Vec<u16> {
+        workers
+            .iter()
+            .filter_map(|(_, f)| f.as_ref().map(|f| f.load(Ordering::SeqCst)))
+            .filter(|&op| op != 0)
+            .collect()
+    };
+    loop {
+        let ops = running();
+        if ops.is_empty() && reaper.is_finished() {
+            return;
+        }
+        if until.is_some_and(|d| Instant::now() >= d) {
+            let names: Vec<String> = ops
+                .iter()
+                .map(|&op| Opcode::from_u16(op).map_or(format!("{op:#06x}"), |o| format!("{o:?}")))
+                .collect();
+            eprintln!(
+                "rvisor-infra-data: stopping Raft at the shutdown deadline after {} ms with {} \
+                 connection(s) still dispatching [{}]{}",
+                began.elapsed().as_millis(),
+                ops.len(),
+                names.join(", "),
+                if reaper.is_finished() {
+                    ""
+                } else {
+                    " and the reaper still running"
+                }
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
     max_connections: usize,
+    shutdown_timeout: Option<Duration>,
+    mut on_writes_stopped: Option<ShutdownHook>,
+    reaper: &JoinHandle<()>,
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    while !stop.load(Ordering::Relaxed) {
-        match &listener {
-            Listener::Tcp(tcp) => match tcp.accept() {
-                Ok((stream, _peer)) => {
-                    let Some(slot) = ConnSlotGuard::try_acquire(&active_conns, max_connections)
-                    else {
-                        // Shed excess connection cleanly without spawning an OS thread.
-                        drop(stream);
-                        workers.retain(|h| !h.is_finished());
-                        continue;
-                    };
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_nodelay(true);
-                    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-                    let svc = Arc::clone(&service);
-                    let stop_conn = Arc::clone(&stop);
-                    if let Ok(h) = thread::Builder::new()
-                        .name("rvisor-data-conn".into())
-                        .spawn(move || {
-                            let _slot = slot;
-                            handle_connection(conn_id, ConnStream::Tcp(stream), svc, stop_conn);
-                        })
-                    {
-                        workers.push(h);
+    let spawn = |stream: ConnStream, flag: Option<DispatchFlag>| {
+        // Shed an excess connection without spawning an OS thread.
+        let slot = ConnSlotGuard::try_acquire(&active_conns, max_connections)?;
+        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        let svc = Arc::clone(&service);
+        let stop_conn = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("rvisor-data-conn".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle_connection(conn_id, stream, svc, stop_conn, flag);
+            })
+            .ok()
+    };
+    // Every connection, with its `InDispatch` flag when a Raft stop will wait on it; the drain
+    // ends when the last one is done.
+    let mut workers: Vec<(JoinHandle<()>, Option<DispatchFlag>)> = Vec::new();
+    let mut listener = Some(listener);
+    let mut deadline: Option<Option<Instant>> = None;
+    loop {
+        workers.retain(|(h, _)| !h.is_finished());
+        if deadline.is_none() && stop.load(Ordering::Relaxed) {
+            let began = Instant::now();
+            let until = shutdown_timeout.and_then(|t| began.checked_add(t));
+            service.signal_shutdown();
+            // What is already in the backlog is served its notice; a later connect is refused.
+            if let Some(l) = listener.take() {
+                // Bounded: connects keep arriving until the listener is closed.
+                for _ in 0..max_connections.saturating_add(BACKLOG_DRAIN_SLACK) {
+                    match l.accept() {
+                        Ok(stream) => workers.extend(spawn(stream, None).map(|h| (h, None))),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break,
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL_SLEEP);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(DataError::Io(e.to_string())),
-            },
-            #[cfg(unix)]
-            Listener::Unix(unix, _) => match unix.accept() {
-                Ok((stream, _peer)) => {
-                    let Some(slot) = ConnSlotGuard::try_acquire(&active_conns, max_connections)
-                    else {
-                        drop(stream);
-                        workers.retain(|h| !h.is_finished());
-                        continue;
-                    };
-                    let _ = stream.set_nonblocking(false);
-                    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-                    let svc = Arc::clone(&service);
-                    let stop_conn = Arc::clone(&stop);
-                    if let Ok(h) = thread::Builder::new()
-                        .name("rvisor-data-conn".into())
-                        .spawn(move || {
-                            let _slot = slot;
-                            handle_connection(conn_id, ConnStream::Unix(stream), svc, stop_conn);
-                        })
-                    {
-                        workers.push(h);
+                close_listener(l);
+            }
+            if let Some(hook) = on_writes_stopped.take() {
+                let dispatch_until = match (until, shutdown_timeout) {
+                    (Some(d), Some(t)) if t >= Duration::from_millis(200) => {
+                        let reserve = (t / 4).min(Duration::from_millis(250));
+                        d.checked_sub(reserve).or(Some(began))
                     }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL_SLEEP);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(DataError::Io(e.to_string())),
-            },
+                    (u, _) => u,
+                };
+                wait_for_dispatches(&workers, reaper, dispatch_until);
+                let remaining = until.map(|d| d.saturating_duration_since(Instant::now()));
+                hook(remaining);
+                eprintln!(
+                    "rvisor-infra-data: Raft node stopped {} ms into the drain",
+                    began.elapsed().as_millis()
+                );
+                workers.retain(|(h, _)| !h.is_finished());
+            }
+            deadline = Some(until);
         }
-        workers.retain(|h| !h.is_finished());
+        if let Some(until) = deadline {
+            if workers.is_empty() {
+                return Ok(());
+            }
+            if until.is_some_and(|d| Instant::now() >= d) {
+                return Err(DataError::Timeout(format!(
+                    "{} connection(s) still open at the shutdown deadline",
+                    workers.len()
+                )));
+            }
+            thread::sleep(ACCEPT_POLL_SLEEP);
+            continue;
+        }
+        let Some(l) = &listener else { continue };
+        match l.accept() {
+            Ok(stream) => {
+                let flag = on_writes_stopped
+                    .is_some()
+                    .then(|| Arc::new(AtomicU16::new(0)));
+                workers.extend(spawn(stream, flag.clone()).map(|h| (h, flag)));
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL_SLEEP),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => {
+                close_listener(listener.take().expect("listener"));
+                return Err(DataError::Io(e.to_string()));
+            }
+        }
     }
+}
 
+fn close_listener(listener: Listener) {
     #[cfg(unix)]
     if let Listener::Unix(_, path) = listener {
         let _ = fs::remove_file(path);
     }
-
-    for h in workers {
-        let _ = h.join();
-    }
-    Ok(())
 }
 
 enum ConnStream {
@@ -589,6 +788,7 @@ fn handle_connection(
     stream: ConnStream,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
+    in_dispatch: Option<DispatchFlag>,
 ) {
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
@@ -797,14 +997,22 @@ fn handle_connection(
         if is_fetch {
             crate::longpoll_probe::mark_fetch_enter();
         }
-        let (result, recycled_buf) = service.dispatch_frame_for_conn(
-            conn_id,
-            hdr.opcode,
-            hdr.flags,
-            hdr.stream_id,
-            req_payload,
-            &mut resp_writer,
-        );
+        let raised = in_dispatch
+            .as_deref()
+            .map(|f| InDispatch::raise(f, hdr.opcode));
+        let (result, recycled_buf) = if raised.is_some() && service.is_shutdown() {
+            (Err(draining()), req_payload)
+        } else {
+            service.dispatch_frame_for_conn(
+                conn_id,
+                hdr.opcode,
+                hdr.flags,
+                hdr.stream_id,
+                req_payload,
+                &mut resp_writer,
+            )
+        };
+        drop(raised);
         if is_fetch {
             crate::longpoll_probe::mark_fetch_encoded();
         }
@@ -863,5 +1071,86 @@ fn handle_connection(
         }
     }
 
+    if stop.load(Ordering::Relaxed) {
+        refuse_until_quiet(&mut reader, &mut writer, &mut err_writer);
+    }
     let _ = writer.flush();
+}
+
+fn draining() -> DataError {
+    DataError::Draining("server is shutting down".into())
+}
+
+/// The stream-0 `Draining` frame: every request executed on this connection has been answered
+/// and none will run after it.
+fn write_shutdown_notice<W: Write>(w: &mut W, scratch: &mut BinWriter) -> Result<(), DataError> {
+    write_raw_error_frame(w, Opcode::Ping as u16, 0, &draining(), scratch)
+}
+
+/// Shutdown epilogue of a connection: the notice, then requests already on the wire are refused
+/// one by one until the client hangs up or goes quiet.
+fn refuse_until_quiet(
+    reader: &mut BufReader<ConnStream>,
+    writer: &mut BufWriter<ConnStream>,
+    scratch: &mut BinWriter,
+) {
+    if write_shutdown_notice(writer, scratch).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let err = draining();
+    let mut refuse = |raw_opcode: u16, stream_id: u64| {
+        write_raw_error_frame(writer, raw_opcode, stream_id, &err, scratch).is_ok()
+            && writer.flush().is_ok()
+    };
+    let _ = reader.get_ref().set_read_timeout(Some(DRAIN_QUIET));
+    let give_up = Instant::now() + DRAIN_REFUSE_MAX;
+    let mut payload = Vec::new();
+    while Instant::now() < give_up {
+        match read_raw_frame(reader, &mut payload) {
+            Ok(Some(raw)) if refuse(raw.opcode, raw.stream_id) => {}
+            _ => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leadership_transfer_budget_is_monotonic_and_leaves_shutdown_slack() {
+        assert_eq!(leadership_transfer_budget(None), Duration::from_millis(500));
+        assert_eq!(
+            leadership_transfer_budget(Some(Duration::ZERO)),
+            Duration::ZERO
+        );
+
+        let mut prev = Duration::ZERO;
+        for ms in 0..=1_000u64 {
+            let rem = Duration::from_millis(ms);
+            let b = leadership_transfer_budget(Some(rem));
+            assert!(
+                b >= prev,
+                "budget decreased at rem={ms}ms: prev={prev:?}, cur={b:?}"
+            );
+            assert!(b <= Duration::from_millis(500));
+            if ms > 0 {
+                assert!(b < rem, "budget {b:?} must leave slack below rem={rem:?}");
+            }
+            prev = b;
+        }
+        // Smooth across the 100 ms slack boundary (no cliff).
+        assert_eq!(
+            leadership_transfer_budget(Some(Duration::from_millis(100))),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            leadership_transfer_budget(Some(Duration::from_millis(101))),
+            Duration::from_micros(50_500)
+        );
+        assert_eq!(
+            leadership_transfer_budget(Some(Duration::from_millis(600))),
+            Duration::from_millis(500)
+        );
+    }
 }

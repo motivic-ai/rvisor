@@ -16,7 +16,7 @@ use rvisor_infra_registry::{
     CompositeLiveRootSource, DataServiceLiveRootSource, FamilyCollector, FamilyRegistry,
     GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
     LogClientLiveRootSource, ManifestRegistry, RegionReplicationController, RegistryHttpServer,
-    SweepGate, SystemClock, VolumeRootSource,
+    SweepGate, SystemClock, VolumeRootSource, VolumeServiceRootSource,
 };
 
 struct CliArgs {
@@ -28,6 +28,8 @@ struct CliArgs {
     log_addrs: Vec<String>,
     data_addrs: Vec<String>,
     max_data_roots: usize,
+    volume_addrs: Vec<String>,
+    max_volume_roots: usize,
     gc_config: GcConfig,
     region: Option<String>,
     replication_topology: ReplicationTopology,
@@ -90,7 +92,15 @@ fn run(args: CliArgs) -> Result<(), String> {
         1 => sources.pop().expect("len == 1"),
         _ => Arc::new(CompositeLiveRootSource::new(sources)),
     };
-    let volume_roots: Arc<dyn VolumeRootSource> = Arc::new(InMemoryVolumeRootSource::new());
+    let volume_roots: Arc<dyn VolumeRootSource> = if args.volume_addrs.is_empty() {
+        Arc::new(InMemoryVolumeRootSource::new())
+    } else {
+        Arc::new(VolumeServiceRootSource::with_max_total(
+            args.volume_addrs,
+            VolumeServiceRootSource::DEFAULT_TIMEOUT,
+            args.max_volume_roots,
+        ))
+    };
 
     let sweep_gate = args.region.as_ref().map(|_| Arc::new(SweepGate::new()));
 
@@ -118,6 +128,7 @@ fn run(args: CliArgs) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?
     .with_live_roots(Arc::clone(&live_roots))
+    .with_volume_roots(Arc::clone(&volume_roots))
     .with_shared_store(Arc::clone(&store) as Arc<dyn BlobStore>);
     if let Some(gate) = &sweep_gate {
         family_collector_builder = family_collector_builder.with_sweep_gate(Arc::clone(gate));
@@ -185,6 +196,9 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut log_addrs: Vec<String> = Vec::new();
     let mut data_addrs: Vec<String> = Vec::new();
     let mut max_data_roots: usize = DataServiceLiveRootSource::DEFAULT_MAX_TOTAL;
+    let mut volume_addrs: Vec<String> = Vec::new();
+    let mut max_volume_roots: usize = VolumeServiceRootSource::DEFAULT_MAX_TOTAL;
+    let mut max_volume_roots_set = false;
     let mut gc_config = GcConfig::default();
     let mut region: Option<String> = None;
     let mut replication_topology = ReplicationTopology::new();
@@ -210,6 +224,26 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                 if max_data_roots == 0 {
                     return Err("--max-data-roots must be >= 1".to_owned());
                 }
+            }
+            "--volume-addr" => {
+                let addr = next_value(&mut iter, "--volume-addr")?;
+                if addr.is_empty() || addr.trim() != addr {
+                    return Err(
+                        "--volume-addr must not be empty or contain leading/trailing whitespace"
+                            .to_owned(),
+                    );
+                }
+                volume_addrs.push(addr);
+            }
+            "--max-volume-roots" => {
+                let raw = next_value(&mut iter, "--max-volume-roots")?;
+                max_volume_roots = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for --max-volume-roots: {raw}"))?;
+                if max_volume_roots == 0 {
+                    return Err("--max-volume-roots must be >= 1".to_owned());
+                }
+                max_volume_roots_set = true;
             }
             "--freshness-ms" => {
                 gc_config.freshness_window_f_ms = parse_u64(&mut iter, "--freshness-ms")?;
@@ -286,6 +320,9 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let listen = listen.unwrap_or_else(|| "127.0.0.1:0".into());
     let blob_dir = blob_dir.ok_or_else(|| "missing required --blob-dir <dir>".to_owned())?;
     let state_dir = state_dir.ok_or_else(|| "missing required --state-dir <dir>".to_owned())?;
+    if max_volume_roots_set && volume_addrs.is_empty() {
+        return Err("--max-volume-roots requires at least one --volume-addr".to_owned());
+    }
 
     if region.is_none() && (saw_replication_group || !peer_blob_dirs.is_empty()) {
         return Err(
@@ -318,6 +355,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         log_addrs,
         data_addrs,
         max_data_roots,
+        volume_addrs,
+        max_volume_roots,
         gc_config,
         region,
         replication_topology,
@@ -348,6 +387,8 @@ fn print_usage() {
          \x20 --log-addr <host:port>               Query live job roots from rvisor-infra-log (repeatable)\n\
          \x20 --data-addr <host:port>              Query spilled blob roots from rvisor-infra-data (repeatable)\n\
          \x20 --max-data-roots <usize>             Per-member spilled root cap (default: {})\n\
+         \x20 --volume-addr <addr>                 Query live volume GC roots from rvisor-infra-volume (<host:port|unix:///path>, repeatable; volume servers must share --blob-dir / object store with registry)\n\
+         \x20 --max-volume-roots <usize>           Aggregate volume GC root cap across all --volume-addr servers (default: {})\n\
          \x20 --freshness-ms <u64>                 GC freshness window F in ms (default: 900000)\n\
          \x20 --max-commit-ms <u64>                GC max commit time in ms (default: 300000)\n\
          \x20 --clock-slack-ms <u64>               GC clock slack in ms (default: 60000)\n\
@@ -356,7 +397,8 @@ fn print_usage() {
          \x20 --region <name>                      Local region name; enables multi-region replication & evacuation routes\n\
          \x20 --replication-group <g>=<r1,r2,...>  Named replication group with comma-separated regions (repeatable, requires --region)\n\
          \x20 --peer-blob-dir <region>=<dir>       Peer region local blob store directory (repeatable, requires --region)",
-        DataServiceLiveRootSource::DEFAULT_MAX_TOTAL
+        DataServiceLiveRootSource::DEFAULT_MAX_TOTAL,
+        VolumeServiceRootSource::DEFAULT_MAX_TOTAL,
     );
 }
 
@@ -579,5 +621,104 @@ mod tests {
         .err()
         .expect("should reject missing same-group peer dir");
         assert!(err.contains("us-west-2"), "err={err}");
+    }
+
+    #[test]
+    fn parse_volume_addr_repeatable_and_max_volume_roots() {
+        let parsed = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--volume-addr",
+            "127.0.0.1:7001",
+            "--volume-addr",
+            "unix:///tmp/vol.sock",
+            "--max-volume-roots",
+            "1234",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.volume_addrs,
+            vec!["127.0.0.1:7001", "unix:///tmp/vol.sock"]
+        );
+        assert_eq!(parsed.max_volume_roots, 1234);
+    }
+
+    #[test]
+    fn parse_volume_defaults_and_rejects_invalid() {
+        let defaults = parse(&["--blob-dir", "/tmp/b", "--state-dir", "/tmp/s"]).unwrap();
+        assert!(defaults.volume_addrs.is_empty());
+        assert_eq!(
+            defaults.max_volume_roots,
+            VolumeServiceRootSource::DEFAULT_MAX_TOTAL
+        );
+
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--max-volume-roots",
+                "0",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--max-volume-roots",
+                "not-a-number",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--volume-addr",
+                "   ",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--volume-addr",
+                " 127.0.0.1:7001",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--volume-addr",
+                "127.0.0.1:7001 ",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--max-volume-roots",
+                "128",
+            ])
+            .is_err()
+        );
     }
 }

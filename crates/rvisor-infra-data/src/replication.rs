@@ -257,7 +257,10 @@ impl PersistentRpcConn {
                     self.disconnect();
                 }
                 Err(err) => {
-                    if matches!(err, DataError::Io(_) | DataError::InvalidFrame(_)) {
+                    if matches!(
+                        err,
+                        DataError::Io(_) | DataError::InvalidFrame(_) | DataError::Draining(_)
+                    ) {
                         self.disconnect();
                     }
                     return Err(err);
