@@ -340,10 +340,15 @@ struct ExtCacheState {
     objects: HashMap<ExtCacheKey, ExtCachedObject>,
     accounted_bytes: u64,
     tenant_bytes: HashMap<TenantId, u64>,
+    /// Sum of `reserved_target(k).saturating_sub(accounted(k))` across all keys.
     reserved_bytes: u64,
+    /// Per-tenant sum of `reserved_target(k).saturating_sub(accounted(k))`.
     tenant_reserved: HashMap<TenantId, u64>,
-    in_flight_reserved: HashMap<ExtCacheKey, u64>,
-    active_fetches: HashMap<ExtCacheKey, usize>,
+    /// Per-key cached excess `reserved_target(k).saturating_sub(accounted(k))` currently reflected
+    /// in `reserved_bytes` and `tenant_reserved`.
+    in_flight_excess: HashMap<ExtCacheKey, u64>,
+    /// Target sizes registered by all active reservation handles for each key.
+    in_flight_targets: HashMap<ExtCacheKey, Vec<u64>>,
     next_seq: u64,
     next_gen: u64,
     evictions: u64,
@@ -376,7 +381,16 @@ impl ExtCacheState {
     }
 
     fn is_fetching(&self, key: &ExtCacheKey) -> bool {
-        self.active_fetches.get(key).copied().unwrap_or(0) > 0
+        self.in_flight_targets
+            .get(key)
+            .is_some_and(|targets| !targets.is_empty())
+    }
+
+    fn reserved_target(&self, key: &ExtCacheKey) -> u64 {
+        self.in_flight_targets
+            .get(key)
+            .and_then(|targets| targets.iter().copied().max())
+            .unwrap_or(0)
     }
 
     fn add_accounted(&mut self, tenant_id: TenantId, bytes: u64) {
@@ -401,6 +415,62 @@ impl ExtCacheState {
         }
     }
 
+    /// Reconcile `reserved_bytes` and `tenant_reserved` for `key` so that `key`'s total budget
+    /// charge is always exact: `max(accounted_bytes(key), reserved_target(key))`.
+    fn reconcile_key_reserved(&mut self, key: &ExtCacheKey) {
+        let accounted = self
+            .objects
+            .get(key)
+            .map(|o| o.accounted_bytes)
+            .unwrap_or(0);
+        let reserved_target = self.reserved_target(key);
+        let new_excess = reserved_target.saturating_sub(accounted);
+        let old_excess = self.in_flight_excess.get(key).copied().unwrap_or(0);
+        if new_excess > old_excess {
+            let diff = new_excess - old_excess;
+            self.reserved_bytes = self.reserved_bytes.saturating_add(diff);
+            *self.tenant_reserved.entry(key.0).or_insert(0) = self
+                .tenant_reserved
+                .get(&key.0)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(diff);
+        } else if old_excess > new_excess {
+            let diff = old_excess - new_excess;
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(diff);
+            if let Some(t) = self.tenant_reserved.get_mut(&key.0) {
+                *t = t.saturating_sub(diff);
+                if *t == 0 {
+                    self.tenant_reserved.remove(&key.0);
+                }
+            }
+        }
+        if new_excess == 0 {
+            self.in_flight_excess.remove(key);
+        } else {
+            self.in_flight_excess.insert(key.clone(), new_excess);
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_invariants(&self) {
+        let sum_accounted: u64 = self.objects.values().map(|o| o.accounted_bytes).sum();
+        debug_assert_eq!(self.accounted_bytes, sum_accounted);
+        let mut keys: HashSet<&ExtCacheKey> = self.objects.keys().collect();
+        keys.extend(self.in_flight_targets.keys());
+        let sum_charge: u64 = keys
+            .iter()
+            .map(|k| {
+                let acc = self.objects.get(*k).map_or(0, |o| o.accounted_bytes);
+                let res = self.reserved_target(k);
+                acc.max(res)
+            })
+            .sum();
+        debug_assert_eq!(self.global_used(), sum_charge);
+    }
+
     fn set_entry_accounted(&mut self, key: &ExtCacheKey, new_bytes: u64) {
         let Some(entry) = self.objects.get_mut(key) else {
             return;
@@ -412,70 +482,47 @@ impl ExtCacheState {
         } else {
             self.sub_accounted(key.0, old_bytes - new_bytes);
         }
+        self.reconcile_key_reserved(key);
     }
 
-    fn add_reserved(&mut self, key: &ExtCacheKey, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        self.reserved_bytes = self.reserved_bytes.saturating_add(bytes);
-        *self.tenant_reserved.entry(key.0).or_insert(0) = self
-            .tenant_reserved
-            .get(&key.0)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(bytes);
-        *self.in_flight_reserved.entry(key.clone()).or_insert(0) = self
-            .in_flight_reserved
-            .get(key)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(bytes);
+    fn remove_object_entry(&mut self, key: &ExtCacheKey) -> Option<ExtCachedObject> {
+        let removed = self.objects.remove(key)?;
+        self.sub_accounted(key.0, removed.accounted_bytes);
+        self.reconcile_key_reserved(key);
+        Some(removed)
     }
 
-    fn sub_reserved(&mut self, key: &ExtCacheKey, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        self.reserved_bytes = self.reserved_bytes.saturating_sub(bytes);
-        if let Some(t) = self.tenant_reserved.get_mut(&key.0) {
-            *t = t.saturating_sub(bytes);
-            if *t == 0 {
-                self.tenant_reserved.remove(&key.0);
+    fn push_reservation(&mut self, key: &ExtCacheKey, target_bytes: u64) {
+        self.in_flight_targets
+            .entry(key.clone())
+            .or_default()
+            .push(target_bytes);
+        self.reconcile_key_reserved(key);
+    }
+
+    fn pop_reservation(&mut self, key: &ExtCacheKey, target_bytes: u64) {
+        if let Some(targets) = self.in_flight_targets.get_mut(key) {
+            if let Some(pos) = targets.iter().position(|&t| t == target_bytes) {
+                targets.swap_remove(pos);
+            }
+            if targets.is_empty() {
+                self.in_flight_targets.remove(key);
             }
         }
-        if let Some(k) = self.in_flight_reserved.get_mut(key) {
-            *k = k.saturating_sub(bytes);
-            if *k == 0 {
-                self.in_flight_reserved.remove(key);
-            }
-        }
-    }
-
-    fn inc_active_fetch(&mut self, key: &ExtCacheKey) {
-        *self.active_fetches.entry(key.clone()).or_insert(0) += 1;
-    }
-
-    fn dec_active_fetch(&mut self, key: &ExtCacheKey) {
-        if let Some(count) = self.active_fetches.get_mut(key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.active_fetches.remove(key);
-            }
-        }
+        self.reconcile_key_reserved(key);
     }
 }
 
 struct ExtReservationGuard<'a> {
     state: &'a Mutex<ExtCacheState>,
     key: ExtCacheKey,
-    reserved_bytes: u64,
-    active_fetch: bool,
+    target_bytes: u64,
+    active: bool,
 }
 
 impl ExtReservationGuard<'_> {
-    /// Release `self.reserved_bytes` and update the cached object's accounted bytes to `final_bytes`
-    /// while keeping `active_fetch` armed until the caller opens its shared read descriptor.
+    /// Update the cached object's accounted bytes to `final_bytes` while keeping the key-level
+    /// reservation armed until the caller opens its shared read descriptor.
     fn commit_bytes(
         &mut self,
         path: &Path,
@@ -485,9 +532,6 @@ impl ExtReservationGuard<'_> {
         mark_verified: bool,
     ) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let reserved = std::mem::take(&mut self.reserved_bytes);
-        guard.sub_reserved(&self.key, reserved);
-
         let seq = guard.next_seq();
         let generation = if guard.objects.contains_key(&self.key) {
             let entry = guard.objects.get_mut(&self.key).expect("checked");
@@ -524,25 +568,22 @@ impl ExtReservationGuard<'_> {
 
 impl Drop for ExtReservationGuard<'_> {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.reserved_bytes > 0 {
-            guard.sub_reserved(&self.key, self.reserved_bytes);
-            self.reserved_bytes = 0;
-            // If an earlier unit of a multi-unit resolve already created the file and inserted an
-            // entry before a later unit failed, account its on-disk length so bytes are never lost.
-            if let Some(target_len) = guard
-                .objects
-                .get(&self.key)
-                .filter(|o| o.accounted_bytes < o.total_len)
-                .map(|o| o.total_len)
-            {
-                guard.set_entry_accounted(&self.key, target_len);
-            }
+        // Defense in depth: if an entry exists for this key with fewer accounted bytes than its
+        // on-disk length, bring its accounted bytes up to `total_len` before releasing this handle.
+        if let Some(target_len) = guard
+            .objects
+            .get(&self.key)
+            .filter(|o| o.accounted_bytes < o.total_len)
+            .map(|o| o.total_len)
+        {
+            guard.set_entry_accounted(&self.key, target_len);
         }
-        if self.active_fetch {
-            guard.dec_active_fetch(&self.key);
-            self.active_fetch = false;
-        }
+        guard.pop_reservation(&self.key, self.target_bytes);
     }
 }
 
@@ -799,9 +840,13 @@ impl ExternalCache {
                         let len_usize = usize::try_from(len).map_err(|_| {
                             PagerError::InvalidRequest("external range len exceeds usize".into())
                         })?;
-                        if let Some(est_end) = offset.checked_add(len) {
-                            self.check_single_object_cap(reg.tenant_id, est_end)?;
-                        }
+                        let est_end = offset.checked_add(len).ok_or(PagerError::OutOfBounds {
+                            offset,
+                            len,
+                            total: u64::MAX,
+                        })?;
+                        self.check_single_object_cap(reg.tenant_id, est_end)?;
+                        self.misses.fetch_add(1, Ordering::Relaxed);
                         let bytes = self
                             .fetcher
                             .get_range_pinned(grant, key, pin, offset, len_usize)?;
@@ -814,15 +859,26 @@ impl ExternalCache {
                         )?;
                         let mut reservation =
                             self.reserve_budget(reg.tenant_id, &cache_key, end)?;
-                        let (file, _) = self.open_rw_with_lease_detach(&cache_key, &cache_path)?;
-                        let cur_len = file.metadata()?.len();
-                        let final_len = cur_len.max(end);
-                        if cur_len < end {
-                            file.set_len(end)?;
-                        }
-                        write_all_at_offset(&file, &bytes, offset)?;
+                        let (file, _, _) =
+                            self.open_rw_with_lease_detach(&cache_key, &cache_path)?;
                         let file_id = file.metadata().ok().and_then(|m| file_dev_ino(&m));
+                        let write_res = (|| -> Result<u64, PagerError> {
+                            let cur_len = file.metadata()?.len();
+                            let final_len = cur_len.max(end);
+                            if cur_len < end {
+                                file.set_len(end)?;
+                            }
+                            write_all_at_offset(&file, &bytes, offset)?;
+                            Ok(final_len)
+                        })();
                         drop(file);
+                        let final_len = match write_res {
+                            Ok(fl) => fl,
+                            Err(e) => {
+                                self.remove_orphan_ext_file(&cache_key, &cache_path, file_id);
+                                return Err(e);
+                            }
+                        };
                         let generation = reservation.commit_bytes(
                             &cache_path,
                             final_len,
@@ -832,18 +888,40 @@ impl ExternalCache {
                         );
                         match open_shared_nonblock(&cache_path) {
                             Ok(ro) => {
+                                let ro_file_id = ro.metadata().ok().and_then(|m| file_dev_ino(&m));
+                                let matches = match (file_id, ro_file_id) {
+                                    (Some(exp), Some(act)) => exp == act,
+                                    _ => {
+                                        let guard =
+                                            self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        guard
+                                            .objects
+                                            .get(&cache_key)
+                                            .is_some_and(|o| o.generation == generation)
+                                    }
+                                };
+                                if matches {
+                                    drop(reservation);
+                                    return Ok(ResolvedExternalRange {
+                                        file: ro,
+                                        present_offset: offset,
+                                        present_len: bytes.len() as u64,
+                                        total_len: final_len,
+                                        cache_path,
+                                    });
+                                }
+                                drop(ro);
                                 drop(reservation);
-                                return Ok(ResolvedExternalRange {
-                                    file: ro,
-                                    present_offset: offset,
-                                    present_len: bytes.len() as u64,
-                                    total_len: final_len,
-                                    cache_path,
-                                });
+                                continue;
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                                 drop(reservation);
-                                self.detach_leased_entry(&cache_key, &cache_path, generation);
+                                self.detach_leased_entry(
+                                    &cache_key,
+                                    &cache_path,
+                                    generation,
+                                    file_id,
+                                );
                                 last_would_block = Some(e);
                                 continue;
                             }
@@ -874,28 +952,51 @@ impl ExternalCache {
 
             if total_len == 0 || (len == 0 && offset == total_len) {
                 let mut reservation = self.reserve_budget(reg.tenant_id, &cache_key, total_len)?;
-                let (file, _) = self.open_rw_with_lease_detach(&cache_key, &cache_path)?;
-                if file.metadata()?.len() != total_len {
-                    file.set_len(total_len)?;
-                }
+                let (file, _, _) = self.open_rw_with_lease_detach(&cache_key, &cache_path)?;
                 let file_id = file.metadata().ok().and_then(|m| file_dev_ino(&m));
+                let set_len_res = (|| -> Result<(), PagerError> {
+                    if file.metadata()?.len() != total_len {
+                        file.set_len(total_len)?;
+                    }
+                    Ok(())
+                })();
                 drop(file);
+                if let Err(e) = set_len_res {
+                    self.remove_orphan_ext_file(&cache_key, &cache_path, file_id);
+                    return Err(e);
+                }
                 let generation =
                     reservation.commit_bytes(&cache_path, total_len, total_len, file_id, true);
                 match open_shared_nonblock(&cache_path) {
                     Ok(ro) => {
+                        let ro_file_id = ro.metadata().ok().and_then(|m| file_dev_ino(&m));
+                        let matches = match (file_id, ro_file_id) {
+                            (Some(exp), Some(act)) => exp == act,
+                            _ => {
+                                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .objects
+                                    .get(&cache_key)
+                                    .is_some_and(|o| o.generation == generation)
+                            }
+                        };
+                        if matches {
+                            drop(reservation);
+                            return Ok(ResolvedExternalRange {
+                                file: ro,
+                                present_offset: 0,
+                                present_len: 0,
+                                total_len,
+                                cache_path,
+                            });
+                        }
+                        drop(ro);
                         drop(reservation);
-                        return Ok(ResolvedExternalRange {
-                            file: ro,
-                            present_offset: 0,
-                            present_len: 0,
-                            total_len,
-                            cache_path,
-                        });
+                        continue;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         drop(reservation);
-                        self.detach_leased_entry(&cache_key, &cache_path, generation);
+                        self.detach_leased_entry(&cache_key, &cache_path, generation, file_id);
                         last_would_block = Some(e);
                         continue;
                     }
@@ -921,7 +1022,7 @@ impl ExternalCache {
             let present_len = present_end.saturating_sub(present_offset);
 
             // Fast path: all requested units already present in memory.
-            let fast_hit_gen = {
+            let fast_hit = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let is_all_present = guard.objects.get(&cache_key).is_some_and(|o| {
                     !o.recovered_only
@@ -931,21 +1032,25 @@ impl ExternalCache {
                     let seq = guard.next_seq();
                     let entry = guard.objects.get_mut(&cache_key).expect("checked");
                     entry.last_access_seq = seq;
-                    Some(entry.generation)
+                    Some((entry.generation, entry.file_id))
                 } else {
                     None
                 }
             };
 
-            if let Some(generation) = fast_hit_gen {
+            if let Some((generation, expected_file_id)) = fast_hit {
                 match open_shared_nonblock(&cache_path) {
                     Ok(ro) => {
-                        let still_same = {
-                            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard
-                                .objects
-                                .get(&cache_key)
-                                .is_some_and(|o| o.generation == generation)
+                        let ro_file_id = ro.metadata().ok().and_then(|m| file_dev_ino(&m));
+                        let still_same = match (expected_file_id, ro_file_id) {
+                            (Some(exp), Some(act)) => exp == act,
+                            _ => {
+                                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .objects
+                                    .get(&cache_key)
+                                    .is_some_and(|o| o.generation == generation)
+                            }
                         };
                         if still_same {
                             self.hits.fetch_add(
@@ -964,7 +1069,12 @@ impl ExternalCache {
                         continue;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        self.detach_leased_entry(&cache_key, &cache_path, generation);
+                        self.detach_leased_entry(
+                            &cache_key,
+                            &cache_path,
+                            generation,
+                            expected_file_id,
+                        );
                         last_would_block = Some(e);
                         continue;
                     }
@@ -978,9 +1088,8 @@ impl ExternalCache {
 
             // Cold / partial-miss path: reserve budget (evicting LRU entries if needed) BEFORE
             // fetching or writing any bytes to disk.
-            let mut reservation = self.reserve_budget(reg.tenant_id, &cache_key, total_len)?;
+            let reservation = self.reserve_budget(reg.tenant_id, &cache_key, total_len)?;
 
-            let mut detached_mid_loop = false;
             for unit_idx in first_unit..=last_unit {
                 let is_hit = {
                     let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -994,7 +1103,7 @@ impl ExternalCache {
                     continue;
                 }
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                let detached = self.fetch_unit(
+                let _detached = self.fetch_unit(
                     reg.tenant_id,
                     &hash,
                     &cache_path,
@@ -1004,47 +1113,67 @@ impl ExternalCache {
                     total_len,
                     unit_idx,
                 )?;
-                if detached {
-                    detached_mid_loop = true;
-                }
             }
 
-            // If a lease detachment replaced the inode mid-span, ensure every unit in
-            // `first_unit..=last_unit` is present on the new inode before returning.
-            if detached_mid_loop {
-                let all_present = {
-                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.objects.get(&cache_key).is_some_and(|o| {
-                        !o.recovered_only
-                            && (first_unit..=last_unit).all(|u| o.present_units.contains(&u))
-                    })
-                };
-                if !all_present {
-                    drop(reservation);
-                    continue;
+            // Verify every requested unit is present on the current tracked inode, update LRU
+            // and accounted bytes, and capture its generation + file_id before opening a shared
+            // read descriptor.
+            let commit_info = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let is_all_present = guard.objects.get(&cache_key).is_some_and(|o| {
+                    !o.recovered_only
+                        && (first_unit..=last_unit).all(|u| o.present_units.contains(&u))
+                });
+                if is_all_present {
+                    let seq = guard.next_seq();
+                    let (generation, expected_file_id) = {
+                        let entry = guard.objects.get_mut(&cache_key).expect("checked");
+                        entry.total_len = total_len;
+                        entry.last_access_seq = seq;
+                        (entry.generation, entry.file_id)
+                    };
+                    guard.set_entry_accounted(&cache_key, total_len);
+                    Some((generation, expected_file_id))
+                } else {
+                    None
                 }
-            }
+            };
 
-            let file_id = fs::metadata(&cache_path)
-                .ok()
-                .and_then(|m| file_dev_ino(&m));
-            let generation =
-                reservation.commit_bytes(&cache_path, total_len, total_len, file_id, true);
+            let Some((generation, expected_file_id)) = commit_info else {
+                drop(reservation);
+                continue;
+            };
 
             match open_shared_nonblock(&cache_path) {
                 Ok(ro) => {
+                    let ro_file_id = ro.metadata().ok().and_then(|m| file_dev_ino(&m));
+                    let matches = match (expected_file_id, ro_file_id) {
+                        (Some(exp), Some(act)) => exp == act,
+                        _ => {
+                            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .objects
+                                .get(&cache_key)
+                                .is_some_and(|o| o.generation == generation)
+                        }
+                    };
+                    if matches {
+                        drop(reservation);
+                        return Ok(ResolvedExternalRange {
+                            file: ro,
+                            present_offset,
+                            present_len,
+                            total_len,
+                            cache_path,
+                        });
+                    }
+                    drop(ro);
                     drop(reservation);
-                    return Ok(ResolvedExternalRange {
-                        file: ro,
-                        present_offset,
-                        present_len,
-                        total_len,
-                        cache_path,
-                    });
+                    continue;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     drop(reservation);
-                    self.detach_leased_entry(&cache_key, &cache_path, generation);
+                    self.detach_leased_entry(&cache_key, &cache_path, generation, expected_file_id);
                     last_would_block = Some(e);
                     continue;
                 }
@@ -1106,7 +1235,6 @@ impl ExternalCache {
         self.check_single_object_cap(tenant_id, target_bytes)?;
 
         let evicted_handles: Vec<File>;
-        let reserved_bytes: u64;
 
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1115,13 +1243,10 @@ impl ExternalCache {
                 .get(cache_key)
                 .map(|o| o.accounted_bytes)
                 .unwrap_or(0);
-            let existing_reserved = state
-                .in_flight_reserved
-                .get(cache_key)
-                .copied()
-                .unwrap_or(0);
-            let already_covered = existing_accounted.saturating_add(existing_reserved);
-            let delta = target_bytes.saturating_sub(already_covered);
+            let existing_target = state.reserved_target(cache_key);
+            let current_charge = existing_accounted.max(existing_target);
+            let new_charge = current_charge.max(target_bytes);
+            let delta = new_charge.saturating_sub(current_charge);
 
             let mut victims: Vec<(ExtCacheKey, Option<File>, u64)> = Vec::new();
             let mut chosen: HashSet<ExtCacheKey> = HashSet::new();
@@ -1219,8 +1344,7 @@ impl ExternalCache {
             // concurrent resolver can race and lose a newly created replacement file.
             let mut handles = Vec::with_capacity(victims.len());
             for (victim_key, lock_opt, _) in victims {
-                if let Some(removed) = state.objects.remove(&victim_key) {
-                    state.sub_accounted(victim_key.0, removed.accounted_bytes);
+                if let Some(removed) = state.remove_object_entry(&victim_key) {
                     state.evictions = state.evictions.saturating_add(1);
                     state.evicted_bytes =
                         state.evicted_bytes.saturating_add(removed.accounted_bytes);
@@ -1232,9 +1356,7 @@ impl ExternalCache {
             }
             evicted_handles = handles;
 
-            state.add_reserved(cache_key, delta);
-            state.inc_active_fetch(cache_key);
-            reserved_bytes = delta;
+            state.push_reservation(cache_key, target_bytes);
         }
 
         // Drop evicted file handles outside the state lock so the kernel frees blocks without
@@ -1244,27 +1366,49 @@ impl ExternalCache {
         Ok(ExtReservationGuard {
             state: &self.state,
             key: cache_key.clone(),
-            reserved_bytes,
-            active_fetch: true,
+            target_bytes,
+            active: true,
         })
     }
 
     /// Detach and unlink a cache path whose `O_NONBLOCK` open returned `WouldBlock` (e.g. a
     /// tenant acquired an `F_SETLEASE` lease on a handed-out descriptor), verifying generation
-    /// under the state lock so a newly created replacement file is never unlinked.
-    fn detach_leased_entry(&self, cache_key: &ExtCacheKey, cache_path: &Path, expected_gen: u64) {
+    /// (or observed `(dev, ino)` on the cold path) under the state lock so a newly created
+    /// replacement file is never unlinked.
+    fn detach_leased_entry(
+        &self,
+        cache_key: &ExtCacheKey,
+        cache_path: &Path,
+        expected_gen: u64,
+        observed_file_id: Option<(u64, u64)>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match state.objects.get(cache_key) {
             Some(entry) if entry.generation == expected_gen => {
-                let removed = state.objects.remove(cache_key).expect("checked");
-                state.sub_accounted(cache_key.0, removed.accounted_bytes);
+                let removed = state.remove_object_entry(cache_key).expect("checked");
                 let _ = fs::remove_file(&removed.path);
                 state.lease_detachments = state.lease_detachments.saturating_add(1);
             }
             None if expected_gen == 0 => {
-                // Pre-existing leased file on disk not yet in state map.
-                let _ = fs::remove_file(cache_path);
-                state.lease_detachments = state.lease_detachments.saturating_add(1);
+                // Pre-existing leased file on disk not yet in state map: verify `(dev, ino)`
+                // still matches what we observed before open so two concurrent cold resolvers
+                // cannot unlink each other's fresh replacement file.
+                #[cfg(unix)]
+                let matches = {
+                    let on_disk_id = fs::symlink_metadata(cache_path)
+                        .ok()
+                        .and_then(|m| file_dev_ino(&m));
+                    observed_file_id.is_some() && on_disk_id == observed_file_id
+                };
+                #[cfg(not(unix))]
+                let matches = {
+                    let _ = observed_file_id;
+                    true
+                };
+                if matches {
+                    let _ = fs::remove_file(cache_path);
+                    state.lease_detachments = state.lease_detachments.saturating_add(1);
+                }
             }
             _ => {
                 // Another thread already detached and replaced this key with a newer generation.
@@ -1278,33 +1422,61 @@ impl ExternalCache {
             .objects
             .get(cache_key)
             .is_some_and(|e| e.generation == expected_gen)
-            && let Some(removed) = state.objects.remove(cache_key)
         {
-            state.sub_accounted(cache_key.0, removed.accounted_bytes);
+            let _ = state.remove_object_entry(cache_key);
         }
     }
 
+    /// Remove a newly created cache file after a failed `set_len` / write when it is not tracked
+    /// in `state.objects` and the path on disk still refers to `file_id`, preventing orphan files
+    /// on disk without unlinking a concurrent resolver's replacement inode.
+    fn remove_orphan_ext_file(
+        &self,
+        cache_key: &ExtCacheKey,
+        cache_path: &Path,
+        file_id: Option<(u64, u64)>,
+    ) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.objects.contains_key(cache_key) {
+            return;
+        }
+        if let Some(expected_id) = file_id {
+            let on_disk_id = fs::symlink_metadata(cache_path)
+                .ok()
+                .and_then(|m| file_dev_ino(&m));
+            if on_disk_id != Some(expected_id) {
+                return;
+            }
+        }
+        let _ = fs::remove_file(cache_path);
+    }
+
     /// Open `cache_path` read-write with `O_NONBLOCK`, detaching and replacing the inode if an
-    /// `F_SETLEASE` lease causes `WouldBlock`. Returns `(file, detached_any)`.
+    /// `F_SETLEASE` lease causes `WouldBlock`. Returns `(file, detached_any, expected_gen)`.
     fn open_rw_with_lease_detach(
         &self,
         cache_key: &ExtCacheKey,
         cache_path: &Path,
-    ) -> Result<(File, bool), PagerError> {
+    ) -> Result<(File, bool, Option<u64>), PagerError> {
         let mut detached_any = false;
         for attempt in 0..=MAX_LEASE_RETRIES {
-            let observed_gen = {
+            let (observed_gen, observed_file_id) = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state
-                    .objects
-                    .get(cache_key)
-                    .map(|e| e.generation)
-                    .unwrap_or(0)
+                let gen_opt = state.objects.get(cache_key).map(|e| e.generation);
+                let fid = fs::symlink_metadata(cache_path)
+                    .ok()
+                    .and_then(|m| file_dev_ino(&m));
+                (gen_opt, fid)
             };
             match open_rw_nonblock(cache_path) {
-                Ok(file) => return Ok((file, detached_any)),
+                Ok(file) => return Ok((file, detached_any, observed_gen)),
                 Err(e) if e.kind() == ErrorKind::WouldBlock && attempt < MAX_LEASE_RETRIES => {
-                    self.detach_leased_entry(cache_key, cache_path, observed_gen);
+                    self.detach_leased_entry(
+                        cache_key,
+                        cache_path,
+                        observed_gen.unwrap_or(0),
+                        observed_file_id,
+                    );
                     detached_any = true;
                 }
                 Err(e) => return Err(PagerError::Io(e)),
@@ -1395,40 +1567,32 @@ impl ExternalCache {
                 )));
             }
 
-            let (file, detached) = self.open_rw_with_lease_detach(&cache_key, cache_path)?;
-            if file.metadata()?.len() != total_len {
-                file.set_len(total_len)?;
-            }
-            write_all_at_offset(&file, &bytes, unit_offset)?;
+            let (file, detached, expected_gen) =
+                self.open_rw_with_lease_detach(&cache_key, cache_path)?;
             let file_id = file.metadata().ok().and_then(|m| file_dev_ino(&m));
-
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let seq = guard.next_seq();
-            if let Some(entry) = guard.objects.get_mut(&cache_key) {
-                entry.total_len = total_len;
-                entry.present_units.insert(unit_idx);
-                entry.last_access_seq = seq;
-                if file_id.is_some() {
-                    entry.file_id = file_id;
+            let write_res = (|| -> Result<(), PagerError> {
+                if file.metadata()?.len() != total_len {
+                    file.set_len(total_len)?;
                 }
-                entry.recovered_only = false;
-            } else {
-                let generation = guard.next_gen();
-                let mut present_units = HashSet::new();
-                present_units.insert(unit_idx);
-                guard.objects.insert(
-                    cache_key,
-                    ExtCachedObject {
-                        path: cache_path.to_path_buf(),
-                        total_len,
-                        accounted_bytes: 0,
-                        present_units,
-                        last_access_seq: seq,
-                        generation,
-                        file_id,
-                        recovered_only: false,
-                    },
-                );
+                write_all_at_offset(&file, &bytes, unit_offset)?;
+                Ok(())
+            })();
+            drop(file);
+            if let Err(e) = write_res {
+                self.remove_orphan_ext_file(&cache_key, cache_path, file_id);
+                return Err(e);
+            }
+
+            let committed = self.commit_fetched_unit(
+                &cache_key,
+                cache_path,
+                total_len,
+                unit_idx,
+                expected_gen,
+                file_id,
+            );
+            if !committed {
+                return Ok(true);
             }
             Ok(detached)
         })();
@@ -1444,6 +1608,80 @@ impl ExternalCache {
             }
         }
         result
+    }
+
+    /// Commit `unit_idx` into `state.objects[cache_key]` only if the entry still matches
+    /// `expected_gen` and `file_id` (or, on a cold insert, `cache_path` on disk still refers to
+    /// `file_id`). Returns `false` if a concurrent lease detachment replaced the inode, so the
+    /// caller never poisons the replacement inode's `present_units` or `file_id`.
+    fn commit_fetched_unit(
+        &self,
+        cache_key: &ExtCacheKey,
+        cache_path: &Path,
+        total_len: u64,
+        unit_idx: u32,
+        expected_gen: Option<u64>,
+        file_id: Option<(u64, u64)>,
+    ) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = guard.next_seq();
+        if guard.objects.contains_key(cache_key) {
+            let matches = {
+                let entry = guard.objects.get(cache_key).expect("checked");
+                let gen_ok = expected_gen.is_none_or(|g| entry.generation == g);
+                let id_ok = match (entry.file_id, file_id) {
+                    (Some(exp), Some(act)) => exp == act,
+                    (None, None) => true,
+                    _ => false,
+                };
+                gen_ok && id_ok
+            };
+            if !matches {
+                return false;
+            }
+            let need_account = {
+                let entry = guard.objects.get_mut(cache_key).expect("checked");
+                entry.total_len = total_len;
+                entry.present_units.insert(unit_idx);
+                entry.last_access_seq = seq;
+                entry.recovered_only = false;
+                entry.accounted_bytes < total_len
+            };
+            if need_account {
+                guard.set_entry_accounted(cache_key, total_len);
+            }
+            true
+        } else {
+            if expected_gen.is_some() {
+                return false;
+            }
+            if let Some(expected_id) = file_id {
+                let on_disk_id = fs::symlink_metadata(cache_path)
+                    .ok()
+                    .and_then(|m| file_dev_ino(&m));
+                if on_disk_id != Some(expected_id) {
+                    return false;
+                }
+            }
+            let generation = guard.next_gen();
+            let mut present_units = HashSet::new();
+            present_units.insert(unit_idx);
+            guard.objects.insert(
+                cache_key.clone(),
+                ExtCachedObject {
+                    path: cache_path.to_path_buf(),
+                    total_len,
+                    accounted_bytes: 0,
+                    present_units,
+                    last_access_seq: seq,
+                    generation,
+                    file_id,
+                    recovered_only: false,
+                },
+            );
+            guard.set_entry_accounted(cache_key, total_len);
+            true
+        }
     }
 }
 
@@ -1606,4 +1844,215 @@ fn write_all_at_offset(file: &File, data: &[u8], offset: u64) -> std::io::Result
 fn write_all_at_offset(mut file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyFetcher;
+    impl ExternalFetcher for DummyFetcher {
+        fn head_pinned(
+            &self,
+            _grant: &BucketMountGrant,
+            _key: &str,
+            _pin: &ExternalPin,
+        ) -> Result<Option<u64>, BlobError> {
+            Ok(Some(8192))
+        }
+
+        fn get_range_pinned(
+            &self,
+            _grant: &BucketMountGrant,
+            _key: &str,
+            _pin: &ExternalPin,
+            _offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, BlobError> {
+            Ok(vec![0u8; len])
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static CTR: AtomicU64 = AtomicU64::new(0);
+            let id = CTR.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir()
+                .join(format!("rvisor-ext-unit-{tag}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn commit_fetched_unit_rejects_stale_inode_after_lease_detachment() {
+        let tmp = TempDir::new("stale-inode");
+        let cache = ExternalCache::with_budgets(
+            &tmp.0,
+            4096,
+            Some(8192),
+            Some(8192),
+            Arc::new(DummyFetcher),
+        )
+        .unwrap();
+
+        let tenant: TenantId = 10;
+        let hash = "a".repeat(64);
+        let cache_key = (tenant, hash.clone());
+        let tenant_dir = tmp.0.join("ext").join(tenant.to_string());
+        fs::create_dir_all(&tenant_dir).unwrap();
+        let cache_path = tenant_dir.join(&hash);
+
+        // Create inode I1 and commit unit 0.
+        let f1 = open_rw_nonblock(&cache_path).unwrap();
+        f1.set_len(8192).unwrap();
+        let id1 = file_dev_ino(&f1.metadata().unwrap());
+        assert!(cache.commit_fetched_unit(&cache_key, &cache_path, 8192, 0, None, id1));
+        let gen1 = cache.state.lock().unwrap().objects[&cache_key].generation;
+        assert_eq!(cache.stats().accounted_bytes, 8192);
+
+        // Simulate concurrent lease detachment of I1 and replacement with fresh inode I2 (unit 1).
+        cache.detach_leased_entry(&cache_key, &cache_path, gen1, id1);
+        let f2 = open_rw_nonblock(&cache_path).unwrap();
+        f2.set_len(8192).unwrap();
+        let id2 = file_dev_ino(&f2.metadata().unwrap());
+        #[cfg(unix)]
+        assert_ne!(id1, id2, "replacement inode I2 must differ from I1");
+        assert!(cache.commit_fetched_unit(&cache_key, &cache_path, 8192, 1, None, id2));
+        drop(f1);
+        drop(f2);
+
+        // Now a slow thread that wrote unit 0 into I1 tries to commit onto cache_key.
+        // It MUST be rejected so I2 never gets unit 0 in present_units or I1's file_id.
+        let committed_with_gen =
+            cache.commit_fetched_unit(&cache_key, &cache_path, 8192, 0, Some(gen1), id1);
+        assert!(
+            !committed_with_gen,
+            "commit from detached gen1/I1 must be rejected"
+        );
+        let committed_cold = cache.commit_fetched_unit(&cache_key, &cache_path, 8192, 0, None, id1);
+        assert!(
+            !committed_cold,
+            "cold commit with mismatched file_id I1 must be rejected"
+        );
+
+        let state = cache.state.lock().unwrap();
+        let entry = &state.objects[&cache_key];
+        assert_eq!(entry.file_id, id2, "I2's file_id must not be overwritten");
+        assert!(entry.present_units.contains(&1));
+        assert!(
+            !entry.present_units.contains(&0),
+            "I2 must never receive I1's unit 0 in present_units"
+        );
+        assert_eq!(entry.accounted_bytes, 8192);
+    }
+
+    #[test]
+    fn detach_leased_entry_preserves_reservation_during_active_fetch() {
+        let tmp = TempDir::new("mid-loop-detach");
+        let cache = ExternalCache::with_budgets(
+            &tmp.0,
+            4096,
+            Some(8192),
+            Some(8192),
+            Arc::new(DummyFetcher),
+        )
+        .unwrap();
+
+        let tenant: TenantId = 20;
+        let hash = "b".repeat(64);
+        let cache_key = (tenant, hash.clone());
+        let tenant_dir = tmp.0.join("ext").join(tenant.to_string());
+        fs::create_dir_all(&tenant_dir).unwrap();
+        let cache_path = tenant_dir.join(&hash);
+
+        // Seed cached object with accounted_bytes == 8192.
+        let f1 = open_rw_nonblock(&cache_path).unwrap();
+        f1.set_len(8192).unwrap();
+        let id1 = file_dev_ino(&f1.metadata().unwrap());
+        drop(f1);
+        assert!(cache.commit_fetched_unit(&cache_key, &cache_path, 8192, 0, None, id1));
+        let gen1 = cache.state.lock().unwrap().objects[&cache_key].generation;
+
+        // Start an active resolve reservation (delta == 0 because accounted == 8192).
+        let guard = cache.reserve_budget(tenant, &cache_key, 8192).unwrap();
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.global_used(), 8192);
+            assert_eq!(state.tenant_used(tenant), 8192);
+        }
+
+        // Detach I1 mid-loop: accounted_bytes drops to 0, but reservation excess must hold 8192!
+        cache.detach_leased_entry(&cache_key, &cache_path, gen1, id1);
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.accounted_bytes, 0);
+            assert_eq!(state.reserved_bytes, 8192);
+            assert_eq!(state.global_used(), 8192);
+            assert_eq!(state.tenant_used(tenant), 8192);
+        }
+
+        // Create I2 and commit unit 1: accounted_bytes immediately becomes 8192, excess drops to 0.
+        let f2 = open_rw_nonblock(&cache_path).unwrap();
+        f2.set_len(8192).unwrap();
+        let id2 = file_dev_ino(&f2.metadata().unwrap());
+        drop(f2);
+        assert!(cache.commit_fetched_unit(&cache_key, &cache_path, 8192, 1, None, id2));
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.accounted_bytes, 8192);
+            assert_eq!(state.reserved_bytes, 0);
+            assert_eq!(state.global_used(), 8192);
+        }
+        drop(guard);
+        assert_eq!(cache.stats().accounted_bytes, 8192);
+        assert_eq!(cache.tenant_bytes(tenant), 8192);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_detach_leased_entry_does_not_unlink_replacement_inode() {
+        let tmp = TempDir::new("cold-detach");
+        let cache =
+            ExternalCache::with_budgets(&tmp.0, 4096, None, None, Arc::new(DummyFetcher)).unwrap();
+
+        let tenant: TenantId = 30;
+        let hash = "c".repeat(64);
+        let cache_key = (tenant, hash.clone());
+        let tenant_dir = tmp.0.join("ext").join(tenant.to_string());
+        fs::create_dir_all(&tenant_dir).unwrap();
+        let cache_path = tenant_dir.join(&hash);
+
+        // Pre-existing file I1 not yet in state.objects (keep an open fd like a lease holder
+        // does so the filesystem does not immediately recycle I1's inode number for I2).
+        fs::write(&cache_path, vec![1u8; 4096]).unwrap();
+        let _held_i1 = File::open(&cache_path).unwrap();
+        let id1 = file_dev_ino(&fs::symlink_metadata(&cache_path).unwrap());
+
+        // Thread 2 detaches I1 and creates fresh replacement I2.
+        cache.detach_leased_entry(&cache_key, &cache_path, 0, id1);
+        assert!(!cache_path.exists());
+        fs::write(&cache_path, vec![2u8; 4096]).unwrap();
+        let id2 = file_dev_ino(&fs::symlink_metadata(&cache_path).unwrap());
+        assert_ne!(id1, id2);
+
+        // Thread 1 (which had observed I1 before Thread 2 replaced it) runs cold detach with id1.
+        // It must NOT unlink Thread 2's fresh I2.
+        cache.detach_leased_entry(&cache_key, &cache_path, 0, id1);
+        assert!(
+            cache_path.exists(),
+            "replacement inode I2 must remain on disk"
+        );
+        assert_eq!(
+            file_dev_ino(&fs::symlink_metadata(&cache_path).unwrap()),
+            id2
+        );
+    }
 }

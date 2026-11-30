@@ -614,3 +614,396 @@ fn pager_config_wires_external_cache_budgets() {
         Some(8 * 1024)
     );
 }
+
+/// Fetcher that synchronizes two concurrent resolvers of the same key on different units so tests
+/// can deterministically order failure-first and commit-first interleavings.
+struct CoordinatedFetcher {
+    objects: Mutex<HashMap<(String, String), Vec<u8>>>,
+    barrier: Arc<std::sync::Barrier>,
+    release_unit1: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    fail_unit0: bool,
+    hold_unit0: bool,
+    release_unit0: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl ExternalFetcher for CoordinatedFetcher {
+    fn head_pinned(
+        &self,
+        grant: &BucketMountGrant,
+        key: &str,
+        _pin: &ExternalPin,
+    ) -> Result<Option<u64>, BlobError> {
+        let guard = self.objects.lock().unwrap();
+        let bytes = guard
+            .get(&(grant.bucket.clone(), key.to_owned()))
+            .ok_or_else(|| BlobError::ExternalNotFound {
+                bucket: grant.bucket.clone(),
+                key: key.to_owned(),
+            })?;
+        Ok(Some(bytes.len() as u64))
+    }
+
+    fn get_range_pinned(
+        &self,
+        grant: &BucketMountGrant,
+        key: &str,
+        pin: &ExternalPin,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, BlobError> {
+        if key == "shared.bin" {
+            self.barrier.wait();
+            if offset == 0 {
+                if self.fail_unit0 {
+                    return Err(BlobError::ExternalContentChanged {
+                        bucket: grant.bucket.clone(),
+                        key: key.to_owned(),
+                        expected_pin: pin.to_string(),
+                    });
+                }
+                if self.hold_unit0 {
+                    let (lock, cv) = &*self.release_unit0;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cv.wait(ready).unwrap();
+                    }
+                }
+            } else {
+                let (lock, cv) = &*self.release_unit1;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+            }
+        }
+        let guard = self.objects.lock().unwrap();
+        let bytes = guard
+            .get(&(grant.bucket.clone(), key.to_owned()))
+            .ok_or_else(|| BlobError::ExternalNotFound {
+                bucket: grant.bucket.clone(),
+                key: key.to_owned(),
+            })?;
+        let start = offset as usize;
+        let end = start.saturating_add(len).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+}
+
+#[test]
+fn concurrent_resolves_same_key_one_fails_one_commits_no_budget_overflow_or_double_count() {
+    // Sub-test 1: T1 fails while T2 is still fetching the same key; T2's reservation must remain
+    // active so a third key cannot steal the budget and overflow the cap.
+    {
+        let tmp = UniqueTempDir::new("concurrent-fail-first");
+        let mut objects = HashMap::new();
+        let mut shared_data = vec![0xAAu8; 4096];
+        shared_data.extend_from_slice(&[0xBBu8; 4096]);
+        objects.insert(("bkt".to_owned(), "shared.bin".to_owned()), shared_data);
+        objects.insert(
+            ("bkt".to_owned(), "other.bin".to_owned()),
+            vec![0xCCu8; 8192],
+        );
+
+        let release_unit1 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let fetcher = Arc::new(CoordinatedFetcher {
+            objects: Mutex::new(objects),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            release_unit1: Arc::clone(&release_unit1),
+            fail_unit0: true,
+            hold_unit0: false,
+            release_unit0: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
+        });
+
+        let cache = Arc::new(
+            ExternalCache::with_budgets(
+                tmp.path(),
+                4096,
+                Some(8192),
+                Some(8192),
+                Arc::clone(&fetcher) as Arc<dyn ExternalFetcher>,
+            )
+            .unwrap(),
+        );
+
+        let reg = make_reg(1, 77, 1, "bkt");
+        let pin = ExternalPin::Etag("e1".into());
+
+        let c1 = Arc::clone(&cache);
+        let r1 = reg.clone();
+        let p1 = pin.clone();
+        let t1 = std::thread::spawn(move || c1.resolve(&r1, 1, "shared.bin", &p1, 0, 4096));
+
+        let c2 = Arc::clone(&cache);
+        let r2 = reg.clone();
+        let p2 = pin.clone();
+        let t2 = std::thread::spawn(move || c2.resolve(&r2, 1, "shared.bin", &p2, 4096, 4096));
+
+        // T1 must fail first while T2 is still paused inside get_range_pinned.
+        let err1 = t1.join().unwrap().expect_err("T1 injected failure");
+        assert!(matches!(err1, PagerError::ExternalContentChanged(_)));
+
+        // T3 attempting to reserve 8192 bytes for another key must fail with QuotaExceeded
+        // because T2's reservation for shared.bin is still active.
+        let err3 = cache
+            .resolve(&reg, 1, "other.bin", &pin, 0, 8192)
+            .expect_err("T2 reservation must block T3 from overflowing cap");
+        assert!(
+            matches!(err3, PagerError::QuotaExceeded(_)),
+            "expected QuotaExceeded, got {err3:?}"
+        );
+
+        // Unblock T2 and verify exact accounting with no overflow.
+        {
+            let (lock, cv) = &*release_unit1;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let mut ok2 = t2.join().unwrap().expect("T2 must succeed");
+        let data2 = read_all(&mut ok2.file);
+        assert_eq!(&data2[4096..8192], &[0xBBu8; 4096]);
+        assert_eq!(cache.stats().accounted_bytes, 8192);
+        assert_eq!(cache.tenant_bytes(77), 8192);
+    }
+
+    // Sub-test 2: T2 commits while T1 is still in flight; total charge for shared.bin must stay
+    // 8192 (zero double-counting), allowing a second 8192-byte key to fit cleanly in a 16 KiB cap.
+    {
+        let tmp = UniqueTempDir::new("concurrent-commit-first");
+        let mut objects = HashMap::new();
+        let mut shared_data = vec![0xAAu8; 4096];
+        shared_data.extend_from_slice(&[0xBBu8; 4096]);
+        objects.insert(("bkt".to_owned(), "shared.bin".to_owned()), shared_data);
+        objects.insert(
+            ("bkt".to_owned(), "other.bin".to_owned()),
+            vec![0xCCu8; 8192],
+        );
+
+        let release_unit0 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let fetcher = Arc::new(CoordinatedFetcher {
+            objects: Mutex::new(objects),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            release_unit1: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
+            fail_unit0: false,
+            hold_unit0: true,
+            release_unit0: Arc::clone(&release_unit0),
+        });
+
+        let cache = Arc::new(
+            ExternalCache::with_budgets(
+                tmp.path(),
+                4096,
+                Some(16 * 1024),
+                Some(16 * 1024),
+                Arc::clone(&fetcher) as Arc<dyn ExternalFetcher>,
+            )
+            .unwrap(),
+        );
+
+        let reg = make_reg(2, 88, 1, "bkt");
+        let pin = ExternalPin::Etag("e1".into());
+
+        let c1 = Arc::clone(&cache);
+        let r1 = reg.clone();
+        let p1 = pin.clone();
+        let t1 = std::thread::spawn(move || c1.resolve(&r1, 1, "shared.bin", &p1, 0, 4096));
+
+        let c2 = Arc::clone(&cache);
+        let r2 = reg.clone();
+        let p2 = pin.clone();
+        let t2 = std::thread::spawn(move || c2.resolve(&r2, 1, "shared.bin", &p2, 4096, 4096));
+
+        // T2 commits shared.bin (8192 bytes) while T1 is still paused in get_range_pinned.
+        let held2 = t2.join().unwrap().expect("T2 commits first");
+        assert_eq!(cache.stats().accounted_bytes, 8192);
+
+        // With zero double-counting, other.bin (8192 bytes) must fit in the 16 KiB cap with no
+        // evictions and no QuotaExceeded even while held2 is locked and T1 is still active.
+        let held3 = cache
+            .resolve(&reg, 1, "other.bin", &pin, 0, 8192)
+            .expect("other.bin must fit without double-counting shared.bin");
+        assert_eq!(cache.stats().evictions, 0);
+
+        {
+            let (lock, cv) = &*release_unit0;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let mut ok1 = t1.join().unwrap().expect("T1 completes");
+        let data1 = read_all(&mut ok1.file);
+        assert_eq!(&data1[0..4096], &[0xAAu8; 4096]);
+        assert_eq!(&data1[4096..8192], &[0xBBu8; 4096]);
+
+        drop(held2);
+        drop(held3);
+        assert_eq!(cache.stats().accounted_bytes, 16 * 1024);
+        assert_eq!(cache.tenant_bytes(88), 16 * 1024);
+    }
+}
+
+#[test]
+fn fetch_unit_vs_lease_detachment_never_serves_sparse_zeroes() {
+    let tmp = UniqueTempDir::new("fetch-vs-lease");
+    let fetcher = Arc::new(MockExternalFetcher::new());
+    let mut payload = vec![0x11u8; 4096];
+    payload.extend_from_slice(&[0x22u8; 4096]);
+    fetcher.insert("bkt", "multi.bin", payload.clone());
+
+    let cache = Arc::new(
+        ExternalCache::with_budgets(
+            tmp.path(),
+            4096,
+            Some(8192),
+            Some(8192),
+            Arc::clone(&fetcher) as Arc<dyn ExternalFetcher>,
+        )
+        .unwrap(),
+    );
+
+    let reg = make_reg(1, 66, 1, "bkt");
+    let pin = ExternalPin::Etag("e1".into());
+
+    // Populate unit 0 so inode I1 exists with present_units = {0}.
+    let path = {
+        let r = cache.resolve(&reg, 1, "multi.bin", &pin, 0, 4096).unwrap();
+        r.cache_path
+    };
+
+    // On Linux with F_SETLEASE support, lease I1 and resolve [0..8192] (multi-unit) so unit 0
+    // hits I1, unit 1 hits WouldBlock mid-loop, detaches I1, creates I2, and re-resolves both
+    // units cleanly with exact accounting (never leaving accounted_bytes == 0 or sparse zeroes).
+    #[cfg(target_os = "linux")]
+    {
+        let old_ino = fs::metadata(&path).unwrap().ino();
+        let py_script = r#"
+import fcntl, os, sys
+path = sys.argv[1]
+fd = os.open(path, os.O_RDWR)
+try:
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+except OSError as e:
+    print(f"SKIP:{e.errno}", flush=True)
+    sys.exit(0)
+print("LEASED", flush=True)
+sys.stdin.readline()
+os.close(fd)
+"#;
+        if let Ok(child) = Command::new("python3")
+            .args(["-c", py_script])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let mut guard = ChildGuard::new(child);
+            let mut reader = BufReader::new(guard.child_mut().stdout.take().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+
+            if line.trim() == "LEASED" {
+                let mut resolved = cache.resolve(&reg, 1, "multi.bin", &pin, 0, 8192).unwrap();
+                let new_ino = resolved.file.metadata().unwrap().ino();
+                assert_ne!(new_ino, old_ino, "I1 must be detached and replaced by I2");
+                assert_eq!(
+                    read_all(&mut resolved.file),
+                    payload,
+                    "I2 must contain both units, never sparse zeroes"
+                );
+                assert_eq!(cache.stats().accounted_bytes, 8192);
+                assert_eq!(cache.tenant_bytes(66), 8192);
+
+                if let Some(mut stdin) = guard.child_mut().stdin.take() {
+                    let _ = writeln!(stdin, "done");
+                }
+            }
+        }
+    }
+
+    // Even when F_SETLEASE is unavailable, verify concurrent resolves across both units always
+    // return complete non-zero data and exact accounting.
+    let mut final_res = cache.resolve(&reg, 1, "multi.bin", &pin, 0, 8192).unwrap();
+    assert_eq!(read_all(&mut final_res.file), payload);
+    assert_eq!(cache.stats().accounted_bytes, 8192);
+    assert_eq!(cache.tenant_bytes(66), 8192);
+}
+
+/// Fetcher that reports an impossibly large object size (`i64::MAX`) so `File::set_len` fails
+/// with `EFBIG` / `EINVAL` after creating the brand-new cache file on disk.
+struct ImpossibleSizeFetcher;
+
+impl ExternalFetcher for ImpossibleSizeFetcher {
+    fn head_pinned(
+        &self,
+        _grant: &BucketMountGrant,
+        _key: &str,
+        _pin: &ExternalPin,
+    ) -> Result<Option<u64>, BlobError> {
+        Ok(Some(i64::MAX as u64))
+    }
+
+    fn get_range_pinned(
+        &self,
+        _grant: &BucketMountGrant,
+        _key: &str,
+        _pin: &ExternalPin,
+        _offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, BlobError> {
+        Ok(vec![0x5Au8; len])
+    }
+}
+
+#[test]
+fn set_len_failure_leaves_zero_orphan_files_on_disk() {
+    let tmp = UniqueTempDir::new("set-len-orphan");
+    let cache = ExternalCache::with_budgets(
+        tmp.path(),
+        4096,
+        None,
+        None,
+        Arc::new(ImpossibleSizeFetcher),
+    )
+    .unwrap();
+
+    let reg = make_reg(1, 123, 1, "bkt");
+    let pin = ExternalPin::Etag("e1".into());
+    let cache_path = cache.object_cache_path(123, "bkt", "huge-fail.bin", &pin);
+
+    // 1. Trigger set_len failure inside `fetch_unit` on a brand-new file.
+    let err = cache
+        .resolve(&reg, 1, "huge-fail.bin", &pin, 0, 4096)
+        .expect_err("set_len(i64::MAX) must fail");
+    assert!(
+        matches!(err, PagerError::Io(_)),
+        "expected Io error from set_len, got {err:?}"
+    );
+    assert!(
+        !cache_path.exists(),
+        "failed set_len must unlink newly created file and leave zero orphans"
+    );
+    assert_eq!(cache.stats().cached_objects, 0);
+    assert_eq!(cache.stats().accounted_bytes, 0);
+    assert_eq!(cache.tenant_bytes(123), 0);
+
+    // 2. Also trigger set_len failure on the empty-range (`len == 0 && offset == total_len`) path.
+    let err2 = cache
+        .resolve(&reg, 1, "huge-fail.bin", &pin, i64::MAX as u64, 0)
+        .expect_err("set_len(i64::MAX) on empty-range path must fail");
+    assert!(matches!(err2, PagerError::Io(_)));
+    assert!(
+        !cache_path.exists(),
+        "empty-range set_len failure must leave zero orphans"
+    );
+    assert_eq!(cache.stats().cached_objects, 0);
+    assert_eq!(cache.stats().accounted_bytes, 0);
+
+    let tenant_dir = tmp.path().join("ext").join("123");
+    let entries: Vec<_> = fs::read_dir(&tenant_dir)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        entries.is_empty(),
+        "expected zero orphan files in tenant cache dir, found {entries:?}"
+    );
+}
