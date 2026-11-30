@@ -4225,6 +4225,32 @@ impl StubProcess {
             }
         }
 
+        // Pre-spawn slot 0 eagerly before any guest code has ever run in this stub, so the
+        // first `run()` pays no thread creation (and needs no `/proc` verification because
+        // only sealed stub code has touched `spawn_ret`).
+        let slot0 = {
+            let mut mm = stub_arc
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stub_arc.spawn_slot_locked(&mut mm, 0, false)
+        };
+        match slot0 {
+            Ok(slot) => {
+                let mut table = stub_arc
+                    .slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                table.slots.push(slot);
+                table.free.push(0);
+            }
+            Err(e) => {
+                stub_arc.unregister_notif();
+                stub_arc.terminate_and_reap();
+                return Err(e);
+            }
+        }
+
         Ok(stub_arc)
     }
 
@@ -4907,7 +4933,7 @@ impl StubProcess {
             }
             table.slots.len() as u32
         };
-        let slot = self.spawn_slot_locked(&mut mm, index)?;
+        let slot = self.spawn_slot_locked(&mut mm, index, true)?;
         let mut table = self
             .slots
             .lock()
@@ -4919,7 +4945,18 @@ impl StubProcess {
 
     /// Make slot `index`'s altstack RW, ask the spawner thread to clone its vCPU thread,
     /// and wait until that thread parks in its command loop.
-    fn spawn_slot_locked(&self, mm: &mut MmInner, index: u32) -> Result<Arc<Slot>, PlatformError> {
+    ///
+    /// Once guest code may have run in this stub (`guest_may_have_run`), `spawn_ret` in RW
+    /// memory is untrusted so the kernel must confirm via `/proc/<tid>/status` that `tid` is
+    /// a live child vCPU of this stub. Before any guest code has run (eager slot 0 in
+    /// `StubProcess::spawn`), only sealed stub code has written `spawn_ret`, so `pidfd_open`
+    /// plus `STATE_STUB_READY` suffices.
+    fn spawn_slot_locked(
+        &self,
+        mm: &mut MmInner,
+        index: u32,
+        guest_may_have_run: bool,
+    ) -> Result<Arc<Slot>, PlatformError> {
         let stack_lo =
             self.stub_base + ALTSTACKS_OFFSET + (index as u64) * ALTSTACK_STRIDE + ALTSTACK_GUARD;
         self.rpc_mprotect_locked(mm, stack_lo, ALTSTACK_SIZE, PROT_RW as u64)?;
@@ -4951,7 +4988,7 @@ impl StubProcess {
         futex_wake_shared(request, 1);
         // From here on a vCPU thread may exist for this slot: any failure kills the stub, so
         // no unadopted thread is left on the slot's altstack and `VcpuShm`.
-        let slot = self.adopt_spawned(ack, sleeping, request, next, index);
+        let slot = self.adopt_spawned(ack, sleeping, request, next, index, guest_may_have_run);
         if slot.is_err() {
             let died = self.poll_stub_exited();
             self.terminate_and_reap();
@@ -4969,6 +5006,7 @@ impl StubProcess {
         request: &AtomicU32,
         next: u32,
         index: u32,
+        guest_may_have_run: bool,
     ) -> Result<Arc<Slot>, PlatformError> {
         let eio = PlatformError::Backend(Errno::EIO.raw());
         self.wait_for_ack(ack, sleeping, request, next)?;
@@ -4979,7 +5017,11 @@ impl StubProcess {
             .ok()
             .filter(|&t| t > 0)
             .ok_or(eio)?;
-        let pidfd = self.verify_vcpu_process(tid).ok_or(eio)?;
+        let pidfd = if guest_may_have_run {
+            self.verify_vcpu_process(tid).ok_or(eio)?
+        } else {
+            try_pidfd_open(tid).ok_or(eio)?
+        };
         let slot = Arc::new(Slot {
             index,
             tid,
@@ -5055,6 +5097,34 @@ impl StubProcess {
             .clone()
     }
 
+    /// Unmap everything below the stub window (`[0, stub_base)`) on Thread 0, then send
+    /// `SIGKILL` to every vCPU process and the stub without waiting for `wait4`.
+    ///
+    /// `munmap` returns only after every CPU running the stub's mm has flushed its TLB, so
+    /// no stub thread can touch any guest page afterwards. Returns `false` if either step
+    /// fails (caller falls back to synchronous [`Self::terminate_and_reap`]).
+    fn revoke_guest_memory_and_kill(&self) -> bool {
+        let revoked = {
+            let mut mm = self
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.rpc_mm_prepare_locked(&mm, CMD_MUNMAP, [0, self.stub_base, 0, 0, 0, 0]);
+            self.rpc_mm_submit_locked(&mut mm).is_ok()
+        };
+        if !revoked {
+            return false;
+        }
+        for slot in self.all_slots() {
+            let _ = slot.signal(SIGKILL);
+        }
+        if let Some(ref pidfd) = self.pidfd {
+            pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL).is_ok()
+        } else {
+            sys::kill(self.pid, SIGKILL).is_ok()
+        }
+    }
+
     /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
     /// the stub child under `reap_lock`. Idempotent. vCPU processes are children of the
     /// spawner thread; once the stub is gone they are reparented to the reaper with `SIGCHLD`.
@@ -5125,6 +5195,41 @@ impl Drop for StubProcess {
             let _ = sys::munmap(self.shm_ptr as usize, SHM_SIZE);
             let _ = sys::munmap(self.ro_ptr as usize, RO_SIZE);
         }
+    }
+}
+
+/// Destroyed stubs left for a later sweep beyond which `destroy_address_space` reaps itself.
+const MAX_DYING_STUBS: usize = 8;
+
+/// Stubs already killed by `destroy_address_space` (guest memory unmapped, `SIGKILL` sent)
+/// and not yet reaped. Swept without blocking on every space creation and destruction.
+#[derive(Default)]
+struct DyingStubs(Mutex<Vec<StubProcess>>);
+
+impl DyingStubs {
+    /// Add `killed` (if any), reap every stub that has exited, and return the ones the
+    /// caller must drop (reaping them) outside the lock: those exited, plus the oldest
+    /// if more than [`MAX_DYING_STUBS`] remain.
+    fn sweep(&self, killed: Option<StubProcess>) -> Vec<StubProcess> {
+        let mut dying = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dying.extend(killed);
+        let mut done: Vec<StubProcess> = dying.extract_if(.., |s| s.poll_stub_exited()).collect();
+        if dying.len() > MAX_DYING_STUBS {
+            done.push(dying.remove(0));
+        }
+        done
+    }
+
+    fn take_all(&self) -> Vec<StubProcess> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -5225,6 +5330,7 @@ pub struct SeccompTrapPlatform {
     registry: Arc<BackingRegistry>,
     config: SeccompTrapConfig,
     notif_watcher: NotifWatcher,
+    dying: DyingStubs,
     next_space_id: AtomicU64,
     next_vcpu_id: AtomicU32,
     spaces: RwLock<HashMap<SpaceId, Arc<StubProcess>>>,
@@ -5267,6 +5373,7 @@ impl SeccompTrapPlatform {
             registry,
             config,
             notif_watcher,
+            dying: DyingStubs::default(),
             next_space_id: AtomicU64::new(1),
             next_vcpu_id: AtomicU32::new(1),
             spaces: RwLock::new(HashMap::new()),
@@ -5376,6 +5483,7 @@ impl Drop for SeccompTrapPlatform {
             stub.unregister_notif();
             stub.terminate_and_reap();
         }
+        drop(self.dying.take_all());
         self.notif_watcher.shutdown_and_join();
     }
 }
@@ -5398,8 +5506,9 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
-        let stub = StubProcess::spawn(self.config, self.notif_watcher.shared())?;
+        drop(self.dying.sweep(None));
         let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        let stub = StubProcess::spawn(self.config, self.notif_watcher.shared())?;
         let mut spaces = self
             .spaces
             .write()
@@ -5456,7 +5565,6 @@ impl Platform for SeccompTrapPlatform {
         // Unregister `notif_token` BEFORE killing the stub process so orderly teardown
         // doesn't generate spurious `EPOLLHUP` wakeups on `NotifWatcher`.
         stub.unregister_notif();
-        stub.terminate_and_reap();
 
         let bound: Vec<VcpuId> = stub
             .slots
@@ -5478,6 +5586,17 @@ impl Platform for SeccompTrapPlatform {
             if binding.last.as_ref().is_some_and(|(s, _)| *s == space) {
                 binding.last = None;
             }
+        }
+
+        // Fast path: if no concurrent `run()` still holds `stub`, synchronously unmap all
+        // guest memory (flushing TLBs across all CPUs), send `SIGKILL`, and leave `wait4`
+        // reaping to a later sweep. Otherwise fall back to synchronous reap.
+        match Arc::try_unwrap(stub) {
+            Ok(stub) if stub.revoke_guest_memory_and_kill() => {
+                drop(self.dying.sweep(Some(stub)));
+            }
+            Ok(stub) => drop(stub),
+            Err(stub) => stub.terminate_and_reap(),
         }
         Ok(())
     }

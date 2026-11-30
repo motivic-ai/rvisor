@@ -45,9 +45,43 @@ pub fn crc32c(data: &[u8]) -> u32 {
     crc32c_update(0, data)
 }
 
-/// Update an existing CRC32C checksum with `data` using pure-Rust slice-by-16 lookup tables.
+#[cfg(not(feature = "crc-bench"))]
+pub use crc32c_slice16 as crc32c_update;
+
+#[cfg(feature = "crc-bench")]
+static CRC32C_CRATE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| match std::env::var("RVISOR_DATA_CRC32C").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("slice-by-16") => false,
+        Ok("crc32c-crate") => true,
+        other => panic!("RVISOR_DATA_CRC32C must be slice-by-16 or crc32c-crate, got {other:?}"),
+    });
+
+/// The implementation `crc32c_update` uses with the `crc-bench` feature, read once from
+/// `RVISOR_DATA_CRC32C` on first use: `slice-by-16` (the default) or `crc32c-crate`.
+#[cfg(feature = "crc-bench")]
+pub fn crc32c_impl() -> &'static str {
+    if *CRC32C_CRATE {
+        "crc32c-crate"
+    } else {
+        "slice-by-16"
+    }
+}
+
+/// Update an existing CRC32C checksum with `data` through the implementation [`crc32c_impl`]
+/// names.
+#[cfg(feature = "crc-bench")]
 #[inline]
 pub fn crc32c_update(initial: u32, data: &[u8]) -> u32 {
+    if *CRC32C_CRATE {
+        crc32c::crc32c_append(initial, data)
+    } else {
+        crc32c_slice16(initial, data)
+    }
+}
+
+/// Update an existing CRC32C checksum with `data` using pure-Rust slice-by-16 lookup tables.
+#[inline]
+pub fn crc32c_slice16(initial: u32, data: &[u8]) -> u32 {
     let mut crc = !initial;
     let (chunks16, tail) = data.as_chunks::<16>();
     for &c in chunks16 {
@@ -351,5 +385,48 @@ mod tests {
         }
         assert_eq!(inc, crc32c(&buf));
         assert_eq!(inc, crc32c_reference(0, &buf));
+    }
+
+    fn rfc3720_known_answers() -> Vec<(Vec<u8>, u32)> {
+        vec![
+            (Vec::new(), 0),
+            (b"123456789".to_vec(), 0xE306_9283),
+            (vec![0; 32], 0x8A91_36AA),
+            (vec![0xFF; 32], 0x62A8_AB43),
+            ((0..32).collect(), 0x46DD_794E),
+            ((0..32).rev().collect(), 0x113F_DB5C),
+        ]
+    }
+
+    #[test]
+    fn crc32c_slice16_passes_rfc3720_known_answers() {
+        for (data, want) in rfc3720_known_answers() {
+            assert_eq!(crc32c_slice16(0, &data), want, "{data:?}");
+        }
+    }
+
+    #[cfg(feature = "crc-bench")]
+    #[test]
+    fn crc32c_crate_passes_known_answers_and_matches_slice16_on_random_inputs() {
+        for (data, want) in rfc3720_known_answers() {
+            assert_eq!(crc32c::crc32c_append(0, &data), want, "{data:?}");
+        }
+        let mut state = 0x0DDB_1A5E_5BAD_5EEDu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let len = (next() % 9000) as usize;
+            let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let initial = next() as u32;
+            assert_eq!(
+                crc32c::crc32c_append(initial, &data),
+                crc32c_slice16(initial, &data),
+                "len {len}"
+            );
+        }
     }
 }
