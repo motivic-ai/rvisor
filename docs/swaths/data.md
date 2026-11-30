@@ -108,7 +108,7 @@ Memory and buffered-WAL rows (WSL2 development host, at `222bcdf`) are in the sa
 ### 5. Regional Replication and Reads (Raft)
 Source: `crates/rvisor-infra-data/BENCHMARKS.md`, sections "Regional Replication", "Raft Leader Reads" (WSL2 host, loaded; loopback).
 - Raft against the removed hand-rolled quorum path, same run at `7aab07c`, 16 clients: durable `CounterAdd` 1,485–2,425 against 149–256 ops/s; `RingAppend` 360–2,120 against 61–244 ops/s. At 1 client the spreads overlap.
-- A linearizable read in Raft mode costs one ReadIndex round: 24,650–25,839 ops/s at 16 clients against 196k–580k for a leader-local read, which is unsound for a deposed leader and is kept only behind `FLAG_STALE_OK`. Sharing one round among concurrent reads measured slower (11,006–16,590 ops/s) and was removed. A sound leader lease in the Raft library is asked for in issue #301.
+- A linearizable read in Raft mode currently pays one ReadIndex round on `main`: 24,650–25,839 ops/s at 16 clients against 196k–580k for a leader-local read, which is unsound for a deposed leader and is kept only behind `FLAG_STALE_OK`. Sharing one round among concurrent reads measured slower (11,006–16,590 ops/s) and was removed. Control PR #434 (merged) added a sound leader lease in `rvisor-infra-log`; our adoption is ready in PR #658 (4.5×–27.8× over ReadIndex in same-run WSL2 measurements).
 - Not measured yet: three real machines (PR #367 holds the harness and the request).
 
 ### 6. Wire Protocol (`RVDT` v1 served; `RVRP` v2 measured, not adopted)
