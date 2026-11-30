@@ -1630,6 +1630,14 @@ fn parse_template_body(
             &format!("invalid manifest blob key: {err}"),
         )
     })?;
+    validate_blob_id(&manifest).map_err(map_registry_error)?;
+    if manifest.tag.class() != BlobClass::Index {
+        return Err(HttpResponse::json_error(
+            400,
+            "Bad Request",
+            "field 'manifest' must be an index blob key",
+        ));
+    }
 
     let schema_epoch = if require_schema_epoch {
         parse_required_u32_field(obj, "schema_epoch")?
@@ -1665,6 +1673,13 @@ fn parse_template_body(
 
     let min_build = match obj.get("min_build") {
         None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Str(s)) if s.is_empty() => {
+            return Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "field 'min_build' must not be empty",
+            ));
+        }
         Some(JsonVal::Str(s)) => Some(s.clone()),
         Some(_) => {
             return Err(HttpResponse::json_error(

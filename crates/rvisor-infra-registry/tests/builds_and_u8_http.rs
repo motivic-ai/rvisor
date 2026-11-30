@@ -745,3 +745,165 @@ fn builds_and_u8_http_input_hardening() {
         405
     );
 }
+
+#[test]
+fn template_empty_min_build_and_zero_manifest_rejected_without_mutation() {
+    let dir = TempDir::new("empty-min-build");
+    let blob_dir = dir.path().join("blobs");
+    let clock = Arc::new(ManualClock::new(now_unix_ms()));
+    let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
+    let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let live_roots = Arc::new(InMemoryLiveRootSource::default());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::default());
+    let gc = Arc::new(
+        GarbageCollector::new(
+            test_gc_config(),
+            Arc::clone(&registry),
+            Arc::clone(&store) as Arc<dyn BlobStore>,
+            live_roots,
+            volume_roots,
+            clock,
+        )
+        .expect("create GC"),
+    );
+    let handler = RegistryHttpHandler::new(Arc::clone(&registry), gc);
+
+    let (m1, _) = put_manifest(&store, b"epoch-1", b"m1");
+    let (m2, _) = put_manifest(&store, b"epoch-2", b"m2");
+    let k1 = format_key(&m1).expect("k1");
+    let k2 = format_key(&m2).expect("k2");
+    let zero_index_key = format!("i/{}", "0".repeat(64));
+
+    let send = |method: &str, path: &str, body: &str| {
+        handler.handle(&HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: None,
+            body: body.as_bytes().to_vec(),
+        })
+    };
+
+    // POST /v1/templates/<name> with empty min_build -> 400 and template NOT created.
+    let resp = send(
+        "POST",
+        "/v1/templates/fresh",
+        &format!(r#"{{"manifest":"{k1}","schema_epoch":1,"shape_class":1,"min_build":""}}"#),
+    );
+    assert_eq!(resp.status, 400);
+    assert!(registry.get_template("fresh").is_none());
+
+    // POST /v1/templates/<name> with zero-digest index key -> 400 and template NOT created.
+    let resp = send(
+        "POST",
+        "/v1/templates/fresh-zero",
+        &format!(
+            r#"{{"manifest":"{zero_index_key}","schema_epoch":1,"shape_class":1,"min_build":"1.0.0"}}"#
+        ),
+    );
+    assert_eq!(resp.status, 400);
+    assert!(registry.get_template("fresh-zero").is_none());
+
+    // Seed a valid template.
+    let resp = send(
+        "POST",
+        "/v1/templates/existing",
+        &format!(r#"{{"manifest":"{k1}","schema_epoch":1,"shape_class":1,"min_build":"1.0.0"}}"#),
+    );
+    assert_eq!(resp.status, 200);
+    let before = registry.get_template("existing").expect("seeded template");
+
+    // POST /v1/templates/<name>/upgrade with empty min_build -> 400 and template NOT mutated.
+    let resp = send(
+        "POST",
+        "/v1/templates/existing/upgrade",
+        &format!(r#"{{"manifest":"{k2}","schema_epoch":2,"shape_class":1,"min_build":""}}"#),
+    );
+    assert_eq!(resp.status, 400);
+    assert_eq!(registry.get_template("existing"), Some(before.clone()));
+    assert!(registry.get_manifest_metadata(&m2).is_none());
+
+    // POST /v1/templates/<name>/pin with empty min_build -> 400 and template NOT mutated.
+    let resp = send(
+        "POST",
+        "/v1/templates/existing/pin",
+        &format!(r#"{{"manifest":"{k2}","schema_epoch":0,"shape_class":1,"min_build":""}}"#),
+    );
+    assert_eq!(resp.status, 400);
+    assert_eq!(registry.get_template("existing"), Some(before));
+    assert!(registry.get_manifest_metadata(&m2).is_none());
+}
+
+#[test]
+fn template_data_blob_manifest_rejected_without_mutation() {
+    let dir = TempDir::new("data-blob-manifest");
+    let blob_dir = dir.path().join("blobs");
+    let clock = Arc::new(ManualClock::new(now_unix_ms()));
+    let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
+    let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let live_roots = Arc::new(InMemoryLiveRootSource::default());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::default());
+    let gc = Arc::new(
+        GarbageCollector::new(
+            test_gc_config(),
+            Arc::clone(&registry),
+            Arc::clone(&store) as Arc<dyn BlobStore>,
+            live_roots,
+            volume_roots,
+            clock,
+        )
+        .expect("create GC"),
+    );
+    let handler = RegistryHttpHandler::new(Arc::clone(&registry), gc);
+
+    let (m1, d1) = put_manifest(&store, b"epoch-1", b"m1");
+    let k1 = format_key(&m1).expect("k1");
+    let data_key = format_key(&d1).expect("data_key");
+    assert!(data_key.starts_with("d/"));
+
+    let send = |method: &str, path: &str, body: &str| {
+        handler.handle(&HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: None,
+            body: body.as_bytes().to_vec(),
+        })
+    };
+
+    // POST /v1/templates/<name> with data blob key -> 400 and template NOT created.
+    let resp = send(
+        "POST",
+        "/v1/templates/fresh-data",
+        &format!(r#"{{"manifest":"{data_key}","schema_epoch":1}}"#),
+    );
+    assert_eq!(resp.status, 400);
+    assert!(registry.get_template("fresh-data").is_none());
+
+    // Seed a valid template.
+    let resp = send(
+        "POST",
+        "/v1/templates/existing-data",
+        &format!(r#"{{"manifest":"{k1}","schema_epoch":1}}"#),
+    );
+    assert_eq!(resp.status, 200);
+    let before = registry
+        .get_template("existing-data")
+        .expect("seeded template");
+
+    // POST /v1/templates/<name>/upgrade with data blob key -> 400 and template NOT mutated.
+    let resp = send(
+        "POST",
+        "/v1/templates/existing-data/upgrade",
+        &format!(r#"{{"manifest":"{data_key}","schema_epoch":2}}"#),
+    );
+    assert_eq!(resp.status, 400);
+    assert_eq!(registry.get_template("existing-data"), Some(before.clone()));
+
+    // POST /v1/templates/<name>/pin with data blob key -> 400 and template NOT mutated.
+    let resp = send(
+        "POST",
+        "/v1/templates/existing-data/pin",
+        &format!(r#"{{"manifest":"{data_key}","schema_epoch":0}}"#),
+    );
+    assert_eq!(resp.status, 400);
+    assert_eq!(registry.get_template("existing-data"), Some(before));
+}
