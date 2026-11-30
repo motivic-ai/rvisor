@@ -8,6 +8,7 @@
 //! 1. `GET /v1/internal/ingress/service-auth?service_id=<S>`
 //! 2. `GET /v1/ingress/lookup?host=<H>`
 //! 3. `POST /v1/internal/ingress/sign`
+//! 4. `POST /v1/internal/ingress/wakeup`
 //!
 //! Any other service, tenant, hostname, certificate, or API route answers `403 Forbidden`.
 //! Only a salted SHA-256 hash of each token is kept; plaintext is returned once on issuance.

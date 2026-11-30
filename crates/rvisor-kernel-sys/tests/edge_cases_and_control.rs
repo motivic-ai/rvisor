@@ -2232,3 +2232,131 @@ fn audit_fp_lazy_sync_signal_delivery_stw_park_and_faulting_sigreturn() {
     );
     env.teardown();
 }
+
+#[test]
+fn run_loop_imprecise_accerr_retries_stale_fault_and_delivers_genuine_sigsegv() {
+    // 1. Stale imprecise `Access::UNKNOWN` fault on a page already mapped RW
+    //    (e.g. concurrent vCPU mapped it first): retries once without spurious
+    //    SIGSEGV and lets the task proceed to `exit_group(0)`.
+    {
+        let mut env = TestKernelEnv::new_stub();
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_features: Default::default(),
+            })
+            .unwrap();
+        let page_va = env
+            .mm
+            .mmap_anonymous_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                PAGE_U64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        // Simulate another vCPU already having resolved the demand-zero page.
+        env.mm
+            .handle_fault(env.as_handle, page_va, Access::UNKNOWN)
+            .unwrap();
+
+        env.platform.push_step(vcpu, move |_, regs| {
+            regs.pt.pc = 0x40_1000;
+            Exit::Fault {
+                addr: page_va + 16,
+                access: Access::UNKNOWN,
+            }
+        });
+        env.platform.push_step(vcpu, |_, regs| {
+            regs.pt.pc = 0x40_1004;
+            regs.pt.x[0] = 0;
+            regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            Exit::Syscall
+        });
+
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            vcpu,
+            pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+        )
+        .expect("run_task_loop");
+        env.owner = Some(out.owner);
+        assert_eq!(out.exit, TaskExit::GroupExited(0));
+        assert_eq!(out.stats.faults, 1);
+        env.teardown();
+    }
+
+    // 2. Genuine permission violation on an imprecise platform (two consecutive
+    //    `Access::UNKNOWN` `SEGV_ACCERR` faults at the same `(pc, page_va)`):
+    //    delivers fatal SIGSEGV on the second fault instead of looping forever.
+    {
+        let mut env = TestKernelEnv::new_stub();
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_features: Default::default(),
+            })
+            .unwrap();
+        let page_va = env
+            .mm
+            .mmap_anonymous_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                PAGE_U64,
+                PROT_READ,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        env.mm
+            .handle_fault(env.as_handle, page_va, Access::UNKNOWN)
+            .unwrap();
+
+        for _ in 0..2 {
+            env.platform.push_step(vcpu, move |_, regs| {
+                regs.pt.pc = 0x40_2000;
+                Exit::Fault {
+                    addr: page_va + 8,
+                    access: Access::UNKNOWN,
+                }
+            });
+        }
+
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            vcpu,
+            pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+        )
+        .expect("run_task_loop");
+        env.owner = Some(out.owner);
+        assert_eq!(
+            out.exit,
+            TaskExit::Signaled {
+                signo: SIGSEGV,
+                core_dump: true
+            }
+        );
+        assert_eq!(out.stats.faults, 2);
+        env.teardown();
+    }
+}
