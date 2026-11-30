@@ -269,6 +269,39 @@ impl MemFileStore {
         }
         Ok(())
     }
+
+    /// Whether this store is wired to an F3 [`FileContentHost`].
+    pub(crate) fn has_content_host(&self) -> bool {
+        self.content.is_some()
+    }
+
+    /// Snapshot the full logical byte contents of `backend_id` along with whether it is
+    /// currently backed by an F3 `FileContent` (paged). Must be called with zero VFS locks held.
+    pub(crate) fn snapshot_file_bytes(&self, backend_id: u64) -> Result<(Vec<u8>, bool), Errno> {
+        let cell = self.cell(backend_id)?;
+        let paged_fc = {
+            let file = cell.read().unwrap();
+            match &*file {
+                MemFile::Inline(data) => return Ok((data.clone(), false)),
+                MemFile::Paged(fc) => *fc,
+            }
+        };
+        let host = self.host();
+        let size = host.file_size(paged_fc).map_err(io_err)?;
+        let len = usize::try_from(size).map_err(|_| Errno::EFBIG)?;
+        let mut out = vec![0u8; len];
+        let mut off = 0usize;
+        while off < len {
+            let n = host
+                .read_file(paged_fc, off as u64, &mut out[off..])
+                .map_err(io_err)?;
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        Ok((out, true))
+    }
 }
 
 impl Default for MemFileStore {

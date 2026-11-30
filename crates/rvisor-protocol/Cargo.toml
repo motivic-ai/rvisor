@@ -10,6 +10,8 @@ readme.workspace = true
 [dependencies]
 sha2 = { workspace = true }
 
+[dev-dependencies]
+ring = { workspace = true }
 
 [lints]
 workspace = true

@@ -404,10 +404,6 @@ struct epoll_event_k {
     uint64_t data;
 } EPOLL_PACKED;
 
-static uint64_t tcp_samples[TCP_MAX_ITERS];
-static uint8_t tcp_tx[TCP_CHUNK];
-static uint8_t tcp_rx[TCP_CHUNK];
-
 static int tcp_fail(const char *stage, int64_t ret) {
     char out[96];
     char *p = append_str(out, "tcp_error=");
@@ -456,58 +452,69 @@ static int64_t tcp_read_full(int64_t epfd, int64_t fd, uint8_t *buf, uint64_t le
    pattern as the network swath's `guest_tcp_3col` loopback guest. */
 static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
     if (iters == 0 || iters > TCP_MAX_ITERS) return 3;
-    int64_t lfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (lfd < 0) return tcp_fail("socket", lfd);
+    uint64_t samples_bytes = TCP_MAX_ITERS * sizeof(uint64_t);
+    uint64_t arena_len = samples_bytes + TCP_CHUNK + TCP_CHUNK;
+    int64_t arena = raw_syscall6(
+        SYS_MMAP, 0, (int64_t)arena_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+    );
+    if ((uint64_t)arena >= (uint64_t)-4095LL) return tcp_fail("mmap", arena);
+    uint64_t *tcp_samples = (uint64_t *)(uintptr_t)arena;
+    uint8_t *tcp_tx = (uint8_t *)(uintptr_t)arena + samples_bytes;
+    uint8_t *tcp_rx = tcp_tx + TCP_CHUNK;
+
+    int rc = 0;
+    int64_t lfd = -1, cfd = -1, epfd = -1, sfd = -1;
+    lfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (lfd < 0) { rc = tcp_fail("socket", lfd); goto out; }
     struct sockaddr_in_k addr;
     memset(&addr, 0, sizeof(addr));
     addr.family = AF_INET;
     addr.addr[0] = 127;
     addr.addr[3] = 1;
     int64_t r = raw_syscall3(SYS_BIND, lfd, (int64_t)&addr, sizeof(addr));
-    if (r < 0) return tcp_fail("bind", r);
+    if (r < 0) { rc = tcp_fail("bind", r); goto out; }
     unsigned int alen = sizeof(addr);
     r = raw_syscall3(SYS_GETSOCKNAME, lfd, (int64_t)&addr, (int64_t)&alen);
-    if (r < 0) return tcp_fail("getsockname", r);
+    if (r < 0) { rc = tcp_fail("getsockname", r); goto out; }
     r = raw_syscall2(SYS_LISTEN, lfd, 16);
-    if (r < 0) return tcp_fail("listen", r);
-    int64_t cfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (cfd < 0) return tcp_fail("socket", cfd);
+    if (r < 0) { rc = tcp_fail("listen", r); goto out; }
+    cfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (cfd < 0) { rc = tcp_fail("socket", cfd); goto out; }
     r = tcp_nodelay(cfd);
-    if (r < 0) return tcp_fail("setsockopt", r);
+    if (r < 0) { rc = tcp_fail("setsockopt", r); goto out; }
     r = raw_syscall3(SYS_CONNECT, cfd, (int64_t)&addr, sizeof(addr));
-    if (r < 0 && r != -EINPROGRESS) return tcp_fail("connect", r);
+    if (r < 0 && r != -EINPROGRESS) { rc = tcp_fail("connect", r); goto out; }
     int connected = r == 0;
-    int64_t epfd = raw_syscall1(SYS_EPOLL_CREATE1, 0);
-    if (epfd < 0) return tcp_fail("epoll_create1", epfd);
+    epfd = raw_syscall1(SYS_EPOLL_CREATE1, 0);
+    if (epfd < 0) { rc = tcp_fail("epoll_create1", epfd); goto out; }
     r = tcp_ctl(epfd, EPOLL_CTL_ADD, lfd, EPOLLIN, 1);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, cfd, connected ? EPOLLIN : EPOLLOUT, 2);
-    if (r < 0) return tcp_fail("epoll_ctl", r);
+    if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
 
     struct epoll_event_k ev[4];
-    int64_t sfd = -1;
     while (sfd < 0 || !connected) {
         if (sfd < 0) {
             sfd = raw_syscall4(SYS_ACCEPT4, lfd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (sfd < 0 && sfd != -EAGAIN) return tcp_fail("accept4", sfd);
+            if (sfd < 0 && sfd != -EAGAIN) { rc = tcp_fail("accept4", sfd); goto out; }
             if (sfd >= 0 && connected) break;
         }
         int64_t n = tcp_wait(epfd, ev);
-        if (n < 0) return tcp_fail("epoll_pwait", n);
+        if (n < 0) { rc = tcp_fail("epoll_pwait", n); goto out; }
         for (int64_t i = 0; i < n; i++) {
             if (ev[i].data != 2 || connected) continue;
             int err = -1;
             unsigned int elen = 4;
             r = raw_syscall6(SYS_GETSOCKOPT, cfd, SOL_SOCKET, SO_ERROR, (int64_t)&err, (int64_t)&elen, 0);
-            if (r < 0 || err != 0) return tcp_fail("connect", r < 0 ? r : -err);
+            if (r < 0 || err != 0) { rc = tcp_fail("connect", r < 0 ? r : -err); goto out; }
             r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLIN, 2);
-            if (r < 0) return tcp_fail("epoll_ctl", r);
+            if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
             connected = 1;
         }
     }
     r = tcp_nodelay(sfd);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_DEL, lfd, 0, 0);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, sfd, EPOLLIN, 3);
-    if (r < 0) return tcp_fail("epoll_ctl", r);
+    if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
 
     uint8_t ping[64], srv[64], cli[64];
     memset(ping, 0xA5, sizeof(ping));
@@ -515,15 +522,15 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
         ping[0] = (uint8_t)i;
         uint64_t t0 = mono_ns();
         r = raw_syscall3(SYS_WRITE, cfd, (int64_t)ping, 64);
-        if (r != 64) return tcp_fail("write", r < 0 ? r : -5);
+        if (r != 64) { rc = tcp_fail("write", r < 0 ? r : -5); goto out; }
         r = tcp_read_full(epfd, sfd, srv, 64);
-        if (r < 0) return tcp_fail("read", r);
+        if (r < 0) { rc = tcp_fail("read", r); goto out; }
         r = raw_syscall3(SYS_WRITE, sfd, (int64_t)srv, 64);
-        if (r != 64) return tcp_fail("write", r < 0 ? r : -5);
+        if (r != 64) { rc = tcp_fail("write", r < 0 ? r : -5); goto out; }
         r = tcp_read_full(epfd, cfd, cli, 64);
-        if (r < 0) return tcp_fail("read", r);
+        if (r < 0) { rc = tcp_fail("read", r); goto out; }
         uint64_t dt = mono_ns() - t0;
-        if (cli[0] != ping[0] || cli[63] != 0xA5) return tcp_fail("echo", -5);
+        if (cli[0] != ping[0] || cli[63] != 0xA5) { rc = tcp_fail("echo", -5); goto out; }
         if (i >= warmup) tcp_samples[i - warmup] = dt;
     }
     for (uint64_t i = 1; i < iters; i++) {
@@ -538,19 +545,19 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
 
     for (uint64_t i = 0; i < TCP_CHUNK; i++) tcp_tx[i] = (uint8_t)(i * 131U + 17U);
     r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLOUT, 2);
-    if (r < 0) return tcp_fail("epoll_ctl", r);
+    if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
     uint64_t sent = 0, recvd = 0;
     uint64_t t0 = mono_ns();
     while (recvd < bulk_bytes) {
         int64_t n = tcp_wait(epfd, ev);
-        if (n < 0) return tcp_fail("epoll_pwait", n);
+        if (n < 0) { rc = tcp_fail("epoll_pwait", n); goto out; }
         for (int64_t i = 0; i < n; i++) {
             if (ev[i].data == 3) {
                 while (recvd < bulk_bytes) {
                     r = raw_syscall3(SYS_READ, sfd, (int64_t)tcp_rx, TCP_CHUNK);
                     if (r == -EAGAIN) break;
                     if (r == -EINTR) continue;
-                    if (r <= 0) return tcp_fail("read", r == 0 ? -5 : r);
+                    if (r <= 0) { rc = tcp_fail("read", r == 0 ? -5 : r); goto out; }
                     recvd += (uint64_t)r;
                 }
             } else if (ev[i].data == 2 && sent < bulk_bytes) {
@@ -561,7 +568,7 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
                     r = raw_syscall3(SYS_WRITE, cfd, (int64_t)(tcp_tx + off), (int64_t)want);
                     if (r == -EAGAIN) break;
                     if (r == -EINTR) continue;
-                    if (r <= 0) return tcp_fail("write", r == 0 ? -5 : r);
+                    if (r <= 0) { rc = tcp_fail("write", r == 0 ? -5 : r); goto out; }
                     sent += (uint64_t)r;
                 }
                 if (sent >= bulk_bytes) tcp_ctl(epfd, EPOLL_CTL_DEL, cfd, 0, 0);
@@ -569,10 +576,6 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
         }
     }
     uint64_t bulk_ns = mono_ns() - t0;
-    raw_syscall1(SYS_CLOSE, sfd);
-    raw_syscall1(SYS_CLOSE, cfd);
-    raw_syscall1(SYS_CLOSE, lfd);
-    raw_syscall1(SYS_CLOSE, epfd);
 
     char out[192];
     char *p = append_str(out, "tcp_rtt_p50_ns=");
@@ -587,7 +590,14 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
     p = append_u64(p, bulk_ns);
     *p++ = '\n';
     write_stdout(out, (uint64_t)(p - out));
-    return 0;
+
+out:
+    if (sfd >= 0) raw_syscall1(SYS_CLOSE, sfd);
+    if (cfd >= 0) raw_syscall1(SYS_CLOSE, cfd);
+    if (lfd >= 0) raw_syscall1(SYS_CLOSE, lfd);
+    if (epfd >= 0) raw_syscall1(SYS_CLOSE, epfd);
+    raw_syscall2(SYS_MUNMAP, arena, (int64_t)arena_len);
+    return rc;
 }
 
 static int run_main(int argc, char **argv) {
@@ -715,6 +725,19 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (str_eq(argv[1], "sleep")) {
+        uint64_t ms = (argc >= 3) ? parse_u64(argv[2], 60000ULL) : 60000ULL;
+        uint64_t slices = (ms + 49ULL) / 50ULL;
+        struct timespec_k req;
+        req.tv_sec = 0;
+        req.tv_nsec = 50000000L;
+        for (uint64_t i = 0; i < slices; i++) {
+            int64_t sr = raw_syscall2(SYS_NANOSLEEP, (int64_t)&req, 0);
+            if (sr < 0) break;
+        }
+        return 0;
+    }
+
     if (str_eq(argv[1], "snapshot")) {
         uint64_t pages = (argc >= 3) ? parse_u64(argv[2], 1024ULL) : 1024ULL;
         if (pages > (1ULL << 40)) return 3;
@@ -727,6 +750,7 @@ static int run_main(int argc, char **argv) {
         for (uint64_t i = 0; i < pages; i++) {
             buf[i * 4096ULL] = (uint8_t)(((i ^ 0x5AU) & 0xffU) | 1U);
         }
+        uint64_t naps = (argc >= 4) ? parse_u64(argv[3], 200ULL) : 200ULL;
         p = append_str(p, "ready pages=");
         p = append_u64(p, pages);
         *p++ = '\n';
@@ -734,7 +758,7 @@ static int run_main(int argc, char **argv) {
         struct timespec_k req;
         req.tv_sec = 0;
         req.tv_nsec = 50000000L;
-        for (int i = 0; i < 200; i++) {
+        for (uint64_t i = 0; i < naps; i++) {
             int64_t sr = raw_syscall2(SYS_NANOSLEEP, (int64_t)&req, 0);
             if (sr < 0) break;
         }
@@ -890,10 +914,11 @@ int main(int argc, char **argv) {
         for (long i = 0; i < pages; i++) {
             vbuf[(size_t)i * 4096ULL] = (char)(((i ^ 0x5A) & 0xff) | 1);
         }
+        long naps = (argc >= 4) ? strtol(argv[3], NULL, 10) : 200;
         printf("ready pages=%ld\n", pages);
         fflush(stdout);
         struct timespec req = {0, 50000000L};
-        for (int i = 0; i < 200; i++) {
+        for (long i = 0; i < naps; i++) {
             if (nanosleep(&req, NULL) < 0) break;
         }
         munmap(buf, len);
@@ -2090,17 +2115,69 @@ fn measure_runsc_snapshot_restore(
         let reason = "requires static C probe (`snapshot` mode)";
         return (MetricCell::empty(reason), MetricCell::empty(reason));
     };
-
     let pages = cfg.pagefault_pages;
-    let pages_s = pages.to_string();
-    let oci_config = format!(
+    let samples = match runsc_checkpoint_restore_samples(
+        runsc_path,
+        platform,
+        bin_path,
+        pages,
+        200,
+        SNAPSHOT_BENCH_TRIALS,
+        tmp_dir,
+    ) {
+        Ok(s) => s,
+        Err(msg) => return (MetricCell::empty(msg.clone()), MetricCell::empty(msg)),
+    };
+    let mut snap_samples: Vec<f64> = samples.iter().map(|s| s.checkpoint_ms).collect();
+    let mut rest_samples: Vec<f64> = samples.iter().map(|s| s.restore_ms).collect();
+    let last_ckpt_bytes = samples.last().map_or(0, |s| s.checkpoint_bytes);
+
+    snap_samples.sort_by(|a, b| a.total_cmp(b));
+    rest_samples.sort_by(|a, b| a.total_cmp(b));
+    let snap_p50 = percentile(&snap_samples, 50.0);
+    let snap_min = snap_samples.first().copied().unwrap_or(0.0);
+    let snap_max = snap_samples.last().copied().unwrap_or(0.0);
+    let rest_p50 = percentile(&rest_samples, 50.0);
+    let rest_min = rest_samples.first().copied().unwrap_or(0.0);
+    let rest_max = rest_samples.last().copied().unwrap_or(0.0);
+    let ckpt_kib = last_ckpt_bytes / 1024;
+
+    (
+        MetricCell::measured(
+            snap_p50,
+            "ms",
+            Some(format!(
+                "min={snap_min:.2}, max={snap_max:.2}, pages={pages}, ckpt={ckpt_kib} KiB, unshare -Urm"
+            )),
+        ),
+        MetricCell::measured(
+            rest_p50,
+            "ms",
+            Some(format!(
+                "min={rest_min:.2}, max={rest_max:.2}, background=true, unshare -Urm"
+            )),
+        ),
+    )
+}
+
+/// One rootless `runsc checkpoint` + `runsc restore` of `probe snapshot <pages> <naps>`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunscCheckpointSample {
+    pub(crate) checkpoint_ms: f64,
+    pub(crate) restore_ms: f64,
+    pub(crate) checkpoint_bytes: u64,
+}
+
+/// Build a minimal rootless OCI `config.json` for `probe snapshot <pages> <naps>`.
+pub(crate) fn runsc_oci_config(pages: usize, naps: u64) -> String {
+    format!(
         concat!(
             "{{\n",
             "  \"ociVersion\": \"1.0.0\",\n",
             "  \"process\": {{\n",
             "    \"terminal\": false,\n",
             "    \"user\": {{ \"uid\": 0, \"gid\": 0 }},\n",
-            "    \"args\": [\"/probe\", \"snapshot\", \"{pages}\"],\n",
+            "    \"args\": [\"/probe\", \"snapshot\", \"{pages}\", \"{naps}\"],\n",
             "    \"env\": [\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"],\n",
             "    \"cwd\": \"/\",\n",
             "    \"capabilities\": {{ \"bounding\": [], \"effective\": [], \"inheritable\": [], \"permitted\": [] }},\n",
@@ -2124,8 +2201,49 @@ fn measure_runsc_snapshot_restore(
             "  }}\n",
             "}}\n"
         ),
-        pages = pages_s
-    );
+        pages = pages,
+        naps = naps
+    )
+}
+
+/// Run `samples` checkpoint/restore cycles of the static probe under `runsc`, each in its own
+/// bundle and `--root`, inside `unshare -Urm` (see [`measure_runsc_snapshot_restore`]).
+pub(crate) fn runsc_checkpoint_restore_samples(
+    runsc_path: &Path,
+    platform: &str,
+    bin_path: &Path,
+    pages: usize,
+    naps: u64,
+    samples: usize,
+    tmp_dir: &Path,
+) -> Result<Vec<RunscCheckpointSample>, String> {
+    runsc_checkpoint_restore_samples_with_timeout(
+        runsc_path,
+        platform,
+        bin_path,
+        pages,
+        naps,
+        samples,
+        tmp_dir,
+        Duration::from_secs(20),
+    )
+}
+
+/// Same as [`runsc_checkpoint_restore_samples`] with an explicit per-sample timeout
+/// (used for large dirty memory sizes such as 64 MiB / 256 MiB / 4 GiB).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn runsc_checkpoint_restore_samples_with_timeout(
+    runsc_path: &Path,
+    platform: &str,
+    bin_path: &Path,
+    pages: usize,
+    naps: u64,
+    samples: usize,
+    tmp_dir: &Path,
+    timeout: Duration,
+) -> Result<Vec<RunscCheckpointSample>, String> {
+    let oci_config = runsc_oci_config(pages, naps);
+    let wait_iters = (timeout.as_secs().max(10) * 100).max(2500);
 
     const SCRIPT: &str = r#"
 set -eu
@@ -2137,6 +2255,7 @@ CKPT="$5"
 OUT1="$6"
 OUT2="$7"
 ERRF="$8"
+WAIT_ITERS="$9"
 C1="rvb-src"
 C2="rvb-dst"
 cleanup() {
@@ -2150,12 +2269,12 @@ trap cleanup EXIT
 
 READY=0
 i=0
-while [ "$i" -lt 2500 ]; do
+while [ "$i" -lt "$WAIT_ITERS" ]; do
   if grep -q "ready" "$OUT1" 2>/dev/null; then
     READY=1
     break
   fi
-  sleep 0.002
+  sleep 0.005
   i=$((i + 1))
 done
 if [ "$READY" -ne 1 ]; then
@@ -2190,11 +2309,8 @@ REST_NS=$((T3 - T2))
 echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
 "#;
 
-    let mut snap_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
-    let mut rest_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
-    let mut last_ckpt_bytes = 0u64;
-
-    for trial in 0..SNAPSHOT_BENCH_TRIALS {
+    let mut out = Vec::with_capacity(samples);
+    for trial in 0..samples {
         let trial_dir = tmp_dir.join(format!("runsc-ckpt-t{trial}"));
         let bundle_dir = trial_dir.join("bundle");
         let rootfs_dir = bundle_dir.join("rootfs");
@@ -2215,8 +2331,7 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
             Ok(())
         })();
         if let Err(err) = setup_res {
-            let msg = format!("OCI bundle setup failed: {err}");
-            return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+            return Err(format!("OCI bundle setup failed: {err}"));
         }
 
         let mut cmd = Command::new("unshare");
@@ -2228,27 +2343,27 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
             .arg(&ckpt_dir)
             .arg(&out1)
             .arg(&out2)
-            .arg(&errf);
+            .arg(&errf)
+            .arg(wait_iters.to_string());
 
-        match run_cmd_capture(cmd, Duration::from_secs(20)) {
+        match run_cmd_capture(cmd, timeout) {
             Ok((stdout, _)) => {
                 let ckpt_ns = parse_kv_f64(&stdout, "ckpt_ns=");
                 let rest_ns = parse_kv_f64(&stdout, "restore_ns=");
                 let ckpt_bytes = parse_kv_f64(&stdout, "ckpt_bytes=");
                 match (ckpt_ns, rest_ns) {
                     (Some(c), Some(r)) if c > 0.0 && r > 0.0 => {
-                        snap_samples.push(c / 1_000_000.0);
-                        rest_samples.push(r / 1_000_000.0);
-                        if let Some(b) = ckpt_bytes {
-                            last_ckpt_bytes = b as u64;
-                        }
+                        out.push(RunscCheckpointSample {
+                            checkpoint_ms: c / 1_000_000.0,
+                            restore_ms: r / 1_000_000.0,
+                            checkpoint_bytes: ckpt_bytes.map_or(0, |b| b as u64),
+                        });
                     }
                     _ => {
-                        let msg = format!(
+                        return Err(format!(
                             "unexpected runsc checkpoint/restore output: {}",
                             stdout.trim()
-                        );
-                        return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+                        ));
                     }
                 }
             }
@@ -2262,38 +2377,11 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
                     None => err,
                 };
                 let short = full_err.lines().next().unwrap_or(&full_err);
-                let msg = format!("unshare -Urm OCI checkpoint unavailable: {short}");
-                return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
+                return Err(format!("unshare -Urm OCI checkpoint unavailable: {short}"));
             }
         }
     }
-
-    snap_samples.sort_by(|a, b| a.total_cmp(b));
-    rest_samples.sort_by(|a, b| a.total_cmp(b));
-    let snap_p50 = percentile(&snap_samples, 50.0);
-    let snap_min = snap_samples.first().copied().unwrap_or(0.0);
-    let snap_max = snap_samples.last().copied().unwrap_or(0.0);
-    let rest_p50 = percentile(&rest_samples, 50.0);
-    let rest_min = rest_samples.first().copied().unwrap_or(0.0);
-    let rest_max = rest_samples.last().copied().unwrap_or(0.0);
-    let ckpt_kib = last_ckpt_bytes / 1024;
-
-    (
-        MetricCell::measured(
-            snap_p50,
-            "ms",
-            Some(format!(
-                "min={snap_min:.2}, max={snap_max:.2}, pages={pages}, ckpt={ckpt_kib} KiB, unshare -Urm"
-            )),
-        ),
-        MetricCell::measured(
-            rest_p50,
-            "ms",
-            Some(format!(
-                "min={rest_min:.2}, max={rest_max:.2}, background=true, unshare -Urm"
-            )),
-        ),
-    )
+    Ok(out)
 }
 
 /// Measure live `rvisor-warden` snapshot and lazy restore via
@@ -2391,7 +2479,7 @@ fn measure_rvisor_snapshot_restore(
     )
 }
 
-fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
+pub(crate) fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
     for line in stdout.lines() {
         for tok in line.split_whitespace() {
             if let Some(val) = tok.strip_prefix(prefix)
@@ -2464,5 +2552,104 @@ mod tests {
         let (rtt, bulk) = run("exit 1");
         assert!(reason(&rtt).starts_with("probe `tcp` mode failed: "));
         assert_eq!(reason(&rtt), reason(&bulk));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn freestanding_probe_elf_has_no_bss_and_valid_pt_load_segments() {
+        const PT_LOAD: u32 = 1;
+        const PF_W: u32 = 2;
+
+        let tmp = TempDirGuard::new("rvisor-probe-elf").expect("create temp dir");
+        let probe = prepare_probe_binary(&RuntimeBenchConfig::default(), tmp.path())
+            .expect("compile freestanding probe");
+        let ProbeArtifact::FullStatic { path, freestanding } = probe else {
+            panic!("expected FullStatic probe on Linux x86_64/aarch64");
+        };
+        assert!(
+            freestanding,
+            "expected freestanding probe on Linux x86_64/aarch64"
+        );
+
+        let elf = fs::read(&path).expect("read compiled probe ELF");
+        assert!(elf.len() >= 64, "ELF header truncated: {} bytes", elf.len());
+        assert_eq!(&elf[0..4], b"\x7fELF", "missing ELF magic");
+        assert_eq!(elf[4], 2, "expected ELFCLASS64");
+        assert_eq!(elf[5], 1, "expected little-endian ELFDATA2LSB");
+
+        let read_u16 = |off: usize| u16::from_le_bytes([elf[off], elf[off + 1]]);
+        let read_u32 =
+            |off: usize| u32::from_le_bytes([elf[off], elf[off + 1], elf[off + 2], elf[off + 3]]);
+        let read_u64 = |off: usize| {
+            u64::from_le_bytes([
+                elf[off],
+                elf[off + 1],
+                elf[off + 2],
+                elf[off + 3],
+                elf[off + 4],
+                elf[off + 5],
+                elf[off + 6],
+                elf[off + 7],
+            ])
+        };
+
+        let e_phoff = usize::try_from(read_u64(32)).expect("e_phoff fits usize");
+        let e_phentsize = usize::from(read_u16(54));
+        let e_phnum = usize::from(read_u16(56));
+        assert!(
+            e_phentsize >= 56,
+            "unexpected ELF64 e_phentsize: {e_phentsize}"
+        );
+        assert!(e_phnum > 0, "ELF has no program headers");
+        let table_end = e_phoff
+            .checked_add(e_phnum.checked_mul(e_phentsize).expect("phdr table size"))
+            .expect("phdr table end");
+        assert!(
+            table_end <= elf.len(),
+            "program header table extends past EOF ({table_end} > {})",
+            elf.len()
+        );
+
+        let mut pt_load_count = 0usize;
+        for idx in 0..e_phnum {
+            let off = e_phoff + idx * e_phentsize;
+            let p_type = read_u32(off);
+            if p_type != PT_LOAD {
+                continue;
+            }
+            pt_load_count += 1;
+            let p_flags = read_u32(off + 4);
+            let p_offset = read_u64(off + 8);
+            let p_vaddr = read_u64(off + 16);
+            let p_filesz = read_u64(off + 32);
+            let p_memsz = read_u64(off + 40);
+
+            assert_eq!(
+                p_memsz, p_filesz,
+                "PT_LOAD[{idx}] has .bss tail (p_memsz={p_memsz:#x} != p_filesz={p_filesz:#x}), which triggers gVisor mapSegment EFAULT on arm64"
+            );
+            assert_eq!(
+                p_vaddr % 4096,
+                p_offset % 4096,
+                "PT_LOAD[{idx}] has misaligned p_vaddr={p_vaddr:#x} vs p_offset={p_offset:#x}"
+            );
+            assert!(
+                p_offset
+                    .checked_add(p_filesz)
+                    .expect("p_offset + p_filesz overflow")
+                    <= elf.len() as u64,
+                "PT_LOAD[{idx}] extends past EOF (p_offset={p_offset:#x}, p_filesz={p_filesz:#x}, file_len={:#x})",
+                elf.len()
+            );
+            assert_eq!(
+                p_flags & PF_W,
+                0,
+                "PT_LOAD[{idx}] is writable (p_flags={p_flags:#x}); freestanding probe should have no writable segments"
+            );
+        }
+        assert!(pt_load_count >= 1, "expected at least one PT_LOAD segment");
     }
 }

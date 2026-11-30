@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::MemoryStore;
@@ -23,6 +24,7 @@ use crate::service::{DataService, DataServiceConfig};
 use crate::util::ManualClock;
 
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
+type CompactionStatusProvider = Box<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
 
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-data`.
 ///
@@ -33,6 +35,7 @@ pub struct DataRaftStateMachine {
     state: DataService,
     last_applied_index: u64,
     last_applied_term: LeaderTerm,
+    applied_bytes: Arc<AtomicU64>,
 }
 
 impl Default for DataRaftStateMachine {
@@ -71,6 +74,7 @@ impl DataRaftStateMachine {
             state,
             last_applied_index: 0,
             last_applied_term: LeaderTerm(0),
+            applied_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -82,6 +86,16 @@ impl DataRaftStateMachine {
     /// Highest Raft leader term observed by this state machine.
     pub fn last_applied_term(&self) -> LeaderTerm {
         self.last_applied_term
+    }
+
+    /// Monotonic counter of Raft log payload bytes applied to this state machine.
+    pub fn applied_bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.applied_bytes)
+    }
+
+    /// Total Raft log payload bytes applied to this state machine.
+    pub fn applied_bytes(&self) -> u64 {
+        self.applied_bytes.load(Ordering::Relaxed)
     }
 
     /// Borrow the underlying deterministic [`DataService`] for read-only inspection via
@@ -97,6 +111,8 @@ impl StateMachine for DataRaftStateMachine {
             return Vec::new();
         }
         self.last_applied_index = index;
+        self.applied_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         if term > self.last_applied_term {
             self.last_applied_term = term;
             self.state.on_leader_term_change(term);
@@ -151,6 +167,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
+    compaction_status_provider: Option<CompactionStatusProvider>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -173,6 +190,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             log,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: None,
+            compaction_status_provider: None,
         }
     }
 
@@ -203,6 +221,11 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
 
     pub fn is_leader(&self) -> bool {
         self.log.is_leader()
+    }
+
+    /// `true` while this leader holds a valid sound leader lease for linearizable local reads.
+    pub fn has_lease(&self) -> bool {
+        self.log.has_lease()
     }
 
     pub fn leader_id(&self) -> Option<NodeId> {
@@ -270,13 +293,19 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         }
     }
 
-    /// Once a proposal is handed to Raft it may commit whatever error comes back, so only
-    /// rejections of the request itself stay definite; everything else is an ambiguous `Timeout`.
-    fn map_propose_error(&self, err: RaftError) -> DataError {
+    /// Map a `RaftNode::propose` / `propose_batch` error to [`DataError`].
+    ///
+    /// Clean pre-append rejections (`NotLeader`, `StaleLeaderTerm`, `InvalidConfig`,
+    /// `ConfChangeInProgress`) are guaranteed not to be in the Raft log and delegate to
+    /// [`Self::map_raft_error`] (so followers redirect clients with [`DataError::NotLeader`]).
+    /// `OutcomeUnknown`, `Timeout`, `NodeStopped`, `Io`, and any other uncertain error stay an
+    /// ambiguous [`DataError::Timeout`] so callers never falsely assume a write did not commit.
+    pub(crate) fn map_propose_error(&self, err: RaftError) -> DataError {
         match err {
-            RaftError::InvalidConfig(_) | RaftError::ConfChangeInProgress => {
-                self.map_raft_error(err)
-            }
+            RaftError::NotLeader { .. }
+            | RaftError::StaleLeaderTerm { .. }
+            | RaftError::InvalidConfig(_)
+            | RaftError::ConfChangeInProgress => self.map_raft_error(err),
             other => DataError::Timeout(format!("proposal outcome unknown: {other}")),
         }
     }
@@ -294,7 +323,9 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
                     expected.0, actual.0
                 ),
             },
-            RaftError::Timeout => DataError::Timeout(err.to_string()),
+            RaftError::Timeout | RaftError::OutcomeUnknown { .. } => {
+                DataError::Timeout(err.to_string())
+            }
             RaftError::NodeStopped => DataError::Draining(err.to_string()),
             RaftError::InvalidConfig(msg) => DataError::InvalidArgument(msg),
             RaftError::Io(msg) => DataError::Io(msg),
@@ -328,10 +359,21 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 })?;
             res.map_err(DataError::InternalError)
         });
+        let applied_bytes = node.query_state(|sm| sm.applied_bytes_counter()).ok();
+        let status_node = Arc::clone(&node);
+        let status_provider: CompactionStatusProvider = Box::new(move || {
+            let applied_index = status_node.applied_index();
+            let snapshot_index = status_node.snapshot_index();
+            let bytes = applied_bytes
+                .as_ref()
+                .map_or(0, |c| c.load(Ordering::Relaxed));
+            (applied_index, snapshot_index, bytes)
+        });
         Self {
             log: node,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
+            compaction_status_provider: Some(status_provider),
         }
     }
 }
@@ -413,6 +455,9 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn linearize_barrier(&self) -> Result<u64, DataError> {
+        if self.log.has_lease() {
+            return Ok(self.log.last_index());
+        }
         self.read_index()
     }
 
@@ -421,6 +466,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             Some(provider) => Ok(Some(provider()?)),
             None => Ok(None),
         }
+    }
+
+    fn compaction_status(&self) -> Option<(u64, u64, u64)> {
+        self.compaction_status_provider.as_ref().map(|p| p())
     }
 }
 
@@ -485,6 +534,51 @@ mod tests {
         assert!(matches!(
             log.map_raft_error(RaftError::Corruption("crc".into())),
             DataError::InternalError(_)
+        ));
+
+        // Clean pre-append proposal rejections preserve their definite error class.
+        assert!(matches!(
+            log.map_propose_error(RaftError::NotLeader {
+                leader_hint: Some(2),
+                current_term: LeaderTerm(3),
+            }),
+            DataError::NotLeader { ref leader_addr, .. } if leader_addr == "127.0.0.1:41002"
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::StaleLeaderTerm {
+                expected: LeaderTerm(1),
+                actual: LeaderTerm(5),
+            }),
+            DataError::NotLeader { .. }
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::InvalidConfig("bad".into())),
+            DataError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::ConfChangeInProgress),
+            DataError::InternalError(_)
+        ));
+
+        // Post-append or uncertain proposal errors must stay ambiguous Timeouts.
+        assert!(matches!(
+            log.map_propose_error(RaftError::OutcomeUnknown {
+                leader_hint: Some(2),
+                current_term: LeaderTerm(4),
+            }),
+            DataError::Timeout(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::Timeout),
+            DataError::Timeout(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::NodeStopped),
+            DataError::Timeout(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::Io("disk".into())),
+            DataError::Timeout(_)
         ));
 
         node.shutdown();

@@ -11,6 +11,8 @@ pub mod error;
 pub mod future;
 pub mod lock;
 pub mod log;
+#[doc(hidden)]
+pub mod longpoll_probe;
 pub mod proto;
 pub mod queue;
 pub mod raft_log;
@@ -50,5 +52,8 @@ pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
     write_addr_file,
 };
-pub use service::{DataService, DataServiceConfig};
+pub use service::{
+    DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
+    DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig,
+};
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

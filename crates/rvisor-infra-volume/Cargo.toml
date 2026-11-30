@@ -20,3 +20,7 @@ rvisor-worker-pager = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "extent_compaction"
+harness = false

@@ -5,15 +5,16 @@
 //! token is an error.
 
 use std::fs::File;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     COALESCE_FLUSH_BYTES, CommitStats, HARD_COALESCE_CAP, IDLE_GAP_WAIT, INITIAL_SETTLE_WAIT,
-    REC_KIND_ENTRY, WAL_RECORD_HEADER_LEN, encode_record_header, encode_record_header_parts, lock,
-    nanos, write_and_sync,
+    REC_KIND_ENTRY, WAL_RECORD_HEADER_LEN, encode_record_header, encode_record_header_parts,
+    file_len, lock, nanos, outcome_unknown_err, poisoned_err, remove_unsynced_file,
 };
 use crate::error::DataError;
 
@@ -38,6 +39,9 @@ struct GroupCommitSyncState {
     wakes: u64,
     wake_ns: u64,
     poisoned_error: Option<String>,
+    /// Newest token of a failed batch that could not be cut off the file: a restart may
+    /// replay every token up to it.
+    unknown_seq: u64,
     stop: bool,
     paused: bool,
 }
@@ -58,9 +62,24 @@ struct GroupCommitShared {
     extra_sync_ns: AtomicU64,
     #[cfg(test)]
     panic_in_commit: AtomicBool,
+    /// Syncs (batch or repair) still to fail on purpose.
+    #[cfg(test)]
+    fail_syncs: std::sync::atomic::AtomicU32,
 }
 
 impl GroupCommitShared {
+    fn sync_data(&self, file: &File) -> std::io::Result<()> {
+        #[cfg(test)]
+        super::injected_failure(&self.fail_syncs)?;
+        file.sync_data()
+    }
+
+    fn remove_unsynced(&self, file: &File, synced_len: Option<u64>) -> std::io::Result<()> {
+        #[cfg(test)]
+        super::injected_failure(&self.fail_syncs)?;
+        remove_unsynced_file(file, synced_len)
+    }
+
     fn poison(&self, msg: String) {
         lock(&self.enqueue_mu).poisoned_error = Some(msg.clone());
         {
@@ -110,6 +129,7 @@ impl ThreadGroupCommit {
                 wakes: 0,
                 wake_ns: 0,
                 poisoned_error: None,
+                unknown_seq: 0,
                 stop: false,
                 paused: false,
             }),
@@ -121,12 +141,15 @@ impl ThreadGroupCommit {
             stats: Mutex::new(CommitStats::default()),
             #[cfg(test)]
             panic_in_commit: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_syncs: std::sync::atomic::AtomicU32::new(0),
         });
         let bg = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("rvisor-data-wal-gc".into())
             .spawn(move || {
                 let _unwind = CommitterUnwind(&bg);
+                let mut synced_len = file_len(&file);
                 let mut local_buf = Vec::with_capacity(64 * 1024);
                 let mut recent_enqueues = [1u64, 1u64];
                 let mut disjoint_target = 0u64;
@@ -139,6 +162,7 @@ impl ThreadGroupCommit {
                         let mut q = bg.enqueue_mu.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(new_file) = q.replacement_file.take() {
+                                synced_len = file_len(&new_file);
                                 file = new_file;
                             }
                             if q.poisoned_error.is_some() {
@@ -261,14 +285,36 @@ impl ThreadGroupCommit {
                             panic!("injected committer panic");
                         }
                         let started = Instant::now();
-                        let res = write_and_sync(&mut file, &local_buf, &bg.extra_sync_ns);
+                        let res = file.write_all(&local_buf).and_then(|()| {
+                            bg.sync_data(&file)?;
+                            let extra = bg.extra_sync_ns.load(Ordering::Relaxed);
+                            if extra > 0 {
+                                thread::sleep(Duration::from_nanos(extra));
+                            }
+                            Ok(())
+                        });
                         let sync_ns = nanos(started.elapsed());
                         recent_enqueues = [recent_enqueues[1], batch_enqueues];
 
                         // Sample `pending_enqueues` under `enqueue_mu` BEFORE releasing
                         // `synced_seq` and waking `batch_enqueues` writers: any writers already
                         // queued here are strictly disjoint from `batch_enqueues`!
-                        let err_msg = res.as_ref().err().map(ToString::to_string);
+                        let mut unknown = false;
+                        let err_msg = match res {
+                            Ok(()) => {
+                                if let Some(len) = &mut synced_len {
+                                    *len += local_buf.len() as u64;
+                                }
+                                None
+                            }
+                            Err(e) => Some(match bg.remove_unsynced(&file, synced_len) {
+                                Ok(()) => e.to_string(),
+                                Err(repair) => {
+                                    unknown = true;
+                                    format!("{e} (cutting the batch off the log failed: {repair})")
+                                }
+                            }),
+                        };
                         let arrived_during_sync = {
                             let mut q = bg.enqueue_mu.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(ref msg) = err_msg {
@@ -307,7 +353,10 @@ impl ThreadGroupCommit {
                                     }
                                 }
                                 Some(msg) => {
-                                    s.poisoned_error = Some(msg);
+                                    s.poisoned_error.get_or_insert(msg);
+                                    if unknown {
+                                        s.unknown_seq = seq;
+                                    }
                                     bg.poisoned_atomic.store(true, Ordering::Release);
                                 }
                             }
@@ -345,6 +394,11 @@ impl ThreadGroupCommit {
         self.shared.panic_in_commit.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(super) fn fail_next_syncs(&self, n: u32) {
+        self.shared.fail_syncs.store(n, Ordering::Relaxed);
+    }
+
     /// Encode one prefixed record directly into `pending_bytes` (zero intermediate allocation).
     pub(super) fn enqueue_record_parts(
         &self,
@@ -361,9 +415,7 @@ impl ThreadGroupCommit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = q.poisoned_error {
-            return Err(DataError::Io(format!(
-                "WAL group-commit committer poisoned after I/O failure: {err}"
-            )));
+            return Err(poisoned_err(err));
         }
         if q.stop {
             return Err(DataError::Draining(
@@ -407,9 +459,7 @@ impl ThreadGroupCommit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = q.poisoned_error {
-            return Err(DataError::Io(format!(
-                "WAL group-commit committer poisoned after I/O failure: {err}"
-            )));
+            return Err(poisoned_err(err));
         }
         if q.stop {
             return Err(DataError::Draining(
@@ -438,9 +488,7 @@ impl ThreadGroupCommit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = q.poisoned_error {
-            return Err(DataError::Io(format!(
-                "WAL group-commit committer poisoned after I/O failure: {err}"
-            )));
+            return Err(poisoned_err(err));
         }
         Ok(q.next_sync_seq)
     }
@@ -465,15 +513,18 @@ impl ThreadGroupCommit {
             return Ok(true);
         }
         if let Some(ref err) = s.poisoned_error {
-            return Err(DataError::Io(format!(
-                "WAL group-commit committer poisoned after I/O failure: {err}"
-            )));
+            return Err(if target_seq <= s.unknown_seq {
+                outcome_unknown_err(err)
+            } else {
+                poisoned_err(err)
+            });
         }
         Ok(false)
     }
 
     /// Block until `synced_seq >= target_seq`.
-    /// Never returns `Ok(())` if stopped or poisoned before `target_seq` is synced!
+    /// Once poisoned, a token synced before stays `Ok(())`; a later one fails with
+    /// [`DataError::Timeout`] if a restart may replay it, else with [`DataError::Io`].
     pub(super) fn wait_synced(&self, target_seq: u64) -> Result<(), DataError> {
         if self.shared.synced_seq_atomic.load(Ordering::Acquire) >= target_seq {
             return Ok(());
@@ -504,9 +555,11 @@ impl ThreadGroupCommit {
             return Ok(());
         }
         if let Some(ref err) = s.poisoned_error {
-            return Err(DataError::Io(format!(
-                "WAL group-commit fsync failed: {err}"
-            )));
+            return Err(if target_seq <= s.unknown_seq {
+                outcome_unknown_err(err)
+            } else {
+                poisoned_err(err)
+            });
         }
         Err(DataError::Draining(
             "WAL group-commit thread stopped before fsync completed".into(),

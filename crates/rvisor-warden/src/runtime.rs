@@ -33,6 +33,7 @@ use rvisor_warden_snapshot::{
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
+use crate::services::NetServices;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
 
@@ -213,6 +214,16 @@ impl LiveSnapshotter {
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
         self.0.snapshot_live(store, options)
+    }
+
+    /// Same as [`RunningSandbox::snapshot_and_end`].
+    pub fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.0.snapshot_and_end(store, options, end)
     }
 }
 
@@ -526,6 +537,10 @@ impl RunningSandbox {
         mut fs_config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
+        let guest_cpu = boot_guest_cpu();
+        let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
+        fs_config.arm64_hwcap = hwcap;
+        fs_config.arm64_hwcap2 = hwcap2;
         let image = boot.rootfs.take();
         if let Some(image) = &image {
             fs_config.root = RootSource::Image(Arc::clone(image) as _);
@@ -542,6 +557,7 @@ impl RunningSandbox {
         )?);
 
         let setup_thread = quiescence.register();
+        let net_config = (fs_config.guest.job_id, fs_config.nic_socket.clone());
         let fs = SandboxFs::build(
             &setup_thread,
             &tasks,
@@ -582,6 +598,7 @@ impl RunningSandbox {
         let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
         let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
         elf_spec.execfn = Some(&boot.execfn);
+        (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
         if let Some(h) = try_host() {
             let mut random = [0u8; 16];
             if h.fill_random(&mut random).is_ok() {
@@ -625,6 +642,7 @@ impl RunningSandbox {
             tasks,
             mm,
             fs,
+            guest_cpu,
             setup_thread,
             as_handle,
             1,
@@ -636,6 +654,7 @@ impl RunningSandbox {
             ClockRebase::new(),
             None,
             Vec::new(),
+            net_config,
         )
     }
 
@@ -699,11 +718,20 @@ impl RunningSandbox {
             )));
         };
 
+        // TODO(#457): restore recorded `guest_cpu` from snapshot manifest once #467 merges,
+        // verify `host_cpu_features().is_superset_of(&recorded)`, and refuse when
+        // `!rvisor_kernel_platform::guest_pac_keys_disabled()`.
+        let guest_cpu = boot_guest_cpu();
+        let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         let fs = match SandboxFs::build(
             &setup_thread,
             &tasks,
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-            SandboxFsConfig::default(),
+            SandboxFsConfig {
+                arm64_hwcap: hwcap,
+                arm64_hwcap2: hwcap2,
+                ..SandboxFsConfig::default()
+            },
         ) {
             Ok(fs) => fs,
             Err(err) => {
@@ -788,6 +816,31 @@ impl RunningSandbox {
             &mut owner,
             rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
         );
+        if let Err(errno) =
+            tasks.restore_process_snapshot_state(&owner, &setup_thread, &task_state.process)
+        {
+            teardown_task_and_mm(
+                &tasks,
+                mm.as_ref(),
+                Some(owner),
+                0,
+                thread_group,
+                as_handle,
+                &restored.lazy_backing_files,
+                &restored.restored_files,
+                &setup_thread,
+            );
+            drop(mm);
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                format!("restoring the live task's signal state failed: {errno:?}"),
+            )));
+        }
+        let nofile =
+            task_state.process.limits[rvisor_kernel_task::resources::RLIMIT_NOFILE as usize];
+        let nofile = nofile
+            .cur
+            .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+        let _ = fs.fd_table().set_nofile_limit(nofile);
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,
@@ -808,6 +861,7 @@ impl RunningSandbox {
             tasks,
             mm,
             fs,
+            guest_cpu,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -819,6 +873,7 @@ impl RunningSandbox {
             clock_rebase,
             restored.profile_recorder,
             restored.backings,
+            (info.effective_job_id, None),
         )?;
 
         Ok((sandbox, info))
@@ -832,7 +887,8 @@ impl RunningSandbox {
         tasks: Arc<TaskTables>,
         mm: Arc<MmManager<P>>,
         fs: SandboxFs,
-        setup_thread: RegisteredThread,
+        guest_cpu: rvisor_kernel_arch::CpuFeatures,
+        mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
         thread_group: Handle<ThreadGroup>,
@@ -843,23 +899,32 @@ impl RunningSandbox {
         clock_rebase: ClockRebase,
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
+        (job_id, nic_socket): (rvisor_protocol::JobId, Option<std::path::PathBuf>),
     ) -> Result<Self, WardenError> {
-        if let Err(err) = mm.platform_space(as_handle) {
-            teardown_task_and_mm(
-                &tasks,
-                mm.as_ref(),
-                Some(owner),
-                0,
-                thread_group,
-                as_handle,
-                &lazy_backing_files,
-                &restored_files,
-                &setup_thread,
-            );
-            fs.teardown(&setup_thread);
-            drop(mm);
-            return Err(WardenError::Mm(err));
-        }
+        let net = match mm
+            .platform_space(as_handle)
+            .map_err(WardenError::Mm)
+            .and_then(|_| {
+                NetServices::attach(&fs, &mut setup_thread, job_id, nic_socket.as_deref())
+            }) {
+            Ok(net) => net,
+            Err(err) => {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &lazy_backing_files,
+                    &restored_files,
+                    &setup_thread,
+                );
+                fs.teardown(&setup_thread);
+                drop(mm);
+                return Err(err);
+            }
+        };
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
@@ -869,15 +934,15 @@ impl RunningSandbox {
         drop(setup_thread);
 
         let vcpu_id = next_vcpu_id();
-        let init_task = owner.handle();
         let spawner = WardenSpawner::new(Arc::clone(&platform), Arc::clone(&quiescence));
         let kernel = Kernel::new(KernelConfig {
             platform: Arc::clone(&platform) as Arc<dyn Platform>,
             mm: Arc::clone(&mm) as Arc<dyn GuestMm>,
             tasks: Arc::clone(&tasks),
             vfs: Some(Arc::clone(fs.vfs())),
-            net: None,
+            net: Some(Arc::clone(net.net())),
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+            guest_cpu,
         });
         let vcpus = Arc::clone(kernel.vcpus());
         let exited = Arc::new(AtomicBool::new(false));
@@ -906,6 +971,7 @@ impl RunningSandbox {
                 tasks: Arc::clone(&tasks),
                 mm,
                 fs,
+                net,
                 owner,
                 thread_group,
                 as_handle,
@@ -928,6 +994,7 @@ impl RunningSandbox {
                         tasks: _,
                         mm,
                         fs,
+                        net,
                         owner,
                         thread_group,
                         as_handle,
@@ -948,6 +1015,7 @@ impl RunningSandbox {
                         Err(err) => {
                             runner_exited.store(true, Ordering::Release);
                             drop(kernel);
+                            thread.while_offline(|| net.shutdown());
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -990,6 +1058,7 @@ impl RunningSandbox {
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
                     join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
+                    thread.while_offline(|| net.shutdown());
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
                     let stats = result.is_ok().then(|| kernel.stats());
@@ -1061,9 +1130,7 @@ impl RunningSandbox {
             tasks,
             quiescence: Arc::clone(&quiescence),
             mm: runner_mm_weak,
-            as_handle,
             as_raw_id,
-            init_task,
             vcpus,
             stw: StopTheWorldCoordinator::new(),
             exited,
@@ -1098,6 +1165,19 @@ impl RunningSandbox {
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
         self.live_snapshot.snapshot_live(store, options)
+    }
+
+    /// A snapshot that ends the sandbox (`Stop`, `Move`): the guest stays stopped from
+    /// the capture through the commit and `end`, which sees the committed snapshot. If
+    /// `end` returns `true` the guest is killed before it can run again; otherwise
+    /// (and when the capture or commit fails) it resumes.
+    pub fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.live_snapshot.snapshot_and_end(store, options, end)
     }
 
     /// Cloneable [`Self::snapshot_live`] handle that can run on another thread.
@@ -1300,6 +1380,7 @@ struct PreSpawnState<P: Platform + 'static> {
     tasks: Arc<TaskTables>,
     mm: Arc<MmManager<P>>,
     fs: SandboxFs,
+    net: NetServices,
     owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     as_handle: Handle<AddressSpace>,
@@ -1322,6 +1403,7 @@ impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
         if let Some(state) = self.inner.take() {
             drop(state.kernel);
             drop(state.spawner);
+            state.net.shutdown();
             let thread = state.quiescence.register();
             teardown_task_and_mm(
                 &state.tasks,
@@ -1414,4 +1496,27 @@ impl<P: Platform> Drop for VcpuCleanupGuard<P> {
     fn drop(&mut self) {
         let _ = self.platform.destroy_vcpu(self.vcpu);
     }
+}
+
+/// Guest-visible CPU feature descriptor for a newly booted sandbox.
+fn boot_guest_cpu() -> rvisor_kernel_arch::CpuFeatures {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        rvisor_kernel_platform::host_cpu_features().guest_view()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        rvisor_kernel_arch::CpuFeatures::default()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+const fn guest_hwcap_pair(cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    let view = cpu.guest_view();
+    (view.hwcap, view.hwcap2)
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    (0, 0)
 }

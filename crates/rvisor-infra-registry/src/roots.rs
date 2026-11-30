@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_blob::BlobId;
+use rvisor_infra_data::{DEFAULT_MAX_BLOB_ROOTS_TOTAL, DataClient};
 use rvisor_infra_log::{LiveJobRoot, LogClient, SharedShardLog};
 use rvisor_protocol::JobId;
 
@@ -377,6 +378,88 @@ impl LiveRootSource for LogClientLiveRootSource {
             let entries = self.query_shard(slot)?;
             collect_live_job_root_blobs(&entries, &mut out);
         }
+        Ok(out)
+    }
+}
+
+/// [`LiveRootSource`] backed by live `rvisor-infra-data` members over the `RVDT` `BlobRoots`
+/// (`0x000A`) RPC.
+///
+/// Queries **every** configured member (in Raft mode, every replica must be listed so blobs
+/// referenced only by a lagging replica survive GC), unions and deduplicates the returned
+/// [`BlobId`]s, and fails closed ([`RegistryError::RootSource`]) if any member is unreachable,
+/// times out, returns an error, or exceeds `max_total` spilled roots.
+#[derive(Clone, Debug)]
+pub struct DataServiceLiveRootSource {
+    addrs: Vec<String>,
+    timeout: Duration,
+    max_total: usize,
+}
+
+impl DataServiceLiveRootSource {
+    /// Default per-member connect/read/write timeout (30 seconds).
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Default per-member spilled-blob cap matching `rvisor_infra_data::DEFAULT_MAX_BLOB_ROOTS_TOTAL`.
+    pub const DEFAULT_MAX_TOTAL: usize = DEFAULT_MAX_BLOB_ROOTS_TOTAL;
+
+    /// Create a [`DataServiceLiveRootSource`] targeting a single `host:port` data member with
+    /// [`Self::DEFAULT_TIMEOUT`] and [`Self::DEFAULT_MAX_TOTAL`].
+    pub fn single(addr: impl Into<String>) -> Self {
+        Self::new(vec![addr.into()], Self::DEFAULT_TIMEOUT)
+    }
+
+    /// Create a [`DataServiceLiveRootSource`] targeting one or more `host:port` data members with
+    /// [`Self::DEFAULT_MAX_TOTAL`].
+    pub fn new(addrs: Vec<String>, timeout: Duration) -> Self {
+        Self::with_max_total(addrs, timeout, Self::DEFAULT_MAX_TOTAL)
+    }
+
+    /// Create a [`DataServiceLiveRootSource`] with an explicit per-member `max_total` root cap.
+    pub fn with_max_total(addrs: Vec<String>, timeout: Duration, max_total: usize) -> Self {
+        Self {
+            addrs,
+            timeout,
+            max_total,
+        }
+    }
+
+    /// Return the configured data-service member addresses.
+    pub fn addrs(&self) -> &[String] {
+        &self.addrs
+    }
+
+    /// Return the per-member spilled-root cap.
+    pub fn max_total(&self) -> usize {
+        self.max_total
+    }
+}
+
+impl LiveRootSource for DataServiceLiveRootSource {
+    fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
+        if self.addrs.is_empty() {
+            return Err(RegistryError::RootSource {
+                source: "data_blobs",
+                message: "DataServiceLiveRootSource configured with zero data-service addresses"
+                    .into(),
+            });
+        }
+        let mut out = Vec::new();
+        for addr in &self.addrs {
+            let roots = DataClient::connect_str(addr)
+                .and_then(|mut client| {
+                    let t = Some(self.timeout);
+                    client.set_timeouts(t, t)?;
+                    client.blob_roots(self.max_total)
+                })
+                .map_err(|err| RegistryError::RootSource {
+                    source: "data_blobs",
+                    message: format!("BlobRoots from data service {addr}: {err}"),
+                })?;
+            out.extend(roots);
+        }
+        out.sort_unstable();
+        out.dedup();
         Ok(out)
     }
 }

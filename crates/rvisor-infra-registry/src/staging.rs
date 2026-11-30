@@ -1524,6 +1524,7 @@ impl StagingGarbageCollector {
             parent_of,
             mut dangling_refs,
             dangling_ids,
+            ..
         } = trace_roots(
             &self.store,
             self.families.as_ref().map(FamilyArenas::view),
