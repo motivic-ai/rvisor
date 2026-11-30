@@ -801,37 +801,44 @@ impl DictObject {
         total
     }
 
+    /// Capture a point-in-time frozen snapshot with O(1) `Arc::clone` per value so
+    /// serialization can run off the Raft actor thread.
+    pub fn capture_snapshot(&self) -> FrozenDict {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut estimated_bytes = 24usize;
+        let mut entries = Vec::with_capacity(g.entries.len());
+        for (key, entry) in &g.entries {
+            estimated_bytes = estimated_bytes.saturating_add(29).saturating_add(key.len());
+            if let Some(val) = &entry.value {
+                estimated_bytes = estimated_bytes
+                    .saturating_add(5)
+                    .saturating_add(val.byte_len());
+            }
+            entries.push(FrozenDictEntry {
+                key: key.clone(),
+                version: entry.version,
+                hlc_ms: entry.hlc_ms,
+                logical: entry.logical,
+                region_id: entry.region_id,
+                value: entry.value.clone(),
+            });
+        }
+        FrozenDict {
+            version: g.version,
+            last_hlc_ms: g.last_hlc_ms,
+            last_logical: g.last_logical,
+            entries,
+            estimated_bytes,
+        }
+    }
+
     /// Encode canonical self-contained binary state for Raft snapshotting.
     pub fn encode_snapshot(
         &self,
         spiller: &BlobSpiller,
         w: &mut BinWriter,
     ) -> Result<(), DataError> {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        w.write_u64(g.version);
-        w.write_u64(g.last_hlc_ms);
-        w.write_u32(g.last_logical);
-        let mut items: Vec<(&[u8], &DictEntry)> =
-            g.entries.iter().map(|(k, v)| (k.as_slice(), v)).collect();
-        items.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        w.write_u32(items.len() as u32);
-        for (key, entry) in items {
-            w.write_bytes(key);
-            w.write_u64(entry.version);
-            w.write_u64(entry.hlc_ms);
-            w.write_u32(entry.logical);
-            w.write_u32(entry.region_id);
-            match &entry.value {
-                Some(val) => {
-                    w.write_u8(1);
-                    spiller.encode_wal_value(val, true, w)?;
-                }
-                None => {
-                    w.write_u8(0);
-                }
-            }
-        }
-        Ok(())
+        self.capture_snapshot().encode(spiller, w)
     }
 
     /// Restore dictionary state from a snapshot produced by [`Self::encode_snapshot`].
@@ -879,6 +886,59 @@ impl DictObject {
         g.dirty_gen = 0;
         g.dirty_keys.clear();
         g.entries = entries;
+        Ok(())
+    }
+}
+
+struct FrozenDictEntry {
+    key: Vec<u8>,
+    version: u64,
+    hlc_ms: u64,
+    logical: u32,
+    region_id: u32,
+    value: Option<StoredValue>,
+}
+
+/// Point-in-time frozen snapshot of a [`DictObject`] captured with O(1) `Arc::clone` value
+/// handles so serialization can execute off the Raft actor thread.
+pub struct FrozenDict {
+    version: u64,
+    last_hlc_ms: u64,
+    last_logical: u32,
+    entries: Vec<FrozenDictEntry>,
+    estimated_bytes: usize,
+}
+
+impl FrozenDict {
+    /// Estimated serialized byte length of this frozen dict snapshot.
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
+    /// Encode this frozen dict into the canonical `RVDS` v2 dict body format.
+    pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
+        w.write_u64(self.version);
+        w.write_u64(self.last_hlc_ms);
+        w.write_u32(self.last_logical);
+        self.entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        w.write_u32(self.entries.len() as u32);
+        for entry in &self.entries {
+            w.write_bytes(&entry.key);
+            w.write_u64(entry.version);
+            w.write_u64(entry.hlc_ms);
+            w.write_u32(entry.logical);
+            w.write_u32(entry.region_id);
+            match &entry.value {
+                Some(val) => {
+                    w.write_u8(1);
+                    spiller.encode_wal_value(val, true, w)?;
+                }
+                None => {
+                    w.write_u8(0);
+                }
+            }
+        }
         Ok(())
     }
 }
