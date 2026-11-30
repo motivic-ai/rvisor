@@ -1,4 +1,4 @@
-//! Direct worker TCP RPC (`RVSP` frames) for `TerminateRequest` delivery.
+//! Direct worker TCP RPC (`RVSP` frames) for `TerminateRequest` and `SnapshotRequest` delivery.
 //!
 //! On `POST /v1/sandboxes/<shard>:<sequence>/terminate`, `rvisor-infra-api`
 //! resolves the job's current placement and worker endpoint from the request log
@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    FrameHeader, MAX_FRAME_PAYLOAD_LEN, TerminateRequest, TerminateResponse, WorkerMessage,
+    FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN, SnapshotRequest, SnapshotResponse, TerminateRequest,
+    TerminateResponse, WorkerMessage,
 };
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
@@ -56,6 +57,42 @@ pub(crate) fn send_terminate_request(
     req: TerminateRequest,
     timeout: Duration,
 ) -> Result<TerminateResponse, WorkerRpcError> {
+    match round_trip(listen_addr, WorkerMessage::TerminateRequest(req), timeout)? {
+        WorkerMessage::TerminateResponse(resp) if resp.job_id == req.job_id => Ok(resp),
+        other => Err(unexpected_reply("TerminateRequest", req.job_id, &other)),
+    }
+}
+
+/// Deliver a single [`SnapshotRequest`] to `listen_addr` and read the correlated
+/// [`SnapshotResponse`]; the worker answers after the snapshot commits (and, for a stop,
+/// after the sandbox exited), so `timeout` has to cover the whole snapshot.
+pub(crate) fn send_snapshot_request(
+    listen_addr: &str,
+    req: SnapshotRequest,
+    timeout: Duration,
+) -> Result<SnapshotResponse, WorkerRpcError> {
+    match round_trip(listen_addr, WorkerMessage::SnapshotRequest(req), timeout)? {
+        WorkerMessage::SnapshotResponse(resp)
+            if resp.job_id == req.job_id && resp.epoch == req.epoch =>
+        {
+            Ok(resp)
+        }
+        other => Err(unexpected_reply("SnapshotRequest", req.job_id, &other)),
+    }
+}
+
+fn unexpected_reply(what: &str, job_id: JobId, reply: &WorkerMessage) -> WorkerRpcError {
+    WorkerRpcError::Protocol(format!(
+        "unexpected worker reply to {what} for {}:{}: {reply:?}",
+        job_id.shard, job_id.sequence
+    ))
+}
+
+fn round_trip(
+    listen_addr: &str,
+    msg: WorkerMessage,
+    timeout: Duration,
+) -> Result<WorkerMessage, WorkerRpcError> {
     static CORR_ID: AtomicU64 = AtomicU64::new(1);
     let correlation_id = CORR_ID.fetch_add(1, Ordering::Relaxed).max(1);
 
@@ -64,32 +101,19 @@ pub(crate) fn send_terminate_request(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
-    let frame = WorkerMessage::TerminateRequest(req)
+    let frame = msg
         .encode_frame(correlation_id)
-        .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode TerminateRequest: {e}")))?;
+        .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode {msg:?}: {e}")))?;
     write_all_retry(&mut stream, &frame)?;
 
-    let (hdr, msg) = read_worker_frame(&mut stream)?;
+    let (hdr, reply) = read_worker_frame(&mut stream)?;
     if hdr.correlation_id != correlation_id {
         return Err(WorkerRpcError::Protocol(format!(
             "correlation_id mismatch: expected {correlation_id}, got {}",
             hdr.correlation_id
         )));
     }
-    match msg {
-        WorkerMessage::TerminateResponse(resp) => {
-            if resp.job_id != req.job_id {
-                return Err(WorkerRpcError::Protocol(format!(
-                    "TerminateResponse job_id mismatch: expected {}:{}, got {}:{}",
-                    req.job_id.shard, req.job_id.sequence, resp.job_id.shard, resp.job_id.sequence
-                )));
-            }
-            Ok(resp)
-        }
-        other => Err(WorkerRpcError::Protocol(format!(
-            "unexpected worker reply to TerminateRequest: {other:?}"
-        ))),
-    }
+    Ok(reply)
 }
 
 fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
