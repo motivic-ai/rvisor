@@ -127,7 +127,7 @@ pub fn uuid_string(uuid: &[u8; 16]) -> Vec<u8> {
 }
 
 impl FakeRm {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_fd: AtomicU32::new(500),
             next_handle: AtomicU32::new(0xC1D0_0001),

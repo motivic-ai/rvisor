@@ -980,6 +980,50 @@ impl InFlightTracker {
         }
         Ok(())
     }
+
+    /// Atomically arm the fence so no new operations may enter, then wait up to
+    /// `timeout` for all already-in-flight operations to drain to zero.
+    ///
+    /// Used by blue-green warden handover (`quiesce_and_export_upgrade_state`)
+    /// to establish a race-free quiesced boundary. Unlike
+    /// [`Self::wait_quiesced_drain`] (which aborts when a lease fence fires
+    /// during snapshot drain), this method *sets* the fence itself and drains
+    /// existing callers behind it.
+    ///
+    /// Returns [`PassthroughError::Fenced`] without clearing the fence if a
+    /// fence was already armed before this call. If draining times out, clears
+    /// the fence it just armed and returns [`PassthroughError::DrainTimedOut`].
+    pub fn fence_and_drain(&self, timeout: Duration) -> Result<(), PassthroughError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(PassthroughError::Fenced);
+        }
+        self.fenced.store(true, Ordering::Release);
+        // Wake any concurrent `wait_quiesced_drain` waiter so it sees the fence.
+        self.cv.notify_all();
+        while state.in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                self.fenced.store(false, Ordering::Release);
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: state.in_flight,
+                });
+            }
+            let (new_state, wait_res) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = new_state;
+            if wait_res.timed_out() && state.in_flight > 0 {
+                self.fenced.store(false, Ordering::Release);
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: state.in_flight,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// RAII guard for a single in-flight broker ioctl.
@@ -1087,6 +1131,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         non_savable: bool,
     ) -> Result<PassthroughFd, PassthroughError> {
         self.ensure_active("open_device")?;
+        let _in_flight = self.in_flight.enter()?;
         let broker_fd = self.broker.open_device(host_path, flags)?;
         let guest_fd = GuestFd(self.next_guest_fd.fetch_add(1, Ordering::Relaxed));
         let entry = PassthroughFd {
@@ -1135,6 +1180,52 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         entry
     }
 
+    /// Restore exact guest-to-broker FD side-table entries on a freshly
+    /// constructed device during a blue-green warden handover.
+    ///
+    /// Rejects duplicate `GuestFd`s, duplicate `BrokerFdId`s, non-empty tables,
+    /// or `GuestFd(u32::MAX)` (which cannot advance `next_guest_fd`).
+    pub fn restore_fds(&self, fds: Vec<PassthroughFd>) -> Result<(), PassthroughError> {
+        let mut table = self.fds.write().unwrap_or_else(|e| e.into_inner());
+        if !table.is_empty() {
+            return Err(PassthroughError::InvalidArgument(
+                "cannot restore_fds into a non-empty PassthroughDevice".into(),
+            ));
+        }
+        let mut seen_broker_fds = std::collections::BTreeSet::new();
+        let mut max_guest_fd = 99u32;
+        for entry in &fds {
+            if !seen_broker_fds.insert(entry.broker_fd) {
+                return Err(PassthroughError::InvalidArgument(format!(
+                    "duplicate broker_fd {} in upgrade state",
+                    entry.broker_fd.0
+                )));
+            }
+            if entry.guest_fd.0 == u32::MAX {
+                return Err(PassthroughError::InvalidArgument(
+                    "guest_fd u32::MAX cannot advance allocator".into(),
+                ));
+            }
+            if entry.guest_fd.0 > max_guest_fd {
+                max_guest_fd = entry.guest_fd.0;
+            }
+        }
+        for entry in fds {
+            if table.insert(entry.guest_fd, entry.clone()).is_some() {
+                table.clear();
+                return Err(PassthroughError::InvalidArgument(format!(
+                    "duplicate guest_fd {} in upgrade state",
+                    entry.guest_fd.0
+                )));
+            }
+        }
+        let next = max_guest_fd.checked_add(1).ok_or_else(|| {
+            PassthroughError::InvalidArgument("guest_fd allocator overflow".into())
+        })?;
+        self.next_guest_fd.store(next.max(100), Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Look up a guest FD in the side table.
     pub fn lookup_fd(&self, guest_fd: GuestFd) -> Option<PassthroughFd> {
         self.fds
@@ -1157,6 +1248,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
     /// Close a guest FD and its underlying broker FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         self.ensure_active("close_fd")?;
+        let _in_flight = self.in_flight.enter()?;
         let removed = self
             .fds
             .write()

@@ -45,7 +45,10 @@ mod controls;
 mod os_desc;
 mod rm_alloc;
 mod staged;
+mod upgrade;
 mod uvm;
+
+pub use upgrade::{NvidiaUpgradeState, OsDescPinUpgradeEntry};
 
 // ---------------------------------------------------------------------------
 // NVIDIA ioctl command numbers & constants (public Linux open-gpu ABI values)
@@ -1609,6 +1612,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
+        if self.passthrough.role() != crate::passthrough::BrokerRole::Active {
+            return Err(PassthroughError::StandbyRoleViolation("close_fd"));
+        }
+        let _in_flight = self.passthrough.in_flight_tracker().enter()?;
         let closed = self.passthrough.close_fd(guest_fd)?;
         // The driver freed the clients this descriptor owned, and all under them.
         let clients: Vec<u32> = {
@@ -1682,6 +1689,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         guest_mem: &M,
         fds: &dyn GuestFdTable,
     ) -> Result<i32, PassthroughError> {
+        if self.passthrough.role() != crate::passthrough::BrokerRole::Active {
+            return Err(PassthroughError::StandbyRoleViolation("ioctl"));
+        }
+        let _in_flight = self.passthrough.in_flight_tracker().enter()?;
         let res = self.ioctl_inner(
             caller,
             guest_fd,

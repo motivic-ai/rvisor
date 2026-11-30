@@ -38,15 +38,15 @@ const FD: usize = offset_of!(NvIoctlNvos02ParametersWithFd, fd);
 /// The OS-descriptor memory the proxy holds for the driver.
 #[derive(Default)]
 pub(super) struct OsDescriptors {
-    pins: BTreeMap<PinId, OsDescPin>,
+    pub(super) pins: BTreeMap<PinId, OsDescPin>,
     /// `(client, object)` of every handle naming a pin: the object and its duplicates.
-    owners: BTreeMap<(u32, u32), PinId>,
+    pub(super) owners: BTreeMap<(u32, u32), PinId>,
 }
 
-struct OsDescPin {
-    mapping: TransientMapId,
-    pin: GuestPin,
-    owners: BTreeSet<(u32, u32)>,
+pub(super) struct OsDescPin {
+    pub(super) mapping: TransientMapId,
+    pub(super) pin: GuestPin,
+    pub(super) owners: BTreeSet<(u32, u32)>,
 }
 
 /// A released pin: what is left to undo outside the lock.
