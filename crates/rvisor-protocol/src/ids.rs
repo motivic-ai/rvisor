@@ -47,7 +47,51 @@ pub type ShapeClassId = u32;
 pub type PolicyId = u32;
 
 /// Log shard identifier (16 bits of [`JobId`]).
+///
+/// Partitioned into a 6-bit region ID (bits `10..=15`, `0..=63`) and a 10-bit
+/// region-local shard ID (bits `0..=9`, `0..=1023`) while keeping [`JobId`] at
+/// exactly 80 bits (10 bytes). Existing single-region shards (`0..=1023`) have
+/// `region_id == 0`.
 pub type ShardId = u16;
+
+/// Number of high bits in [`ShardId`] allocated to the region identifier.
+pub const JOB_ID_REGION_BITS: u32 = 6;
+
+/// Maximum valid region identifier encoded in [`ShardId`] (`(1 << 6) - 1`).
+pub const MAX_JOB_REGION_ID: u8 = 63;
+
+/// Number of low bits in [`ShardId`] allocated to the region-local shard identifier.
+pub const JOB_ID_LOCAL_SHARD_BITS: u32 = 10;
+
+/// Maximum valid region-local shard identifier encoded in [`ShardId`] (`(1 << 10) - 1`).
+pub const MAX_JOB_LOCAL_SHARD: u16 = 1023;
+
+/// Bitmask covering the 10-bit region-local shard identifier within [`ShardId`].
+pub const JOB_ID_LOCAL_SHARD_MASK: u16 = 0x03FF;
+
+/// Pack a `(region_id, local_shard)` pair into a 16-bit [`ShardId`].
+///
+/// Returns [`WireError::InvalidField`] if `region_id > MAX_JOB_REGION_ID` or
+/// `local_shard > MAX_JOB_LOCAL_SHARD`.
+pub const fn pack_shard_id(region_id: u8, local_shard: u16) -> Result<ShardId, WireError> {
+    if region_id > MAX_JOB_REGION_ID {
+        return Err(WireError::InvalidField("shard_id.region_id"));
+    }
+    if local_shard > MAX_JOB_LOCAL_SHARD {
+        return Err(WireError::InvalidField("shard_id.local_shard"));
+    }
+    Ok(((region_id as u16) << JOB_ID_LOCAL_SHARD_BITS) | local_shard)
+}
+
+/// Extract the 6-bit region identifier (`0..=63`) from a [`ShardId`].
+pub const fn shard_region_id(shard: ShardId) -> u8 {
+    (shard >> JOB_ID_LOCAL_SHARD_BITS) as u8
+}
+
+/// Extract the 10-bit region-local shard identifier (`0..=1023`) from a [`ShardId`].
+pub const fn shard_local_id(shard: ShardId) -> u16 {
+    shard & JOB_ID_LOCAL_SHARD_MASK
+}
 
 /// Log shard leader term (fences stale leaders).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -222,6 +266,31 @@ impl JobId {
     /// Construct a new [`JobId`].
     pub const fn new(shard: ShardId, sequence: u64) -> Self {
         Self { shard, sequence }
+    }
+
+    /// Construct a [`JobId`] from a `(region_id, local_shard)` pair and `sequence`.
+    ///
+    /// Returns [`WireError::InvalidField`] if `region_id > MAX_JOB_REGION_ID` or
+    /// `local_shard > MAX_JOB_LOCAL_SHARD`.
+    pub const fn with_region(
+        region_id: u8,
+        local_shard: u16,
+        sequence: u64,
+    ) -> Result<Self, WireError> {
+        match pack_shard_id(region_id, local_shard) {
+            Ok(shard) => Ok(Self { shard, sequence }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Extract the 6-bit region identifier (`0..=63`) from this job's shard.
+    pub const fn region_id(self) -> u8 {
+        shard_region_id(self.shard)
+    }
+
+    /// Extract the 10-bit region-local shard identifier (`0..=1023`) from this job's shard.
+    pub const fn local_shard(self) -> u16 {
+        shard_local_id(self.shard)
     }
 
     /// Returns `true` if this is the zero sentinel.
