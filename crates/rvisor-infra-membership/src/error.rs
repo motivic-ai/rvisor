@@ -6,7 +6,7 @@ use std::io;
 use rvisor_infra_log::raft::{NodeId, RaftError};
 use rvisor_protocol::{LeaderTerm, LeaseTerm, WireError, WorkerId};
 
-use crate::types::DepartureReason;
+use crate::types::{DepartureReason, RegionState};
 
 /// Structured error code transmitted in `"RVMB"` RPC replies.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -20,6 +20,8 @@ pub enum RpcErrorCode {
     InvalidRequest = 6,
     Timeout = 7,
     Internal = 8,
+    RegionEpochConflict = 9,
+    InvalidRegionTransition = 10,
 }
 
 impl RpcErrorCode {
@@ -33,6 +35,8 @@ impl RpcErrorCode {
             6 => Ok(Self::InvalidRequest),
             7 => Ok(Self::Timeout),
             8 => Ok(Self::Internal),
+            9 => Ok(Self::RegionEpochConflict),
+            10 => Ok(Self::InvalidRegionTransition),
             other => Err(WireError::InvalidDiscriminant {
                 field: "membership.rpc_error_code",
                 value: u64::from(other),
@@ -79,6 +83,16 @@ impl RpcErrorInfo {
             },
             MembershipError::InvalidConfig(_) | MembershipError::InvalidRequest(_) => Self {
                 code: RpcErrorCode::InvalidRequest,
+                leader_hint: None,
+                message: err.to_string(),
+            },
+            MembershipError::RegionEpochConflict { .. } => Self {
+                code: RpcErrorCode::RegionEpochConflict,
+                leader_hint: None,
+                message: err.to_string(),
+            },
+            MembershipError::InvalidRegionTransition { .. } => Self {
+                code: RpcErrorCode::InvalidRegionTransition,
                 leader_hint: None,
                 message: err.to_string(),
             },
@@ -149,6 +163,20 @@ pub enum MembershipError {
     InvalidConfig(String),
     /// Malformed or out-of-bounds client request.
     InvalidRequest(String),
+    /// Region status update failed optimistic CAS fencing because `expected_epoch`
+    /// did not match the region's `current_epoch`.
+    RegionEpochConflict {
+        region_id: String,
+        current_epoch: u64,
+        expected_epoch: u64,
+    },
+    /// Region status update attempted a disallowed lifecycle transition (e.g.
+    /// direct `Blackout -> Healthy` without passing through `Recovering`).
+    InvalidRegionTransition {
+        region_id: String,
+        from: RegionState,
+        to: RegionState,
+    },
     /// OS cryptographic entropy (`/dev/urandom`) could not be read for tunnel key generation.
     EntropyUnavailable(String),
     /// Operation timed out waiting for consensus or network I/O.
@@ -212,6 +240,22 @@ impl fmt::Display for MembershipError {
             }
             Self::InvalidConfig(msg) => write!(f, "invalid membership config: {msg}"),
             Self::InvalidRequest(msg) => write!(f, "invalid membership request: {msg}"),
+            Self::RegionEpochConflict {
+                region_id,
+                current_epoch,
+                expected_epoch,
+            } => write!(
+                f,
+                "region {region_id} epoch conflict: current={current_epoch}, expected={expected_epoch}"
+            ),
+            Self::InvalidRegionTransition {
+                region_id,
+                from,
+                to,
+            } => write!(
+                f,
+                "invalid region {region_id} state transition: {from} -> {to}"
+            ),
             Self::EntropyUnavailable(msg) => write!(f, "tunnel key entropy unavailable: {msg}"),
             Self::Timeout => write!(f, "membership operation timed out"),
             Self::Stopped => write!(f, "membership service stopped"),
