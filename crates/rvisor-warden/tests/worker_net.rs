@@ -768,10 +768,16 @@ impl Worker {
             peer_key_file: None,
             cgroup_root: None,
             pager_admin_sock: None,
+            gpu_broker_cgroup_parent: None,
+            gpu_broker_uid: None,
+            gpu_broker_gid: None,
+            nvidia_driver_layer: None,
             net,
             spec_validator: None,
             snapshot_committed_hook: None,
             job_lifecycle_hooks: Vec::new(),
+            gpu_broker_manager: None,
+            gpu_scrub_adapter: None,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);

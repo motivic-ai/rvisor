@@ -12,7 +12,10 @@ use std::time::UNIX_EPOCH;
 
 use rvisor_kernel_arch::arm64::CpuFeatures as Arm64CpuFeatures;
 use rvisor_kernel_arch::x86_64::CpuFeatures as X86_64CpuFeatures;
-use rvisor_protocol::{Digest, HostArch, HostProbe};
+use rvisor_protocol::{
+    Digest, GpuSlotClass, HostArch, HostProbe, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES,
+};
+use rvisor_warden_gpu::inventory::{GpuSlotDetail, HostGpuInventory, host_gpu_inventory};
 
 /// CLI-supplied parameters folded into the host capability probe.
 #[derive(Clone, Debug)]
@@ -54,7 +57,14 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
     );
     let user_va_bits = detect_user_va_bits(arch);
     let has_kvm = detect_kvm_available();
-    let gpu_count = detect_gpu_count();
+    let gpu_classes = detect_gpu_classes();
+    let gpu_count = if !gpu_classes.is_empty() {
+        gpu_classes
+            .iter()
+            .fold(0u16, |acc, c| acc.saturating_add(c.count))
+    } else {
+        detect_gpu_count()
+    };
     let warden_build_digest = compute_warden_build_fingerprint(&opts.warden_bin);
 
     HostProbe {
@@ -71,7 +81,7 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
         page_size_bytes,
         user_va_bits,
         warden_build_digest,
-        gpu_classes: Vec::new(),
+        gpu_classes,
     }
 }
 
@@ -351,6 +361,139 @@ fn detect_gpu_count() -> u16 {
     #[cfg(not(target_os = "linux"))]
     {
         0
+    }
+}
+
+/// Fast, non-blocking host GPU slot class probe for `HostProbe::gpu_classes`.
+///
+/// Returns an empty vector on non-Linux hosts, hosts without an NVIDIA driver,
+/// or hosts with zero assignable GPU slots without ever failing `probe_host`.
+pub fn detect_gpu_classes() -> Vec<GpuSlotClass> {
+    #[cfg(target_os = "linux")]
+    {
+        // Fast O(1) stat on non-GPU hosts: avoid scanning procfs/sysfs when NVIDIA is absent.
+        if !Path::new("/proc/driver/nvidia/version").exists() {
+            return Vec::new();
+        }
+        probe_gpu_classes_from_root(Path::new("/"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Probe `HostProbe::gpu_classes` from a filesystem `root` (e.g. `"/"` in production
+/// or a synthetic procfs/sysfs tree in tests).
+///
+/// Calls [`rvisor_warden_gpu::inventory::host_gpu_inventory`] and best-effort
+/// [`rvisor_warden_gpu::inventory::NvidiaHost::populate_driver_details`], falling back
+/// cleanly to sysfs/procfs details if `/dev/nvidiactl` is unavailable and returning an
+/// empty vector if the host has no assignable GPUs or procfs/sysfs is absent.
+pub fn probe_gpu_classes_from_root(root: &Path) -> Vec<GpuSlotClass> {
+    let Ok(mut inv) = host_gpu_inventory(root) else {
+        return Vec::new();
+    };
+    if let Some(ref mut nv) = inv.nvidia {
+        // Best-effort RM enrichment; ignore errors when /dev/nvidiactl is absent or unusable.
+        let _ = nv.populate_driver_details();
+    }
+    probe_gpu_classes_from_inventory(&inv)
+}
+
+/// Convert assignable NVIDIA slots in `inv` into wire-ordered [`GpuSlotClass`] entries
+/// suitable for `HostProbe::gpu_classes`.
+///
+/// Skips excluded cards, cards without readable PCI IDs, and cards whose strings exceed
+/// wire limits. Whole GPUs carry an empty `mig_profile`; MIG slices carry a non-empty
+/// profile tag so schedulers and autoscalers treat them as non-checkpointable MIG slots.
+pub fn probe_gpu_classes_from_inventory(inv: &HostGpuInventory) -> Vec<GpuSlotClass> {
+    let Some(ref nv) = inv.nvidia else {
+        return Vec::new();
+    };
+    if nv.driver_version.len() > MAX_GPU_CLASS_STRING_LEN {
+        return Vec::new();
+    }
+    let assignable = nv.assignable_slots();
+    if assignable.is_empty() {
+        return Vec::new();
+    }
+
+    let mut details: Vec<GpuSlotDetail> = Vec::with_capacity(assignable.len());
+    for slot in assignable {
+        // `slot_classes` keys each slot by `(host_minor, mig_gi_id)`; deduplicate when
+        // a single MIG GPU Instance exposes multiple Compute Instances.
+        if details
+            .iter()
+            .any(|d| (d.host_minor, d.mig_gi_id) == (slot.host_minor, slot.mig_gi_id))
+        {
+            continue;
+        }
+        let Some(gpu) = nv.gpus.iter().find(|g| g.device.minor == slot.host_minor) else {
+            continue;
+        };
+        if gpu.excluded
+            || gpu.pci_vendor_id.is_none()
+            || gpu.pci_device_id.is_none()
+            || gpu.model.len() > MAX_GPU_CLASS_STRING_LEN
+        {
+            continue;
+        }
+        let gi_ids = gpu.mig_gi_ids();
+        let (memory_mib, mig_profile) = match slot.mig_gi_id {
+            None => {
+                if !gi_ids.is_empty() {
+                    continue;
+                }
+                let mib = gpu
+                    .vram_bytes
+                    .map_or(0, |b| u32::try_from(b / (1024 * 1024)).unwrap_or(u32::MAX));
+                (mib, String::new())
+            }
+            Some(gi) => {
+                if !gi_ids.contains(&gi) {
+                    continue;
+                }
+                let divisor = u64::try_from(gi_ids.len().max(1)).unwrap_or(1);
+                let mib = gpu.vram_bytes.map_or(0, |b| {
+                    u32::try_from((b / (1024 * 1024)) / divisor).unwrap_or(u32::MAX)
+                });
+                (mib, "mig".to_owned())
+            }
+        };
+        details.push(GpuSlotDetail {
+            host_minor: slot.host_minor,
+            mig_gi_id: slot.mig_gi_id,
+            memory_mib,
+            mig_profile,
+        });
+    }
+
+    if details.is_empty() {
+        return Vec::new();
+    }
+    match inv.slot_classes(&details) {
+        Ok(classes) => classes,
+        Err(_) => {
+            // If a host somehow exceeds `MAX_GPU_SLOT_CLASSES`, truncate gracefully.
+            let mut classes = Vec::new();
+            for detail in details {
+                if let Ok(mut one) = inv.slot_classes(&[detail])
+                    && let Some(c) = one.pop()
+                {
+                    if let Some(existing) = classes
+                        .iter_mut()
+                        .find(|e: &&mut GpuSlotClass| e.class == c.class)
+                    {
+                        existing.count = existing.count.saturating_add(c.count);
+                    } else if classes.len() < MAX_GPU_SLOT_CLASSES {
+                        classes.push(c);
+                    }
+                }
+            }
+            classes.sort_by(|a, b| a.class.cmp(&b.class));
+            classes
+        }
     }
 }
 
@@ -1162,5 +1305,102 @@ mod tests {
             probe.cpu_feature_fingerprint,
             fingerprint_x86_64_guest_view(&info.guest_view)
         );
+    }
+
+    #[test]
+    fn probe_gpu_classes_returns_empty_for_non_gpu_root() {
+        let missing =
+            std::env::temp_dir().join(format!("rvisor-probe-nonexistent-{}", std::process::id()));
+        assert!(probe_gpu_classes_from_root(&missing).is_empty());
+        assert!(probe_gpu_classes_from_inventory(&HostGpuInventory::default()).is_empty());
+    }
+
+    #[test]
+    fn probe_gpu_classes_populates_whole_and_mig_slots_from_synthetic_sysfs() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rvisor-probe-gpu-classes-{}-{seq}",
+            std::process::id()
+        ));
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+
+        write(
+            "proc/devices",
+            "Character devices:\n195 nvidia\n236 nvidia-uvm\n510 nvidia-caps\n\nBlock devices:\n",
+        );
+        write(
+            "proc/driver/nvidia/version",
+            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.105.08  Release Build\n",
+        );
+        write(
+            "proc/driver/nvidia/gpus/0000:01:00.0/information",
+            "Model: \t\t NVIDIA H100 80GB HBM3\n\
+             GPU UUID: \t GPU-11111111-2222-3333-4444-555555555555\n\
+             Bus Location: \t 0000:01:00.0\n\
+             Device Minor: \t 0\n\
+             GPU Excluded: \t No\n",
+        );
+        write("sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+        write("sys/bus/pci/devices/0000:01:00.0/device", "0x2330\n");
+
+        write(
+            "proc/driver/nvidia/gpus/0000:02:00.0/information",
+            "Model: \t\t NVIDIA A100-SXM4-80GB\n\
+             GPU UUID: \t GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n\
+             Bus Location: \t 0000:02:00.0\n\
+             Device Minor: \t 1\n\
+             GPU Excluded: \t No\n",
+        );
+        write("sys/bus/pci/devices/0000:02:00.0/vendor", "0x10de\n");
+        write("sys/bus/pci/devices/0000:02:00.0/device", "0x20b2\n");
+        write(
+            "proc/driver/nvidia/capabilities/gpu1/mig/gi1/access",
+            "DeviceFileMinor: 12\n",
+        );
+        write(
+            "proc/driver/nvidia/capabilities/gpu1/mig/gi1/ci0/access",
+            "DeviceFileMinor: 13\n",
+        );
+        write(
+            "proc/driver/nvidia/capabilities/gpu1/mig/gi2/access",
+            "DeviceFileMinor: 14\n",
+        );
+        write(
+            "proc/driver/nvidia/capabilities/gpu1/mig/gi2/ci0/access",
+            "DeviceFileMinor: 15\n",
+        );
+
+        let classes = probe_gpu_classes_from_root(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            classes.len(),
+            2,
+            "expected 1 whole GPU class + 1 MIG class: {classes:?}"
+        );
+        let mig = classes
+            .iter()
+            .find(|c| c.class.pci_device_id == 0x20b2)
+            .expect("MIG A100 class");
+        assert_eq!(mig.count, 2);
+        assert!(!mig.class.mig_profile.is_empty());
+        assert_eq!(mig.class.driver_version, "580.105.08");
+        assert_eq!(mig.model, "NVIDIA A100-SXM4-80GB");
+
+        let whole = classes
+            .iter()
+            .find(|c| c.class.pci_device_id == 0x2330)
+            .expect("whole H100 class");
+        assert_eq!(whole.count, 1);
+        assert!(whole.class.mig_profile.is_empty());
+        assert_eq!(whole.class.driver_version, "580.105.08");
+        assert_eq!(whole.model, "NVIDIA H100 80GB HBM3");
     }
 }

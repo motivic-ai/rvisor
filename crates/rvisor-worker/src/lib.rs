@@ -56,7 +56,7 @@ pub use gpu_broker::{
     ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DEFAULT_BROKER_READY_TIMEOUT, DeviceCgroupFactory,
     DeviceCgroupHandle, DeviceRule, GpuBrokerConfig, GpuBrokerError, GpuBrokerHandle,
     GpuBrokerManager, LinuxDeviceCgroupFactory, OrphanCleanupOutcome, PersistedGpuBrokerRecord,
-    WardenGpuFlags, resolve_nvidia_driver_profile,
+    WardenGpuFlags, format_nvidia_gpu_spec, resolve_nvidia_driver_profile,
 };
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook,
@@ -91,8 +91,11 @@ pub use live_upgrade::{
 pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
-pub use probe::{ProbeOptions, probe_host};
+pub use probe::{
+    ProbeOptions, detect_gpu_classes, probe_gpu_classes_from_inventory,
+    probe_gpu_classes_from_root, probe_host,
+};
 pub use telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch,
 };
-pub use worker::JoinTrace;
+pub use worker::{JoinTrace, join_request_frame_version};
