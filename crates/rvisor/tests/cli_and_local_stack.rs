@@ -349,6 +349,27 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert_eq!(batch.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&batch.stderr).contains("JobTier::Batch"));
 
+    // `--within-ms` is rejected client-side (exit 2) on non-batch tiers and accepted in `create --help`.
+    let bad_within = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["create", "--tier", "spot", "--within-ms", "60000"],
+    );
+    assert_eq!(bad_within.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_within.stderr).contains("within_ms"));
+
+    let create_help = Command::new(rvisor_bin())
+        .args(["create", "--help"])
+        .output()
+        .expect("run create --help");
+    assert!(create_help.status.success());
+    let help_text = String::from_utf8_lossy(&create_help.stdout);
+    assert!(
+        help_text.contains("--tier <on-demand|spot|batch>"),
+        "{help_text}"
+    );
+    assert!(help_text.contains("--within-ms <MS>"), "{help_text}");
+
     // Closing stdin causes `--exit-on-stdin-eof` to shut down cleanly.
     drop(stack.inner_mut().stdin.take());
     let status = stack

@@ -341,6 +341,7 @@ class Client:
         image_digest: str | None = None,
         image: str | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
+        within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
@@ -359,6 +360,20 @@ class Client:
             raise ValueError("manifest_digest is required when mode='clone'")
         if mode_enum == CreateMode.RESUME and not job_id:
             raise ValueError("job_id is required when mode='resume'")
+        if within_ms is not None:
+            if (
+                not isinstance(within_ms, int)
+                or isinstance(within_ms, bool)
+                or within_ms <= 0
+                or within_ms > 0xFFFF_FFFF_FFFF_FFFF
+            ):
+                raise ValueError(
+                    f"within_ms must be a positive u64 integer (1..2^64-1), got {within_ms!r}"
+                )
+            if tier_enum != JobTier.BATCH:
+                raise ValueError(
+                    f"within_ms is only valid when tier is 'batch' (got tier={tier_enum.value!r})"
+                )
 
         # RVRP CreateSandbox has no resume/clone mode, manifest digest, shape class, deadline, or batch tier.
         if (
@@ -368,6 +383,7 @@ class Client:
             and manifest_digest is None
             and shape_class is None
             and deadline_unix_ms is None
+            and within_ms is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
         ):
             return self._rpc.create_sandbox(
@@ -437,6 +453,8 @@ class Client:
             payload["shape_class"] = int(shape_class)
         if deadline_unix_ms is not None:
             payload["deadline_unix_ms"] = int(deadline_unix_ms)
+        if within_ms is not None:
+            payload["within_ms"] = int(within_ms)
         if wait_ready is not None:
             payload["wait_ready"] = bool(wait_ready)
         if name is not None:

@@ -290,6 +290,7 @@ class SandboxInfo:
     spec_digest: str | None = None
     image_digest: str | None = None
     exit: SandboxExit | None = None
+    batch_start_deadline_unix_ms: int | None = None
 
     @property
     def id(self) -> str:
@@ -350,6 +351,7 @@ class SandboxInfo:
             spec_digest=_opt_str(data, "spec_digest"),
             image_digest=_opt_str(data, "image_digest"),
             exit=exit_info,
+            batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
         )
 
     @classmethod
@@ -373,6 +375,8 @@ class SandboxInfo:
             out["control_endpoint"] = self.control_endpoint
         if self.tier is not None:
             out["tier"] = self.tier.value
+        if self.batch_start_deadline_unix_ms is not None:
+            out["batch_start_deadline_unix_ms"] = self.batch_start_deadline_unix_ms
         if self.preemption_outcome is not None:
             out["preemption_outcome"] = self.preemption_outcome.value
         if self.image is not None:

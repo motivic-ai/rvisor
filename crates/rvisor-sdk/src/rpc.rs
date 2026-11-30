@@ -358,6 +358,7 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
         epoch: placed.then_some(PlacementEpoch(epoch)),
         control_endpoint: None,
         tier: None,
+        batch_start_deadline_unix_ms: None,
         preemption_outcome: None,
         image: None,
         exit: None,
