@@ -678,6 +678,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                         out.push(JobSummary {
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
+                            runtime: entry.create_request.runtime,
                             state: entry.state,
                             worker_id,
                             attempt,
@@ -1698,6 +1699,7 @@ fn e2e_spot_reclaim_c5_drain_c0_cordon_c3_blocks_and_fast_termination() {
             tenant_id: 10,
             shape_class: DEFAULT_JOIN_SHAPE_CLASS,
             hardware: None,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             tier: JobTier::Spot,
             preemption_outcome: PreemptionOutcome::Move,
             epoch: PlacementEpoch(1),
