@@ -54,6 +54,7 @@ pub mod ops;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod snapshot;
 pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
@@ -143,6 +144,12 @@ pub use pty::{
     TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios, UNIX98_PTY_SLAVE_MAJOR,
     VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
+};
+pub use snapshot::{
+    DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
+    FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,
+    OpenFileSnapshot, OpenFileTarget, PipeSnapshot, RestoredVfsState, VFS_SNAPSHOT_MAGIC,
+    VFS_SNAPSHOT_VERSION, VfsSnapshot, VfsSnapshotError,
 };
 pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
 pub use tmpfs::{
