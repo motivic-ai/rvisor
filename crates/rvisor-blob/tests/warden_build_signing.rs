@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ring::rand::SystemRandom;
 use ring::signature::Ed25519KeyPair;
 use rvisor_blob::split::{
-    BlobSlice, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, WARDEN_BUILD_MAGIC,
-    WARDEN_BUILD_VERSION, WardenBuildManifest, WardenBuildMetadata, WardenBuildSigner,
-    WardenBuildTrustStore, fetch_and_verify_warden_build, package_signed_warden_build,
-    verify_warden_build_manifest,
+    BlobSlice, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, MAX_WARDEN_BUILD_CHUNKS,
+    WARDEN_BUILD_MAGIC, WARDEN_BUILD_SIG_DOMAIN, WARDEN_BUILD_VERSION, WardenBuildManifest,
+    WardenBuildMetadata, WardenBuildSigner, WardenBuildTrustStore, fetch_and_verify_warden_build,
+    package_signed_warden_build, verify_warden_build_manifest,
 };
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobStore, IndexEnvelope, IndexKind, MemoryStore, hash_data,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, IndexKind, MemoryStore,
+    hash_data,
 };
 
 fn sample_meta() -> WardenBuildMetadata {
@@ -386,6 +389,39 @@ fn tamper_detection_store_corruption_envelope_and_wire_errors() {
         ));
     }
 
+    // 3b. Re-wrapping legitimately signed payload with duplicate IndexEnvelope::refs.
+    {
+        let mut dup_refs = orig_env.refs.clone();
+        dup_refs.push(orig_env.refs[0]);
+        let bad_id = store_with_raw_payload(
+            &store,
+            IndexKind::BuildIndex,
+            dup_refs,
+            orig_env.payload.clone(),
+        );
+        assert!(matches!(
+            verify_warden_build_manifest(&store, &bad_id, &trust),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+
+    // 3c. Re-wrapping legitimately signed payload with reordered IndexEnvelope::refs.
+    {
+        let mut reordered_refs = orig_env.refs.clone();
+        assert!(reordered_refs.len() >= 2);
+        reordered_refs.swap(0, 1);
+        let bad_id = store_with_raw_payload(
+            &store,
+            IndexKind::BuildIndex,
+            reordered_refs,
+            orig_env.payload.clone(),
+        );
+        assert!(matches!(
+            verify_warden_build_manifest(&store, &bad_id, &trust),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+
     // 4. Trailing garbage bytes after signature.
     {
         let mut payload = orig_manifest.encode().expect("encode");
@@ -581,4 +617,328 @@ fn validation_rejects_invalid_inputs_and_malformed_manifests() {
         WardenBuildManifest::decode(&raw),
         Err(BlobError::InvalidFormat(_))
     ));
+
+    // cap == 0 rejected in package_signed_warden_build.
+    assert!(matches!(
+        package_signed_warden_build(&store, b"hello", sample_meta(), 0, &signer),
+        Err(BlobError::InvalidBlobCap(0))
+    ));
+
+    // Invalid key_id rejected on WardenBuildSigner::generate and from_pkcs8.
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate pkcs8");
+    let oversized_key_id = "k".repeat(65);
+    for bad_key_id in ["", "bad\0key", "bad\nkey", oversized_key_id.as_str()] {
+        assert!(
+            matches!(
+                WardenBuildSigner::generate(bad_key_id),
+                Err(BlobError::InvalidFormat(_))
+            ),
+            "expected InvalidFormat for generate({bad_key_id:?})"
+        );
+        assert!(
+            matches!(
+                WardenBuildSigner::from_pkcs8(bad_key_id, pkcs8.as_ref()),
+                Err(BlobError::InvalidFormat(_))
+            ),
+            "expected InvalidFormat for from_pkcs8({bad_key_id:?})"
+        );
+    }
+}
+
+struct GuardedDataStore<'a, S: BlobStore> {
+    inner: &'a S,
+    data_gets: AtomicUsize,
+    fail_on_data_get: bool,
+}
+
+impl<'a, S: BlobStore> GuardedDataStore<'a, S> {
+    fn new(inner: &'a S, fail_on_data_get: bool) -> Self {
+        Self {
+            inner,
+            data_gets: AtomicUsize::new(0),
+            fail_on_data_get,
+        }
+    }
+
+    fn data_gets(&self) -> usize {
+        self.data_gets.load(Ordering::SeqCst)
+    }
+}
+
+impl<S: BlobStore> BlobStore for GuardedDataStore<'_, S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        if id.tag.class() == BlobClass::Data {
+            self.data_gets.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !self.fail_on_data_get,
+                "unexpected data chunk get({id:?}) before manifest/size checks"
+            );
+        }
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        if id.tag.class() == BlobClass::Data {
+            self.data_gets.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !self.fail_on_data_get,
+                "unexpected data chunk get_range({id:?}) before manifest/size checks"
+            );
+        }
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn fetch_fetches_zero_data_chunks_on_invalid_signature_or_oversized_binary() {
+    let store = MemoryStore::new();
+    let signer = WardenBuildSigner::generate("prod-key").expect("signer");
+    let mut trust = WardenBuildTrustStore::new();
+    trust
+        .add_key(signer.key_id(), signer.public_key())
+        .expect("add_key");
+
+    let binary = make_deterministic_binary(9000);
+    let (build_id, orig_manifest) =
+        package_signed_warden_build(&store, &binary, sample_meta(), 4096, &signer)
+            .expect("package");
+    let orig_env = store.get_index(&build_id).expect("get_index");
+
+    // 1. Invalid signature -> zero data chunk gets.
+    let mut bad_sig_manifest = orig_manifest.clone();
+    bad_sig_manifest.signature[0] ^= 0x80;
+    let bad_sig_id = store_with_raw_payload(
+        &store,
+        IndexKind::BuildIndex,
+        orig_env.refs.clone(),
+        bad_sig_manifest.encode().expect("encode"),
+    );
+
+    let guarded_bad_sig = GuardedDataStore::new(&store, true);
+    assert!(matches!(
+        fetch_and_verify_warden_build(&guarded_bad_sig, &bad_sig_id, &trust, 9000),
+        Err(BlobError::Unauthorized(_))
+    ));
+    assert_eq!(guarded_bad_sig.data_gets(), 0);
+
+    // 2. Untrusted signer -> zero data chunk gets.
+    let rogue = WardenBuildSigner::generate("rogue-key").expect("rogue");
+    let (rogue_id, _) = package_signed_warden_build(&store, &binary, sample_meta(), 4096, &rogue)
+        .expect("package rogue");
+    let guarded_rogue = GuardedDataStore::new(&store, true);
+    assert!(matches!(
+        fetch_and_verify_warden_build(&guarded_rogue, &rogue_id, &trust, 9000),
+        Err(BlobError::Unauthorized(_))
+    ));
+    assert_eq!(guarded_rogue.data_gets(), 0);
+
+    // 3. binary_len > max_binary_bytes -> zero data chunk gets.
+    let guarded_oversized = GuardedDataStore::new(&store, true);
+    assert!(matches!(
+        fetch_and_verify_warden_build(&guarded_oversized, &build_id, &trust, 8999),
+        Err(BlobError::OutOfBounds {
+            offset: 0,
+            len: 9000,
+            total: 8999,
+        })
+    ));
+    assert_eq!(guarded_oversized.data_gets(), 0);
+
+    // 4. Sanity check: valid fetch counts all 3 data chunk gets.
+    let counting = GuardedDataStore::new(&store, false);
+    let (_, reassembled) =
+        fetch_and_verify_warden_build(&counting, &build_id, &trust, 9000).expect("valid fetch");
+    assert_eq!(reassembled, binary);
+    assert_eq!(counting.data_gets(), orig_manifest.chunks.len());
+}
+
+#[test]
+fn decode_rejects_truncated_and_oversized_inputs() {
+    let store = MemoryStore::new();
+    let signer = WardenBuildSigner::generate("prod-key").expect("signer");
+    let binary = make_deterministic_binary(5000);
+    let (_, manifest) = package_signed_warden_build(&store, &binary, sample_meta(), 4096, &signer)
+        .expect("package");
+    let valid_bytes = manifest.encode().expect("encode");
+
+    // Truncated inputs across magic, header, strings, chunk table, and signature.
+    for cut in [
+        0usize,
+        3,
+        5,
+        10,
+        40,
+        valid_bytes.len() - 65,
+        valid_bytes.len() - 1,
+    ] {
+        assert!(
+            matches!(
+                WardenBuildManifest::decode(&valid_bytes[..cut]),
+                Err(BlobError::BufferTooShort { .. })
+            ),
+            "expected BufferTooShort for truncation at {cut}"
+        );
+    }
+
+    // Oversized build_version (> 128 bytes).
+    {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&WARDEN_BUILD_MAGIC);
+        raw.extend_from_slice(&WARDEN_BUILD_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(129u16).to_le_bytes());
+        raw.extend_from_slice(&[b'a'; 129]);
+        assert!(matches!(
+            WardenBuildManifest::decode(&raw),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+
+    // Oversized target_arch (> 64 bytes).
+    {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&WARDEN_BUILD_MAGIC);
+        raw.extend_from_slice(&WARDEN_BUILD_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(5u16).to_le_bytes());
+        raw.extend_from_slice(b"1.0.0");
+        raw.extend_from_slice(&(65u16).to_le_bytes());
+        raw.extend_from_slice(&[b'x'; 65]);
+        assert!(matches!(
+            WardenBuildManifest::decode(&raw),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+
+    // Oversized chunk_count (> MAX_WARDEN_BUILD_CHUNKS).
+    {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&WARDEN_BUILD_MAGIC);
+        raw.extend_from_slice(&WARDEN_BUILD_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(5u16).to_le_bytes());
+        raw.extend_from_slice(b"1.0.0");
+        raw.extend_from_slice(&(6u16).to_le_bytes());
+        raw.extend_from_slice(b"x86_64");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&4096u64.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 32]);
+        raw.extend_from_slice(&4096u32.to_le_bytes());
+        raw.extend_from_slice(&((MAX_WARDEN_BUILD_CHUNKS as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            WardenBuildManifest::decode(&raw),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+
+    // Oversized signer_key_id (> 64 bytes).
+    {
+        let c0 = hash_data(&[1u8; 1024]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&WARDEN_BUILD_MAGIC);
+        raw.extend_from_slice(&WARDEN_BUILD_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(5u16).to_le_bytes());
+        raw.extend_from_slice(b"1.0.0");
+        raw.extend_from_slice(&(6u16).to_le_bytes());
+        raw.extend_from_slice(b"x86_64");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1024u64.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 32]);
+        raw.extend_from_slice(&4096u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&c0.to_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1024u32.to_le_bytes());
+        raw.extend_from_slice(&(65u16).to_le_bytes());
+        raw.extend_from_slice(&[b'k'; 65]);
+        raw.extend_from_slice(&[0u8; ED25519_SIGNATURE_LEN]);
+        assert!(matches!(
+            WardenBuildManifest::decode(&raw),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+
+    // Trailing bytes after signature.
+    {
+        let mut oversized = valid_bytes;
+        oversized.push(0x99);
+        assert!(matches!(
+            WardenBuildManifest::decode(&oversized),
+            Err(BlobError::InvalidFormat(_))
+        ));
+    }
+}
+
+#[test]
+fn domain_separation_rejects_raw_unsigned_signature() {
+    let store = MemoryStore::new();
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate pkcs8");
+    let raw_keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("raw keypair");
+    let signer = WardenBuildSigner::from_pkcs8("domain-key", pkcs8.as_ref()).expect("signer");
+
+    let mut trust = WardenBuildTrustStore::new();
+    trust
+        .add_key(signer.key_id(), signer.public_key())
+        .expect("add_key");
+
+    let binary = make_deterministic_binary(5000);
+    let (build_id, mut manifest) =
+        package_signed_warden_build(&store, &binary, sample_meta(), 4096, &signer)
+            .expect("package");
+    let orig_env = store.get_index(&build_id).expect("get_index");
+
+    let unsigned = manifest.encode_unsigned().expect("encode_unsigned");
+
+    // Signing raw unsigned bytes WITHOUT WARDEN_BUILD_SIG_DOMAIN must fail verification.
+    let raw_sig: [u8; ED25519_SIGNATURE_LEN] = raw_keypair
+        .sign(&unsigned)
+        .as_ref()
+        .try_into()
+        .expect("64-byte sig");
+    assert!(matches!(
+        trust.verify_signature(signer.key_id(), &unsigned, &raw_sig),
+        Err(BlobError::Unauthorized(_))
+    ));
+
+    manifest.signature = raw_sig;
+    let bad_id = store_with_raw_payload(
+        &store,
+        IndexKind::BuildIndex,
+        orig_env.refs.clone(),
+        manifest.encode().expect("encode"),
+    );
+    assert!(matches!(
+        verify_warden_build_manifest(&store, &bad_id, &trust),
+        Err(BlobError::Unauthorized(_))
+    ));
+
+    // Signing WITH WARDEN_BUILD_SIG_DOMAIN using the same keypair passes verification.
+    let mut domain_msg = Vec::with_capacity(WARDEN_BUILD_SIG_DOMAIN.len() + unsigned.len());
+    domain_msg.extend_from_slice(WARDEN_BUILD_SIG_DOMAIN);
+    domain_msg.extend_from_slice(&unsigned);
+    let domain_sig: [u8; ED25519_SIGNATURE_LEN] = raw_keypair
+        .sign(&domain_msg)
+        .as_ref()
+        .try_into()
+        .expect("64-byte sig");
+    trust
+        .verify_signature(signer.key_id(), &unsigned, &domain_sig)
+        .expect("domain-separated signature passes");
 }

@@ -726,6 +726,17 @@ impl WardenBuildTrustStore {
     }
 }
 
+fn canonical_chunk_refs(chunks: &[BlobSlice]) -> Vec<BlobId> {
+    let mut seen = HashSet::with_capacity(chunks.len());
+    let mut refs = Vec::with_capacity(chunks.len());
+    for slice in chunks {
+        if seen.insert(slice.blob_id) {
+            refs.push(slice.blob_id);
+        }
+    }
+    refs
+}
+
 /// Split `binary` into fixed-offset capped data blobs, sign a [`WardenBuildManifest`], and store
 /// it in an [`IndexKind::BuildIndex`] [`IndexEnvelope`].
 ///
@@ -776,13 +787,7 @@ pub fn package_signed_warden_build<S: BlobStore + ?Sized>(
     let mut payload = unsigned;
     payload.extend_from_slice(&signature);
 
-    let mut seen = HashSet::with_capacity(manifest.chunks.len());
-    let mut refs = Vec::with_capacity(manifest.chunks.len());
-    for slice in &manifest.chunks {
-        if seen.insert(slice.blob_id) {
-            refs.push(slice.blob_id);
-        }
-    }
+    let refs = canonical_chunk_refs(&manifest.chunks);
 
     let env = IndexEnvelope::new(IndexKind::BuildIndex, refs, payload);
     let (build_index_id, _meta) = store.put_index(&env)?;
@@ -824,11 +829,10 @@ pub fn verify_warden_build_manifest<S: BlobStore + ?Sized>(
 
     let (manifest, unsigned) = WardenBuildManifest::decode_with_unsigned(&env.payload)?;
 
-    let chunk_ids: HashSet<BlobId> = manifest.chunks.iter().map(|s| s.blob_id).collect();
-    let ref_ids: HashSet<BlobId> = env.refs.iter().copied().collect();
-    if ref_ids != chunk_ids {
+    let expected_refs = canonical_chunk_refs(&manifest.chunks);
+    if env.refs != expected_refs {
         return Err(BlobError::InvalidFormat(
-            "warden build index envelope refs do not match manifest chunk BlobIds".into(),
+            "warden build index envelope refs do not match canonical manifest chunk BlobIds".into(),
         ));
     }
 
