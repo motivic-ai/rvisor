@@ -217,19 +217,23 @@ const STUB_CODE_SIZE: u64 = 0x0_4000;
 /// Stub read-only MM request & immutable config page (`+0x04000..+0x05000`).
 const MM_REQ_OFFSET: u64 = 0x0_4000;
 const MM_REQ_SIZE: usize = 0x0_1000;
-/// RW process-wide shared page: MM response channel and MM-thread BPF template (`+0x05000..+0x06000`).
-const PROC_SHM_OFFSET: u64 = 0x0_5000;
-const PROC_SHM_SIZE: usize = 0x0_1000;
 /// Warden-only mapping of the MM reply memfd (never mapped in the stub).
 const MM_REPLY_SIZE: usize = 0x1000;
-/// 4 KiB `PROT_NONE` guard, then the 32 KiB MM-thread stack (`+0x07000..+0x0f000`).
-const STUB_MM_STACK_OFFSET: u64 = 0x0_7000;
+/// 4 KiB `PROT_NONE` guard (`+0x05000`), then the 32 KiB MM-thread stack (`+0x06000..+0x0e000`),
+/// followed by a 4 KiB `PROT_NONE` guard (`+0x0e000`).
+const STUB_MM_STACK_OFFSET: u64 = 0x0_6000;
 const STUB_MM_STACK_SIZE: u64 = 0x0_8000;
 const STUB_MM_STACK_TOP: u64 = STUB_MM_STACK_OFFSET + STUB_MM_STACK_SIZE;
+/// RW process-wide shared page: MM response channel and MM-thread BPF template (`+0x0f000..+0x10000`).
+/// Sits immediately before [`VCPU_SHM_OFFSET`] so both share a single `rw_shm_fd` memfd mapping.
+const PROC_SHM_OFFSET: u64 = 0x0_f000;
+const PROC_SHM_SIZE: usize = 0x0_1000;
 /// Per-thread RW shared pages, one 4 KiB [`VcpuShm`] per vCPU slot (`+0x10000..+0x110000`).
 const VCPU_SHM_OFFSET: u64 = 0x1_0000;
 const VCPU_SHM_STRIDE: u64 = 0x1000;
 const VCPU_SHM_SIZE: usize = (MAX_VCPU_THREADS * VCPU_SHM_STRIDE) as usize;
+/// Consolidated RW shared-memory memfd size (`ProcShm` + `VcpuShm` array, `+0x0f000..+0x110000`).
+const RW_SHM_SIZE: usize = PROC_SHM_SIZE + VCPU_SHM_SIZE;
 /// Per-thread 64 KiB strides (4 KiB guard + 60 KiB `sigaltstack`), slot `i` at
 /// `+ALTSTACK_OFFSET + i * ALTSTACK_STRIDE`,
 /// above a 64 KiB `PROT_NONE` gap. The signal handler derives its slot from `rsp`.
@@ -289,10 +293,6 @@ const STUB_SOCK_FD: i32 = 3;
 /// Fixed stub fd of the MM reply memfd: Thread 0 `pwrite64`s each MM status byte into it.
 /// The stub never maps it, so guest code cannot write it.
 const STUB_REPLY_FD: i32 = 4;
-/// Warden-side fds handed to the spawner are first moved to `>= SPAWN_FD_MIN` so they
-/// can never collide with the fixed stub fds.
-const SPAWN_FD_MIN: usize = 10;
-const F_DUPFD_CLOEXEC: usize = 1030;
 
 /// Raw-cloned spawner thread stack size (16 KiB).
 const SPAWNER_STACK_SIZE: usize = 16 * 1024;
@@ -315,9 +315,10 @@ const VCPU_CLONE_FLAGS: usize =
 const _: () = {
     assert!(STUB_CODE_OFFSET == 0);
     assert!(STUB_CODE_OFFSET + STUB_CODE_SIZE == MM_REQ_OFFSET);
-    assert!(MM_REQ_OFFSET + (MM_REQ_SIZE as u64) == PROC_SHM_OFFSET);
-    assert!(PROC_SHM_OFFSET + (PROC_SHM_SIZE as u64) + 0x1000 == STUB_MM_STACK_OFFSET);
-    assert!(STUB_MM_STACK_TOP + 0x1000 == VCPU_SHM_OFFSET);
+    assert!(MM_REQ_OFFSET + (MM_REQ_SIZE as u64) + 0x1000 == STUB_MM_STACK_OFFSET);
+    assert!(STUB_MM_STACK_TOP + 0x1000 == PROC_SHM_OFFSET);
+    assert!(PROC_SHM_OFFSET + (PROC_SHM_SIZE as u64) == VCPU_SHM_OFFSET);
+    assert!(RW_SHM_SIZE == PROC_SHM_SIZE + VCPU_SHM_SIZE);
     assert!(VCPU_SHM_OFFSET + (VCPU_SHM_SIZE as u64) + 0x1_0000 == ALTSTACK_OFFSET);
     assert!(ALTSTACK_OFFSET.is_multiple_of(ALTSTACK_STRIDE));
     assert!(STUB_REGION_SIZE <= STUB_BASE_STEP);
@@ -481,10 +482,18 @@ const TRAPPED_SIGMASK: u64 = (1u64 << (SIGILL - 1))
 /// signals can never invoke unmapped or unexpected dispositions.
 const GUEST_BLOCKED_SIGMASK: u64 = !TRAPPED_SIGMASK;
 
+/// Bitmask of signals skipped in `.Lst_reset_sig_loop`:
+/// - `SIGKILL (9)` and `SIGSTOP (19)` cannot be caught or changed.
+/// - `TRAPPED_SIGMASK | BOOT_SIG_MASK` (`{4, 5, 7, 8, 11, 31, 63, 64}`) are
+///   immediately overwritten by `.Lst_install_sigact`.
+const RESET_SIG_SKIP_MASK: u64 =
+    TRAPPED_SIGMASK | BOOT_SIG_MASK | (1u64 << (SIGKILL - 1)) | (1u64 << (19 - 1));
+
 const _: () = {
     // Enforce signal-number ordering so every synchronous trap signal beats KICK_SIG.
     assert!(KICK_SIG == 64);
     assert!(TRAPPED_SIGMASK & BOOT_SIG_MASK == 0);
+    assert!(RESET_SIG_SKIP_MASK.count_ones() == 10);
     assert!(KICK_SIG > SIGSYS);
     assert!(SIGSYS > SIGSEGV);
     assert!(SIGSEGV > SIGFPE);
@@ -774,12 +783,12 @@ struct SpawnRequest {
     warden_pid: i32,
     code_fd: i32,
     mm_req_fd: i32,
-    proc_shm_fd: i32,
-    vcpu_shm_fd: i32,
+    rw_shm_fd: i32,
     parent_sock_fd: i32,
     child_sock_fd: i32,
-    max_fd_fallback: u32,
     reply_fd: i32,
+    max_fd_fallback: u32,
+    _pad: u32,
     probe_start_slot: u64,
     entry_off: u64,
     result: isize,
@@ -822,12 +831,11 @@ const _: () = {
     assert!(offset_of!(SpawnRequest, warden_pid) == 4);
     assert!(offset_of!(SpawnRequest, code_fd) == 8);
     assert!(offset_of!(SpawnRequest, mm_req_fd) == 12);
-    assert!(offset_of!(SpawnRequest, proc_shm_fd) == 16);
-    assert!(offset_of!(SpawnRequest, vcpu_shm_fd) == 20);
-    assert!(offset_of!(SpawnRequest, parent_sock_fd) == 24);
-    assert!(offset_of!(SpawnRequest, child_sock_fd) == 28);
+    assert!(offset_of!(SpawnRequest, rw_shm_fd) == 16);
+    assert!(offset_of!(SpawnRequest, parent_sock_fd) == 20);
+    assert!(offset_of!(SpawnRequest, child_sock_fd) == 24);
+    assert!(offset_of!(SpawnRequest, reply_fd) == 28);
     assert!(offset_of!(SpawnRequest, max_fd_fallback) == 32);
-    assert!(offset_of!(SpawnRequest, reply_fd) == 36);
     assert!(offset_of!(SpawnRequest, probe_start_slot) == 40);
     assert!(offset_of!(SpawnRequest, entry_off) == 48);
     assert!(offset_of!(SpawnRequest, result) == 56);
@@ -930,22 +938,22 @@ global_asm!(
     "js .Lst_boot_fatal",
     ".Lst_entry_upper_done:",
 
-    // 5. Reset all signals 1..=64 (except SIGKILL=9, SIGSTOP=19) to SIG_DFL so no
-    //    inherited warden signal handler pointers remain in the kernel table.
+    // 5. Reset all non-installed signals in 1..=64 to SIG_DFL so no inherited warden
+    //    signal handler pointers remain in the kernel table. Skip SIGKILL(9), SIGSTOP(19),
+    //    and the 8 signals immediately installed below (`RESET_SIG_SKIP_MASK`).
     "mov qword ptr [rsp + 0], 0",
     "mov qword ptr [rsp + 8], 0",
     "mov qword ptr [rsp + 16], 0",
     "mov qword ptr [rsp + 24], 0",
-    "mov r13d, 1",
+    "mov r14, {RESET_SIG_SKIP_MASK}",
+    "xor r13d, r13d",
     ".Lst_reset_sig_loop:",
     "cmp r13d, 64",
-    "ja .Lst_reset_sig_done",
-    "cmp r13d, 9",
-    "je .Lst_reset_sig_next",
-    "cmp r13d, 19",
-    "je .Lst_reset_sig_next",
+    "jae .Lst_reset_sig_done",
+    "bt r14, r13",
+    "jc .Lst_reset_sig_next",
     "mov eax, 13",                  // SYS_RT_SIGACTION
-    "mov edi, r13d",
+    "lea edi, [r13 + 1]",
     "mov rsi, rsp",
     "xor edx, edx",
     "mov r10d, 8",
@@ -2200,33 +2208,20 @@ global_asm!(
     "cmp rax, rcx",
     "jne .Lst_child_die_108",
 
-    // 5. Map the RW process-wide ProcShm page at stub_base + PROC_SHM_OFFSET.
+    // 5. Map the consolidated RW ProcShm + VcpuShm region at stub_base + PROC_SHM_OFFSET.
     "mov eax, 9",                                   // SYS_MMAP
     "lea rdi, [rbx + {PROC_SHM_OFFSET}]",
-    "mov rsi, {PROC_SHM_SIZE}",
+    "mov rsi, {RW_SHM_SIZE}",
     "mov edx, {PROT_RW}",
     "mov r10d, {MAP_SHARED_FIXED}",
-    "movsxd r8, dword ptr [r15 + {REQ_PROC_SHM_FD}]",
+    "movsxd r8, dword ptr [r15 + {REQ_RW_SHM_FD}]",
     "xor r9d, r9d",
     "syscall",
     "lea r12, [rbx + {PROC_SHM_OFFSET}]",
     "cmp rax, r12",
     "jne .Lst_child_die_105",
 
-    // 6. Map the RW per-thread VcpuShm array at stub_base + VCPU_SHM_OFFSET.
-    "mov eax, 9",                                   // SYS_MMAP
-    "lea rdi, [rbx + {VCPU_SHM_OFFSET}]",
-    "mov rsi, {VCPU_SHM_SIZE}",
-    "mov edx, {PROT_RW}",
-    "mov r10d, {MAP_SHARED_FIXED}",
-    "movsxd r8, dword ptr [r15 + {REQ_VCPU_SHM_FD}]",
-    "xor r9d, r9d",
-    "syscall",
-    "lea rcx, [rbx + {VCPU_SHM_OFFSET}]",
-    "cmp rax, rcx",
-    "jne .Lst_child_die_106",
-
-    // 7. Map 32 KiB MM/bootstrap stack RW at stub_base + STUB_MM_STACK_OFFSET (4 KiB guard below).
+    // 6. Map 32 KiB MM/bootstrap stack RW at stub_base + STUB_MM_STACK_OFFSET (4 KiB guards above & below).
     "mov eax, 9",                                   // SYS_MMAP
     "lea rdi, [rbx + {MM_STACK_OFF}]",
     "mov rsi, {MM_STACK_SIZE}",
@@ -2239,7 +2234,7 @@ global_asm!(
     "cmp rax, rcx",
     "jne .Lst_child_die_107",
 
-    // 8. Map the per-thread altstack array (anonymous, `MAP_NORESERVE`, 64 KiB gap below).
+    // 7. Map the per-thread altstack array (anonymous, `MAP_NORESERVE`, 64 KiB gap below).
     "mov eax, 9",                                   // SYS_MMAP
     "lea rdi, [rbx + {ALTSTACK_OFFSET}]",
     "mov rsi, {ALTSTACK_ARRAY_SIZE}",
@@ -2252,7 +2247,7 @@ global_asm!(
     "cmp rax, rcx",
     "jne .Lst_child_die_110",
 
-    // 8b. Protect slot 0's guard page (`PROT_NONE`) before slot 0 is cloned at
+    // 7b. Protect slot 0's guard page (`PROT_NONE`) before slot 0 is cloned at
     //     `__rvisor_stub_mm_start`, eliminating slot 0's `CMD_MPROTECT` RPC.
     "mov eax, 10",                                  // SYS_MPROTECT
     "lea rdi, [rbx + {ALTSTACK_OFFSET}]",
@@ -2262,7 +2257,7 @@ global_asm!(
     "test rax, rax",
     "jnz .Lst_child_die_111",
 
-    // 9. Record chosen `stub_base` and patch `stub_hi` / `stub_lo` + `fprog.filter` in the
+    // 8. Record chosen `stub_base` and patch `stub_hi` / `stub_lo` + `fprog.filter` in the
     //    MM-thread filter template (relative offsets pre-populated by the warden).
     "mov qword ptr [r12 + {OFF_PROC_STUB_BASE}], rbx",
     "mov rax, rbx",
@@ -2275,25 +2270,56 @@ global_asm!(
     "lea rcx, [r12 + {OFF_MM_BPF_FILTERS}]",
     "mov qword ptr [r12 + {OFF_MM_BPF_FPROG_FILTER}], rcx",
 
-    // 10. Place child socket at STUB_SOCK_FD (3) and close ALL other inherited fds
-    //     including 0, 1, 2 (M4), falling back to a bounded close loop if close_range fails.
-    "movsxd rdi, dword ptr [r15 + {REQ_CHILD_SOCK_FD}]",
-    "cmp edi, {STUB_SOCK_FD}",
-    "je .Lst_child_sock_ready",
-    "mov eax, 33",                                  // SYS_DUP2
+    // 9. Place child_sock -> STUB_SOCK_FD (3) and reply_fd -> STUB_REPLY_FD (4)
+    //    collision-safely (skipping no-op dup2), then close ALL other inherited fds
+    //    including 0..=2 (M4), falling back to a bounded close loop if close_range fails.
+    "movsxd r14, dword ptr [r15 + {REQ_CHILD_SOCK_FD}]",
+    "movsxd r13, dword ptr [r15 + {REQ_REPLY_FD}]",
+    "cmp r13d, {STUB_SOCK_FD}",
+    "jne .Lst_child_place_sock",
+    // reply_fd == 3: move it out before placing child_sock at 3.
+    // If child_sock == 4 (swapped), move reply_fd to 5 (neither 3 nor 4); else straight to 4.
+    "mov esi, {STUB_REPLY_FD}",
+    "cmp r14d, {STUB_REPLY_FD}",
+    "jne 1f",
+    "mov esi, {STUB_SOCK_FD_NEXT}",
+    "1:",
+    "mov eax, 33",                                  // SYS_DUP2(reply_fd, esi)
+    "mov rdi, r13",
+    "mov r13d, esi",
+    "syscall",
+    "test rax, rax",
+    "js .Lst_child_die_109",
+
+    ".Lst_child_place_sock:",
+    "cmp r14d, {STUB_SOCK_FD}",
+    "je .Lst_child_place_reply",
+    "mov eax, 33",                                  // SYS_DUP2(child_sock, STUB_SOCK_FD)
+    "mov rdi, r14",
     "mov esi, {STUB_SOCK_FD}",
     "syscall",
     "test rax, rax",
     "js .Lst_child_die_109",
-    ".Lst_child_sock_ready:",
-    "mov eax, 33",                                  // SYS_DUP2(reply_fd >= 10, STUB_REPLY_FD)
-    "movsxd rdi, dword ptr [r15 + {REQ_REPLY_FD}]",
+
+    ".Lst_child_place_reply:",
+    "cmp r13d, {STUB_REPLY_FD}",
+    "je .Lst_child_close_low",
+    "mov eax, 33",                                  // SYS_DUP2(r13, STUB_REPLY_FD)
+    "mov rdi, r13",
     "mov esi, {STUB_REPLY_FD}",
     "syscall",
     "test rax, rax",
     "js .Lst_child_die_109",
 
-    "mov eax, 3",                                   // close(0)
+    ".Lst_child_close_low:",
+    "mov eax, 436",                                 // SYS_CLOSE_RANGE(0, 2, 0)
+    "xor edi, edi",
+    "mov esi, 2",
+    "xor edx, edx",
+    "syscall",
+    "test rax, rax",
+    "jz .Lst_child_close_high",
+    "mov eax, 3",                                   // fallback: close(0)
     "xor edi, edi",
     "syscall",
     "mov eax, 3",                                   // close(1)
@@ -2303,7 +2329,8 @@ global_asm!(
     "mov edi, 2",
     "syscall",
 
-    "mov eax, 436",                                 // SYS_CLOSE_RANGE
+    ".Lst_child_close_high:",
+    "mov eax, 436",                                 // SYS_CLOSE_RANGE(5, ~0, 0)
     "mov edi, {STUB_SOCK_FD_NEXT}",
     "mov esi, 0xffffffff",
     "xor edx, edx",
@@ -2311,7 +2338,7 @@ global_asm!(
     "test rax, rax",
     "jz .Lst_child_fds_done",
 
-    // Fallback when close_range is unavailable (ENOSYS/EPERM): close 4..max_fd_fallback
+    // Fallback when close_range is unavailable (ENOSYS/EPERM): close 5..max_fd_fallback
     // plus any explicitly passed fd >= max_fd_fallback.
     "mov r13d, {STUB_SOCK_FD_NEXT}",
     "mov r14d, dword ptr [r15 + {REQ_MAX_FD_FALLBACK}]",
@@ -2337,18 +2364,12 @@ global_asm!(
     "mov eax, 3",
     "syscall",
     "3:",
-    "mov edi, dword ptr [r15 + {REQ_PROC_SHM_FD}]",
+    "mov edi, dword ptr [r15 + {REQ_RW_SHM_FD}]",
     "cmp edi, r14d",
     "jb 4f",
     "mov eax, 3",
     "syscall",
     "4:",
-    "mov edi, dword ptr [r15 + {REQ_VCPU_SHM_FD}]",
-    "cmp edi, r14d",
-    "jb 6f",
-    "mov eax, 3",
-    "syscall",
-    "6:",
     "mov edi, dword ptr [r15 + {REQ_PARENT_SOCK_FD}]",
     "cmp edi, r14d",
     "jb 5f",
@@ -2396,9 +2417,8 @@ global_asm!(
     MM_REQ_OFFSET = const MM_REQ_OFFSET,
     MM_REQ_SIZE = const MM_REQ_SIZE,
     PROC_SHM_OFFSET = const PROC_SHM_OFFSET,
-    PROC_SHM_SIZE = const PROC_SHM_SIZE,
     VCPU_SHM_OFFSET = const VCPU_SHM_OFFSET,
-    VCPU_SHM_SIZE = const VCPU_SHM_SIZE,
+    RW_SHM_SIZE = const RW_SHM_SIZE,
     ALTSTACK_OFFSET = const ALTSTACK_OFFSET,
     ALTSTACK_SHIFT = const ALTSTACK_SHIFT,
     ALTSTACK_GUARD = const ALTSTACK_GUARD,
@@ -2429,6 +2449,7 @@ global_asm!(
     KICK_SIG_MASK = const KICK_SIG_MASK,
     BOOT_SIG = const BOOT_SIG,
     GUEST_BLOCKED_SIGMASK = const GUEST_BLOCKED_SIGMASK,
+    RESET_SIG_SKIP_MASK = const RESET_SIG_SKIP_MASK,
     MAP_RESERVE_FLAGS = const MAP_RESERVE_FLAGS,
     MAP_SHARED_FIXED = const MAP_SHARED_FIXED,
     MAP_ANON_FIXED = const MAP_ANON_FIXED,
@@ -2585,8 +2606,7 @@ global_asm!(
     REQ_WARDEN_PID = const offset_of!(SpawnRequest, warden_pid),
     REQ_CODE_FD = const offset_of!(SpawnRequest, code_fd),
     REQ_MM_REQ_FD = const offset_of!(SpawnRequest, mm_req_fd),
-    REQ_PROC_SHM_FD = const offset_of!(SpawnRequest, proc_shm_fd),
-    REQ_VCPU_SHM_FD = const offset_of!(SpawnRequest, vcpu_shm_fd),
+    REQ_RW_SHM_FD = const offset_of!(SpawnRequest, rw_shm_fd),
     REQ_PARENT_SOCK_FD = const offset_of!(SpawnRequest, parent_sock_fd),
     REQ_CHILD_SOCK_FD = const offset_of!(SpawnRequest, child_sock_fd),
     REQ_REPLY_FD = const offset_of!(SpawnRequest, reply_fd),
@@ -3151,7 +3171,7 @@ fn fallback_max_close_fd() -> u32 {
     let rc = unsafe { sys::syscall4(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 0, (&raw mut rl) as usize) };
     if rc == 0 {
         rl.rlim_cur
-            .clamp((STUB_SOCK_FD + 1) as u64, FALLBACK_MAX_FD_CAP) as u32
+            .clamp((STUB_REPLY_FD + 2) as u64, FALLBACK_MAX_FD_CAP) as u32
     } else {
         FALLBACK_MAX_FD_CAP as u32
     }
@@ -3336,12 +3356,12 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
             warden_pid: 0,
             code_fd: -1,
             mm_req_fd: -1,
-            proc_shm_fd: -1,
-            vcpu_shm_fd: -1,
+            rw_shm_fd: -1,
             parent_sock_fd: -1,
             child_sock_fd: -1,
-            max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
             reply_fd: -1,
+            max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
+            _pad: 0,
             probe_start_slot: 0,
             entry_off: 0,
             result: 0,
@@ -3404,8 +3424,7 @@ impl StubSpawner {
         &self,
         code_fd: i32,
         mm_req_fd: i32,
-        proc_shm_fd: i32,
-        vcpu_shm_fd: i32,
+        rw_shm_fd: i32,
         reply_fd: i32,
         parent_sock_fd: i32,
         child_sock_fd: i32,
@@ -3423,8 +3442,7 @@ impl StubSpawner {
             core::ptr::write_volatile(&raw mut (*req_ptr).warden_pid, sys::getpid());
             core::ptr::write_volatile(&raw mut (*req_ptr).code_fd, code_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).mm_req_fd, mm_req_fd);
-            core::ptr::write_volatile(&raw mut (*req_ptr).proc_shm_fd, proc_shm_fd);
-            core::ptr::write_volatile(&raw mut (*req_ptr).vcpu_shm_fd, vcpu_shm_fd);
+            core::ptr::write_volatile(&raw mut (*req_ptr).rw_shm_fd, rw_shm_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).reply_fd, reply_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).parent_sock_fd, parent_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).child_sock_fd, child_sock_fd);
@@ -3849,13 +3867,11 @@ struct StubProcess {
     /// `Condvar::notify_all` costs a futex syscall even with no waiter.
     waiters: AtomicUsize,
     _mm_req: SharedMapping,
-    _proc_shm: SharedMapping,
-    _vcpu_shm: SharedMapping,
+    _rw_shm: SharedMapping,
     _mm_reply: SharedMapping,
     _reply_fd: OwnedFd,
     _mm_req_fd: OwnedFd,
-    _proc_shm_fd: OwnedFd,
-    _vcpu_shm_fd: OwnedFd,
+    _rw_shm_fd: OwnedFd,
 }
 
 // SAFETY: The raw pointers stay mapped for the lifetime of `StubProcess` (owned
@@ -3882,28 +3898,14 @@ impl StubProcess {
         let code_fd = stub_code_memfd()?;
         let spawner = global_spawner()?;
         let mm_req_fd = create_memfd(b"rvisor-systrap-mmreq\0", sys::MFD_CLOEXEC, MM_REQ_SIZE)?;
-        let proc_shm_fd = create_memfd(b"rvisor-systrap-proc\0", sys::MFD_CLOEXEC, PROC_SHM_SIZE)?;
-        let vcpu_shm_fd = create_memfd(b"rvisor-systrap-vcpu\0", sys::MFD_CLOEXEC, VCPU_SHM_SIZE)?;
+        let rw_shm_fd = create_memfd(b"rvisor-systrap-shm\0", sys::MFD_CLOEXEC, RW_SHM_SIZE)?;
         let reply_fd = create_memfd(b"rvisor-systrap-reply\0", sys::MFD_CLOEXEC, MM_REPLY_SIZE)?;
         let mm_req = SharedMapping::new(&mm_req_fd, MM_REQ_SIZE)?;
-        let proc_shm = SharedMapping::new(&proc_shm_fd, PROC_SHM_SIZE)?;
-        let vcpu_shm = SharedMapping::new(&vcpu_shm_fd, VCPU_SHM_SIZE)?;
+        let rw_shm = SharedMapping::new(&rw_shm_fd, RW_SHM_SIZE)?;
         let mm_reply = SharedMapping::new(&reply_fd, MM_REPLY_SIZE)?;
-        // SAFETY: `F_DUPFD_CLOEXEC` on a live fd returns a new fd `>= SPAWN_FD_MIN`.
-        let reply_fd_high = OwnedFd::new(
-            sys::decode_ret(unsafe {
-                sys::syscall3(
-                    sys::SYS_FCNTL,
-                    reply_fd.as_raw_fd() as isize as usize,
-                    F_DUPFD_CLOEXEC,
-                    SPAWN_FD_MIN,
-                )
-            })
-            .map_err(errno_to_platform_error)? as i32,
-        );
         let mm_req_ptr = mm_req.addr as *mut MmReqPage;
-        let proc_shm_ptr = proc_shm.addr as *mut ProcShm;
-        let vcpu_shm_ptr = vcpu_shm.addr as *mut VcpuShm;
+        let proc_shm_ptr = rw_shm.addr as *mut ProcShm;
+        let vcpu_shm_ptr = (rw_shm.addr + PROC_SHM_SIZE) as *mut VcpuShm;
         let (parent_sock, child_sock) = create_socketpair()?;
 
         // Read-only file description for `mm_req_fd` so the stub's mapping has
@@ -3945,13 +3947,11 @@ impl StubProcess {
         let pid = spawner.spawn_stub(
             code_fd.as_raw_fd(),
             mm_req_ro.as_raw_fd(),
-            proc_shm_fd.as_raw_fd(),
-            vcpu_shm_fd.as_raw_fd(),
-            reply_fd_high.as_raw_fd(),
+            rw_shm_fd.as_raw_fd(),
+            reply_fd.as_raw_fd(),
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
         )?;
-        drop(reply_fd_high);
         drop(child_sock);
         drop(mm_req_ro);
 
@@ -3986,13 +3986,11 @@ impl StubProcess {
             pool_cv: Condvar::new(),
             waiters: AtomicUsize::new(0),
             _mm_req: mm_req,
-            _proc_shm: proc_shm,
-            _vcpu_shm: vcpu_shm,
+            _rw_shm: rw_shm,
             _mm_reply: mm_reply,
             _reply_fd: reply_fd,
             _mm_req_fd: mm_req_fd,
-            _proc_shm_fd: proc_shm_fd,
-            _vcpu_shm_fd: vcpu_shm_fd,
+            _rw_shm_fd: rw_shm_fd,
         };
 
         // Thread 0 replies 0 on the reply memfd once its MM filter is installed and slot 0
