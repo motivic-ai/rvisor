@@ -685,11 +685,31 @@ fn device_mmio_teardown_with_live_mappings_and_no_descriptor_leak<P: Backend>() 
     }
 
     // Destroy one space with its device mapping still present.
-    let stub_pid = sb.plat.stub_pid(sb.space).expect("live stub");
+    let destroyed_pid = sb.plat.stub_pid(sb.space).expect("live stub");
     sb.plat
         .destroy_address_space(sb.space)
         .expect("destroy with live mapping");
-    assert!(!std::path::Path::new(&format!("/proc/{stub_pid}")).exists());
+    // `SIGKILL` tears down the stub's address space and descriptors immediately;
+    // backends with non-blocking reap queues may keep the dead PID as a zombie
+    // until a later sweep or `drop(plat)`.
+    let dead_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{destroyed_pid}/status"));
+        let is_dead = match status {
+            Err(_) => true,
+            Ok(s) => s
+                .lines()
+                .any(|l| l.starts_with("State:\tZ") || l.starts_with("State:\tX")),
+        };
+        if is_dead {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < dead_deadline,
+            "destroyed stub {destroyed_pid} stayed alive after destroy_address_space"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(sb.host_read(DEV_ADDR), 0xaaaa);
     assert_eq!(sb.load(other, DEV_ADDR), Ok(0xaaaa));
 
@@ -736,6 +756,7 @@ fn device_mmio_teardown_with_live_mappings_and_no_descriptor_leak<P: Backend>() 
     let Sandbox { plat, vcpu, .. } = sb;
     plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
     drop(plat);
+    assert!(!std::path::Path::new(&format!("/proc/{destroyed_pid}")).exists());
     assert!(!std::path::Path::new(&format!("/proc/{stub_pid}")).exists());
 }
 
