@@ -243,6 +243,7 @@ fn snapshot_compare_matches_density_only_when_size_bytes_matches() {
         note: None,
     };
     let make_report = |density_size_bytes: u64, avg_pss: f64, p50_ms: f64| SnapshotBenchReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: "linux",
         host_arch: "x86_64",
         host_cpus: 8,

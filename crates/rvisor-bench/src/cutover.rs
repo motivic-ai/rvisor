@@ -151,6 +151,7 @@ pub struct CutoverRow {
 /// Full benchmark report for `rvisor-bench cutover`.
 #[derive(Clone, Debug)]
 pub struct CutoverReport {
+    pub binary_version: String,
     pub host: String,
     pub iters: usize,
     pub warmup: usize,
@@ -168,8 +169,8 @@ impl CutoverReport {
         );
         let _ = writeln!(
             out,
-            "host: {} | iters={} warmup={} | SCM_RIGHTS batch_limit={} (Linux SCM_MAX_FD=253)",
-            self.host, self.iters, self.warmup, self.max_fds_per_scm_msg
+            "host: {} | binary_version: {} | iters={} warmup={} | SCM_RIGHTS batch_limit={} (Linux SCM_MAX_FD=253)",
+            self.host, self.binary_version, self.iters, self.warmup, self.max_fds_per_scm_msg
         );
         let _ = writeln!(out);
         let _ = writeln!(
@@ -240,7 +241,8 @@ impl CutoverReport {
         let mut out = String::new();
         let _ = write!(
             out,
-            "{{\"benchmark\":\"cutover\",\"host\":\"{}\",\"iters\":{},\"warmup\":{},\"max_fds_per_scm_msg\":{},\"rows\":[",
+            "{{\"benchmark\":\"cutover\",\"binary_version\":\"{}\",\"host\":\"{}\",\"iters\":{},\"warmup\":{},\"max_fds_per_scm_msg\":{},\"rows\":[",
+            json_escape(&self.binary_version),
             json_escape(&self.host),
             self.iters,
             self.warmup,
@@ -613,6 +615,7 @@ pub fn run_cutover_benchmark(cfg: &CutoverBenchConfig) -> Result<CutoverReport, 
     }
 
     Ok(CutoverReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host: host_label(),
         iters: cfg.iters,
         warmup: cfg.warmup,
