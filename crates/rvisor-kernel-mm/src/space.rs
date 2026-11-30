@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_STACK,
@@ -24,6 +24,7 @@ use crate::active::{ActiveRun, ActiveState};
 use crate::device::{DeviceInstall, DeviceRun, DeviceRuns};
 use crate::error::{FaultError, FaultResolution, MmError};
 use crate::file_content::{FileContentSlot, PendingRmapUnpin, RmapEntry};
+use crate::pinned::{PinnedRanges, split_run_by_pinned};
 use crate::platform_ops::PlatformOps;
 use crate::trampoline::{TrampolineConfig, resolve_and_validate_trampoline};
 use crate::types::{
@@ -175,6 +176,9 @@ pub(crate) struct SpaceSlot {
     pub(crate) active: RwLock<ActiveState>,
     /// Installed device mappings; accessed ONLY under `active_lock`, like `active`.
     pub(crate) devices: RwLock<DeviceRuns>,
+    /// Active guest backing-extent pins (leaf `Mutex`; cloned into `PinHold` so drops
+    /// never acquire any `MmManager` lock).
+    pub(crate) pinned: Arc<Mutex<PinnedRanges>>,
 }
 
 /// Manager owning the columnar `AddressSpace`, `Mapping`, and `FileContent` tables,
@@ -640,6 +644,7 @@ impl<P: Platform> MmManager<P> {
             vma_index: RwLock::new(VmaIndex::new()),
             active: RwLock::new(active_state),
             devices: RwLock::new(DeviceRuns::default()),
+            pinned: Arc::new(Mutex::new(PinnedRanges::default())),
         });
         self.install_slot(as_handle, Arc::clone(&slot));
 
@@ -1419,7 +1424,8 @@ impl<P: Platform> MmManager<P> {
             for i in range.clone() {
                 let run = active.runs()[i];
                 if let Some(cur_inst) = run.installed_prot {
-                    let safe_prot = self.safe_mprotect_installed_prot(new_prot, cur_inst, run);
+                    let safe_prot =
+                        self.safe_mprotect_installed_prot(&slot, new_prot, cur_inst, run);
                     if safe_prot != cur_inst {
                         ops.push((i, run.guest_range(), run.slice, safe_prot));
                     }
@@ -1546,8 +1552,75 @@ impl<P: Platform> MmManager<P> {
                 .write(&self.as_table, as_handle)
                 .ok_or(MmError::InvalidAddressSpace)?;
             drop(map_w);
-            let released = self.unmap_active_ranges_locked(active_w, &slot, &discard)?;
-            self.release_slices(released);
+            let pinned_slices = slot
+                .pinned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot_slices();
+            if pinned_slices.is_empty() {
+                let released = self.unmap_active_ranges_locked(active_w, &slot, &discard)?;
+                self.release_slices(released);
+            } else {
+                // Never discard or relocate pinned backing extents: zero pinned pages
+                // in-place for MADV_DONTNEED and leave them untouched for MADV_FREE.
+                let mut unpinned_discard: Vec<(u64, u64)> = Vec::new();
+                let mut pinned_to_zero: Vec<ExtentSlice> = Vec::new();
+                {
+                    let active = slot
+                        .active
+                        .try_read()
+                        .expect("active_lock guarantees exclusivity");
+                    for &(s, e) in &discard {
+                        let r = active.overlapping_range(s, e);
+                        for &run in &active.runs()[r] {
+                            let ov_start = run.start_va.max(s);
+                            let ov_end = run.end_va().min(e);
+                            if ov_start >= ov_end {
+                                continue;
+                            }
+                            let rel = ((ov_start - run.start_va) / PAGE_SIZE_U64) as u32;
+                            let cnt = ((ov_end - ov_start) / PAGE_SIZE_U64) as u32;
+                            let clipped = ActiveRun::new_file(
+                                ov_start,
+                                run.slice.subrange(rel, cnt)?,
+                                run.vma_prot,
+                                run.installed_prot,
+                                run.flags,
+                                run.file_content,
+                                if run.file_content.is_valid() {
+                                    run.file_page + u64::from(rel)
+                                } else {
+                                    0
+                                },
+                                run.is_cow_private,
+                            );
+                            for (sub, is_pinned) in split_run_by_pinned(clipped, &pinned_slices) {
+                                if is_pinned {
+                                    if op == Madvise::DontNeed {
+                                        pinned_to_zero.push(sub.slice);
+                                    }
+                                } else {
+                                    unpinned_discard.push((sub.start_va, sub.end_va()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for slice in pinned_to_zero {
+                    for p in 0..slice.page_count {
+                        let off = slice.byte_offset() + u64::from(p) * PAGE_SIZE_U64;
+                        let _ = self.pool.copy_to_guest(slice.extent, off, &ZERO_PAGE);
+                    }
+                    let _ = self.pool.mark_slice_dirty(slice);
+                }
+                if !unpinned_discard.is_empty() {
+                    let released =
+                        self.unmap_active_ranges_locked(active_w, &slot, &unpinned_discard)?;
+                    self.release_slices(released);
+                } else {
+                    drop(active_w);
+                }
+            }
         }
         if covered < end - start {
             return Err(MmError::NotMapped);
@@ -1968,6 +2041,11 @@ impl<P: Platform> MmManager<P> {
         // (zero extra locks!) so Step 3 detects any `truncate(shrink)` + `truncate(regrow)` ABA
         // window that occurs after `parent_active_w` drops.
         let mut sampled_trunc_seqs: BTreeMap<Handle<FileContent>, u64> = BTreeMap::new();
+        let pinned_slices = parent_slot
+            .pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_slices();
 
         for run in &parent_user_runs {
             // File-backed MAP_SHARED runs and clean (unmodified) MAP_PRIVATE file runs are
@@ -1984,33 +2062,74 @@ impl<P: Platform> MmManager<P> {
             {
                 sampled_trunc_seqs.insert(run.file_content, cell.load(Ordering::Acquire));
             }
-            match self.pool.share_range(run.slice) {
-                Ok(shared_slice) => {
-                    child_runs.push(ActiveRun::new_file(
-                        run.start_va,
-                        shared_slice,
-                        run.vma_prot,
-                        None,
-                        run.flags,
-                        run.file_content,
-                        run.file_page,
-                        run.is_cow_private,
-                    ));
-                    if run.flags.is_private()
-                        && let Some(cur_prot) = run.installed_prot
-                        && cur_prot.write()
-                    {
-                        let ro_prot = Prot(cur_prot.0 & !Prot::WRITE.0);
-                        protect_ops.push((run.guest_range(), ro_prot));
+            if run.flags.is_private() && !pinned_slices.is_empty() {
+                // Any MAP_PRIVATE subrange overlapping an active pin MUST be eagerly
+                // copied for the child and NEVER write-protected or shared on parent!
+                for (sub, is_pinned) in split_run_by_pinned(*run, &pinned_slices) {
+                    let child_slice = if is_pinned {
+                        self.pool.duplicate_slice(sub.slice)
+                    } else {
+                        self.pool.share_range(sub.slice)
+                    };
+                    match child_slice {
+                        Ok(slice) => {
+                            child_runs.push(ActiveRun::new_file(
+                                sub.start_va,
+                                slice,
+                                sub.vma_prot,
+                                None,
+                                sub.flags,
+                                sub.file_content,
+                                sub.file_page,
+                                sub.is_cow_private,
+                            ));
+                            if !is_pinned
+                                && let Some(cur_prot) = sub.installed_prot
+                                && cur_prot.write()
+                            {
+                                let ro_prot = Prot(cur_prot.0 & !Prot::WRITE.0);
+                                protect_ops.push((sub.guest_range(), ro_prot));
+                            }
+                        }
+                        Err(e) => {
+                            drop(parent_active_w);
+                            for cr in child_runs {
+                                let _ = self.pool.release_range(cr.slice);
+                            }
+                            let _ = self.destroy_address_space(thread, child);
+                            return Err(MmError::from(e));
+                        }
                     }
                 }
-                Err(e) => {
-                    drop(parent_active_w);
-                    for cr in child_runs {
-                        let _ = self.pool.release_range(cr.slice);
+            } else {
+                match self.pool.share_range(run.slice) {
+                    Ok(shared_slice) => {
+                        child_runs.push(ActiveRun::new_file(
+                            run.start_va,
+                            shared_slice,
+                            run.vma_prot,
+                            None,
+                            run.flags,
+                            run.file_content,
+                            run.file_page,
+                            run.is_cow_private,
+                        ));
+                        if run.flags.is_private()
+                            && let Some(cur_prot) = run.installed_prot
+                            && cur_prot.write()
+                        {
+                            let ro_prot = Prot(cur_prot.0 & !Prot::WRITE.0);
+                            protect_ops.push((run.guest_range(), ro_prot));
+                        }
                     }
-                    let _ = self.destroy_address_space(thread, child);
-                    return Err(MmError::from(e));
+                    Err(e) => {
+                        drop(parent_active_w);
+                        for cr in child_runs {
+                            let _ = self.pool.release_range(cr.slice);
+                        }
+                        let _ = self.destroy_address_space(thread, child);
+                        return Err(MmError::from(e));
+                    }
                 }
             }
         }
@@ -2036,18 +2155,30 @@ impl<P: Platform> MmManager<P> {
                 .active
                 .try_write()
                 .expect("active_lock guarantees exclusivity");
-            let total = active.runs().len();
-            for run in active.runs_mut() {
-                if !run.flags.is_immutable()
-                    && run.flags.is_private()
-                    && (!run.file_content.is_valid() || run.is_cow_private)
-                    && let Some(cur_prot) = run.installed_prot
-                    && cur_prot.write()
-                {
-                    run.installed_prot = Some(Prot(cur_prot.0 & !Prot::WRITE.0));
+            if pinned_slices.is_empty() {
+                let total = active.runs().len();
+                for run in active.runs_mut() {
+                    if !run.flags.is_immutable()
+                        && run.flags.is_private()
+                        && (!run.file_content.is_valid() || run.is_cow_private)
+                        && let Some(cur_prot) = run.installed_prot
+                        && cur_prot.write()
+                    {
+                        run.installed_prot = Some(Prot(cur_prot.0 & !Prot::WRITE.0));
+                    }
                 }
+                active.finish_bulk_update(0..total);
+            } else {
+                for &(guest_range, ro_prot) in &protect_ops {
+                    let idx_range = active
+                        .split_boundaries(guest_range.start, guest_range.start + guest_range.len);
+                    for i in idx_range {
+                        active.runs_mut()[i].installed_prot = Some(ro_prot);
+                    }
+                }
+                let total = active.runs().len();
+                active.finish_bulk_update(0..total);
             }
-            active.finish_bulk_update(0..total);
             (active.backed_pages(), active.installed_pages())
         };
         {
@@ -2461,7 +2592,8 @@ impl<P: Platform> MmManager<P> {
 
             // Case 2: Backed by an existing ExtentSlice, NOT yet mapped into Platform.
             Some((page_slice, None)) => {
-                let shared_private = vma.flags.is_private() && self.pool.is_shared(page_slice);
+                let shared_private =
+                    vma.flags.is_private() && self.is_slice_externally_shared(&slot, page_slice);
                 if shared_private && vma.prot.write() {
                     let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
                     // Break CoW immediately if explicit WRITE fault or write-only VMA.
@@ -2550,7 +2682,8 @@ impl<P: Platform> MmManager<P> {
 
                 if wants_write {
                     // Infer (or confirm) write fault!
-                    if vma.flags.is_private() && self.pool.is_shared(page_slice) {
+                    if vma.flags.is_private() && self.is_slice_externally_shared(&slot, page_slice)
+                    {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
                             slot.platform_space,
@@ -2598,7 +2731,8 @@ impl<P: Platform> MmManager<P> {
                         }
                     }
                 } else {
-                    let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
+                    let safe_prot =
+                        self.safe_installed_prot(&slot, vma.prot, vma.flags, page_slice);
                     if !cur_prot.contains(safe_prot) {
                         // Upgrade missing non-write permissions (e.g. PROT_NONE -> READ, READ -> READ|EXEC,
                         // or PROT_NONE -> READ|WRITE on an unshared writable VMA).
@@ -2917,7 +3051,7 @@ impl<P: Platform> MmManager<P> {
                             .map_err(MmError::from)?;
                         let needs_cow = run.flags.is_private()
                             && ((run.file_content.is_valid() && !run.is_cow_private)
-                                || self.pool.is_shared(target_slice));
+                                || self.is_slice_externally_shared(&slot, target_slice));
                         if !needs_cow && stale_exec_view(&run) {
                             if scan_va == cur_va {
                                 need_fault = Some(align_down(scan_va, self.layout.page_size));
@@ -3253,11 +3387,12 @@ impl<P: Platform> MmManager<P> {
     #[inline]
     pub(crate) fn safe_installed_prot(
         &self,
+        slot: &SpaceSlot,
         vma_prot: Prot,
         flags: MappingFlags,
         slice: ExtentSlice,
     ) -> Prot {
-        if vma_prot.write() && flags.is_private() && self.pool.is_shared(slice) {
+        if vma_prot.write() && flags.is_private() && self.is_slice_externally_shared(slot, slice) {
             Prot(vma_prot.0 & !Prot::WRITE.0)
         } else {
             vma_prot
@@ -3265,7 +3400,13 @@ impl<P: Platform> MmManager<P> {
     }
 
     #[inline]
-    fn safe_mprotect_installed_prot(&self, new_prot: Prot, cur_inst: Prot, run: ActiveRun) -> Prot {
+    fn safe_mprotect_installed_prot(
+        &self,
+        slot: &SpaceSlot,
+        new_prot: Prot,
+        cur_inst: Prot,
+        run: ActiveRun,
+    ) -> Prot {
         if run.file_content.is_valid() && !run.is_cow_private {
             if run.flags.is_private() {
                 // Clean MAP_PRIVATE file page must never gain WRITE without a CoW break.
@@ -3278,7 +3419,7 @@ impl<P: Platform> MmManager<P> {
                 new_prot
             }
         } else {
-            self.safe_installed_prot(new_prot, run.flags, run.slice)
+            self.safe_installed_prot(slot, new_prot, run.flags, run.slice)
         }
     }
 
@@ -3445,21 +3586,46 @@ impl<P: Platform> MmManager<P> {
 
         // Split ActiveRun boundaries and find all private sub-runs still shared
         // (including clean MAP_PRIVATE file runs that have not yet broken CoW).
+        // Snapshot active pins first so a coalesced run mixing a pinned page with
+        // an externally shared unpinned page only breaks CoW on the unpinned sub-runs.
+        let pinned_slices = slot
+            .pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_slices();
         let shared_subs: Vec<ActiveRun> = {
-            let mut active = slot
-                .active
-                .try_write()
-                .expect("active_lock guarantees exclusivity");
-            let range = active.split_boundaries(start_va, end_va);
-            active.runs()[range]
-                .iter()
-                .copied()
-                .filter(|r| {
-                    r.flags.is_private()
-                        && ((r.file_content.is_valid() && !r.is_cow_private)
-                            || self.pool.is_shared(r.slice))
-                })
-                .collect()
+            let candidates: Vec<ActiveRun> = {
+                let mut active = slot
+                    .active
+                    .try_write()
+                    .expect("active_lock guarantees exclusivity");
+                let range = active.split_boundaries(start_va, end_va);
+                active.runs()[range]
+                    .iter()
+                    .copied()
+                    .filter(|r| r.flags.is_private())
+                    .collect()
+            };
+            let mut out = Vec::new();
+            for r in candidates {
+                if pinned_slices.is_empty() {
+                    if (r.file_content.is_valid() && !r.is_cow_private)
+                        || self.is_slice_externally_shared(slot, r.slice)
+                    {
+                        out.push(r);
+                    }
+                } else {
+                    for (sub, is_pinned) in split_run_by_pinned(r, &pinned_slices) {
+                        if !is_pinned
+                            && ((sub.file_content.is_valid() && !sub.is_cow_private)
+                                || self.is_slice_externally_shared(slot, sub.slice))
+                        {
+                            out.push(sub);
+                        }
+                    }
+                }
+            }
+            out
         };
 
         let mut old_slices_to_release: Vec<ExtentSlice> = Vec::with_capacity(shared_subs.len());
