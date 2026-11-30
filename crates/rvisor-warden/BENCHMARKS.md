@@ -1306,3 +1306,58 @@ signal round trip, ns per signal (10000 signals, 11 runs): median (min-max)
 
 - **systrap:** nothing is decided. In the quietest run (A) the medians are 5.0 µs before and 6.7 µs after, and the minima are 4.3 and 4.1 µs. One wake that falls back from spin to `futex` turns a run into hundreds of µs, so the spread in every run is wider than the gap. By construction the change adds no RPC and no syscall: FP state still moves only at delivery, handler entry and `rt_sigreturn`, as before. Each of those now copies the host image (2432 bytes here) instead of 512 bytes. This needs a quiet host to settle.
 - **ptrace:** the change costs about 10 µs per round trip (roughly 15–25 %). In run C every `after` run (42–55 µs) sits above the `before` median (36 µs) and above 8 of the 11 `before` runs. Runs A and B show the same direction, with more overlap. Probable cause, not measured: `NT_X86_XSTATE` `PTRACE_SETREGSET` stages the caller's buffer in a kernel allocation (`vmalloc` in Linux's `xstateregs_set`, recalled from the kernel source, not checked or traced here), whereas the old `NT_PRFPREG` path did not. There are two such sets per signal. This is accepted: without them the guest's vector state is wrong, and ptrace is not the default backend.
+## Network attach: start-up, memory and idle timer wakeups (`live_net_guest`)
+
+`rvisor-warden --run` (systrap) on a static guest that prints `ready` and sleeps 1.2 s. Each run measures three things:
+- the time from `spawn` to the `ready` line;
+- `VmRSS` 100 ms after it;
+- the voluntary context switches of the `warden-net-timers` thread over the next second.
+
+The bench alternates run by run between this build and a baseline warden named by `RVISOR_WARDEN_BASELINE_BIN`, 20 runs each, in one invocation.
+
+- **Command:** `RVISOR_WARDEN_BASELINE_BIN=<baseline> cargo test --release -p rvisor-warden --test live_net_guest -- --ignored --nocapture bench`
+- **Commit:** `9c180af` (identical code content after rebase onto `#265` `d9315bf` as `3215ca77`; later commit on this branch adds `[min-max]` printing for idle wakeups and the busy-path measurement below). There are two baselines, each built from a clean checkout with `cargo build --release -p rvisor-warden`:
+  - `main` `31392da`, a warden with no networking at all;
+  - #265 at `cfaba17`, networking with the 5 ms timer tick.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 13–18 at the end of the runs.
+
+### Raw output
+
+Annotation: baseline = `main` `31392da` (no networking):
+
+```text
+this build: start to ready p50 10.59 ms [9.44-17.10], VmRSS p50 15372 KiB [15288-15408], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.13 ms [8.24-19.73], VmRSS p50 13928 KiB [13764-14020], net timer wakeups per idle second none (no timer thread) (n=20)
+```
+
+Annotation: baseline = `#265` `cfaba17` (5 ms timer tick):
+
+```text
+this build: start to ready p50 10.63 ms [9.72-15.23], VmRSS p50 15356 KiB [15248-15412], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.83 ms [9.01-17.68], VmRSS p50 15536 KiB [15464-15704], net timer wakeups per idle second 196 (n=20)
+```
+
+### Busy-path timer-thread wakeups (`bench_busy_send_ack_timer_wakeups`)
+
+After review Finding 3 (waking the timer thread on every socket op while a long timer was armed), `NetSubsystem::park_timers` now publishes `timers_parked_until` and `maybe_wake_tx` wakes only when a strictly earlier deadline is armed (`earliest_timer_armed < parked_until`). Measured in one invocation (5 interleaved trials of 5,000 send-100B + ACK rounds, deadline-driven timer thread vs fixed 5 ms tick thread):
+
+- **Command:** `cargo test --release -p rvisor-kernel-net --test timer_deadlines bench_busy_send_ack_timer_wakeups -- --ignored --nocapture`
+- **Commit:** review-fix commit on `net-warden-timers` (code identical to the commit containing this record).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18 (shared host).
+
+```text
+trial 1: deadline-driven=10.87 ms (timer_switches=3) | 5ms-tick=10.67 ms (timer_switches=5)
+trial 2: deadline-driven=10.70 ms (timer_switches=2) | 5ms-tick=10.65 ms (timer_switches=5)
+trial 3: deadline-driven=11.32 ms (timer_switches=2) | 5ms-tick=11.07 ms (timer_switches=5)
+trial 4: deadline-driven=11.13 ms (timer_switches=2) | 5ms-tick=10.88 ms (timer_switches=5)
+trial 5: deadline-driven=11.31 ms (timer_switches=2) | 5ms-tick=11.19 ms (timer_switches=5)
+```
+
+### Decision
+
+- **Idle wakeups.** The deadline-driven timer thread wakes **0** times per idle second (p50 over 20 runs; that run printed p50 only before `[min-max]` output was added), against **196** with the 5 ms tick. `an_idle_sandbox_has_no_network_timer_wakeups` keeps this as a test (at most 1 wakeup in 1 s).
+- **Busy-path wakeups.** Over 5,000 active send+ACK rounds, the deadline-driven thread makes **2–3** voluntary context switches against **5** for the 5 ms tick; elapsed times overlap (`10.70–11.32 ms` vs `10.65–11.19 ms`), confirming no per-op wake storm.
+- **Memory.** The network attach (`NetSubsystem`, `/proc/net`, the timer thread) adds about **1.4 MiB** of `VmRSS` to an idle sandbox: p50 15,372 KiB `[15,288–15,408]` against 13,928 KiB `[13,764–14,020]` with no networking (series spreads 120 KiB and 256 KiB; ranges disjoint by 1,268 KiB). Against the 5 ms build (`15,464–15,704`, spread 240 KiB), this build (`15,248–15,412`, spread 164 KiB) is 180 KiB lower with non-overlapping ranges.
+- **Start-up.** Start to ready p50 is 10.59 ms with networking and 9.13 ms without, but the ranges overlap (`[9.44–17.10]` against `[8.24–19.73]`). Start-up cost is **not decided** at this resolution; a quiet host is needed to settle it.
