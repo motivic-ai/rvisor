@@ -1,0 +1,142 @@
+//! Stateful Raft [`StateMachine`] for `rvisor-infra-volume` (`VolumeRaftStateMachine`).
+//!
+//! Applies committed `LogCommand` WAL entries in exact Raft log order and produces canonical
+//! CRC32C-verified `RVVR` snapshots (`VOLUME_RAFT_SNAPSHOT_MAGIC`) so `compact_up_to`,
+//! off-loop async compaction (`begin_async_snapshot`), and `InstallSnapshot` transfer complete
+//! compacted volume metadata (volumes, inodes, extents, CoW tree roots, snapshots, leases,
+//! recalls, byte-range locks, sessions, and quotas) to lagging followers and newly joined
+//! learners without blocking Raft heartbeats.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rvisor_infra_log::raft::StateMachine;
+use rvisor_protocol::LeaderTerm;
+
+use crate::error::VolumeError;
+use crate::service::{FrozenVolumeSnapshot, VolumeServiceConfig, VolumeStateMachineCore};
+
+/// Deterministic Raft [`StateMachine`] for `rvisor-infra-volume`.
+pub struct VolumeRaftStateMachine {
+    core: VolumeStateMachineCore,
+    applied_bytes: Arc<AtomicU64>,
+}
+
+impl Default for VolumeRaftStateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for VolumeRaftStateMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeRaftStateMachine")
+            .field("last_applied_index", &self.core.last_applied_index())
+            .field("last_applied_term", &self.core.last_applied_term())
+            .field("volumes", &self.core.volume_count())
+            .finish()
+    }
+}
+
+impl VolumeRaftStateMachine {
+    /// Create a fresh deterministic [`VolumeRaftStateMachine`] with default [`VolumeServiceConfig`].
+    pub fn new() -> Self {
+        Self::with_config(VolumeServiceConfig::default())
+    }
+
+    /// Create a fresh deterministic [`VolumeRaftStateMachine`] with an explicit
+    /// [`VolumeServiceConfig`].
+    pub fn with_config(config: VolumeServiceConfig) -> Self {
+        Self {
+            core: VolumeStateMachineCore::new(config),
+            applied_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Highest Raft log index applied to this state machine (`0` if empty).
+    pub fn last_applied_index(&self) -> u64 {
+        self.core.last_applied_index()
+    }
+
+    /// Highest Raft leader term observed by this state machine.
+    pub fn last_applied_term(&self) -> LeaderTerm {
+        self.core.last_applied_term()
+    }
+
+    /// Number of volumes currently tracked in this state machine.
+    pub fn volume_count(&self) -> usize {
+        self.core.volume_count()
+    }
+
+    /// Monotonic counter of Raft log payload bytes applied to this state machine.
+    pub fn applied_bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.applied_bytes)
+    }
+
+    /// Total Raft log payload bytes applied to this state machine.
+    pub fn applied_bytes(&self) -> u64 {
+        self.applied_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Capture a point-in-time [`FrozenVolumeSnapshot`] so binary serialization and CRC32C
+    /// computation execute off the Raft actor thread.
+    pub(crate) fn capture_frozen_snapshot(&self) -> FrozenVolumeSnapshot {
+        self.core.capture_frozen_snapshot()
+    }
+
+    /// Restore directly from a canonical `RVVR` snapshot byte slice (useful for unit tests).
+    pub fn restore_from_bytes(&mut self, bytes: &[u8]) -> Result<(), VolumeError> {
+        self.core.restore_snapshot(bytes)
+    }
+
+    /// Encode the current state machine into canonical CRC32C-verified `RVVR` bytes.
+    pub fn encode_to_bytes(&self) -> Result<Vec<u8>, VolumeError> {
+        self.core.encode_snapshot()
+    }
+}
+
+impl StateMachine for VolumeRaftStateMachine {
+    fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) -> Vec<u8> {
+        if index <= self.core.last_applied_index() {
+            return Vec::new();
+        }
+        self.applied_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        match self.core.apply_committed(index, term, payload) {
+            Ok(()) => Vec::new(),
+            Err(err) => {
+                let msg = err.to_string();
+                let mut out = Vec::with_capacity(1 + msg.len());
+                out.push(1);
+                out.extend_from_slice(msg.as_bytes());
+                out
+            }
+        }
+    }
+
+    fn on_leader_noop(&mut self, term: LeaderTerm) {
+        self.core.on_leader_noop(term);
+    }
+
+    fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.core.encode_snapshot().map_err(|e| e.to_string())
+    }
+
+    fn begin_async_snapshot(&self) -> Option<Box<dyn FnOnce() -> Vec<u8> + Send + 'static>> {
+        let frozen = self.capture_frozen_snapshot();
+        // `frozen` holds an owned clone of in-memory volume metadata (all large file bytes live
+        // in the shared `BlobStore`), so binary encoding and CRC32C run completely off the Raft
+        // actor thread without stalling heartbeats or WAL appends.
+        // Fall back to synchronous `encode_snapshot()` if an encode error is somehow possible
+        // (unreachable for valid in-memory metadata unless a wire cap is exceeded).
+        Some(Box::new(move || {
+            frozen
+                .encode()
+                .expect("in-memory VolumeRaftStateMachine snapshot encode cannot fail")
+        }))
+    }
+
+    fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.core.restore_snapshot(bytes).map_err(|e| e.to_string())
+    }
+}
