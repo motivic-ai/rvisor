@@ -95,6 +95,7 @@ struct SnapshotTxJob {
 
 #[derive(Default)]
 struct ReplayDedup {
+    replay_started: bool,
     replay_done: bool,
     claimed_by_submit: HashSet<u64>,
     claimed_by_replay: HashSet<u64>,
@@ -118,6 +119,11 @@ pub struct WardenGuestTxBackend {
 impl WardenGuestTxBackend {
     /// Construct a [`WardenGuestTxBackend`] and spawn its dedicated non-registered
     /// snapshot worker thread (`warden-guestfs-tx`).
+    ///
+    /// Callers that install the returned backend via `GuestFs::set_tx_backend` should
+    /// invoke [`Self::dispatch_pending`] once immediately afterward so pre-existing
+    /// pending transactions are dispatched and replay deduplication bookkeeping is
+    /// finalized.
     pub fn spawn(
         guestfs: Weak<GuestFs>,
         snapshotter: LiveSnapshotter,
@@ -185,7 +191,15 @@ impl WardenGuestTxBackend {
     ///
     /// Coordinates with [`GuestTxBackend::submit`] via `replay_dedup` so a transaction
     /// submitted concurrently with `GuestFs::set_tx_backend` is dispatched at most once.
+    ///
+    /// Strictly one-shot: subsequent calls on the same backend are no-ops.
     pub fn dispatch_pending(&self, guestfs: &GuestFs) {
+        {
+            let mut dedup = self.replay_dedup.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::replace(&mut dedup.replay_started, true) {
+                return;
+            }
+        }
         let pending = guestfs.pending_transactions();
         for tx in pending {
             let claimed = {
