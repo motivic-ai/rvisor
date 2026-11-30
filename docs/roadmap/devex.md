@@ -35,9 +35,11 @@ Last full pass at `origin/main` `54f3fd0a` (2026-11-30; Phase 2 refresh covering
 - **PR `#903` (Closes `#875`):** `rvisor-conformance` `tier3`/`net-sockets` preset and baseline.
 - **PR `#856` (Step 15):** `cargo xtask bench cutover` comparing `SCM_RIGHTS` vs `execve+memfd` worker handover pause.
 - **PR `#877` (Step 12):** `runtime` (`rvisor|bare`) across `rvisor-sdk`, `rvisor` CLI, and `python/` (against `#603`).
-- **PR `#912` (Step 17 M6):** `e2e --tier net` live network egress/ingress/TLS suite.
+- **PR `#912` (Step 17 M6):** `e2e --tier net` live ingress `auth_mode`, service tokens, TLS certs, ACME HTTP-01, and auth/tenant isolation suite.
 - **PR `#966` (Step 16 / M11):** `WorkerInfo` topology fields (`region_id`, `az_id`, `vpc_id`, `cpus`, `mem_mb`).
 - **PR `#971` (Step 14 / Issue `#859`):** Two-machine AWS EC2 `c7i.xlarge` `g1,rpc,remote` hardware benchmark (60/60 real-guest lifecycles, `get_sandbox_rtt_ms` p50 `0.614–0.789 ms`, `create_to_ready_ms` p50 `26.19–27.20 ms`).
+
+- **PR `#982` (Step 14 / `#859` follow-up):** Drops the remaining `WorkerKind::Null` lease stand-in in `crates/rvisor/src/local.rs` (unblocked by `#914`) and emits remote `RVISOR_RPC_URL` in `--client-env`.
 
 ### Approved & green, staged cleanly behind adjacent Trunk PRs
 - **PR `#897` (Step 12, behind `#877`):** `/v1/workflows` (`#705`) across `rvisor-sdk`, `rvisor` CLI, and `python/`.
@@ -45,13 +47,10 @@ Last full pass at `origin/main` `54f3fd0a` (2026-11-30; Phase 2 refresh covering
 - **PR `#958` (behind `#903`):** Post-`#430`/`#265`/`#515` x86-64 `g1`/`tier1`/`tier2` 3-column conformance baseline.
 - **PR `#965` (Step 12, behind `#912`):** Live `/v1/functions` & `/v1/triggers/cron` CRUD in `e2e --tier compute`.
 
-### Active WIP
-- Dropping the remaining `WorkerKind::Null` lease stand-in in `crates/rvisor/src/local.rs` and emitting remote `RVISOR_RPC_URL` in `--client-env` (`#859` follow-up).
-
 ### Cross-swath dependencies landed vs still open
-- **Newly landed on `main`:** `#265` (warden `NetSubsystem`), `#430` (stock Ubuntu 24.04 userland under warden), `#486` (`rvisor-worker --net` switch NIC wiring), `#515` (x86-64 systrap adaptive spin by default), `#652` (`/run/rvisor` snapshot transactions & signal), `#670` (guest `/run/rvisor/data` RingPair fast path), `#705` (`/v1/workflows` CRUD & durable runs), `#848` (`ConsoleResize` forwarding for `#695`), `#861` (M8 signed `vN` warden build delivery & pager restart continuity), `#867` (two-ledger bursting & Netfilter `HookChain`), `#872` & `#946` (`rvisor-infra-svid` mTLS 1.3 + `AttachTicket` + GCP attestor), `#873` & `#942` (`rvisor-infra-ami` Machine Registry, `BinaryVersion`, Linux sysfs/procfs/PCI probe & AMI hillclimbing), `#887` (2-host real-NIC mode in `guest_tcp_3col`), `#920` (scheduler admission wiring for `ami`/`svid`), `#944` (arm64 host facts & AMI `cpu_caps`).
+- **Newly landed on `main`:** `#265` (warden `NetSubsystem`), `#396` (live console attach + post-exit output 409 for `#695`), `#430` (stock Ubuntu 24.04 userland under warden), `#486` (`rvisor-worker --net` switch NIC wiring), `#515` (x86-64 systrap adaptive spin by default), `#652` (`/run/rvisor` snapshot transactions & signal), `#670` (guest `/run/rvisor/data` RingPair fast path), `#705` (`/v1/workflows` CRUD & durable runs), `#848` (`ConsoleResize` forwarding, closing `#695`), `#861` (M8 signed `vN` warden build delivery & pager restart continuity), `#867` (two-ledger bursting & Netfilter `HookChain`), `#872` & `#946` (`rvisor-infra-svid` mTLS 1.3 + `AttachTicket` + GCP attestor), `#873` & `#942` (`rvisor-infra-ami` Machine Registry, `BinaryVersion`, Linux sysfs/procfs/PCI probe & AMI hillclimbing), `#887` (2-host real-NIC mode in `guest_tcp_3col`), `#920` (scheduler admission wiring for `ami`/`svid`), `#944` (arm64 host facts & AMI `cpu_caps`).
 - **Completed hardware runs:** `#859` (two-machine AWS EC2 `c7i.xlarge` `remote` tier, recorded in `#971`); earlier runs `#710`, `#533`, `#526`/`#537`, `#550`, `#828`/`#947`.
-- **Still open / tracked in peer swaths:** `#913` (`[contract][control]` shared `vN` binary version source), remaining `#695` (post-exit `GET /v1/sandboxes/<id>/output` 409; `ConsoleResize` landed in `#848`), `#409` (control/storage create by `image`/`argv`/`env`/`tty`), `#422` + `#694` (kernel `--tty` & `ColdBootSpec::tty`), `#338` (guest-driven ready signal), `#687` / `#794` (control wire schemas for scheduling constraints & direct attach ticket API endpoint), `#895` (DES backtester).
+- **Still open / tracked in peer swaths:** `#913` (`[contract][control]` shared `vN` binary version source), `#409` (control/storage create by `image`/`argv`/`env`/`tty`), `#422` + `#694` (kernel `--tty` & `ColdBootSpec::tty`), `#338` (guest-driven ready signal), `#687` / `#794` (control wire schemas for scheduling constraints & direct attach ticket API endpoint), `#895` (DES backtester).
 
 ---
 
@@ -85,7 +84,7 @@ Last full pass at `origin/main` `54f3fd0a` (2026-11-30; Phase 2 refresh covering
 
 14. **Issue `#356` completion — `local.rs` cleanup & two-machine `--tier shell` hardware run** — **Size: small**
     - **Done:** `#587` (`rvisor local up --shell` + `e2e --tier shell`), `#881` (multi-worker `--workers N`, mode-`0600` `--peer-key-file`, dropped `WorkerKind::Warden` 30-day lease stand-in), and `#859` two-machine AWS EC2 `c7i.xlarge` `g1,rpc,remote` hardware run (recorded in `#971`, queued in Trunk).
-    - **Remaining:** Drop the remaining `WorkerKind::Null` lease stand-in in `crates/rvisor/src/local.rs` and emit remote `RVISOR_RPC_URL` in `--client-env` (`#859` follow-up, active WIP), then run the two-machine `--tier shell` hardware run once `#409`, `#422`, `#694`, and remaining `#695` (post-exit output 409) land on `main`.
+    - **Remaining:** Land `#982` (drops the remaining `WorkerKind::Null` lease stand-in in `crates/rvisor/src/local.rs` and emits remote `RVISOR_RPC_URL` in `--client-env`, queued in Trunk), then run the two-machine `--tier shell` hardware run once `#409`, `#422`, and `#694` land on `main` (`#695` is closed via `#396` + `#848`).
     - **Done when:** `rvisor shell --image ubuntu` from a second machine reaches a working Ubuntu 24.04 `bash` prompt, passes `e2e/run_e2e.py --client-env ... --tier remote,shell`, and records the two-machine `shell` numbers.
 
 15. **M8 Live Upgrade CI & Worker Operational Tooling** — **Size: medium**
@@ -140,7 +139,7 @@ Last full pass at `origin/main` `54f3fd0a` (2026-11-30; Phase 2 refresh covering
 
 ### Open
 - **x86-64 & arm64 `rvisor-warden` (`Ptrace` vs `SeccompTrap` vs non-nested `KVM`) vs `runsc` across all runtime metrics:** Settled on bare-metal non-nested KVM Linux (Issue `#229`).
-- **Two-machine `shell` end-to-end latency (Issue `#356`):** `remote` tier settled in `#859` / `#971` (AWS EC2 `c7i.xlarge`); `shell` tier settles once `#409`/`#422`/`#694`/remaining `#695` land.
+- **Two-machine `shell` end-to-end latency (Issue `#356`):** `remote` tier settled in `#859` / `#971` (AWS EC2 `c7i.xlarge`); `shell` tier settles once `#409`/`#422`/`#694` land (`#695` closed via `#396` + `#848`).
 - **Live `rvisor-worker` upgrade cutover pause (`AF_UNIX` `SCM_RIGHTS` vs `execve`+`memfd`):** Harness queued in `#856` (`cargo xtask bench cutover`).
 - **Netfilter Wasm hook-count scaling & guardrail overhead:** Settled by `cargo xtask bench hooks` in Step 16 once control exposes API routes.
 - **Compact varint option in `rvrpc-codegen` for large `ListSandboxes` / batch responses:** Settled by `ListSandboxes(1000)` WAN measurement under M5 load testing.
@@ -175,11 +174,11 @@ Last full pass at `origin/main` `54f3fd0a` (2026-11-30; Phase 2 refresh covering
 ### Open cross-swath asks
 - **`#913` (`[contract][control]`):** Shared `vN` binary version source needed for Step 13a (`rvisor -V`, `xtask`, `rvisor-bench`, `e2e`).
 - **`#794` (`[to:control]`):** Align shared wire schemas for `#689` — scheduling constraints JSON/RVRP fields and direct attach ticket API endpoint (Step 13b/13c).
-- **`#695` (`[to:control]`) & `#694` (`[to:kernel]`):** Remaining `#356` shell seam fixes (post-exit `GET /v1/sandboxes/<id>/output` 409; `ConsoleResize` forwarding already landed in `#848`; `ColdBootSpec::tty` in warden control-socket mode).
+- **`#694` (`[to:kernel]`):** Remaining `#356` shell seam fix (`ColdBootSpec::tty` in warden control-socket mode; `#695` closed via `#396` + `#848`).
 - **`#338` (`kernel`):** Guest-driven ready signal to replace fixed settle timers in `local smoke` / `e2e`.
 
 ### Hardware (Issue `#229`)
 - **Completed — 2× AWS EC2 `c7i.xlarge` Linux x86-64 VMs (`#859`, recorded in `#971`):** Two-machine `g1,rpc,remote` hardware benchmark completed (60/60 real-guest lifecycles, `get_sandbox_rtt_ms` p50 `0.614–0.789 ms`, `create_to_ready_ms` p50 `26.19–27.20 ms`).
-- **Next 2-VM run (pending `#409`/`#422`/`#694`/remaining `#695`):** Repeat two-machine AWS EC2 run for `e2e --tier shell` against real Ubuntu 24.04 userland.
+- **Next 2-VM run (pending `#409`/`#422`/`#694`):** Repeat two-machine AWS EC2 run for `e2e --tier shell` against real Ubuntu 24.04 userland.
 - **Bare-metal non-nested KVM (1× x86-64, 1× arm64 Linux ≥ 6.10; pending quota):** Settles true 3-column `native | runsc | rvisor` numbers without WSL2 nested KVM.
 - **Native Linux x86-64 with NVIDIA GPU + MIG (pending quota; M10):** Package D10 3-column GPU proxy/snapshot scoreboard once M10 D3/D8 land.

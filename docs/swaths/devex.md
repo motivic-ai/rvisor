@@ -57,7 +57,7 @@ Speaks control's `GET /v1/sandboxes/<id>/attach?offset=<n>&kill_on_close=<0|1>` 
 - **Escape & liveness:** `~.` at line start detaches/terminates (`~~` sends literal `~`); empty `Output` heartbeats arm the `--heartbeat-timeout` (default 10 s); `503 worker_unavailable` retries with backoff (~3 s).
 - **SDKs:** `rvisor_sdk::Client::attach_console` / `ConsoleSession` / `ConsoleWriter` / `sandbox_output`; Python `Client.attach_console` / `Sandbox.attach` / `Sandbox.interact` / `Sandbox.output`.
 - **Stand-in server:** `rvisor local up --mode sim` serves a scripted shell for local PTY tests (`crates/rvisor/tests/shell.rs`).
-- **Waits on for live Ubuntu shell E2E:** `#409`, `#422` (+ `#694`), and remaining `#695` post-exit output 409 (`#396`, `#430`, `#587`, `#848`, `#881` are merged on `main`).
+- **Waits on for live Ubuntu shell E2E:** `#409` and `#422` (+ `#694`); `#695` is closed (`#396`, `#430`, `#587`, `#848`, `#881` are merged on `main`).
 
 ### 5. CI & Trunk Merge Queue (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`)
 - **Required checks:** `Linux (x86_64)` and `Linux (arm64)` on 4-vCPU Blacksmith runners.
@@ -89,5 +89,5 @@ All local x86-64 measurements come from committed one-command `--release` runs o
 
 1. Finish Step 12: land `#877` (`runtime`), `#897` (`/v1/workflows`), and `#965` (`e2e --tier compute` functions/cron), then add `runtime=bare` + `/v1/workflows` live E2E cases.
 2. Deliver Issue `#689` Phase 2 (Step 13, aligned with control in `#794` / `#913`): monotonic `vN` binary versioning, job scheduling constraints/defaults, and signed direct-attach tickets for `rvisor shell`.
-3. Finish Issue `#356` (Step 14): drop the remaining `WorkerKind::Null` lease stand-in in `local.rs` + emit remote `RVISOR_RPC_URL` in `--client-env`, then run the two-machine `--tier shell` hardware run once `#409`/`#422`/`#694`/remaining `#695` land.
+3. Finish Issue `#356` (Step 14): land `#982` (drops the remaining `WorkerKind::Null` lease stand-in in `local.rs` + emits remote `RVISOR_RPC_URL` in `--client-env`), then run the two-machine `--tier shell` hardware run once `#409`/`#422`/`#694` land (`#695` closed via `#396` + `#848`).
 4. Deliver Steps 15–17: `rvisor local up --net` (`#486`), `rvisor machines probe` (`#942`), worker `cordon`/`drain`, SVID mTLS / two-ledger telemetry, `cargo xtask bench hooks` / DES backtester (`#895`), and M7/M9/M10/M11 scoreboards & E2E tiers.
