@@ -3807,3 +3807,79 @@ fn systrap_arm64_low_nofile_limit_falls_back_to_uncached_map() {
         host.release_region(p.id).expect("release");
     }
 }
+
+/// Spare stubs from the background keeper are pristine (never reused after guest code
+/// runs), deferred reaping leaves zero zombies, and `Drop` drains both deferred reaps
+/// and any unused spare stub synchronously.
+#[test]
+fn systrap_arm64_keeper_never_reuses_used_stub_and_reaps_cleanly_on_drop() {
+    let host = LinuxHost::new();
+    let plat = SeccompTrapPlatform::new().expect("platform");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x00d0_0000u64;
+    let stack_va = 0x00d1_0000u64;
+    write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
+
+    let mut seen_pids = Vec::new();
+    for i in 0..5u64 {
+        let s = plat.new_address_space().expect("space");
+        let pid = plat.stub_pid(s).expect("pid");
+        assert!(
+            !seen_pids.contains(&pid),
+            "stub pid {pid} was reused across spaces: {seen_pids:?}"
+        );
+        seen_pids.push(pid);
+        map_backing(
+            &plat,
+            s,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            &plat,
+            s,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+        let mut r = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+        r.pt.x[0] = i + 1;
+        assert_eq!(plat.run(vcpu, s, &mut r), Ok(Exit::Syscall));
+        assert_eq!(r.pt.x[0], i + 1);
+        plat.destroy_address_space(s).expect("destroy");
+    }
+
+    // Create one more space (which also schedules a spare stub) and drop the platform
+    // immediately without explicitly destroying it; every stub must be reaped synchronously
+    // by `Drop` (immediate WNOHANG check with no polling).
+    let live = plat.new_address_space().expect("live space");
+    let live_pid = plat.stub_pid(live).expect("live pid");
+    seen_pids.push(live_pid);
+    // Allow keeper a moment to start/finish spawning a spare before drop.
+    std::thread::sleep(Duration::from_millis(20));
+    drop(plat);
+
+    for pid in seen_pids {
+        let mut status: core::ffi::c_int = 0;
+        // SAFETY: `waitpid(pid, WNOHANG)` checks whether `pid` is still an unreaped child.
+        let rc = unsafe {
+            waitpid(pid, &raw mut status, 1 /* WNOHANG */)
+        };
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        assert!(
+            rc == -1 && err == Errno::ECHILD.raw(),
+            "stub pid {pid} survived SeccompTrapPlatform::drop: waitpid={rc}, errno={err}"
+        );
+    }
+    host.release_region(mem.id).expect("release mem");
+}
