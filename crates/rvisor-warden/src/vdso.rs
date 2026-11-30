@@ -71,6 +71,69 @@ struct VvarClock {
     cntfrq_hz: AtomicU64,
 }
 
+/// RAII write guard for [`VvarClock`]'s seqlock.
+///
+/// While held, [`VvarClock::seq`] is odd so concurrent [`VvarClockSource::now_nanos`]
+/// readers spin until [`Self::publish`], [`Self::clear`], or drop completes.
+/// Dropping an uncommitted guard (for example while unwinding from a panic) clears
+/// the shadow clock and releases the seqlock to an even sequence number so readers
+/// never livelock.
+#[must_use = "VvarWriteGuard holds the VvarClock seqlock odd until published, cleared, or dropped"]
+struct VvarWriteGuard<'a> {
+    clock: &'a VvarClock,
+    old_seq: u32,
+    committed: bool,
+}
+
+impl VvarWriteGuard<'_> {
+    /// Publish `data` to [`VvarClock`] and release the seqlock.
+    fn publish(mut self, data: &VvarData) {
+        self.clock
+            .cntvct_base
+            .store(data.cntvct_base, Ordering::Relaxed);
+        self.clock
+            .mono_base_ns
+            .store(data.mono_base_ns, Ordering::Relaxed);
+        self.clock
+            .real_base_ns
+            .store(data.real_base_ns, Ordering::Relaxed);
+        self.clock.mult.store(data.mult, Ordering::Relaxed);
+        self.clock.shift.store(data.shift, Ordering::Relaxed);
+        self.clock
+            .cntfrq_hz
+            .store(data.cntfrq_hz, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.clock
+            .seq
+            .store(self.old_seq.wrapping_add(2), Ordering::Release);
+        self.committed = true;
+    }
+
+    fn clear_inner(&mut self) {
+        self.clock.mult.store(0, Ordering::Relaxed);
+        self.clock.shift.store(0, Ordering::Relaxed);
+        self.clock.cntfrq_hz.store(0, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.clock
+            .seq
+            .store(self.old_seq.wrapping_add(2), Ordering::Release);
+        self.committed = true;
+    }
+
+    /// Clear [`VvarClock`] (falling back to the host clock) and release the seqlock.
+    fn clear(mut self) {
+        self.clear_inner();
+    }
+}
+
+impl Drop for VvarWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.clear_inner();
+        }
+    }
+}
+
 impl VvarClock {
     const fn new() -> Self {
         Self {
@@ -84,29 +147,24 @@ impl VvarClock {
         }
     }
 
-    fn publish(&self, data: &VvarData) {
-        let old = self.seq.load(Ordering::Relaxed);
-        self.seq.store(old.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        self.cntvct_base.store(data.cntvct_base, Ordering::Relaxed);
-        self.mono_base_ns
-            .store(data.mono_base_ns, Ordering::Relaxed);
-        self.real_base_ns
-            .store(data.real_base_ns, Ordering::Relaxed);
-        self.mult.store(data.mult, Ordering::Relaxed);
-        self.shift.store(data.shift, Ordering::Relaxed);
-        self.cntfrq_hz.store(data.cntfrq_hz, Ordering::Relaxed);
-        self.seq.store(old.wrapping_add(2), Ordering::Release);
-    }
-
-    fn clear(&self) {
-        let old = self.seq.load(Ordering::Relaxed);
-        self.seq.store(old.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        self.mult.store(0, Ordering::Relaxed);
-        self.shift.store(0, Ordering::Relaxed);
-        self.cntfrq_hz.store(0, Ordering::Relaxed);
-        self.seq.store(old.wrapping_add(2), Ordering::Release);
+    /// Enter a seqlock write section, setting `seq` odd with a full memory fence
+    /// before any subsequent counter read or guest `vvar` update.
+    ///
+    /// Callers must serialize writers (in [`GuestVdso`], by holding `self.vvar`).
+    fn begin_write(&self) -> VvarWriteGuard<'_> {
+        let old_seq = self.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(
+            old_seq & 1,
+            0,
+            "VvarClock seqlock must be even before write"
+        );
+        self.seq.store(old_seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        VvarWriteGuard {
+            clock: self,
+            old_seq,
+            committed: false,
+        }
     }
 }
 
@@ -288,6 +346,12 @@ impl GuestVdso {
         }
         let rebase = self.tasks.clock_rebase();
         if let Some(page) = lock(&self.vvar).as_mut().filter(|p| !p.frozen) {
+            // Hold `VvarClock`'s seqlock odd across the guest `vvar` update so
+            // syscall readers cannot observe the old line after `vvar` publishes
+            // the new line (or after `fall_back_with` samples its floor).
+            // Deadlock-free: `calibrate_with_clocks` only calls `host_now_nanos`,
+            // `offsets`, and `set_offsets`, never `ClockRebase::now_nanos`.
+            let write_guard = self.clock.begin_write();
             match page.vvar.updater_mut().calibrate_with_clocks(
                 || {
                     (
@@ -295,13 +359,10 @@ impl GuestVdso {
                         rebase.host_now_nanos(ClockId::Realtime),
                     )
                 },
-                |floor| {
-                    raise_monotonic(rebase, floor);
-                    self.clock.clear();
-                },
+                |floor| raise_monotonic(rebase, floor),
             ) {
-                Ok(data) => self.clock.publish(&data),
-                Err(_) => self.clock.clear(),
+                Ok(data) => write_guard.publish(&data),
+                Err(_) => write_guard.clear(),
             }
         }
     }
@@ -313,11 +374,11 @@ impl GuestVdso {
     pub(crate) fn freeze_for_snapshot(&self) -> VdsoFreezeGuard<'_> {
         if let Some(page) = lock(&self.vvar).as_mut() {
             let rebase = self.tasks.clock_rebase();
-            page.vvar.updater_mut().fall_back_from_host(|floor| {
-                raise_monotonic(rebase, floor);
-                self.clock.clear();
-            });
-            self.clock.clear();
+            let write_guard = self.clock.begin_write();
+            page.vvar
+                .updater_mut()
+                .fall_back_from_host(|floor| raise_monotonic(rebase, floor));
+            write_guard.clear();
             page.frozen = true;
         }
         VdsoFreezeGuard { vdso: self }
@@ -338,8 +399,16 @@ impl GuestVdso {
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
         }
-        self.clock.clear();
-        lock(&self.vvar).take();
+        let mut page = lock(&self.vvar);
+        let write_guard = self.clock.begin_write();
+        if let Some(p) = page.as_mut() {
+            let rebase = self.tasks.clock_rebase();
+            p.vvar
+                .updater_mut()
+                .fall_back_from_host(|floor| raise_monotonic(rebase, floor));
+        }
+        write_guard.clear();
+        page.take();
     }
 }
 
@@ -540,6 +609,155 @@ mod tests {
                 "post-thaw monotonic behind frozen fallback: {frozen_mono} -> {thawed_mono}"
             );
         }
+        vdso.shutdown();
+        assert!(clock.now_nanos(ClockId::Monotonic).is_none());
+        pool.release_range(slice).unwrap();
+        assert_eq!(pool.live_frames(), 0);
+    }
+
+    #[test]
+    fn vvar_write_guard_clears_and_releases_seqlock_on_panic() {
+        let clock = VvarClock::new();
+        let initial = VvarData {
+            seq: 2,
+            _pad0: 0,
+            cntvct_base: 0,
+            mono_base_ns: 1_000_000_000,
+            real_base_ns: 2_000_000_000,
+            mult: 1,
+            shift: 1,
+            cntfrq_hz: 1_000_000_000,
+            clone_generation: 0,
+            mono_clamp_ns: 1_000_000_000,
+        };
+        clock.begin_write().publish(&initial);
+        assert_eq!(clock.seq.load(Ordering::Acquire) & 1, 0);
+        assert!(clock.now_nanos(ClockId::Monotonic).is_some());
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = clock.begin_write();
+            assert_eq!(clock.seq.load(Ordering::Acquire) & 1, 1);
+            panic!("simulated panic while holding VvarWriteGuard");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(
+            clock.seq.load(Ordering::Acquire) & 1,
+            0,
+            "VvarWriteGuard::drop must leave seqlock even on panic"
+        );
+        assert!(
+            clock.now_nanos(ClockId::Monotonic).is_none(),
+            "VvarWriteGuard::drop must clear VvarClock so readers fall back instead of livelocking"
+        );
+        assert!(clock.now_nanos(ClockId::Realtime).is_none());
+    }
+
+    #[test]
+    fn concurrent_calibrate_and_freeze_stay_strictly_monotonic() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        let _ = crate::runtime::ensure_host_initialized();
+        let tasks = Arc::new(TaskTables::new(QuiescenceDomain::new()).unwrap());
+        let pool = Arc::new(ExtentPool::new());
+        let slice = pool.alloc_extent(1).unwrap();
+        let vvar = PooledVvar::new(Arc::clone(&pool), slice).unwrap();
+        let clock = Arc::new(VvarClock::new());
+        let vdso = Arc::new(GuestVdso {
+            tasks: Arc::clone(&tasks),
+            fast_path: true,
+            clock: Arc::clone(&clock),
+            vvar: Mutex::new(Some(Page {
+                vvar,
+                frozen: false,
+            })),
+            stopped: Mutex::new(false),
+            wake: Condvar::new(),
+            thread: Mutex::new(None),
+        });
+        assert!(
+            tasks
+                .clock_rebase()
+                .set_vdso_clock_source(Arc::clone(&clock) as Arc<dyn VvarClockSource>)
+        );
+
+        let is_calibrated = |v: &GuestVdso| {
+            let mut guard = lock(&v.vvar);
+            guard
+                .as_mut()
+                .unwrap()
+                .vvar
+                .updater_mut()
+                .snapshot()
+                .is_calibrated()
+        };
+
+        vdso.calibrate();
+        if !is_calibrated(&vdso) {
+            eprintln!("skipped: this host has no counter for the vDSO fast path");
+        } else {
+            const READERS: usize = 4;
+            const WRITER_ITERS: usize = 400;
+
+            let barrier = Arc::new(Barrier::new(READERS + 1));
+            let done = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::with_capacity(READERS);
+
+            for _ in 0..READERS {
+                let tasks = Arc::clone(&tasks);
+                let clock = Arc::clone(&clock);
+                let barrier = Arc::clone(&barrier);
+                let done = Arc::clone(&done);
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    let mut prev_mono = 0u64;
+                    let mut prev_vvar_mono = 0u64;
+                    let mut prev_boot = 0u64;
+                    let mut reads = 0u64;
+                    while !done.load(Ordering::Relaxed) || reads < 10_000 {
+                        let mono = tasks.now_nanos(ClockId::Monotonic);
+                        assert!(
+                            mono >= prev_mono,
+                            "ClockRebase::now_nanos(Monotonic) stepped backwards: {prev_mono} -> {mono}"
+                        );
+                        prev_mono = mono;
+
+                        if let Some(vvar_mono) = clock.now_nanos(ClockId::Monotonic) {
+                            assert!(
+                                vvar_mono >= prev_vvar_mono,
+                                "VvarClock::now_nanos(Monotonic) stepped backwards: {prev_vvar_mono} -> {vvar_mono}"
+                            );
+                            prev_vvar_mono = vvar_mono;
+                        }
+
+                        let boot = tasks.now_nanos(ClockId::Boottime);
+                        assert!(
+                            boot >= prev_boot,
+                            "ClockRebase::now_nanos(Boottime) stepped backwards: {prev_boot} -> {boot}"
+                        );
+                        prev_boot = boot;
+
+                        reads += 1;
+                    }
+                }));
+            }
+
+            barrier.wait();
+            for i in 0..WRITER_ITERS {
+                vdso.calibrate();
+                if i % 2 == 0 {
+                    let guard = vdso.freeze_for_snapshot();
+                    thread::yield_now();
+                    drop(guard);
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+
+            for h in handles {
+                h.join().expect("reader thread panicked");
+            }
+        }
+
         vdso.shutdown();
         assert!(clock.now_nanos(ClockId::Monotonic).is_none());
         pool.release_range(slice).unwrap();
