@@ -28,8 +28,10 @@
 //! - The shared PIC stub code `memfd` is populated via `sys::write_all` (never
 //!   mapped `MAP_SHARED | PROT_WRITE`, so `i_mmap_writable == 0` permanently
 //!   even under concurrent `fork`/`clone`) and sealed with
-//!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` before any stub
-//!   maps it `MAP_SHARED | PROT_READ | PROT_EXEC` (`VM_MAYWRITE` cleared).
+//!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` and re-opened
+//!   `O_RDONLY | O_CLOEXEC` via `/proc/self/fd/<fd>` before any stub maps it
+//!   `MAP_SHARED | PROT_READ | PROT_EXEC` (`VM_MAYWRITE` cleared without
+//!   hitting pre-6.13 `shmem_mmap` `F_SEAL_WRITE` `-EPERM`).
 //!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..5`,
 //!   spawn request, stub pid, no-clone filter) and the per-slot [`SlotRo`]
 //!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`)
@@ -2024,7 +2026,8 @@ global_asm!(
 
     ".Lst_arm64_child_probe_ok:",
     // 3. Map sealed PIC code RX at stub_base + STUB_CODE_OFFSET (`MAP_SHARED | MAP_FIXED`).
-    //    `code_fd` carries `F_SEAL_WRITE`, so Linux clears `VM_MAYWRITE`.
+    //    `code_fd` is `O_RDONLY` and carries `F_SEAL_WRITE`, so Linux clears `VM_MAYWRITE`
+    //    without hitting pre-6.13 `shmem_mmap` `F_SEAL_WRITE` `-EPERM`.
     "mov x0, x20",
     "mov x1, #{STUB_CODE_SIZE}",
     "mov x2, #{PROT_RX}",
@@ -2504,8 +2507,10 @@ fn create_memfd(name_nul: &[u8], flags: usize, size: usize) -> Result<OwnedFd, P
 ///
 /// Populated strictly via `sys::write_all` (NEVER mapped `MAP_SHARED | PROT_WRITE`,
 /// so `i_mmap_writable == 0` permanently even under concurrent `fork`/`clone` — PR #201)
-/// and sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` BEFORE
-/// any stub maps it `MAP_SHARED | PROT_READ | PROT_EXEC`, clearing `VM_MAYWRITE`.
+/// and sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` and
+/// re-opened `O_RDONLY | O_CLOEXEC` via [`open_readonly_memfd`] BEFORE any stub maps
+/// it `MAP_SHARED | PROT_READ | PROT_EXEC`, clearing `VM_MAYWRITE` on all Linux kernels
+/// (including < 6.13 where `MAP_SHARED` on an `O_RDWR` `F_SEAL_WRITE` memfd returns `-EPERM`).
 fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
     static CODE_FD: OnceLock<OwnedFd> = OnceLock::new();
     static INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -2554,7 +2559,14 @@ fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
     })
     .map_err(errno_to_platform_error)?;
 
-    let _ = CODE_FD.set(fd);
+    // Re-open `O_RDONLY | O_CLOEXEC` before caching so `MAP_SHARED | PROT_READ | PROT_EXEC`
+    // in the stub clears `VM_MAYWRITE` without hitting `shmem_mmap`'s `F_SEAL_WRITE` `-EPERM`
+    // check on Linux kernels before 6.12/6.13 (issues #581, #597), while keeping both the seals
+    // and `!VM_MAYWRITE` (`mprotect(..., PROT_WRITE) == EACCES`) intact.
+    let ro_fd = open_readonly_memfd(fd.as_raw_fd())?;
+    drop(fd);
+
+    let _ = CODE_FD.set(ro_fd);
     Ok(CODE_FD.get().expect("arm64 stub code memfd initialized"))
 }
 
@@ -6383,6 +6395,46 @@ mod tests {
             Err(Errno::EACCES.raw()),
             "sealed code_memfd must reject mprotect(PROT_WRITE) with EACCES"
         );
+    }
+
+    #[test]
+    fn stub_code_memfd_is_readonly_and_sealed_for_pre_6_13_map_shared() {
+        const F_GETFD: usize = 1;
+        const FD_CLOEXEC: usize = 1;
+        const F_GETFL: usize = 3;
+        const F_GET_SEALS: usize = 1034;
+        const O_ACCMODE: usize = 3;
+
+        let fd = stub_code_memfd().expect("stub_code_memfd").as_raw_fd();
+        // SAFETY: `fd` is the live cached stub-code memfd.
+        let fl = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GETFL, 0)
+        })
+        .expect("fcntl(F_GETFL)");
+        assert_eq!(
+            fl & O_ACCMODE,
+            sys::O_RDONLY,
+            "stub_code_memfd must be O_RDONLY so MAP_SHARED clears VM_MAYWRITE on Linux < 6.13 (#597)"
+        );
+
+        // SAFETY: `fd` is the live cached stub-code memfd.
+        let fd_flags = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GETFD, 0)
+        })
+        .expect("fcntl(F_GETFD)");
+        assert_eq!(
+            fd_flags & FD_CLOEXEC,
+            FD_CLOEXEC,
+            "stub_code_memfd must carry FD_CLOEXEC"
+        );
+
+        // SAFETY: `fd` is a sealed memfd.
+        let seals = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GET_SEALS, 0)
+        })
+        .expect("fcntl(F_GET_SEALS)");
+        let want_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+        assert_eq!(seals & want_seals, want_seals);
     }
 
     #[test]

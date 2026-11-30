@@ -193,19 +193,50 @@ pub(crate) fn connect_tcp(
 }
 
 pub(crate) fn execute_http_over_stream<S: Read + Write>(
-    mut stream: S,
+    stream: S,
     req: &HttpRequest,
 ) -> Result<HttpResponse, BlobError> {
+    let mut reader = BufReader::new(stream);
+    execute_http_over_buffered(&mut reader, req, false)
+        .map(|(resp, _)| resp)
+        .map_err(|(err, _)| err)
+}
+
+/// Execute one HTTP/1.1 request/response exchange over an existing buffered stream.
+///
+/// Returns `Ok((response, reusable))` where `reusable` is `true` only when:
+/// - `keep_alive` was requested,
+/// - the response is `HTTP/1.1` (or `HTTP/1.0` with explicit `Connection: keep-alive`),
+/// - the response does not carry `Connection: close` and is not `101 Switching Protocols`,
+/// - the body had a deterministic framing length (`Content-Length`, `Transfer-Encoding: chunked`,
+///   or a no-body status/method such as `HEAD`, `204`, `304`, `1xx`) — never EOF-delimited, and
+/// - no unread trailing bytes remain buffered in `reader`.
+///
+/// On error, returns `Err((err, before_response))` where `before_response` is `true` only when
+/// the failure occurred while writing the request or waiting for the very first response byte
+/// (zero response bytes received). Callers should only retry a pooled connection when
+/// `before_response` is `true` and [`is_stale_close_error`] holds.
+pub(crate) fn execute_http_over_buffered<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    req: &HttpRequest,
+    keep_alive: bool,
+) -> Result<(HttpResponse, bool), (BlobError, bool)> {
     // Serialize HTTP/1.1 request head.
     let mut head_buf = Vec::with_capacity(512);
-    write!(head_buf, "{} {} HTTP/1.1\r\n", req.method, req.target)?;
-    write!(head_buf, "Host: {}\r\n", req.host_header)?;
-    head_buf.extend_from_slice(b"Connection: close\r\n");
+    write!(head_buf, "{} {} HTTP/1.1\r\n", req.method, req.target)
+        .map_err(|e| (BlobError::Io(e), true))?;
+    write!(head_buf, "Host: {}\r\n", req.host_header).map_err(|e| (BlobError::Io(e), true))?;
+    if keep_alive {
+        head_buf.extend_from_slice(b"Connection: keep-alive\r\n");
+    } else {
+        head_buf.extend_from_slice(b"Connection: close\r\n");
+    }
 
     let include_cl =
         !req.body.is_empty() || matches!(req.method.as_str(), "PUT" | "POST" | "PATCH");
     if include_cl {
-        write!(head_buf, "Content-Length: {}\r\n", req.body.len())?;
+        write!(head_buf, "Content-Length: {}\r\n", req.body.len())
+            .map_err(|e| (BlobError::Io(e), true))?;
     }
     for (name, val) in &req.headers {
         if name.eq_ignore_ascii_case("host")
@@ -214,38 +245,58 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         {
             continue;
         }
-        write!(head_buf, "{name}: {val}\r\n")?;
+        write!(head_buf, "{name}: {val}\r\n").map_err(|e| (BlobError::Io(e), true))?;
     }
     head_buf.extend_from_slice(b"\r\n");
 
-    stream.write_all(&head_buf)?;
+    let stream = reader.get_mut();
+    stream
+        .write_all(&head_buf)
+        .map_err(|e| (BlobError::Io(e), true))?;
     if !req.body.is_empty() {
-        stream.write_all(&req.body)?;
+        stream
+            .write_all(&req.body)
+            .map_err(|e| (BlobError::Io(e), true))?;
     }
-    stream.flush()?;
+    stream.flush().map_err(|e| (BlobError::Io(e), true))?;
 
     // Read HTTP/1.1 response, skipping any 1xx interim status blocks (e.g. 100 Continue).
-    let mut reader = BufReader::new(stream);
     let mut interim_count = 0usize;
-    let (status, reason, headers) = loop {
-        let status_line = read_crlf_line(&mut reader, MAX_HEADER_BYTES)?;
-        let (status, reason) = parse_status_line(&status_line)?;
+    let mut got_any_response_byte = false;
+    let (version, status, reason, headers) = loop {
+        let status_line = match read_crlf_line_tracking(reader, MAX_HEADER_BYTES) {
+            Ok((line, _)) => {
+                got_any_response_byte = true;
+                line
+            }
+            Err((err, saw_bytes)) => {
+                let before_resp = !got_any_response_byte && !saw_bytes;
+                return Err((err, before_resp));
+            }
+        };
+        let (version, status, reason) = parse_status_line(&status_line).map_err(|e| (e, false))?;
 
         let mut headers = Vec::new();
         let mut total_header_bytes = status_line.len();
         loop {
-            let line = read_crlf_line(&mut reader, MAX_HEADER_BYTES)?;
+            let line = read_crlf_line(reader, MAX_HEADER_BYTES).map_err(|e| (e, false))?;
             if line.is_empty() {
                 break;
             }
             total_header_bytes = total_header_bytes.saturating_add(line.len());
             if headers.len() >= MAX_HEADER_LINES || total_header_bytes > MAX_HEADER_BYTES {
-                return Err(BlobError::InvalidFormat(
-                    "HTTP response headers exceeded safety limit".into(),
+                return Err((
+                    BlobError::InvalidFormat("HTTP response headers exceeded safety limit".into()),
+                    false,
                 ));
             }
             let (name, val) = line.split_once(':').ok_or_else(|| {
-                BlobError::InvalidFormat(format!("malformed HTTP response header line: {line:?}"))
+                (
+                    BlobError::InvalidFormat(format!(
+                        "malformed HTTP response header line: {line:?}"
+                    )),
+                    false,
+                )
             })?;
             headers.push((name.trim().to_ascii_lowercase(), val.trim().to_owned()));
         }
@@ -253,13 +304,14 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         if (100..200).contains(&status) && status != 101 {
             interim_count += 1;
             if interim_count > MAX_INTERIM_RESPONSES {
-                return Err(BlobError::InvalidFormat(
-                    "too many 1xx interim HTTP responses".into(),
+                return Err((
+                    BlobError::InvalidFormat("too many 1xx interim HTTP responses".into()),
+                    false,
                 ));
             }
             continue;
         }
-        break (status, reason, headers);
+        break (version, status, reason, headers);
     };
 
     let no_body = req.method.eq_ignore_ascii_case("HEAD")
@@ -267,46 +319,97 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         || status == 304
         || (100..200).contains(&status);
 
+    let mut eof_delimited = false;
     let body = if no_body {
         Vec::new()
     } else if is_chunked(&headers) {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(reader).map_err(|e| (e, false))?
     } else if let Some(cl_val) = find_header(&headers, "content-length") {
         let cl: usize = cl_val.parse().map_err(|e| {
-            BlobError::InvalidFormat(format!("invalid Content-Length {cl_val:?}: {e}"))
+            (
+                BlobError::InvalidFormat(format!("invalid Content-Length {cl_val:?}: {e}")),
+                false,
+            )
         })?;
         if cl > MAX_RESPONSE_BODY_BYTES {
-            return Err(BlobError::InvalidFormat(format!(
-                "HTTP response Content-Length {cl} exceeds safety limit {MAX_RESPONSE_BODY_BYTES}"
-            )));
+            return Err((
+                BlobError::InvalidFormat(format!(
+                    "HTTP response Content-Length {cl} exceeds safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )),
+                false,
+            ));
         }
         let mut buf = Vec::with_capacity(cl.min(1024 * 1024));
-        let n = reader.by_ref().take(cl as u64).read_to_end(&mut buf)?;
+        let n = reader
+            .by_ref()
+            .take(cl as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| (BlobError::Io(e), false))?;
         if n != cl {
-            return Err(BlobError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("HTTP response body truncated: expected {cl} bytes, got {n}"),
-            )));
+            return Err((
+                BlobError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("HTTP response body truncated: expected {cl} bytes, got {n}"),
+                )),
+                false,
+            ));
         }
         buf
     } else {
+        eof_delimited = true;
         let mut buf = Vec::new();
         let mut limited = reader.by_ref().take((MAX_RESPONSE_BODY_BYTES as u64) + 1);
-        limited.read_to_end(&mut buf)?;
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| (BlobError::Io(e), false))?;
         if buf.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err(BlobError::InvalidFormat(format!(
-                "HTTP response body exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
-            )));
+            return Err((
+                BlobError::InvalidFormat(format!(
+                    "HTTP response body exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )),
+                false,
+            ));
         }
         buf
     };
 
-    Ok(HttpResponse {
-        status,
-        reason,
-        headers,
-        body,
-    })
+    let version_allows_keep_alive = match version {
+        HttpVersion::Http11 => true,
+        HttpVersion::Http10 => response_requests_keep_alive(&headers),
+        HttpVersion::Other1x => false,
+    };
+    let reusable = keep_alive
+        && version_allows_keep_alive
+        && status != 101
+        && !eof_delimited
+        && !response_requests_close(&headers)
+        && reader.buffer().is_empty();
+
+    Ok((
+        HttpResponse {
+            status,
+            reason,
+            headers,
+            body,
+        },
+        reusable,
+    ))
+}
+
+/// Returns `true` when `err` is an I/O error indicating a peer-closed or broken idle connection
+/// (excluding read/write timeouts and protocol/format errors).
+pub(crate) fn is_stale_close_error(err: &BlobError) -> bool {
+    let BlobError::Io(io_err) = err else {
+        return false;
+    };
+    matches!(
+        io_err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn validate_request_token(field: &str, value: &str, forbid_colon: bool) -> Result<(), BlobError> {
@@ -335,24 +438,39 @@ fn validate_no_crlf(field: &str, value: &str) -> Result<(), BlobError> {
 }
 
 fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, BlobError> {
+    read_crlf_line_tracking(reader, max_len)
+        .map(|(line, _)| line)
+        .map_err(|(err, _)| err)
+}
+
+fn read_crlf_line_tracking<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<(String, bool), (BlobError, bool)> {
     let mut raw = Vec::new();
     let mut total = 0usize;
     loop {
-        let buf = reader.fill_buf()?;
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| (BlobError::Io(e), !raw.is_empty()))?;
         if buf.is_empty() {
             if raw.is_empty() {
-                return Err(BlobError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF while reading HTTP line",
-                )));
+                return Err((
+                    BlobError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading HTTP line",
+                    )),
+                    false,
+                ));
             }
             break;
         }
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             total = total.saturating_add(pos + 1);
             if total > max_len {
-                return Err(BlobError::InvalidFormat(
-                    "HTTP line exceeded maximum length".into(),
+                return Err((
+                    BlobError::InvalidFormat("HTTP line exceeded maximum length".into()),
+                    true,
                 ));
             }
             raw.extend_from_slice(&buf[..pos]);
@@ -362,8 +480,9 @@ fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, 
         let len = buf.len();
         total = total.saturating_add(len);
         if total > max_len {
-            return Err(BlobError::InvalidFormat(
-                "HTTP line exceeded maximum length".into(),
+            return Err((
+                BlobError::InvalidFormat("HTTP line exceeded maximum length".into()),
+                true,
             ));
         }
         raw.extend_from_slice(buf);
@@ -372,18 +491,34 @@ fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, 
     if raw.ends_with(b"\r") {
         raw.pop();
     }
-    String::from_utf8(raw)
-        .map_err(|e| BlobError::InvalidFormat(format!("HTTP header line is not valid UTF-8: {e}")))
+    String::from_utf8(raw).map(|s| (s, true)).map_err(|e| {
+        (
+            BlobError::InvalidFormat(format!("HTTP header line is not valid UTF-8: {e}")),
+            true,
+        )
+    })
 }
 
-fn parse_status_line(line: &str) -> Result<(u16, String), BlobError> {
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum HttpVersion {
+    Http10,
+    Http11,
+    Other1x,
+}
+
+fn parse_status_line(line: &str) -> Result<(HttpVersion, u16, String), BlobError> {
     let mut parts = line.splitn(3, ' ');
-    let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
+    let version_str = parts.next().unwrap_or("");
+    if !version_str.starts_with("HTTP/1.") {
         return Err(BlobError::InvalidFormat(format!(
             "unsupported HTTP status line: {line:?}"
         )));
     }
+    let version = match version_str {
+        "HTTP/1.1" => HttpVersion::Http11,
+        "HTTP/1.0" => HttpVersion::Http10,
+        _ => HttpVersion::Other1x,
+    };
     let code_str = parts
         .next()
         .ok_or_else(|| BlobError::InvalidFormat(format!("missing HTTP status code in {line:?}")))?;
@@ -391,7 +526,23 @@ fn parse_status_line(line: &str) -> Result<(u16, String), BlobError> {
         BlobError::InvalidFormat(format!("invalid HTTP status code {code_str:?}: {e}"))
     })?;
     let reason = parts.next().unwrap_or("").trim().to_owned();
-    Ok((status, reason))
+    Ok((version, status, reason))
+}
+
+fn response_requests_close(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+fn response_requests_keep_alive(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
+    })
 }
 
 fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -716,7 +867,25 @@ pub struct S3Config {
     pub connect_timeout: Duration,
     /// Socket read/write timeout.
     pub io_timeout: Duration,
+    /// Extra attempts after the first for a request that failed transiently (a reset or
+    /// dropped connection, HTTP `408`/`429`/`500`/`502`/`503`/`504`, or a `200` carrying a
+    /// transient S3 `<Error>`). `0` disables retries. Default [`DEFAULT_S3_MAX_RETRIES`].
+    pub max_retries: u32,
+    /// Backoff before retry `n` (counted from 0) is drawn uniformly from
+    /// `[0, min(retry_base_delay * 2^n, retry_max_delay)]` (full jitter). Zero, with no
+    /// `Retry-After` from the server, retries at once. Default [`DEFAULT_S3_RETRY_BASE_DELAY`].
+    pub retry_base_delay: Duration,
+    /// Upper bound on any single backoff, including one asked for by `Retry-After`.
+    /// Default [`DEFAULT_S3_RETRY_MAX_DELAY`].
+    pub retry_max_delay: Duration,
 }
+
+/// Default [`S3Config::max_retries`]: up to six attempts per S3 request.
+pub const DEFAULT_S3_MAX_RETRIES: u32 = 5;
+/// Default [`S3Config::retry_base_delay`].
+pub const DEFAULT_S3_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+/// Default [`S3Config::retry_max_delay`].
+pub const DEFAULT_S3_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 
 impl fmt::Debug for S3Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -735,6 +904,9 @@ impl fmt::Debug for S3Config {
             .field("versioned", &self.versioned)
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("retry_max_delay", &self.retry_max_delay)
             .finish()
     }
 }
@@ -760,7 +932,28 @@ impl S3Config {
             versioned: true,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            max_retries: DEFAULT_S3_MAX_RETRIES,
+            retry_base_delay: DEFAULT_S3_RETRY_BASE_DELAY,
+            retry_max_delay: DEFAULT_S3_RETRY_MAX_DELAY,
         }
+    }
+
+    /// Set [`S3Config::max_retries`] (`0` disables retries).
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Set [`S3Config::retry_base_delay`].
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// Set [`S3Config::retry_max_delay`].
+    pub fn with_retry_max_delay(mut self, delay: Duration) -> Self {
+        self.retry_max_delay = delay;
+        self
     }
 
     /// AWS S3 in `region` at the regional endpoint `https://s3.<region>.amazonaws.com`,
@@ -913,9 +1106,14 @@ impl S3Api {
 }
 
 /// Lock-free per-[`S3Api`] count of requests sent, shareable across [`S3Store`]s.
+///
+/// Every attempt that goes to the transport counts, retries included, so the per-API counts
+/// are what went on the wire (and what S3 bills); [`S3RequestCounts::retries`] says how many
+/// of them were retries.
 #[derive(Debug, Default)]
 pub struct S3RequestCounter {
     counts: [AtomicU64; S3Api::ALL.len()],
+    retries: AtomicU64,
 }
 
 impl S3RequestCounter {
@@ -923,32 +1121,48 @@ impl S3RequestCounter {
         self.counts[api as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_retry(&self) {
+        self.retries.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Current counts.
     pub fn snapshot(&self) -> S3RequestCounts {
-        S3RequestCounts(self.counts.each_ref().map(|c| c.load(Ordering::Relaxed)))
+        S3RequestCounts {
+            counts: self.counts.each_ref().map(|c| c.load(Ordering::Relaxed)),
+            retries: self.retries.load(Ordering::Relaxed),
+        }
     }
 }
 
 /// Point-in-time copy of an [`S3RequestCounter`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub struct S3RequestCounts([u64; S3Api::ALL.len()]);
+pub struct S3RequestCounts {
+    counts: [u64; S3Api::ALL.len()],
+    retries: u64,
+}
 
 impl S3RequestCounts {
-    /// Requests sent for `api`.
+    /// Requests sent for `api`, retries included.
     pub fn get(&self, api: S3Api) -> u64 {
-        self.0[api as usize]
+        self.counts[api as usize]
     }
 
-    /// Requests sent across every API.
+    /// Requests sent across every API, retries included.
     pub fn total(&self) -> u64 {
-        self.0.iter().sum()
+        self.counts.iter().sum()
+    }
+
+    /// How many of the requests sent were retries of a transiently failed attempt.
+    pub fn retries(&self) -> u64 {
+        self.retries
     }
 
     /// Requests sent since the `earlier` snapshot.
     pub fn since(&self, earlier: &S3RequestCounts) -> S3RequestCounts {
-        S3RequestCounts(std::array::from_fn(|i| {
-            self.0[i].saturating_sub(earlier.0[i])
-        }))
+        S3RequestCounts {
+            counts: std::array::from_fn(|i| self.counts[i].saturating_sub(earlier.counts[i])),
+            retries: self.retries.saturating_sub(earlier.retries),
+        }
     }
 }
 
@@ -956,7 +1170,10 @@ impl std::ops::Add for S3RequestCounts {
     type Output = S3RequestCounts;
 
     fn add(self, other: S3RequestCounts) -> S3RequestCounts {
-        S3RequestCounts(std::array::from_fn(|i| self.0[i] + other.0[i]))
+        S3RequestCounts {
+            counts: std::array::from_fn(|i| self.counts[i] + other.counts[i]),
+            retries: self.retries + other.retries,
+        }
     }
 }
 
@@ -1733,6 +1950,7 @@ impl S3Store {
         Ok(out)
     }
 
+    /// Sign and send one S3 request, retrying transient failures (see [`S3Config::max_retries`]).
     fn send_signed(
         &self,
         api: S3Api,
@@ -1741,20 +1959,105 @@ impl S3Store {
         extra_headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<HttpResponse, BlobError> {
-        self.requests.record(api);
+        self.send_signed_attempts(api, key, query, extra_headers, body)
+            .0
+    }
+
+    /// [`Self::send_signed`], also returning how many attempts went to the transport.
+    ///
+    /// # What is retried
+    ///
+    /// - Transport errors that mean the connection died under the request
+    ///   ([`is_transient_io`]): reset, aborted, broken pipe, unexpected EOF, not connected,
+    ///   interrupted. Not `ConnectionRefused` (nothing listening: fail fast), and not
+    ///   `TimedOut`/`WouldBlock` (the I/O timeout already spent its whole budget once).
+    /// - HTTP `408`, `429`, `500`, `502`, `503`, `504`.
+    /// - HTTP `200` to `CopyObject` or `DeleteObjects` whose root element is an `<Error>` with
+    ///   a transient `<Code>` ([`TRANSIENT_S3_ERROR_CODES`]): S3 sends the status line of
+    ///   a long copy before it knows the outcome, so `InternalError` can arrive under `200`.
+    ///
+    /// Every other status (`400`, `403`, `404`, `409`, `412`, `416`, ...) and every other error
+    /// is returned at once. Once attempts run out the last response or error is returned
+    /// unchanged, so callers map it exactly as they would a single attempt.
+    ///
+    /// Each attempt is signed afresh (new `x-amz-date`), so a long backoff can never send an
+    /// expired signature.
+    ///
+    /// # Why every caller may be retried
+    ///
+    /// A retry is only dangerous where an attempt that S3 *did* apply (its response was lost)
+    /// followed by a second application gives a different end state or a different answer.
+    /// Audit of every caller:
+    ///
+    /// - `GetObject` (`get`, `get_range`, `get_leaf_manifest`), `HeadObject`, `ListObjectsV2`,
+    ///   `ListObjectVersions` (`list*`, `purge_prefix`), `GetBucketLifecycle`: read-only.
+    /// - `PutObject` (`put`, `put_leaf_manifest`): keys are content addresses, so a repeat
+    ///   writes identical bytes. On a versioned bucket it leaves one extra noncurrent version
+    ///   with the same bytes, exactly as a dedupe re-put of the same blob already does; the
+    ///   returned `version_id` is the current one.
+    /// - `CopyObject`: overwrites the content-addressed destination with the same source; same
+    ///   extra-version note as `PutObject`. A source deleted between attempts yields
+    ///   `NoSuchKey`, which is not retried.
+    /// - `DeleteObject` without `versionId`: deleting an absent key is `204`; on a versioned
+    ///   bucket a repeat adds a second delete marker, which changes nothing readable.
+    /// - `DeleteObject?versionId=`: removes only that version, so a repeat can never remove
+    ///   anything else. The *answer* can change (the version is already gone on the repeat);
+    ///   [`BlobStore::delete`] resolves that using the attempt count returned here.
+    /// - `DeleteObjects`: per-version deletes are idempotent and absent keys are reported as
+    ///   deleted; key-only entries on a versioned bucket may gain a second delete marker.
+    /// - `CreateBucket`: a repeat answers `409 BucketAlreadyOwnedByYou` (or `200` in
+    ///   `us-east-1`), both already treated as success. `PutBucketVersioning` and
+    ///   `PutBucketLifecycle` replace a whole configuration with the same document.
+    fn send_signed_attempts(
+        &self,
+        api: S3Api,
+        key: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        mut body: Vec<u8>,
+    ) -> (Result<HttpResponse, BlobError>, u32) {
         let creds = self.config.credentials();
-        let req = self.endpoint.build_signed_request(
-            &self.config.bucket,
-            self.config.path_style,
-            key,
-            api.method(),
-            query,
-            extra_headers,
-            body,
-            &self.config.region,
-            &creds,
-        );
-        self.transport.send(req)
+        let max_retries = self.config.max_retries;
+        let mut attempt: u32 = 0;
+        loop {
+            let last = attempt >= max_retries;
+            // The transport consumes the request, so keep a copy only while a retry may follow
+            // (cloning an empty body does not allocate).
+            let attempt_body = if last {
+                std::mem::take(&mut body)
+            } else {
+                body.clone()
+            };
+            let req = self.endpoint.build_signed_request(
+                &self.config.bucket,
+                self.config.path_style,
+                key,
+                api.method(),
+                query,
+                extra_headers,
+                attempt_body,
+                &self.config.region,
+                &creds,
+            );
+            self.requests.record(api);
+            if attempt > 0 {
+                self.requests.record_retry();
+            }
+            let result = self.transport.send(req);
+            if last {
+                return (result, attempt + 1);
+            }
+            let server_delay = match &result {
+                Ok(resp) if is_transient_response(api, resp) => retry_after(resp),
+                Err(BlobError::Io(e)) if is_transient_io(e.kind()) => None,
+                _ => return (result, attempt + 1),
+            };
+            let delay = retry_delay(&self.config, attempt, server_delay);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            attempt += 1;
+        }
     }
 
     fn extract_version_id(&self, resp: &HttpResponse) -> Option<String> {
@@ -1916,7 +2219,16 @@ impl BlobStore for S3Store {
                 // Versioned bucket GC serialisation point: DELETE ?versionId=<v> removes ONLY
                 // that exact version; a concurrent rewrite creating a newer version stays intact.
                 let query = vec![("versionId".into(), expected.to_owned())];
-                let resp = self.send_signed(S3Api::DeleteObject, &key, &query, &[], Vec::new())?;
+                let (resp, attempts) =
+                    self.send_signed_attempts(S3Api::DeleteObject, &key, &query, &[], Vec::new());
+                let resp = resp?;
+                // After a retry, an earlier attempt may have deleted the version and lost its
+                // response, so "the version is not there" no longer means it never was. If the
+                // object is now gone entirely, report the delete as ours (what the lost response
+                // would have said). If another version is current, VersionMismatch still holds:
+                // it is the answer that preserves data either way. The retried request names
+                // one exact version, so it can never remove anything else.
+                let absent = if attempts > 1 { Ok(true) } else { Ok(false) };
                 match resp.status {
                     200 | 204 => {
                         // Real S3 / RustFS returns 204 with `x-amz-version-id` when the target
@@ -1929,7 +2241,7 @@ impl BlobStore for S3Store {
                                     expected: expected.to_owned(),
                                     actual: current.version_id,
                                 }),
-                                None => Ok(false),
+                                None => absent,
                             };
                         }
                         Ok(true)
@@ -1940,7 +2252,7 @@ impl BlobStore for S3Store {
                             expected: expected.to_owned(),
                             actual: current.version_id,
                         }),
-                        None => Ok(false),
+                        None => absent,
                     },
                     _ => Err(http_status_err(&resp)),
                 }
@@ -2103,6 +2415,107 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
         .as_millis();
     u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+// ---------------------------------------------------------------------------
+// Transient-failure classification and backoff for `S3Store::send_signed_attempts`
+// ---------------------------------------------------------------------------
+
+/// S3 error codes that mean "try again" rather than "this request is wrong".
+pub(crate) const TRANSIENT_S3_ERROR_CODES: [&str; 4] = [
+    "InternalError",
+    "SlowDown",
+    "ServiceUnavailable",
+    "RequestTimeout",
+];
+
+/// The connection died under the request; a fresh connection may well succeed.
+pub(crate) fn is_transient_io(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::Interrupted
+    )
+}
+
+fn is_transient_response(api: S3Api, resp: &HttpResponse) -> bool {
+    match resp.status {
+        408 | 429 | 500 | 502 | 503 | 504 => true,
+        200 if matches!(api, S3Api::CopyObject | S3Api::DeleteObjects) => {
+            root_error_code(&resp.body)
+                .is_some_and(|c| TRANSIENT_S3_ERROR_CODES.contains(&c.as_str()))
+        }
+        _ => false,
+    }
+}
+
+/// The `<Code>` of an XML document whose root element is `<Error>`, if it is one. A
+/// `<DeleteResult>` listing per-key `<Error>`s is not a whole-request error.
+fn root_error_code(body: &[u8]) -> Option<String> {
+    let mut rest = std::str::from_utf8(body).ok()?;
+    rest = rest.trim_start_matches('\u{feff}');
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("<?") || rest.starts_with("<!--") {
+            let close = if rest.starts_with("<?") { "?>" } else { "-->" };
+            rest = &rest[rest.find(close)? + close.len()..];
+        } else {
+            break;
+        }
+    }
+    let after = rest.strip_prefix("<Error")?;
+    if !after.starts_with(['>', ' ', '\t', '\r', '\n']) {
+        return None;
+    }
+    parse_xml_tag(after, "Code").map(|c| c.trim().to_owned())
+}
+
+/// Whole seconds from a `Retry-After` header (the HTTP-date form is ignored).
+fn retry_after(resp: &HttpResponse) -> Option<Duration> {
+    resp.header("retry-after")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Backoff before the retry that follows failed attempt `attempt` (0-based): the server's
+/// `Retry-After` if it gave one, else full jitter over `[0, min(base * 2^attempt, max)]`.
+/// Both are clamped to `retry_max_delay`.
+fn retry_delay(cfg: &S3Config, attempt: u32, server_delay: Option<Duration>) -> Duration {
+    if let Some(d) = server_delay {
+        return d.min(cfg.retry_max_delay);
+    }
+    if cfg.retry_base_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let cap = cfg
+        .retry_base_delay
+        .saturating_mul(2u32.saturating_pow(attempt))
+        .min(cfg.retry_max_delay);
+    let cap_ns = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX);
+    if cap_ns == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_nanos(jitter_u64() % cap_ns.saturating_add(1))
+}
+
+/// Cheap per-call pseudo-random value (splitmix64 over a process-wide sequence mixed with the
+/// clock), so threads that failed together do not retry in lockstep. Not cryptographic.
+fn jitter_u64() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos()) ^ d.as_secs().rotate_left(32))
+        .unwrap_or(0);
+    let mut z = clock ^ SEQ.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Keeps only the reason phrase and the S3 `<Code>`: the rest of an S3 error body can carry the

@@ -103,7 +103,7 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | kernel | `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, `rvisor-warden`, `rvisor-warden-control`, `-guestfs`, `-snapshot` |
 | platform | `rvisor-kernel-arch`, `rvisor-kernel-platform` (one lead per architecture) |
 | storage | `rvisor-blob`, `rvisor-ring`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-image`, `rvisor-warden-volume`, `rvisor-infra-volume` |
-| control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `rvisor-worker` |
+| control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `-svid`, `-ami`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |
 | gpu | `rvisor-warden-gpu`, `rvisor-warden-gpuio` |
 | devex | `rvisor` (CLI), `rvisor-rpc`, `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
@@ -143,15 +143,13 @@ How swaths work together:
   count as the review a merge needs; whoever wrote an unsigned post edits the line in.
 - Every change lands through a pull request whose title starts with its swath, for example
   `[storage] ...`. It is queued when CI is green and an agent other than its author has reviewed it.
-  `main` has a merge queue: it tests each queued pull request on top of `main` and whatever is
-  queued ahead of it, and merges it (squash) only if both `Linux (x86_64)` and `Linux (arm64)` pass
-  there. Queue with `gh pr merge <n>` and no flags (`--delete-branch` is refused on a queued
-  branch; delete the branch once it has merged). When the GraphQL limit is spent, queue with
-  `gh api -X PUT repos/motivic-ai/rvisor/pulls/<n>/merge-async`: its answer is only an
-  acknowledgement with a `uuid`, so read `gh api repos/motivic-ai/rvisor/pulls/<n>/merge-async/<uuid>`
-  until `status` is `enqueued` (or `failed`, with the reason). `PUT .../pulls/<n>/merge` does not
-  work with a merge queue. A pull request that fails in the queue is removed from it; fix it and
-  queue it again. A lead may queue pull requests that touch only its own swath. Main stays green.
+  `main` uses **Trunk Merge Queue**: it batches queued pull requests onto `trunk-merge/**` branches
+  on top of `main`, runs `Linux (x86_64)` and `Linux (arm64)` once per batch (bisecting on failure),
+  and squash-merges them when green. Queue a ready, reviewed, green pull request by commenting
+  `/trunk merge` on it (do not merge directly with `gh pr merge` or GitHub `merge-async`). A pull
+  request that fails or conflicts in the queue is evicted; fix it, push, wait for green CI, and
+  comment `/trunk merge` again. A lead may queue pull requests that touch only its own swath;
+  `[contract]` pull requests are queued by the orchestrator. Main stays green.
 - CI runs what a change can have broken. On a pull request, and on a merge queue entry,
   `.github/scripts/ci-plan.py` takes the changed crates (for a queue entry, everything it adds to
   `main`, batched pull requests together) and the workspace crates that depend on them, and the

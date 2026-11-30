@@ -1132,6 +1132,15 @@ impl ShardHandle {
         }
     }
 
+    fn shard_capabilities(&self) -> Result<rvisor_infra_log::ShardCapabilities, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(LogClient::get_shard_capabilities)
+            }
+            ShardClientKind::Embedded(s) => Ok(s.capabilities()),
+        }
+    }
+
     fn wait_ready_once(&self, job_id: JobId, wait_ms: u64) -> Result<JobReadyStatus, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
@@ -1385,6 +1394,18 @@ impl MultiShardBackend {
             }
         }
         failed.map_or(Ok(false), Err)
+    }
+
+    /// Query `shard_id`'s supported and effective state-machine versions.
+    pub fn shard_capabilities(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<rvisor_infra_log::ShardCapabilities, BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.shard_capabilities()
     }
 
     /// Perform one bounded `WaitReady` RPC on `job_id.shard`.

@@ -286,6 +286,9 @@ const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_USER: u64 = 1 << 2;
 const PTE_ACCESSED: u64 = 1 << 5;
 const PTE_DIRTY: u64 = 1 << 6;
+/// Hardware-managed Accessed/Dirty bits ignored when checking whether a leaf
+/// PTE or 2 MiB huge PDE actually changed protection.
+const PTE_HW_AD_MASK: u64 = PTE_ACCESSED | PTE_DIRTY;
 /// Hardware Page Size bit in a PDE: maps a 2 MiB leaf page directly without a PT level.
 const PDE_PS: u64 = 1 << 7;
 /// Software-available bit 9: page has a backing GPA installed even when `PTE_PRESENT == 0`
@@ -2912,6 +2915,12 @@ impl KvmPlatform {
         Ok(collect_user_pt_stats(&st.arena, aspace.pml4))
     }
 
+    /// Return the current TLB generation counter for a live [`SpaceId`].
+    pub fn debug_space_tlb_gen(&self, space: SpaceId) -> Result<u64, PlatformError> {
+        let handle = self.lookup_space_handle(space)?;
+        Ok(handle.tlb_gen.load(Ordering::Acquire))
+    }
+
     fn lookup_vcpu(&self, vcpu: VcpuId) -> Result<Arc<Vcpu>, PlatformError> {
         let vt = self
             .vcpu_table
@@ -3218,14 +3227,19 @@ impl KvmPlatform {
         regs.fs = exec.loaded_fs_sel as u64;
         regs.gs = exec.loaded_gs_sel as u64;
         exec.at_sysret_stub = false;
-        // Force a clean `sregs` sync on next entry (rare kick/shootdown path).
-        exec.sregs_ring3_synced = false;
 
         if let Some((vec, err_code)) = vcpu.take_queued_exception()? {
             return self
                 .exception_exit(vcpu, exec, vec, err_code, regs)
                 .map(Some);
         }
+
+        // The vCPU exited from Ring 3 with no queued exception, so KVM's Ring-3
+        // `sregs` (`CS/SS/CR3/FS/GS`) remain valid for the next `run()` (which
+        // still re-checks `need_tlb_flush` and `sregs_unchanged`). Keep `false`
+        // on the `!has_sync_regs` fallback path.
+        exec.sregs_ring3_synced = self.has_sync_regs && kvm_regs.rip < KERNEL_VA_BASE;
+
         if vcpu.notify.kick_pending.swap(false, Ordering::AcqRel) {
             return Ok(Some(Exit::Kicked));
         }
@@ -3972,6 +3986,7 @@ impl Platform for KvmPlatform {
             };
 
             let mut quiesce_guard: Option<SpaceQuiesceGuard> = None;
+            let mut needs_shootdown = false;
             let mut off = 0u64;
             let mut res = Ok(());
             while off < at.len {
@@ -3983,12 +3998,20 @@ impl Platform for KvmPlatform {
                     let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
                     if is_huge_pde(pde) {
                         if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                            if va.is_multiple_of(HUGE_PAGE_SIZE) && remaining >= HUGE_PAGE_SIZE {
+                            let gpa = pde & PDE_HUGE_ADDR_MASK;
+                            let backing_writable = (pde & PTE_SW_BACKING_WRITABLE) != 0;
+                            let updated_huge = build_huge_pde(gpa, prot, backing_writable);
+                            if (pde & !PTE_HW_AD_MASK) == updated_huge {
+                                // Already has the exact requested protection (full or sub-2 MiB):
+                                // skip splitting, skip quiescing, and skip TLB shootdown.
+                            } else if va.is_multiple_of(HUGE_PAGE_SIZE)
+                                && remaining >= HUGE_PAGE_SIZE
+                            {
                                 // Full 2 MiB update: modify the single leaf PDE in place.
-                                let gpa = pde & PDE_HUGE_ADDR_MASK;
-                                let backing_writable = (pde & PTE_SW_BACKING_WRITABLE) != 0;
-                                let updated = build_huge_pde(gpa, prot, backing_writable);
-                                arena.pte_store(pd_host, pd_idx, updated, Ordering::Release);
+                                arena.pte_store(pd_host, pd_idx, updated_huge, Ordering::Release);
+                                if (pde & PTE_PRESENT) != 0 {
+                                    needs_shootdown = true;
+                                }
                             } else {
                                 // Partial sub-2 MiB protect: quiesce active vCPUs if splitting
                                 // a present 2 MiB PDE, populate the finished 4 KiB PT, then publish.
@@ -4018,9 +4041,9 @@ impl Platform for KvmPlatform {
                                         Ordering::Relaxed,
                                     );
                                     if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                                        let gpa = cur & PTE_ADDR_MASK;
-                                        let backing_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
-                                        let updated = build_leaf_pte(gpa, prot, backing_writable);
+                                        let page_gpa = cur & PTE_ADDR_MASK;
+                                        let page_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
+                                        let updated = build_leaf_pte(page_gpa, prot, page_writable);
                                         arena.pte_store(
                                             pt.host_base,
                                             pt_start_idx + i,
@@ -4031,6 +4054,9 @@ impl Platform for KvmPlatform {
                                 }
                                 let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
                                 arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
+                                if (pde & PTE_PRESENT) != 0 {
+                                    needs_shootdown = true;
+                                }
                             }
                         }
                     } else if (pde & PTE_PRESENT) != 0
@@ -4044,12 +4070,17 @@ impl Platform for KvmPlatform {
                                 let gpa = cur & PTE_ADDR_MASK;
                                 let backing_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
                                 let updated = build_leaf_pte(gpa, prot, backing_writable);
-                                arena.pte_store(
-                                    pt_host,
-                                    pt_start_idx + i,
-                                    updated,
-                                    Ordering::Release,
-                                );
+                                if (cur & !PTE_HW_AD_MASK) != updated {
+                                    arena.pte_store(
+                                        pt_host,
+                                        pt_start_idx + i,
+                                        updated,
+                                        Ordering::Release,
+                                    );
+                                    if (cur & PTE_PRESENT) != 0 {
+                                        needs_shootdown = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4057,12 +4088,18 @@ impl Platform for KvmPlatform {
                 off += step_to_2m;
             }
 
-            let new_gen = handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let new_gen = if needs_shootdown {
+                Some(handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1)
+            } else {
+                None
+            };
             drop(quiesce_guard);
             (res, new_gen)
         };
 
-        self.shootdown_space(space, new_gen);
+        if let Some(new_gen) = new_gen {
+            self.shootdown_space(space, new_gen);
+        }
         res
     }
 
@@ -4090,6 +4127,7 @@ impl Platform for KvmPlatform {
             let mut slot_acc = SlotCountAcc::new(&self.memslots);
             let mut retired_pts = Vec::new();
             let mut quiesce_guard: Option<SpaceQuiesceGuard> = None;
+            let mut needs_shootdown = false;
             let mut off = 0u64;
             let mut res = Ok(());
 
@@ -4109,6 +4147,9 @@ impl Platform for KvmPlatform {
                                         prev & PDE_HUGE_ADDR_MASK,
                                         HUGE_PAGE_PAGES,
                                     );
+                                    if (prev & PTE_PRESENT) != 0 {
+                                        needs_shootdown = true;
+                                    }
                                 }
                             } else {
                                 if (pde & PTE_PRESENT) != 0 {
@@ -4143,6 +4184,9 @@ impl Platform for KvmPlatform {
                                 }
                                 let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
                                 arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
+                                if (pde & PTE_PRESENT) != 0 {
+                                    needs_shootdown = true;
+                                }
                             }
                         }
                     } else if (pde & PTE_PRESENT) != 0 {
@@ -4166,6 +4210,9 @@ impl Platform for KvmPlatform {
                                     arena.pte_swap(pt_host, pt_start_idx + i, 0, Ordering::AcqRel);
                                 if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
                                     slot_acc.record_gpa(prev & PTE_ADDR_MASK);
+                                    if (prev & PTE_PRESENT) != 0 {
+                                        needs_shootdown = true;
+                                    }
                                 }
                             }
                         }
@@ -4174,12 +4221,20 @@ impl Platform for KvmPlatform {
                 off += step_to_2m;
             }
 
-            let new_gen = handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            // Always shoot down before freeing `retired_pts` so no CPU can hold a stale
+            // PDE paging-structure cache entry pointing to a recycled PT page.
+            let new_gen = if needs_shootdown || !retired_pts.is_empty() {
+                Some(handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1)
+            } else {
+                None
+            };
             drop(quiesce_guard);
             (res, new_gen, slot_acc.counts, retired_pts)
         };
 
-        self.shootdown_space(space, new_gen);
+        if let Some(new_gen) = new_gen {
+            self.shootdown_space(space, new_gen);
+        }
 
         if !retired_pts.is_empty() {
             let mut st = self

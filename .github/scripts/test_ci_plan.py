@@ -65,8 +65,13 @@ class Event(unittest.TestCase):
         payload = {"merge_group": {"base_sha": "b" * 40, "head_sha": "h" * 40, "base_ref": "refs/heads/main"}}
         self.assertEqual(ci_plan.revs("merge_group", payload), ("refs/heads/main", "h" * 40))
 
+    def test_trunk_merge_push_compares_main_with_after(self):
+        payload = {"ref": "refs/heads/trunk-merge/pr-42", "after": "a" * 40}
+        self.assertEqual(ci_plan.revs("push", payload), ("refs/heads/main", "a" * 40))
+
     def test_push_and_anything_else_run_everything(self):
         self.assertIsNone(ci_plan.revs("push", {}))
+        self.assertIsNone(ci_plan.revs("push", {"ref": "refs/heads/main", "after": "a" * 40}))
         self.assertIsNone(ci_plan.revs("workflow_dispatch", {}))
 
 
