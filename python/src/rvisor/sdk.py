@@ -107,9 +107,12 @@ from .errors import (
     UnsupportedOperationError,
 )
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -135,6 +138,7 @@ from .types import (
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -1318,6 +1322,66 @@ class _IngressNamespace:
     def revoke_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
         return _get_default_client(client=client).revoke_ingress_domain(hostname)
 
+    @staticmethod
+    def set_acme_http01(
+        hostname: str,
+        token: str,
+        key_authorization: str,
+        *,
+        client: Client | None = None,
+    ) -> AcmeChallenge:
+        return _get_default_client(client=client).set_acme_http01(
+            hostname, token, key_authorization
+        )
+
+    @staticmethod
+    def lookup_acme_http01(
+        hostname: str,
+        token: str,
+        *,
+        client: Client | None = None,
+    ) -> AcmeChallenge:
+        return _get_default_client(client=client).lookup_acme_http01(hostname, token)
+
+    @staticmethod
+    def store_cert(
+        cert_id: int | StoreCertificateRequest,
+        cert_chain_pem: str | None = None,
+        private_key: str | None = None,
+        *,
+        hostname: str | None = None,
+        is_wildcard: bool = False,
+        tenant_id: int | None = None,
+        expires_at_unix_ms: int | None = None,
+        client: Client | None = None,
+    ) -> CertificateMetadata:
+        return _get_default_client(client=client).store_cert(
+            cert_id,
+            cert_chain_pem,
+            private_key,
+            hostname=hostname,
+            is_wildcard=is_wildcard,
+            tenant_id=tenant_id,
+            expires_at_unix_ms=expires_at_unix_ms,
+        )
+
+    @staticmethod
+    def list_certs(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> CertificateList:
+        return _get_default_client(client=client).list_certs(tenant_id=tenant_id)
+
+    @staticmethod
+    def get_cert(
+        cert_id: int,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> CertificateMetadata:
+        return _get_default_client(client=client).get_cert(cert_id, tenant_id=tenant_id)
+
 
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
@@ -1366,6 +1430,10 @@ class _RvisorNamespace:
     DeleteIngressRouteResponse = DeleteIngressRouteResponse
     IngressLookupResponse = IngressLookupResponse
     CustomDomainRecord = CustomDomainRecord
+    AcmeChallenge = AcmeChallenge
+    StoreCertificateRequest = StoreCertificateRequest
+    CertificateMetadata = CertificateMetadata
+    CertificateList = CertificateList
 
     # Compute primitives (Issue #210 / #212)
     Function = staticmethod(Function)
