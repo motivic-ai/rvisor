@@ -30,6 +30,7 @@ use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
 
+use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
 use crate::fs_mount::SandboxFsConfig;
@@ -503,6 +504,7 @@ fn start_sandbox_from_manifest(
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
+        guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -534,6 +536,7 @@ where
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
+        guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)
