@@ -14,6 +14,7 @@ use crate::directory::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::router::TenantQuotaMode;
+use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{
     ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, format_job_id,
     get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
@@ -915,6 +916,23 @@ fn handle_delete_alias(
 // 4. Shared-Address Ingress Name & Certificate Directory (`/v1/ingress/*`)
 // ============================================================================
 
+pub(crate) fn dispatch_scoped_ingress_lookup(
+    req: &HttpRequest,
+    scope: &RouterTokenScope,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use GET",
+        );
+    }
+    handle_ingress_lookup_inner(req, state, Some(scope))
+}
+
 pub(crate) fn dispatch_ingress(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1411,6 +1429,9 @@ fn drop_tokens_if_service_gone(state: &ApiState, old: &IngressRouteRecord) {
         state
             .service_tokens
             .revoke_service(old.tenant_id, service_id);
+        state
+            .router_tokens
+            .revoke_all_for_service(old.tenant_id, service_id);
     }
 }
 
@@ -1499,6 +1520,14 @@ fn handle_ingress_delete_route(
 }
 
 fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    handle_ingress_lookup_inner(req, state, None)
+}
+
+fn handle_ingress_lookup_inner(
+    req: &HttpRequest,
+    state: &ApiState,
+    scope: Option<&RouterTokenScope>,
+) -> HttpResponse {
     let Some(host) = req
         .query_param("host")
         .or_else(|| req.query_param("hostname"))
@@ -1514,6 +1543,11 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
 
     match state.ingress.lookup(host) {
         IngressLookupOutcome::Resolved(mut rec) => {
+            if let Some(scope) = scope
+                && !scope.allows_lookup(&rec)
+            {
+                return router_scope_forbidden(Some(rec.directory_version));
+            }
             if rec.domain_kind == DomainKind::PlatformWildcard
                 && rec.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
                 && state.ingress.explicit_wildcard_cert_id().is_none()
@@ -1539,6 +1573,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("reserved_domain"));
             obj.insert("hostname".into(), JsonValue::from(hostname));
@@ -1554,6 +1591,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             directory_version,
             reason,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("domain_not_verified"));
             obj.insert("reason".into(), JsonValue::from(reason));
@@ -1569,6 +1609,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("domain_revoked"));
             obj.insert("hostname".into(), JsonValue::from(hostname));
@@ -1583,6 +1626,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("not_found"));
             obj.insert("hostname".into(), JsonValue::from(hostname));
