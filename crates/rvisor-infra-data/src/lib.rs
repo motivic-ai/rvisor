@@ -61,7 +61,7 @@ pub use service::{
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, FrozenDataSnapshot,
 };
 pub use tls::{
-    DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME, default_tls_server_name,
-    parse_tls_server_name,
+    DEFAULT_DATA_SVID_SHARD, DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME,
+    DataRaftPeerMtlsConfig, default_tls_server_name, parse_tls_server_name,
 };
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};
