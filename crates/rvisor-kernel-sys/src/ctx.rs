@@ -15,8 +15,8 @@ use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, Threa
 use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
 use rvisor_kernel_mm::{
-    FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager, ResolvedGuestWord,
-    prot_from_abi,
+    DeviceMapping, FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager,
+    ResolvedGuestWord, prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -111,6 +111,22 @@ pub trait GuestMm: Send + Sync {
         _file_content: Handle<FileContent>,
         _file_offset: u64,
         _may_write: bool,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// `MAP_SHARED` mapping of a host device descriptor (see [`MmManager::mmap_device`]).
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_device_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+        _may_write: bool,
+        _map: DeviceMapping,
     ) -> Result<u64, MmError> {
         Err(MmError::Unsupported)
     }
@@ -338,6 +354,31 @@ impl<P: Platform> GuestMm for MmManager<P> {
             file_content,
             file_offset,
             extra,
+        )
+    }
+
+    #[inline]
+    fn mmap_device_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        may_write: bool,
+        map: DeviceMapping,
+    ) -> Result<u64, MmError> {
+        MmManager::mmap_device(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_from_abi(prot_bits)?,
+            flags,
+            may_write,
+            map,
         )
     }
 
