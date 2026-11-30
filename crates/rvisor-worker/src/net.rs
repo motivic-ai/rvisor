@@ -2,7 +2,7 @@
 //! registered at spawn from what the control plane sent, its shared-memory NIC
 //! handed to the warden on `--nic-socket`, and unregistered on every exit path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -13,11 +13,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_worker_switch::{
     AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
     HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationLookup,
-    MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, Switch,
-    SwitchConfig, UdpTunnelTransport, UpstreamResolver, derive_subkey,
+    MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch,
+    Switch, SwitchConfig, SwitchError, SwitchUpgradeError, UdpTunnelTransport,
+    UpgradeCommitSummary, UpgradePrepareSummary, UpstreamResolver, derive_subkey,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,8 +82,59 @@ pub fn warden_nic_args(enabled: bool, control_socket: &Path) -> Vec<OsString> {
 }
 
 struct Attached {
-    port: Arc<SharedMemNicPort>,
-    block: Option<EgressBlock>,
+    egress_blocks: Vec<EgressBlock>,
+}
+
+fn build_switch_config(
+    cfg: &NetConfig,
+    worker_id: WorkerId,
+    region_id: u16,
+    tunnel_key: [u8; 32],
+) -> SwitchConfig {
+    let mut config = SwitchConfig::new(
+        worker_id,
+        region_id,
+        tunnel_key,
+        derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
+    );
+    if cfg.egress_uplink == EgressUplinkMode::Host {
+        config.special_egress_allow = cfg.egress_uplink_allow.clone();
+    }
+    config
+}
+
+fn attach_uplink_if_configured(
+    switch: &Arc<Switch>,
+    egress_uplink: EgressUplinkMode,
+    allow: &[IpCidr],
+    deny: &[IpCidr],
+) -> io::Result<Option<Arc<HostSocketUplink>>> {
+    match egress_uplink {
+        EgressUplinkMode::None => Ok(None),
+        EgressUplinkMode::Host => {
+            let uplink_cfg = HostUplinkConfig {
+                allow: allow.to_vec(),
+                deny: deny.to_vec(),
+                ..HostUplinkConfig::default()
+            };
+            Ok(Some(HostSocketUplink::attach(switch, uplink_cfg).map_err(
+                |e| io::Error::other(format!("attach host egress uplink: {e}")),
+            )?))
+        }
+    }
+}
+
+fn build_egress_blocks(cfg: &NetConfig, region_id: u16) -> Vec<EgressBlock> {
+    cfg.egress_blocks
+        .iter()
+        .rev()
+        .map(|&(public_ipv4, port_base, port_len)| EgressBlock {
+            region_id,
+            public_ipv4,
+            port_base,
+            port_len,
+        })
+        .collect()
 }
 
 pub struct WorkerNet {
@@ -107,15 +160,7 @@ impl WorkerNet {
         region_id: u16,
         tunnel_key: [u8; 32],
     ) -> io::Result<Self> {
-        let mut config = SwitchConfig::new(
-            worker_id,
-            region_id,
-            tunnel_key,
-            derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
-        );
-        if cfg.egress_uplink == EgressUplinkMode::Host {
-            config.special_egress_allow = cfg.egress_uplink_allow.clone();
-        }
+        let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
         let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
             .map_err(|e| io::Error::other(format!("switch tunnel bind: {e}")))?;
         let clock = Arc::new(WorkerClock(Instant::now()));
@@ -130,35 +175,17 @@ impl WorkerNet {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         let switch = Arc::new(switch);
-        let uplink = match cfg.egress_uplink {
-            EgressUplinkMode::None => None,
-            EgressUplinkMode::Host => {
-                let uplink_cfg = HostUplinkConfig {
-                    allow: cfg.egress_uplink_allow.clone(),
-                    deny: cfg.egress_uplink_deny.clone(),
-                    ..HostUplinkConfig::default()
-                };
-                Some(
-                    HostSocketUplink::attach(&switch, uplink_cfg)
-                        .map_err(|e| io::Error::other(format!("attach host egress uplink: {e}")))?,
-                )
-            }
-        };
+        let uplink = attach_uplink_if_configured(
+            &switch,
+            cfg.egress_uplink,
+            &cfg.egress_uplink_allow,
+            &cfg.egress_uplink_deny,
+        )?;
         let sw = Arc::clone(&switch);
         let switch_thread = thread::Builder::new()
             .name("worker-switch".into())
             .spawn(move || sw.run())?;
-        let free_blocks = cfg
-            .egress_blocks
-            .iter()
-            .rev()
-            .map(|&(public_ipv4, port_base, port_len)| EgressBlock {
-                region_id,
-                public_ipv4,
-                port_base,
-                port_len,
-            })
-            .collect();
+        let free_blocks = build_egress_blocks(cfg, region_id);
         Ok(Self {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
@@ -172,6 +199,26 @@ impl WorkerNet {
             pool_configured: !cfg.egress_blocks.is_empty(),
             attached: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Underlying [`Switch`] instance.
+    pub fn switch(&self) -> &Arc<Switch> {
+        &self.switch
+    }
+
+    /// Deterministic IPv6 address assigned to `job_id` by this worker's switch.
+    pub fn sandbox_ipv6(&self, job_id: JobId) -> Ipv6Addr {
+        self.switch.address_config().sandbox_ipv6(job_id)
+    }
+
+    /// Number of sandboxes currently tracked as attached on this worker's switch.
+    pub fn attached_sandbox_count(&self) -> usize {
+        self.lock_attached().len()
+    }
+
+    /// Number of free egress port blocks currently available in the pool.
+    pub fn free_egress_block_count(&self) -> usize {
+        self.lock_blocks().len()
     }
 
     /// The tenant the control plane named for the job, or `--net-tenant` on a session
@@ -247,12 +294,16 @@ impl WorkerNet {
                     imported_state: None,
                 })
                 .map_err(|e| format!("register sandbox on switch: {e}"))?;
-            Ok(port)
+            Ok(())
         })();
         match registered {
-            Ok(port) => {
-                self.lock_attached()
-                    .insert(job_id, Attached { port, block });
+            Ok(()) => {
+                self.lock_attached().insert(
+                    job_id,
+                    Attached {
+                        egress_blocks: block.into_iter().collect(),
+                    },
+                );
                 Ok(())
             }
             Err(err) => {
@@ -263,13 +314,17 @@ impl WorkerNet {
     }
 
     /// Undo [`Self::attach`]; a no-op for a job that was never attached.
+    ///
+    /// Works identically for sandboxes attached via [`Self::attach`] and sandboxes inherited
+    /// via [`StandbyWorkerNet::commit_from_peer`].
     pub fn detach(&self, job_id: JobId) {
         let Some(a) = self.lock_attached().remove(&job_id) else {
             return;
         };
-        self.switch.unregister_sandbox(job_id);
-        a.port.close();
-        self.return_block(a.block);
+        self.switch.close_and_unregister_sandbox(job_id);
+        for block in a.egress_blocks {
+            self.return_block(Some(block));
+        }
     }
 
     /// Move every attached sandbox's switch-side lease fence to `deadline`.
@@ -281,6 +336,36 @@ impl WorkerNet {
         }
     }
 
+    /// **Phase 1 live self-upgrade (active switch still running):**
+    /// Snapshot all live sandboxes and send their HMAC-authenticated prepare bundle plus
+    /// read-only cloned `SharedMemNicPort` descriptors over `switch_sock`.
+    ///
+    /// This switch continues forwarding frames uninterrupted throughout Phase 1.
+    pub fn prepare_live_upgrade(
+        &self,
+        switch_sock: &UnixStream,
+    ) -> Result<UpgradePrepareSummary, SwitchUpgradeError> {
+        self.switch.send_upgrade_prepare(switch_sock)
+    }
+
+    /// **Phase 2 live self-upgrade (commit handover):**
+    /// Stops this switch, joins its `worker-switch` dataplane thread so no concurrent
+    /// forwarding races with ring detachment, detaches every `SharedMemNicPort` WITHOUT
+    /// setting `STATE_CLOSED`, sends the final commit delta over `switch_sock`, and clears
+    /// local attached-sandbox tracking (now owned by the standby worker).
+    pub fn commit_live_upgrade(
+        &self,
+        switch_sock: &UnixStream,
+    ) -> Result<UpgradeCommitSummary, SwitchUpgradeError> {
+        self.stop();
+        let result = self.switch.commit_upgrade_handover(switch_sock);
+        self.lock_attached().clear();
+        result
+    }
+
+    /// Stop the switch event loop and join the `worker-switch` dataplane thread.
+    ///
+    /// Idempotent: calling `stop` multiple times is safe.
     pub fn stop(&self) {
         self.switch.stop();
         if let Some(t) = self
@@ -314,6 +399,132 @@ impl WorkerNet {
 
     fn lock_attached(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Attached>> {
         self.attached.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Standby worker-side virtual switch prepared to take over all live sandboxes from an active
+/// [`WorkerNet`] during live self-upgrade (`U5`).
+///
+/// Dropping or calling [`Self::abort`] before [`Self::commit_from_peer`] releases all cloned
+/// descriptors with **zero shared-memory writes**, leaving the active worker's switch and
+/// every running warden completely untouched.
+pub struct StandbyWorkerNet {
+    standby: StandbySwitch,
+    clock: Arc<WorkerClock>,
+    region_id: u16,
+    tenant_id: TenantId,
+    egress_uplink: EgressUplinkMode,
+    egress_uplink_allow: Vec<IpCidr>,
+    egress_uplink_deny: Vec<IpCidr>,
+    configured_blocks: Vec<EgressBlock>,
+    pool_configured: bool,
+}
+
+impl StandbyWorkerNet {
+    /// **Phase 1 (standby receiver):** Authenticate the active worker via `SO_PEERCRED` and
+    /// HMAC-SHA256 (derived from `tunnel_key`), receive the prepare bundle over `switch_sock`,
+    /// and attach every sandbox's `SharedMemNicPort` in read-only standby mode (zero SHM writes).
+    pub fn prepare_from_peer(
+        cfg: &NetConfig,
+        worker_id: WorkerId,
+        region_id: u16,
+        tunnel_key: [u8; 32],
+        switch_sock: &UnixStream,
+    ) -> Result<Self, SwitchUpgradeError> {
+        let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
+        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
+            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Tunnel(e)))?;
+        let clock = Arc::new(WorkerClock(Instant::now()));
+        let standby = StandbySwitch::recv_upgrade_prepare(
+            config,
+            Arc::new(transport),
+            Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
+            Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
+            Arc::new(NoUpstream) as Arc<dyn UpstreamResolver>,
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            None,
+            switch_sock,
+            DEFAULT_SPIN_ITERS,
+        )?;
+        Ok(Self {
+            standby,
+            clock,
+            region_id,
+            tenant_id: cfg.tenant_id,
+            egress_uplink: cfg.egress_uplink,
+            egress_uplink_allow: cfg.egress_uplink_allow.clone(),
+            egress_uplink_deny: cfg.egress_uplink_deny.clone(),
+            configured_blocks: build_egress_blocks(cfg, region_id),
+            pool_configured: !cfg.egress_blocks.is_empty(),
+        })
+    }
+
+    /// Number of sandboxes prepared for takeover.
+    pub fn sandbox_count(&self) -> usize {
+        self.standby.sandbox_count()
+    }
+
+    /// Number of shared-memory NIC ports attached in read-only standby mode.
+    pub fn shm_port_count(&self) -> usize {
+        self.standby.shm_port_count()
+    }
+
+    /// Abort the prepared switch upgrade and release all standby mappings with zero SHM writes.
+    pub fn abort(self) {
+        self.standby.abort();
+    }
+
+    /// **Phase 2 (standby commit):** Commit the prepared [`StandbySwitch`] into a live
+    /// [`Switch`] using the active worker's commit delta on `switch_sock`, start its
+    /// `worker-switch` dataplane thread, reconstruct attached-sandbox tracking and the
+    /// remaining free egress port-block pool, and return the live [`WorkerNet`].
+    pub fn commit_from_peer(
+        self,
+        switch_sock: &UnixStream,
+    ) -> Result<WorkerNet, SwitchUpgradeError> {
+        let switch = self.standby.commit_from_peer(switch_sock)?;
+        let metadata = switch.attached_sandbox_metadata();
+        let mut attached = HashMap::with_capacity(metadata.len());
+        let mut used_blocks = HashSet::new();
+        for (job_id, egress_blocks) in metadata {
+            for blk in &egress_blocks {
+                used_blocks.insert(*blk);
+            }
+            attached.insert(job_id, Attached { egress_blocks });
+        }
+        let free_blocks: Vec<EgressBlock> = self
+            .configured_blocks
+            .into_iter()
+            .filter(|blk| !used_blocks.contains(blk))
+            .collect();
+
+        let switch = Arc::new(switch);
+        let uplink = attach_uplink_if_configured(
+            &switch,
+            self.egress_uplink,
+            &self.egress_uplink_allow,
+            &self.egress_uplink_deny,
+        )
+        .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
+        let sw = Arc::clone(&switch);
+        let switch_thread = thread::Builder::new()
+            .name("worker-switch".into())
+            .spawn(move || sw.run())
+            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
+
+        Ok(WorkerNet {
+            switch,
+            switch_thread: Mutex::new(Some(switch_thread)),
+            uplink: Mutex::new(uplink),
+            clock: self.clock,
+            region_id: self.region_id,
+            tenant_id: self.tenant_id,
+            egress_uplink: self.egress_uplink,
+            egress_uplink_allow: self.egress_uplink_allow,
+            free_blocks: Mutex::new(free_blocks),
+            pool_configured: self.pool_configured,
+            attached: Mutex::new(attached),
+        })
     }
 }
 
