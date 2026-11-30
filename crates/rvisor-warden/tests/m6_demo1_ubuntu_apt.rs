@@ -741,6 +741,8 @@ impl Worker {
             net,
             spec_validator: None,
             snapshot_committed_hook: None,
+            cgroup_root: None,
+            job_lifecycle_hooks: Vec::new(),
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);
@@ -792,6 +794,7 @@ fn ingest_ubuntu_spec(blob_dir: &Path, root: &Path, script: &str) -> BlobId {
                 "HOME=/root".into(),
                 "DEBIAN_FRONTEND=noninteractive".into(),
             ],
+            tty: false,
         })
         .expect("store cold boot spec");
     spec

@@ -2466,6 +2466,6 @@ trial 3: native=34346.5 ms | runsc=31197.9 ms | rvisor=16244.2 ms
 3. **Real-internet blockers found and fixed during bring-up:**
    - `WorkerNet::start` previously wired `NoUpstream` even when `--egress-uplink host` was enabled; added `SystemUpstreamResolver` (forwarding wire DNS queries to `/etc/resolv.conf` nameservers over UDP/53) in `rvisor-worker-switch` and wired it for `EgressUplinkMode::Host`.
    - Added `IP_RECVERR` (`IPPROTO_IP`, 11) and `IPV6_RECVERR` (`IPPROTO_IPV6`, 25) in `rvisor-kernel-net/src/sockopt/` (glibc 2.39 aborts UDP DNS if `setsockopt(IP_RECVERR)` returns `ENOPROTOOPT`).
-   - Added `sendmmsg(2)` in `rvisor-kernel-sys/src/sys/sendmmsg.rs` (x86_64 `307`, arm64 `269`; glibc 2.39 uses `sendmmsg` for parallel `A` + `AAAA` DNS queries without falling back to `sendto`).
+   - `sendmmsg(2)` in `rvisor-kernel-sys/src/sys/sendmmsg.rs` (x86_64 `307`, arm64 `269`, landed on `main` via `#1090`; glibc 2.39 uses `sendmmsg` for parallel `A` + `AAAA` DNS queries without falling back to `sendto`, with regression coverage added in `socket_syscalls.rs`).
    - Added `ExtentFsBacking::usage()` in `rvisor-kernel-fs/src/extentfs.rs` (reporting 256 MiB / 65,536 inodes free, matching unlimited `TmpFs`, so `statfs` does not report 0 free blocks to `apt-get`).
 4. **Not measured on this host:** `runsc --network=sandbox` (requires privileged/netns setup; only `--network=host` was measured), `runsc --platform=kvm`, `rvisor --platform=kvm`, bare-metal Linux, `arm64`, and an idle host.
