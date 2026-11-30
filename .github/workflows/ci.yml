@@ -5,7 +5,8 @@ permissions:
 
 on:
   push:
-    branches: [main, "trunk-merge/**"]
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
   merge_group:
 
