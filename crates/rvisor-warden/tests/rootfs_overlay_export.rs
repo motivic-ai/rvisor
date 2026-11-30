@@ -812,6 +812,7 @@ fn synthetic_image(store: &dyn BlobStore, dirs: u32, files: u32) -> ImageReader 
         dirents,
         extents,
         string_pool: pool,
+        xattrs: Default::default(),
     };
     let (id, _) = store.put_index(&index.to_envelope().unwrap()).unwrap();
     ImageReader::load(store, &id).unwrap()

@@ -11,6 +11,7 @@
 //! - **Standalone log mode** (`--log <host:port>`): connects to an external
 //!   `rvisor-infra-log` server over `"RVSC"` while serving workers (`"RVSP"`) on `--listen`.
 
+pub mod admission_policy;
 pub mod batch;
 pub mod bursting;
 pub mod filter;
@@ -23,6 +24,13 @@ mod scheduler;
 pub mod stages;
 pub mod table;
 pub mod wire;
+
+pub use admission_policy::{
+    AmiCatalogFilterHook, CatalogScoredWorker, HookPriority, JobPlacementRequirements,
+    JoinAdmissionError, RequirementsResolveError, ResolvedPlacementRequirements,
+    VerifiedWorkerProfile, WorkerCatalogSnapshot, WorkerJoinAdmissionPolicy, ami_str_to_host_arch,
+    compute_catalog_worker_score, host_arch_to_ami_str,
+};
 
 pub use batch::{
     BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT,

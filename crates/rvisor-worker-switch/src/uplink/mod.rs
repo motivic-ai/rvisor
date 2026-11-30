@@ -253,7 +253,29 @@ impl HostSocketUplink {
         }
     }
 
+    /// Whether the gateway thread is alive and accepting frames.
+    pub fn is_running(&self) -> bool {
+        self.shared.counters.running.load(Ordering::Acquire)
+    }
+
+    /// Stop the gateway thread and wait for it to exit. Idempotent; after this returns,
+    /// [`Self::is_running`] and `self.stats().running` are `false` and the switch drops
+    /// subsequent egress frames.
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        let _ = self.shared.waker.wake();
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(thread) = thread
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
+
     fn post(&self, msg: Msg) {
+        if matches!(msg, Msg::Frame(..)) && !self.is_running() {
+            return;
+        }
         let was_empty = {
             let mut inbox = self.shared.inbox.lock().unwrap();
             if let Msg::Frame(job_id, _, frame) = &msg {
@@ -285,18 +307,15 @@ impl EgressUplink for HostSocketUplink {
     fn sandbox_removed(&self, job_id: JobId) {
         self.post(Msg::Removed(job_id));
     }
+
+    fn is_running(&self) -> bool {
+        HostSocketUplink::is_running(self)
+    }
 }
 
 impl Drop for HostSocketUplink {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        let _ = self.shared.waker.wake();
-        let thread = self.thread.lock().unwrap().take();
-        if let Some(thread) = thread
-            && thread.thread().id() != std::thread::current().id()
-        {
-            let _ = thread.join();
-        }
+        self.stop();
     }
 }
 

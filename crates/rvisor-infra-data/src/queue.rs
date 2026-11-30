@@ -814,6 +814,23 @@ impl QueueObject {
         }
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = 36usize;
+        for entry in &g.ready {
+            total = total
+                .saturating_add(17)
+                .saturating_add(entry.payload.byte_len());
+        }
+        for inf in g.in_flight.values() {
+            total = total
+                .saturating_add(17)
+                .saturating_add(inf.entry.payload.byte_len());
+        }
+        total
+    }
+
     /// Encode canonical self-contained binary state for Raft snapshotting.
     ///
     /// Unacknowledged `in_flight` entries are folded back into `ready` ordered by `seq`,

@@ -56,6 +56,7 @@ The outcome column says what a response with that status means for a mutating re
 | `18` | `NotLeader` | `leader_addr: str, msg: str` | not applied | resend to `leader_addr` (section 6) |
 | `19` | `InternalError` | `msg: str` | not applied | a server whose WAL failed refuses every write until it is restarted; resend after that |
 | `20` | `Draining` | `msg: str` | not applied | resend to another member, or after the restart (section 8) |
+| `21` | `FencingTokenStale` | `msg: str` | not applied | placement epoch or session was superseded by a higher epoch; do not retry with stale credentials |
 
 A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
 
@@ -104,6 +105,10 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x000A` `BlobRoots` (section 9):
   - Req: `after: blob_id` (33 bytes: `tag: u8, digest: [u8; 32]`; all zero = from the start), `limit: u32` (`0` or more than `65536` = `65536`)
   - Resp: `done: u8, count: u32` + `count * blob_id`, ascending, every one greater than `after`; `done = 1` when nothing above the last one remains
+- `0x000B` `SessionOpenFenced`:
+  - Req: `ttl_ms: u64, job_shard: u32, job_seq: u64, placement_epoch: u64`
+  - Resp: `session_id: u64, expires_at_ms: u64` (or `FencingTokenStale` when `placement_epoch < highest_placement_epoch[job_id]`)
+  - Atomically advances `highest_placement_epoch[job_id]` via WAL/Raft, revokes all active sessions owned by `job_id` at lower epochs (deleting their ephemeral objects and releasing their `"session:<id>"`-bound locks), and opens a new session bound to `(job_id, placement_epoch)`.
 
 ### Ring (`0x01xx`)
 - `0x0101` `RingAppend`:
@@ -230,7 +235,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 
 Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF` peer protocol on a separate listener (`--raft-listen`); none of it is carried in `RVDT`. A server started with `--node-id` is one member of a Raft group:
 
-- Mutating opcodes (`OpenSession`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
+- Mutating opcodes (`OpenSession`, `SessionOpenFenced`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
 - Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
 - Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
 - A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.

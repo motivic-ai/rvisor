@@ -873,6 +873,12 @@ impl LockObject {
         g.engine.on_leader_change(new_term, now_ms)
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        128usize.saturating_add(g.engine.active_lease_count().saturating_mul(96))
+    }
+
     /// Encode a canonical deterministic binary snapshot directly from [`LeaseEngine::encode_snapshot`].
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -934,5 +940,28 @@ impl LockObject {
         now_ms: u64,
     ) -> Result<u32, DataError> {
         self.commit_release(holder_id, fencing_token, now_ms)
+    }
+
+    /// Force-release all active leases held by `(holder_id, fencing_token)` (used when an owning
+    /// session is closed, expires, or is revoked by a higher placement epoch), preserving strict
+    /// fencing-token monotonicity and waking any blocked waiters.
+    pub fn force_release_holder(&self, holder_id: &str, fencing_token: u64, now_ms: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released_any = false;
+        while let Ok(outcome) = g.engine.release(
+            LOCK_RESOURCE,
+            holder_id,
+            FencingToken(fencing_token),
+            now_ms,
+        ) {
+            released_any = true;
+            if outcome.fully_released {
+                break;
+            }
+        }
+        if released_any && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        released_any
     }
 }

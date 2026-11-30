@@ -275,6 +275,13 @@ pub trait DataLog: Send + Sync {
     fn compaction_status(&self) -> Option<(u64, u64, u64)> {
         None
     }
+
+    /// Return a fast estimate of the serialized state-machine snapshot byte size, if available,
+    /// so automatic Raft compaction can skip `compact_up_to` without running synchronous snapshot
+    /// serialization when live state exceeds `MAX_SNAPSHOT_BYTES`.
+    fn estimated_snapshot_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 fn record_crc(kind: u8, index: u64, term: u64, payload: &[u8]) -> u32 {
