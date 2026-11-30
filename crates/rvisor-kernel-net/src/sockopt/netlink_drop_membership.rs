@@ -21,5 +21,6 @@ pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if group <= 0 {
         return Err(Errno::EINVAL);
     }
+    target.set_netlink_group(group, false);
     Ok(())
 }

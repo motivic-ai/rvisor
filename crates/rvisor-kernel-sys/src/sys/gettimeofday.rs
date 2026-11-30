@@ -13,7 +13,8 @@ pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_GETTIMEOFDAY_X86_64 as usi
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     if args.args[0] != 0
-        && let Err(err) = ctx.copy_out(args.args[0], &timeval_bytes(ClockId::Realtime.now_nanos()))
+        && let Err(err) =
+            ctx.copy_out(args.args[0], &timeval_bytes(ctx.tasks.now_nanos(ClockId::Realtime)))
     {
         return err.into();
     }

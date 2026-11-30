@@ -136,12 +136,21 @@ fn fixture(arch: ArchKind, name: &'static str) -> Arc<Vec<u8>> {
     let bytes = if fresh(&prebuilt) {
         std::fs::read(&prebuilt).expect("read proc-model fixture")
     } else {
+        struct BuildDir(PathBuf);
+        impl Drop for BuildDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let out = std::env::temp_dir().join(format!(
+        let build_dir = BuildDir(std::env::temp_dir().join(format!(
             "rvisor-{name}-{subdir}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        )));
+        std::fs::create_dir_all(&build_dir.0).expect("create fixture build dir");
+        let out = build_dir.0.join(name);
         let output = std::process::Command::new("rustc")
             .current_dir(&root)
             .args([
@@ -163,15 +172,13 @@ fn fixture(arch: ArchKind, name: &'static str) -> Arc<Vec<u8>> {
             .arg(&src)
             .output()
             .expect("invoke rustc for the fixture (or run `cargo xtask fixtures`)");
-        let bytes = std::fs::read(&out);
-        let _ = std::fs::remove_file(&out);
         assert!(
             output.status.success(),
             "building {name} for {target} failed: {}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
-        bytes.expect("read compiled fixture")
+        std::fs::read(&out).expect("read compiled fixture")
     };
     let bytes = Arc::new(bytes);
     cache.push((arch, name, Arc::clone(&bytes)));
