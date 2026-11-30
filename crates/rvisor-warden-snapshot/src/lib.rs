@@ -16,6 +16,7 @@ pub mod passes;
 pub mod profile;
 pub mod restore;
 pub mod schema;
+pub mod template_upgrade;
 
 pub use capture::{
     BackgroundCommitHandle, CaptureInput, CaptureOptions, CleanPageRecord, CommittedSnapshot,
@@ -65,4 +66,11 @@ pub use restore::{
     SnapshotExtentBacking, SnapshotTableTarget, TableTarget, WAN_PRELOAD_MAX_GAP_BYTES,
     WarmPageCache, WarmPageSlice,
 };
-pub use schema::{MigrationRowView, MultiHopSchemaStep, SchemaRegistry, table_schema_digest};
+pub use schema::{
+    MigrationRowView, MultiHopSchemaStep, SchemaActivationPlan, SchemaActivationState,
+    SchemaActivationTransition, SchemaHopSummary, SchemaMigrationAudit, SchemaPhase,
+    SchemaRegistry, table_schema_digest,
+};
+pub use template_upgrade::{
+    ManifestDigest, TemplateUpgradeOptions, TemplateUpgradeResult, upgrade_template_snapshot,
+};
