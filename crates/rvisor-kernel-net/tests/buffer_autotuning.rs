@@ -233,3 +233,120 @@ fn so_rcvbuf_locks_the_receive_buffer_and_sizes_the_window_scale() {
     );
     assert_eq!(sockopt(&net.stack, child, SO_RCVBUF), rcvbuf);
 }
+
+#[test]
+fn low_bdp_link_does_not_over_expand_send_buffer() {
+    let cfg = TcpConfig::default();
+    let mut link = TwoNodeLink::new(cfg);
+    // Give the listener a large receive window (2 MiB, 4 MiB after Linux doubling) so rwnd is not
+    // the bottleneck; only the measured BDP on a sub-millisecond low-BDP link bounds expansion.
+    let srv_listener = link.b.tcp_socket(AF_INET).unwrap();
+    link.b
+        .tcp_bind(srv_listener, SocketAddr::new(IpAddrBytes::UNSPEC_V4, 7300))
+        .unwrap();
+    set_sockopt(&link.b, srv_listener, SO_RCVBUF, 2 << 20);
+    link.b.tcp_listen(srv_listener, 8).unwrap();
+
+    let cli = link.a.tcp_socket(AF_INET).unwrap();
+    link.a
+        .tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7300), link.now_us)
+        .unwrap();
+    // Deliver SYN -> B, advance 200 us, deliver SYN-ACK -> A so rack_min_rtt_us is 200 us (a local
+    // switch / loopback hop rather than a WAN link).
+    let mut syn_tx = rvisor_kernel_net::wire::nic::VecTxSink::new();
+    let _ = link.a.drain_tx_batch(&mut syn_tx, link.now_us);
+    for f in &syn_tx.frames {
+        let _ = link.b.process_rx_batch(&[(f.meta, &f.bytes)], link.now_us);
+    }
+    link.now_us += 200;
+    let mut synack_tx = rvisor_kernel_net::wire::nic::VecTxSink::new();
+    let _ = link.b.drain_tx_batch(&mut synack_tx, link.now_us);
+    for f in &synack_tx.frames {
+        let _ = link.a.process_rx_batch(&[(f.meta, &f.bytes)], link.now_us);
+    }
+    link.pump(8);
+    let (srv, _) = link.b.tcp_accept(srv_listener).unwrap();
+
+    // Transfer 4 MiB over a paced 1 Gbps link (64 KiB per 500 us tick, 200 us RTT -> ~25 KiB BDP,
+    // well below the 256 KiB default send buffer) while keeping tx_buf full so tcp_sndbuf_expand runs.
+    let total = 4 << 20;
+    let chunk = vec![0x3Cu8; 64 * 1024];
+    let mut rbuf = vec![0u8; 64 * 1024];
+    let mut wire_a_to_b = std::collections::VecDeque::new();
+    let (mut sent, mut received) = (0usize, 0usize);
+    while received < total {
+        while sent < total {
+            match link.a.tcp_send(cli, &chunk, link.now_us) {
+                Ok((n, _)) if n > 0 => sent += n,
+                _ => break,
+            }
+        }
+        let mut a_tx = rvisor_kernel_net::wire::nic::VecTxSink::new();
+        let _ = link.a.drain_tx_batch(&mut a_tx, link.now_us);
+        wire_a_to_b.extend(a_tx.frames);
+        // Deliver up to 64 KiB per 500 us tick (~1 Gbps bottleneck).
+        let mut budget = 64 * 1024usize;
+        while budget > 0 {
+            let Some(f) = wire_a_to_b.pop_front() else {
+                break;
+            };
+            budget = budget.saturating_sub(f.bytes.len());
+            let _ = link.b.process_rx_batch(&[(f.meta, &f.bytes)], link.now_us);
+        }
+        link.now_us += 500;
+        let mut b_tx = rvisor_kernel_net::wire::nic::VecTxSink::new();
+        let _ = link.b.drain_tx_batch(&mut b_tx, link.now_us);
+        for f in &b_tx.frames {
+            let _ = link.a.process_rx_batch(&[(f.meta, &f.bytes)], link.now_us);
+        }
+        while let Ok((n, _)) = link.b.tcp_recv(srv, &mut rbuf, false, link.now_us) {
+            if n == 0 {
+                break;
+            }
+            received += n;
+        }
+    }
+
+    assert_eq!(
+        sockopt(&link.a, cli, SO_SNDBUF),
+        cfg.default_sndbuf,
+        "a sub-millisecond low-BDP link must not over-expand SO_SNDBUF past its default"
+    );
+}
+
+#[test]
+fn cwnd_does_not_inflate_past_peer_max_window() {
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_INFO: i32 = 11;
+
+    let cfg = TcpConfig::default();
+    let mut link = TwoNodeLink::new(cfg);
+    let srv_listener = link.b.tcp_socket(AF_INET).unwrap();
+    link.b
+        .tcp_bind(srv_listener, SocketAddr::new(IpAddrBytes::UNSPEC_V4, 7301))
+        .unwrap();
+    // Lock peer receive buffer to 64 KiB (128 KiB after Linux doubling).
+    set_sockopt(&link.b, srv_listener, SO_RCVBUF, 64 * 1024);
+    link.b.tcp_listen(srv_listener, 8).unwrap();
+
+    let cli = link.a.tcp_socket(AF_INET).unwrap();
+    link.a
+        .tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7301), link.now_us)
+        .unwrap();
+    link.pump(32);
+    let (srv, _) = link.b.tcp_accept(srv_listener).unwrap();
+
+    bulk(&mut link, cli, srv, 2 << 20);
+    let mut raw = [0u8; 104];
+    link.a
+        .tcp_getsockopt(cli, IPPROTO_TCP, TCP_INFO, &mut raw, link.now_us)
+        .expect("TCP_INFO");
+    let snd_mss = u32::from_le_bytes(raw[16..20].try_into().unwrap()).max(1);
+    let snd_cwnd = u32::from_le_bytes(raw[80..84].try_into().unwrap());
+    let peer_cap = 128 * 1024u32;
+    let cwnd_bytes = snd_cwnd * snd_mss;
+    assert!(
+        cwnd_bytes <= peer_cap + 2 * snd_mss,
+        "cwnd must stay bounded by peer's max_snd_wnd ({peer_cap} B), got {cwnd_bytes} B"
+    );
+}

@@ -1625,7 +1625,10 @@ impl TcpShard {
                                 aux.bdp_window_bytes.saturating_add(data_acked as u32);
                             let elapsed = now_us.saturating_sub(aux.bdp_window_start_us);
                             if elapsed >= window_us {
-                                let bdp = ((u64::from(aux.bdp_window_bytes) * min_rtt_us) / elapsed)
+                                let bdp = (u128::from(aux.bdp_window_bytes)
+                                    * u128::from(min_rtt_us)
+                                    / u128::from(elapsed))
+                                .min(u128::from(u32::MAX))
                                     as u32;
                                 aux.est_bdp = aux.est_bdp.max(bdp);
                                 aux.bdp_window_bytes = 0;
