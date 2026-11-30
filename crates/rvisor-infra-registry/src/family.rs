@@ -45,7 +45,7 @@ use rvisor_protocol::TenantId;
 use crate::clock::Clock;
 use crate::error::RegistryError;
 use crate::gc::{ClosureScope, trace_roots, trace_roots_with_skip};
-use crate::roots::LiveRootSource;
+use crate::roots::{LiveRootSource, VolumeRootSource};
 use crate::staging::{CondemnOutcome, StagingTier};
 use crate::state::{validate_blob_id, write_atomic_synced};
 
@@ -1887,6 +1887,7 @@ pub struct FamilyCollector {
     arena: Arc<FamilyArenaStore>,
     clock: Arc<dyn Clock>,
     live_roots: Option<Arc<dyn LiveRootSource>>,
+    volume_roots: Option<Arc<dyn VolumeRootSource>>,
     extra_shared_store: Option<Arc<dyn BlobStore>>,
     grace_period_ms: u64,
     dead_share_threshold: f64,
@@ -1914,6 +1915,7 @@ impl FamilyCollector {
             arena,
             clock,
             live_roots: None,
+            volume_roots: None,
             extra_shared_store: None,
             grace_period_ms,
             dead_share_threshold,
@@ -1924,6 +1926,14 @@ impl FamilyCollector {
     /// snapshots even after registry snapshot leases expire.
     pub fn with_live_roots(mut self, live_roots: Arc<dyn LiveRootSource>) -> Self {
         self.live_roots = Some(live_roots);
+        self
+    }
+
+    /// Attach a [`VolumeRootSource`] so live volume trees, snapshots, and unflushed tail blobs
+    /// (and any family-arena blobs they reference) are protected in both Phase A dead-family
+    /// prefix checks and Phase B intra-family sweeps, failing closed if the source errors.
+    pub fn with_volume_roots(mut self, volume_roots: Arc<dyn VolumeRootSource>) -> Self {
+        self.volume_roots = Some(volume_roots);
         self
     }
 
@@ -1942,6 +1952,53 @@ impl FamilyCollector {
         }
     }
 
+    fn gather_volume_protected_blobs(&self) -> Result<Vec<BlobId>, RegistryError> {
+        let Some(src) = &self.volume_roots else {
+            return Ok(Vec::new());
+        };
+        let roots = src.live_volume_roots()?;
+        let mut protected = HashSet::new();
+        let mut queue = VecDeque::new();
+        for id in roots
+            .root_index_blobs
+            .into_iter()
+            .chain(roots.unflushed_tail_blobs)
+        {
+            if protected.insert(id) {
+                queue.push_back(id);
+            }
+        }
+        // Expand volume root index blobs stored in shared stores so any referenced extent BlobId
+        // residing inside a family arena is also protected in Phase A and Phase B.
+        let shared = self.arena.shared_store();
+        while let Some(id) = queue.pop_front() {
+            if id.tag.class() != BlobClass::Index {
+                continue;
+            }
+            let raw = match shared.get(&id) {
+                Ok(bytes) => Some(bytes),
+                Err(BlobError::NotFound(_)) => match self.extra_shared_store.as_deref() {
+                    Some(extra) => match extra.get(&id) {
+                        Ok(bytes) => Some(bytes),
+                        Err(BlobError::NotFound(_)) => None,
+                        Err(err) => return Err(RegistryError::Blob(err)),
+                    },
+                    None => None,
+                },
+                Err(err) => return Err(RegistryError::Blob(err)),
+            };
+            if let Some(raw) = raw {
+                let (_kind, refs) = IndexEnvelope::parse_refs(&raw)?;
+                for child in refs {
+                    if protected.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        Ok(protected.into_iter().collect())
+    }
+
     /// Reclaim all dead families past `grace_period_ms` by prefix (zero mark, zero root
     /// enumeration) and sweep any long-lived family whose dead-snapshot byte share exceeds
     /// `dead_share_threshold` using direct grace-period deletion. A family whose sweep fails is
@@ -1949,20 +2006,27 @@ impl FamilyCollector {
     pub fn collect_direct(&self) -> Result<FamilyGcReport, RegistryError> {
         let now = self.clock.now_unix_ms();
         let active_job_roots = self.gather_active_job_roots()?;
+        let volume_protected = self.gather_volume_protected_blobs()?;
         let active_profile_blobs = self.registry.active_profile_blobs();
         let mut report = FamilyGcReport::default();
 
         // Phase A: Dead families past `grace_period_ms` -> O(1) prefix purge, zero metadata read!
         for fid in self.registry.try_dead_families(self.grace_period_ms)? {
-            // Check whether any active running job or live profile hint still references a blob in
-            // this family arena before deleting its prefix.
+            // Check whether any active running job, live profile hint, or live volume root still
+            // references a blob in this family arena before deleting its prefix.
             let fam_dir = self.arena.family_dir(fid);
             if fam_dir.try_exists()?
-                && (!active_job_roots.is_empty() || !active_profile_blobs.is_empty())
+                && (!active_job_roots.is_empty()
+                    || !active_profile_blobs.is_empty()
+                    || !volume_protected.is_empty())
             {
                 let fam_store = self.arena.family_store(fid)?;
                 let mut pinned = false;
-                for id in active_job_roots.iter().chain(&active_profile_blobs) {
+                for id in active_job_roots
+                    .iter()
+                    .chain(&active_profile_blobs)
+                    .chain(&volume_protected)
+                {
                     if fam_store.head(id)?.is_some() {
                         pinned = true;
                         break;
@@ -1998,9 +2062,13 @@ impl FamilyCollector {
             .registry
             .try_families_needing_sweep(self.dead_share_threshold)?
         {
-            if let Err(err) =
-                self.sweep_family_direct(fid, &active_job_roots, &active_profile_blobs, &mut report)
-            {
+            if let Err(err) = self.sweep_family_direct(
+                fid,
+                &active_job_roots,
+                &active_profile_blobs,
+                &volume_protected,
+                &mut report,
+            ) {
                 report.failed_families.push((fid, err.to_string()));
             }
         }
@@ -2013,12 +2081,17 @@ impl FamilyCollector {
         fid: FamilyId,
         active_job_roots: &[BlobId],
         active_profile_blobs: &[BlobId],
+        volume_protected: &[BlobId],
         report: &mut FamilyGcReport,
     ) -> Result<(), RegistryError> {
         let mark_start = self.clock.now_unix_ms();
         let fam_store = self.arena.family_store(fid)?;
         let mut live_roots = self.registry.try_family_live_roots(fid)?;
-        for &id in active_job_roots.iter().chain(active_profile_blobs) {
+        for &id in active_job_roots
+            .iter()
+            .chain(active_profile_blobs)
+            .chain(volume_protected)
+        {
             if fam_store.head(&id)?.is_some() {
                 live_roots.push(id);
             }
@@ -2094,17 +2167,17 @@ impl FamilyCollector {
     ) -> Result<FamilyGcReport, RegistryError> {
         let mark_start = self.clock.now_unix_ms();
         let active_job_roots = self.gather_active_job_roots()?;
+        let volume_protected = self.gather_volume_protected_blobs()?;
         let active_profile_blobs = self.registry.active_profile_blobs();
         let shared = self.arena.shared_store();
         let extra_shared = self.extra_shared_store.as_deref();
 
         let mut live_roots = self.registry.try_family_live_roots(family_id)?;
-        for &id in &active_job_roots {
-            if tier.main_store().head(&id)?.is_some() || tier.staging_store().head(&id)?.is_some() {
-                live_roots.push(id);
-            }
-        }
-        for &id in &active_profile_blobs {
+        for &id in active_job_roots
+            .iter()
+            .chain(&active_profile_blobs)
+            .chain(&volume_protected)
+        {
             if tier.main_store().head(&id)?.is_some() || tier.staging_store().head(&id)?.is_some() {
                 live_roots.push(id);
             }
