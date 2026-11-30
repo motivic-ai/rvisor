@@ -30,7 +30,7 @@ use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
 use rvisor_kernel_frames::{DirtyPageSet, ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
-use rvisor_kernel_mm::{MappingFlags, MmManager};
+use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_table::{
     Handle, PersistError, QuiescenceDomain, RegisteredThread, Table, TableSchemaDescriptor,
     inspect_snapshot,
@@ -43,7 +43,8 @@ use rvisor_protocol::{HostArch, JobId};
 use crate::error::SnapshotError;
 use crate::extent_tree::{
     ExtentBacking, ExtentEntry, ExtentTreeConfig, ExtentTreeReader, ExtentTreeWriter, ExtentUpdate,
-    address_space_object_id, file_content_object_id,
+    address_space_object_id, file_content_object_id, is_shared_anon_object_id,
+    shared_anon_object_id,
 };
 use crate::manifest::{
     CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MemorySpaceDesc,
@@ -239,6 +240,15 @@ pub struct SnapshotLineage {
     /// Lazy restore backing of a `MAP_PRIVATE` file VMA -> `(file object_id, file page at
     /// backing page 0)`, so the next capture keeps the VMA's link to its file.
     pub lazy_file_links: HashMap<Handle<FileContent>, (u64, u64)>,
+    /// Next raw shared-anonymous identifier to allocate in [`crate::OBJECT_NS_SHARED_ANON`].
+    pub next_shared_anon_id: u64,
+    /// Shared-anonymous `FileContent` handle (created on restore or promoted from an unlisted
+    /// `MAP_SHARED` `FileContent`) -> canonical `shared_anon_object_id`, so subsequent delta
+    /// snapshots reuse the exact same extent-tree object ID and preserve lazy ranges.
+    pub shared_anon_fcs: HashMap<Handle<FileContent>, u64>,
+    /// Live pure-anonymous `MAP_SHARED` `ExtentId` -> `(shared_anon_object_id, base_page)` from
+    /// the last snapshot so consecutive delta snapshots before restore reuse stable object IDs.
+    pub shared_anon_extents: HashMap<ExtentId, (u64, u64)>,
 }
 
 impl Default for SnapshotLineage {
@@ -264,6 +274,9 @@ impl SnapshotLineage {
             lazy_backed_objects: HashSet::new(),
             lazy_backed_ranges: HashMap::new(),
             lazy_file_links: HashMap::new(),
+            next_shared_anon_id: 1,
+            shared_anon_fcs: HashMap::new(),
+            shared_anon_extents: HashMap::new(),
         }
     }
 }
@@ -514,6 +527,9 @@ pub struct FrozenSnapshot {
     /// Lazy page intervals invalidated by `munmap`, `MAP_FIXED` replacement, `brk` shrink,
     /// or `truncate_file` shrink since the last snapshot.
     invalidated_lazy_ranges: HashMap<u64, Vec<(u64, u64)>>,
+    next_shared_anon_id: u64,
+    shared_anon_fcs: HashMap<Handle<FileContent>, u64>,
+    shared_anon_extents: HashMap<ExtentId, (u64, u64)>,
     mem_guard: FrozenMemoryGuard,
     transient_secrets: Option<Vec<u8>>,
     live_tasks: Vec<CapturedTaskState>,
@@ -576,6 +592,9 @@ impl FrozenSnapshot {
             file_contents,
             surviving_lazy_ranges,
             invalidated_lazy_ranges,
+            next_shared_anon_id,
+            shared_anon_fcs,
+            shared_anon_extents,
             mut mem_guard,
             transient_secrets,
             live_tasks,
@@ -694,6 +713,9 @@ impl FrozenSnapshot {
                 )?
             };
             lineage.last_memory_tree_root = Some(root);
+            lineage.next_shared_anon_id = next_shared_anon_id;
+            lineage.shared_anon_fcs = shared_anon_fcs;
+            lineage.shared_anon_extents = shared_anon_extents;
             Some(root)
         } else {
             None
@@ -1006,86 +1028,305 @@ impl SnapshotEngine {
         let mut frozen_runs = Vec::new();
         let mut surviving_lazy_ranges: HashMap<u64, Vec<LazyBackedRange>> = HashMap::new();
         let mut invalidated_lazy_ranges: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        let mut next_shared_anon_id = lineage.next_shared_anon_id.max(1);
+        let mut new_shared_anon_fcs: HashMap<Handle<FileContent>, u64> = HashMap::new();
+        let mut new_shared_anon_extents: HashMap<ExtentId, (u64, u64)> = HashMap::new();
         let mut dirty_pages = DirtyPageSet::new();
 
         let hold = if let Some(mm) = input.mm {
             let mut hold = FrozenExtentHold::new(Arc::clone(mm.pool()));
             if options.parts.contains(SnapshotParts::MEMORY) {
                 let mut seen_oids: HashSet<u64> = HashSet::new();
+                let mut used_shared_anon_oids: HashSet<u64> = HashSet::new();
+                for &oid in lineage.shared_anon_fcs.values() {
+                    used_shared_anon_oids.insert(oid);
+                }
+                for &(oid, _) in lineage.shared_anon_extents.values() {
+                    used_shared_anon_oids.insert(oid);
+                }
+                for &oid in lineage.lazy_backed_ranges.keys() {
+                    if is_shared_anon_object_id(oid) {
+                        used_shared_anon_oids.insert(oid);
+                    }
+                }
+
                 // Build map from Handle<FileContent> -> logical file object_id.
-                let fc_handle_to_oid: HashMap<Handle<FileContent>, u64> = input
+                let mut fc_handle_to_oid: HashMap<Handle<FileContent>, u64> = input
                     .file_contents
                     .iter()
                     .map(|&(raw_id, h)| (h, file_content_object_id(raw_id)))
                     .collect();
 
-                // Freeze FileContents first (write-protects all MAP_SHARED mappers too).
+                // Freeze caller-supplied FileContents first (write-protects all MAP_SHARED mappers too).
                 for &(raw_id, fc_handle) in input.file_contents {
-                    mm.write_protect_file_content(fc_handle)?;
-                    let info = mm.file_content_info(fc_handle)?;
                     let oid = file_content_object_id(raw_id);
-                    seen_oids.insert(oid);
-                    file_contents.push(FileContentDesc {
-                        object_id: oid,
-                        size: info.size,
-                    });
-                    let total_pages = info.size.div_ceil(PAGE_SIZE_U64);
+                    freeze_and_capture_file_content(
+                        mm,
+                        fc_handle,
+                        oid,
+                        lineage,
+                        &mut seen_oids,
+                        &mut file_contents,
+                        &mut surviving_lazy_ranges,
+                        &mut invalidated_lazy_ranges,
+                        &mut hold,
+                        &mut frozen_runs,
+                    )?;
+                }
 
-                    // Compute exact lazy backing survival & invalidation for this FileContent
-                    // (including `truncate_file` shrink + regrow via `backing_valid_bytes`).
-                    if let Some(prev_ranges) = lineage.lazy_backed_ranges.get(&oid) {
-                        let valid_bytes = mm.file_content_backing_valid_bytes(fc_handle)?;
-                        let valid_lazy_pages = valid_bytes.min(info.size).div_ceil(PAGE_SIZE_U64);
-                        let mut kept = Vec::new();
-                        for &prev in prev_ranges {
-                            if prev.file_content == fc_handle && prev.base_file_page == 0 {
-                                let end = prev.page_end.min(valid_lazy_pages);
-                                if prev.page_start < end {
-                                    kept.push(LazyBackedRange {
-                                        page_start: prev.page_start,
-                                        page_end: end,
-                                        file_content: prev.file_content,
-                                        base_file_page: prev.base_file_page,
-                                    });
-                                }
-                            }
+                // Write-protect every AddressSpace and collect its VMAs up front so shared
+                // anonymous MAP_SHARED backings (both live `ExtentSlice`s from `fork_cow` /
+                // `map_shared_anon_slice` and post-restore shared `FileContent`s) can be
+                // deduplicated across all address spaces before emitting `VmaSnapshotDesc`s.
+                let mut space_vmas = Vec::with_capacity(address_spaces.len());
+                for &(raw_id, as_handle) in &address_spaces {
+                    mm.write_protect_address_space(as_handle)?;
+                    let oid = address_space_object_id(raw_id);
+                    seen_oids.insert(oid);
+                    let vmas = mm.list_vmas(as_handle)?;
+                    space_vmas.push((oid, as_handle, vmas));
+                }
+
+                // Pass 1a: Discover unlisted `MAP_SHARED` `FileContent`s referenced by VMAs
+                // (e.g., restored shared-anon `FileContent`s from `lineage.shared_anon_fcs` or
+                // unlisted `MAP_SHARED` `FileContent`s shared across spaces).
+                let mut unlisted_shared_fc_order: Vec<Handle<FileContent>> = Vec::new();
+                let mut unlisted_shared_fc_spaces: HashMap<Handle<FileContent>, HashSet<u64>> =
+                    HashMap::new();
+                for (space_oid, _, vmas) in &space_vmas {
+                    for vma in vmas {
+                        if vma.flags.is_immutable() {
+                            continue;
                         }
-                        let inv = compute_invalidated_intervals(prev_ranges, &kept);
-                        if !kept.is_empty() {
-                            surviving_lazy_ranges.insert(oid, kept);
-                        }
-                        if !inv.is_empty() {
-                            invalidated_lazy_ranges.insert(oid, inv);
+                        if vma.is_file_backed()
+                            && vma.flags.is_shared()
+                            && !fc_handle_to_oid.contains_key(&vma.file_content)
+                        {
+                            let spaces = unlisted_shared_fc_spaces
+                                .entry(vma.file_content)
+                                .or_insert_with(|| {
+                                    unlisted_shared_fc_order.push(vma.file_content);
+                                    HashSet::new()
+                                });
+                            spaces.insert(*space_oid);
                         }
                     }
+                }
 
-                    if info.cached_pages > 0 {
-                        capture_file_content_runs(
+                for fc_handle in unlisted_shared_fc_order {
+                    let referencing_spaces = &unlisted_shared_fc_spaces[&fc_handle];
+                    let known_oid = lineage.shared_anon_fcs.get(&fc_handle).copied();
+                    // Keep a legacy single-space lazy `FileContent` (restored from a pre-change
+                    // manifest where `VmaSnapshotDesc::file_object_id` was `None`) on its
+                    // original per-space path unless it is now shared across multiple spaces.
+                    let is_single_space_legacy_lazy = known_oid.is_none()
+                        && referencing_spaces.len() == 1
+                        && referencing_spaces.iter().all(|space_oid| {
+                            lineage
+                                .lazy_backed_ranges
+                                .get(space_oid)
+                                .is_some_and(|rs| rs.iter().any(|r| r.file_content == fc_handle))
+                        });
+                    if is_single_space_legacy_lazy {
+                        continue;
+                    }
+
+                    let oid = match known_oid {
+                        Some(existing) => existing,
+                        None => alloc_shared_anon_oid(
+                            &mut next_shared_anon_id,
+                            &mut used_shared_anon_oids,
+                        ),
+                    };
+                    fc_handle_to_oid.insert(fc_handle, oid);
+                    new_shared_anon_fcs.insert(fc_handle, oid);
+
+                    let info = mm.file_content_info(fc_handle)?;
+                    if known_oid.is_none() && info.has_backing {
+                        // Migrating a lazily-backed `FileContent` that has no prior tree entries
+                        // under `oid`: freeze it and materialize non-zero bytes so unfaulted pages
+                        // are preserved under `oid`.
+                        mm.write_protect_file_content(fc_handle)?;
+                        seen_oids.insert(oid);
+                        file_contents.push(FileContentDesc {
+                            object_id: oid,
+                            size: info.size,
+                        });
+                        capture_migrated_lazy_file_runs(
                             mm,
                             fc_handle,
                             oid,
-                            total_pages,
+                            info.size,
+                            &mut frozen_runs,
+                        )?;
+                    } else {
+                        freeze_and_capture_file_content(
+                            mm,
+                            fc_handle,
+                            oid,
+                            lineage,
+                            &mut seen_oids,
+                            &mut file_contents,
+                            &mut surviving_lazy_ranges,
+                            &mut invalidated_lazy_ranges,
                             &mut hold,
                             &mut frozen_runs,
                         )?;
                     }
                 }
 
-                // Freeze AddressSpaces.
-                for &(raw_id, as_handle) in &address_spaces {
-                    mm.write_protect_address_space(as_handle)?;
-                    let oid = address_space_object_id(raw_id);
+                // Pass 1b: Discover pure anonymous `MAP_SHARED` resident `ExtentSlice`s across all
+                // address spaces and deduplicate them by `ExtentId` into shared-anon objects.
+                let mut anon_vma_runs: HashMap<(usize, usize), Vec<(u64, ExtentSlice)>> =
+                    HashMap::new();
+                let mut anon_extent_order: Vec<ExtentId> = Vec::new();
+                let mut anon_extent_seen: HashSet<ExtentId> = HashSet::new();
+                let mut anon_extent_ranges: Vec<(ExtentId, u64, u64)> = Vec::new();
+
+                for (space_idx, &(_, as_handle, ref vmas)) in space_vmas.iter().enumerate() {
+                    for (vma_idx, vma) in vmas.iter().enumerate() {
+                        if vma.flags.is_immutable()
+                            || vma.is_file_backed()
+                            || !vma.flags.is_shared()
+                        {
+                            continue;
+                        }
+                        let raw_runs = mm.resident_runs_in_range(as_handle, vma.start, vma.end)?;
+                        let runs = coalesce_vma_runs(&raw_runs);
+                        for &(_, slice) in &runs {
+                            let start_p = u64::from(slice.start_page);
+                            let end_p = start_p + u64::from(slice.page_count);
+                            if anon_extent_seen.insert(slice.extent) {
+                                anon_extent_order.push(slice.extent);
+                            }
+                            anon_extent_ranges.push((slice.extent, start_p, end_p));
+                        }
+                        anon_vma_runs.insert((space_idx, vma_idx), runs);
+                    }
+                }
+
+                let merged_anon_extents = merge_page_ranges(anon_extent_ranges);
+                for extent_id in anon_extent_order {
+                    let Some(ranges) = merged_anon_extents.get(&extent_id) else {
+                        continue;
+                    };
+                    let Some(&(min_start, _)) = ranges.first() else {
+                        continue;
+                    };
+                    let Some(&(_, max_end)) = ranges.last() else {
+                        continue;
+                    };
+                    let (oid, base_page) = match lineage.shared_anon_extents.get(&extent_id) {
+                        Some(&(prev_oid, prev_base))
+                            if prev_base <= min_start && !seen_oids.contains(&prev_oid) =>
+                        {
+                            (prev_oid, prev_base)
+                        }
+                        _ => (
+                            alloc_shared_anon_oid(
+                                &mut next_shared_anon_id,
+                                &mut used_shared_anon_oids,
+                            ),
+                            min_start,
+                        ),
+                    };
+                    let total_pages = max_end.saturating_sub(base_page);
+                    let size = total_pages.saturating_mul(PAGE_SIZE_U64);
                     seen_oids.insert(oid);
-                    let vmas = mm.list_vmas(as_handle)?;
+                    file_contents.push(FileContentDesc {
+                        object_id: oid,
+                        size,
+                    });
+                    new_shared_anon_extents.insert(extent_id, (oid, base_page));
+
+                    // Anonymous `MAP_SHARED` extents without a `FileContent` do not CoW-break on
+                    // guest writes after STW resumes, so copy each unique referenced range ONCE
+                    // during STW into `FrozenRunSource::CopiedBytes`.
+                    for &(r_start, r_end) in ranges {
+                        let page_count = page_u32(r_end - r_start)?;
+                        let slice = ExtentSlice::new(extent_id, page_u32(r_start)?, page_count);
+                        let byte_len = (page_count as usize) * PAGE_SIZE;
+                        let mut buf = vec![0u8; byte_len];
+                        mm.pool()
+                            .copy_from_guest(slice.extent, slice.byte_offset(), &mut buf)
+                            .map_err(|_| {
+                                SnapshotError::InvalidArgument(
+                                    "failed reading shared anonymous run".into(),
+                                )
+                            })?;
+                        frozen_runs.push(FrozenPageRun {
+                            object_id: oid,
+                            page_start: r_start - base_page,
+                            page_count,
+                            source: FrozenRunSource::CopiedBytes(buf),
+                            discardable: false,
+                        });
+                    }
+                }
+
+                // Pass 2: Emit `MemorySpaceDesc`s and capture remaining per-space private/anonymous runs.
+                for (space_idx, (oid, as_handle, vmas)) in space_vmas.into_iter().enumerate() {
                     let brk_current = mm.current_brk(as_handle).unwrap_or(0);
                     let mut vma_descs = Vec::with_capacity(vmas.len());
                     let mut active_lazy_vmas: Vec<(u64, u64, Handle<FileContent>, u64)> =
                         Vec::new();
 
-                    for vma in &vmas {
+                    for (vma_idx, vma) in vmas.iter().enumerate() {
                         if vma.flags.is_immutable() {
                             continue;
                         }
+
+                        // Pure anonymous `MAP_SHARED` VMAs: emit per-extent shared-anon VMA
+                        // descriptors for resident runs and plain anonymous descriptors for any
+                        // unbacked demand-zero gaps.
+                        if !vma.is_file_backed() && vma.flags.is_shared() {
+                            let runs = anon_vma_runs
+                                .get(&(space_idx, vma_idx))
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let mut cursor = vma.start;
+                            for &(run_va, slice) in runs {
+                                if run_va > cursor {
+                                    vma_descs.push(VmaSnapshotDesc {
+                                        start: cursor,
+                                        len: run_va - cursor,
+                                        prot: vma.prot.0,
+                                        kind: vma.kind as u8,
+                                        flags: vma.flags.0,
+                                        file_object_id: None,
+                                        file_offset: 0,
+                                    });
+                                }
+                                let (shared_oid, base_page) =
+                                    new_shared_anon_extents[&slice.extent];
+                                let run_len = slice.byte_len();
+                                let rel_offset = (u64::from(slice.start_page) - base_page)
+                                    .saturating_mul(PAGE_SIZE_U64);
+                                vma_descs.push(VmaSnapshotDesc {
+                                    start: run_va,
+                                    len: run_len,
+                                    prot: vma.prot.0,
+                                    kind: vma.kind as u8,
+                                    flags: vma.flags.0,
+                                    file_object_id: Some(shared_oid),
+                                    file_offset: rel_offset,
+                                });
+                                cursor = run_va + run_len;
+                            }
+                            if cursor < vma.end {
+                                vma_descs.push(VmaSnapshotDesc {
+                                    start: cursor,
+                                    len: vma.end - cursor,
+                                    prot: vma.prot.0,
+                                    kind: vma.kind as u8,
+                                    flags: vma.flags.0,
+                                    file_object_id: None,
+                                    file_offset: 0,
+                                });
+                            }
+                            continue;
+                        }
+
                         let mut file_offset = vma.file_offset;
                         let file_oid = if !vma.is_file_backed() {
                             None
@@ -1113,7 +1354,8 @@ impl SnapshotEngine {
                         });
 
                         // Only capture private/anonymous pages per AddressSpace
-                        // (MAP_SHARED file-backed pages belong canonically to FileContent).
+                        // (MAP_SHARED file-backed and shared-anon pages belong canonically to
+                        // their FileContent / shared-anon object).
                         let skip_shared_file =
                             vma.is_file_backed() && vma.flags.is_shared() && file_oid.is_some();
                         if skip_shared_file {
@@ -1129,8 +1371,6 @@ impl SnapshotEngine {
                             ));
                         }
 
-                        let is_anon_shared =
-                            !vma.is_file_backed() && vma.flags.contains(MappingFlags::SHARED);
                         let is_anon_private = !vma.is_file_backed() && !vma.flags.is_shared();
                         capture_vma_runs(
                             mm,
@@ -1138,7 +1378,7 @@ impl SnapshotEngine {
                             oid,
                             vma.start,
                             vma.end,
-                            is_anon_shared,
+                            false,
                             is_anon_private,
                             &mut hold,
                             &mut frozen_runs,
@@ -1283,6 +1523,9 @@ impl SnapshotEngine {
             file_contents,
             surviving_lazy_ranges,
             invalidated_lazy_ranges,
+            next_shared_anon_id,
+            shared_anon_fcs: new_shared_anon_fcs,
+            shared_anon_extents: new_shared_anon_extents,
             mem_guard: FrozenMemoryGuard {
                 hold,
                 frozen_runs,
@@ -1767,6 +2010,122 @@ fn read_file_pages_for_isolation<P: Platform>(
 // ===========================================================================
 // STW O(resident) extent enumeration helpers (coalescing contiguous slices)
 // ===========================================================================
+
+fn alloc_shared_anon_oid(next_id: &mut u64, used_oids: &mut HashSet<u64>) -> u64 {
+    loop {
+        let raw = *next_id;
+        *next_id = raw.wrapping_add(1).max(1);
+        let oid = shared_anon_object_id(raw);
+        if used_oids.insert(oid) {
+            return oid;
+        }
+    }
+}
+
+fn coalesce_vma_runs(runs: &[(u64, ExtentSlice)]) -> Vec<(u64, ExtentSlice)> {
+    let mut out: Vec<(u64, ExtentSlice)> = Vec::with_capacity(runs.len());
+    for &(run_va, slice) in runs {
+        if let Some((prev_va, prev_slice)) = out.last_mut()
+            && prev_va.checked_add(prev_slice.byte_len()) == Some(run_va)
+            && prev_slice.extent == slice.extent
+            && prev_slice.start_page.checked_add(prev_slice.page_count) == Some(slice.start_page)
+            && let Some(new_cnt) = prev_slice.page_count.checked_add(slice.page_count)
+        {
+            prev_slice.page_count = new_cnt;
+        } else {
+            out.push((run_va, slice));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn freeze_and_capture_file_content<P: Platform>(
+    mm: &MmManager<P>,
+    fc_handle: Handle<FileContent>,
+    oid: u64,
+    lineage: &SnapshotLineage,
+    seen_oids: &mut HashSet<u64>,
+    file_contents: &mut Vec<FileContentDesc>,
+    surviving_lazy_ranges: &mut HashMap<u64, Vec<LazyBackedRange>>,
+    invalidated_lazy_ranges: &mut HashMap<u64, Vec<(u64, u64)>>,
+    hold: &mut FrozenExtentHold,
+    frozen_runs: &mut Vec<FrozenPageRun>,
+) -> Result<(), SnapshotError> {
+    mm.write_protect_file_content(fc_handle)?;
+    let info = mm.file_content_info(fc_handle)?;
+    seen_oids.insert(oid);
+    file_contents.push(FileContentDesc {
+        object_id: oid,
+        size: info.size,
+    });
+    let total_pages = info.size.div_ceil(PAGE_SIZE_U64);
+
+    // Compute exact lazy backing survival & invalidation for this FileContent
+    // (including `truncate_file` shrink + regrow via `backing_valid_bytes`).
+    if let Some(prev_ranges) = lineage.lazy_backed_ranges.get(&oid) {
+        let valid_bytes = mm.file_content_backing_valid_bytes(fc_handle)?;
+        let valid_lazy_pages = valid_bytes.min(info.size).div_ceil(PAGE_SIZE_U64);
+        let mut kept = Vec::new();
+        for &prev in prev_ranges {
+            if prev.file_content == fc_handle && prev.base_file_page == 0 {
+                let end = prev.page_end.min(valid_lazy_pages);
+                if prev.page_start < end {
+                    kept.push(LazyBackedRange {
+                        page_start: prev.page_start,
+                        page_end: end,
+                        file_content: prev.file_content,
+                        base_file_page: prev.base_file_page,
+                    });
+                }
+            }
+        }
+        let inv = compute_invalidated_intervals(prev_ranges, &kept);
+        if !kept.is_empty() {
+            surviving_lazy_ranges.insert(oid, kept);
+        }
+        if !inv.is_empty() {
+            invalidated_lazy_ranges.insert(oid, inv);
+        }
+    }
+
+    if info.cached_pages > 0 {
+        capture_file_content_runs(mm, fc_handle, oid, total_pages, hold, frozen_runs)?;
+    }
+    Ok(())
+}
+
+fn capture_migrated_lazy_file_runs<P: Platform>(
+    mm: &MmManager<P>,
+    fc_handle: Handle<FileContent>,
+    oid: u64,
+    size: u64,
+    out: &mut Vec<FrozenPageRun>,
+) -> Result<(), SnapshotError> {
+    if size == 0 {
+        return Ok(());
+    }
+    let aligned_len = size.div_ceil(PAGE_SIZE_U64).saturating_mul(PAGE_SIZE_U64);
+    let runs = read_file_pages_for_isolation(mm, fc_handle, 0, aligned_len)?;
+    for (byte_off, mut bytes) in runs {
+        let page_start = byte_off / PAGE_SIZE_U64;
+        let rem = bytes.len() % PAGE_SIZE;
+        if rem != 0 {
+            bytes.resize(bytes.len() + (PAGE_SIZE - rem), 0);
+        }
+        let page_count = page_u32((bytes.len() / PAGE_SIZE) as u64)?;
+        if page_count > 0 {
+            out.push(FrozenPageRun {
+                object_id: oid,
+                page_start,
+                page_count,
+                source: FrozenRunSource::CopiedBytes(bytes),
+                discardable: false,
+            });
+        }
+    }
+    Ok(())
+}
 
 fn capture_file_content_runs<P: Platform>(
     mm: &MmManager<P>,
