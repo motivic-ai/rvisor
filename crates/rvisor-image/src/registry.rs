@@ -25,8 +25,9 @@ use sha2::{Digest as _, Sha256};
 use crate::error::ImageError;
 use crate::format::ImageConfig;
 use crate::ingest::{
-    IngestOptions, IngestStats, LayerDelta, LayerExtractLimits, StoreRef, TreeState,
-    extract_layer_delta, parse_image_config_json,
+    DEFAULT_MAX_LAYER_ENTRIES, DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES, IngestBudget, IngestOptions,
+    IngestStats, LayerDelta, LayerExtractLimits, StoreRef, TreeState, extract_layer_delta,
+    parse_image_config_json,
 };
 use crate::json::JsonValue;
 
@@ -49,8 +50,6 @@ const MAX_CACHED_TOKENS: usize = 256;
 const MAX_CACHED_LAYERS: usize = 256;
 const DEFAULT_MAX_REDIRECTS: usize = 10;
 const DEFAULT_MAX_LAYER_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
-const DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const DEFAULT_MAX_LAYER_ENTRIES: u64 = 200_000;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TOKEN_TTL_SECS: u64 = 60;
@@ -440,7 +439,7 @@ impl TargetPlatform {
     /// Check whether an OCI descriptor platform matches this target, returning match quality
     /// (`Some(2)` for exact variant match, `Some(1)` for normalized arm64/v8 match, `None` for
     /// no match).
-    fn match_score(
+    pub(crate) fn match_score(
         &self,
         desc_os: &str,
         desc_arch: &str,
@@ -1477,15 +1476,31 @@ impl PullOptions {
     }
 
     /// Override the maximum decompressed byte size per layer (gzip zip-bomb defense).
+    ///
+    /// When only one of [`PullOptions::max_layer_uncompressed_bytes`] or
+    /// [`IngestOptions::max_layer_uncompressed_bytes`] differs from the default, that
+    /// customized value is used (so raising either field works without being clamped by the
+    /// untouched default); when both are customized, the stricter (`min`) limit applies.
     pub const fn with_max_layer_uncompressed_bytes(mut self, max_bytes: u64) -> Self {
         self.max_layer_uncompressed_bytes = max_bytes;
         self
     }
 
     /// Override the maximum number of tar entries allowed inside a single layer.
+    ///
+    /// Uses the same single-override / dual-override `min` rule as
+    /// [`Self::with_max_layer_uncompressed_bytes`].
     pub const fn with_max_layer_entries(mut self, max_entries: u64) -> Self {
         self.max_layer_entries = max_entries;
         self
+    }
+}
+
+fn effective_layer_limit(pull_val: u64, ingest_val: u64, default_val: u64) -> u64 {
+    match (pull_val != default_val, ingest_val != default_val) {
+        (true, false) => pull_val,
+        (false, true) => ingest_val,
+        _ => pull_val.min(ingest_val),
     }
 }
 
@@ -1699,6 +1714,16 @@ impl OciRegistryClient {
         opts: &PullOptions,
     ) -> Result<PullResult, ImageError> {
         opts.ingest.validate()?;
+        if opts.max_layer_uncompressed_bytes == 0 {
+            return Err(ImageError::InvalidArchive(
+                "max_layer_uncompressed_bytes must be greater than 0".into(),
+            ));
+        }
+        if opts.max_layer_entries == 0 {
+            return Err(ImageError::InvalidArchive(
+                "max_layer_entries must be greater than 0".into(),
+            ));
+        }
         if let Some(exp) = image_ref.expected_digest() {
             require_sha256_digest(exp)?;
         }
@@ -1766,7 +1791,18 @@ impl OciRegistryClient {
         })?;
 
         let dedupe_store = DedupeCountingStore::new(store);
-        let mut tree = TreeState::new();
+        let budget = IngestBudget::new(&opts.ingest);
+        let mut tree = TreeState::new(opts.ingest.max_total_inodes);
+        let max_layer_uncompressed_bytes = effective_layer_limit(
+            opts.max_layer_uncompressed_bytes,
+            opts.ingest.max_layer_uncompressed_bytes,
+            DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES,
+        );
+        let max_layer_entries = effective_layer_limit(
+            opts.max_layer_entries,
+            opts.ingest.max_layer_entries,
+            DEFAULT_MAX_LAYER_ENTRIES,
+        );
         let mut layers_cached = 0u32;
         let mut cached_reused_blobs: BTreeSet<BlobId> = BTreeSet::new();
 
@@ -1813,6 +1849,17 @@ impl OciRegistryClient {
             let delta = if let Some(cached) = cached_hit
                 && all_blobs_exist(store, &cached.blob_ids)?
             {
+                if cached.uncompressed_bytes > max_layer_uncompressed_bytes {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "a decompressed layer is larger than the max_layer_uncompressed_bytes budget of {max_layer_uncompressed_bytes} bytes"
+                    )));
+                }
+                if cached.entry_count > max_layer_entries {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "tar layer has more entries than the max_layer_entries budget of {max_layer_entries}"
+                    )));
+                }
+                budget.charge(cached.uncompressed_bytes)?;
                 layers_cached += 1;
                 for &id in &cached.blob_ids {
                     cached_reused_blobs.insert(id);
@@ -1877,14 +1924,15 @@ impl OciRegistryClient {
 
                 tmp.file.seek(SeekFrom::Start(0))?;
                 let extract_limits = LayerExtractLimits {
-                    max_uncompressed_bytes: opts.max_layer_uncompressed_bytes,
-                    max_entries: opts.max_layer_entries,
+                    max_uncompressed_bytes: max_layer_uncompressed_bytes,
+                    max_entries: max_layer_entries,
                 };
                 let extracted = Arc::new(extract_layer_delta(
                     &dedupe_store,
                     &tmp.file,
                     &opts.ingest,
                     extract_limits,
+                    &budget,
                 )?);
                 self.insert_cached_layer(cache_key, Arc::clone(&extracted));
                 extracted
@@ -2675,6 +2723,61 @@ mod tests {
             )
             .unwrap(),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn effective_layer_limit_honors_single_side_raise_and_dual_override_min() {
+        let def = DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES;
+        // Unchanged defaults stay at default.
+        assert_eq!(effective_layer_limit(def, def, def), def);
+        // Raising via PullOptions alone is not clamped by untouched IngestOptions default.
+        assert_eq!(effective_layer_limit(def * 2, def, def), def * 2);
+        // Raising via IngestOptions alone is not clamped by untouched PullOptions default.
+        assert_eq!(effective_layer_limit(def, def * 3, def), def * 3);
+        // Lowering via either side alone applies that limit.
+        assert_eq!(effective_layer_limit(1024, def, def), 1024);
+        assert_eq!(effective_layer_limit(def, 2048, def), 2048);
+        // Customizing both sides takes the stricter (min) value.
+        assert_eq!(effective_layer_limit(def * 2, def * 4, def), def * 2);
+        assert_eq!(effective_layer_limit(4096, 1024, def), 1024);
+    }
+
+    #[test]
+    fn pull_image_rejects_zero_pull_layer_limits() {
+        struct PanicTransport;
+        impl RegistryHttpTransport for PanicTransport {
+            fn send(&self, _req: RegistryRequest) -> Result<RegistryResponse, ImageError> {
+                panic!("zero-limit validation must fail before network I/O")
+            }
+        }
+
+        let client = OciRegistryClient::with_transport(Arc::new(PanicTransport));
+        let store = rvisor_blob::MemoryStore::new();
+        let img_ref = ImageRef::parse("registry.example/app:v1").unwrap();
+
+        let err = client
+            .pull_image(
+                &store,
+                &img_ref,
+                &PullOptions::default().with_max_layer_uncompressed_bytes(0),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ImageError::InvalidArchive(ref msg) if msg.contains("max_layer_uncompressed_bytes")),
+            "expected InvalidArchive for zero max_layer_uncompressed_bytes, got {err:?}"
+        );
+
+        let err = client
+            .pull_image(
+                &store,
+                &img_ref,
+                &PullOptions::default().with_max_layer_entries(0),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ImageError::InvalidArchive(ref msg) if msg.contains("max_layer_entries")),
+            "expected InvalidArchive for zero max_layer_entries, got {err:?}"
         );
     }
 }

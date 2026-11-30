@@ -18,18 +18,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
-    DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId,
-    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
-    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
-    ReadyOutcome, RefusalReason, RequestId, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
-    is_supported_version,
+    AdmitDecision, Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, CancelRequest, CancelResponse,
+    CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
+    ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
+    ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest, LeaderTerm,
+    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
+    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
+    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
 };
 
 use crate::bare;
 use crate::cli::WorkerConfig;
+use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
 };
@@ -42,6 +44,7 @@ use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, JournalData, JournalStore,
     TombstoneRecord, now_unix_ms,
 };
+use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
 use crate::supervisor::{
@@ -60,6 +63,9 @@ const EXIT_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// `TerminateStatus::AlreadyExited` replies (entries still in `exit_outbox`
 /// are never evicted).
 const MAX_EXITED_SANDBOXES: usize = 4096;
+
+/// Output kept in total for exited jobs; the oldest consoles are dropped beyond it.
+const EXITED_CONSOLE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length persisted for a startup-failure message in
 /// `completed_requests`.
@@ -88,6 +94,9 @@ const MAX_PENDING_LEASE_RENEWS: usize = 32;
 const MAX_CONCURRENT_SNAPSHOTS: usize = 8;
 /// How long a `Stop`/`Move` snapshot waits for the killed sandbox's exit before replying.
 const STOP_EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long an inbound `TerminateRequest` that rewrote a pending `Moved` exit in
+/// `exit_outbox` waits for the scheduler's `ExitAck` before replying.
+const REWRITTEN_EXIT_ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// Measured phase timings for the one-round-trip worker `join` path.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -124,9 +133,147 @@ enum RequestOutcome {
 struct ActiveSandboxEntry {
     record: ActiveSandboxRecord,
     control: Arc<SandboxControl>,
+    /// `None` for a warden re-attached after a worker restart: its pipes died with
+    /// the old worker process.
+    console: Option<Arc<Console>>,
+    /// Tenant that owns this job, used for fair eviction of exited console rings.
+    /// Zero for jobs re-attached after a worker restart (which have `console: None`).
+    tenant_id: u64,
 }
 
 type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);
+
+struct ExitedConsoleEntry {
+    epoch: PlacementEpoch,
+    tenant_id: u64,
+    console: Arc<Console>,
+    bytes: usize,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct TenantExitedConsoles {
+    bytes: usize,
+    count: usize,
+    order: VecDeque<(JobId, u64)>,
+}
+
+/// Exited-job console output cache bounded by a global byte budget with
+/// per-tenant fairness: when over budget, evicts the oldest exited console
+/// belonging to the tenant currently holding the most exited bytes (breaking
+/// ties by globally oldest entry), so one noisy tenant cannot evict a quiet
+/// tenant's exited output.
+struct ExitedConsoleCache {
+    budget_bytes: usize,
+    total_bytes: usize,
+    next_seq: u64,
+    entries: HashMap<JobId, ExitedConsoleEntry>,
+    tenants: HashMap<u64, TenantExitedConsoles>,
+}
+
+impl ExitedConsoleCache {
+    fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            total_bytes: 0,
+            next_seq: 0,
+            entries: HashMap::new(),
+            tenants: HashMap::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        tenant_id: u64,
+        console: Arc<Console>,
+    ) {
+        self.remove(job_id);
+        let bytes = console.held_bytes();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.total_bytes += bytes;
+        self.entries.insert(
+            job_id,
+            ExitedConsoleEntry {
+                epoch,
+                tenant_id,
+                console,
+                bytes,
+                seq,
+            },
+        );
+        let tenant = self.tenants.entry(tenant_id).or_default();
+        tenant.bytes += bytes;
+        tenant.count += 1;
+        tenant.order.push_back((job_id, seq));
+
+        while self.total_bytes > self.budget_bytes && self.entries.len() > 1 {
+            let Some(victim) = self.pick_eviction_victim(job_id) else {
+                break;
+            };
+            self.remove(victim);
+        }
+    }
+
+    fn pick_eviction_victim(&self, protect: JobId) -> Option<JobId> {
+        let mut best: Option<(usize, std::cmp::Reverse<u64>, JobId)> = None;
+        for tenant in self.tenants.values() {
+            let oldest = tenant.order.iter().find_map(|&(jid, seq)| {
+                (jid != protect && self.entries.get(&jid).is_some_and(|entry| entry.seq == seq))
+                    .then_some((jid, seq))
+            });
+            if let Some((jid, seq)) = oldest {
+                let candidate = (tenant.bytes, std::cmp::Reverse(seq), jid);
+                if best.is_none_or(|cur| {
+                    candidate.0 > cur.0 || (candidate.0 == cur.0 && candidate.1 > cur.1)
+                }) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best.map(|(_, _, jid)| jid)
+    }
+
+    fn remove(&mut self, job_id: JobId) {
+        let Some(entry) = self.entries.remove(&job_id) else {
+            return;
+        };
+        self.total_bytes -= entry.bytes;
+        if let Some(tenant) = self.tenants.get_mut(&entry.tenant_id) {
+            tenant.bytes -= entry.bytes;
+            tenant.count -= 1;
+            if tenant.count == 0 {
+                self.tenants.remove(&entry.tenant_id);
+            } else {
+                while let Some(&(front_jid, front_seq)) = tenant.order.front() {
+                    if self
+                        .entries
+                        .get(&front_jid)
+                        .is_some_and(|e| e.seq == front_seq)
+                    {
+                        break;
+                    }
+                    tenant.order.pop_front();
+                }
+                if tenant.order.len() > tenant.count * 2 + 16 {
+                    let entries = &self.entries;
+                    tenant
+                        .order
+                        .retain(|&(jid, seq)| entries.get(&jid).is_some_and(|e| e.seq == seq));
+                }
+            }
+        }
+    }
+
+    fn get(&self, job_id: JobId, epoch: PlacementEpoch) -> Option<Arc<Console>> {
+        self.entries
+            .get(&job_id)
+            .filter(|e| e.epoch == epoch)
+            .map(|e| Arc::clone(&e.console))
+    }
+}
 
 struct WorkerState {
     worker_id: WorkerId,
@@ -154,7 +301,13 @@ struct WorkerState {
     request_index: HashMap<(RequestId, Attempt), RequestOutcome>,
     exited_sandboxes: HashMap<JobId, PlacementEpoch>,
     exited_sandbox_order: VecDeque<JobId>,
+    exited_consoles: ExitedConsoleCache,
     exit_outbox: HashMap<ExitOutboxKey, ExitRecord>,
+    /// Minimum `ExitReport` correlation ID required to retire an outbox entry whose
+    /// `ExitReason::Moved` was rewritten to `ExitReason::Killed` by a racing terminate,
+    /// so an in-flight `ExitAck` for the earlier `Moved` report cannot drop the rewrite.
+    rewritten_exit_min_corr: HashMap<ExitOutboxKey, u64>,
+    outbox_revision: u64,
     watermarks: WatermarkTracker,
     exposure: ExposureTracker,
 }
@@ -273,8 +426,56 @@ impl WorkerState {
                 self.exited_sandbox_order.push_back(oldest);
             } else {
                 self.exited_sandboxes.remove(&oldest);
+                self.drop_exited_console(oldest);
             }
         }
+    }
+
+    /// Keep an exited job's output for as long as the job is remembered, within
+    /// [`EXITED_CONSOLE_BUDGET_BYTES`] across all exited jobs with per-tenant fairness.
+    fn keep_exited_console(
+        &mut self,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        tenant_id: u64,
+        console: Arc<Console>,
+    ) {
+        self.exited_consoles
+            .insert(job_id, epoch, tenant_id, console);
+    }
+
+    fn drop_exited_console(&mut self, job_id: JobId) {
+        self.exited_consoles.remove(job_id);
+    }
+
+    /// Check the fence a `TerminateRequest` passes, without advancing any term, and find
+    /// the console of `job_id` at `epoch`. Every mismatch is `NotFound`.
+    fn console_for(
+        &self,
+        leader_term: LeaderTerm,
+        lease_term: LeaseTerm,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+    ) -> Result<Arc<Console>, ConsoleStatus> {
+        if self.self_fenced
+            || lease_term != self.lease_term
+            || self.lease_expired(Instant::now())
+            || leader_term < self.highest_leader_term
+        {
+            return Err(ConsoleStatus::NotFound);
+        }
+        if let Some(entry) = self.sandboxes.get(&job_id) {
+            if entry.record.epoch != epoch {
+                return Err(ConsoleStatus::NotFound);
+            }
+            return entry.console.clone().ok_or(ConsoleStatus::NoConsole);
+        }
+        if self.exited_sandboxes.get(&job_id) != Some(&epoch) {
+            return Err(ConsoleStatus::NotFound);
+        }
+        self.exited_consoles
+            .get(job_id, epoch)
+            .ok_or(ConsoleStatus::NoConsole)
     }
 
     fn lease_expired(&self, now: Instant) -> bool {
@@ -374,6 +575,8 @@ pub struct WorkerShared {
     blob_dir: PathBuf,
     warden_bin: PathBuf,
     inherit_warden_stdout: bool,
+    consoles: Option<Arc<ConsoleHub>>,
+    peer_key: Option<PeerKey>,
     journal: JournalStore,
     negotiated_protocol_version: u16,
     telemetry_interval_ms: u32,
@@ -384,6 +587,7 @@ pub struct WorkerShared {
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
     outbox_cv: Condvar,
+    outbox_ack_cv: Condvar,
     telemetry_mu: Mutex<TelemetryWake>,
     telemetry_cv: Condvar,
     lease_mu: Mutex<LeaseWake>,
@@ -399,6 +603,35 @@ pub struct WorkerShared {
 }
 
 impl WorkerShared {
+    /// The console thread, absent when wardens inherit the worker's stdout.
+    pub(crate) fn consoles(&self) -> Option<&Arc<ConsoleHub>> {
+        self.consoles.as_ref()
+    }
+
+    fn console_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
+        stream
+            .peer_addr()
+            .is_ok_and(|peer| peer_authorized(self.peer_key.as_ref(), peer.ip(), msg))
+    }
+
+    fn drain_console(&self, console: Option<&Arc<Console>>) {
+        if let (Some(hub), Some(console)) = (&self.consoles, console) {
+            hub.drain(console);
+        }
+    }
+
+    fn complete_console_exit(&self, console: Option<&Arc<Console>>, reason: ExitReason, code: i32) {
+        if let (Some(hub), Some(console)) = (&self.consoles, console) {
+            hub.complete_exit(console, reason, code);
+        }
+    }
+
+    fn finish_console(&self, console: Option<&Arc<Console>>, reason: ExitReason, code: i32) {
+        if let (Some(hub), Some(console)) = (&self.consoles, console) {
+            hub.finish(console, reason, code);
+        }
+    }
+
     /// Access the cross-swath TLS signer and GPU cleanup hooks owned by this worker.
     pub fn hooks(&self) -> &WorkerHooks {
         &self.hooks
@@ -565,9 +798,13 @@ impl WorkerShared {
         true
     }
 
+    /// Journal the failure and its `Failed` exit in one write, then send the failed ready
+    /// event, then wake the outbox: the scheduler logs why before it logs the exit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_startup_failure(
         &self,
+        reply_writer: &FrameWriter,
+        correlation_id: u64,
         job_id: JobId,
         request_id: RequestId,
         attempt: Attempt,
@@ -576,10 +813,22 @@ impl WorkerShared {
         code: i32,
         message: String,
     ) {
-        {
+        let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id,
+            job_id,
+            attempt,
+            epoch,
+            outcome: ReadyOutcome::Failed {
+                code,
+                message: message.clone(),
+            },
+        });
+        let console = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut console = None;
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
                 state.release(entry.record.limits);
+                console = entry.console;
                 entry.record.deadline_unix_ms
             } else {
                 deadline_unix_ms
@@ -601,12 +850,28 @@ impl WorkerShared {
                 state.request_index.remove(&(request_id, attempt));
             }
             state.prune_expired_entries(now_ms);
+            state.record_exited_sandbox(job_id, epoch);
+            let exit = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Failed,
+                worker_id: state.worker_id,
+                epoch,
+                attempt,
+                exit_code: code,
+                exited_at_unix_ms: now_ms,
+            };
+            state.exit_outbox.insert((job_id, attempt, epoch), exit);
             if let Err(err) = self.persist_locked(&state) {
                 eprintln!(
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
-        }
+            console
+        };
+        self.finish_console(console.as_ref(), ExitReason::Failed, code);
+        let _ = reply_writer.send(&failed_event, correlation_id);
+        self.outbox_cv.notify_all();
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
@@ -627,15 +892,27 @@ impl WorkerShared {
 
     pub(crate) fn record_sandbox_exit(
         &self,
-        record: ExitRecord,
+        control: &SandboxControl,
+        mut record: ExitRecord,
         socket_path: &Path,
         exit_journal_path: &Path,
-    ) {
+    ) -> ExitReason {
+        // The exit is reported only once the output is drained, so whoever sees the job
+        // exited can read all of it.
+        let console = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .sandboxes
+                .get(&record.job_id)
+                .and_then(|entry| entry.console.clone())
+        };
+        self.drain_console(console.as_ref());
         crate::stage_trace::emit("exit_recorded", record.job_id);
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
-            if let Some(entry) = state.sandboxes.remove(&record.job_id) {
+            let tenant_id = if let Some(entry) = state.sandboxes.remove(&record.job_id) {
                 state.release(entry.record.limits);
                 if entry.record.deadline_unix_ms > now_ms {
                     state.request_index.insert(
@@ -651,15 +928,23 @@ impl WorkerShared {
                         .request_index
                         .remove(&(entry.record.request_id, entry.record.attempt));
                 }
-            }
+                entry.tenant_id
+            } else {
+                0
+            };
             state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
+            if let Some(console) = console.clone() {
+                state.keep_exited_console(record.job_id, record.epoch, tenant_id, console);
+            }
             state
                 .exit_outbox
                 .insert((record.job_id, record.attempt, record.epoch), record);
+            state.outbox_revision = state.outbox_revision.wrapping_add(1);
             self.persist_locked(&state)
         };
+        self.complete_console_exit(console.as_ref(), record.reason, record.exit_code);
 
         let _ = self.hooks.tls_signer.revoke_job_keys(record.job_id);
         let gpu_reason = if matches!(record.reason, ExitReason::Killed | ExitReason::Signaled) {
@@ -692,6 +977,7 @@ impl WorkerShared {
         }
 
         self.outbox_cv.notify_all();
+        record.reason
     }
 
     pub(crate) fn remaining_fenced_lease_ms(&self) -> u64 {
@@ -728,9 +1014,41 @@ impl WorkerShared {
     }
 }
 
+/// Raise the process's `RLIMIT_NOFILE` soft limit up to its hard limit so the
+/// worker can hold console pipes and sockets for many concurrent sandboxes.
+/// Best-effort: logs a warning and continues if raising is denied.
+#[cfg(target_os = "linux")]
+fn raise_nofile_soft_limit_to_hard() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let current = getrlimit(Resource::Nofile);
+    if current.current == current.maximum {
+        return;
+    }
+    let desired = Rlimit {
+        current: current.maximum,
+        maximum: current.maximum,
+    };
+    if let Err(err) = setrlimit(Resource::Nofile, desired) {
+        eprintln!(
+            "rvisor-worker: warning: failed to raise RLIMIT_NOFILE soft limit from {:?} to {:?}: {err}",
+            current.current, current.maximum
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_nofile_soft_limit_to_hard() {}
+
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
 pub fn run(config: WorkerConfig) -> io::Result<()> {
     let total_start = Instant::now();
+    raise_nofile_soft_limit_to_hard();
+    let peer_key = config
+        .peer_key_file
+        .as_deref()
+        .map(PeerKey::read)
+        .transpose()?;
     fs::create_dir_all(&config.blob_dir)?;
     let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
@@ -843,6 +1161,8 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                     ActiveSandboxEntry {
                         record: active,
                         control: Arc::clone(&reattached.control),
+                        console: None,
+                        tenant_id: 0,
                     },
                 );
                 reattached_wardens.push(reattached);
@@ -900,6 +1220,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let listener = bind_tcp_fast(&config.listen)?;
     listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?;
+    if peer_key.is_none() && !bound_addr.ip().is_loopback() {
+        eprintln!(
+            "rvisor-worker: no --peer-key-file: console requests on --listen {bound_addr} are served to loopback peers only"
+        );
+    }
     if let Some(ref addr_file) = config.addr_file {
         write_addr_file_atomic(addr_file, bound_addr)?;
     }
@@ -1007,7 +1332,10 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         request_index,
         exited_sandboxes,
         exited_sandbox_order,
+        exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
         exit_outbox,
+        rewritten_exit_min_corr: HashMap::new(),
+        outbox_revision: 0,
         watermarks,
         exposure,
     };
@@ -1025,14 +1353,22 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     }
 
     // Start the pre-started idle warden pool strictly OFF the join critical path.
+    let consoles = if config.inherit_warden_stdout {
+        None
+    } else {
+        Some(ConsoleHub::start()?)
+    };
     let pool = if config.warden_pool_size > 0 && !initially_expired {
-        WardenPool::start(WardenPoolConfig {
-            target_size: config.warden_pool_size,
-            warden_bin: warden_bin.clone(),
-            blob_dir: config.blob_dir.clone(),
-            socket_dir: journal.dir().to_path_buf(),
-            inherit_stdout: config.inherit_warden_stdout,
-        })?
+        WardenPool::start_with_consoles(
+            WardenPoolConfig {
+                target_size: config.warden_pool_size,
+                warden_bin: warden_bin.clone(),
+                blob_dir: config.blob_dir.clone(),
+                socket_dir: journal.dir().to_path_buf(),
+                inherit_stdout: config.inherit_warden_stdout,
+            },
+            consoles.clone(),
+        )?
     } else {
         WardenPool::disabled()
     };
@@ -1065,6 +1401,8 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         blob_dir: config.blob_dir,
         warden_bin,
         inherit_warden_stdout: config.inherit_warden_stdout,
+        consoles,
+        peer_key,
         journal,
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
@@ -1075,6 +1413,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
+        outbox_ack_cv: Condvar::new(),
         telemetry_mu: Mutex::new(TelemetryWake::default()),
         telemetry_cv: Condvar::new(),
         lease_mu: Mutex::new(LeaseWake::default()),
@@ -1224,7 +1563,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         cp_stream,
         Arc::clone(&cp_writer),
         Arc::clone(&shared),
-        false,
+        Peer::ControlPlane,
     );
 
     // Clean shutdown without killing live active wardens (active wardens survive
@@ -1269,11 +1608,15 @@ fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
         queue.latest = None;
     }
     shared.outbox_cv.notify_all();
+    shared.outbox_ack_cv.notify_all();
     shared.shutdown_cv.notify_all();
     shared.telemetry_cv.notify_all();
     shared.lease_cv.notify_all();
     shared.warden_renew_cv.notify_all();
     cp_writer.shutdown();
+    if let Some(hub) = &shared.consoles {
+        hub.shutdown();
+    }
 }
 
 fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protocol_version: u16) {
@@ -1285,13 +1628,15 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, addr)) => {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
+                let peer = inbound_peer(addr);
                 reap_finished_peers(&mut peers);
                 if peers.len() >= MAX_INBOUND_PEERS {
                     // Enforce bounded concurrency by dropping excess connections cleanly.
+                    let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
                     drop(stream);
                     continue;
                 }
@@ -1314,7 +1659,7 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
                 if let Ok(handle) = thread::Builder::new()
                     .name(format!("worker-peer-{next_peer_id}"))
                     .spawn(move || {
-                        let _ = run_connection_loop(stream, peer_writer, conn_shared, true);
+                        let _ = run_connection_loop(stream, peer_writer, conn_shared, peer);
                     })
                 {
                     peers.push((writer, handle));
@@ -1372,12 +1717,30 @@ fn reap_finished_peers(peers: &mut Vec<(Arc<FrameWriter>, JoinHandle<()>)>) {
     }
 }
 
+/// Who sent a frame: the control-plane session the worker opened, or an unauthenticated
+/// inbound `--listen` peer, on this host or not.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Peer {
+    ControlPlane,
+    Loopback,
+    Remote,
+}
+
+fn inbound_peer(addr: SocketAddr) -> Peer {
+    if addr.ip().to_canonical().is_loopback() {
+        Peer::Loopback
+    } else {
+        Peer::Remote
+    }
+}
+
 fn run_connection_loop(
     mut stream: TcpStream,
     writer: Arc<FrameWriter>,
     shared: Arc<WorkerShared>,
-    is_inbound_peer: bool,
+    peer: Peer,
 ) -> io::Result<()> {
+    let is_inbound_peer = peer != Peer::ControlPlane;
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
             return Ok(());
@@ -1405,10 +1768,19 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
-        // An inbound `--listen` peer is unauthenticated: it may only deliver a direct
-        // `TerminateRequest` (the API's path). Everything else arrives on the outbound
-        // control-plane session the worker opened itself.
-        if is_inbound_peer && !matches!(msg, WorkerMessage::TerminateRequest(_)) {
+        // An inbound `--listen` peer may deliver only what the API sends there: a direct
+        // `TerminateRequest` or `SnapshotRequest` (fenced by terms, not authenticated: issue #419)
+        // and the console requests (authenticated by `peer_auth`). Everything else arrives on the
+        // outbound control-plane session the worker opened itself.
+        if is_inbound_peer
+            && !matches!(
+                msg,
+                WorkerMessage::TerminateRequest(_)
+                    | WorkerMessage::SnapshotRequest(_)
+                    | WorkerMessage::ConsoleAttachRequest(_)
+                    | WorkerMessage::ConsoleReadRequest(_)
+            )
+        {
             continue;
         }
         match msg {
@@ -1448,17 +1820,35 @@ fn run_connection_loop(
                 attempt,
                 epoch,
             } => {
-                handle_exit_ack(&shared, job_id, attempt, epoch);
+                handle_exit_ack(&shared, job_id, attempt, epoch, hdr.correlation_id);
             }
             WorkerMessage::LeaseRenewResponse(resp) => {
                 if shared.negotiated_protocol_version >= 2 {
                     handle_lease_renew_response(&shared, hdr.correlation_id, resp);
                 }
             }
+            WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
+                if !is_inbound_peer => {}
+            WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
+                if shared.negotiated_protocol_version < CONSOLE_PROTOCOL_VERSION =>
+            {
+                return Ok(());
+            }
+            WorkerMessage::ConsoleAttachRequest(req) => {
+                let authorized = shared
+                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
+                handle_console_attach(&shared, hdr.correlation_id, req, authorized, stream);
+                return Ok(());
+            }
+            WorkerMessage::ConsoleReadRequest(req) => {
+                let authorized = shared
+                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
+                handle_console_read(&shared, hdr.correlation_id, req, authorized, &stream);
+            }
             WorkerMessage::SnapshotRequest(req) => {
                 if writer.protocol_version() >= 2
                     && let Err(err) =
-                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req)
+                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req, peer)
                 {
                     eprintln!(
                         "rvisor-worker: journal persistence error during SnapshotRequest: {err}"
@@ -1848,6 +2238,18 @@ fn admit_fresh_item(
         .min(DEFAULT_FRAME_VERSION);
     let control = Arc::new(SandboxControl::new_with_version(warden_protocol_version));
     let key = (item.request_id, item.attempt);
+    let runtime = if bare {
+        JobRuntime::Bare
+    } else {
+        JobRuntime::Rvisor
+    };
+    let console = match runtime {
+        JobRuntime::Rvisor => match &prestarted {
+            Some(pre) => pre.console(),
+            None => shared.consoles.as_ref().map(|_| Console::new()),
+        },
+        JobRuntime::Bare => None,
+    };
 
     let record = ActiveSandboxRecord {
         job_id: item.job_id,
@@ -1859,11 +2261,7 @@ fn admit_fresh_item(
         deadline_unix_ms: item.deadline_unix_ms,
         control_socket_path: socket_path.clone(),
         exit_journal_path: exit_journal_path.clone(),
-        runtime: if bare {
-            JobRuntime::Bare
-        } else {
-            JobRuntime::Rvisor
-        },
+        runtime,
     };
 
     if leader_term_advanced {
@@ -1875,6 +2273,8 @@ fn admit_fresh_item(
         ActiveSandboxEntry {
             record,
             control: Arc::clone(&control),
+            console: console.clone(),
+            tenant_id: item.tenant_id,
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -1912,6 +2312,7 @@ fn admit_fresh_item(
         reply_writer: Arc::clone(writer),
         control,
         prestarted,
+        console,
     })))
 }
 
@@ -2051,10 +2452,17 @@ fn handle_terminate_request(
     };
 
     let status = match lookup {
+        Lookup::Immediate(TerminateStatus::AlreadyExited) => {
+            cancel_moved_exit_in_outbox(shared, req.job_id, req.epoch, inbound)?;
+            TerminateStatus::AlreadyExited
+        }
         Lookup::Immediate(s) => s,
         Lookup::Deliver(control) => match control.request_terminate(req.grace_ms) {
             TerminateDelivery::Delivered => TerminateStatus::Delivered,
-            TerminateDelivery::AlreadyGone => TerminateStatus::AlreadyExited,
+            TerminateDelivery::AlreadyGone => {
+                cancel_moved_exit_in_outbox(shared, req.job_id, req.epoch, inbound)?;
+                TerminateStatus::AlreadyExited
+            }
         },
     };
 
@@ -2063,6 +2471,175 @@ fn handle_terminate_request(
         status,
     });
     let _ = writer.send(&resp, correlation_id);
+    Ok(())
+}
+
+/// Answer a console attach and, if accepted, give the connection to the console
+/// thread: from then on it carries console frames and this peer thread is done.
+fn handle_console_attach(
+    shared: &WorkerShared,
+    correlation_id: u64,
+    req: ConsoleAttachRequest,
+    authorized: bool,
+    stream: TcpStream,
+) {
+    let found = if !authorized {
+        Err(ConsoleStatus::NotFound)
+    } else {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_for(req.leader_term, req.lease_term, req.job_id, req.epoch)
+    };
+    let reserved = match (found, shared.consoles()) {
+        (Ok(console), Some(hub)) if hub.reserve(&console) => Ok((hub, console)),
+        (Ok(_), Some(_)) => Err(ConsoleStatus::Busy),
+        (Ok(_), None) => Err(ConsoleStatus::NoConsole),
+        (Err(status), _) => Err(status),
+    };
+    let reply = |status| {
+        send_console_reply(
+            &stream,
+            &WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
+                job_id: req.job_id,
+                status,
+            }),
+            correlation_id,
+        )
+    };
+    match reserved {
+        Ok((hub, console)) => {
+            if reply(ConsoleStatus::Ok).is_ok() {
+                hub.attach(&console, stream, req.offset);
+            } else {
+                hub.release(&console);
+            }
+        }
+        Err(status) => {
+            let _ = reply(status);
+        }
+    }
+}
+
+fn handle_console_read(
+    shared: &WorkerShared,
+    correlation_id: u64,
+    req: ConsoleReadRequest,
+    authorized: bool,
+    stream: &TcpStream,
+) {
+    let found = if !authorized {
+        Err(ConsoleStatus::NotFound)
+    } else {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_for(req.leader_term, req.lease_term, req.job_id, req.epoch)
+    };
+    let (status, offset, data) = match found {
+        Ok(console) => {
+            let (offset, data) = console.read(req.offset, (req.max_len as usize).min(RING_BYTES));
+            (ConsoleStatus::Ok, offset, data)
+        }
+        Err(status) => (status, 0, Vec::new()),
+    };
+    let _ = send_console_reply(
+        stream,
+        &WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+            job_id: req.job_id,
+            status,
+            offset,
+            data,
+        }),
+        correlation_id,
+    );
+}
+
+/// Console replies are version-3 frames on a peer that is otherwise answered at
+/// [`DEFAULT_FRAME_VERSION`].
+fn send_console_reply(
+    stream: &TcpStream,
+    msg: &WorkerMessage,
+    correlation_id: u64,
+) -> io::Result<()> {
+    crate::wire::write_worker_frame_with_version(
+        &mut &*stream,
+        CONSOLE_PROTOCOL_VERSION,
+        msg,
+        correlation_id,
+    )
+}
+
+/// If a racing `Stop`/`Move` already finalized `ExitReason::Moved` into `exit_outbox`
+/// for `(job_id, epoch)` and it has not yet been acknowledged by the scheduler, rewrite
+/// it to `ExitReason::Killed`, persist the journal, wake the outbox flusher, and (for
+/// inbound API callers on their own thread) wait for the scheduler's `ExitAck` so the
+/// terminal exit is committed to the log before the caller observes `AlreadyExited`.
+fn cancel_moved_exit_in_outbox(
+    shared: &WorkerShared,
+    job_id: JobId,
+    epoch: PlacementEpoch,
+    inbound: bool,
+) -> io::Result<()> {
+    let wait_key = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matching_key = state.exit_outbox.iter().find_map(|(&key, rec)| {
+            (key.0 == job_id
+                && key.2 == epoch
+                && (rec.reason == ExitReason::Moved
+                    || state.rewritten_exit_min_corr.contains_key(&key)))
+            .then_some(key)
+        });
+        let Some(key) = matching_key else {
+            return Ok(());
+        };
+        let mut needs_notify = false;
+        if let Some(rec) = state.exit_outbox.get_mut(&key)
+            && rec.reason == ExitReason::Moved
+        {
+            let prev = *rec;
+            rec.reason = ExitReason::Killed;
+            let min_corr = shared.next_correlation_id();
+            let prev_min_corr = state.rewritten_exit_min_corr.insert(key, min_corr);
+            if let Err(err) = shared.persist_locked(&state) {
+                if let Some(entry) = state.exit_outbox.get_mut(&key) {
+                    *entry = prev;
+                }
+                match prev_min_corr {
+                    Some(c) => {
+                        state.rewritten_exit_min_corr.insert(key, c);
+                    }
+                    None => {
+                        state.rewritten_exit_min_corr.remove(&key);
+                    }
+                }
+                return Err(err);
+            }
+            state.outbox_revision = state.outbox_revision.wrapping_add(1);
+            needs_notify = true;
+        }
+        if needs_notify {
+            drop(state);
+            shared.outbox_cv.notify_all();
+        }
+        key
+    };
+
+    if inbound {
+        let deadline = Instant::now() + REWRITTEN_EXIT_ACK_WAIT;
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.shutdown && state.exit_outbox.contains_key(&wait_key) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_state, timeout) = shared
+                .outbox_ack_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next_state;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2275,11 +2852,15 @@ fn try_acquire_snapshot_slot_below(
     None
 }
 
+/// A snapshot from an inbound peer is taken only when the peer is on this host (issue 419:
+/// the `--listen` port is not authenticated); any other peer is answered like an unknown job.
+/// An inbound peer never raises the leader term, and a wrong lease term reads as an unknown job.
 fn handle_snapshot_request(
     shared: &Arc<WorkerShared>,
     writer: &Arc<FrameWriter>,
     correlation_id: u64,
     req: SnapshotRequest,
+    peer: Peer,
 ) -> io::Result<()> {
     enum Lookup {
         Immediate(SnapshotStatus, String),
@@ -2290,10 +2871,15 @@ fn handle_snapshot_request(
         },
     }
 
-    let lookup = {
+    let not_found = || Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into());
+    let lookup = if peer == Peer::Remote {
+        not_found()
+    } else {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if state.shutdown
+        if peer == Peer::Loopback && req.lease_term != state.lease_term {
+            not_found()
+        } else if state.shutdown
             || state.self_fenced
             || req.lease_term != state.lease_term
             || state.lease_expired(now)
@@ -2308,7 +2894,7 @@ fn handle_snapshot_request(
                 },
             )
         } else {
-            if req.leader_term > state.highest_leader_term {
+            if peer == Peer::ControlPlane && req.leader_term > state.highest_leader_term {
                 let prev = state.highest_leader_term;
                 state.highest_leader_term = req.leader_term;
                 if let Err(err) = shared.persist_locked(&state) {
@@ -2345,7 +2931,7 @@ fn handle_snapshot_request(
                     Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
                 }
             } else {
-                Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into())
+                not_found()
             }
         }
     };
@@ -3022,21 +3608,46 @@ fn run_pass(
     }
 }
 
-fn handle_exit_ack(shared: &WorkerShared, job_id: JobId, attempt: Attempt, epoch: PlacementEpoch) {
-    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (job_id, attempt, epoch);
-    if let Some(removed) = state.exit_outbox.remove(&key) {
-        state.trim_exited_sandboxes();
-        if let Err(err) = shared.persist_locked(&state) {
-            state.exit_outbox.insert(key, removed);
-            eprintln!("rvisor-worker: failed to persist worker journal on ExitAck: {err}");
+fn handle_exit_ack(
+    shared: &WorkerShared,
+    job_id: JobId,
+    attempt: Attempt,
+    epoch: PlacementEpoch,
+    correlation_id: u64,
+) {
+    let acked = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (job_id, attempt, epoch);
+        if let Some(&min_corr) = state.rewritten_exit_min_corr.get(&key)
+            && correlation_id < min_corr
+        {
+            return;
         }
+        if let Some(removed) = state.exit_outbox.remove(&key) {
+            let prev_min_corr = state.rewritten_exit_min_corr.remove(&key);
+            state.trim_exited_sandboxes();
+            if let Err(err) = shared.persist_locked(&state) {
+                state.exit_outbox.insert(key, removed);
+                if let Some(c) = prev_min_corr {
+                    state.rewritten_exit_min_corr.insert(key, c);
+                }
+                eprintln!("rvisor-worker: failed to persist worker journal on ExitAck: {err}");
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    };
+    if acked {
+        shared.outbox_ack_cv.notify_all();
     }
 }
 
 fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
     loop {
-        let (lease_term, pending): (LeaseTerm, Vec<ExitRecord>) = {
+        let (lease_term, rev, pending): (LeaseTerm, u64, Vec<(ExitRecord, u64)>) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown {
@@ -3045,7 +3656,11 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
                 if !state.exit_outbox.is_empty() {
                     let mut recs: Vec<ExitRecord> = state.exit_outbox.values().copied().collect();
                     recs.sort_by_key(|r| (r.job_id, r.attempt.0, r.epoch.0));
-                    break (state.lease_term, recs);
+                    let pending = recs
+                        .into_iter()
+                        .map(|r| (r, shared.next_correlation_id()))
+                        .collect();
+                    break (state.lease_term, state.outbox_revision, pending);
                 }
                 state = shared
                     .outbox_cv
@@ -3054,22 +3669,24 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
             }
         };
 
-        for record in pending {
+        for (record, corr) in pending {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
             let msg = WorkerMessage::ExitReport(ExitReport { lease_term, record });
-            let corr = shared.next_correlation_id();
             if cp_writer.send(&msg, corr).is_err() {
                 return;
             }
             crate::stage_trace::emit("exit_sent", record.job_id);
         }
 
-        // Sleep until either a new exit/drain/shutdown wakes us or retry interval elapses.
+        // Sleep until either a new/updated exit, drain, or shutdown wakes us, or retry interval elapses.
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
             return;
+        }
+        if state.outbox_revision != rev {
+            continue;
         }
         let _ = shared
             .outbox_cv
@@ -3158,7 +3775,10 @@ mod tests {
             request_index: HashMap::new(),
             exited_sandboxes: HashMap::new(),
             exited_sandbox_order: VecDeque::new(),
+            exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
             exit_outbox: HashMap::new(),
+            rewritten_exit_min_corr: HashMap::new(),
+            outbox_revision: 0,
             watermarks: WatermarkTracker::new(),
             exposure: ExposureTracker::new(ExposureConfig::from_worker_flags(false, 0, None, None)),
         }
@@ -3306,6 +3926,8 @@ mod tests {
             blob_dir,
             warden_bin: PathBuf::from("/nonexistent/warden"),
             inherit_warden_stdout: false,
+            consoles: None,
+            peer_key: None,
             journal,
             negotiated_protocol_version: PROTOCOL_VERSION,
             telemetry_interval_ms: 1_000,
@@ -3316,6 +3938,7 @@ mod tests {
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
             outbox_cv: Condvar::new(),
+            outbox_ack_cv: Condvar::new(),
             telemetry_mu: Mutex::new(TelemetryWake::default()),
             telemetry_cv: Condvar::new(),
             lease_mu: Mutex::new(LeaseWake::default()),
@@ -3358,6 +3981,84 @@ mod tests {
     }
 
     #[test]
+    fn inbound_snapshot_from_another_host_reads_like_an_unknown_job() {
+        for (addr, peer) in [
+            ("127.0.0.1:1", Peer::Loopback),
+            ("[::1]:1", Peer::Loopback),
+            ("[::ffff:127.0.0.1]:1", Peer::Loopback),
+            ("10.1.2.3:1", Peer::Remote),
+            ("[::ffff:10.1.2.3]:1", Peer::Remote),
+            ("[fd00::1]:1", Peer::Remote),
+        ] {
+            assert_eq!(inbound_peer(addr.parse().unwrap()), peer, "{addr}");
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-snap-peer");
+        let job_id = JobId::new(1, 42);
+        let unknown = JobId::new(1, 43);
+        let epoch = PlacementEpoch(3);
+        let mut state = test_worker_state(30_000, 5_000);
+        state.sandboxes.insert(
+            job_id,
+            ActiveSandboxEntry {
+                record: ActiveSandboxRecord {
+                    job_id,
+                    request_id: [0xAB; 16],
+                    attempt: Attempt(1),
+                    epoch,
+                    worker_id: 1,
+                    limits: JobLimits {
+                        cpu_millis: 100,
+                        memory_mib: 64,
+                    },
+                    deadline_unix_ms: 4_000_000_000_000,
+                    control_socket_path: tmp.0.join("s.sock"),
+                    exit_journal_path: tmp.0.join("s.exit"),
+                    runtime: JobRuntime::Rvisor,
+                },
+                control: Arc::new(SandboxControl::new()),
+                console: None,
+                tenant_id: 0,
+            },
+        );
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, 2));
+        let mut ask = |peer, job_id, lease_term, leader_term| {
+            let req = SnapshotRequest {
+                leader_term: LeaderTerm(leader_term),
+                lease_term: LeaseTerm(lease_term),
+                job_id,
+                epoch,
+                mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            };
+            handle_snapshot_request(&shared, &writer, 7, req, peer).unwrap();
+            match read_worker_frame(&mut server).unwrap() {
+                Some((_, WorkerMessage::SnapshotResponse(r))) => (r.status, r.message),
+                other => panic!("expected a SnapshotResponse, got {other:?}"),
+            }
+        };
+
+        let unknown_job = ask(Peer::ControlPlane, unknown, 1, 1);
+        assert_eq!(unknown_job.0, SnapshotStatus::NotFound);
+        assert_eq!(ask(Peer::Remote, job_id, 1, 1), unknown_job);
+        assert_eq!(ask(Peer::Remote, unknown, 1, 1), unknown_job);
+        assert_eq!(ask(Peer::Loopback, job_id, 2, 1), unknown_job);
+        assert_eq!(ask(Peer::Loopback, unknown, 1, u64::MAX), unknown_job);
+        assert_eq!(
+            shared.state.lock().unwrap().highest_leader_term,
+            LeaderTerm(1),
+            "an inbound peer must not raise the leader term"
+        );
+    }
+
+    #[test]
     fn execute_snapshot_fenced_rejects_commit_if_worker_fences_mid_flight() {
         struct CountingHook(AtomicUsize);
         impl SnapshotCommittedHook for CountingHook {
@@ -3391,6 +4092,8 @@ mod tests {
                     runtime: JobRuntime::Rvisor,
                 },
                 control: Arc::clone(&control),
+                console: None,
+                tenant_id: 0,
             },
         );
         let initial_dirty = 64 * 1024 * 1024;
@@ -3498,6 +4201,8 @@ mod tests {
                     runtime: JobRuntime::Rvisor,
                 },
                 control: Arc::clone(&control),
+                console: None,
+                tenant_id: 0,
             },
         );
         let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -3587,6 +4292,8 @@ mod tests {
                         runtime: JobRuntime::Rvisor,
                     },
                     control: Arc::clone(&control),
+                    console: None,
+                    tenant_id: 0,
                 },
             );
             st.exposure
@@ -3772,6 +4479,8 @@ mod tests {
                         runtime: JobRuntime::Rvisor,
                     },
                     control: Arc::clone(&control),
+                    console: None,
+                    tenant_id: 0,
                 },
             );
             st.exposure.register_job(
@@ -3889,5 +4598,265 @@ mod tests {
             resolved,
             Some(ItemAdmission::Refuse(RefusalReason::Draining))
         ));
+    }
+
+    fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSandboxEntry {
+        ActiveSandboxEntry {
+            record: ActiveSandboxRecord {
+                job_id,
+                request_id: [0x5A; 16],
+                attempt: Attempt(1),
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 100,
+                    memory_mib: 64,
+                },
+                deadline_unix_ms: now_unix_ms() + 60_000,
+                control_socket_path: PathBuf::from("/nonexistent/sock"),
+                exit_journal_path: PathBuf::from("/nonexistent/exit"),
+                runtime: JobRuntime::Rvisor,
+            },
+            tenant_id: 1,
+            control: Arc::new(SandboxControl::new()),
+            console: None,
+        }
+    }
+
+    /// The job leaves the active table, its `Failed` exit enters the outbox and the exited
+    /// table in the same journal write, and a terminate then answers `AlreadyExited`.
+    fn assert_failure_recorded(tmp: &TestTempDir, shared: &WorkerShared, job_id: JobId) {
+        let epoch = PlacementEpoch(1);
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(!state.sandboxes.contains_key(&job_id));
+            assert_eq!(state.exited_sandboxes.get(&job_id), Some(&epoch));
+            let exit = state.exit_outbox[&(job_id, Attempt(1), epoch)];
+            assert_eq!((exit.reason, exit.worker_id), (ExitReason::Failed, 1));
+        }
+        let journaled = JournalStore::open(tmp.0.join("journal"))
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(
+            journaled
+                .exit_outbox
+                .iter()
+                .any(|r| r.job_id == job_id && r.reason == ExitReason::Failed),
+            "the exit must be durable with the failure"
+        );
+        assert!(journaled.active_jobs.iter().all(|r| r.job_id != job_id));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        let req = TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch,
+            grace_ms: 0,
+        };
+        handle_terminate_request(shared, &writer, 9, req, false).unwrap();
+        match crate::wire::read_worker_frame(&mut peer).unwrap() {
+            Some((_, WorkerMessage::TerminateResponse(resp))) => {
+                assert_eq!(resp.status, TerminateStatus::AlreadyExited);
+            }
+            other => panic!("expected TerminateResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_failure_records_its_exit_in_one_journal_write() {
+        let tmp = TestTempDir::new("rvisor-unit-startup-exit");
+        let job_id = JobId::new(1, 77);
+        let mut state = test_worker_state(30_000, 5_000);
+        state
+            .sandboxes
+            .insert(job_id, starting_entry(job_id, PlacementEpoch(1)));
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (_peer, _) = listener.accept().unwrap();
+        shared.record_startup_failure(
+            &writer,
+            5,
+            job_id,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            -10,
+            "blob error".into(),
+        );
+        assert_failure_recorded(&tmp, &shared, job_id);
+    }
+
+    #[test]
+    fn supervisor_spawn_failure_rollback_records_its_exit() {
+        let tmp = TestTempDir::new("rvisor-unit-rollback-exit");
+        let job_id = JobId::new(1, 78);
+        let mut state = test_worker_state(30_000, 5_000);
+        let entry = starting_entry(job_id, PlacementEpoch(1));
+        let control = Arc::clone(&entry.control);
+        state.sandboxes.insert(job_id, entry);
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        crate::supervisor::rollback_fresh_supervisor_spawn_failure(
+            &shared,
+            &control,
+            &writer,
+            5,
+            job_id,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            "thread spawn failed".into(),
+        );
+        assert!(matches!(
+            crate::wire::read_worker_frame(&mut peer).unwrap(),
+            Some((
+                _,
+                WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { .. },
+                    ..
+                })
+            ))
+        ));
+        assert_failure_recorded(&tmp, &shared, job_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_nofile_soft_limit_restores_lowered_soft_to_hard() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::raise_nofile_soft_limit_child",
+                "--nocapture",
+            ])
+            .env("RVISOR_TEST_NOFILE_CHILD", "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_nofile_soft_limit_child() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        if std::env::var_os("RVISOR_TEST_NOFILE_CHILD").is_none() {
+            return;
+        }
+        let initial = getrlimit(Resource::Nofile);
+        let lowered_soft = match initial.maximum {
+            Some(hard) => {
+                if hard <= 64 {
+                    // Hard limit is too small to lower safely; still verify helper doesn't panic.
+                    raise_nofile_soft_limit_to_hard();
+                    assert_eq!(getrlimit(Resource::Nofile).current, initial.maximum);
+                    return;
+                }
+                hard.saturating_sub(1).max(64)
+            }
+            None => 4096,
+        };
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(lowered_soft),
+                maximum: initial.maximum,
+            },
+        )
+        .expect("lower soft RLIMIT_NOFILE in child");
+        assert_eq!(getrlimit(Resource::Nofile).current, Some(lowered_soft));
+
+        raise_nofile_soft_limit_to_hard();
+        let after = getrlimit(Resource::Nofile);
+        assert_eq!(after.current, initial.maximum);
+        assert_eq!(after.maximum, initial.maximum);
+    }
+
+    #[test]
+    fn exited_console_cache_noisy_tenant_does_not_evict_quiet_tenant() {
+        let mut cache = ExitedConsoleCache::new(4096);
+        let epoch = PlacementEpoch(1);
+
+        let make_console = |len: usize, fill: u8| {
+            let c = Console::new();
+            c.push_for_test(&vec![fill; len]);
+            c
+        };
+
+        // Quiet tenant 1 exits one job holding 1024 bytes.
+        let quiet_job = JobId::new(1, 1);
+        cache.insert(quiet_job, epoch, 1, make_console(1024, b'q'));
+        assert_eq!(cache.total_bytes, 1024);
+
+        // Noisy tenant 2 churns 50 exited jobs of 1024 bytes each (50 KiB >> 4 KiB budget).
+        for seq in 2..=51 {
+            let noisy_job = JobId::new(1, seq);
+            cache.insert(noisy_job, epoch, 2, make_console(1024, b'n'));
+            assert!(
+                cache.total_bytes <= 4096,
+                "global budget exceeded at seq={seq}: {}",
+                cache.total_bytes
+            );
+            assert!(
+                cache.get(quiet_job, epoch).is_some(),
+                "quiet tenant's exited console was evicted at seq={seq}"
+            );
+        }
+
+        // Quiet tenant still has its full output; noisy tenant kept only its newest 3 jobs.
+        let quiet = cache.get(quiet_job, epoch).expect("quiet job retained");
+        assert_eq!(quiet.read(0, 2048), (0, vec![b'q'; 1024]));
+        assert!(cache.get(JobId::new(1, 2), epoch).is_none());
+        assert!(cache.get(JobId::new(1, 48), epoch).is_none());
+        for seq in 49..=51 {
+            assert!(
+                cache.get(JobId::new(1, seq), epoch).is_some(),
+                "expected newest noisy job {seq} to be retained"
+            );
+        }
+        assert_eq!(cache.total_bytes, 4096);
+
+        // Removing the quiet job cleans up its tenant accounting cleanly.
+        cache.remove(quiet_job);
+        assert!(cache.get(quiet_job, epoch).is_none());
+        assert_eq!(cache.total_bytes, 3072);
+        assert!(!cache.tenants.contains_key(&1));
+    }
+
+    #[test]
+    fn exited_console_cache_equal_tenants_evict_globally_oldest() {
+        let mut cache = ExitedConsoleCache::new(3072);
+        let epoch = PlacementEpoch(1);
+
+        let make_console = |len: usize| {
+            let c = Console::new();
+            c.push_for_test(&vec![b'x'; len]);
+            c
+        };
+
+        // Four distinct tenants each insert one 1024-byte exited console under a 3072-byte cap.
+        for tid in 1..=4u64 {
+            cache.insert(JobId::new(1, tid), epoch, tid, make_console(1024));
+        }
+        assert_eq!(cache.total_bytes, 3072);
+        assert!(cache.get(JobId::new(1, 1), epoch).is_none());
+        for tid in 2..=4u64 {
+            assert!(cache.get(JobId::new(1, tid), epoch).is_some());
+        }
     }
 }

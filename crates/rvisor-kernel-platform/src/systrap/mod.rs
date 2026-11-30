@@ -35,7 +35,7 @@ pub struct SeccompTrapConfig {
     /// the stub spins only while the warden does and the warden's last turnaround
     /// fit in `spin_ns`. A fixed spin wastes the whole window whenever warden and stub
     /// cannot run at once (one CPU, CPU quota, oversubscribed host; `BENCHMARKS.md`,
-    /// `systrap_wait`). x86-64 only; arm64 ignores it and always spins.
+    /// `systrap_wait`).
     pub adaptive: bool,
     /// x86-64 syscall-site patching: a `mov $nr, %eax; syscall` site that traps this many
     /// times is rewritten into a jump to stub code that skips `SIGSYS` + `rt_sigreturn`.

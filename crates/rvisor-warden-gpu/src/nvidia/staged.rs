@@ -12,19 +12,21 @@ use core::mem::{offset_of, size_of};
 
 use crate::abi::constants as c;
 use crate::abi::structs::{
-    Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixGetExportObjectInfoParams,
-    Nv0000CtrlOsUnixImportObjectFromFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
-    NvIoctlCardInfo, NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd,
-    NvIoctlNvos33ParametersWithFd, NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters,
-    Nvos32Parameters, Nvos54Parameters, Nvos55Parameters, Nvos64Parameters,
+    Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixExportObjectsToFdParams,
+    Nv0000CtrlOsUnixGetExportObjectInfoParams, Nv0000CtrlOsUnixImportObjectFromFdParams,
+    Nv0000CtrlOsUnixImportObjectsFromFdParams, NvIoctlAllocOsEvent, NvIoctlCardInfo,
+    NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
+    NvIoctlRegisterFd, NvIoctlXfer, NvUnixEvent, Nvos00Parameters, Nvos21Parameters,
+    Nvos30Parameters, Nvos32Parameters, Nvos34Parameters, Nvos39Parameters, Nvos41Parameters,
+    Nvos54Parameters, Nvos55Parameters, Nvos56Parameters, Nvos64Parameters,
     UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
     UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, FdPatch, GuestFdTable, GuestMemory, PassthroughError,
-    PassthroughFd, StagedIoctl, VirtualDeviceKind, staged_nested_offset,
+    BrokerFdId, BrokerTransport, FdPatch, GuestFd, GuestFdTable, GuestMemory, PassthroughError,
+    PassthroughFd, StagedBlock, StagedIoctl, VirtualDeviceKind, staged_nested_offset,
 };
 
 use super::{
@@ -34,37 +36,39 @@ use super::{
     extract_frontend_nr, is_untranslated_topology_or_isolation_rm_control, map_abi_error,
 };
 
-type Result<T> = std::result::Result<T, PassthroughError>;
+pub(super) type Result<T> = std::result::Result<T, PassthroughError>;
 
 /// Descriptor class a struct-embedded guest fd must name.
 #[derive(Copy, Clone, Debug)]
-enum FdClass {
+pub(super) enum FdClass {
     /// `/dev/nvidiactl` only.
     Ctl,
     /// `/dev/nvidiactl` or `/dev/nvidia<N>`.
     Frontend,
     /// `/dev/nvidia-uvm`.
     Uvm,
+    /// `/dev/nvidia-caps/nvidia-cap<expected>` for a specific assigned MIG capability minor.
+    MigCap(u32),
 }
 
 /// `nv_ioctl_card_info_t[NV_MAX_DEVICES]`, the block `NV_ESC_CARD_INFO` carries.
 const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
 
-fn invalid(msg: String) -> PassthroughError {
+pub(super) fn invalid(msg: String) -> PassthroughError {
     PassthroughError::ValidationFailed(msg)
 }
 
-fn abi_err(e: AbiError) -> PassthroughError {
+pub(super) fn abi_err(e: AbiError) -> PassthroughError {
     PassthroughError::ValidationFailed(e.to_string())
 }
 
 /// `_IOWR('F', nr, size)`, the request gVisor's `frontendIoctlCmd` issues.
-fn nv_iowr(nr: u32, size: u32) -> u64 {
+pub(super) fn nv_iowr(nr: u32, size: u32) -> u64 {
     (3u64 << 30) | (u64::from(size) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
 }
 
 /// Requires `param_len` (and `_IOC_SIZE` when encoded) to be exactly `size`.
-fn exact_frontend_len(request: u64, param_len: usize, size: usize) -> Result<()> {
+pub(super) fn exact_frontend_len(request: u64, param_len: usize, size: usize) -> Result<()> {
     let ioc_ok = request <= 0xFF || ((request >> 16) & 0x3FFF) as usize == size;
     if param_len != size || !ioc_ok {
         return Err(invalid(format!(
@@ -76,7 +80,7 @@ fn exact_frontend_len(request: u64, param_len: usize, size: usize) -> Result<()>
 
 /// Fails closed unless the active ABI table describes this command with exactly `c_name`
 /// of `size` bytes (guards against per-version layout drift).
-fn check_layout(
+pub(super) fn check_layout(
     name: &str,
     struct_name: Option<&str>,
     max: u32,
@@ -92,14 +96,14 @@ fn check_layout(
 }
 
 /// Little-endian `u64` at `off`; the low 4 bytes for a 32-bit field.
-fn read_u64(buf: &[u8], off: usize) -> u64 {
+pub(super) fn read_u64(buf: &[u8], off: usize) -> u64 {
     let mut b = [0u8; 8];
     let n = buf.len().saturating_sub(off).min(8);
     b[..n].copy_from_slice(&buf[off..off + n]);
     u64::from_le_bytes(b)
 }
 
-fn read_guest<M: GuestMemory>(mem: &M, addr: u64, len: usize) -> Result<Vec<u8>> {
+pub(super) fn read_guest<M: GuestMemory>(mem: &M, addr: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     mem.read_bytes(addr, &mut buf)?;
     Ok(buf)
@@ -117,6 +121,42 @@ const fn is_enumeration_rm_control(cmd: u32) -> bool {
             | NV2080_CTRL_CMD_GPU_GET_PARTITIONS
             | c::NV2080_CTRL_CMD_GPU_GET_PARTITIONS
     )
+}
+
+/// Simple controls the flat translator refuses that the real-layout path forwards as
+/// gVisor does: the sharing policy of the calling client's own objects.
+const fn forwards_like_gvisor(cmd: u32) -> bool {
+    cmd == c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY
+}
+
+/// An mmap context in flight: given a length, it is kept; dropped without one, released.
+struct MmapReservation<'a> {
+    contexts: &'a std::sync::Mutex<std::collections::BTreeMap<GuestFd, Option<u64>>>,
+    fd: GuestFd,
+    len: Option<u64>,
+}
+
+impl Drop for MmapReservation<'_> {
+    fn drop(&mut self) {
+        let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+        match self.len {
+            // Unless the fd closed meanwhile.
+            Some(len) => {
+                if let Some(slot) = contexts.get_mut(&self.fd) {
+                    *slot = Some(len);
+                }
+            }
+            None => {
+                contexts.remove(&self.fd);
+            }
+        }
+    }
+}
+
+/// Controls the driver forwards to the GSP whole: legacy GSS commands and the
+/// `NV2081_BINAPI` class's commands.
+const fn is_gsp_forwarded_control(cmd: u32) -> bool {
+    cmd & c::RM_GSS_LEGACY_MASK != 0 || cmd >> 16 == c::NV2081_BINAPI.raw()
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -146,11 +186,18 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         HandlerKind::FrontendRegisterFd
                             | HandlerKind::FrontendHasFd
                             | HandlerKind::RmAllocMemory
+                            | HandlerKind::RmAllocContextDma2
                             | HandlerKind::RmMapMemory
                             | HandlerKind::RmDupObject
+                            | HandlerKind::RmIdleChannels
                             | HandlerKind::RmVidHeapControl
                             | HandlerKind::RmControl
                             | HandlerKind::RmAlloc
+                            | HandlerKind::RmFree
+                            | HandlerKind::RmGetEventData
+                            | HandlerKind::FrontendNumaInfo
+                            | HandlerKind::RmUpdateDeviceMappingInfo
+                            | HandlerKind::RmUnmapMemory
                     )
                 {
                     return None;
@@ -205,6 +252,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                     )?;
                                     self.rm_alloc_memory(fd, request, addr, len, mem, fds)
                                 }
+                                HandlerKind::RmAllocContextDma2 => {
+                                    layout(Nvos39Parameters::C_NAME, Nvos39Parameters::SIZE)?;
+                                    self.rm_alloc_context_dma2(fd, request, addr, len, mem)
+                                }
                                 HandlerKind::RmMapMemory => {
                                     layout(
                                         NvIoctlNvos33ParametersWithFd::C_NAME,
@@ -216,6 +267,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                     layout(Nvos55Parameters::C_NAME, Nvos55Parameters::SIZE)?;
                                     self.rm_dup_object(fd, request, addr, len, mem)
                                 }
+                                HandlerKind::RmIdleChannels => {
+                                    layout(Nvos30Parameters::C_NAME, Nvos30Parameters::SIZE)?;
+                                    self.rm_idle_channels(fd, request, addr, len, mem)
+                                }
+                                HandlerKind::RmGetEventData => {
+                                    layout(Nvos41Parameters::C_NAME, Nvos41Parameters::SIZE)?;
+                                    self.rm_get_event_data(fd, request, addr, len, mem)
+                                }
                                 HandlerKind::RmVidHeapControl => {
                                     layout(Nvos32Parameters::C_NAME, Nvos32Parameters::SIZE)?;
                                     self.rm_vid_heap_control(fd, request, addr, len, mem)
@@ -223,6 +282,41 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 HandlerKind::RmControl => {
                                     layout(Nvos54Parameters::C_NAME, Nvos54Parameters::SIZE)?;
                                     self.rm_control(abi, fd, request, addr, len, mem, fds)
+                                }
+                                // The host CPU topology is not the guest's; gVisor
+                                // `rmNumaInfo` answers EINVAL too, which callers survive.
+                                HandlerKind::FrontendNumaInfo => Err(invalid(
+                                    "NV_ESC_NUMA_INFO: host NUMA topology is not shown".into(),
+                                )),
+                                // The driver compares the CPU addresses with the mappings it
+                                // recorded and dereferences neither (gVisor forwards it as
+                                // `frontendIoctlSimple[NVOS56_PARAMETERS]`).
+                                // `pLinearAddress` names a mapping the driver recorded
+                                // and is not dereferenced (gVisor
+                                // `frontendIoctlSimple[NVOS34_PARAMETERS]`).
+                                HandlerKind::RmUnmapMemory => {
+                                    layout(Nvos34Parameters::C_NAME, Nvos34Parameters::SIZE)?;
+                                    exact_frontend_len(request, len, Nvos34Parameters::SIZE)?;
+                                    let mut staged = StagedIoctl {
+                                        primary: read_guest(mem, addr, len)?,
+                                        nested: None,
+                                        fd_patch: None,
+                                    };
+                                    self.finish(fd, request, addr, mem, &mut staged, 0)
+                                }
+                                HandlerKind::RmUpdateDeviceMappingInfo => {
+                                    layout(Nvos56Parameters::C_NAME, Nvos56Parameters::SIZE)?;
+                                    exact_frontend_len(request, len, Nvos56Parameters::SIZE)?;
+                                    let mut staged = StagedIoctl {
+                                        primary: read_guest(mem, addr, len)?,
+                                        nested: None,
+                                        fd_patch: None,
+                                    };
+                                    self.finish(fd, request, addr, mem, &mut staged, 0)
+                                }
+                                HandlerKind::RmFree => {
+                                    layout(Nvos00Parameters::C_NAME, Nvos00Parameters::SIZE)?;
+                                    self.rm_free(fd, request, addr, len, mem)
                                 }
                                 _ => self.rm_alloc(abi, fd, request, addr, len, mem, fds),
                             }
@@ -232,24 +326,22 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             VirtualDeviceKind::NvidiaUvm => {
                 let cmd = u32::try_from(request).ok()?;
                 let spec = abi.uvm_ioctl(cmd)?;
+                let caps = capability_mask_to_driver_caps(fd.capabilities);
+                if spec.kind == IoctlKind::Custom(HandlerKind::UvmHasUuid) {
+                    return Some(
+                        abi.check_uvm_ioctl(cmd, caps, len as u32)
+                            .map_err(|e| map_abi_error(request, e))
+                            .and_then(|spec| {
+                                self.uvm_uuid_ioctl(spec, fd, cmd, request, addr, len, mem)
+                            }),
+                    );
+                }
                 let IoctlKind::Custom(
                     kind @ (HandlerKind::UvmHasFrontendFd | HandlerKind::UvmMmInitialize),
                 ) = spec.kind
                 else {
                     return None;
                 };
-                // Guest VAs interpreted in the broker's va_space: denied until the native
-                // probe shows broker/stub address-space semantics.
-                if matches!(
-                    cmd,
-                    c::UVM_REGISTER_CHANNEL | c::UVM_MAP_EXTERNAL_ALLOCATION
-                ) {
-                    return Some(Err(PassthroughError::IoctlDenied {
-                        request,
-                        required: crate::passthrough::CapabilityMask::NONE,
-                    }));
-                }
-                let caps = capability_mask_to_driver_caps(fd.capabilities);
                 Some(
                     abi.check_uvm_ioctl(cmd, caps, len as u32)
                         .map_err(|e| map_abi_error(request, e))
@@ -340,7 +432,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         Ok((nv_iowr(x.cmd, x.size), x.ptr.0, x.size as usize))
     }
 
-    fn embedded_fd(&self, fds: &dyn GuestFdTable, raw: i32, class: FdClass) -> Result<BrokerFdId> {
+    pub(super) fn embedded_fd(
+        &self,
+        fds: &dyn GuestFdTable,
+        raw: i32,
+        class: FdClass,
+    ) -> Result<BrokerFdId> {
         self.embedded_entry(fds, raw, class).map(|e| e.broker_fd)
     }
 
@@ -364,6 +461,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }
             ),
             FdClass::Uvm => matches!(entry.device_kind, VirtualDeviceKind::NvidiaUvm),
+            FdClass::MigCap(expected) => matches!(
+                entry.device_kind,
+                VirtualDeviceKind::NvidiaCaps { cap_minor } if cap_minor == expected
+            ),
         };
         if !ok {
             return Err(invalid(format!(
@@ -373,7 +474,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         Ok(entry)
     }
 
-    fn host_uuid(&self, guest: &NvUuid) -> Result<NvUuid> {
+    pub(super) fn host_uuid(&self, guest: &NvUuid) -> Result<NvUuid> {
         let requested = GpuUuid(guest.uuid);
         let gpu = self
             .assigned_gpus
@@ -385,13 +486,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         })
     }
 
-    fn require_client(&self, client: u32) -> Result<()> {
+    pub(super) fn require_client(&self, client: u32) -> Result<()> {
         let c = RmClientHandle(client);
         self.with_object_tree(|t| t.get(c, RmObjectHandle(client)).map(|_| ()))
             .ok_or_else(|| invalid(format!("unknown RM client 0x{client:x}")))
     }
 
-    fn precheck_new_object(&self, client: u32, parent: u32, object: u32) -> Result<()> {
+    pub(super) fn precheck_new_object(&self, client: u32, parent: u32, object: u32) -> Result<()> {
         self.require_client(client)?;
         let c = RmClientHandle(client);
         self.with_object_tree(|t| {
@@ -409,7 +510,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         })
     }
 
-    fn track_object(
+    pub(super) fn track_object(
         &self,
         client: u32,
         parent: u32,
@@ -463,13 +564,19 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let Some(card) = host.iter().find(|h| h.minor_number == gpu.host_minor) else {
                 continue;
             };
-            let card = NvIoctlCardInfo {
+            let mut card = NvIoctlCardInfo {
                 gpu_id: gpu.virtual_gpu_id,
                 minor_number: gpu.virtual_index,
                 interrupt_line: 0,
                 dev_name: [0; 10],
                 ..*card
             };
+            if let Some(pci) = gpu.guest_pci {
+                card.pci_info.domain = pci.domain;
+                card.pci_info.bus = pci.bus;
+                card.pci_info.slot = pci.slot;
+                card.pci_info.function = pci.function;
+            }
             let off = gpu.virtual_index as usize * NvIoctlCardInfo::SIZE;
             card.write_bytes(&mut out[off..]).map_err(abi_err)?;
         }
@@ -530,8 +637,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// `NV_ESC_RM_ALLOC_MEMORY`. gVisor `frontend.go` `rmAllocMemory`,
-    /// `rmAllocMemorySystem`, `rmAllocMemorySimple`. `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
-    /// (`rmAllocOSDescriptor`) needs guest page pinning and stays refused.
+    /// `rmAllocMemorySystem`, `rmAllocMemorySimple`; `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` is
+    /// `nvidia/os_desc.rs`.
     fn rm_alloc_memory<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,
@@ -545,15 +652,29 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let mut primary = read_guest(mem, addr, len)?;
         let p = NvIoctlNvos02ParametersWithFd::from_bytes(&primary).map_err(abi_err)?;
         let q = p.params;
+        if q.h_class == c::NV01_MEMORY_SYSTEM_OS_DESCRIPTOR {
+            return self.rm_alloc_os_descriptor(fd, request, addr, mem, primary);
+        }
         let class = ClassId::new(q.h_class);
         let fd_offset = offset_of!(NvIoctlNvos02ParametersWithFd, fd);
+        let mut mmap_ctx = None;
         let (fd_patch, kind) = if class == c::NV01_MEMORY_SYSTEM {
-            let map = self.embedded_fd(fds, p.fd, FdClass::Frontend)?;
+            let map = self.embedded_entry(fds, p.fd, FdClass::Frontend)?;
+            // "If the system memory is going to be mapped immediately, create the mmap
+            // context for it now" (gVisor `rmAllocMemorySystem`).
+            let field = |shift: u32, mask: u32| (q.flags >> shift) & mask;
+            if field(c::NVOS02_FLAGS_ALLOC_SHIFT, c::NVOS02_FLAGS_ALLOC_MASK)
+                != c::NVOS02_FLAGS_ALLOC_NONE
+                && field(c::NVOS02_FLAGS_MAPPING_SHIFT, c::NVOS02_FLAGS_MAPPING_MASK)
+                    != c::NVOS02_FLAGS_MAPPING_NO_MAP
+            {
+                mmap_ctx = Some(self.reserve_mmap_context(map.guest_fd)?);
+            }
             // System memory: checkpointable, no VRAM.
             (
                 Some(FdPatch {
                     offset: fd_offset,
-                    fd: map,
+                    fd: map.broker_fd,
                 }),
                 RmObjectKind::DeviceMemory { bytes: 0 },
             )
@@ -586,14 +707,18 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = NvIoctlNvos02ParametersWithFd::from_bytes(&staged.primary).map_err(abi_err)?;
         if out.params.status == 0 {
             self.track_object(q.h_root.0, q.h_object_parent.0, q.h_object_new.0, kind)?;
+            // The length the driver settled on (gVisor `rmAllocMemorySystem`).
+            if let Some(ctx) = &mut mmap_ctx {
+                ctx.len = Some(out.params.limit.saturating_add(1));
+            }
         }
         staged.primary[fd_offset..fd_offset + 4].copy_from_slice(&orig_fd.to_le_bytes());
         mem.write_bytes(addr, &staged.primary)?;
         Ok(ret)
     }
 
-    /// `NV_ESC_RM_MAP_MEMORY`, ioctl half only. gVisor `frontend.go` `rmMapMemory`; the
-    /// mmap-context bookkeeping it does for the later `mmap` belongs to step 3.
+    /// `NV_ESC_RM_MAP_MEMORY`, ioctl half, with the mmap context the later `mmap` of the
+    /// mapping fd uses. gVisor `frontend.go` `rmMapMemory`.
     fn rm_map_memory<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,
@@ -606,16 +731,40 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         exact_frontend_len(request, len, NvIoctlNvos33ParametersWithFd::SIZE)?;
         let primary = read_guest(mem, addr, len)?;
         let p = NvIoctlNvos33ParametersWithFd::from_bytes(&primary).map_err(abi_err)?;
-        let map = self.embedded_fd(fds, p.fd, FdClass::Frontend)?;
+        let map = self.embedded_entry(fds, p.fd, FdClass::Frontend)?;
+        let mut ctx = self.reserve_mmap_context(map.guest_fd)?;
         let mut staged = StagedIoctl {
             primary,
             nested: None,
             fd_patch: Some(FdPatch {
                 offset: offset_of!(NvIoctlNvos33ParametersWithFd, fd),
-                fd: map,
+                fd: map.broker_fd,
             }),
         };
-        self.finish(fd, request, addr, mem, &mut staged, 0)
+        let ret = self.finish(fd, request, addr, mem, &mut staged, 0)?;
+        let out = NvIoctlNvos33ParametersWithFd::from_bytes(&staged.primary).map_err(abi_err)?;
+        if ret >= 0 && out.params.status == 0 {
+            ctx.len = Some(out.params.length);
+        }
+        Ok(ret)
+    }
+
+    /// A frontend fd backs one mapping and keeps the first (gVisor: "attempted to reuse
+    /// FD"); reserved before the driver call, so two threads cannot both pass the check.
+    fn reserve_mmap_context(&self, fd: GuestFd) -> Result<MmapReservation<'_>> {
+        let mut contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
+        if contexts.contains_key(&fd) {
+            return Err(invalid(format!(
+                "frontend fd {} already has a mapping",
+                fd.0
+            )));
+        }
+        contexts.insert(fd, None);
+        Ok(MmapReservation {
+            contexts: &self.mmap_contexts,
+            fd,
+            len: None,
+        })
     }
 
     /// `NV_ESC_RM_DUP_OBJECT`. gVisor `frontend.go` `rmDupObject`, `object.go` `objDup`.
@@ -662,8 +811,159 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = Nvos55Parameters::from_bytes(&staged.primary).map_err(abi_err)?;
         if out.status == 0 {
             self.track_object(p.h_client.0, p.h_parent.0, p.h_object.0, kind)?;
+            if let RmObjectKind::HostPinnedMemory { pin_id } = kind {
+                self.add_os_descriptor_owner(pin_id, p.h_client.0, p.h_object.0);
+            }
         }
         mem.write_bytes(addr, &staged.primary)?;
+        Ok(ret)
+    }
+
+    /// `NV_ESC_RM_GET_EVENT_DATA` (`NVOS41_PARAMETERS` + nested `NvUnixEvent`).
+    /// gVisor `frontend.go` `rmGetEventData`.
+    fn rm_get_event_data<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        exact_frontend_len(request, len, Nvos41Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos41Parameters::from_bytes(&primary).map_err(abi_err)?;
+        if p.p_event.0 == 0 {
+            return Err(invalid("NV_ESC_RM_GET_EVENT_DATA: null pEvent".into()));
+        }
+        let event = read_guest(mem, p.p_event.0, NvUnixEvent::SIZE)?;
+        let p_event_off = offset_of!(Nvos41Parameters, p_event);
+        let mut block = StagedBlock::new(primary.clone());
+        let event_at = block.push(p_event_off, &event);
+        let ret = self.passthrough.dispatch_block(fd, request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        block.bytes[p_event_off..p_event_off + 8]
+            .copy_from_slice(&primary[p_event_off..p_event_off + 8]);
+        let out = Nvos41Parameters::from_bytes(&block.bytes[..len]).map_err(abi_err)?;
+        if out.status == 0 {
+            mem.write_bytes(
+                p.p_event.0,
+                &block.bytes[event_at..event_at + NvUnixEvent::SIZE],
+            )?;
+        }
+        mem.write_bytes(addr, &block.bytes[..len])?;
+        Ok(ret)
+    }
+
+    /// `NV_ESC_RM_ALLOC_CONTEXT_DMA2` (`NVOS39_PARAMETERS`).
+    /// `hObjectParent` is the root RM client handle (`hClient`).
+    fn rm_alloc_context_dma2<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        exact_frontend_len(request, len, Nvos39Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos39Parameters::from_bytes(&primary).map_err(abi_err)?;
+        self.precheck_new_object(p.h_object_parent.0, p.h_object_parent.0, p.h_object_new.0)?;
+        let mut block = StagedBlock::new(primary);
+        let ret = self.passthrough.dispatch_block(fd, request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        let out = Nvos39Parameters::from_bytes(&block.bytes).map_err(abi_err)?;
+        if out.status == 0 {
+            let new = out.h_object_new.0;
+            if let Err(e) = self.track_alloc(
+                p.h_object_parent.0,
+                p.h_object_parent.0,
+                new,
+                Some(RmObjectKind::GraphicsContext),
+                &[p.h_sub_device.0, p.h_memory.0],
+            ) {
+                self.free_untracked(fd, p.h_object_parent.0, new);
+                return Err(e);
+            }
+        }
+        mem.write_bytes(addr, &block.bytes)?;
+        Ok(ret)
+    }
+
+    /// `NV_ESC_RM_IDLE_CHANNELS` (`NVOS30_PARAMETERS`).
+    /// Stages optional `phClients`/`phDevices`/`phChannels` handle arrays and enforces
+    /// that every named RM client belongs to this sandbox.
+    fn rm_idle_channels<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        const MAX_IDLE_CHANNELS: usize = 4096;
+        exact_frontend_len(request, len, Nvos30Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos30Parameters::from_bytes(&primary).map_err(abi_err)?;
+        let num = p.num_channels as usize;
+        if num > MAX_IDLE_CHANNELS {
+            return Err(invalid(format!(
+                "NV_ESC_RM_IDLE_CHANNELS: numChannels {num} exceeds {MAX_IDLE_CHANNELS}"
+            )));
+        }
+        if p.h_client.0 != 0 {
+            self.require_client(p.h_client.0)?;
+        }
+        let ptr_fields = [
+            (offset_of!(Nvos30Parameters, ph_clients), p.ph_clients.0),
+            (offset_of!(Nvos30Parameters, ph_devices), p.ph_devices.0),
+            (offset_of!(Nvos30Parameters, ph_channels), p.ph_channels.0),
+        ];
+        let mut block = StagedBlock::new(primary.clone());
+        if num == 0 {
+            // Single-channel idle must target a client owned by this sandbox, never global.
+            if p.h_client.0 == 0 {
+                return Err(invalid(
+                    "NV_ESC_RM_IDLE_CHANNELS: hClient must be non-zero when numChannels is 0"
+                        .into(),
+                ));
+            }
+            for &(off, _) in &ptr_fields {
+                block.bytes[off..off + 8].fill(0);
+            }
+        } else {
+            if p.ph_clients.0 == 0 && p.h_client.0 == 0 {
+                return Err(invalid(
+                    "NV_ESC_RM_IDLE_CHANNELS: phClients or hClient must be non-zero".into(),
+                ));
+            }
+            let bytes = num * 4;
+            for &(off, ptr) in &ptr_fields {
+                if ptr == 0 {
+                    block.bytes[off..off + 8].fill(0);
+                    continue;
+                }
+                let buf = read_guest(mem, ptr, bytes)?;
+                if off == offset_of!(Nvos30Parameters, ph_clients) {
+                    for chunk in buf.as_chunks::<4>().0 {
+                        let client = u32::from_le_bytes(*chunk);
+                        self.require_client(client)?;
+                    }
+                }
+                block.push(off, &buf);
+            }
+        }
+        let ret = self.passthrough.dispatch_block(fd, request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        for &(off, _) in &ptr_fields {
+            block.bytes[off..off + 8].copy_from_slice(&primary[off..off + 8]);
+        }
+        mem.write_bytes(addr, &block.bytes[..len])?;
         Ok(ret)
     }
 
@@ -684,17 +984,38 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let p = Nvos54Parameters::from_bytes(&primary).map_err(abi_err)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
-        let spec = abi
-            .check_rm_control(p.cmd, caps, p.params_size)
-            .map_err(|e| map_abi_error(u64::from(p.cmd), e))?;
-        let deny = PassthroughError::IoctlDenied {
-            request: u64::from(p.cmd),
-            required: crate::passthrough::CapabilityMask::NONE,
+        // The control's client must be this guest's, as for every other RM call (the driver
+        // separates clients by uid or pid, and brokers may share a uid).
+        if self.require_client(p.h_client.0).is_err() {
+            return self.control_status(addr, mem, &primary, c::NV_ERR_INVALID_CLIENT);
+        }
+        // As for NVOS64: a serialized blob the driver would size by `paramsSize`.
+        if p.flags & c::NVOS54_FLAGS_FINN_SERIALIZED != 0 {
+            self.record_denied(super::DeniedCall::Control(p.cmd));
+            return self.control_status(addr, mem, &primary, c::NV_ERR_INVALID_ARGUMENT);
+        }
+        let spec = match abi.check_rm_control(p.cmd, caps, p.params_size) {
+            Ok(spec) => spec,
+            Err(AbiError::UnknownCommand(_)) if is_gsp_forwarded_control(p.cmd) => {
+                return self.gsp_control(fd, request, addr, mem, primary, &p);
+            }
+            Err(e) => {
+                return match map_abi_error(u64::from(p.cmd), e) {
+                    PassthroughError::IoctlDenied { .. } => {
+                        self.deny_control(addr, mem, &primary, p.cmd)
+                    }
+                    e => Err(e),
+                };
+            }
         };
+        if let Some(r) = self.translated_control(spec, fd, request, addr, mem, &primary, &p) {
+            return r;
+        }
         let size = p.params_size as usize;
         let fd_field = match spec.kind {
             IoctlKind::Simple { .. }
-                if !is_untranslated_topology_or_isolation_rm_control(p.cmd)
+                if (!is_untranslated_topology_or_isolation_rm_control(p.cmd)
+                    || forwards_like_gvisor(p.cmd))
                     && !is_enumeration_rm_control(p.cmd) =>
             {
                 None
@@ -716,7 +1037,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         Nv0000CtrlOsUnixGetExportObjectInfoParams::SIZE,
                         offset_of!(Nv0000CtrlOsUnixGetExportObjectInfoParams, fd),
                     ),
-                    _ => return Err(deny),
+                    c::NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD => (
+                        Nv0000CtrlOsUnixExportObjectsToFdParams::C_NAME,
+                        Nv0000CtrlOsUnixExportObjectsToFdParams::SIZE,
+                        offset_of!(Nv0000CtrlOsUnixExportObjectsToFdParams, fd),
+                    ),
+                    c::NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD => (
+                        Nv0000CtrlOsUnixImportObjectsFromFdParams::C_NAME,
+                        Nv0000CtrlOsUnixImportObjectsFromFdParams::SIZE,
+                        offset_of!(Nv0000CtrlOsUnixImportObjectsFromFdParams, fd),
+                    ),
+                    _ => return self.deny_control(addr, mem, &primary, p.cmd),
                 };
                 check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, sz)?;
                 if size != sz {
@@ -727,7 +1058,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 }
                 Some(off)
             }
-            _ => return Err(deny),
+            _ => return self.deny_control(addr, mem, &primary, p.cmd),
         };
 
         let params_off = offset_of!(Nvos54Parameters, params);
@@ -748,6 +1079,29 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             return Err(invalid("NV_ESC_RM_CONTROL: null params".into()));
         }
         let nested = read_guest(mem, p.params.0, size)?;
+        if p.cmd == c::NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD {
+            let q =
+                Nv0000CtrlOsUnixExportObjectsToFdParams::from_bytes(&nested).map_err(abi_err)?;
+            if q.num_objects as usize > q.objects.len() || q.max_objects as usize > q.objects.len()
+            {
+                return Err(invalid(format!(
+                    "EXPORT_OBJECTS_TO_FD: numObjects {} / maxObjects {} exceeds {}",
+                    q.num_objects,
+                    q.max_objects,
+                    q.objects.len()
+                )));
+            }
+        } else if p.cmd == c::NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD {
+            let q =
+                Nv0000CtrlOsUnixImportObjectsFromFdParams::from_bytes(&nested).map_err(abi_err)?;
+            if q.num_objects as usize > q.objects.len() {
+                return Err(invalid(format!(
+                    "IMPORT_OBJECTS_FROM_FD: numObjects {} exceeds {}",
+                    q.num_objects,
+                    q.objects.len()
+                )));
+            }
+        }
         let fd_patch = match fd_field {
             Some(off) => {
                 let raw = i32::from_le_bytes(nested[off..off + 4].try_into().unwrap());
@@ -764,115 +1118,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             fd_patch,
         };
         self.finish(fd, request, addr, mem, &mut staged, p.params.0)
-    }
-
-    /// Real-layout `NV_ESC_RM_ALLOC` (`NVOS21` / `NVOS64`) for `NV01_EVENT_OS_EVENT`.
-    /// gVisor `frontend.go` `rmAlloc`, `rmAllocEventOSEvent`. Other real-layout classes
-    /// fail closed here until their handlers are ported.
-    #[allow(clippy::too_many_arguments)]
-    fn rm_alloc<M: GuestMemory>(
-        &self,
-        abi: DriverAbi,
-        fd: &PassthroughFd,
-        request: u64,
-        addr: u64,
-        len: usize,
-        mem: &M,
-        fds: &dyn GuestFdTable,
-    ) -> Result<i32> {
-        let os64 = len == Nvos64Parameters::SIZE;
-        exact_frontend_len(request, len, len)?;
-        let primary = read_guest(mem, addr, len)?;
-        let (root, parent, new, class, alloc_parms, rights) = if os64 {
-            let p = Nvos64Parameters::from_bytes(&primary).map_err(abi_err)?;
-            let h = (p.h_root.0, p.h_object_parent.0, p.h_object_new.0);
-            (
-                h.0,
-                h.1,
-                h.2,
-                p.h_class,
-                p.p_alloc_parms.0,
-                p.p_rights_requested.0,
-            )
-        } else {
-            let p = Nvos21Parameters::from_bytes(&primary).map_err(abi_err)?;
-            (
-                p.h_root.0,
-                p.h_object_parent.0,
-                p.h_object_new.0,
-                p.h_class,
-                p.p_alloc_parms.0,
-                0,
-            )
-        };
-        let caps = capability_mask_to_driver_caps(fd.capabilities);
-        let spec = abi
-            .check_rm_alloc(ClassId::new(class), caps, 0)
-            .map_err(|e| map_abi_error(u64::from(class), e))?;
-        if ClassId::new(class) != c::NV01_EVENT_OS_EVENT
-            || spec.kind != IoctlKind::Custom(HandlerKind::RmAllocEventOsEvent)
-        {
-            return Err(PassthroughError::IoctlDenied {
-                request: u64::from(class),
-                required: crate::passthrough::CapabilityMask::NONE,
-            });
-        }
-        check_layout(
-            spec.name,
-            spec.struct_name,
-            spec.max_payload,
-            Nv0005AllocParameters::C_NAME,
-            Nv0005AllocParameters::SIZE,
-        )?;
-        if rights != 0 || alloc_parms == 0 {
-            return Err(invalid(
-                "NV01_EVENT_OS_EVENT needs pAllocParms and no pRightsRequested".into(),
-            ));
-        }
-        let nested = read_guest(mem, alloc_parms, Nv0005AllocParameters::SIZE)?;
-        let n = Nv0005AllocParameters::from_bytes(&nested).map_err(abi_err)?;
-        // `data` carries the event fd as a pointer-sized integer.
-        let raw =
-            i32::try_from(n.data.0).map_err(|_| invalid(format!("event fd {:#x}", n.data.0)))?;
-        let event = self.embedded_fd(fds, raw, FdClass::Frontend)?;
-        self.precheck_new_object(root, parent, new)?;
-        let ptr_off = if os64 {
-            offset_of!(Nvos64Parameters, p_alloc_parms)
-        } else {
-            offset_of!(Nvos21Parameters, p_alloc_parms)
-        };
-        let mut staged = StagedIoctl {
-            fd_patch: Some(FdPatch {
-                offset: staged_nested_offset(primary.len())
-                    + offset_of!(Nv0005AllocParameters, data),
-                fd: event,
-            }),
-            primary,
-            nested: Some((ptr_off, nested)),
-        };
-        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
-        if ret < 0 {
-            return Ok(ret);
-        }
-        let status = if os64 {
-            Nvos64Parameters::from_bytes(&staged.primary)
-                .map_err(abi_err)?
-                .status
-        } else {
-            Nvos21Parameters::from_bytes(&staged.primary)
-                .map_err(abi_err)?
-                .status
-        };
-        if status == 0 {
-            self.track_object(
-                root,
-                parent,
-                new,
-                RmObjectKind::EventOsDescriptor { broker_fd: event },
-            )?;
-        }
-        self.write_out(addr, mem, &staged, alloc_parms)?;
-        Ok(ret)
     }
 
     /// `UVM_REGISTER_GPU`, `UVM_REGISTER_GPU_VASPACE`, `UVM_REGISTER_CHANNEL`,
@@ -1056,6 +1301,55 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         self.write_out(addr, mem, &staged, address)?;
         Ok(ret)
+    }
+
+    /// A refused control answers `NV_ERR_NOT_SUPPORTED` with return 0, as the driver does
+    /// for a control the object lacks (gVisor `rmControl`, `resControlLookup_IMPL`).
+    pub(super) fn deny_control<M: GuestMemory>(
+        &self,
+        addr: u64,
+        mem: &M,
+        primary: &[u8],
+        cmd: u32,
+    ) -> Result<i32> {
+        self.record_denied(super::DeniedCall::Control(cmd));
+        self.control_status(addr, mem, primary, c::NV_ERR_NOT_SUPPORTED)
+    }
+
+    /// Legacy GSS controls and `NV2081_BINAPI` controls, which the driver hands whole to
+    /// the GSP, so their parameters cannot carry pointers (gVisor `rmControl`, citing
+    /// `RmGssLegacyRpcCmd` and `binapiControl_IMPL`). The ABI tables do not list them;
+    /// they are forwarded at the guest's `paramsSize`, up to the 1 MiB parameter cap.
+    fn gsp_control<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        mem: &M,
+        primary: Vec<u8>,
+        p: &Nvos54Parameters,
+    ) -> Result<i32> {
+        let size = p.params_size as usize;
+        if size > crate::abi::MAX_IOCTL_PAYLOAD_SIZE as usize || (size == 0) != (p.params.0 == 0) {
+            return Err(invalid(format!(
+                "control 0x{:x}: paramsSize {size} with params 0x{:x}",
+                p.cmd, p.params.0
+            )));
+        }
+        let nested = if size == 0 {
+            None
+        } else {
+            Some((
+                offset_of!(Nvos54Parameters, params),
+                read_guest(mem, p.params.0, size)?,
+            ))
+        };
+        let mut staged = StagedIoctl {
+            primary,
+            nested,
+            fd_patch: None,
+        };
+        self.finish(fd, request, addr, mem, &mut staged, p.params.0)
     }
 
     /// Dispatches `staged` and, when `ret >= 0`, copies the primary struct (and the nested

@@ -16,18 +16,23 @@
 //! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
 
 mod backend;
+mod console;
+pub mod cron;
 pub mod directory;
+pub mod functions;
 mod http;
 pub mod internal_ingress;
 mod json;
 pub mod membership_bridge;
 pub mod router;
+pub mod router_tokens;
 mod routes;
 mod routes_m5;
 mod rpc_edge;
 pub mod service_auth;
 pub mod tenancy;
 mod worker_rpc;
+pub mod workflows;
 
 use std::fmt;
 use std::io::{self, ErrorKind};
@@ -38,6 +43,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use backend::{ApiBackend, BackendError, probe_remote_log};
+pub use cron::{
+    CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
+    MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
+    MAX_TRIGGER_NAME_LEN, PlannedCronFiring,
+};
 pub use directory::{
     AcmeHttp01Challenge, AliasBinding, BalancingPolicy, CertificateKeySource, CertificateMaterial,
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
@@ -45,6 +55,10 @@ pub use directory::{
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
     MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
     PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
+};
+pub use functions::{
+    FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, validate_function_name,
 };
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
@@ -65,6 +79,11 @@ pub use router::{
     DEFAULT_MAX_LEADER_RETRIES, MultiShardBackend, MultiShardConfig, ShardEndpoint,
     TenantQuotaMode, home_shard, route_create, route_request, route_resume,
 };
+pub use router_tokens::{
+    IssuedRouterToken, MAX_ROUTER_TOKEN_LABEL_LEN, MAX_ROUTER_TOKENS_PER_SERVICE,
+    MAX_ROUTER_TOKENS_TOTAL, ROUTER_TOKEN_HASH_DOMAIN, RouterTokenError, RouterTokenMetadata,
+    RouterTokenScope, RouterTokenStore, router_token_hash,
+};
 pub use service_auth::{
     DEFAULT_SERVICE_AUTH_REQUIRED, IssuedServiceToken, MAX_SERVICE_TOKENS_PER_TENANT,
     SERVICE_AUTH_SNAPSHOT_MAX_AGE_MS, SERVICE_TOKEN_HASH_DOMAIN, ServiceAuthDecision,
@@ -75,6 +94,15 @@ pub use service_auth::{
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
+};
+pub use workflows::{
+    CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
+    MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,
+    MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_RUNS_PER_WORKFLOW, MAX_STEP_ERROR_LEN,
+    MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
+    MAX_WORKFLOW_TIMEOUT_MS, MAX_WORKFLOWS_PER_TENANT, PatchWorkflowInput, StepCheckpointInput,
+    WorkflowDefinition, WorkflowError, WorkflowRun, WorkflowRunStatus, WorkflowStepRecord,
+    WorkflowStepStatus, WorkflowStore,
 };
 
 use backend::LogBackend;
@@ -123,6 +151,12 @@ pub struct ApiConfig {
     pub certs: CertificateKeySource,
     /// Revocable bearer tokens for authenticated services (issue #210).
     pub service_tokens: ServiceTokenStore,
+    /// Revocable router credentials scoped to one `(tenant_id, service_id)` (issue #433).
+    pub router_tokens: RouterTokenStore,
+    /// Tenant-scoped 5-field UTC cron triggers (Roadmap Step 4).
+    pub cron_triggers: CronTriggerStore,
+    /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
+    pub workflows: WorkflowStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -143,6 +177,9 @@ pub struct ApiConfig {
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
     pub default_wait_timeout_ms: u64,
+    /// Key shared with workers (`--peer-key-file`) that signs console requests to their
+    /// `--listen` port; without one they are sent unsigned, which only a loopback worker serves.
+    pub peer_key: Option<Vec<u8>>,
     /// Accept `"tier":"batch"` creates. Off by default (interim rollout gate): turn it on only once
     /// every log replica, scheduler and API front runs a build at or after `c468eec`.
     pub enable_batch_tier: bool,
@@ -168,6 +205,9 @@ impl fmt::Debug for ApiConfig {
             .field("ingress", &self.ingress)
             .field("certs", &self.certs)
             .field("service_tokens", &self.service_tokens)
+            .field("router_tokens", &self.router_tokens)
+            .field("cron_triggers", &self.cron_triggers)
+            .field("workflows", &self.workflows)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -184,6 +224,7 @@ impl fmt::Debug for ApiConfig {
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
+            .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
             .field("enable_batch_tier", &self.enable_batch_tier)
             .finish()
     }
@@ -204,6 +245,9 @@ impl ApiConfig {
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
             service_tokens: ServiceTokenStore::new(),
+            router_tokens: RouterTokenStore::new(),
+            cron_triggers: CronTriggerStore::new(),
+            workflows: WorkflowStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -214,8 +258,15 @@ impl ApiConfig {
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+            peer_key: None,
             enable_batch_tier: false,
         }
+    }
+
+    /// Set the key shared with workers that signs console requests.
+    pub fn with_peer_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.peer_key = key;
+        self
     }
 
     /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
@@ -271,6 +322,18 @@ impl ApiConfig {
     /// Supply a pre-populated [`ServiceTokenStore`].
     pub fn with_service_tokens(mut self, tokens: ServiceTokenStore) -> Self {
         self.service_tokens = tokens;
+        self
+    }
+
+    /// Supply a pre-populated [`RouterTokenStore`] for scoped service router credentials.
+    pub fn with_router_tokens(mut self, tokens: RouterTokenStore) -> Self {
+        self.router_tokens = tokens;
+        self
+    }
+
+    /// Supply a pre-populated [`WorkflowStore`] for `/v1/workflows`.
+    pub fn with_workflows(mut self, workflows: WorkflowStore) -> Self {
+        self.workflows = workflows;
         self
     }
 
@@ -437,15 +500,24 @@ impl ApiServer {
             ingress: config.ingress,
             certs: config.certs,
             service_tokens: config.service_tokens,
+            router_tokens: config.router_tokens,
+            functions: Arc::new(FunctionPoolStore::default()),
+            workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
+            cron_triggers: config.cron_triggers,
             membership: config.membership,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
+            attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            peer_key: config
+                .peer_key
+                .as_deref()
+                .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
         });
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
@@ -511,12 +583,16 @@ impl ApiServer {
                                     let _slot = ClientSlotGuard {
                                         active_clients: client_slots,
                                     };
-                                    http::serve_connection(
-                                        stream,
-                                        &client_stop,
-                                        request_read_timeout,
-                                        |req| dispatch_request(req, &client_state),
-                                    );
+                                    if let Some((upgrade, stream, buffered)) =
+                                        http::serve_connection(
+                                            stream,
+                                            &client_stop,
+                                            request_read_timeout,
+                                            |req| dispatch_request(req, &client_state),
+                                        )
+                                    {
+                                        console::relay(*upgrade, stream, buffered, &client_state);
+                                    }
                                 });
                             if spawn_res.is_err() {
                                 let (lock, cv) = &*accept_clients;
@@ -588,6 +664,11 @@ impl ApiServer {
         &self.state.ingress
     }
 
+    /// Access the server's live [`CronTriggerStore`].
+    pub fn cron_triggers(&self) -> &CronTriggerStore {
+        &self.state.cron_triggers
+    }
+
     /// Access the server's live [`CertificateKeySource`].
     pub fn certs(&self) -> &CertificateKeySource {
         &self.state.certs
@@ -596,6 +677,21 @@ impl ApiServer {
     /// Access the server's live [`ServiceTokenStore`].
     pub fn service_tokens(&self) -> &ServiceTokenStore {
         &self.state.service_tokens
+    }
+
+    /// Access the server's live [`RouterTokenStore`].
+    pub fn router_tokens(&self) -> &RouterTokenStore {
+        &self.state.router_tokens
+    }
+
+    /// Access the server's live [`FunctionPoolStore`].
+    pub fn functions(&self) -> &FunctionPoolStore {
+        &self.state.functions
+    }
+
+    /// Access the server's live [`WorkflowStore`].
+    pub fn workflows(&self) -> &WorkflowStore {
+        &self.state.workflows
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

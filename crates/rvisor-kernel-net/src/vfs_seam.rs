@@ -475,6 +475,11 @@ pub struct NetSubsystem {
     /// before or after `connect()` receive all RX/TX/close/`on_clone` wakes uniformly.
     promoted_tokens: RwLock<HashMap<WaitToken, WaitToken>>,
     tx_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    timer_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Deadline (in `now_us` microseconds) a parked timer thread is sleeping until, or `u64::MAX`
+    /// when parked indefinitely, or `0` when not parked. Socket operations wake `timer_waker` only
+    /// when a deadline strictly earlier than this value has been armed.
+    timers_parked_until: AtomicU64,
     clock: RwLock<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     vfs: RwLock<Option<Weak<Vfs>>>,
     /// Optional explicit [`TaskTables`] handle (when attached independently of [`Vfs`]).
@@ -525,6 +530,8 @@ impl NetSubsystem {
             wait_queues: RwLock::new(HashMap::new()),
             promoted_tokens: RwLock::new(HashMap::new()),
             tx_waker: RwLock::new(None),
+            timer_waker: RwLock::new(None),
+            timers_parked_until: AtomicU64::new(0),
             clock: RwLock::new(None),
             vfs: RwLock::new(None),
             tasks: RwLock::new(None),
@@ -547,6 +554,39 @@ impl NetSubsystem {
     /// external frames are queued onto [`NetStack`]'s TX queue.
     pub fn set_tx_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.tx_waker.write().unwrap() = waker;
+    }
+
+    /// Install or clear the callback that wakes a parked timer thread (see [`Self::park_timers`]).
+    pub fn set_timer_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.timer_waker.write().unwrap() = waker;
+    }
+
+    /// Earliest armed TCP timer, in [`Self::now_us`] time, or `None` when none is armed.
+    pub fn next_timer_deadline_us(&self) -> Option<u64> {
+        self.stack.next_timer_deadline_us()
+    }
+
+    /// For a timer thread about to sleep until the earliest armed deadline: publishes that
+    /// deadline so socket operations wake `timer_waker` only when they arm a strictly earlier
+    /// deadline. Returns the deadline to sleep until (`None` means no timer is armed).
+    pub fn park_timers(&self) -> Option<u64> {
+        for _ in 0..4 {
+            self.stack.reset_timer_armed();
+            let d = self.stack.next_timer_deadline_us();
+            let target = d.unwrap_or(u64::MAX);
+            self.timers_parked_until.store(target, Ordering::SeqCst);
+            if self.stack.earliest_timer_armed() >= target {
+                return d;
+            }
+            self.timers_parked_until.store(0, Ordering::SeqCst);
+        }
+        // Contended: earlier timers kept being armed during the scan; poll immediately.
+        Some(0)
+    }
+
+    /// Clear [`Self::park_timers`] without waking anyone.
+    pub fn unpark_timers(&self) {
+        self.timers_parked_until.store(0, Ordering::SeqCst);
     }
 
     /// Install or clear an optional deterministic microsecond clock override (for tests).
@@ -657,6 +697,19 @@ impl NetSubsystem {
     // ------------------------------------------------------------------------
 
     fn maybe_wake_tx(&self) {
+        let parked = self.timers_parked_until.load(Ordering::SeqCst);
+        if parked != 0
+            && self.stack.earliest_timer_armed() < parked
+            && self
+                .timers_parked_until
+                .compare_exchange(parked, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let waker = self.timer_waker.read().unwrap().clone();
+            if let Some(w) = waker {
+                w();
+            }
+        }
         if !self.stack.has_pending_tx() {
             return;
         }
@@ -1390,6 +1443,7 @@ impl NetSubsystem {
                                 .tcp_close(child_sock, self.now_us())
                                 .unwrap_or_default();
                             self.execute_deferred(actions, Some(vfs), Some(thread));
+                            self.maybe_wake_tx();
                             return Err(e);
                         }
                     };
@@ -2843,6 +2897,9 @@ fn ensure_dir(
     fs_ctx: Handle<FsContext>,
     path: &[u8],
 ) -> Result<(), Errno> {
+    if vfs.stat(thread, fs_ctx, path).is_ok() {
+        return Ok(());
+    }
     match vfs.mkdir(thread, fs_ctx, path, 0o555) {
         Ok(()) | Err(Errno::EEXIST) => Ok(()),
         Err(e) => Err(e),

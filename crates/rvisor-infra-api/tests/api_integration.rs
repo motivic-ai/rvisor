@@ -6,7 +6,7 @@
 //! - Remote `LogServer` create, resume, idempotent retry, and `wait_ready` (JSON & plain text)
 //! - Direct `WorkerMessage::TerminateRequest` TCP routing to mock workers verifying wire fields
 //! - `GET /v1/sandboxes/<id>` exit status (`exit_code`, `exit_count=1`), `GET /v1/sandboxes`, `GET /v1/workers`
-//! - Reserved M2/M3 routes (`/exec`, `/snapshot`, `/fork`) returning `501`
+//! - Reserved M2/M3 routes (`/exec`, `/fork`) returning `501`
 //! - Bearer authentication (`--api-key` and `RVISOR_API_KEY`) and explicit `--log` 503 behavior
 //! - HTTP/1.1 keep-alive, pipelining, chunked bodies, size limits (`413`/`431`), and prompt shutdown
 
@@ -315,7 +315,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert_eq!(r1.header("content-type"), Some("application/json"));
     assert_eq!(
         r1.body.trim(),
-        r#"{"job_id":"0:1","preemption_outcome":"stop","state":"pending","tier":"spot"}"#
+        r#"{"job_id":"0:1","preemption_outcome":"stop","runtime":"rvisor","state":"pending","tier":"spot"}"#
     );
 
     // Idempotent retry returns 200 with exact same JSON body
@@ -816,7 +816,7 @@ fn reserved_m2_m3_routes_return_501() {
     .expect("start api");
     let addr = api.local_addr();
 
-    for action in ["exec", "snapshot", "fork"] {
+    for action in ["exec", "fork"] {
         let path = format!("/v1/sandboxes/0:1/{action}");
         let resp_json = http_send(
             addr,

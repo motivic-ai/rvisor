@@ -111,6 +111,7 @@ impl NullWorkerConfig {
                 47
             },
             warden_build_digest: [0x57; 32],
+            gpu_classes: Vec::new(),
         }
     }
 }
@@ -395,7 +396,11 @@ impl NullWorkerState {
             | WorkerMessage::LeaseRenewRequest(_)
             | WorkerMessage::LeaseRenewResponse(_)
             | WorkerMessage::SnapshotRequest(_)
-            | WorkerMessage::SnapshotResponse(_) => {}
+            | WorkerMessage::SnapshotResponse(_)
+            | WorkerMessage::ConsoleAttachRequest(_)
+            | WorkerMessage::ConsoleAttachResponse(_)
+            | WorkerMessage::ConsoleReadRequest(_)
+            | WorkerMessage::ConsoleReadResponse(_) => {}
         }
     }
 

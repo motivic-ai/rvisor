@@ -13,24 +13,31 @@
 //! cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1
 //! ```
 
+#[path = "support/nats.rs"]
+mod nats;
+
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::MemoryStore;
 use rvisor_infra_data::proto::{
     BinReader, BinWriter, FrameHeader, decode_error_payload, read_raw_frame, write_frame,
 };
 use rvisor_infra_data::{
-    Consistency, CreateOrOpenReq, DataClient, FLAG_DURABLE, LockMode, OBJ_FLAG_SINGLE_READER,
-    ObjectKind, Opcode, StatusCode,
+    BoundAddress, CommitStats, Consistency, CreateOrOpenReq, DataClient, DataServer, DataService,
+    DataServiceConfig, DurabilityMode, FLAG_DURABLE, ListenEndpoint, LocalWalDataLog, LockMode,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, StatusCode, SystemClock, WalCommitter,
 };
+
+use nats::{NatsClient, NatsFrame};
 
 const IO_BUF_CAP: usize = 256 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -145,6 +152,8 @@ enum RvisorMode {
     Memory,
     Buffered,
     Fdatasync,
+    /// `fdatasync` with the group committer named in `RVISOR_DATA_WAL_COMMIT`.
+    FdatasyncWith(WalCommitter),
 }
 
 impl RvisorMode {
@@ -152,7 +161,7 @@ impl RvisorMode {
         match self {
             Self::Memory => "memory",
             Self::Buffered => "buffered",
-            Self::Fdatasync => "fdatasync",
+            Self::Fdatasync | Self::FdatasyncWith(_) => "fdatasync",
         }
     }
 }
@@ -185,6 +194,10 @@ impl RvisorServerGuard {
             fs::create_dir_all(&state_dir).expect("create rvisor state dir");
             cmd.args(["--state-dir", state_dir.to_str().expect("utf8 state dir")]);
         }
+        match mode {
+            RvisorMode::FdatasyncWith(c) => cmd.env("RVISOR_DATA_WAL_COMMIT", c.name()),
+            _ => cmd.env_remove("RVISOR_DATA_WAL_COMMIT"),
+        };
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
         let mut child = ChildGuard::new(cmd.spawn().expect("spawn rvisor"));
@@ -888,375 +901,6 @@ impl RvdtPipeClient {
             return Err(format!("rvdt server error: {err}"));
         }
         Ok(())
-    }
-}
-
-// ============================================================================
-// Pure-std NATS Core + JetStream Client (for nats-server 2.10)
-// ============================================================================
-
-enum NatsFrame {
-    Pong,
-    Msg {
-        reply_to: Option<String>,
-        payload_len: usize,
-    },
-    HMsg {
-        header_len: usize,
-        total_len: usize,
-    },
-}
-
-struct NatsClient {
-    reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
-    line_buf: String,
-    payload_buf: Vec<u8>,
-    next_sid: u64,
-}
-
-impl NatsClient {
-    fn connect(addr: SocketAddr) -> Result<Self, String> {
-        let stream = TcpStream::connect(addr).map_err(|e| format!("nats connect {addr}: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        let write_stream = stream
-            .try_clone()
-            .map_err(|e| format!("nats clone stream: {e}"))?;
-        let mut client = Self {
-            reader: BufReader::with_capacity(IO_BUF_CAP, stream),
-            writer: BufWriter::with_capacity(IO_BUF_CAP, write_stream),
-            line_buf: String::with_capacity(256),
-            payload_buf: Vec::with_capacity(8192),
-            next_sid: 1,
-        };
-
-        // Read initial INFO line.
-        client.read_line_trimmed()?;
-        if !client.line_buf.starts_with("INFO ") {
-            return Err(format!(
-                "nats expected INFO greeting, got {:?}",
-                client.line_buf
-            ));
-        }
-
-        client
-            .writer
-            .write_all(
-                b"CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"no_responders\":true}\r\nPING\r\n",
-            )
-            .map_err(|e| format!("nats connect write: {e}"))?;
-        client.flush()?;
-
-        match client.read_frame()? {
-            NatsFrame::Pong => Ok(client),
-            _ => Err("nats expected PONG after CONNECT".into()),
-        }
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
-        self.writer.flush().map_err(|e| format!("nats flush: {e}"))
-    }
-
-    fn read_line_trimmed(&mut self) -> Result<(), String> {
-        self.line_buf.clear();
-        let n = self
-            .reader
-            .read_line(&mut self.line_buf)
-            .map_err(|e| format!("nats read line: {e}"))?;
-        if n == 0 {
-            return Err("nats unexpected EOF".into());
-        }
-        while self.line_buf.ends_with('\n') || self.line_buf.ends_with('\r') {
-            self.line_buf.pop();
-        }
-        Ok(())
-    }
-
-    fn read_frame(&mut self) -> Result<NatsFrame, String> {
-        loop {
-            self.read_line_trimmed()?;
-            if self.line_buf == "PING" {
-                self.writer
-                    .write_all(b"PONG\r\n")
-                    .map_err(|e| format!("nats write PONG: {e}"))?;
-                self.flush()?;
-                continue;
-            }
-            if self.line_buf == "PONG" {
-                return Ok(NatsFrame::Pong);
-            }
-            if self.line_buf == "+OK" || self.line_buf.starts_with("INFO ") {
-                continue;
-            }
-            if self.line_buf.starts_with("-ERR") {
-                return Err(format!("nats server error: {}", self.line_buf));
-            }
-            if self.line_buf.starts_with("MSG ") {
-                // MSG <subject> <sid> [reply-to] <#bytes>
-                let mut parts = self.line_buf.split_ascii_whitespace();
-                let _cmd = parts.next();
-                let _subj = parts.next();
-                let _sid = parts.next();
-                let fourth = parts.next().ok_or("nats malformed MSG (missing len)")?;
-                let (reply_to, len_str) = match parts.next() {
-                    Some(fifth) => (Some(fourth.to_owned()), fifth),
-                    None => (None, fourth),
-                };
-                let payload_len: usize = len_str
-                    .parse()
-                    .map_err(|e| format!("nats MSG len parse `{len_str}`: {e}"))?;
-                self.payload_buf.resize(payload_len + 2, 0);
-                self.reader
-                    .read_exact(&mut self.payload_buf[..payload_len + 2])
-                    .map_err(|e| format!("nats read MSG payload: {e}"))?;
-                return Ok(NatsFrame::Msg {
-                    reply_to,
-                    payload_len,
-                });
-            }
-            if self.line_buf.starts_with("HMSG ") {
-                // HMSG <subject> <sid> [reply-to] <#header-bytes> <#total-bytes>
-                let parts: Vec<&str> = self.line_buf.split_ascii_whitespace().collect();
-                if parts.len() != 5 && parts.len() != 6 {
-                    return Err(format!("nats malformed HMSG: {}", self.line_buf));
-                }
-                let header_len: usize = parts[parts.len() - 2]
-                    .parse()
-                    .map_err(|e| format!("nats HMSG hdr len: {e}"))?;
-                let total_len: usize = parts[parts.len() - 1]
-                    .parse()
-                    .map_err(|e| format!("nats HMSG total len: {e}"))?;
-                self.payload_buf.resize(total_len + 2, 0);
-                self.reader
-                    .read_exact(&mut self.payload_buf[..total_len + 2])
-                    .map_err(|e| format!("nats read HMSG payload: {e}"))?;
-                return Ok(NatsFrame::HMsg {
-                    header_len,
-                    total_len,
-                });
-            }
-            return Err(format!("nats unexpected frame line: {:?}", self.line_buf));
-        }
-    }
-
-    fn payload(&self, len: usize) -> &[u8] {
-        &self.payload_buf[..len]
-    }
-
-    fn ping_pong(&mut self) -> Result<(), String> {
-        self.writer
-            .write_all(b"PING\r\n")
-            .map_err(|e| format!("nats write PING: {e}"))?;
-        self.flush()?;
-        match self.read_frame()? {
-            NatsFrame::Pong => Ok(()),
-            _ => Err("nats expected PONG".into()),
-        }
-    }
-
-    fn sub(&mut self, subject: &str) -> Result<u64, String> {
-        let sid = self.next_sid;
-        self.next_sid += 1;
-        write!(self.writer, "SUB {subject} {sid}\r\n")
-            .map_err(|e| format!("nats write SUB: {e}"))?;
-        Ok(sid)
-    }
-
-    fn unsub(&mut self, sid: u64) -> Result<(), String> {
-        write!(self.writer, "UNSUB {sid}\r\n").map_err(|e| format!("nats write UNSUB: {e}"))
-    }
-
-    #[inline]
-    fn write_pub_raw(
-        &mut self,
-        subject: &str,
-        reply_to: Option<&str>,
-        payload: &[u8],
-    ) -> Result<(), String> {
-        match reply_to {
-            Some(r) => write!(self.writer, "PUB {subject} {r} {}\r\n", payload.len()),
-            None => write!(self.writer, "PUB {subject} {}\r\n", payload.len()),
-        }
-        .map_err(|e| format!("nats write PUB hdr: {e}"))?;
-        self.writer
-            .write_all(payload)
-            .map_err(|e| format!("nats write PUB body: {e}"))?;
-        self.writer
-            .write_all(b"\r\n")
-            .map_err(|e| format!("nats write PUB crlf: {e}"))
-    }
-
-    fn js_request(&mut self, subject: &str, body: &[u8]) -> Result<String, String> {
-        let inbox = format!("_INBOX.ctl.{}", self.next_sid);
-        let sid = self.sub(&inbox)?;
-        self.write_pub_raw(subject, Some(&inbox), body)?;
-        self.flush()?;
-        let resp = match self.read_frame()? {
-            NatsFrame::Msg { payload_len, .. } => {
-                String::from_utf8_lossy(self.payload(payload_len)).into_owned()
-            }
-            NatsFrame::HMsg {
-                header_len,
-                total_len,
-            } => {
-                let hdr = String::from_utf8_lossy(&self.payload_buf[..header_len]);
-                return Err(format!(
-                    "nats JS request `{subject}` got HMSG (total={total_len}): {hdr}"
-                ));
-            }
-            NatsFrame::Pong => {
-                return Err(format!("nats JS request `{subject}` got unexpected PONG"));
-            }
-        };
-        self.unsub(sid)?;
-        self.flush()?;
-        if resp.contains("\"error\"") {
-            return Err(format!("nats JS API error on `{subject}`: {resp}"));
-        }
-        Ok(resp)
-    }
-
-    fn js_info_ready(&mut self) -> Result<(), String> {
-        let _ = self.js_request("$JS.API.INFO", b"")?;
-        Ok(())
-    }
-
-    fn js_create_stream(
-        &mut self,
-        name: &str,
-        subject: &str,
-        storage: &str,
-        retention: &str,
-        max_msgs: usize,
-    ) -> Result<(), String> {
-        let body = format!(
-            "{{\"name\":\"{name}\",\"subjects\":[\"{subject}\"],\"storage\":\"{storage}\",\"retention\":\"{retention}\",\"max_msgs\":{max_msgs}}}"
-        );
-        let subj = format!("$JS.API.STREAM.CREATE.{name}");
-        let _ = self.js_request(&subj, body.as_bytes())?;
-        Ok(())
-    }
-
-    fn js_delete_stream(&mut self, name: &str) -> Result<(), String> {
-        let subj = format!("$JS.API.STREAM.DELETE.{name}");
-        let _ = self.js_request(&subj, b"")?;
-        Ok(())
-    }
-
-    fn js_create_pull_consumer(
-        &mut self,
-        stream: &str,
-        durable: &str,
-        ack_policy: &str,
-        max_ack_pending: usize,
-    ) -> Result<(), String> {
-        let body = format!(
-            "{{\"stream_name\":\"{stream}\",\"durable_name\":\"{durable}\",\"config\":{{\"durable_name\":\"{durable}\",\"ack_policy\":\"{ack_policy}\",\"deliver_policy\":\"all\",\"ack_wait\":30000000000,\"max_ack_pending\":{max_ack_pending}}}}}"
-        );
-        let subj = format!("$JS.API.CONSUMER.CREATE.{stream}.{durable}");
-        let _ = self.js_request(&subj, body.as_bytes())?;
-        Ok(())
-    }
-
-    fn js_publish_batch(
-        &mut self,
-        subject: &str,
-        ack_inbox: &str,
-        payload: &[u8],
-        batch: usize,
-    ) -> Result<(), String> {
-        for _ in 0..batch {
-            self.write_pub_raw(subject, Some(ack_inbox), payload)?;
-        }
-        self.flush()?;
-        for _ in 0..batch {
-            match self.read_frame()? {
-                NatsFrame::Msg { payload_len, .. } => {
-                    let body = self.payload(payload_len);
-                    if body.windows(7).any(|w| w == b"\"error\"") {
-                        return Err(format!(
-                            "nats JS publish ack error: {}",
-                            String::from_utf8_lossy(body)
-                        ));
-                    }
-                }
-                NatsFrame::HMsg { header_len, .. } => {
-                    let hdr = String::from_utf8_lossy(&self.payload_buf[..header_len]);
-                    return Err(format!("nats JS publish unexpected HMSG: {hdr}"));
-                }
-                NatsFrame::Pong => return Err("nats JS publish unexpected PONG".into()),
-            }
-        }
-        Ok(())
-    }
-
-    fn js_pull_batch(
-        &mut self,
-        next_subject: &str,
-        fetch_inbox: &str,
-        req_json: &[u8],
-        batch: usize,
-        expected_payload_len: usize,
-        ack_replies: Option<&mut Vec<String>>,
-    ) -> Result<(), String> {
-        self.write_pub_raw(next_subject, Some(fetch_inbox), req_json)?;
-        self.flush()?;
-
-        if let Some(replies) = ack_replies {
-            replies.clear();
-            for _ in 0..batch {
-                match self.read_frame()? {
-                    NatsFrame::Msg {
-                        reply_to,
-                        payload_len,
-                    } => {
-                        if payload_len != expected_payload_len {
-                            return Err(format!(
-                                "nats JS pull payload len mismatch: expected {expected_payload_len}, got {payload_len}"
-                            ));
-                        }
-                        let r = reply_to.ok_or("nats JS pull missing ack reply subject")?;
-                        replies.push(r);
-                    }
-                    NatsFrame::HMsg { header_len, .. } => {
-                        let hdr = String::from_utf8_lossy(&self.payload_buf[..header_len]);
-                        return Err(format!("nats JS pull got HMSG: {hdr}"));
-                    }
-                    NatsFrame::Pong => return Err("nats JS pull got unexpected PONG".into()),
-                }
-            }
-            for r in replies.iter() {
-                self.write_pub_raw(r, None, b"+ACK")?;
-            }
-            self.writer
-                .write_all(b"PING\r\n")
-                .map_err(|e| format!("nats write ack PING: {e}"))?;
-            self.flush()?;
-            match self.read_frame()? {
-                NatsFrame::Pong => Ok(()),
-                _ => Err("nats expected PONG after batch +ACK".into()),
-            }
-        } else {
-            for _ in 0..batch {
-                match self.read_frame()? {
-                    NatsFrame::Msg { payload_len, .. } => {
-                        if payload_len != expected_payload_len {
-                            return Err(format!(
-                                "nats JS pull payload len mismatch: expected {expected_payload_len}, got {payload_len}"
-                            ));
-                        }
-                    }
-                    NatsFrame::HMsg { header_len, .. } => {
-                        let hdr = String::from_utf8_lossy(&self.payload_buf[..header_len]);
-                        return Err(format!("nats JS pull got HMSG: {hdr}"));
-                    }
-                    NatsFrame::Pong => return Err("nats JS pull got unexpected PONG".into()),
-                }
-            }
-            Ok(())
-        }
     }
 }
 
@@ -3276,10 +2920,217 @@ fn bench_4_ring_and_queue_vs_nats() {
     }
 }
 
+/// Server order for row/trial `k`: rotate by `k % n`, reversing direction on alternate blocks of
+/// `n`. Any `n` consecutive `k` put each server first once; for `n = 3`, 6 consecutive `k` run all
+/// 6 orders, so each server also directly precedes each other one equally often.
+fn nth_order(n: usize, k: usize) -> Vec<usize> {
+    let step = if (k / n).is_multiple_of(2) { 1 } else { n - 1 };
+    (0..n).map(|i| (k + step * i) % n).collect()
+}
+
+#[test]
+fn bench_order_balances_first_place_over_3_trials_and_every_order_over_6() {
+    for start in 0..12 {
+        let mut firsts: Vec<usize> = (start..start + 3).map(|k| nth_order(3, k)[0]).collect();
+        firsts.sort_unstable();
+        assert_eq!(firsts, [0, 1, 2], "trials {start}..{}", start + 3);
+        let mut orders: Vec<Vec<usize>> = (start..start + 6).map(|k| nth_order(3, k)).collect();
+        orders.sort();
+        orders.dedup();
+        assert_eq!(orders.len(), 6, "trials {start}..{}", start + 6);
+    }
+}
+
 // ============================================================================
 // Benchmark 5: durable write rows only, rvisor WAL against Valkey appendfsync=always
 // ============================================================================
 
+const BENCH_5_ROWS: usize = 5;
+const BENCH_5_CONNS: [usize; 3] = [1, 4, 16];
+
+/// `(ops per client for P=1 rows, waves for P=16, 64-key batches, lock cycles)`.
+fn bench_5_sizes(conns: usize) -> (usize, usize, usize, usize) {
+    match conns {
+        1 => (2_000, 300, 300, 500),
+        4 => (1_000, 200, 250, 300),
+        _ => (600, 150, 200, 150),
+    }
+}
+
+/// `RVISOR_BENCH_TRIAL`, or the clock when unset.
+fn bench_5_trial() -> u64 {
+    env::var("RVISOR_BENCH_TRIAL")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        })
+}
+
+/// Server order for trial `k`, row `row`: `(k + row + s*i) mod n` for `i` in `0..n`, where the
+/// stride `s` is the `k`-th (cyclically) of the strides in `1..n` coprime to `n`, so every order
+/// is a full cycle. For a prime `n` the strides are `1..n` and `s = 1 + k mod (n - 1)`: in any row,
+/// trials `0..n-1` put a different server first and no server directly before another twice. For
+/// other `n` only the coprime strides are used, so fewer trials vary the adjacencies.
+fn bench_5_order(n: usize, trial: u64, row: u64) -> Vec<usize> {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let strides: Vec<usize> = (1..n).filter(|&s| gcd(s, n) == 1).collect();
+    if strides.is_empty() {
+        return (0..n).collect();
+    }
+    let k = (trial % n as u64) as usize;
+    let shift = (row % n as u64) as usize;
+    let s = strides[(trial % strides.len() as u64) as usize];
+    (0..n).map(|i| (k + shift + s * i) % n).collect()
+}
+
+#[test]
+fn bench_5_order_for_7_servers_varies_first_place_and_adjacency_over_6_trials() {
+    for row in 0..20 {
+        let orders: Vec<Vec<usize>> = (0..6).map(|k| bench_5_order(7, k, row)).collect();
+        for o in &orders {
+            let mut sorted = o.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..7).collect::<Vec<_>>(), "row {row}: {o:?}");
+        }
+        let mut firsts: Vec<usize> = orders.iter().map(|o| o[0]).collect();
+        firsts.sort_unstable();
+        firsts.dedup();
+        assert_eq!(firsts.len(), 6, "row {row}: a server ran first twice");
+        let mut pairs: Vec<(usize, usize)> = orders
+            .iter()
+            .flat_map(|o| o.windows(2).map(|w| (w[0], w[1])))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        assert_eq!(pairs.len(), 6 * 6, "row {row}: an adjacency repeated");
+    }
+}
+
+#[test]
+fn bench_5_order_uses_only_full_cycles_when_strides_share_a_factor() {
+    for n in [1, 2, 4, 5, 6, 8, 9] {
+        for k in 0..12 {
+            let mut o = bench_5_order(n, k, k / 3);
+            o.sort_unstable();
+            assert_eq!(o, (0..n).collect::<Vec<_>>(), "n {n} trial {k}");
+        }
+    }
+}
+
+fn create_bench_5_objects(addr: SocketAddr) -> (u64, u64) {
+    let mut c = connect_rvisor(addr);
+    let cnt = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "bench", "c5"))
+        .expect("create counter")
+        .object_id;
+    let dict = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "bench", "d5"))
+        .expect("create dict")
+        .object_id;
+    (cnt, dict)
+}
+
+/// Run `row` of bench 5 against an rvisor server; returns `(row name, unit, result, latency
+/// label)`.
+fn bench_5_rvisor_row(
+    row: usize,
+    conns: usize,
+    addr: SocketAddr,
+    (cnt, dict): (u64, u64),
+    lock_tag: &str,
+) -> (String, &'static str, BenchResult, &'static str) {
+    let (p1, p16, batches, cycles) = bench_5_sizes(conns);
+    match row {
+        0 => (
+            format!("CounterAdd {conns}c P=1 "),
+            "ops/s",
+            bench_rvisor_counter(addr, cnt, conns, 1, true, p1, p1 / 10),
+            "op",
+        ),
+        1 => (
+            format!("CounterAdd {conns}c P=16"),
+            "ops/s",
+            bench_rvisor_counter(addr, cnt, conns, 16, true, p16, p16 / 10),
+            "wave",
+        ),
+        2 => (
+            format!("DictPut    {conns}c P=1 "),
+            "ops/s",
+            bench_rvisor_dict_single(addr, dict, conns, 1, 64, true, false, p1, p1 / 10),
+            "op",
+        ),
+        3 => (
+            format!("DictPut    {conns}c B=64"),
+            "keys/s",
+            bench_rvisor_dict_batch(
+                addr,
+                dict,
+                conns,
+                64,
+                64,
+                true,
+                false,
+                batches,
+                batches / 10,
+            ),
+            "batch",
+        ),
+        _ => (
+            format!("Lock       {conns}c     "),
+            "cyc/s",
+            bench_rvisor_lock_cycles(addr, lock_tag, conns, cycles, cycles / 10),
+            "cycle",
+        ),
+    }
+}
+
+fn bench_5_valkey_row(
+    row: usize,
+    conns: usize,
+    addr: SocketAddr,
+) -> (String, &'static str, BenchResult, &'static str) {
+    let (p1, p16, batches, cycles) = bench_5_sizes(conns);
+    match row {
+        0 => (
+            format!("INCRBY     {conns}c P=1 "),
+            "ops/s",
+            bench_valkey_incrby(addr, b"c5", conns, 1, p1, p1 / 10),
+            "op",
+        ),
+        1 => (
+            format!("INCRBY     {conns}c P=16"),
+            "ops/s",
+            bench_valkey_incrby(addr, b"c5", conns, 16, p16, p16 / 10),
+            "wave",
+        ),
+        2 => (
+            format!("SET        {conns}c P=1 "),
+            "ops/s",
+            bench_valkey_single(addr, conns, 1, 64, false, p1, p1 / 10),
+            "op",
+        ),
+        3 => (
+            format!("MSET       {conns}c B=64"),
+            "keys/s",
+            bench_valkey_mset_mget(addr, conns, 64, 64, false, batches, batches / 10),
+            "batch",
+        ),
+        _ => (
+            format!("Lock       {conns}c     "),
+            "cyc/s",
+            bench_valkey_lock_cycles(addr, &format!("c5-{conns}c"), conns, cycles, cycles / 10),
+            "cycle",
+        ),
+    }
+}
+
+/// Every durable write row, with each WAL group committer (`RVISOR_DATA_WAL_COMMIT`) in its
+/// own server process, against Valkey `appendfsync=always`.
 #[test]
 #[ignore = "benchmark: requires valkey-server"]
 fn bench_5_durable_writes() {
@@ -3289,145 +3140,151 @@ fn bench_5_durable_writes() {
         );
         return;
     };
-    let rvisor = [
-        (
-            "rvisor WAL buffered ",
-            RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
-        ),
-        (
-            "rvisor WAL fdatasync",
-            RvisorServerGuard::spawn("c5-fsync", RvisorMode::Fdatasync),
-        ),
-    ];
+    let mut rvisor = vec![(
+        "rvisor WAL buffered".to_string(),
+        RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
+    )];
+    for c in WalCommitter::ALL {
+        rvisor.push((
+            format!("rvisor fsync {}", c.name()),
+            RvisorServerGuard::spawn(&format!("c5-{}", c.name()), RvisorMode::FdatasyncWith(c)),
+        ));
+    }
     let vk = ValkeyServerGuard::spawn(&valkey_bin, "c5-aof", ValkeyMode::AofAlways);
     let ids: Vec<(u64, u64)> = rvisor
         .iter()
-        .map(|(_, srv)| {
-            let mut c = connect_rvisor(srv.addr());
-            let cnt = c
-                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "bench", "c5"))
-                .expect("create counter")
-                .object_id;
-            let dict = c
-                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "bench", "d5"))
-                .expect("create dict")
-                .object_id;
-            (cnt, dict)
-        })
+        .map(|(_, srv)| create_bench_5_objects(srv.addr()))
         .collect();
     let vk_label = "valkey appendfsync=always";
+    let trial = bench_5_trial();
+    let servers = rvisor.len() + 1;
+    let mut row_index = 0;
 
     println!(
-        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync vs Valkey appendfsync=always ==="
+        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ==="
     );
-    for conns in [1usize, 16] {
-        let (p1, p16, batches, cycles) = if conns == 1 {
-            (2_000, 300, 300, 500)
-        } else {
-            (600, 150, 200, 150)
-        };
+    println!(
+        "(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL={trial})"
+    );
+    for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
-        for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
-            let r = bench_rvisor_counter(srv.addr(), cnt, conns, 1, true, p1, p1 / 10);
-            print_kv_row(
-                &format!("CounterAdd {conns}c P=1   {label}"),
-                "ops/s",
-                r,
-                "op",
-            );
+        for row in 0..BENCH_5_ROWS {
+            let order = bench_5_order(servers, trial, row_index);
+            row_index += 1;
+            for i in order {
+                let (name, unit, res, lat, label) = match rvisor.get(i) {
+                    Some((label, srv)) => {
+                        let tag = format!("c5-{i}-{conns}c");
+                        let (name, unit, res, lat) =
+                            bench_5_rvisor_row(row, conns, srv.addr(), ids[i], &tag);
+                        (name, unit, res, lat, label.as_str())
+                    }
+                    None => {
+                        let (name, unit, res, lat) = bench_5_valkey_row(row, conns, vk.addr());
+                        (name, unit, res, lat, vk_label)
+                    }
+                };
+                print_kv_row(&format!("{name}  {label}"), unit, res, lat);
+            }
         }
-        let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 1, p1, p1 / 10);
-        print_kv_row(
-            &format!("INCRBY     {conns}c P=1   {vk_label}"),
-            "ops/s",
-            v,
-            "op",
-        );
-
-        for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
-            let r = bench_rvisor_counter(srv.addr(), cnt, conns, 16, true, p16, p16 / 10);
-            print_kv_row(
-                &format!("CounterAdd {conns}c P=16  {label}"),
-                "ops/s",
-                r,
-                "wave",
-            );
-        }
-        let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 16, p16, p16 / 10);
-        print_kv_row(
-            &format!("INCRBY     {conns}c P=16  {vk_label}"),
-            "ops/s",
-            v,
-            "wave",
-        );
-
-        for ((label, srv), &(_, dict)) in rvisor.iter().zip(&ids) {
-            let r =
-                bench_rvisor_dict_single(srv.addr(), dict, conns, 1, 64, true, false, p1, p1 / 10);
-            print_kv_row(
-                &format!("DictPut    {conns}c P=1   {label}"),
-                "ops/s",
-                r,
-                "op",
-            );
-        }
-        let v = bench_valkey_single(vk.addr(), conns, 1, 64, false, p1, p1 / 10);
-        print_kv_row(
-            &format!("SET        {conns}c P=1   {vk_label}"),
-            "ops/s",
-            v,
-            "op",
-        );
-
-        for ((label, srv), &(_, dict)) in rvisor.iter().zip(&ids) {
-            let r = bench_rvisor_dict_batch(
-                srv.addr(),
-                dict,
-                conns,
-                64,
-                64,
-                true,
-                false,
-                batches,
-                batches / 10,
-            );
-            print_kv_row(
-                &format!("DictPut    {conns}c B=64  {label}"),
-                "keys/s",
-                r,
-                "batch",
-            );
-        }
-        let v = bench_valkey_mset_mget(vk.addr(), conns, 64, 64, false, batches, batches / 10);
-        print_kv_row(
-            &format!("MSET       {conns}c B=64  {vk_label}"),
-            "keys/s",
-            v,
-            "batch",
-        );
-
-        for (i, (label, srv)) in rvisor.iter().enumerate() {
-            let tag = format!("c5-{i}-{conns}c");
-            let r = bench_rvisor_lock_cycles(srv.addr(), &tag, conns, cycles, cycles / 10);
-            print_kv_row(
-                &format!("Lock       {conns}c       {label}"),
-                "cyc/s",
-                r,
-                "cycle",
-            );
-        }
-        let v = bench_valkey_lock_cycles(
-            vk.addr(),
-            &format!("c5-{conns}c"),
-            conns,
-            cycles,
-            cycles / 10,
-        );
-        print_kv_row(
-            &format!("Lock       {conns}c       {vk_label}"),
-            "cyc/s",
-            v,
-            "cycle",
-        );
     }
+}
+
+/// Group-commit counters per committer and bench 5 row. Each committer runs in an in-process
+/// server (client and server threads share the process, unlike `bench_5_durable_writes`), so
+/// read the throughput columns there and the counters here. Counts include each row's warm-up.
+#[test]
+#[ignore = "benchmark: group-commit counters"]
+fn bench_5_commit_counters() {
+    let extra_sync_us: u64 = env::var("RVISOR_BENCH_SYNC_DELAY_US")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    let servers: Vec<_> = WalCommitter::ALL
+        .into_iter()
+        .map(|c| {
+            let tmp = TempDirGuard::new(&format!("c5-counters-{}", c.name()));
+            let log = Arc::new(
+                LocalWalDataLog::open_with_committer(
+                    tmp.path(),
+                    DurabilityMode::WalFdatasyncGroupCommit,
+                    c,
+                )
+                .expect("open WAL"),
+            );
+            log.set_bench_sync_delay(Duration::from_micros(extra_sync_us));
+            let svc = Arc::new(
+                DataService::open(
+                    DataServiceConfig::default(),
+                    log.clone(),
+                    Arc::new(MemoryStore::new()),
+                    Arc::new(SystemClock::new()),
+                )
+                .expect("open service"),
+            );
+            let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+                .expect("bind server")
+                .spawn();
+            let BoundAddress::Tcp(addr) = handle.bound_addr() else {
+                unreachable!("bound a TCP listener")
+            };
+            let addr = *addr;
+            let ids = create_bench_5_objects(addr);
+            (c, log, handle, addr, ids, tmp)
+        })
+        .collect();
+    let trial = bench_5_trial();
+    let mut row_index = 0;
+    println!(
+        "\n=== [5] Group-commit counters per committer (in-process servers, RVISOR_BENCH_SYNC_DELAY_US={extra_sync_us} after each fdatasync) ==="
+    );
+    println!(
+        "(row r of trial k runs committers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL={trial})"
+    );
+    println!(
+        "(syncs per second of the whole row, warm-up included; per sync: records, writers, write+fdatasync us; coalesce: share of syncs that waited, mean wait; gap: share of syncs that found records queued at the previous completion, mean time to start; wake: mean time from a sync's completion to each waiter it covered running)"
+    );
+    for conns in BENCH_5_CONNS {
+        println!("\n--- [5] {conns} client(s) ---");
+        for row in 0..BENCH_5_ROWS {
+            let order = bench_5_order(servers.len(), trial, row_index);
+            row_index += 1;
+            for i in order {
+                let (c, log, _, addr, ids, _) = &servers[i];
+                let before = log.commit_stats().expect("group commit");
+                let t0 = Instant::now();
+                let tag = format!("c5-{conns}c-{row}");
+                let (name, unit, res, lat) = bench_5_rvisor_row(row, conns, *addr, *ids, &tag);
+                let secs = t0.elapsed().as_secs_f64();
+                let st = log.commit_stats().expect("group commit");
+                print_kv_row(&format!("{name}  {}", c.name()), unit, res, lat);
+                print_commit_counters(&before, &st, secs);
+            }
+        }
+    }
+}
+
+fn print_commit_counters(before: &CommitStats, after: &CommitStats, secs: f64) {
+    let d = |f: fn(&CommitStats) -> u64| f(after) - f(before);
+    let syncs = d(|s| s.syncs).max(1) as f64;
+    let mean_us = |ns: u64, n: u64| {
+        if n == 0 {
+            0.0
+        } else {
+            ns as f64 / n as f64 / 1e3
+        }
+    };
+    let (coalesces, gaps, wakes) = (d(|s| s.coalesces), d(|s| s.gaps), d(|s| s.wakes));
+    println!(
+        "      syncs/s={:>7.0} rec/sync={:>6.2} wr/sync={:>5.2} sync={:>7.1}us coalesce={:>3.0}% {:>6.1}us gap={:>3.0}% {:>6.1}us wake={:>6.1}us",
+        syncs / secs,
+        d(|s| s.records) as f64 / syncs,
+        d(|s| s.writers) as f64 / syncs,
+        d(|s| s.sync_ns) as f64 / syncs / 1e3,
+        coalesces as f64 * 100.0 / syncs,
+        mean_us(d(|s| s.coalesce_ns), coalesces),
+        gaps as f64 * 100.0 / syncs,
+        mean_us(d(|s| s.gap_ns), gaps),
+        mean_us(d(|s| s.wake_ns), wakes),
+    );
 }

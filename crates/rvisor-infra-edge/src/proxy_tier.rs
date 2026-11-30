@@ -34,6 +34,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{JobId, TenantId};
 
 use crate::crypto::{ct_eq, sha256};
+use crate::service_domains::{
+    ServiceDomainError, ServiceUrlSpec, format_service_label, format_service_label_parts,
+};
 use crate::sni_proxy::{
     DEFAULT_HELLO_READ_TIMEOUT, DEFAULT_MAX_CLIENT_HELLO_BYTES, DrainReport, ProxyV2Header,
     read_client_hello_sni,
@@ -152,58 +155,30 @@ pub fn is_valid_dns_label(label: &str) -> bool {
 }
 
 /// Deterministically derive a single wildcard-safe DNS label (`<= 63` bytes) from
-/// `(member, app, tenant)`:
-/// - Canonical format: `<member>--<app>--<tenant>` (or `<app>--<tenant>` when `member` is `None`).
-/// - If the canonical label exceeds 63 bytes, truncates the prefix cleanly and appends
-///   `--<12-hex-sha256>` so the result is always `1..=63` bytes, starts/ends with `[a-z0-9]`,
-///   and avoids collisions deterministically.
+/// `(member, app, tenant)` using the canonical [`crate::service_domains::format_service_label`]
+/// format (Issue #210):
+/// - Canonical format: `<tenant>--<app>--<member>` (or `<tenant>--<app>` when `member` is `None`).
+/// - If the canonical label exceeds 63 bytes, truncates the prefix to at most 56 bytes
+///   (trimming trailing `-`) and appends `-<6-hex-sha256>` so the result is always `1..=63`
+///   bytes, starts/ends with `[a-z0-9]`, and avoids collisions deterministically.
 pub fn derive_service_label(
     member: Option<&str>,
     app: &str,
     tenant: &str,
 ) -> Result<String, DomainError> {
-    let clean_part = |part: &str| -> Result<String, DomainError> {
-        let lower = part.trim().to_ascii_lowercase();
-        if lower.is_empty()
-            || !lower
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            || lower.starts_with('-')
-            || lower.ends_with('-')
-        {
-            return Err(DomainError::InvalidDnsLabel(part.to_owned()));
-        }
-        Ok(lower)
-    };
-
-    let app_c = clean_part(app)?;
-    let tenant_c = clean_part(tenant)?;
-    let raw = match member {
+    let result = match member {
         Some(m) => {
-            let m_c = clean_part(m)?;
-            format!("{m_c}--{app_c}--{tenant_c}")
+            let spec = ServiceUrlSpec::new(tenant, None, app, m);
+            format_service_label(&spec)
         }
-        None => format!("{app_c}--{tenant_c}"),
+        None => format_service_label_parts(tenant, None, app, None),
     };
-
-    if raw.len() <= MAX_DNS_LABEL_LEN {
-        debug_assert!(is_valid_dns_label(&raw));
-        return Ok(raw);
-    }
-
-    // Deterministic SHA-256 truncation: `<prefix<=49>--<12-hex>` => max 63 bytes.
-    let digest = sha256(raw.as_bytes());
-    let hash12 = hex_lower(&digest[..6]);
-    let suffix_len = 2 + hash12.len(); // "--" + 12 hex = 14
-    let max_prefix = MAX_DNS_LABEL_LEN - suffix_len; // 49
-    let prefix = raw[..max_prefix].trim_end_matches('-');
-    let label = if prefix.is_empty() {
-        format!("s--{hash12}")
-    } else {
-        format!("{prefix}--{hash12}")
-    };
-    debug_assert!(is_valid_dns_label(&label));
-    Ok(label)
+    result.map_err(|err| match err {
+        ServiceDomainError::InvalidComponent { value, .. } => DomainError::InvalidDnsLabel(value),
+        ServiceDomainError::InvalidDomainName(d) | ServiceDomainError::HostnameTooLong(d) => {
+            DomainError::InvalidDomainName(d)
+        }
+    })
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -331,6 +306,8 @@ pub enum IngressResolveError {
     ReservedPlatformDomain,
     CustomDomainUnverified,
     CustomDomainRevoked,
+    /// No answer for now (the lookup failed or timed out, or was refused over budget); retry.
+    Unavailable,
 }
 
 /// Specification used to register a service in [`InMemoryIngressDirectory`].
@@ -358,6 +335,8 @@ pub struct ResolvedService {
     pub exposure: ExposureMode,
     pub matched_hostname: String,
     pub is_custom_domain: bool,
+    /// Per-domain certificate the directory binds to `matched_hostname`, when it names one.
+    pub cert_id: Option<u64>,
     pub pool: Arc<ServicePool>,
 }
 
@@ -365,6 +344,15 @@ pub struct ResolvedService {
 pub trait IngressDirectory: Send + Sync {
     fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError>;
     fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>>;
+
+    /// Answer without blocking on I/O, or `None` when only [`Self::resolve_hostname`] can.
+    /// Directories that never block keep the default.
+    fn resolve_hostname_cached(
+        &self,
+        hostname: &str,
+    ) -> Option<Result<ResolvedService, IngressResolveError>> {
+        Some(self.resolve_hostname(hostname))
+    }
 }
 
 struct RegisteredService {
@@ -623,6 +611,7 @@ impl IngressDirectory for InMemoryIngressDirectory {
                 exposure: svc.spec.exposure,
                 matched_hostname: normalized,
                 is_custom_domain: false,
+                cert_id: None,
                 pool: Arc::clone(&svc.pool),
             });
         }
@@ -641,6 +630,7 @@ impl IngressDirectory for InMemoryIngressDirectory {
                         exposure: ExposureMode::DedicatedUrl,
                         matched_hostname: normalized,
                         is_custom_domain: true,
+                        cert_id: None,
                         pool: Arc::clone(&svc.pool),
                     })
                 }
@@ -3254,13 +3244,19 @@ mod tests {
         );
         assert!(DomainConfig::new("rvisor.dev", "api.rvisor.dev", "console.rvisor.dev").is_err());
 
-        // Short canonical label.
+        // Short canonical label (`tenant--app--member`, unified with `service_domains`).
         let short = cfg
             .wildcard_hostname_for(Some("infer"), "chat", "acme")
             .unwrap();
-        assert_eq!(short, "infer--chat--acme.rvisorapps.dev");
+        assert_eq!(short, "acme--chat--infer.rvisorapps.dev");
+        assert_eq!(
+            derive_service_label(Some("infer"), "chat", "acme").unwrap(),
+            format_service_label(&ServiceUrlSpec::new("acme", None, "chat", "infer")).unwrap(),
+        );
+        let short_no_member = cfg.wildcard_hostname_for(None, "chat", "acme").unwrap();
+        assert_eq!(short_no_member, "acme--chat.rvisorapps.dev");
 
-        // > 63 byte label deterministically truncated + hashed.
+        // > 63 byte label deterministically truncated + hashed, matching `service_domains`.
         let long_a = derive_service_label(
             Some("very-long-inference-middleware-member-name"),
             "production-chat-application",
@@ -3278,6 +3274,26 @@ mod tests {
         assert_ne!(long_a, long_b);
         assert_eq!(
             long_a,
+            format_service_label(&ServiceUrlSpec::new(
+                "enterprise-tenant-organization-alpha",
+                None,
+                "production-chat-application",
+                "very-long-inference-middleware-member-name",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            long_b,
+            format_service_label(&ServiceUrlSpec::new(
+                "enterprise-tenant-organization-beta",
+                None,
+                "production-chat-application",
+                "very-long-inference-middleware-member-name",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            long_a,
             derive_service_label(
                 Some("very-long-inference-middleware-member-name"),
                 "production-chat-application",
@@ -3285,6 +3301,23 @@ mod tests {
             )
             .unwrap()
         );
+
+        // `member: None` > 63 bytes uses the same truncation/hash rules cleanly.
+        let long_no_member_a = derive_service_label(
+            None,
+            "production-chat-application-service-alpha",
+            "enterprise-tenant-organization-alpha",
+        )
+        .unwrap();
+        let long_no_member_b = derive_service_label(
+            None,
+            "production-chat-application-service-beta",
+            "enterprise-tenant-organization-alpha",
+        )
+        .unwrap();
+        assert!(long_no_member_a.len() <= 63 && is_valid_dns_label(&long_no_member_a));
+        assert!(long_no_member_b.len() <= 63 && is_valid_dns_label(&long_no_member_b));
+        assert_ne!(long_no_member_a, long_no_member_b);
 
         // Multi-label under wildcard rejected.
         assert!(matches!(

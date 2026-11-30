@@ -12,6 +12,13 @@ rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 
+[features]
+# `BackingRegistry::register_device_for_test`, for this crate's own tests and benches only.
+test-device = []
+
+[dev-dependencies]
+rvisor-kernel-platform = { workspace = true, features = ["test-device"] }
+
 [lints]
 workspace = true
 
@@ -57,4 +64,8 @@ harness = false
 
 [[bench]]
 name = "cpu_features"
+harness = false
+
+[[bench]]
+name = "fork_cost"
 harness = false

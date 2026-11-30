@@ -7,6 +7,9 @@
 pub mod cloud;
 pub mod drain;
 pub mod error;
+pub mod fleet_cloud;
+pub mod fleet_core;
+pub mod function_discovery;
 pub mod host;
 pub mod json;
 pub mod membership_adapter;
@@ -14,6 +17,7 @@ pub mod policy;
 pub mod pool_scaler;
 pub mod rollout;
 pub mod signals;
+pub mod state_machine;
 
 pub use cloud::{
     AWS_SPOT_DEFAULT_NOTICE_MS, AwsDriver, AwsDriverConfig, AwsTransport, ClockFn, CloudDriver,
@@ -30,6 +34,24 @@ pub use drain::{
     SourceWorkerState, WorkerDrainLifecycle, WorkerDrainTarget,
 };
 pub use error::AutoscalerError;
+pub use fleet_cloud::{
+    BareMetalHostSlot, BareMetalReservationDriver, CapacityType, Clock,
+    CloudDriver as FleetCloudDriver, CloudError, CloudInstance as FleetCloudInstance, CloudQuota,
+    FleetLaunchRequest, FleetLaunchResult, InstanceSpec, InsufficientCapacityError,
+    MachineCatalogEntry, ManualClock, ProviderInstanceState, QuotaLimit, SimulatedCloudDriver,
+    SimulatedSpotInterruption, SystemClock,
+};
+pub use fleet_core::{
+    AutoscalerCore, AutoscalerCoreConfig, AutoscalerFleetError, AutoscalerTickReport, DemandBucket,
+    DrainStarted, FleetDemandSnapshot, LeaseToken, QuotaShortfall, SingletonLeaseState,
+    StartupReconciliationReport, TrackedWorker,
+};
+pub use function_discovery::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, DiscoveredFunction,
+    FUNCTIONS_DISCOVERY_PATH, FunctionDiscoveryClient, FunctionDiscoveryConfig,
+    FunctionDiscoveryError, FunctionSyncReport, QueueBinding, function_pool_id,
+    parse_functions_snapshot,
+};
 pub use host::{AutoscalerHost, CloudEventOutcome, ReconcileOutcome};
 pub use json::{JsonValue, format_rfc3339_unix_ms, json_quote, parse_json, parse_rfc3339_unix_ms};
 pub use membership_adapter::{
@@ -45,8 +67,9 @@ pub use policy::{
     decode_fleet_signals, decode_scale_decision, encode_fleet_signals, encode_scale_decision,
 };
 pub use pool_scaler::{
-    MAX_POOL_WINDOW, PoolAutoscaler, PoolDecision, PoolLoad, PoolReason, PoolScaler,
-    PoolScalerConfig, PoolSignals, PoolSpec,
+    DEFAULT_QUEUE_POLL_TIMEOUT, FunctionPoolTarget, FunctionQueueSource, MAX_POOL_WINDOW,
+    PoolAutoscaler, PoolDecision, PoolLoad, PoolReason, PoolScaler, PoolScalerConfig, PoolSignals,
+    PoolSpec, QueuePollBatch, QueueSignalPoller,
 };
 pub use rollout::{
     EventClassification, RolloutAction, RolloutConfig, RolloutController, RolloutPhase,
@@ -55,4 +78,8 @@ pub use rollout::{
 pub use signals::{
     CapacityPool, ClassSignals, FleetSignals, GpuClassSpec, HardwareProfile, Locality,
     LocalityTier, ShapeClassSpec,
+};
+pub use state_machine::{
+    AttachLifecycleState, DrainReason, JobLifecycleState, NodeBinaryVersion, RegionLifecycleState,
+    TransitionError, WorkerLifecycleState,
 };

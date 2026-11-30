@@ -26,6 +26,16 @@ pub const DEFAULT_LOCK_TTL_MS: u64 = 30_000;
 /// Single fixed resource key used inside each per-object [`LeaseEngine`].
 const LOCK_RESOURCE: &str = "lock";
 
+/// Why an acquire found the lock closed: `Draining` when the server is shutting down,
+/// `Cancelled` when the lock itself went away (deleted, reaped, replaced by a snapshot).
+fn closed_error(shutdown: &AtomicBool) -> DataError {
+    if shutdown.load(Ordering::Relaxed) {
+        DataError::Draining("server is shutting down".into())
+    } else {
+        DataError::Cancelled("lock closed during acquire wait".into())
+    }
+}
+
 /// Sentinel holder identifier used exclusively for non-mutating contention probes.
 const PROBE_HOLDER: &str = "__probe__";
 
@@ -437,6 +447,11 @@ impl LockObject {
         }
     }
 
+    /// Callers parked in [`Self::acquire`] or [`Self::wait_until_retryable`].
+    pub fn waiters(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiters
+    }
+
     /// Suppress background reaper ticks while a WAL-before-mutate commit is in flight.
     pub fn begin_commit_guard(&self) -> LockCommitGuard<'_> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,9 +499,7 @@ impl LockObject {
 
         let result = loop {
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -512,9 +525,7 @@ impl LockObject {
             g = next_g;
             // Check closed, shutdown, and cancel BEFORE attempting try_acquire after wakeup!
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -551,7 +562,7 @@ impl LockObject {
         validate_holder(holder_id)?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed || shutdown.load(Ordering::Relaxed) {
-            return Err(DataError::Draining("lock closed".into()));
+            return Err(closed_error(shutdown));
         }
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -583,9 +594,7 @@ impl LockObject {
 
         let result = loop {
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -618,9 +627,7 @@ impl LockObject {
             g = next_g;
             // Check closed, shutdown, and cancel IMMEDIATELY after wakeup before returning retryable!
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));

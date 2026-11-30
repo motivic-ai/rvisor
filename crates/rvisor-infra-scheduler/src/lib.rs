@@ -23,7 +23,10 @@ pub mod table;
 pub mod wire;
 
 pub use batch::{
-    BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, FleetRoom, MAX_BATCH_DEFER_MS, batch_promote_at,
+    BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT,
+    DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL, DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom,
+    MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
+    effective_batch_room_shards,
 };
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,

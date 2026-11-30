@@ -53,6 +53,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "autocfg"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -106,6 +112,12 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cobs"
@@ -295,6 +307,15 @@ name = "cranelift-srcgen"
 version = "0.138.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1f395483422e6a1961f5e07cc8e200391f3766a5b33b240303c65b301df857c"
+
+[[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
 
 [[package]]
 name = "crc32fast"
@@ -738,6 +759,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -757,6 +787,19 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -887,6 +930,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
+name = "rustc_version"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
+dependencies = [
+ "semver",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -939,6 +991,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -957,6 +1010,7 @@ name = "rvisor-blob"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "ring",
  "rotary-sha256",
  "rustls",
  "rvisor-protocol",
@@ -969,8 +1023,12 @@ name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-kernel-core",
  "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-protocol",
+ "rvisor-warden-snapshot",
 ]
 
 [[package]]
@@ -995,6 +1053,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-infra-ami"
+version = "0.1.0"
+
+[[package]]
 name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
@@ -1003,12 +1065,15 @@ dependencies = [
  "rvisor-infra-membership",
  "rvisor-protocol",
  "rvisor-rpc",
+ "socket2",
 ]
 
 [[package]]
 name = "rvisor-infra-autoscaler"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-scheduler",
@@ -1019,11 +1084,14 @@ dependencies = [
 name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "rvisor-blob",
  "rvisor-infra-log",
+ "rvisor-infra-registry",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1035,6 +1103,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix",
  "ring",
  "rustix",
  "rustls",
@@ -1079,7 +1148,9 @@ name = "rvisor-infra-registry"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-infra-data",
  "rvisor-infra-log",
+ "rvisor-infra-volume",
  "rvisor-protocol",
 ]
 
@@ -1087,11 +1158,16 @@ dependencies = [
 name = "rvisor-infra-scheduler"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-protocol",
  "wasmtime",
 ]
+
+[[package]]
+name = "rvisor-infra-svid"
+version = "0.1.0"
 
 [[package]]
 name = "rvisor-infra-volume"
@@ -1183,6 +1259,7 @@ dependencies = [
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
+ "rvisor-kernel-platform",
 ]
 
 [[package]]
@@ -1230,6 +1307,7 @@ dependencies = [
 name = "rvisor-protocol"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "sha2 0.11.2",
 ]
 
@@ -1257,12 +1335,14 @@ dependencies = [
  "ring",
  "rvisor-protocol",
  "rvisor-rpc",
+ "socket2",
 ]
 
 [[package]]
 name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-blob",
  "rvisor-image",
  "rvisor-kernel-abi",
@@ -1271,16 +1351,22 @@ dependencies = [
  "rvisor-kernel-frames",
  "rvisor-kernel-fs",
  "rvisor-kernel-mm",
+ "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-kernel-sys",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-protocol",
+ "rvisor-ring",
  "rvisor-warden-control",
+ "rvisor-warden-gpu",
+ "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
  "rvisor-worker",
  "rvisor-worker-pager",
+ "rvisor-worker-switch",
+ "sha2 0.11.2",
  "signal-hook",
 ]
 
@@ -1296,6 +1382,18 @@ dependencies = [
 name = "rvisor-warden-data"
 version = "0.1.0"
 dependencies = [
+ "mio",
+ "rvisor-infra-data",
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-platform",
+ "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-lease",
  "rvisor-ring",
 ]
@@ -1322,6 +1420,7 @@ name = "rvisor-warden-gpuio"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rvisor-kernel-core",
  "rvisor-protocol",
  "rvisor-warden-gpu",
 ]
@@ -1358,7 +1457,10 @@ dependencies = [
 name = "rvisor-warden-volume"
 version = "0.1.0"
 dependencies = [
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-protocol",
  "rvisor-ring",
 ]
@@ -1367,8 +1469,14 @@ dependencies = [
 name = "rvisor-worker"
 version = "0.1.0"
 dependencies = [
+ "mio",
+ "ring",
  "rustix",
  "rvisor-blob",
+ "rvisor-infra-api",
+ "rvisor-infra-log",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
@@ -1376,12 +1484,19 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "socket2",
 ]
 
 [[package]]
 name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
+ "mio",
+ "rvisor-kernel-abi",
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-lease",
  "rvisor-ring",
 ]
@@ -1390,6 +1505,7 @@ dependencies = [
 name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-ring",
@@ -1401,7 +1517,9 @@ name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
  "mio",
+ "nix",
  "ring",
+ "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",

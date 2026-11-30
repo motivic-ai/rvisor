@@ -493,6 +493,439 @@ SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.17 us (mean    2.91) | prote
 
 ---
 
+## Native arm64 (Neoverse-V1, SVE at 256 bits): guest CPU state and `cpu_features` (the keys-off `trap_cost` pair was confounded)
+
+The issue 474 run of the three measurements above, on hardware that has SVE and an idle machine. Two rented native arm64 virtual machines of the same type: Neoverse-V1, 4 vCPUs, 15 GiB, 4 KiB pages, Ubuntu 24.04.5, kernel 7.0.0-1018-aws, not in a container, nothing else on them, `sve_default_vector_length` 32 (256 bits), PAC present. `rustc 1.100.0`, `--release`; the bench guest was built there with Ubuntu GCC 13.3.0 `-O2 -static` against Ubuntu 24.04's glibc. The first machine ran the CPU-state test and `trap_cost`; its `cpu_features` step failed (below), and the second machine ran `cpu_features` alone. Run and posted by the orchestrator; the only edits were removing cargo's unused-workspace-dependency warnings, `Compiling` lines and git's detached-HEAD advice.
+
+Commands (from a clean clone):
+
+```sh
+git checkout d25766f7   # arm64-cpu-baseline head, squash-merged as 6b84e3ee
+RVISOR_REQUIRE_SVE=1 cargo test --release -p rvisor-kernel-platform --test arm64_cpu_state -- --nocapture --test-threads=1
+mkdir -p target/pacbench
+git checkout c468eec && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-main
+git checkout b99f4a85 && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-guestview
+git checkout d25766f7 && RVISOR_WARDEN_BIN=$PWD/target/pacbench/rvisor-warden-main:$PWD/target/pacbench/rvisor-warden-guestview \
+  cargo bench -p rvisor-kernel-platform --bench cpu_features
+git checkout f391615a && cargo bench -p rvisor-kernel-platform --bench trap_cost --no-run 2>&1 | grep -o 'target/[^)]*trap_cost-[0-9a-f]*' | tail -1 | xargs -I{} cp {} target/pacbench/trap_cost_keys_on
+git checkout d25766f7 && cargo bench -p rvisor-kernel-platform --bench trap_cost --no-run 2>&1 | grep -o 'target/[^)]*trap_cost-[0-9a-f]*' | tail -1 | xargs -I{} cp {} target/pacbench/trap_cost_keys_off
+for i in 1 2 3 4 5; do for b in keys_on keys_off; do echo "=== RUN $i $b ==="; target/pacbench/trap_cost_$b; done; done
+```
+
+The first `cpu_features` attempt used relative paths in `RVISOR_WARDEN_BIN` and failed (`target/pacbench/rvisor-warden-main missing`): cargo runs a bench from its package directory. The bench now resolves relative entries against the workspace root.
+
+### What it settles
+
+1. **SVE at a 256-bit vector length, both backends** (`arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload`, 3/3 passed with `RVISOR_REQUIRE_SVE=1`). `SeccompTrapPlatform`: across a fault `z0` 32/32 bytes and `p1` 32/32 kept; after an FP reload `z0` 16/32 (FPSIMD only) and `p1` 0/32. `PtracePlatform`: 16/32 and 0/32 after the fault and after the reload. That is what the test expects and what the design note says, now with Z above 128 bits shown as well as P. Policy unchanged: SVE is not offered.
+2. **What the bits buy, and what hiding SVE costs `memcpy`.** Five interleaved runs, median (min-max); the "with"/"without" columns are from the native process. The guest is built with `-O2 -static` (GCC's default `-moutline-atomics`) and the bench runs in cargo's `bench` profile:
+
+| row | with the bit | without | native selects | warden on main (`AT_HWCAP = 0`) | warden with the guest view |
+|---|---|---|---|---|---|
+| `atomic_fetch_add` (one thread) | 5.35 ns/op (5.35-5.36) LSE | 5.79 (5.79-5.81) LL/SC | LSE | LL/SC | LSE |
+| CRC32C, 64 KiB | 0.048 ns/B (0.048-0.049) | 2.710 (2.709-2.711) | `crc32cx` | table | `crc32cx` |
+| SHA-256, 64 KiB | 0.977 ns/B (0.977-0.988) | 7.680 (7.670-7.684) | `sha256h` | C | `sha256h` |
+| glibc `memcpy`, 64 KiB | 0.014 ns/B native in all five runs | | | 0.016 in all five | 0.016 in all five |
+
+   The guest view gives a stock guest CRC32C 56x and SHA-256 7.9x faster here than today's zero; uncontended LSE atomics gain only 8% on this core (2x on the M3 Pro). Under either warden each routine costs what it costs natively. Natively the guest's auxv shows SVE, `CPUID` and PAC (`AT_HWCAP=0xcfffffff`) and `memcpy` prints 0.014 ns/B; under both wardens, which hide them, 0.016 ns/B, in every run. At the bench's three-decimal resolution that is a gap of 1 to 3 ps/B. It bounds what hiding those bits costs glibc's `memcpy` there; whether glibc picked an SVE routine natively was not checked, and part of the gap may be the guest's memory backing rather than the routine. Policy unchanged: the gap is small next to what saving SVE state would take.
+3. **Guest pointer-authentication keys off: not measured by this run.** The two `trap_cost` builds differ by more than the keys. `trap_cost_keys_on` is `f391615a`; `trap_cost_keys_off` is `d25766f7`, the #453 branch after a merge of `main`, so it also carries #322 (concurrent vCPUs and the MM-reply datagram) and everything else merged between the two. The MM rows show it: `SeccompTrapPlatform` (`spin_ns = 50us`) `map` p50 4.76-5.06 us against 7.34-7.60 us, `protect` 0.94-1.05 against 3.07-3.25 us, `unmap` 1.31-1.42 against 3.50-3.62 us. That is 2.1 to 2.6 us more per MM call, which matches the 2.57 us difference in the page-fault round trip (8.47 against 11.04 us median) and is not what turning keys off would explain. The syscall-trap difference (2.33 against 2.46 us) cannot be split between the keys and the other changes either. The request that named these two commits was wrong; a clean A/B, two builds of one `main` commit that differ only in the two `PR_PAC_SET_ENABLED_KEYS` blocks, is asked for separately. Until then the only measurement of the keys is the M3 Pro's above: about one 41.7 ns tick per trap.
+
+### Raw output
+
+Setup (first machine):
+
+```text
+step=rustup exit=0
+step=clone exit=0
+step=toolchain exit=0
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+4096
+CPU(s):                                  4
+Model name:                              Neoverse-V1
+               total        used        free      shared  buff/cache   available
+Mem:              15           0          11           0           3          14
+Linux bench 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+4
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+32
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+```
+
+CPU-state test (first machine):
+
+```text
+
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+d25766f7 Merge origin/main into arm64-cpu-baseline
+    Finished `release` profile [optimized] target(s) in 3.24s
+     Running tests/arm64_cpu_state.rs (target/release/build/rvisor-kernel-platform/4985c711fffd2a73/out/arm64_cpu_state-4985c711fffd2a73)
+
+running 3 tests
+test arm64_guest_pointer_authentication_does_not_depend_on_the_host_process ... ok
+test arm64_host_cpu_features_describe_this_host ... host: CpuFeatures {
+    hwcap: 0xcfffffff,
+    hwcap2: 0x1f201,
+    id_aa64isar0: 0x1011111110212120,
+    id_aa64isar1: 0x11100001211032,
+    id_aa64pfr0: 0x1000100110011,
+    id_aa64pfr1: 0x0,
+    id_aa64mmfr0: 0x111ff000000,
+    id_aa64mmfr1: 0x0,
+    dczid_el0: 0x4,
+    ctr_el0: 0xb444c004,
+}
+ok
+test arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload ... systrap: VL 32 bytes; after a fault z0 32/32 p1 32/32; after an FP reload z0 16/32 p1 0/32
+ptrace: VL 32 bytes; after a fault z0 16/32 p1 0/32; after an FP reload z0 16/32 p1 0/32
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+step=arm64_cpu_state exit=0
+```
+
+The failed `cpu_features` step (first machine):
+
+```text
+HEAD is now at c468eec3 [contract] Compute-primitive job kinds, batch tier and cron firing id in rvisor-protocol (#260)
+    Finished `release` profile [optimized] target(s) in 51.81s
+step=warden-main exit=0
+HEAD is now at b99f4a85 measure only: warden shows the guest view of AT_HWCAP
+    Finished `release` profile [optimized] target(s) in 30.98s
+step=warden-guestview exit=0
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+    Finished `bench` profile [optimized] target(s) in 2.74s
+     Running benches/cpu_features.rs (target/release/build/rvisor-kernel-platform/7d0b626e350d25f1/out/cpu_features-7d0b626e350d25f1)
+
+thread 'main' (4613) panicked at crates/rvisor-kernel-platform/benches/cpu_features.rs:49:9:
+target/pacbench/rvisor-warden-main missing: cargo build --release -p rvisor-warden
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: bench failed, to rerun pass `-p rvisor-kernel-platform --bench cpu_features`
+step=cpu_features exit=101
+```
+
+`trap_cost` (first machine):
+
+```text
+HEAD is now at f391615a [gpu][platform] Device-descriptor mappings: MapSource::Device on PtracePlatform (#364)
+step=trap_cost_keys_on exit=0
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+step=trap_cost_keys_off exit=0
+total 14008
+-rwxrwxr-x 1 ubuntu ubuntu 6411712 Nov 29 21:16 rvisor-warden-guestview
+-rwxrwxr-x 1 ubuntu ubuntu 6410096 Nov 29 21:15 rvisor-warden-main
+-rwxrwxr-x 1 ubuntu ubuntu  840432 Nov 29 21:17 trap_cost_keys_off
+-rwxrwxr-x 1 ubuntu ubuntu  767064 Nov 29 21:17 trap_cost_keys_on
+=== RUN 1 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.57 us | p50=   26.39 us | p95=   27.15 us | p99=   31.28 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.73 us | p50=    9.67 us | p95=   10.02 us | p99=   12.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.35 us | p50=    2.33 us | p95=    2.38 us | p99=    2.67 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   66.83 us | p50=   66.41 us | p95=   72.69 us | p99=   76.87 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.92 us | p50=   23.75 us | p95=   24.62 us | p99=   29.07 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.60 us | p50=    8.52 us | p95=    9.02 us | p99=   12.06 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.36 us (mean   18.49) | protect p50=  17.75 us (mean   17.93) | unmap p50=  18.15 us (mean   18.36)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.35 us (mean   12.44) | protect p50=   7.93 us (mean    7.99) | unmap p50=   8.42 us (mean    8.67)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   5.06 us (mean    5.15) | protect p50=   1.05 us (mean    1.07) | unmap p50=   1.42 us (mean    1.48)
+step=run-1-keys_on exit=0
+=== RUN 1 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   32.96 us | p50=   35.22 us | p95=   36.42 us | p99=   40.64 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.95 us | p50=    9.87 us | p95=   10.23 us | p99=   13.01 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.47 us | p99=    2.77 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   46.83 us | p50=   45.54 us | p95=   51.83 us | p99=   55.19 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.63 us | p50=   25.46 us | p95=   26.40 us | p99=   30.98 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.28 us | p50=   11.18 us | p95=   11.79 us | p99=   15.07 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  17.84 us (mean   18.09) | protect p50=  17.12 us (mean   17.26) | unmap p50=  17.65 us (mean   17.75)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.35 us (mean   14.54) | protect p50=   9.81 us (mean    9.92) | unmap p50=  10.15 us (mean   10.28)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.34 us (mean    7.57) | protect p50=   3.09 us (mean    3.15) | unmap p50=   3.59 us (mean    3.66)
+step=run-1-keys_off exit=0
+=== RUN 2 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.229 us (228.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   27.24 us | p50=   25.89 us | p95=   35.65 us | p99=   36.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.91 us | p50=    9.85 us | p95=   10.06 us | p99=   12.71 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.34 us | p50=    2.31 us | p95=    2.38 us | p99=    2.68 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   38.43 us | p50=   38.18 us | p95=   40.40 us | p99=   43.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.83 us | p50=   23.68 us | p95=   24.50 us | p99=   29.01 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.52 us | p50=    8.36 us | p95=    8.98 us | p99=   12.22 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.43 us (mean   18.64) | protect p50=  17.80 us (mean   17.92) | unmap p50=  18.26 us (mean   18.37)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.34 us (mean   12.56) | protect p50=   8.00 us (mean    8.03) | unmap p50=   8.43 us (mean    8.57)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.94 us (mean    5.07) | protect p50=   0.94 us (mean    0.95) | unmap p50=   1.31 us (mean    1.36)
+step=run-2-keys_on exit=0
+=== RUN 2 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.19 us | p50=   26.00 us | p95=   26.71 us | p99=   30.84 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.95 us | p50=    9.86 us | p95=   10.13 us | p99=   12.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.46 us | p95=    2.51 us | p99=    2.82 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   51.66 us | p50=   52.46 us | p95=   57.05 us | p99=   62.84 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.96 us | p50=   25.73 us | p95=   26.86 us | p99=   31.74 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.14 us | p50=   11.04 us | p95=   11.55 us | p99=   14.91 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.30 us (mean   18.48) | protect p50=  17.60 us (mean   17.80) | unmap p50=  18.12 us (mean   18.31)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.84 us (mean   15.01) | protect p50=  10.09 us (mean   10.23) | unmap p50=  10.57 us (mean   10.65)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.60 us (mean    7.78) | protect p50=   3.25 us (mean    3.35) | unmap p50=   3.62 us (mean    3.68)
+step=run-2-keys_off exit=0
+=== RUN 3 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.231 us (231.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.16 us | p50=   25.96 us | p95=   26.65 us | p99=   30.79 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.86 us | p50=    9.79 us | p95=   10.10 us | p99=   12.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.39 us | p50=    2.33 us | p95=    2.54 us | p99=    2.69 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   48.50 us | p50=   53.58 us | p95=   56.80 us | p99=   63.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.72 us | p50=   23.53 us | p95=   24.37 us | p99=   28.99 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.52 us | p50=    8.47 us | p95=    8.89 us | p99=   11.85 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.48 us (mean   18.77) | protect p50=  17.84 us (mean   17.97) | unmap p50=  18.28 us (mean   18.49)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.52 us (mean   12.81) | protect p50=   8.00 us (mean    8.04) | unmap p50=   8.40 us (mean    8.45)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.76 us (mean    4.99) | protect p50=   1.01 us (mean    1.02) | unmap p50=   1.39 us (mean    1.42)
+step=run-3-keys_on exit=0
+=== RUN 3 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.220 us (220.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   35.59 us | p50=   35.36 us | p95=   36.52 us | p99=   41.27 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.89 us | p50=    9.81 us | p95=   10.15 us | p99=   12.79 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.46 us | p99=    2.77 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   39.62 us | p50=   39.31 us | p95=   41.81 us | p99=   45.31 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.16 us | p50=   25.95 us | p95=   27.00 us | p99=   31.67 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.20 us | p50=   11.04 us | p95=   11.84 us | p99=   15.06 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.29 us (mean   18.50) | protect p50=  17.58 us (mean   17.75) | unmap p50=  18.08 us (mean   18.24)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.39 us (mean   14.57) | protect p50=   9.82 us (mean    9.93) | unmap p50=  10.22 us (mean   10.31)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.51 us (mean    7.67) | protect p50=   3.17 us (mean    3.24) | unmap p50=   3.55 us (mean    3.61)
+step=run-3-keys_off exit=0
+=== RUN 4 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.233 us (233.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   35.87 us | p50=   37.07 us | p95=   38.41 us | p99=   43.61 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.72 us | p50=    9.65 us | p95=    9.99 us | p99=   12.60 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.48 us | p99=    2.78 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   49.84 us | p50=   49.60 us | p95=   53.30 us | p99=   58.59 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.75 us | p50=   23.48 us | p95=   24.44 us | p99=   29.06 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.43 us | p50=    8.36 us | p95=    8.79 us | p99=   11.59 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  17.97 us (mean   18.12) | protect p50=  17.36 us (mean   17.56) | unmap p50=  17.80 us (mean   17.91)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.53 us (mean   12.71) | protect p50=   8.00 us (mean    8.08) | unmap p50=   8.47 us (mean    8.58)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.97 us (mean    5.10) | protect p50=   0.96 us (mean    0.97) | unmap p50=   1.39 us (mean    1.44)
+step=run-4-keys_on exit=0
+=== RUN 4 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.2 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.89 us | p50=   26.25 us | p95=   32.82 us | p99=   35.90 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.98 us | p50=    9.89 us | p95=   10.26 us | p99=   12.97 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.56 us | p50=    2.53 us | p95=    2.58 us | p99=    2.89 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   44.90 us | p50=   45.36 us | p95=   50.29 us | p99=   53.23 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.95 us | p50=   25.75 us | p95=   26.76 us | p99=   31.59 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.15 us | p50=   10.99 us | p95=   11.73 us | p99=   15.11 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.12 us (mean   18.33) | protect p50=  17.45 us (mean   17.63) | unmap p50=  17.89 us (mean   18.13)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.34 us (mean   14.59) | protect p50=   9.71 us (mean    9.80) | unmap p50=  10.09 us (mean   10.23)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.49 us (mean    7.58) | protect p50=   3.07 us (mean    3.10) | unmap p50=   3.50 us (mean    3.64)
+step=run-4-keys_off exit=0
+=== RUN 5 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.234 us (234.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.38 us | p50=   26.16 us | p95=   26.81 us | p99=   30.87 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.74 us | p50=    9.68 us | p95=    9.83 us | p99=   12.55 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.41 us | p50=    2.38 us | p95=    2.46 us | p99=    2.75 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   49.63 us | p50=   54.03 us | p95=   57.91 us | p99=   64.45 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.82 us | p50=   23.67 us | p95=   24.47 us | p99=   28.61 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.60 us | p50=    8.54 us | p95=    8.99 us | p99=   11.72 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.52 us (mean   18.78) | protect p50=  17.82 us (mean   17.97) | unmap p50=  18.30 us (mean   18.46)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.77 us (mean   13.12) | protect p50=   8.28 us (mean    8.31) | unmap p50=   8.70 us (mean    8.74)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.94 us (mean    5.15) | protect p50=   0.97 us (mean    0.98) | unmap p50=   1.39 us (mean    1.43)
+step=run-5-keys_on exit=0
+=== RUN 5 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.227 us (227.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   25.97 us | p50=   25.78 us | p95=   26.43 us | p99=   30.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.92 us | p50=    9.80 us | p95=   10.17 us | p99=   12.84 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.46 us | p95=    2.49 us | p99=    2.81 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   44.49 us | p50=   45.67 us | p95=   51.74 us | p99=   54.77 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   25.74 us | p50=   25.49 us | p95=   26.65 us | p99=   31.56 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   11.11 us | p50=   10.96 us | p95=   11.70 us | p99=   14.90 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.07 us (mean   18.20) | protect p50=  17.39 us (mean   17.57) | unmap p50=  17.93 us (mean   18.08)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  14.49 us (mean   14.69) | protect p50=   9.82 us (mean    9.91) | unmap p50=  10.23 us (mean   10.36)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.52 us (mean    7.61) | protect p50=   3.08 us (mean    3.13) | unmap p50=   3.50 us (mean    3.67)
+step=run-5-keys_off exit=0
+```
+
+`cpu_features` (second machine, absolute paths):
+
+```text
+
+HEAD is now at c468eec3 [contract] Compute-primitive job kinds, batch tier and cron firing id in rvisor-protocol (#260)
+    Finished `release` profile [optimized] target(s) in 54.25s
+step=warden-main exit=0
+HEAD is now at b99f4a85 measure only: warden shows the guest view of AT_HWCAP
+    Finished `release` profile [optimized] target(s) in 32.09s
+step=warden-guestview exit=0
+HEAD is now at d25766f7 Merge origin/main into arm64-cpu-baseline
+    Finished `bench` profile [optimized] target(s) in 2.89s
+     Running benches/cpu_features.rs (target/release/build/rvisor-kernel-platform/7d0b626e350d25f1/out/cpu_features-7d0b626e350d25f1)
+=== run 1: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.711 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.680 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 1: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.35 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.988 ns/B     7.666 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 1: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.716 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.691 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.684 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 2: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.37 ns/op     5.80 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.666 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.674 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.670 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 3: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.38 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.684 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.671 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.988 ns/B     7.682 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 4: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.34 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.680 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.718 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.686 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.81 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.671 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 5: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         5.35 ns/op     5.79 ns/op
+crc32c 64KiB      table        0.049 ns/B     2.718 ns/B   same
+sha256 64KiB      c            0.977 ns/B     7.681 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: /home/ubuntu/rvisor/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.670 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+step=cpu_features exit=0
+```
+
+---
+
 ## Arm64 `SeccompTrapPlatform` SMP: concurrent vCPUs in one space (`systrap_smp`)
 
 Several vCPUs of one `SpaceId` now run concurrently, each on its own stub vCPU thread. This section records the trap cost with 1, 2, 4 and 8 concurrent vCPUs in **one** address space against the same number in **separate** address spaces, and the A/B experiment that picked how the vCPU threads are cloned.
@@ -3131,7 +3564,7 @@ Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md
 4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
 5. **Unpatchable sites may pay a little for hit counting** (rvisor `mov %rsi,%rax; syscall` row: 1,797 ns off, 1,926 ns on; the ranges overlap). Each `SIGSYS` exit takes the space's usertrap mutex and a hash lookup, even after a site is marked unpatchable. Not settled; a per-thread cache of unpatchable sites would remove it if a quieter run confirms the gap.
 
-# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
+# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` and `SeccompTrapPlatform` (`device_map`)
 
 Recorded for the gpu swath's device-mmap piece. It answers two questions for a guest `mmap` of a GPU device file: what a device mapping costs next to an extent mapping of the same size, and whether the device descriptor should be passed to the stub with every map request or installed in the stub once. This replaces the record made at `67a4ebe`: the bench changed after review (the two alternatives now swap order every iteration, and `register_device` is measured on `/dev/zero` because it now refuses anything that is not a character device), so every number below is from new runs.
 
@@ -3284,14 +3717,253 @@ install one held descriptor in one process (replacing the last): p50 12.23 us | 
 
 These numbers are the `PtracePlatform` half of the open decision "how a host device descriptor reaches the stub and is named by `DeviceRange::device_id`".
 
-1. **Decided: a device mapping costs what an extent mapping costs on `PtracePlatform`.** The two take the same stub request, and the same-run difference is inside ±0.2 µs of a 14 to 17 µs operation in 22 of 24 run-and-size pairs, with no consistent sign in the two slow-regime pairs. The operation is one request and reply to the stub; the size of an untouched mapping does not show.
+1. **Decided: the platform's device path adds nothing measurable to an extent map on `PtracePlatform`** (with a `memfd` standing in for the device; a real driver's `mmap` handler is not in it, see 4). The two take the same stub request, and the same-run difference is inside ±0.2 µs of a 14 to 17 µs operation in the 22 fast-regime run-and-size pairs, on both sides of zero. In the two slow-regime pairs (one run) both `map` differences favour extents, by 4.2 % and 1.6 %; two pairs from one run decide nothing. The operation is one request and reply to the stub; the size of an untouched mapping does not show.
 2. **Measured: holding the descriptor in the mapping process is faster than passing it with each map,** in every run and at every size, by 1.2 to 1.7 µs of a 14 to 17 µs round trip (about 10 %) and by 4.2 to 4.5 µs of an 82 to 94 µs one (about 5 %). The spread of the absolute numbers is far wider than that gap; the gap is the same-run difference of two variants alternated in one loop, and its sign never changes.
-3. **Chosen, as an interim choice: the descriptor is passed with each map request anyway.** That is a simplicity call the numbers permit and do not make. Registration is then one `fstat` and a table insert (0.5 to 2.5 µs here) with no stub involved, against one install round trip per live stub (12 to 14 µs, 85 µs in the slow regime) plus a replay into every stub created later (a guest `fork`) and a close in each on unregister; the stub's request loop needs no new operation; and no device descriptor stays open in the process that runs guest code, so once its mappings are gone the driver's `release` runs when the warden closes its descriptor, not when a stub drops a cached copy. It rests on device mappings being made when a GPU context or a unified-memory range is set up, not per fault, which is asserted and not measured.
+3. **Chosen, as an interim choice: the descriptor is passed with each map request anyway.** That is a simplicity call the numbers permit and do not make. Registration is then one `fstat` and a table insert (0.5 to 2.5 µs here) with no stub involved, against one install round trip per live stub (12 to 14 µs, 85 µs in the slow regime) plus a replay into every stub created later (a guest `fork`) and a close in each on unregister; the stub's request loop needs no new operation; and on x86-64 no device descriptor stays open in the process that runs guest code (the arm64 `ptrace` stub shares the warden's descriptor table and holds every registered descriptor either way), so once its mappings are gone the driver's `release` runs when the warden closes its descriptor, not when a stub drops a cached copy. It rests on device mappings being made when a GPU context or a unified-memory range is set up, not per fault, which is asserted and not measured.
 4. **Not decided here:**
    - **Absolute cost.** The host is a Hyper-V guest (WSL2) under load, and the cost of one stub round trip moves by a factor of five between two regimes on it. Neither regime is a bare-metal number, and what share of a map the gap is on bare metal is not known.
    - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
-   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache, and it is the platform leads' to settle.
+   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured here; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache. Measured and settled for now in the next section.
 5. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for one or two microseconds each to matter, or if the platform leads prefer the held descriptor for `systrap`.
+
+## x86-64 `SeccompTrapPlatform` rows (`e1b24359`, branch `platform-x86-device`)
+
+Added when x86-64 systrap gained `MapSource::Device`. The same bench, which now runs the platform table for `SeccompTrapPlatform` too, right after the `PtracePlatform` one, in the same invocation. On systrap an extent's descriptor is installed in the stub's descriptor cache by its first map and every later map of it sends no descriptor (`CMD_MMAP_FD`); a device descriptor is sent with every map (`CMD_MMAP`: `sendmsg`, the stub's `recvmsg`, `mmap`, `close`). So the systrap device-against-extents gap is the measured cost of passing the descriptor on the real stub, which the hand-off model above only modelled.
+
+- **Machine:** as above (AMD Ryzen 9 9950X3D, 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, 4 KiB pages), shared with other agents' builds and tests. 1-minute load average 52.7 to 57.9 at the start and end of each run (`uptime`); earlier the same day it was above 100.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile, default `SeccompTrapConfig` (50 µs spin, patching on; nothing here executes guest code).
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench device_map`, five back-to-back unpinned invocations, all exit 0. Runs 2 to 5 were each preceded by one more invocation of the bench binary whose output was not kept. Not pinned.
+
+`map` p50 µs, every run (run 3 was in the slow regime for systrap and not for `ptrace`):
+
+| Backend | Size | Source | run 1 | 2 | 3 | 4 | 5 | median |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| systrap | 4 KiB | extents | 2.83 | 3.53 | 116.49 | 3.72 | 3.39 | 3.53 |
+| systrap | 4 KiB | device | 7.05 | 10.56 | 126.33 | 10.95 | 9.23 | 10.56 |
+| systrap | 2 MiB | extents | 2.87 | 3.27 | 114.86 | 3.40 | 3.48 | 3.40 |
+| systrap | 2 MiB | device | 6.91 | 9.43 | 123.11 | 9.88 | 9.66 | 9.66 |
+| systrap | 256 MiB | extents | 2.81 | 3.54 | 113.26 | 3.40 | 3.39 | 3.40 |
+| systrap | 256 MiB | device | 7.01 | 10.22 | 119.04 | 9.94 | 9.48 | 9.94 |
+| ptrace | 4 KiB | extents | 95.82 | 73.25 | 14.85 | 15.77 | 14.94 | 15.77 |
+| ptrace | 4 KiB | device | 96.16 | 73.69 | 14.84 | 15.75 | 15.12 | 15.75 |
+
+Same-run `map` p50 difference, device minus extents, at 4 KiB / 2 MiB / 256 MiB:
+
+- **systrap:** 4.22 / 4.04 / 4.20, 7.03 / 6.16 / 6.68, 9.84 / 8.25 / 5.78 (slow regime), 7.23 / 6.48 / 6.54, 5.84 / 6.18 / 6.09 µs. Device slower in all 15 pairs, by 4.0 to 9.8 µs.
+- **ptrace:** 0.34 / −0.04 / 0.33, 0.44 / 0.50 / −0.11, −0.01 / 0.09 / 0.15, −0.02 / −0.06 / 0.11, 0.18 / −0.04 / −0.03 µs: no gap, as recorded above.
+
+systrap `unmap` p50 (both sources take the same `CMD_MUNMAP`): medians 7.20 / 7.32 (4 KiB extents / device), 6.36 / 6.49 (2 MiB), 7.03 / 7.15 (256 MiB) µs; the same-run difference is −1.13 to +0.22 µs (negative only in the slow-regime run 3).
+
+Raw output, run 4 of 5 in full (cargo warnings removed):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      15.77 |      67.47 |        17.47 |        73.95
+4 KiB    | device                         |      15.75 |      73.17 |        17.44 |        70.86
+2 MiB    | extents                        |      15.50 |      51.77 |        17.45 |        51.32
+2 MiB    | device                         |      15.44 |      51.91 |        17.44 |        54.89
+256 MiB  | extents                        |      15.33 |      83.88 |        16.99 |        72.76
+256 MiB  | device                         |      15.44 |      71.26 |        17.03 |        66.09
+
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.72 |     148.74 |         7.36 |       174.61
+4 KiB    | device                         |      10.95 |     190.19 |         7.49 |       152.00
+2 MiB    | extents                        |       3.40 |     132.34 |         7.36 |       138.12
+2 MiB    | device                         |       9.88 |     156.63 |         7.45 |       137.04
+256 MiB  | extents                        |       3.40 |      18.60 |         7.43 |        35.59
+256 MiB  | device                         |       9.94 |      40.20 |         7.59 |        33.07
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 581.4 ns/op | unregister_device (closes the descriptor): 229.7 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      15.52 |      51.11 |        19.66 |        62.35
+4 KiB    | held by the mapping process    |      13.90 |      40.80 |        19.72 |        52.42
+2 MiB    | passed with each map           |      50.37 |     136.20 |        65.23 |       141.88
+2 MiB    | held by the mapping process    |      63.68 |     147.48 |        70.14 |       153.43
+256 MiB  | passed with each map           |      18.06 |     143.59 |        22.90 |       141.49
+256 MiB  | held by the mapping process    |      15.64 |     144.94 |        22.73 |       148.96
+install one held descriptor in one process (replacing the last): p50 14.41 us | p99 129.83 us
+```
+
+Run 1 of 5, platform tables (1-minute load average 57.90 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      95.82 |     160.68 |        94.86 |       146.92
+4 KiB    | device                         |      96.16 |     146.77 |        94.88 |       154.40
+2 MiB    | extents                        |      94.70 |     140.48 |        93.01 |       145.14
+2 MiB    | device                         |      94.66 |     134.73 |        93.59 |       136.47
+256 MiB  | extents                        |      94.54 |     144.61 |        94.11 |       153.11
+256 MiB  | device                         |      94.87 |     149.26 |        93.96 |       141.73
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       2.83 |       4.83 |         3.62 |        11.85
+4 KiB    | device                         |       7.05 |      18.18 |         3.73 |        10.12
+2 MiB    | extents                        |       2.87 |       5.90 |         5.32 |        10.99
+2 MiB    | device                         |       6.91 |      18.87 |         5.41 |        14.55
+256 MiB  | extents                        |       2.81 |       6.58 |         4.43 |        10.71
+256 MiB  | device                         |       7.01 |      19.70 |         4.53 |        14.55
+```
+
+Run 2 of 5, platform tables (1-minute load average 55.72 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      73.25 |     136.52 |        72.19 |       151.33
+4 KiB    | device                         |      73.69 |     137.13 |        72.47 |       147.93
+2 MiB    | extents                        |      84.20 |     141.39 |        84.12 |       136.74
+2 MiB    | device                         |      84.70 |     147.99 |        84.77 |       147.42
+256 MiB  | extents                        |      15.47 |      46.45 |        19.93 |        48.30
+256 MiB  | device                         |      15.36 |      41.46 |        19.87 |        53.87
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.53 |     128.69 |         7.20 |       132.55
+4 KiB    | device                         |      10.56 |     141.71 |         7.32 |       133.49
+2 MiB    | extents                        |       3.27 |     131.75 |         6.36 |       142.10
+2 MiB    | device                         |       9.43 |     149.32 |         6.49 |       136.43
+256 MiB  | extents                        |       3.54 |     134.06 |         7.03 |       176.55
+256 MiB  | device                         |      10.22 |     158.73 |         7.15 |       147.67
+```
+
+Run 3 of 5, platform tables (1-minute load average 52.78 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.85 |      48.08 |        16.30 |        53.56
+4 KiB    | device                         |      14.84 |      62.71 |        16.25 |        46.52
+2 MiB    | extents                        |      15.48 |      58.69 |        16.59 |        50.29
+2 MiB    | device                         |      15.57 |      51.23 |        16.60 |        49.86
+256 MiB  | extents                        |      15.51 |      51.29 |        16.77 |        72.16
+256 MiB  | device                         |      15.66 |      60.25 |        16.72 |        53.21
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |     116.49 |    3835.72 |       120.41 |      4695.06
+4 KiB    | device                         |     126.33 |    3579.76 |       120.21 |      4602.77
+2 MiB    | extents                        |     114.86 |    5150.31 |       118.48 |      3591.67
+2 MiB    | device                         |     123.11 |    3994.36 |       117.35 |      3062.38
+256 MiB  | extents                        |     113.26 |     167.19 |        79.63 |       416.74
+256 MiB  | device                         |     119.04 |     577.65 |        78.78 |      3230.16
+```
+
+Run 5 of 5, platform tables (1-minute load average 53.68 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.94 |      40.12 |        16.21 |        44.34
+4 KiB    | device                         |      15.12 |      50.08 |        16.22 |        46.73
+2 MiB    | extents                        |      15.17 |      68.98 |        16.82 |        72.91
+2 MiB    | device                         |      15.13 |      45.59 |        16.83 |        48.48
+256 MiB  | extents                        |      16.56 |     137.89 |        19.19 |       141.69
+256 MiB  | device                         |      16.53 |     138.72 |        19.17 |       143.37
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.39 |      10.68 |         6.30 |        19.78
+4 KiB    | device                         |       9.23 |      30.64 |         6.49 |        24.80
+2 MiB    | extents                        |       3.48 |       7.31 |         6.04 |        22.36
+2 MiB    | device                         |       9.66 |      29.19 |         6.26 |        21.90
+256 MiB  | extents                        |       3.39 |      19.13 |         5.98 |        22.18
+256 MiB  | device                         |       9.48 |      38.32 |         6.10 |        22.66
+```
+
+Decisions:
+
+1. **Measured: on systrap, passing the device descriptor with each map costs 4 to 10 µs more than a map whose descriptor is cached in the stub,** roughly three times a 3.4 to 3.7 µs cached map (fast-regime medians). The sign never changes across 15 pairs; the size of the gap moves with load more than with mapping size.
+2. **Chosen, as an interim choice: a device descriptor stays out of the systrap stub's descriptor cache and goes with each map.** The cache's entries are closed only at the next eviction or after an `unmap`, so a cached device descriptor would stay open in the stub after the warden closed its own and the driver's `release` would wait for it; keeping it out also means no `device_id` can alias a `RegionId` in the cache. It rests, as decision 3 above does, on device mappings being made at GPU-context or unified-memory-range setup, not per fault; that is asserted, not measured.
+3. **Not decided here:** a real driver's `mmap` handler (none on this host); bare-metal numbers; pinned runs.
+4. **Reopen if** a real CUDA workload makes device `map` calls often enough for 4 to 10 µs each to show.
+
+## arm64 rows: `PtracePlatform` and `SeccompTrapPlatform` (`532f7dc`, branch `arm64-systrap-device`)
+
+Added when arm64 systrap gained `MapSource::Device`. The bench now builds on arm64 too: only its raw syscall shim is per architecture. arm64 systrap handles descriptors as x86-64 does. An extent's descriptor is installed in the stub's fd cache by its first map (#485). A device descriptor goes with every map: the warden's `sendmsg`, then in the stub `recvmsg`, `mmap` and `close`. The completion is the `pwrite64` reply byte in both cases.
+
+- **Machine:** Apple M3 Pro (arm64), 11 cores, 18 GiB, macOS 25.1.0; Docker `rvisor-dev:arm64`, Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, default Docker seccomp profile. Another agent's container (one) ran throughout; the VM load average was 0.8 to 1.3.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile, default `SeccompTrapConfig` (50 µs spin).
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench device_map`, five back-to-back invocations in one container, all exit 0, not pinned.
+
+`map` p50 µs, every run:
+
+| Backend | Size | Source | run 1 | 2 | 3 | 4 | 5 | median |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| systrap | 4 KiB | extents | 1.08 | 1.04 | 1.08 | 1.08 | 1.04 | 1.08 |
+| systrap | 4 KiB | device | 2.33 | 2.33 | 2.38 | 2.42 | 2.33 | 2.33 |
+| systrap | 2 MiB | extents | 1.08 | 1.04 | 1.08 | 1.08 | 1.08 | 1.08 |
+| systrap | 2 MiB | device | 2.38 | 2.33 | 2.38 | 2.38 | 2.38 | 2.38 |
+| systrap | 256 MiB | extents | 1.08 | 1.08 | 1.04 | 1.04 | 1.04 | 1.04 |
+| systrap | 256 MiB | device | 2.38 | 2.33 | 2.38 | 2.38 | 2.33 | 2.38 |
+| ptrace | 4 KiB | extents | 53.33 | 53.29 | 44.12 | 52.83 | 48.67 | 52.83 |
+| ptrace | 4 KiB | device | 53.38 | 53.38 | 44.46 | 52.83 | 48.58 | 52.83 |
+
+`unmap` p50 is 0.83–0.88 µs on systrap for both sources, and 42.7–53.2 µs on ptrace. `register_device` cost 222–298 ns and `unregister_device` 192–528 ns.
+
+The hand-off model's helper process blocks in `recvmsg` and does not spin, so its 12–37 µs round trips measure wake-up latency on this VM, not descriptor passing. Passed versus held differed by 0.4 to 3.7 µs at the same size, with held always the faster.
+
+Decisions:
+
+1. **Measured: on arm64 systrap, passing the device descriptor with each map costs 1.25 to 1.34 µs more than a cached extent map** (2.33–2.42 against 1.04–1.08 µs, all 15 pairs, a tight spread). ptrace shows no gap.
+2. **Kept, as on x86-64: a device descriptor stays out of the fd cache and goes with each map** (#485 already routed device sources to the uncached path). The x86-64 reasons apply unchanged: a cached device descriptor would stay open in the stub after the warden unregisters it, and leaving it out means no `device_id` can alias a `RegionId`. 1.3 µs is small next to how rarely a process maps a device.
+
+Raw output, run 2 of 5 (cargo warnings removed):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      53.29 |      94.96 |        52.67 |        93.67
+4 KiB    | device                         |      53.38 |      94.62 |        52.67 |        93.46
+2 MiB    | extents                        |      50.38 |      67.29 |        50.88 |        65.88
+2 MiB    | device                         |      50.04 |      67.29 |        50.96 |        66.62
+256 MiB  | extents                        |      51.17 |      63.54 |        51.04 |        61.58
+256 MiB  | device                         |      51.29 |      62.96 |        51.29 |        62.88
+
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       1.04 |       1.67 |         0.88 |         1.17
+4 KiB    | device                         |       2.33 |       6.12 |         0.83 |         1.17
+2 MiB    | extents                        |       1.04 |       1.62 |         0.88 |         1.17
+2 MiB    | device                         |       2.33 |       4.12 |         0.83 |         1.62
+256 MiB  | extents                        |       1.08 |       1.71 |         0.88 |         1.12
+256 MiB  | device                         |       2.33 |       3.29 |         0.83 |         1.12
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 223.3 ns/op | unregister_device (closes the descriptor): 527.6 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      19.38 |      26.17 |        14.54 |        24.92
+4 KiB    | held by the mapping process    |      19.00 |      26.33 |        17.92 |        25.17
+2 MiB    | passed with each map           |      19.71 |      27.04 |        14.25 |        24.67
+2 MiB    | held by the mapping process    |      19.17 |      26.46 |        16.58 |        24.33
+256 MiB  | passed with each map           |      14.62 |      26.21 |        12.00 |        24.12
+256 MiB  | held by the mapping process    |      12.29 |      25.33 |        11.88 |        23.04
+install one held descriptor in one process (replacing the last): p50 18.92 us | p99 25.92 us
+```
+
+# Device-descriptor mappings on a real NVIDIA driver (`device_mmio`, x86-64)
+
+A functional result, not a benchmark: two tests in `tests/device_mmio.rs` map real NVIDIA descriptors into a `PtracePlatform` stub. Both skip where a device node they need is absent (`/dev/nvidia-uvm`; `/dev/nvidiactl` or `/dev/nvidia0`) and fail on any other `open` error, so they pass without running on hosts with no NVIDIA driver (the shared development host and CI).
+
+- **Machine:** a KVM virtual machine with one NVIDIA GeForce RTX 5090 (32 GiB) passed through, 15 vCPUs, 47 GiB RAM, Ubuntu 22.04.5, Linux 6.8.0-59-generic, NVIDIA open kernel module 580.95.05. No NVIDIA userspace library is used: the tests issue the ioctls themselves.
+- **Commit and toolchain:** `c8b028b` (branch `gpu-device-mmap-followup`), from a fresh clone; `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `test` profile. After review the two tests changed only in their skip conditions, a drop guard for the warden's mapping and named constants (the same ioctls, values and assertions); the commit that changed them was run again the same way, with the same result.
+- **Command:** `cargo test -p rvisor-kernel-platform --test device_mmio -- --nocapture --test-threads=1`: exit 0, 7 passed, 0 failed, no test skipped. Then `cargo test -p rvisor-kernel-platform --test device_mmio nvidia -- --test-threads=1` five more times: 2 passed each time.
+
+What the two tests show:
+
+1. `device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address`. The warden opens `/dev/nvidia-uvm` twice and issues `UVM_INITIALIZE` on each, with flags `0` and with `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`. A 2 MiB `Platform::map` at address == offset == `0x3b00_0000_0000`:
+   - with the flags-`0` descriptor fails with `PlatformError::Backend(95)` (`EOPNOTSUPP`) and leaves no area in the stub;
+   - with the sharing descriptor succeeds; the stub's `/proc/<pid>/maps` shows one `rw-s` area of `/dev/nvidia-uvm` at that range with file offset == address; `UVM_VALIDATE_VA_RANGE` on the warden's descriptor returns `NV_OK`; guest loads read 0 on the first and last page, and a guest store reads back;
+   - after `Platform::unmap` the area is gone, a guest load faults, and `UVM_VALIDATE_VA_RANGE` returns `NV_ERR_INVALID_ADDRESS`.
+
+   Why loads and stores work with no UVM allocation ioctl: in the driver source (`nvidia-uvm/uvm.c`, `uvm_mmap`, read in the 580.178.04 source package of the same branch, not in 580.95.05's), an `mmap` of a UVM descriptor is itself the allocation. It creates a managed range in the descriptor's UVM address space, and CPU faults on it are served by the managed-range fault handler. The same function refuses an `mmap` that is not shared, readable and writable (`EINVAL`), refuses one from a process whose `mm` is not the one bound to the UVM address space (the `EOPNOTSUPP` above; in multi-process sharing mode none is bound, so any process may map), fails on a range that already exists (`EADDRINUSE`), and sets `VM_DONTCOPY`.
+2. `device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub`. On `/dev/nvidiactl` with raw ioctls: a root client; `/dev/nvidia0` opened and `NV_ESC_REGISTER_FD`; a device (`NV01_DEVICE_0`, instance 0) and a subdevice; a 2 MiB `NV01_MEMORY_SYSTEM` object; `NV_ESC_RM_MAP_MEMORY` onto a second `/dev/nvidiactl` descriptor. The warden maps that descriptor itself (offset 0), registers it with `register_device`, and `Platform::map`s it at `0x2000_0000` in the stub. A guest load reads what the warden wrote, the warden reads both guest stores (at offset 8 and in the last 8 bytes), and after `Platform::unmap` a guest load faults.
+
+What it does not show: one virtual machine, one driver version, the x86-64 `PtracePlatform` only (not arm64, not the `systrap` or KVM backends, not bare metal); system memory only through `RM_MAP_MEMORY` (no video memory, `NV01_MEMORY_LOCAL_USER` on `/dev/nvidia0`); no fork, no snapshot, no access past the end of a real device mapping, and no mapping made by a real CUDA program.
 
 ---
 
@@ -3629,6 +4301,87 @@ K4 Security Trade-Off (B:F7.1, B:F7.3):
 
 ---
 
+# Warden Runtime Scoreboard on x86-64 After Syscall-Site Patching (`6ca42fa`)
+
+Context for platform decisions; the harness is devex's (`crates/rvisor-bench`). Measured on `main` after PR #350 (syscall-site patching, on by default on `FSGSBASE` hosts) merged. Same machine and scoreboard command as the `c708cbd` section above (here with a `timeout 1500` prefix), but a newer probe (it gained the libc-shaped and loopback TCP rows since) and a much busier host, so compare these runs with each other, not with that section.
+
+- **Command** (3 back-to-back invocations at `6ca42fa`, `--release`):
+  `cargo build --release --bin rvisor-warden && timeout 1500 cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --rvisor-platforms systrap,kvm,ptrace`
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T), Ubuntu 24.04 under WSL2, Linux 6.18.58, `FSGSBASE` on, nested AMD-V `/dev/kvm` (the KVM column is not bare metal), `rustc 1.100.0`, `runsc release-20261123.2` (`--platform=systrap`).
+- **Load:** shared host; 1-minute load average 53.8, 53.3 and 52.8 at the start of runs 1-3 (50.7 at the end). It never fell below 8 during the 30 minutes before, so these runs were taken under load, as recorded (the `uptime` lines are in the raw output). The `getpid` cells are higher than at `c708cbd` in most columns, likely from the load (`runsc`'s unpatchable `getpid` median is about 6x the `c708cbd` one), but the two sections also differ in probe and code, so this is not a measured load effect. Under load systrap's fixed 50 us spin before its futex wait is expected to cost more; nothing here measures that.
+
+Median of 3 runs (min-max):
+
+| Metric | native | runsc systrap | rvisor systrap | rvisor kvm (nested) | rvisor ptrace |
+|---|---|---|---|---|---|
+| `getpid` ns/call (`mov %rsi,%rax; syscall`, not patchable) | 123.2 (121.3-158.6) | 18,143.9 (15,820.3-21,056.3) | 3,990.2 (3,506.2-4,703.4) | 13,742.1 (13,339.9-14,017.9) | 20,038.9 (19,923.7-29,711.3) |
+| `getpid` ns/call, libc-shaped site (`mov $39,%eax; syscall`) | 128.0 (125.9-149.7) | 8,156.3 (7,365.8-27,006.3) | **762.8 (746.7-865.7)** | 13,916.2 (13,495.7-14,714.4) | 17,294.4 (14,880.4-18,269.1) |
+| 4 KiB anon fault us | 1.99 (1.82-2.10) | 3.61 (3.55-6.25) | 4.76 (4.29-5.38) | 18.30 (16.88-47.95) | 3.65 (3.22-4.42) |
+| Start-up p50 ms | 0.52 (0.40-0.71) | 110.80 (81.49-146.20) | 11.42 (9.21-11.65) | 55.65 (51.31-73.86) | 8.62 (8.11-19.11) |
+| Memory per sandbox KiB (host PSS) | 28 (24-28) | 52,548 (52,044-52,570) | 6,960 (6,916-6,995) | 6,929 (6,913-6,952) | 6,824 (6,765-6,872) |
+| Snapshot ms | - | 32.91 (29.83-181.30) | 15.95 (15.14-18.55) | 17.52 (15.59-23.35) | 21.36 (18.70-21.46) |
+| Restore ms | - | 65.94 (61.80-67.29) | 6.33 (5.90-13.21) | 4.65 (4.61-8.23) | 6.09 (5.47-6.21) |
+
+The two loopback TCP rows are measured for native and `runsc` only: every rvisor column exits with `tcp_error=socket errno=38` (`ENOSYS`), because `socket` returns `ENOSYS` in the warden at this commit; the raw output shows it.
+
+What this shows:
+
+1. **The libc-shaped `getpid` row on systrap is below `runsc` in 3 of 3 runs** (747-866 ns against 7,366-27,006 ns), and about 5x below systrap's own unpatchable row in the same runs (3,506-4,703 ns). The ranges do not overlap. That is the roadmap's "done when" check for #350 (`runsc` beaten on the libc-shaped row in 3 of 3 runs). Under this load the margin over `runsc` says little about its size, because `runsc`'s libc-shaped cell moved by 3.7x between runs.
+2. **The patched path is on in the shipped warden**: same binary, default environment, and the libc-shaped row is far below the trap-path row. Only systrap patches. KVM's two `getpid` rows overlap. ptrace's libc-shaped row is lower than its other row in every run (14,880-18,269 against 19,924-29,711 ns); that is not patching, and nothing here explains it.
+3. **Nothing else is decided here.** Page fault, start-up, snapshot and restore spread by up to 2.8x within an rvisor cell, and 6.1x in `runsc`'s snapshot cell, across three runs at the same load. They are recorded so later runs on a calmer host have a same-command reference, and are not to be compared with the `c708cbd` section (load 9-16 there).
+
+Raw output, with the `uptime` line taken before and after each run. The capture filter dropped cargo's build lines and the `=== rvisor 3-column runtime scoreboard ===` banner line of each run; nothing else was removed:
+
+```text
+== run 1 start:  17:15:21 up 19:01,  1 user,  load average: 53.80, 51.40, 47.09
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.52 ms (min=0.27, max=3.53) | 146.20 ms (min=94.11, max=155.29) | 11.65 ms (min=8.70, max=17.94) | 73.86 ms (min=51.94, max=101.40) | 8.62 ms (min=6.75, max=8.96) |
+| Syscall (`getpid`) | 123.20 ns/call | 21056.32 ns/call | 3990.23 ns/call | 13339.86 ns/call | 20038.92 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 128.02 ns/call | 27006.32 ns/call | 746.68 ns/call | 13916.22 ns/call | 17294.35 ns/call |
+| Page fault (4 KiB anon) | 2.10 us/4KiB (mmap+fault=2.11 us/4KiB) | 3.55 us/4KiB (mmap+fault=3.72 us/4KiB) | 4.76 us/4KiB (mmap+fault=4.77 us/4KiB) | 18.30 us/4KiB (mmap+fault=18.34 us/4KiB) | 4.42 us/4KiB (mmap+fault=4.55 us/4KiB) |
+| Memory per sandbox (host PSS) | 28.00 KiB (procs=1, anon=16 KiB, rss=28 KiB, guest_rss=24 KiB) | 52548.00 KiB (procs=8, anon=16060 KiB, rss=70588 KiB, guest_rss=784 KiB) | 6995.00 KiB (procs=2, anon=2052 KiB, rss=8808 KiB, guest_rss=0 KiB) | 6952.00 KiB (procs=1, anon=2072 KiB, rss=8760 KiB, guest_rss=0 KiB) | 6872.00 KiB (procs=2, anon=2024 KiB, rss=8672 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 181.30 ms (min=33.68, max=276.82, pages=1024, ckpt=4158 KiB, unshare -Urm) | 15.95 ms (min=15.12, max=17.36, pages=1024, stw=0.96 ms, data=4120 KiB) | 17.52 ms (min=14.72, max=19.99, pages=1024, stw=0.10 ms, data=4120 KiB) | 21.36 ms (min=21.25, max=23.01, pages=1024, stw=0.71 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 61.80 ms (min=61.54, max=97.90, background=true, unshare -Urm) | 13.21 ms (min=12.08, max=24.27, lazy) | 4.61 ms (min=4.59, max=5.16, lazy) | 6.21 ms (min=5.15, max=6.57, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 15.12 us (p99=83.45 us, n=1000) | 346.34 us (p99=1175.53 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 5551.14 Mbps (24.18 ms) | 844.54 Mbps (158.92 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+== run 1 exit 0 end:  17:15:56 up 19:02,  1 user,  load average: 53.28, 51.78, 47.39
+== run 2 start:  17:15:56 up 19:02,  1 user,  load average: 53.28, 51.78, 47.39
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.40 ms (min=0.35, max=0.47) | 81.49 ms (min=52.60, max=111.80) | 9.21 ms (min=8.22, max=10.26) | 51.31 ms (min=44.04, max=57.94) | 19.11 ms (min=12.38, max=21.84) |
+| Syscall (`getpid`) | 121.32 ns/call | 15820.33 ns/call | 3506.18 ns/call | 13742.12 ns/call | 19923.71 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 125.89 ns/call | 7365.83 ns/call | 762.82 ns/call | 14714.36 ns/call | 14880.37 ns/call |
+| Page fault (4 KiB anon) | 1.82 us/4KiB (mmap+fault=1.82 us/4KiB) | 3.61 us/4KiB (mmap+fault=3.84 us/4KiB) | 4.29 us/4KiB (mmap+fault=4.31 us/4KiB) | 47.95 us/4KiB (mmap+fault=48.02 us/4KiB) | 3.22 us/4KiB (mmap+fault=3.26 us/4KiB) |
+| Memory per sandbox (host PSS) | 28.00 KiB (procs=1, anon=16 KiB, rss=28 KiB, guest_rss=24 KiB) | 52570.00 KiB (procs=8, anon=16140 KiB, rss=70588 KiB, guest_rss=1804 KiB) | 6916.00 KiB (procs=2, anon=2056 KiB, rss=8728 KiB, guest_rss=0 KiB) | 6913.00 KiB (procs=1, anon=2072 KiB, rss=8720 KiB, guest_rss=0 KiB) | 6765.00 KiB (procs=2, anon=2024 KiB, rss=8568 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 32.91 ms (min=27.92, max=38.61, pages=1024, ckpt=4158 KiB, unshare -Urm) | 15.14 ms (min=14.25, max=17.70, pages=1024, stw=0.67 ms, data=4120 KiB) | 23.35 ms (min=21.42, max=24.23, pages=1024, stw=0.12 ms, data=4120 KiB) | 18.70 ms (min=17.67, max=20.00, pages=1024, stw=0.51 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 65.94 ms (min=52.72, max=75.43, background=true, unshare -Urm) | 6.33 ms (min=6.26, max=6.44, lazy) | 8.23 ms (min=4.92, max=11.58, lazy) | 5.47 ms (min=5.31, max=6.42, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 16.03 us (p99=47.35 us, n=1000) | 230.69 us (p99=954.48 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 17370.30 Mbps (7.73 ms) | 1330.71 Mbps (100.86 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+== run 2 exit 0 end:  17:16:19 up 19:02,  1 user,  load average: 52.75, 51.80, 47.49
+== run 3 start:  17:16:19 up 19:02,  1 user,  load average: 52.75, 51.80, 47.49
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.71 ms (min=0.25, max=4.76) | 110.80 ms (min=67.17, max=154.06) | 11.42 ms (min=9.01, max=18.52) | 55.65 ms (min=47.90, max=68.50) | 8.11 ms (min=7.21, max=9.34) |
+| Syscall (`getpid`) | 158.64 ns/call | 18143.88 ns/call | 4703.39 ns/call | 14017.94 ns/call | 29711.26 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 149.65 ns/call | 8156.33 ns/call | 865.74 ns/call | 13495.68 ns/call | 18269.06 ns/call |
+| Page fault (4 KiB anon) | 1.99 us/4KiB (mmap+fault=1.99 us/4KiB) | 6.25 us/4KiB (mmap+fault=6.51 us/4KiB) | 5.38 us/4KiB (mmap+fault=5.40 us/4KiB) | 16.88 us/4KiB (mmap+fault=16.92 us/4KiB) | 3.65 us/4KiB (mmap+fault=3.68 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 52044.00 KiB (procs=8, anon=15864 KiB, rss=70444 KiB, guest_rss=496 KiB) | 6960.00 KiB (procs=2, anon=2052 KiB, rss=8772 KiB, guest_rss=0 KiB) | 6929.00 KiB (procs=1, anon=2076 KiB, rss=8736 KiB, guest_rss=0 KiB) | 6824.00 KiB (procs=2, anon=2024 KiB, rss=8628 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 29.83 ms (min=28.05, max=39.38, pages=1024, ckpt=4158 KiB, unshare -Urm) | 18.55 ms (min=16.34, max=20.62, pages=1024, stw=1.14 ms, data=4120 KiB) | 15.59 ms (min=11.96, max=20.16, pages=1024, stw=0.10 ms, data=4120 KiB) | 21.46 ms (min=21.26, max=27.37, pages=1024, stw=1.16 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 67.29 ms (min=58.19, max=87.62, background=true, unshare -Urm) | 5.90 ms (min=5.79, max=6.41, lazy) | 4.65 ms (min=4.20, max=5.10, lazy) | 6.09 ms (min=5.99, max=6.46, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 16.58 us (p99=48.62 us, n=1000) | 224.89 us (p99=1268.61 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 11657.15 Mbps (11.51 ms) | 954.09 Mbps (140.68 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+== run 3 exit 0 end:  17:16:47 up 19:02,  1 user,  load average: 50.69, 51.47, 47.52
+```
+
+---
+
 # arm64 trap-cost split and syscall-site patching ceiling (`trap_split`)
 
 Where the time of one arm64 `SeccompTrapPlatform` syscall trap goes, and what a patched syscall site (no `SIGSYS`) could cost at best. Feeds open decision 4 in `docs/roadmap/platform-arm64.md`; the feasibility side is `docs/designs/k3-patching-arm64.md`.
@@ -3961,6 +4714,1999 @@ ceiling saving at the platform layer, spin (F1 - P1)          724.9
 2. **The filters and the FP state are not where the time goes:** the vCPU-shaped filter costs about 14 ns on a native `svc` and a second one about 2 ns, both inside the spread; the frame carries one 528-byte `fpsimd` record whether or not the guest has just written `v0`-`v31` (no SVE here, so no `sve` record), and writing them changes the trap by 10 ns, inside the spread. The stub handler's own register copying is about 22 ns, also inside the spread.
 3. **The ceiling:** a patched site that keeps the same hand-off measures 282 ns (P1) against 950 ns for the whole trap (F1), 3.4× less and 668 ns saved per syscall at the platform layer. That is the loose bound: P1 has no `Platform::run` bookkeeping, which stays with patching, so by this section's own accounting the ceiling is 950 / (282 + 120) ≈ 2.4×. P1 is indistinguishable from the bare hand-off (H1), so the trampoline's register save, `x8` check and trylock cost nothing measurable here. P1 also leaves out the per-thread lookup that multi-threaded guests need (design note section 2); with one extra filtered `svc` for it (`gettid`, about K2 = 159 ns) a real patched site would be about 560 ns, 41 % under F1. These are ceilings on a Docker VM, not a prediction of the warden's number.
 4. **Open:** all of it on native hardware (the rented Neoverse-V1 machine of the section "Native arm64 Linux" above measured `trap_cost` at 2.36 µs p50 there, with a 0.23 µs native `svc`, so the split may differ a lot); whether an SVE CPU puts an `sve` record with register payload in the `SIGSYS` frame when the guest has just used SVE (K0s / K3s, SVE hosts only); and the futex rows (22 to 36 µs, wake-up latency of a busy VM; the spread swallows every difference between them, so nothing is decided by them).
+
+---
+
+# Guest `fork` Cost & Non-Blocking Stub Reap (`fork_cost`)
+
+Measures (Part 1) the address-space life cycle across `SeccompTrapPlatform` (default `spin_ns = 50 us` and `spin_ns = 0`), `PtracePlatform`, and `KvmPlatform`, and (Part 2) an end-to-end 300-fork loop (`benches/guests/fork_guest.c`: `fork`, child exits, parent `wait4`s) across native Linux, `runsc --platform=systrap`, and `rvisor-warden` (`systrap`, `kvm`, `ptrace`) in interleaved rounds.
+
+Two `SeccompTrapPlatform` changes on `platform-x86-fork-cost` (`23f7c459` / `7be0d438`):
+1. **Slot-0 thread creation without `/proc` inside `StubProcess::spawn`**: before `spawn` returns, no guest code has ever executed in the stub, so Thread 0's `clone` return in `mm_ret` gives the tid and `STATE_STUB_READY` (published only after `prctl(PR_SET_SECCOMP)`) proves the vCPU filter without scanning `/proc/<pid>/task`. Subsequent threads created via `PoolStep::Create` keep the full `/proc` check.
+2. **Non-blocking stub reap sweep (`DyingStubs`)**: `destroy_address_space` unmaps `[0, stub_base)` on Thread 0 (synchronous TLB flush, guaranteeing no guest frame stays mapped when `destroy_address_space` returns), sends `SIGKILL`, and queues the killed stub for non-blocking reaping on later `new_address_space` / `destroy_address_space` calls (capped at `MAX_DYING_STUBS = 8`, synchronous fallback when another holder exists, drained completely on platform drop). An earlier prototype with a background keeper thread and pre-spawned spare stub (`943e5666`, `a4946a10`) was dropped in `23f7c459`: forking the warden in the background slowed concurrent threads and cost extra CPU with no end-to-end win, and kept an extra idle stub per sandbox.
+
+- **Commands:**
+  - Full 3-run record (Part 1 + Part 2): `cargo build --release -p rvisor-warden --bin rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost` (3 invocations at `549ec8d6`).
+  - Back-to-back interleaved before/after (Part 2): `FORK_COST_ONLY=e2e FORK_COST_ROUNDS=3 RVISOR_WARDEN=<main|branch> cargo bench -p rvisor-kernel-platform --bench fork_cost` (3 interleaved pairs comparing `origin/main` `681a1881` vs `platform-x86-fork-cost` `549ec8d6`).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile); `runsc version release-20261123.2` (`--rootless --network=none --platform=systrap do`).
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`), shared busy host (1-min load average `10.80–12.33` during the 3 full runs; `7.65–16.44` during the 3 interleaved A/B pairs).
+- **Not measured here:** bare-metal KVM (nested AMD-V only), idle host (shared machine), arm64 (cross-compiled with clippy only), shell subshell row (`FORK_COST_SHELL` unset).
+
+## Part 1: Address-Space Life Cycle (`549ec8d6`, median of 3 runs' p50s, and range; µs)
+
+| Phase (`n = 200`, `warmup = 10`) | `SeccompTrap` (50 µs spin) | `SeccompTrap` (`spin_ns = 0`) | `Ptrace` | `Kvm` (nested) |
+|---|---:|---:|---:|---:|
+| `new_address_space` | `405.3` (`382.1–558.4`) | `664.2` (`573.0–999.4`) | `241.9` (`213.8–353.8`) | `0.2` (`0.2–0.3`) |
+| `map x32` | `122.0` (`116.2–208.0`) | `2,213.0` (`1,926.2–2,742.7`) | `2,290.0` (`2,107.4–2,351.6`) | `3.3` (`3.2–4.3`) |
+| `new_vcpu` | `0.3` (`0.3–0.5`) | `0.6` (`0.4–1.2`) | `2.6` (`2.4–3.7`) | `48.7` (`44.5–60.3`) |
+| `first run (to trap)` | `41.6` (`36.7–53.3`) | `128.3` (`113.0–167.7`) | `219.3` (`194.5–262.4`) | `58.7` (`58.6–140.9`) |
+| `second run` | `2.2` (`2.1–2.9`) | `60.2` (`53.2–74.1`) | `38.3` (`36.8–42.4`) | `9.7` (`9.2–14.1`) |
+| `unmap x32` | `87.9` (`82.7–141.0`) | `2,125.7` (`1,873.0–2,595.6`) | `2,131.4` (`1,979.4–2,164.4`) | `4.6` (`4.4–6.1`) |
+| `destroy_vcpu` | `0.2` (`0.2–0.5`) | `0.6` (`0.5–1.3`) | `66.8` (`62.3–70.0`) | `12.2` (`9.4–16.7`) |
+| `destroy_address_space` | `69.4` (`66.9–91.1`) | `146.0` (`130.5–200.4`) | `81.8` (`76.2–94.5`) | `2.0` (`1.9–3.4`) |
+| **whole life cycle** | **`738.5`** (`683.9–1,057.8`) | **`5,334.6`** (`4,692.8–6,883.9`) | **`5,133.8`** (`4,700.3–5,380.6`) | **`149.0`** (`131.8–268.2`) |
+
+## Part 2: End-to-End 300-Fork Loop (`549ec8d6`, median of 3 runs' 5-round medians, and range; µs/fork)
+
+| Workload | Metric | Native Linux | `runsc --platform=systrap` | `rvisor-warden systrap` | `rvisor-warden kvm` (nested) | `rvisor-warden ptrace` |
+|---|---|---:|---:|---:|---:|---:|
+| 0 dirty / 0 writes | wall µs/fork | `120.0` (`114.8–123.6`) | `602.2` (`561.6–667.1`) | **`1,162.9`** (`1,015.3–1,223.8`) | `353.2` (`337.9–373.8`) | `1,548.9` (`1,452.9–1,585.9`) |
+| 0 dirty / 0 writes | cpu µs/fork | `133.3` (`133.3–166.7`) | `700.0` (`600.0–1,133.3`) | **`2,166.7`** (`1,866.7–2,233.3`) | `233.3` (`200.0–233.3`) | `1,666.7` (`1,600.0–1,766.7`) |
+| 64 dirty / 4 writes | wall µs/fork | `149.5` (`147.3–152.6`) | `800.3` (`766.6–815.5`) | **`1,293.8`** (`1,147.3–1,312.2`) | `425.0` (`398.4–432.3`) | `3,053.8` (`2,693.7–3,081.2`) |
+| 64 dirty / 4 writes | cpu µs/fork | `200.0` (`200.0–200.0`) | `1,100.0` (`1,033.3–1,166.7`) | **`2,500.0`** (`2,166.7–2,500.0`) | `233.3` (`200.0–233.3`) | `3,133.3` (`2,833.3–3,166.7`) |
+| 1024 dirty / 16 writes | wall µs/fork | `253.5` (`225.9–255.8`) | `2,078.4` (`1,909.4–2,166.7`) | **`1,315.3`** (`1,227.2–1,436.2`) | `570.1` (`528.3–623.5`) | `6,708.7` (`6,128.5–6,806.2`) |
+| 1024 dirty / 16 writes | cpu µs/fork | `266.7` (`233.3–300.0`) | `4,733.3` (`3,933.3–4,833.3`) | **`2,500.0`** (`2,300.0–2,733.3`) | `266.7` (`233.3–300.0`) | `6,466.7` (`5,966.7–6,500.0`) |
+
+## Interleaved Before/After (`origin/main` `681a1881` vs `platform-x86-fork-cost` `549ec8d6`, 3 pairs × 3 rounds, `rvisor-warden systrap`)
+
+| Workload | Pair 1 (before → after) | Pair 2 (before → after) | Pair 3 (before → after, load spike in after) |
+|---|---:|---:|---:|
+| 0 dirty wall µs/fork | `1,430.5 → 1,359.9` (min `1,352 → 1,007`) | `1,529.4 → 988.2` (min `1,362 → 970`) | `1,295.0 → 2,472.0` (min `1,264 → 1,212`; native `112 → 252`) |
+| 64 dirty wall µs/fork | `1,337.2 → 1,058.3` (cpu `2,400 → 1,967`) | `2,892.1 → 1,095.0` (cpu `3,467 → 2,067`) | `1,541.6 → 1,563.9` (min `1,399 → 1,364`) |
+| 1024 dirty wall µs/fork | `1,525.6 → 1,367.6` (cpu `2,833 → 2,600`) | `1,674.7 → 1,330.6` (cpu `3,133 → 2,500`) | `1,982.6 → 1,419.6` (cpu `3,633 → 2,633`) |
+
+## Decision
+
+1. **Keep the `/proc`-free slot-0 spawn and non-blocking `DyingStubs` reap sweep; do not ship a background keeper thread or pre-created spare stub.** Zero extra idle stub processes per sandbox (PSS unchanged), and `rvisor-warden systrap` reaches `1.81×–1.93×` of `runsc --platform=systrap` at 0 dirty pages (`1,015–1,224 µs` vs `562–667 µs`), `1.50×–1.64×` at 64 dirty pages (`1,147–1,312 µs` vs `767–816 µs`), and `1.51×–1.58×` **faster** than `runsc` at 1024 dirty pages (`1,227–1,436 µs` vs `1,909–2,167 µs`, with `~44%` less CPU).
+2. **Where the remaining 0-dirty gap vs `runsc` (`~1,163` vs `~602 µs`) sits:** `~405 µs` is `StubProcess::spawn` (forking a fresh stub process + seccomp filter setup + Thread 1 creation), `~210 µs` is `map x32` + `unmap x32` RPCs, and `~400 µs` is warden/kernel fork+exit overhead above Part 1 (`rvisor-warden kvm` has `0.2 µs` `new_address_space` and reaches `353 µs/fork` end to end). Further platform cuts below `~1 ms` on systrap would require stub-process reuse/pooling (which reopens memory/isolation trade-offs); no further complexity is warranted now.
+3. **Caveat on the interleaved A/B pairs:** Pair 3 AFTER saw a host load spike (`native Linux` jumped from `111.9` to `251.9 µs`), so 0-dirty and 64-dirty wall medians overlap across the 3 pairs; 1024-dirty improved in all 3 pairs (wall and CPU), and every minimum improved in all 3 pairs across all 3 workloads.
+
+<details><summary>Raw output (3 full runs at 549ec8d6 + 3 interleaved A/B pairs 681a1881 vs 549ec8d6)</summary>
+
+```text
+=== FULL RUN 1 (549ec8d6, load 12.33 -> 10.80) ===
+Part 1 SeccompTrap (spin_ns=50us): new_space=405.3 map32=122.0 new_vcpu=0.3 first_run=41.6 second_run=2.2 unmap32=87.9 destroy_vcpu=0.2 destroy_space=69.4 whole=738.5 us
+Part 1 SeccompTrap (spin_ns=0):    new_space=664.2 map32=2213.0 new_vcpu=0.6 first_run=128.3 second_run=60.2 unmap32=2125.7 destroy_vcpu=0.6 destroy_space=146.0 whole=5334.6 us
+Part 1 Ptrace:                     new_space=241.9 map32=2290.0 new_vcpu=2.6 first_run=219.3 second_run=42.4 unmap32=2131.4 destroy_vcpu=66.8 destroy_space=81.8 whole=5133.8 us
+Part 1 Kvm:                        new_space=0.2 map32=3.3 new_vcpu=48.7 first_run=58.6 second_run=9.7 unmap32=4.6 destroy_vcpu=12.2 destroy_space=2.0 whole=149.0 us
+Part 2 (0/0)    wall: native=120.0 runsc=602.2 systrap=1162.9 kvm=353.2 ptrace=1548.9 | cpu: native=133.3 runsc=600.0 systrap=2166.7 kvm=200.0 ptrace=1666.7
+Part 2 (64/4)   wall: native=152.6 runsc=815.5 systrap=1293.8 kvm=432.3 ptrace=3053.8 | cpu: native=200.0 runsc=1166.7 systrap=2500.0 kvm=233.3 ptrace=3133.3
+Part 2 (1024/16) wall: native=255.8 runsc=2078.4 systrap=1315.3 kvm=570.1 ptrace=6806.2 | cpu: native=266.7 runsc=4733.3 systrap=2500.0 kvm=266.7 ptrace=6466.7
+
+=== FULL RUN 2 (549ec8d6, load 10.80 -> 12.30) ===
+Part 1 SeccompTrap (spin_ns=50us): new_space=558.4 map32=208.0 new_vcpu=0.5 first_run=53.3 second_run=2.9 unmap32=141.0 destroy_vcpu=0.5 destroy_space=91.1 whole=1057.8 us
+Part 1 SeccompTrap (spin_ns=0):    new_space=999.4 map32=2742.7 new_vcpu=1.2 first_run=167.7 second_run=74.1 unmap32=2595.6 destroy_vcpu=1.3 destroy_space=200.4 whole=6883.9 us
+Part 1 Ptrace:                     new_space=353.8 map32=2351.6 new_vcpu=3.7 first_run=262.4 second_run=38.3 unmap32=2164.4 destroy_vcpu=70.0 destroy_space=94.5 whole=5380.6 us
+Part 1 Kvm:                        new_space=0.3 map32=4.3 new_vcpu=60.3 first_run=140.9 second_run=14.1 unmap32=6.1 destroy_vcpu=16.7 destroy_space=3.4 whole=268.2 us
+Part 2 (0/0)    wall: native=123.6 runsc=667.1 systrap=1223.8 kvm=373.8 ptrace=1585.9 | cpu: native=166.7 runsc=1133.3 systrap=2233.3 kvm=233.3 ptrace=1766.7
+Part 2 (64/4)   wall: native=149.5 runsc=800.3 systrap=1312.2 kvm=425.0 ptrace=3081.2 | cpu: native=200.0 runsc=1100.0 systrap=2500.0 kvm=233.3 ptrace=3166.7
+Part 2 (1024/16) wall: native=253.5 runsc=2166.7 systrap=1436.2 kvm=623.5 ptrace=6708.7 | cpu: native=300.0 runsc=4833.3 systrap=2733.3 kvm=300.0 ptrace=6500.0
+
+=== FULL RUN 3 (549ec8d6, load 12.30 -> 11.37) ===
+Part 1 SeccompTrap (spin_ns=50us): new_space=382.1 map32=116.2 new_vcpu=0.3 first_run=36.7 second_run=2.1 unmap32=82.7 destroy_vcpu=0.2 destroy_space=66.9 whole=683.9 us
+Part 1 SeccompTrap (spin_ns=0):    new_space=573.0 map32=1926.2 new_vcpu=0.4 first_run=113.0 second_run=53.2 unmap32=1873.0 destroy_vcpu=0.5 destroy_space=130.5 whole=4692.8 us
+Part 1 Ptrace:                     new_space=213.8 map32=2107.4 new_vcpu=2.4 first_run=194.5 second_run=36.8 unmap32=1979.4 destroy_vcpu=62.3 destroy_space=76.2 whole=4700.3 us
+Part 1 Kvm:                        new_space=0.2 map32=3.2 new_vcpu=44.5 first_run=58.7 second_run=9.2 unmap32=4.4 destroy_vcpu=9.4 destroy_space=1.9 whole=131.8 us
+Part 2 (0/0)    wall: native=114.8 runsc=561.6 systrap=1015.3 kvm=337.9 ptrace=1452.9 | cpu: native=133.3 runsc=700.0 systrap=1866.7 kvm=233.3 ptrace=1600.0
+Part 2 (64/4)   wall: native=147.3 runsc=766.6 systrap=1147.3 kvm=398.4 ptrace=2693.7 | cpu: native=200.0 runsc=1033.3 systrap=2166.7 kvm=200.0 ptrace=2833.3
+Part 2 (1024/16) wall: native=225.9 runsc=1909.4 systrap=1227.2 kvm=528.3 ptrace=6128.5 | cpu: native=233.3 runsc=3933.3 systrap=2300.0 kvm=233.3 ptrace=5966.7
+
+=== INTERLEAVED A/B (origin/main 681a1881 vs branch 549ec8d6, FORK_COST_ROUNDS=3) ===
+Pair 1 BEFORE (load 9.38->8.34):  0/0 wall=1430.5 (1352.2-1712.9) cpu=2433.3 | 64/4 wall=1337.2 (1333.1-3645.1) cpu=2400.0 | 1024/16 wall=1525.6 (1506.7-1570.2) cpu=2833.3
+Pair 1 AFTER  (load 8.34->7.65):  0/0 wall=1359.9 (1007.4-1919.4) cpu=2433.3 | 64/4 wall=1058.3 (1056.0-1141.5) cpu=1966.7 | 1024/16 wall=1367.6 (1268.5-1406.9) cpu=2600.0
+Pair 2 BEFORE (load 7.65->12.70): 0/0 wall=1529.4 (1362.4-4551.1) cpu=2500.0 | 64/4 wall=2892.1 (1677.9-3088.4) cpu=3466.7 | 1024/16 wall=1674.7 (1505.1-2022.8) cpu=3133.3
+Pair 2 AFTER  (load 12.70->10.77):0/0 wall=988.2  (969.7-1008.5)  cpu=1800.0 | 64/4 wall=1095.0 (1089.7-1130.2) cpu=2066.7 | 1024/16 wall=1330.6 (1267.4-2129.8) cpu=2500.0
+Pair 3 BEFORE (load 10.77->13.94):0/0 wall=1295.0 (1263.6-1465.4) cpu=2100.0 | 64/4 wall=1541.6 (1399.0-1553.0) cpu=2700.0 | 1024/16 wall=1982.6 (1656.2-3486.2) cpu=3633.3
+Pair 3 AFTER  (load 13.94->16.44):0/0 wall=2472.0 (1212.1-4829.0) cpu=3100.0 | 64/4 wall=1563.9 (1364.3-4714.1) cpu=2900.0 | 1024/16 wall=1419.6 (1228.8-1571.4) cpu=2633.3
+```
+
+</details>
+
+---
+
+# LinuxHost vDSO Clock Reads (`trap_cost`, issue #479)
+
+`LinuxHost::monotonic_nanos`, `LinuxHost::boottime_nanos`, and `LinuxHost::realtime_nanos` (as well as `systrap::{arm64,x86_64}::monotonic_nanos`) previously issued raw `SYS_clock_gettime` syscalls. `sys::clock_gettime` now calls the host C library `clock_gettime(2)` symbol via `extern "C"` (zero new dependencies; glibc and musl dispatch directly into the host kernel vDSO on both arm64 and x86-64), falling back to `sys::clock_gettime_raw` only on error so callers still receive the exact kernel errno.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release`).
+- **Commit:** `35674e39` (branch `arm64-linuxhost-vdso-clock`).
+- **Not run:** x86-64 Linux execution (compiled cleanly via `cargo clippy -p rvisor-kernel-platform --target x86_64-unknown-linux-musl --all-targets -- -D warnings`; x86-64 CI and `platform-x86` review will verify runtime).
+
+## Reproducible Command
+
+```sh
+for i in 1 2 3; do echo "=== RUN $i ==="; cargo bench -p rvisor-kernel-platform --bench trap_cost; done
+```
+
+## Three-run summary at `35674e39` (mean ns/call: median (min–max), warmup=10,000, n=500,000)
+
+| Clock / operation | `LinuxHost` (vDSO) | raw `SYS_clock_gettime` | Speedup (medians) |
+|---|---:|---:|---:|
+| `CLOCK_MONOTONIC` | 16.2 (16.2–16.8) | 151.3 (149.9–160.6) | 9.3x |
+| `CLOCK_BOOTTIME` | 16.0 (15.9–17.0) | 154.0 (152.5–163.8) | 9.6x |
+| `CLOCK_REALTIME` | 16.1 (15.9–17.4) | 149.0 (147.7–158.0) | 9.3x |
+| `std::time::Instant::now()` (ref) | 14.2 (14.0–15.0) | — | — |
+
+## Decision
+
+Keep the `extern "C"` `clock_gettime` wrapper over `Instant`-plus-epoch: it achieves within ~2 ns of `std::time::Instant::now()`, speeds up all three clocks (`CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`, `CLOCK_REALTIME`) by >9x with non-overlapping spreads, adds zero external dependencies, and preserves the exact kernel clock epochs (verified by `linux_host_vdso_clocks_match_raw_syscall_epoch_and_fallback`).
+
+<details><summary>Raw output, 3 runs (<code>35674e39</code>)</summary>
+
+```text
+=== RUN 1 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   151.3 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   154.0 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.1 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   149.0 ns/call
+std::time::Instant::now() (ref)      | mean=    14.2 ns/call
+=== RUN 2 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.8 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   160.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   163.8 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.4 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   158.0 ns/call
+std::time::Instant::now() (ref)      | mean=    15.0 ns/call
+=== RUN 3 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   149.9 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   152.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   147.7 ns/call
+std::time::Instant::now() (ref)      | mean=    14.0 ns/call
+```
+
+</details>
+
+---
+
+## Native arm64 (Neoverse-V1) post-#485 & #322: `trap_cost`, `systrap_smp`, `runsc_scoreboard`, `runtime`, and `trap_split` with SVE (issue #526)
+
+Run by the orchestrator on request (issue #526); raw output posted in comments on #526 (Cargo build noise stripped by `strip-cargo-noise.py`, all benchmark output verbatim).
+
+### Environment
+
+- **Machine:** rented arm64 virtual machine (AWS `m7g.xlarge` spot instance), 4 vCPUs (Arm Neoverse-V1, `CPU implementer 0x41 part 0xd40`, `CNTFRQ_EL0 = 1050000000 Hz`), 15 GiB RAM (`free -g`), 4 KiB pages, THP `enabled = [madvise]` / `shmem_enabled = [never]`, `vm.mmap_min_addr = 32768`, no `/dev/kvm`. Not bare metal, not in a container; idle (nothing else running).
+- **OS / kernel:** Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws aarch64`, `Seccomp: 0`, `Seccomp_filters: 0` (no outer seccomp filter).
+- **CPU features:** SVE (`sve`, `svei8mm`, `svebf16`) and PAC (`paca`, `pacg`) present; no SME (`sme=false`), LSE present (`lse=true`).
+- **`runsc`:** `runsc version release-20261123.2` (`spec: 1.2.1`) from gVisor's apt repository.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` / `release` profile (optimised).
+- **Measured commits:**
+  - `3644f3d9` (`[platform] arm64 seccomp-trap: cheaper map (fd cache, pwrite64 reply): map 3.1 -> 1.0 us, fault 4.5 -> 2.4 us (#485)`, which includes #322 SMP and #485 cheaper `map`) for `trap_cost`, `systrap_smp`, `runsc_scoreboard`, and `cargo xtask bench runtime`.
+  - `7847a909` (`[contract] AGENTS.md: main has a merge queue (issue 459) (#529)`, on `origin/main` after #450) for `trap_split`.
+
+### Commands
+
+Main block at `3644f3d9`:
+
+```sh
+runsc --version
+git checkout 3644f3d && git log --oneline -1
+timeout 1800 cargo build --release -p rvisor-warden
+for i in 1 2 3 4 5; do
+  echo "=== RUN $i trap_cost ===";        timeout 600 cargo bench -p rvisor-kernel-platform --bench trap_cost
+  echo "=== RUN $i systrap_smp ===";      timeout 900 cargo bench -p rvisor-kernel-platform --bench systrap_smp
+  echo "=== RUN $i runsc_scoreboard ==="; timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+  echo "=== RUN $i runtime ===";          RVISOR_PLATFORM=systrap timeout 900 cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin "$PWD/target/release/rvisor-warden"
+done
+```
+
+`trap_split` rider at `7847a909` (same machine, immediately after):
+
+```sh
+git checkout origin/main && git log --oneline -1
+grep Seccomp /proc/self/status; grep -m1 Features /proc/cpuinfo; cat /proc/sys/vm/mmap_min_addr
+timeout 1800 cargo bench -p rvisor-kernel-platform --bench trap_split --no-run
+for i in 1 2 3 4 5; do
+  echo "=== RUN $i trap_split ==="
+  timeout 300 cargo bench -p rvisor-kernel-platform --bench trap_split
+done
+```
+
+Every step in all five blocks exited 0.
+
+### 1. `trap_cost` (`3644f3d9`, five runs, median and min–max)
+
+Syscall trap round trip (`SYS_getpid`, 10,000 traps/run; native: 100,000 raw `svc #0`):
+
+| Backend | p50 µs | p99 µs |
+|---|---:|---:|
+| native Linux `svc #0` | 0.228 (0.227–0.232) mean | — |
+| `PtracePlatform` | 26.80 (26.42–34.82) | 39.56 (31.53–40.35) |
+| `SeccompTrapPlatform` `spin_ns=0` | 10.02 (9.84–10.12) | 13.14 (12.85–13.32) |
+| `SeccompTrapPlatform` `spin_ns=50us` (default) | **2.54** (2.46–2.55) | **2.89** (2.82–2.92) |
+
+4 KiB page-fault round trip (`#PF -> Platform::map 4 KiB -> resume`, 2,560 faults/run):
+
+| Backend | p50 µs | p99 µs |
+|---|---:|---:|
+| `PtracePlatform` | 45.35 (39.38–60.48) | 60.53 (54.31–70.82) |
+| `SeccompTrapPlatform` `spin_ns=0` | 20.82 (20.55–21.21) | 25.95 (25.75–26.49) |
+| `SeccompTrapPlatform` `spin_ns=50us` | **5.73** (5.62–5.82) | **7.01** (6.87–7.16) |
+
+4 KiB MM operations (p50 µs, 500 ops/run):
+
+| Backend | `map` p50 µs | `protect` p50 µs | `unmap` p50 µs |
+|---|---:|---:|---:|
+| `PtracePlatform` | 18.62 (18.43–18.69) | 17.92 (17.72–18.04) | 18.38 (18.18–18.47) |
+| `SeccompTrapPlatform` `spin_ns=0` | 9.47 (9.44–9.86) | 8.88 (8.71–9.05) | 9.42 (9.24–9.78) |
+| `SeccompTrapPlatform` `spin_ns=50us` | **2.02** (2.00–2.09) | **1.44** (1.44–1.52) | **1.87** (1.84–1.94) |
+
+*Directional note vs pre-#485 native run at `7e57eda` (different VM session and commit on the same machine shape, so not a same-session A/B):* on `SeccompTrapPlatform (spin_ns=50us)`, 4 KiB `map` dropped from 5.08 µs to **2.02 µs** (~2.5× faster) and 4 KiB page-fault round trip dropped from 8.50 µs to **5.73 µs** (~1.5× faster). `protect` (0.99 → 1.44 µs) and `unmap` (1.40 → 1.87 µs) reflect the #322 security-hardened MM reply path (`pwrite64` reply) compared to the pre-#322 `7e57eda` baseline.
+
+### 2. `systrap_smp` (`3644f3d9`, 4 host vCPUs, five invocations)
+
+Each invocation runs 5 interleaved rounds of 20,000 `SYS_getpid` traps per vCPU and reports a per-invocation median. The table below reports the median and min–max of those 5 invocation medians:
+
+| Config | vCPUs | Mode | ns/trap per vCPU | Aggregate Mtraps/s |
+|---|---:|---|---:|---:|
+| `spin_ns=50us` | 1 | same space | 2,504 (2,455–2,538) | 0.399 (0.394–0.407) |
+| `spin_ns=50us` | 1 | separate spaces | 2,485 (2,441–2,580) | 0.402 (0.388–0.410) |
+| `spin_ns=50us` | 2 | same space | 2,754 (2,718–2,766) | 0.720 (0.718–0.730) |
+| `spin_ns=50us` | 2 | separate spaces | 2,609 (2,548–2,632) | 0.760 (0.744–0.772) |
+| `spin_ns=50us` | 4 | same space | 6,270 (5,649–9,304) | 0.482 (0.355–0.493) |
+| `spin_ns=50us` | 4 | separate spaces | 50,647 (5,351–77,853) | 0.077 (0.051–0.706) |
+| `spin_ns=50us` | 8 | same space | 60,801 (55,448–61,834) | 0.076 (0.074–0.083) |
+| `spin_ns=50us` | 8 | separate spaces | 59,729 (50,777–62,600) | 0.074 (0.071–0.090) |
+| `spin_ns=0` | 1 | same space | 10,032 (10,004–10,083) | 0.100 (0.099–0.100) |
+| `spin_ns=0` | 1 | separate spaces | 10,057 (9,969–10,134) | 0.099 (0.099–0.100) |
+| `spin_ns=0` | 2 | same space | 10,229 (10,166–10,336) | 0.195 (0.193–0.196) |
+| `spin_ns=0` | 2 | separate spaces | 10,211 (10,182–10,221) | 0.195 (0.192–0.195) |
+| `spin_ns=0` | 4 | same space | 9,461 (9,343–10,874) | 0.352 (0.335–0.389) |
+| `spin_ns=0` | 4 | separate spaces | 9,645 (9,384–10,942) | 0.372 (0.337–0.392) |
+| `spin_ns=0` | 8 | same space | 23,894 (22,746–32,174) | 0.294 (0.243–0.312) |
+| `spin_ns=0` | 8 | separate spaces | 27,170 (23,269–35,087) | 0.245 (0.209–0.275) |
+
+### 3. `runsc_scoreboard` (`3644f3d9`, five runs, median and min–max)
+
+`runsc --platform=kvm` and rvisor `KvmPlatform` are empty (no `/dev/kvm` in this VM; no arm64 `KvmPlatform` yet). Every rvisor row reported `faults=1024` lazy and `faults=0` eager in every run.
+
+| Row | `getpid` ns | `writeio` ns | `page_fault` µs/page (lazy) | rvisor eager `mmap` µs/page |
+|---|---:|---:|---:|---:|
+| **native Linux** | **217.73** (216.61–219.07) | **262.06** (260.64–266.59) | **1.271** (1.245–1.297) | — |
+| **`runsc --platform=systrap`** | **3,779.56** (3,644.96–4,060.61) | **4,479.27** (4,319.70–4,696.99) | **2.009** (1.859–2.103) | — |
+| **`runsc --platform=ptrace`** | **20,087.07** (19,878.42–20,121.83) | **20,899.68** (20,892.34–20,977.43) | **2.117** (1.947–2.262) | — |
+| **rvisor `SeccompTrapPlatform` (`spin_ns=50us`)** | **2,486.94** (2,436.72–2,579.26) | **2,845.12** (2,836.98–2,902.64) | **7.475** (7.309–7.628) | **1.647** (1.602–1.778) |
+| **rvisor `SeccompTrapPlatform` (`spin_ns=0`)** | **10,089.28** (9,894.21–10,121.52) | **10,386.49** (10,261.51–10,564.76) | **22.788** (22.621–22.883) | **1.755** (1.660–1.859) |
+| **rvisor `PtracePlatform`** | **27,267.87** (26,285.57–29,394.98) | **32,893.53** (26,966.58–35,914.28) | **41.232** (40.518–50.362) | **1.775** (1.713–1.797) |
+
+### 4. `cargo xtask bench runtime` (`3644f3d9`, `RVISOR_PLATFORM=systrap`, five runs, median and min–max)
+
+In all 5 runs, `runsc` (`release-20261123.2 --platform=systrap`) exited 128 (`failed to load .../rvisor_runtime_probe: bad address`), so its column is empty. rvisor's loopback TCP rows exited 4 (`tcp_error=socket errno=38`, `ENOSYS` — loopback TCP not wired in `rvisor-warden` at `3644f3d9`).
+
+| Metric | native (host) | `runsc` (`release-20261123.2`, `--platform=systrap`) | `rvisor-warden` (`systrap`) |
+|---|---:|---|---:|
+| Start-up (p50) | 0.25 ms (0.25–0.26) | empty (`runsc` exit 128: `bad address` loading probe) | **4.83 ms** (4.79–5.04) |
+| Syscall (`getpid`) | 219.31 ns (217.51–221.82) | empty (same) | **2,606.79 ns** (2,521.79–2,644.12) |
+| Syscall (`getpid`, libc-shaped site) | 216.95 ns (215.67–222.00) | empty (same) | **2,586.68 ns** (2,508.77–2,612.47) |
+| Page fault (4 KiB anon) | 1.29 µs/4KiB (1.24–1.39) | empty (same) | **2.08 µs/4KiB** (2.05–2.13) |
+| Page fault (`mmap+fault`, 4 KiB anon) | 1.30 µs/4KiB (1.25–1.40) | empty (same) | **2.16 µs/4KiB** (2.14–2.27) |
+| Memory per sandbox (host PSS) | 20.0 KiB (20.0–20.0) | empty (same) | **6,191.0 KiB** (6,191.0–6,195.0; RSS 7,556–7,560 KiB) |
+| Snapshot (256 pages, 1,036 KiB) | — | empty (same) | **2.25 ms** (2.23–2.33; stw 0.14 ms [0.12–0.15]) |
+| Restore (lazy) | — | empty (same) | **2.87 ms** (2.86–2.89) |
+| Loopback TCP 64 B RTT (p50) | 6.88 µs (6.77–7.14) | empty (same) | empty (`socket` `ENOSYS`) |
+| Loopback TCP bulk (16 MiB) | 32,242.0 Mbps (31,535.1–32,500.5) | empty (same) | empty (`socket` `ENOSYS`) |
+
+### 5. `trap_split` with SVE (`7847a909`, five runs, median of 5 run medians and min–max, ns)
+
+| Row | Description | Median (min–max) ns |
+|---|---|---:|
+| `K0` | native `svc` | 217.6 (216.5–218.0) |
+| `K1` | native `svc` + 1-insn `ALLOW` filter | 247.5 (247.3–247.6) |
+| `K2` | native `svc` + vCPU-shaped filter (`ALLOW`) | 308.6 (304.4–315.0) |
+| `K2x2` | native `svc` + 2 vCPU-shaped filters (`ALLOW`) | 368.4 (354.9–380.7) |
+| `K3` | `SIGSYS` + `rt_sigreturn`, empty handler | **1,702.8** (1,696.5–1,716.1) |
+| `K4` | `SIGSYS` + `rt_sigreturn`, stub handler work, no hand-off | 1,724.8 (1,722.4–1,737.3) |
+| `K5` | `rt_sigreturn` alone (captured `SIGSYS` frame) | **644.7** (644.2–653.0) |
+| `K0n` | native `svc`, guest writes `v0-v31` | 228.2 (227.2–228.6) |
+| `K3n` | `SIGSYS` empty handler, guest writes `v0-v31` | 1,707.0 (1,700.5–1,891.6) |
+| `K0s` | native `svc`, guest writes `z0-z31` (SVE) | 239.0 (238.3–239.5) |
+| `K3s` | `SIGSYS` empty handler, guest writes `z0-z31` (SVE) | **1,968.2** (1,955.2–1,977.0) |
+| `H1` | cross-process hand-off, `spin_ns=50us` | **352.8** (251.7–366.5) |
+| `H2` | cross-process hand-off, `spin_ns=0` | 7,723.3 (7,634.4–7,797.5) |
+| `P1` | patched-site prototype, `spin_ns=50us` | **403.1** (319.6–419.2) |
+| `P2` | patched-site prototype, `spin_ns=0` | 7,729.3 (7,682.2–7,814.0) |
+| `F1` | whole `SeccompTrapPlatform::run`, `spin_ns=50us` | **2,513.8** (2,468.4–2,631.1) |
+| `F2` | whole `SeccompTrapPlatform::run`, `spin_ns=0` | 9,926.3 (9,839.3–10,030.2) |
+
+Derived breakdown (median of 5 per-run derived values, min–max, ns):
+
+| Derived quantity | Median (min–max) ns | Share of `F1` |
+|---|---:|---:|
+| vCPU-shaped filter on native `svc` (`K2 - K0`) | 91.0 (87.3–97.0) | 3.6 % |
+| second vCPU-shaped filter (`K2x2 - K2`) | 59.1 (47.0–72.1) | — |
+| kernel trap part (`K3`) | **1,702.8** (1,696.5–1,716.1) | **67.7 %** |
+| — `SIGSYS` delivery half (`K3 - K5`) | 1,055.0 (1,043.5–1,071.4) | 42.0 % |
+| — `rt_sigreturn` half (`K5`) | 644.7 (644.2–653.0) | 25.6 % |
+| live NEON state effect (`(K3n - K0n) - (K3 - K0)`) | −8.7 (−23.3–185.9) | inside spread |
+| live SVE state effect (`(K3s - K0s) - (K3 - K0)`) | **+233.2** (229.6–259.0) | +9.3 % |
+| stub handler register work (`K4 - K3`) | 27.0 (8.7–34.5) | 1.1 % |
+| hand-off, spin (`H1`) | 352.8 (251.7–366.5) | 14.0 % |
+| unaccounted / `Platform::run` bookkeeping (`F1 - K4 - H1`) | 436.2 (379.6–566.0) | 17.4 % |
+| ceiling saving at platform layer, spin (`F1 - P1`) | **2,119.6** (2,049.3–2,252.7) | 6.2× loose bound |
+
+**Signal-frame inspection (identical across all 5 runs and all rows `K3`, `K3n`, `K3s`, `K4`, `K5`):**
+`fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes`. Even when the guest has just written `z0-z31` (`K3s`), the Linux kernel writes only a 16-byte header-only `sve` record with **no SVE register payload**, because the arm64 syscall ABI discards SVE state above 128 bits on syscall entry.
+
+### What it decides and what it leaves open
+
+1. **Page-fault gap to `runsc` closed for warden anonymous `mmap`; lazy per-page faults improved but still behind `runsc`.** On `cargo xtask bench runtime`, `rvisor-warden` (`systrap`) measures **2.08 µs/4KiB** (`mmap+fault` **2.16 µs/4KiB**), matching `runsc --platform=systrap`'s **2.009 µs/page** (`mmap+fault` **2.054 µs/page**) in `runsc_scoreboard` on the same machine, and down from 12.6 µs in the pre-#485 issue #14 run. At the platform layer (`trap_cost`), #485 cut 4 KiB `map` from 5.08 to **2.02 µs** and the 4 KiB lazy page-fault round trip from 8.50 to **5.73 µs** (and `runsc_scoreboard` lazy faults from 10.53 to **7.48 µs/page**); eager `mmap` in `runsc_scoreboard` is **1.65 µs/page**, ahead of `runsc --platform=systrap` in every run.
+2. **SMP scaling and oversubscription on 4 host vCPUs (`systrap_smp`).** At 1–2 vCPUs (2–4 runnable threads on 4 host vCPUs), `spin_ns=50us` beats `spin_ns=0` by ~3.7–4× (0.720–0.760 vs 0.195 Mtraps/s at 2 vCPUs), and same-space vs separate-spaces are within ~5% (2,754 vs 2,609 ns/trap at 2 vCPUs), showing no shared-space lock bottleneck. Once runnable threads exceed host cores (4 vCPUs = 8 threads, 8 vCPUs = 16 threads), `spin_ns=50us` collapses from spin-wait contention (50.6–60.8 µs/trap, 0.074–0.077 Mtraps/s), whereas `spin_ns=0` holds **3.3–4× higher aggregate throughput** at 8 vCPUs (0.294 / 0.245 vs 0.076 / 0.074 Mtraps/s). This confirms on native arm64 that adaptive spin-budgeting or lower `spin_ns` under oversubscription is needed when `2 * vCPUs > host_cores`.
+3. **Native `trap_split` and SVE signal frame.** On Neoverse-V1, the kernel signal round trip (`K3` = 1,703 ns: `SIGSYS` delivery 1,055 ns + `rt_sigreturn` 645 ns) is **67.7 %** of `F1` (2,514 ns), larger than the 56 % seen in Docker. The loose patching ceiling is `F1 / P1` ≈ **6.2×** (2,120 ns saved); keeping `Platform::run` bookkeeping (436 ns) gives **3.0×** (~839 ns vs 2,514 ns); adding a robust `gettid` lookup (`K2` = 309 ns) gives ~1,148 ns (~**2.2×**, ~54 % under `F1`). SVE writes (`K3s`) add **+233 ns** of kernel trap/clear overhead, but **do not** add an SVE register payload to the `SIGSYS` frame (only a 16-byte header, 544 bytes total). Even with this larger native ceiling, the decision in `docs/designs/k3-patching-arm64.md` (**do not build arm64 syscall-site patching now**) stands: `SeccompTrapPlatform` is already 1.5× faster than `runsc --platform=systrap` on `getpid` (2.49 vs 3.78 µs in `runsc_scoreboard`, 2.61 µs in `rvisor-warden`), and the arm64 architectural blockers (layout windows, no spare per-thread register for Go, private text remapping, slow-path PC fix-up, frame-less FP path) remain unchanged.
+4. **Open:** `runsc` failed in `cargo xtask bench runtime` on this host (`bad address` loading `rvisor_runtime_probe`), leaving the full-warden vs `runsc` runtime comparison indirect via `runsc_scoreboard`; KVM rows remain empty (no `/dev/kvm`, no arm64 `KvmPlatform`).
+
+<details><summary>Raw output: trap_cost and systrap_smp x5 at 3644f3d9</summary>
+
+```text
+3644f3d9 [platform] arm64 seccomp-trap: cheaper map (fd cache, pwrite64 reply): map 3.1 -> 1.0 us, fault 4.5 -> 2.4 us (#485)
+=== RUN 1 trap_cost ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.227 us (227.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   32.97 us | p50=   33.93 us | p95=   35.31 us | p99=   39.56 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.09 us | p50=   10.02 us | p95=   10.29 us | p99=   12.90 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.54 us | p50=    2.52 us | p95=    2.56 us | p99=    2.86 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   42.81 us | p50=   39.38 us | p95=   56.11 us | p99=   60.53 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.74 us | p50=   20.55 us | p95=   21.26 us | p99=   26.19 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.69 us | p50=    5.62 us | p95=    5.91 us | p99=    6.87 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.57 us (mean   18.70) | protect p50=  17.86 us (mean   18.06) | unmap p50=  18.35 us (mean   18.51)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.46 us (mean    9.60) | protect p50=   8.74 us (mean    8.78) | unmap p50=   9.26 us (mean    9.42)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.05 us (mean    2.09) | protect p50=   1.44 us (mean    1.47) | unmap p50=   1.91 us (mean    2.03)
+step=trap_cost-1 exit=0
+=== RUN 1 systrap_smp ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/systrap_smp.rs (target/release/build/rvisor-kernel-platform/f03963a316fef532/out/systrap_smp-f03963a316fef532)
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2592.3 aggregate_mtraps_s=0.386
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2441.2 aggregate_mtraps_s=0.410
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2726.2 aggregate_mtraps_s=0.727
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2590.9 aggregate_mtraps_s=0.763
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5453.5 aggregate_mtraps_s=0.527
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5350.5 aggregate_mtraps_s=0.741
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=62156.6 aggregate_mtraps_s=0.076
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=29719.9 aggregate_mtraps_s=0.166
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9977.5 aggregate_mtraps_s=0.100
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10057.4 aggregate_mtraps_s=0.099
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10144.5 aggregate_mtraps_s=0.197
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10202.6 aggregate_mtraps_s=0.195
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=8979.8 aggregate_mtraps_s=0.365
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=8391.6 aggregate_mtraps_s=0.429
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=26341.4 aggregate_mtraps_s=0.299
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=38208.9 aggregate_mtraps_s=0.208
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2450.1 aggregate_mtraps_s=0.408
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2454.0 aggregate_mtraps_s=0.408
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2723.3 aggregate_mtraps_s=0.729
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2598.1 aggregate_mtraps_s=0.763
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=92637.6 aggregate_mtraps_s=0.043
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4686.7 aggregate_mtraps_s=0.685
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=56835.7 aggregate_mtraps_s=0.089
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=57262.2 aggregate_mtraps_s=0.078
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10012.1 aggregate_mtraps_s=0.100
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10002.2 aggregate_mtraps_s=0.100
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10166.0 aggregate_mtraps_s=0.196
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10224.4 aggregate_mtraps_s=0.192
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9443.9 aggregate_mtraps_s=0.373
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9547.8 aggregate_mtraps_s=0.337
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22882.6 aggregate_mtraps_s=0.301
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=38528.0 aggregate_mtraps_s=0.206
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2465.6 aggregate_mtraps_s=0.406
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2419.2 aggregate_mtraps_s=0.413
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2843.2 aggregate_mtraps_s=0.687
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2673.7 aggregate_mtraps_s=0.741
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5776.9 aggregate_mtraps_s=0.507
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5530.0 aggregate_mtraps_s=0.529
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=30732.7 aggregate_mtraps_s=0.174
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=61269.1 aggregate_mtraps_s=0.071
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10035.1 aggregate_mtraps_s=0.100
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9815.5 aggregate_mtraps_s=0.102
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10184.8 aggregate_mtraps_s=0.196
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10193.5 aggregate_mtraps_s=0.195
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9234.5 aggregate_mtraps_s=0.362
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9785.4 aggregate_mtraps_s=0.392
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22529.5 aggregate_mtraps_s=0.328
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=35087.0 aggregate_mtraps_s=0.209
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2455.2 aggregate_mtraps_s=0.407
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2375.2 aggregate_mtraps_s=0.421
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2765.7 aggregate_mtraps_s=0.720
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2593.5 aggregate_mtraps_s=0.752
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6630.3 aggregate_mtraps_s=0.465
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5193.3 aggregate_mtraps_s=0.604
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=61230.3 aggregate_mtraps_s=0.072
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=59174.9 aggregate_mtraps_s=0.077
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9990.2 aggregate_mtraps_s=0.100
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9947.7 aggregate_mtraps_s=0.101
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10146.5 aggregate_mtraps_s=0.197
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10261.9 aggregate_mtraps_s=0.191
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9515.3 aggregate_mtraps_s=0.383
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9583.4 aggregate_mtraps_s=0.397
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=20411.5 aggregate_mtraps_s=0.329
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=28649.2 aggregate_mtraps_s=0.237
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2426.0 aggregate_mtraps_s=0.412
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2478.3 aggregate_mtraps_s=0.403
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2820.5 aggregate_mtraps_s=0.688
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2613.5 aggregate_mtraps_s=0.748
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6932.6 aggregate_mtraps_s=0.461
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5371.3 aggregate_mtraps_s=0.722
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=60800.7 aggregate_mtraps_s=0.072
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=68488.1 aggregate_mtraps_s=0.071
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10085.5 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10043.5 aggregate_mtraps_s=0.100
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10197.3 aggregate_mtraps_s=0.194
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10211.0 aggregate_mtraps_s=0.192
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9713.2 aggregate_mtraps_s=0.364
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9434.8 aggregate_mtraps_s=0.383
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23668.5 aggregate_mtraps_s=0.312
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=17517.2 aggregate_mtraps_s=0.350
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2455 (2426-2592) | 0.407 (0.386-0.412) |
+| spin_ns=50us | 1 | separate spaces | 2441 (2375-2478) | 0.410 (0.403-0.421) |
+| spin_ns=50us | 2 | same space | 2766 (2723-2843) | 0.720 (0.687-0.729) |
+| spin_ns=50us | 2 | separate spaces | 2598 (2591-2674) | 0.752 (0.741-0.763) |
+| spin_ns=50us | 4 | same space | 6630 (5454-92638) | 0.465 (0.043-0.527) |
+| spin_ns=50us | 4 | separate spaces | 5351 (4687-5530) | 0.685 (0.529-0.741) |
+| spin_ns=50us | 8 | same space | 60801 (30733-62157) | 0.076 (0.072-0.174) |
+| spin_ns=50us | 8 | separate spaces | 59175 (29720-68488) | 0.077 (0.071-0.166) |
+| spin_ns=0 | 1 | same space | 10012 (9978-10086) | 0.100 (0.099-0.100) |
+| spin_ns=0 | 1 | separate spaces | 10002 (9816-10057) | 0.100 (0.099-0.102) |
+| spin_ns=0 | 2 | same space | 10166 (10145-10197) | 0.196 (0.194-0.197) |
+| spin_ns=0 | 2 | separate spaces | 10211 (10193-10262) | 0.192 (0.191-0.195) |
+| spin_ns=0 | 4 | same space | 9444 (8980-9713) | 0.365 (0.362-0.383) |
+| spin_ns=0 | 4 | separate spaces | 9548 (8392-9785) | 0.392 (0.337-0.429) |
+| spin_ns=0 | 8 | same space | 22883 (20412-26341) | 0.312 (0.299-0.329) |
+| spin_ns=0 | 8 | separate spaces | 35087 (17517-38528) | 0.209 (0.206-0.350) |
+step=systrap_smp-1 exit=0
+=== RUN 2 trap_cost ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.62 us | p50=   26.42 us | p95=   27.20 us | p99=   31.53 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.19 us | p50=   10.12 us | p95=   10.45 us | p99=   13.25 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.57 us | p50=    2.54 us | p95=    2.58 us | p99=    2.90 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   55.90 us | p50=   54.51 us | p95=   62.76 us | p99=   67.58 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   21.11 us | p50=   20.92 us | p95=   21.66 us | p99=   25.95 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.79 us | p50=    5.73 us | p95=    6.00 us | p99=    7.16 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.69 us (mean   18.81) | protect p50=  18.04 us (mean   18.15) | unmap p50=  18.47 us (mean   18.68)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.69 us (mean    9.76) | protect p50=   8.91 us (mean    8.94) | unmap p50=   9.50 us (mean    9.74)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.00 us (mean    2.03) | protect p50=   1.44 us (mean    1.48) | unmap p50=   1.84 us (mean    1.95)
+step=trap_cost-2 exit=0
+=== RUN 2 systrap_smp ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/systrap_smp.rs (target/release/build/rvisor-kernel-platform/f03963a316fef532/out/systrap_smp-f03963a316fef532)
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2537.9 aggregate_mtraps_s=0.394
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2464.6 aggregate_mtraps_s=0.406
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2774.6 aggregate_mtraps_s=0.716
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2623.2 aggregate_mtraps_s=0.755
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=85441.6 aggregate_mtraps_s=0.046
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=14089.0 aggregate_mtraps_s=0.248
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=75433.2 aggregate_mtraps_s=0.069
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=50652.3 aggregate_mtraps_s=0.096
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10131.3 aggregate_mtraps_s=0.099
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9905.2 aggregate_mtraps_s=0.101
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10200.0 aggregate_mtraps_s=0.193
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10200.5 aggregate_mtraps_s=0.196
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10336.9 aggregate_mtraps_s=0.345
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10941.5 aggregate_mtraps_s=0.352
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=32297.7 aggregate_mtraps_s=0.243
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=23351.2 aggregate_mtraps_s=0.266
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2543.7 aggregate_mtraps_s=0.393
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2482.7 aggregate_mtraps_s=0.403
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2778.0 aggregate_mtraps_s=0.717
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2614.1 aggregate_mtraps_s=0.763
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5364.4 aggregate_mtraps_s=0.687
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=92234.8 aggregate_mtraps_s=0.043
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=60194.2 aggregate_mtraps_s=0.076
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=60392.1 aggregate_mtraps_s=0.073
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9988.0 aggregate_mtraps_s=0.100
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10153.7 aggregate_mtraps_s=0.098
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10414.9 aggregate_mtraps_s=0.188
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10272.1 aggregate_mtraps_s=0.192
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=11478.8 aggregate_mtraps_s=0.312
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10465.7 aggregate_mtraps_s=0.369
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=31633.4 aggregate_mtraps_s=0.246
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=34999.0 aggregate_mtraps_s=0.215
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2520.3 aggregate_mtraps_s=0.397
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2482.8 aggregate_mtraps_s=0.403
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2756.1 aggregate_mtraps_s=0.719
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2607.1 aggregate_mtraps_s=0.758
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5396.8 aggregate_mtraps_s=0.715
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=77852.6 aggregate_mtraps_s=0.051
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=43748.1 aggregate_mtraps_s=0.102
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=62599.9 aggregate_mtraps_s=0.072
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9945.2 aggregate_mtraps_s=0.101
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10079.0 aggregate_mtraps_s=0.099
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10200.7 aggregate_mtraps_s=0.194
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10253.8 aggregate_mtraps_s=0.195
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=12826.4 aggregate_mtraps_s=0.273
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=11148.1 aggregate_mtraps_s=0.309
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=31933.9 aggregate_mtraps_s=0.245
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=34143.5 aggregate_mtraps_s=0.216
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2526.9 aggregate_mtraps_s=0.396
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2469.3 aggregate_mtraps_s=0.405
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2749.9 aggregate_mtraps_s=0.725
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2625.3 aggregate_mtraps_s=0.760
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6953.9 aggregate_mtraps_s=0.445
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=98331.8 aggregate_mtraps_s=0.040
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=173037.7 aggregate_mtraps_s=0.043
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=76410.5 aggregate_mtraps_s=0.070
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10061.9 aggregate_mtraps_s=0.099
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10084.4 aggregate_mtraps_s=0.099
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10321.8 aggregate_mtraps_s=0.193
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10095.3 aggregate_mtraps_s=0.198
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10577.2 aggregate_mtraps_s=0.341
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=11339.6 aggregate_mtraps_s=0.334
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=32173.5 aggregate_mtraps_s=0.243
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=37500.5 aggregate_mtraps_s=0.206
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2541.3 aggregate_mtraps_s=0.393
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2474.2 aggregate_mtraps_s=0.404
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2754.7 aggregate_mtraps_s=0.724
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2619.8 aggregate_mtraps_s=0.763
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5648.6 aggregate_mtraps_s=0.492
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=6808.4 aggregate_mtraps_s=0.476
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=61624.7 aggregate_mtraps_s=0.077
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=221804.2 aggregate_mtraps_s=0.036
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10088.8 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10066.0 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10294.8 aggregate_mtraps_s=0.193
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10212.2 aggregate_mtraps_s=0.195
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10874.2 aggregate_mtraps_s=0.363
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10180.2 aggregate_mtraps_s=0.366
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=32829.0 aggregate_mtraps_s=0.240
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=29033.5 aggregate_mtraps_s=0.239
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2538 (2520-2544) | 0.394 (0.393-0.397) |
+| spin_ns=50us | 1 | separate spaces | 2474 (2465-2483) | 0.404 (0.403-0.406) |
+| spin_ns=50us | 2 | same space | 2756 (2750-2778) | 0.719 (0.716-0.725) |
+| spin_ns=50us | 2 | separate spaces | 2620 (2607-2625) | 0.760 (0.755-0.763) |
+| spin_ns=50us | 4 | same space | 5649 (5364-85442) | 0.492 (0.046-0.715) |
+| spin_ns=50us | 4 | separate spaces | 77853 (6808-98332) | 0.051 (0.040-0.476) |
+| spin_ns=50us | 8 | same space | 61625 (43748-173038) | 0.076 (0.043-0.102) |
+| spin_ns=50us | 8 | separate spaces | 62600 (50652-221804) | 0.072 (0.036-0.096) |
+| spin_ns=0 | 1 | same space | 10062 (9945-10131) | 0.099 (0.099-0.101) |
+| spin_ns=0 | 1 | separate spaces | 10079 (9905-10154) | 0.099 (0.098-0.101) |
+| spin_ns=0 | 2 | same space | 10295 (10200-10415) | 0.193 (0.188-0.194) |
+| spin_ns=0 | 2 | separate spaces | 10212 (10095-10272) | 0.195 (0.192-0.198) |
+| spin_ns=0 | 4 | same space | 10874 (10337-12826) | 0.341 (0.273-0.363) |
+| spin_ns=0 | 4 | separate spaces | 10942 (10180-11340) | 0.352 (0.309-0.369) |
+| spin_ns=0 | 8 | same space | 32174 (31633-32829) | 0.243 (0.240-0.246) |
+| spin_ns=0 | 8 | separate spaces | 34144 (23351-37501) | 0.216 (0.206-0.266) |
+step=systrap_smp-2 exit=0
+=== RUN 3 trap_cost ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   27.18 us | p50=   26.45 us | p95=   32.89 us | p99=   34.25 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.07 us | p50=   10.00 us | p95=   10.36 us | p99=   12.85 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.58 us | p50=    2.55 us | p95=    2.59 us | p99=    2.92 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   44.50 us | p50=   45.35 us | p95=   52.69 us | p99=   55.88 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.78 us | p50=   20.57 us | p95=   21.42 us | p99=   25.75 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.83 us | p50=    5.77 us | p95=    6.00 us | p99=    7.01 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.62 us (mean   18.86) | protect p50=  17.92 us (mean   18.15) | unmap p50=  18.38 us (mean   18.58)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.47 us (mean    9.61) | protect p50=   8.88 us (mean    8.95) | unmap p50=   9.42 us (mean    9.58)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.02 us (mean    2.14) | protect p50=   1.45 us (mean    1.46) | unmap p50=   1.86 us (mean    1.88)
+step=trap_cost-3 exit=0
+=== RUN 3 systrap_smp ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/systrap_smp.rs (target/release/build/rvisor-kernel-platform/f03963a316fef532/out/systrap_smp-f03963a316fef532)
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2511.3 aggregate_mtraps_s=0.398
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2499.1 aggregate_mtraps_s=0.400
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2918.5 aggregate_mtraps_s=0.622
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2573.2 aggregate_mtraps_s=0.764
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=97864.0 aggregate_mtraps_s=0.040
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=76338.3 aggregate_mtraps_s=0.052
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=61371.5 aggregate_mtraps_s=0.072
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=25521.2 aggregate_mtraps_s=0.188
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10009.3 aggregate_mtraps_s=0.100
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10167.5 aggregate_mtraps_s=0.098
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10277.4 aggregate_mtraps_s=0.195
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10334.0 aggregate_mtraps_s=0.193
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9365.2 aggregate_mtraps_s=0.394
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9383.6 aggregate_mtraps_s=0.372
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23249.3 aggregate_mtraps_s=0.294
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=28408.2 aggregate_mtraps_s=0.248
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2525.3 aggregate_mtraps_s=0.396
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2485.2 aggregate_mtraps_s=0.402
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2717.6 aggregate_mtraps_s=0.722
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2566.5 aggregate_mtraps_s=0.769
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6527.9 aggregate_mtraps_s=0.572
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=6245.1 aggregate_mtraps_s=0.547
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=54559.2 aggregate_mtraps_s=0.082
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=122265.5 aggregate_mtraps_s=0.063
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10052.0 aggregate_mtraps_s=0.099
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10029.1 aggregate_mtraps_s=0.100
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10290.2 aggregate_mtraps_s=0.194
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10220.8 aggregate_mtraps_s=0.195
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=8898.5 aggregate_mtraps_s=0.384
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9097.1 aggregate_mtraps_s=0.390
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=24746.8 aggregate_mtraps_s=0.294
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=23040.4 aggregate_mtraps_s=0.275
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2504.3 aggregate_mtraps_s=0.399
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2485.1 aggregate_mtraps_s=0.402
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2701.3 aggregate_mtraps_s=0.732
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2547.6 aggregate_mtraps_s=0.772
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5558.7 aggregate_mtraps_s=0.550
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=40340.0 aggregate_mtraps_s=0.097
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=26228.8 aggregate_mtraps_s=0.213
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=59729.4 aggregate_mtraps_s=0.074
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10093.7 aggregate_mtraps_s=0.099
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9976.3 aggregate_mtraps_s=0.100
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10229.3 aggregate_mtraps_s=0.195
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10138.5 aggregate_mtraps_s=0.197
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=11669.1 aggregate_mtraps_s=0.322
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10779.5 aggregate_mtraps_s=0.297
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23894.3 aggregate_mtraps_s=0.300
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=23269.0 aggregate_mtraps_s=0.283
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2455.2 aggregate_mtraps_s=0.407
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2486.5 aggregate_mtraps_s=0.402
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2733.5 aggregate_mtraps_s=0.730
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2539.2 aggregate_mtraps_s=0.774
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=39112.3 aggregate_mtraps_s=0.099
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=50647.4 aggregate_mtraps_s=0.077
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=55448.2 aggregate_mtraps_s=0.080
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=201818.8 aggregate_mtraps_s=0.039
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10014.6 aggregate_mtraps_s=0.100
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10160.5 aggregate_mtraps_s=0.098
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10201.3 aggregate_mtraps_s=0.196
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10202.0 aggregate_mtraps_s=0.196
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=11055.3 aggregate_mtraps_s=0.328
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10533.0 aggregate_mtraps_s=0.315
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=27942.2 aggregate_mtraps_s=0.267
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=26992.9 aggregate_mtraps_s=0.249
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2480.3 aggregate_mtraps_s=0.403
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2473.1 aggregate_mtraps_s=0.404
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2686.2 aggregate_mtraps_s=0.739
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2539.3 aggregate_mtraps_s=0.772
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=9304.5 aggregate_mtraps_s=0.355
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=69103.0 aggregate_mtraps_s=0.057
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=57869.6 aggregate_mtraps_s=0.077
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=42115.0 aggregate_mtraps_s=0.106
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10032.0 aggregate_mtraps_s=0.100
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10133.7 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10221.8 aggregate_mtraps_s=0.194
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10254.1 aggregate_mtraps_s=0.192
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9461.3 aggregate_mtraps_s=0.352
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=7888.7 aggregate_mtraps_s=0.443
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23401.8 aggregate_mtraps_s=0.312
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=21467.8 aggregate_mtraps_s=0.297
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2504 (2455-2525) | 0.399 (0.396-0.407) |
+| spin_ns=50us | 1 | separate spaces | 2485 (2473-2499) | 0.402 (0.400-0.404) |
+| spin_ns=50us | 2 | same space | 2718 (2686-2918) | 0.730 (0.622-0.739) |
+| spin_ns=50us | 2 | separate spaces | 2548 (2539-2573) | 0.772 (0.764-0.774) |
+| spin_ns=50us | 4 | same space | 9304 (5559-97864) | 0.355 (0.040-0.572) |
+| spin_ns=50us | 4 | separate spaces | 50647 (6245-76338) | 0.077 (0.052-0.547) |
+| spin_ns=50us | 8 | same space | 55448 (26229-61372) | 0.080 (0.072-0.213) |
+| spin_ns=50us | 8 | separate spaces | 59729 (25521-201819) | 0.074 (0.039-0.188) |
+| spin_ns=0 | 1 | same space | 10032 (10009-10094) | 0.100 (0.099-0.100) |
+| spin_ns=0 | 1 | separate spaces | 10134 (9976-10168) | 0.099 (0.098-0.100) |
+| spin_ns=0 | 2 | same space | 10229 (10201-10290) | 0.195 (0.194-0.196) |
+| spin_ns=0 | 2 | separate spaces | 10221 (10139-10334) | 0.195 (0.192-0.197) |
+| spin_ns=0 | 4 | same space | 9461 (8898-11669) | 0.352 (0.322-0.394) |
+| spin_ns=0 | 4 | separate spaces | 9384 (7889-10779) | 0.372 (0.297-0.443) |
+| spin_ns=0 | 8 | same space | 23894 (23249-27942) | 0.294 (0.267-0.312) |
+| spin_ns=0 | 8 | separate spaces | 23269 (21468-28408) | 0.275 (0.248-0.297) |
+step=systrap_smp-3 exit=0
+=== RUN 4 trap_cost ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.232 us (231.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   32.66 us | p50=   34.82 us | p95=   36.23 us | p99=   40.35 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.91 us | p50=    9.84 us | p95=   10.12 us | p99=   13.14 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.56 us | p50=    2.54 us | p95=    2.58 us | p99=    2.89 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   43.40 us | p50=   43.89 us | p95=   48.77 us | p99=   54.31 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   21.00 us | p50=   20.82 us | p95=   21.59 us | p99=   25.89 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.89 us | p50=    5.82 us | p95=    6.09 us | p99=    6.92 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.43 us (mean   18.57) | protect p50=  17.72 us (mean   17.94) | unmap p50=  18.18 us (mean   18.36)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.44 us (mean    9.61) | protect p50=   8.71 us (mean    8.78) | unmap p50=   9.24 us (mean    9.39)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.09 us (mean    2.09) | protect p50=   1.52 us (mean    1.53) | unmap p50=   1.94 us (mean    2.05)
+step=trap_cost-4 exit=0
+=== RUN 4 systrap_smp ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/systrap_smp.rs (target/release/build/rvisor-kernel-platform/f03963a316fef532/out/systrap_smp-f03963a316fef532)
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2493.1 aggregate_mtraps_s=0.401
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2486.5 aggregate_mtraps_s=0.402
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2754.3 aggregate_mtraps_s=0.721
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2617.5 aggregate_mtraps_s=0.762
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6269.9 aggregate_mtraps_s=0.460
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=6060.8 aggregate_mtraps_s=0.495
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=60095.8 aggregate_mtraps_s=0.073
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=112060.7 aggregate_mtraps_s=0.064
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10032.9 aggregate_mtraps_s=0.100
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9924.5 aggregate_mtraps_s=0.101
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10360.1 aggregate_mtraps_s=0.193
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10120.7 aggregate_mtraps_s=0.197
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10669.0 aggregate_mtraps_s=0.346
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10741.6 aggregate_mtraps_s=0.337
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=29096.6 aggregate_mtraps_s=0.255
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=27170.0 aggregate_mtraps_s=0.245
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2513.1 aggregate_mtraps_s=0.398
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2500.4 aggregate_mtraps_s=0.400
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2753.7 aggregate_mtraps_s=0.718
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2588.0 aggregate_mtraps_s=0.768
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=97803.1 aggregate_mtraps_s=0.041
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=104055.2 aggregate_mtraps_s=0.038
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=61283.3 aggregate_mtraps_s=0.073
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=62014.1 aggregate_mtraps_s=0.070
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10068.2 aggregate_mtraps_s=0.099
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10063.3 aggregate_mtraps_s=0.099
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10335.6 aggregate_mtraps_s=0.192
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10206.9 aggregate_mtraps_s=0.195
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10427.8 aggregate_mtraps_s=0.349
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10792.0 aggregate_mtraps_s=0.360
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=25831.8 aggregate_mtraps_s=0.275
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=25755.5 aggregate_mtraps_s=0.250
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2484.3 aggregate_mtraps_s=0.403
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2488.2 aggregate_mtraps_s=0.402
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2749.7 aggregate_mtraps_s=0.722
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2621.7 aggregate_mtraps_s=0.762
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6481.4 aggregate_mtraps_s=0.493
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=6137.3 aggregate_mtraps_s=0.457
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=58813.0 aggregate_mtraps_s=0.083
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=61574.6 aggregate_mtraps_s=0.071
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10084.4 aggregate_mtraps_s=0.099
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9968.8 aggregate_mtraps_s=0.100
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10350.1 aggregate_mtraps_s=0.191
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10194.1 aggregate_mtraps_s=0.194
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10763.5 aggregate_mtraps_s=0.335
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10969.2 aggregate_mtraps_s=0.322
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=24635.3 aggregate_mtraps_s=0.282
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=37545.2 aggregate_mtraps_s=0.203
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2499.5 aggregate_mtraps_s=0.400
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2450.5 aggregate_mtraps_s=0.408
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2768.7 aggregate_mtraps_s=0.715
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2595.7 aggregate_mtraps_s=0.767
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5468.0 aggregate_mtraps_s=0.720
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=89055.0 aggregate_mtraps_s=0.045
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=47332.6 aggregate_mtraps_s=0.104
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=55608.7 aggregate_mtraps_s=0.086
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10099.4 aggregate_mtraps_s=0.099
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9911.0 aggregate_mtraps_s=0.101
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10300.7 aggregate_mtraps_s=0.193
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10207.6 aggregate_mtraps_s=0.195
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=11214.1 aggregate_mtraps_s=0.325
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=11906.7 aggregate_mtraps_s=0.323
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23475.1 aggregate_mtraps_s=0.284
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=24561.3 aggregate_mtraps_s=0.267
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2491.3 aggregate_mtraps_s=0.401
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2510.3 aggregate_mtraps_s=0.398
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2790.0 aggregate_mtraps_s=0.710
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2608.8 aggregate_mtraps_s=0.765
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5403.0 aggregate_mtraps_s=0.725
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=68244.7 aggregate_mtraps_s=0.058
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=36503.2 aggregate_mtraps_s=0.166
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=50482.8 aggregate_mtraps_s=0.093
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10082.9 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10112.2 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10297.0 aggregate_mtraps_s=0.194
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10179.3 aggregate_mtraps_s=0.194
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=11518.6 aggregate_mtraps_s=0.296
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10249.6 aggregate_mtraps_s=0.365
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=28782.0 aggregate_mtraps_s=0.256
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=28829.4 aggregate_mtraps_s=0.232
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2493 (2484-2513) | 0.401 (0.398-0.403) |
+| spin_ns=50us | 1 | separate spaces | 2488 (2451-2510) | 0.402 (0.398-0.408) |
+| spin_ns=50us | 2 | same space | 2754 (2750-2790) | 0.718 (0.710-0.722) |
+| spin_ns=50us | 2 | separate spaces | 2609 (2588-2622) | 0.765 (0.762-0.768) |
+| spin_ns=50us | 4 | same space | 6270 (5403-97803) | 0.493 (0.041-0.725) |
+| spin_ns=50us | 4 | separate spaces | 68245 (6061-104055) | 0.058 (0.038-0.495) |
+| spin_ns=50us | 8 | same space | 58813 (36503-61283) | 0.083 (0.073-0.166) |
+| spin_ns=50us | 8 | separate spaces | 61575 (50483-112061) | 0.071 (0.064-0.093) |
+| spin_ns=0 | 1 | same space | 10083 (10033-10099) | 0.099 (0.099-0.100) |
+| spin_ns=0 | 1 | separate spaces | 9969 (9911-10112) | 0.100 (0.099-0.101) |
+| spin_ns=0 | 2 | same space | 10336 (10297-10360) | 0.193 (0.191-0.194) |
+| spin_ns=0 | 2 | separate spaces | 10194 (10121-10208) | 0.195 (0.194-0.197) |
+| spin_ns=0 | 4 | same space | 10764 (10428-11519) | 0.335 (0.296-0.349) |
+| spin_ns=0 | 4 | separate spaces | 10792 (10250-11907) | 0.337 (0.322-0.365) |
+| spin_ns=0 | 8 | same space | 25832 (23475-29097) | 0.275 (0.255-0.284) |
+| spin_ns=0 | 8 | separate spaces | 27170 (24561-37545) | 0.245 (0.203-0.267) |
+step=systrap_smp-4 exit=0
+=== RUN 5 trap_cost ===
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.227 us (227.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   30.38 us | p50=   26.80 us | p95=   35.69 us | p99=   39.68 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.14 us | p50=   10.08 us | p95=   10.27 us | p99=   13.32 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.46 us | p95=    2.51 us | p99=    2.82 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   60.91 us | p50=   60.48 us | p95=   66.13 us | p99=   70.82 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   21.39 us | p50=   21.21 us | p95=   21.88 us | p99=   26.49 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.75 us | p50=    5.69 us | p95=    5.93 us | p99=    7.02 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.63 us (mean   18.95) | protect p50=  17.93 us (mean   18.09) | unmap p50=  18.39 us (mean   18.48)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.86 us (mean   10.01) | protect p50=   9.05 us (mean    9.17) | unmap p50=   9.78 us (mean    9.94)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.00 us (mean    2.02) | protect p50=   1.44 us (mean    1.43) | unmap p50=   1.87 us (mean    1.99)
+step=trap_cost-5 exit=0
+=== RUN 5 systrap_smp ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/systrap_smp.rs (target/release/build/rvisor-kernel-platform/f03963a316fef532/out/systrap_smp-f03963a316fef532)
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2553.2 aggregate_mtraps_s=0.392
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2589.3 aggregate_mtraps_s=0.386
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2847.1 aggregate_mtraps_s=0.689
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2633.5 aggregate_mtraps_s=0.744
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5710.8 aggregate_mtraps_s=0.463
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=6625.6 aggregate_mtraps_s=0.491
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=68859.5 aggregate_mtraps_s=0.094
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=117385.3 aggregate_mtraps_s=0.063
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10044.0 aggregate_mtraps_s=0.100
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10057.0 aggregate_mtraps_s=0.099
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10184.4 aggregate_mtraps_s=0.196
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10268.9 aggregate_mtraps_s=0.194
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=8909.0 aggregate_mtraps_s=0.419
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=8405.4 aggregate_mtraps_s=0.377
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23775.2 aggregate_mtraps_s=0.320
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=33698.7 aggregate_mtraps_s=0.222
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2517.9 aggregate_mtraps_s=0.397
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2583.0 aggregate_mtraps_s=0.387
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2730.1 aggregate_mtraps_s=0.725
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2672.7 aggregate_mtraps_s=0.734
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6037.1 aggregate_mtraps_s=0.482
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5369.4 aggregate_mtraps_s=0.738
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=60363.6 aggregate_mtraps_s=0.074
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=30453.0 aggregate_mtraps_s=0.161
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10003.6 aggregate_mtraps_s=0.100
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10025.6 aggregate_mtraps_s=0.100
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10184.1 aggregate_mtraps_s=0.196
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10155.6 aggregate_mtraps_s=0.196
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=8196.5 aggregate_mtraps_s=0.464
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10011.7 aggregate_mtraps_s=0.360
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22746.3 aggregate_mtraps_s=0.304
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=24677.4 aggregate_mtraps_s=0.272
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2517.9 aggregate_mtraps_s=0.397
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2580.4 aggregate_mtraps_s=0.388
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2729.2 aggregate_mtraps_s=0.728
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2619.2 aggregate_mtraps_s=0.747
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6218.9 aggregate_mtraps_s=0.557
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5398.8 aggregate_mtraps_s=0.720
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=61833.6 aggregate_mtraps_s=0.074
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=50777.0 aggregate_mtraps_s=0.090
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=10049.0 aggregate_mtraps_s=0.100
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10061.6 aggregate_mtraps_s=0.099
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10187.5 aggregate_mtraps_s=0.196
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10246.3 aggregate_mtraps_s=0.194
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9342.8 aggregate_mtraps_s=0.360
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9645.2 aggregate_mtraps_s=0.385
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=20744.5 aggregate_mtraps_s=0.320
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=26341.7 aggregate_mtraps_s=0.244
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2514.7 aggregate_mtraps_s=0.398
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2569.8 aggregate_mtraps_s=0.389
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2690.5 aggregate_mtraps_s=0.732
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2628.2 aggregate_mtraps_s=0.751
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=6416.9 aggregate_mtraps_s=0.499
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5945.8 aggregate_mtraps_s=0.483
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=36795.7 aggregate_mtraps_s=0.128
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=42150.9 aggregate_mtraps_s=0.128
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9986.9 aggregate_mtraps_s=0.100
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9993.3 aggregate_mtraps_s=0.100
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10132.3 aggregate_mtraps_s=0.196
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10181.9 aggregate_mtraps_s=0.195
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10500.8 aggregate_mtraps_s=0.360
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9972.4 aggregate_mtraps_s=0.358
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=20964.6 aggregate_mtraps_s=0.312
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=19426.5 aggregate_mtraps_s=0.319
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2505.3 aggregate_mtraps_s=0.399
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2570.6 aggregate_mtraps_s=0.389
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2711.2 aggregate_mtraps_s=0.727
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2632.5 aggregate_mtraps_s=0.744
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=84714.9 aggregate_mtraps_s=0.047
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4472.3 aggregate_mtraps_s=0.706
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=67021.0 aggregate_mtraps_s=0.074
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=59440.8 aggregate_mtraps_s=0.073
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9963.5 aggregate_mtraps_s=0.100
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=10134.6 aggregate_mtraps_s=0.099
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=10120.0 aggregate_mtraps_s=0.196
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=10119.9 aggregate_mtraps_s=0.197
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9738.2 aggregate_mtraps_s=0.389
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=8832.4 aggregate_mtraps_s=0.431
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=25606.0 aggregate_mtraps_s=0.294
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=25743.5 aggregate_mtraps_s=0.263
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2518 (2505-2553) | 0.397 (0.392-0.399) |
+| spin_ns=50us | 1 | separate spaces | 2580 (2570-2589) | 0.388 (0.386-0.389) |
+| spin_ns=50us | 2 | same space | 2729 (2690-2847) | 0.727 (0.689-0.732) |
+| spin_ns=50us | 2 | separate spaces | 2632 (2619-2673) | 0.744 (0.734-0.751) |
+| spin_ns=50us | 4 | same space | 6219 (5711-84715) | 0.482 (0.047-0.557) |
+| spin_ns=50us | 4 | separate spaces | 5399 (4472-6626) | 0.706 (0.483-0.738) |
+| spin_ns=50us | 8 | same space | 61834 (36796-68860) | 0.074 (0.074-0.128) |
+| spin_ns=50us | 8 | separate spaces | 50777 (30453-117385) | 0.090 (0.063-0.161) |
+| spin_ns=0 | 1 | same space | 10004 (9964-10049) | 0.100 (0.100-0.100) |
+| spin_ns=0 | 1 | separate spaces | 10057 (9993-10135) | 0.099 (0.099-0.100) |
+| spin_ns=0 | 2 | same space | 10184 (10120-10187) | 0.196 (0.196-0.196) |
+| spin_ns=0 | 2 | separate spaces | 10182 (10120-10269) | 0.195 (0.194-0.197) |
+| spin_ns=0 | 4 | same space | 9343 (8197-10501) | 0.389 (0.360-0.464) |
+| spin_ns=0 | 4 | separate spaces | 9645 (8405-10012) | 0.377 (0.358-0.431) |
+| spin_ns=0 | 8 | same space | 22746 (20745-25606) | 0.312 (0.294-0.320) |
+| spin_ns=0 | 8 | separate spaces | 25744 (19426-33699) | 0.263 (0.222-0.319) |
+step=systrap_smp-5 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: runsc_scoreboard x5 at 3644f3d9</summary>
+
+```text
+3644f3d9 [platform] arm64 seccomp-trap: cheaper map (fd cache, pwrite64 reply): map 3.1 -> 1.0 us, fault 4.5 -> 2.4 us (#485)
+=== RUN 1 runsc_scoreboard ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   216.89 ns ( 0.217 us) | writeio=   266.59 ns | page_fault=  1.297 us (mmap+fault=  1.301 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3977.20 ns ( 3.977 us) | writeio=  4463.75 ns | page_fault=  1.993 us (mmap+fault=  2.054 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 19878.42 ns (19.878 us) | writeio= 20897.66 ns | page_fault=  2.262 us (mmap+fault=  2.332 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2486.94 ns ( 2.487 us) | writeio=  2902.64 ns | lazy_pf=  7.573 us (mmap+pf=  7.588 us, faults=1024) | eager_mmap= 1.605 us (mmap+pf= 1.638 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 10121.52 ns (10.122 us) | writeio= 10564.76 ns | lazy_pf= 22.621 us (mmap+pf= 22.661 us, faults=1024) | eager_mmap= 1.787 us (mmap+pf= 1.838 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 26285.57 ns (26.286 us) | writeio= 34846.91 ns | lazy_pf= 41.103 us (mmap+pf= 41.172 us, faults=1024) | eager_mmap= 1.797 us (mmap+pf= 1.904 us, faults=0)
+step=runsc_scoreboard-1 exit=0
+=== RUN 2 runsc_scoreboard ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   217.73 ns ( 0.218 us) | writeio=   261.19 ns | page_fault=  1.245 us (mmap+fault=  1.247 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  4060.61 ns ( 4.061 us) | writeio=  4319.70 ns | page_fault=  2.103 us (mmap+fault=  2.226 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20087.07 ns (20.087 us) | writeio= 20977.43 ns | page_fault=  2.186 us (mmap+fault=  2.243 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2579.26 ns ( 2.579 us) | writeio=  2845.12 ns | lazy_pf=  7.628 us (mmap+pf=  7.646 us, faults=1024) | eager_mmap= 1.742 us (mmap+pf= 1.774 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 10089.28 ns (10.089 us) | writeio= 10327.89 ns | lazy_pf= 22.788 us (mmap+pf= 22.821 us, faults=1024) | eager_mmap= 1.859 us (mmap+pf= 1.909 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 29394.98 ns (29.395 us) | writeio= 32006.97 ns | lazy_pf= 40.518 us (mmap+pf= 40.593 us, faults=1024) | eager_mmap= 1.713 us (mmap+pf= 1.812 us, faults=0)
+step=runsc_scoreboard-2 exit=0
+=== RUN 3 runsc_scoreboard ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   216.61 ns ( 0.217 us) | writeio=   260.64 ns | page_fault=  1.271 us (mmap+fault=  1.274 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3703.17 ns ( 3.703 us) | writeio=  4625.40 ns | page_fault=  1.859 us (mmap+fault=  1.895 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20113.35 ns (20.113 us) | writeio= 20892.34 ns | page_fault=  2.117 us (mmap+fault=  2.178 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2467.36 ns ( 2.467 us) | writeio=  2844.87 ns | lazy_pf=  7.475 us (mmap+pf=  7.501 us, faults=1024) | eager_mmap= 1.778 us (mmap+pf= 1.807 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 10093.94 ns (10.094 us) | writeio= 10386.49 ns | lazy_pf= 22.883 us (mmap+pf= 22.921 us, faults=1024) | eager_mmap= 1.660 us (mmap+pf= 1.719 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 26379.17 ns (26.379 us) | writeio= 26966.58 ns | lazy_pf= 41.232 us (mmap+pf= 41.313 us, faults=1024) | eager_mmap= 1.743 us (mmap+pf= 1.843 us, faults=0)
+step=runsc_scoreboard-3 exit=0
+=== RUN 4 runsc_scoreboard ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   218.96 ns ( 0.219 us) | writeio=   262.06 ns | page_fault=  1.272 us (mmap+fault=  1.275 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3779.56 ns ( 3.780 us) | writeio=  4479.27 ns | page_fault=  2.060 us (mmap+fault=  2.095 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 19923.66 ns (19.924 us) | writeio= 20901.39 ns | page_fault=  2.042 us (mmap+fault=  2.093 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2522.76 ns ( 2.523 us) | writeio=  2836.98 ns | lazy_pf=  7.313 us (mmap+pf=  7.330 us, faults=1024) | eager_mmap= 1.647 us (mmap+pf= 1.680 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9953.62 ns ( 9.954 us) | writeio= 10261.51 ns | lazy_pf= 22.688 us (mmap+pf= 22.718 us, faults=1024) | eager_mmap= 1.664 us (mmap+pf= 1.714 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 28518.36 ns (28.518 us) | writeio= 32893.53 ns | lazy_pf= 50.362 us (mmap+pf= 50.433 us, faults=1024) | eager_mmap= 1.775 us (mmap+pf= 1.880 us, faults=0)
+step=runsc_scoreboard-4 exit=0
+=== RUN 5 runsc_scoreboard ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/53473434e8eaba67/out/runsc_scoreboard-53473434e8eaba67)
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   219.07 ns ( 0.219 us) | writeio=   264.15 ns | page_fault=  1.247 us (mmap+fault=  1.251 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3644.96 ns ( 3.645 us) | writeio=  4696.99 ns | page_fault=  2.009 us (mmap+fault=  2.048 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 20121.83 ns (20.122 us) | writeio= 20899.68 ns | page_fault=  1.947 us (mmap+fault=  2.010 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2436.72 ns ( 2.437 us) | writeio=  2884.20 ns | lazy_pf=  7.309 us (mmap+pf=  7.328 us, faults=1024) | eager_mmap= 1.602 us (mmap+pf= 1.633 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9894.21 ns ( 9.894 us) | writeio= 10490.10 ns | lazy_pf= 22.831 us (mmap+pf= 22.867 us, faults=1024) | eager_mmap= 1.755 us (mmap+pf= 1.808 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 27267.87 ns (27.268 us) | writeio= 35914.28 ns | lazy_pf= 49.427 us (mmap+pf= 49.507 us, faults=1024) | eager_mmap= 1.776 us (mmap+pf= 1.881 us, faults=0)
+step=runsc_scoreboard-5 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: cargo xtask bench runtime x5 at 3644f3d9</summary>
+
+```text
+3644f3d9 [platform] arm64 seccomp-trap: cheaper map (fd cache, pwrite64 reply): map 3.1 -> 1.0 us, fault 4.5 -> 2.4 us (#485)
+=== RUN 1 runtime ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.02s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 21.26s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.26 ms (min=0.20, max=0.28) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | 4.83 ms (min=4.79, max=4.85) |
+| Syscall (`getpid`) | 219.73 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | 2598.01 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 215.90 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | 2520.77 ns/call |
+| Page fault (4 KiB anon) | 1.28 us/4KiB (mmap+fault=1.29 us/4KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | 2.13 us/4KiB (mmap+fault=2.21 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | 6191.00 KiB (procs=3, anon=2016 KiB, rss=7556 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.23 ms (min=2.21, max=2.31, pages=256, stw=0.14 ms, data=1036 KiB) |
+| Restore | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.87 ms (min=2.84, max=2.88, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 7.14 us (p99=11.77 us, n=1000) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 32277.70 Mbps (4.16 ms) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9001-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+step=runtime-1 exit=0
+=== RUN 2 runtime ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.18, max=0.27) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | 4.82 ms (min=4.77, max=5.09) |
+| Syscall (`getpid`) | 217.86 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | 2606.79 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 215.67 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | 2612.47 ns/call |
+| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.25 us/4KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | 2.08 us/4KiB (mmap+fault=2.27 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | 6191.00 KiB (procs=3, anon=2016 KiB, rss=7556 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.31 ms (min=2.28, max=2.34, pages=256, stw=0.12 ms, data=1036 KiB) |
+| Restore | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.88 ms (min=2.86, max=2.88, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 6.88 us (p99=8.96 us, n=1000) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 32153.72 Mbps (4.17 ms) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9661-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+step=runtime-2 exit=0
+=== RUN 3 runtime ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.23, max=0.26) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | 4.84 ms (min=4.74, max=4.85) |
+| Syscall (`getpid`) | 219.31 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | 2521.79 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 216.95 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | 2508.77 ns/call |
+| Page fault (4 KiB anon) | 1.39 us/4KiB (mmap+fault=1.40 us/4KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | 2.05 us/4KiB (mmap+fault=2.14 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | 6191.00 KiB (procs=3, anon=2016 KiB, rss=7556 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.24 ms (min=2.21, max=2.25, pages=256, stw=0.14 ms, data=1036 KiB) |
+| Restore | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.86 ms (min=2.81, max=2.91, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 7.03 us (p99=8.31 us, n=1000) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 31535.07 Mbps (4.26 ms) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-9963-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+step=runtime-3 exit=0
+=== RUN 4 runtime ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.24, max=0.27) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | 5.04 ms (min=4.71, max=5.15) |
+| Syscall (`getpid`) | 217.51 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | 2609.48 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 222.00 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | 2586.68 ns/call |
+| Page fault (4 KiB anon) | 1.29 us/4KiB (mmap+fault=1.30 us/4KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | 2.07 us/4KiB (mmap+fault=2.15 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | 6195.00 KiB (procs=3, anon=2020 KiB, rss=7560 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.33 ms (min=2.27, max=2.38, pages=256, stw=0.15 ms, data=1036 KiB) |
+| Restore | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.86 ms (min=2.82, max=2.88, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 6.83 us (p99=8.03 us, n=1000) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 32500.45 Mbps (4.13 ms) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10262-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+step=runtime-4 exit=0
+=== RUN 5 runtime ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running `target/debug/xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `target/release/rvisor-bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin /home/ubuntu/rvisor/target/release/rvisor-warden`
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=5 | syscall_iters=20000 | pagefault_pages=256
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.24, max=0.28) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | 4.79 ms (min=4.51, max=4.85) |
+| Syscall (`getpid`) | 221.82 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | 2644.12 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 218.31 ns/call | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | 2591.00 ns/call |
+| Page fault (4 KiB anon) | 1.30 us/4KiB (mmap+fault=1.32 us/4KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | 2.09 us/4KiB (mmap+fault=2.16 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | 6191.00 KiB (procs=3, anon=2016 KiB, rss=7556 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.25 ms (min=2.25, max=2.32, pages=256, stw=0.13 ms, data=1036 KiB) |
+| Restore | (no meaning for native host process) | (unshare -Urm OCI checkpoint unavailable: exited with exit status: 128: ; starting container: starting root container: starting sandbox: creating process: failed to load /probe: bad address) | 2.89 ms (min=2.85, max=3.05, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 6.77 us (p99=9.41 us, n=1000) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 32242.02 Mbps (4.16 ms) | (exited with exit status: 128: starting container: starting root container: starting sandbox: creating process: failed to load /tmp/rvisor-runtime-bench-10563-0/rvisor_runtime_probe: bad address) | (exited with exit status: 4: tcp_error=socket errno=38) |
+step=runtime-5 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: trap_split x5 at 7847a909 (with SVE)</summary>
+
+```text
+Previous HEAD position was 3644f3d9 [platform] arm64 seccomp-trap: cheaper map (fd cache, pwrite64 reply): map 3.1 -> 1.0 us, fault 4.5 -> 2.4 us (#485)
+HEAD is now at 7847a909 [contract] AGENTS.md: main has a merge queue (issue 459) (#529)
+7847a909 [contract] AGENTS.md: main has a merge queue (issue 459) (#529)
+Seccomp:	0
+Seccomp_filters:	0
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+32768
+    Finished `bench` profile [optimized] target(s) in 0.71s
+  Executable benches/trap_split.rs (target/release/build/rvisor-kernel-platform/5c7281660d90dcc7/out/trap_split-5c7281660d90dcc7)
+step=build-trap_split exit=0
+=== RUN 1 trap_split ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_split.rs (target/release/build/rvisor-kernel-platform/5c7281660d90dcc7/out/trap_split-5c7281660d90dcc7)
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     217.6 ns | min     216.8 | max     218.7 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.4 ns | min     247.2 | max     249.3 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     308.6 ns | min     307.8 | max     309.0 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     380.7 ns | min     380.3 | max     381.5 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1696.7 ns | min    1688.4 | max    1700.0 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1728.0 ns | min    1722.9 | max    1733.0 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     644.2 ns | min     643.7 | max     645.1 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.6 ns | min     227.2 | max     230.1 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1717.2 ns | min    1711.1 | max    1723.2 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     239.0 ns | min     238.5 | max     239.5 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1968.4 ns | min    1954.7 | max    1971.2 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     337.2 ns | min     336.2 | max     338.9 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7733.4 ns | min    7161.5 | max    7776.7 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     378.5 ns | min     377.9 | max     379.3 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7682.2 ns | min    6012.7 | max    7792.5 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2631.1 ns | min    2629.8 | max    2638.6 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9947.5 ns | min    9917.1 | max    9983.8 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   91.0
+second vCPU-shaped filter (K2x2 - K2)                          72.1
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1696.7
+  beyond a filtered native svc (K3 - K2)                     1388.1
+  rt_sigreturn half (K5)                                      644.2
+  trap + SIGSYS delivery half (K3 - K5)                      1052.5
+  live NEON state effect ((K3n - K0n) - (K3 - K0))              9.5
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             250.3
+stub handler register work (K4 - K3)                           31.3
+hand-off, spin (H1)                                           337.2
+parts, spin (K4 + H1)                                        2065.2
+whole, spin (F1)                                             2631.1
+unaccounted, spin (F1 - K4 - H1)                              566.0
+parts, futex (K4 + H2)                                       9461.5
+whole, futex (F2)                                            9947.5
+unaccounted, futex (F2 - K4 - H2)                             486.0
+patched prototype, spin (P1)                                  378.5
+ceiling saving at the platform layer, spin (F1 - P1)         2252.7
+step=trap_split-1 exit=0
+=== RUN 2 trap_split ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_split.rs (target/release/build/rvisor-kernel-platform/5c7281660d90dcc7/out/trap_split-5c7281660d90dcc7)
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     218.0 ns | min     217.3 | max     218.9 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.3 ns | min     247.2 | max     248.4 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     315.0 ns | min     308.6 | max     318.1 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     362.0 ns | min     361.7 | max     362.2 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1696.5 ns | min    1690.7 | max    1712.9 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1723.5 ns | min    1719.4 | max    1727.3 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     653.0 ns | min     652.7 | max     653.6 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     227.2 ns | min     226.4 | max     230.9 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1891.6 ns | min    1888.8 | max    1894.1 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     239.5 ns | min     239.1 | max     239.9 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1977.0 ns | min    1971.2 | max    1980.3 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     251.7 ns | min     250.1 | max     256.0 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7634.4 ns | min    3946.4 | max    7711.7 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     319.6 ns | min     318.1 | max     323.1 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7700.6 ns | min    7132.5 | max    7758.7 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2496.8 ns | min    2490.9 | max    2502.2 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9926.3 ns | min    9908.6 | max    9940.8 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   97.0
+second vCPU-shaped filter (K2x2 - K2)                          47.0
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1696.5
+  beyond a filtered native svc (K3 - K2)                     1381.5
+  rt_sigreturn half (K5)                                      653.0
+  trap + SIGSYS delivery half (K3 - K5)                      1043.5
+  live NEON state effect ((K3n - K0n) - (K3 - K0))            185.9
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             259.0
+stub handler register work (K4 - K3)                           27.0
+hand-off, spin (H1)                                           251.7
+parts, spin (K4 + H1)                                        1975.2
+whole, spin (F1)                                             2496.8
+unaccounted, spin (F1 - K4 - H1)                              521.6
+parts, futex (K4 + H2)                                       9357.9
+whole, futex (F2)                                            9926.3
+unaccounted, futex (F2 - K4 - H2)                             568.4
+patched prototype, spin (P1)                                  319.6
+ceiling saving at the platform layer, spin (F1 - P1)         2177.2
+step=trap_split-2 exit=0
+=== RUN 3 trap_split ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_split.rs (target/release/build/rvisor-kernel-platform/5c7281660d90dcc7/out/trap_split-5c7281660d90dcc7)
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     216.5 ns | min     215.9 | max     217.1 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.6 ns | min     247.5 | max     248.2 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     304.5 ns | min     303.8 | max     305.7 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     368.4 ns | min     367.9 | max     369.0 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1702.8 ns | min    1700.9 | max    1707.1 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1737.3 ns | min    1730.1 | max    1753.2 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     647.8 ns | min     647.3 | max     648.8 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.2 ns | min     227.5 | max     228.8 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1700.5 ns | min    1698.4 | max    1706.0 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     238.5 ns | min     238.0 | max     238.9 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1958.0 ns | min    1955.6 | max    1960.5 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     361.4 ns | min     360.7 | max     362.3 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7723.3 ns | min    7415.0 | max    7795.6 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     412.3 ns | min     412.0 | max     413.2 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7729.3 ns | min    7593.3 | max    7762.6 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2532.0 ns | min    2527.6 | max    2542.4 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9839.3 ns | min    9800.5 | max    9871.1 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   88.0
+second vCPU-shaped filter (K2x2 - K2)                          63.9
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1702.8
+  beyond a filtered native svc (K3 - K2)                     1398.4
+  rt_sigreturn half (K5)                                      647.8
+  trap + SIGSYS delivery half (K3 - K5)                      1055.0
+  live NEON state effect ((K3n - K0n) - (K3 - K0))            -14.0
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             233.2
+stub handler register work (K4 - K3)                           34.5
+hand-off, spin (H1)                                           361.4
+parts, spin (K4 + H1)                                        2098.7
+whole, spin (F1)                                             2532.0
+unaccounted, spin (F1 - K4 - H1)                              433.3
+parts, futex (K4 + H2)                                       9460.7
+whole, futex (F2)                                            9839.3
+unaccounted, futex (F2 - K4 - H2)                             378.6
+patched prototype, spin (P1)                                  412.3
+ceiling saving at the platform layer, spin (F1 - P1)         2119.6
+step=trap_split-3 exit=0
+=== RUN 4 trap_split ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_split.rs (target/release/build/rvisor-kernel-platform/5c7281660d90dcc7/out/trap_split-5c7281660d90dcc7)
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     217.1 ns | min     216.3 | max     218.0 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.5 ns | min     247.4 | max     249.0 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     304.4 ns | min     303.9 | max     312.3 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     354.9 ns | min     354.6 | max     355.5 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1716.1 ns | min    1710.8 | max    1720.0 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1724.8 ns | min    1717.5 | max    1744.5 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     644.7 ns | min     643.9 | max     649.6 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.2 ns | min     227.3 | max     234.4 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1703.8 ns | min    1700.2 | max    1711.0 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     239.5 ns | min     238.9 | max     241.9 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1968.2 ns | min    1956.2 | max    1972.9 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     352.8 ns | min     348.4 | max     355.8 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7722.1 ns | min    7019.1 | max    7817.2 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     403.1 ns | min     402.3 | max     404.0 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7803.2 ns | min    3155.1 | max    7883.2 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2513.8 ns | min    2511.7 | max    2526.7 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9845.5 ns | min    9820.7 | max    9870.9 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   87.3
+second vCPU-shaped filter (K2x2 - K2)                          50.5
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1716.1
+  beyond a filtered native svc (K3 - K2)                     1411.7
+  rt_sigreturn half (K5)                                      644.7
+  trap + SIGSYS delivery half (K3 - K5)                      1071.4
+  live NEON state effect ((K3n - K0n) - (K3 - K0))            -23.3
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             229.8
+stub handler register work (K4 - K3)                            8.7
+hand-off, spin (H1)                                           352.8
+parts, spin (K4 + H1)                                        2077.6
+whole, spin (F1)                                             2513.8
+unaccounted, spin (F1 - K4 - H1)                              436.2
+parts, futex (K4 + H2)                                       9446.9
+whole, futex (F2)                                            9845.5
+unaccounted, futex (F2 - K4 - H2)                             398.6
+patched prototype, spin (P1)                                  403.1
+ceiling saving at the platform layer, spin (F1 - P1)         2110.7
+step=trap_split-4 exit=0
+=== RUN 5 trap_split ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/trap_split.rs (target/release/build/rvisor-kernel-platform/5c7281660d90dcc7/out/trap_split-5c7281660d90dcc7)
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     218.0 ns | min     217.0 | max     218.6 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.5 ns | min     247.3 | max     250.4 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     311.8 ns | min     311.4 | max     312.5 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     370.9 ns | min     370.3 | max     371.5 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1705.4 ns | min    1701.9 | max    1718.7 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1722.4 ns | min    1719.9 | max    1727.9 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     644.6 ns | min     643.9 | max     649.0 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.3 ns | min     227.2 | max     229.1 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1707.0 ns | min    1701.9 | max    1730.0 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     238.3 ns | min     237.8 | max     239.5 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1955.2 ns | min    1954.0 | max    1973.0 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     366.5 ns | min     366.0 | max     367.1 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7797.5 ns | min    7473.3 | max    7807.8 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     419.2 ns | min     417.9 | max     419.7 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7814.0 ns | min    5867.9 | max    7940.9 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2468.4 ns | min    2465.8 | max    2475.6 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median   10030.2 ns | min    9995.3 | max   10055.1 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   93.8
+second vCPU-shaped filter (K2x2 - K2)                          59.1
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1705.4
+  beyond a filtered native svc (K3 - K2)                     1393.6
+  rt_sigreturn half (K5)                                      644.6
+  trap + SIGSYS delivery half (K3 - K5)                      1060.8
+  live NEON state effect ((K3n - K0n) - (K3 - K0))             -8.7
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             229.6
+stub handler register work (K4 - K3)                           17.1
+hand-off, spin (H1)                                           366.5
+parts, spin (K4 + H1)                                        2088.9
+whole, spin (F1)                                             2468.4
+unaccounted, spin (F1 - K4 - H1)                              379.6
+parts, futex (K4 + H2)                                       9520.0
+whole, futex (F2)                                           10030.2
+unaccounted, futex (F2 - K4 - H2)                             510.3
+patched prototype, spin (P1)                                  419.2
+ceiling saving at the platform layer, spin (F1 - P1)         2049.3
+step=trap_split-5 exit=0
+```
+
+</details>
+
+---
+
+## Native arm64 (Neoverse-V1) clean A/B: guest pointer-authentication keys on vs off (issue #537)
+
+Run by the orchestrator on request (issue #537) to replace the confounded issue #474 comparison (which compared two different commits where the keys-off build also carried #322's MM-reply cost). Here both binaries are built from a single `main` commit (`3df49926`, which includes #485) and differ **only** in the two `prctl(PR_PAC_SET_ENABLED_KEYS, ...)` blocks.
+
+### Environment
+
+- **Machine:** rented arm64 virtual machine (AWS `m7g.xlarge` spot instance), 4 vCPUs (Arm Neoverse-V1), 15 GiB RAM (`free -g`), 4 KiB pages, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws aarch64`, `paca`/`pacg` present, no `/dev/kvm`. Not bare metal, not in a container; idle (nothing else running).
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `gcc 13.3.0`, `bench` profile (optimised).
+- **Measured commits:**
+  - `keys_off` (`origin/arm64-pac-ab-off` = `3df49926`): `main` as-is (guest PAC keys disabled in every stub).
+  - `keys_on` (`origin/arm64-pac-ab-on` = `0367bd8a`): `3df49926` with only the two `PR_PAC_SET_ENABLED_KEYS` blocks removed.
+
+### Command
+
+```sh
+mkdir -p "$PWD/target/pacbench"
+for b in on off; do
+  git checkout origin/arm64-pac-ab-$b && git log --oneline -1
+  p=$(timeout 1800 cargo bench -p rvisor-kernel-platform --bench trap_cost --no-run 2>&1 | grep -o 'target/[^)]*trap_cost-[0-9a-f]*' | tail -1)
+  cp "$PWD/$p" "$PWD/target/pacbench/trap_cost_keys_$b"; echo "step=build-$b exit=$?"
+done
+for i in 1 2 3 4 5; do
+  for b in on off; do
+    echo "=== RUN $i keys_$b ==="
+    timeout 300 "$PWD/target/pacbench/trap_cost_keys_$b"
+  done
+done
+```
+
+Every build and run exited 0.
+
+### Five-round interleaved summary (`trap_cost`, median and min–max, µs)
+
+| Metric | `keys_on` (`0367bd8a`) | `keys_off` (`3df49926`) | Paired median Δ (`off − on`) | Ranges overlap? |
+|---|---:|---:|---:|---|
+| native `SYS_getpid` (mean) | 0.229 (0.228–0.236) | 0.228 (0.228–0.234) | −0.001 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` syscall p50 | 2.42 (2.39–2.52) | 2.47 (2.45–2.56) | +0.06 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` syscall p99 | 2.77 (2.75–2.87) | 2.82 (2.80–2.92) | +0.05 µs | yes |
+| `SeccompTrapPlatform (spin_ns=0)` syscall p50 | 9.96 (9.80–9.99) | 9.90 (9.74–9.94) | −0.07 µs | yes |
+| `PtracePlatform` syscall p50 | 26.14 (26.12–26.38) | 25.92 (25.80–26.47) | −0.25 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` 4 KiB fault p50 | 5.65 (5.46–5.72) | 5.60 (5.54–5.77) | −0.05 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` 4 KiB fault p99 | 6.66 (6.52–7.16) | 7.13 (6.33–7.22) | +0.17 µs | yes |
+| `SeccompTrapPlatform (spin_ns=0)` 4 KiB fault p50 | 20.64 (20.53–20.71) | 20.82 (20.50–21.06) | +0.14 µs | yes |
+| `PtracePlatform` 4 KiB fault p50 | 54.38 (39.14–64.80) | 55.42 (39.10–63.07) | +1.04 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` 4 KiB `map` p50 | 2.03 (1.99–2.13) | 2.08 (1.96–2.11) | +0.06 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` 4 KiB `protect` p50 | 1.43 (1.42–1.60) | 1.48 (1.42–1.52) | +0.05 µs | yes |
+| `SeccompTrapPlatform (spin_ns=50us)` 4 KiB `unmap` p50 | 1.92 (1.87–1.94) | 1.88 (1.85–1.92) | −0.04 µs | yes |
+| `SeccompTrapPlatform (spin_ns=0)` 4 KiB `map` / `protect` / `unmap` | 9.43 / 8.74 / 9.36 | 9.50 / 8.85 / 9.40 | +0.01 / −0.01 / +0.01 µs | yes |
+| `PtracePlatform` 4 KiB `map` / `protect` / `unmap` | 18.33 / 17.65 / 18.12 | 18.27 / 17.55 / 18.02 | −0.06 / −0.07 / −0.07 µs | yes |
+
+### Decision
+
+**Settled: keep guest pointer-authentication keys off in every stub; no per-thread variant is needed.** Every single row's 5-round min–max ranges overlap on native Neoverse-V1. On the tightest row (`SeccompTrapPlatform spin_ns=50us` syscall p50), the paired differences across the five rounds are +0.01, +0.06, −0.05, +0.16, and +0.14 µs (median +0.06 µs, ~2.5 % of 2.42 µs, with overlapping ranges 2.39–2.52 vs 2.45–2.56 µs). The 4 KiB page-fault round trip (−0.05 µs) and `unmap` (−0.04 µs) lean slightly faster with keys off, and `map`/`protect` overlap completely. Disabling guest PAC keys in every stub costs nothing outside run-to-run spread on Neoverse-V1, closing the open question from #229 and #537.
+
+<details><summary>Raw output: 5 interleaved pairs of keys_on (0367bd8a) vs keys_off (3df49926)</summary>
+
+```text
+=== RUN 1 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.229 us (229.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.83 us | p50=   26.38 us | p95=   30.34 us | p99=   35.60 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.03 us | p50=    9.96 us | p95=   10.30 us | p99=   12.59 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.45 us | p95=    2.49 us | p99=    2.81 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   45.51 us | p50=   39.14 us | p95=   57.88 us | p99=   64.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.77 us | p50=   20.59 us | p95=   21.29 us | p99=   26.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.71 us | p50=    5.65 us | p95=    5.89 us | p99=    7.05 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.42 us (mean   18.53) | protect p50=  17.72 us (mean   17.86) | unmap p50=  18.21 us (mean   18.37)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.57 us (mean    9.66) | protect p50=   8.99 us (mean    9.11) | unmap p50=   9.50 us (mean    9.67)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   1.99 us (mean    2.09) | protect p50=   1.42 us (mean    1.47) | unmap p50=   1.87 us (mean    1.91)
+step=run-1-keys_on exit=0
+=== RUN 1 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.46 us | p50=   26.28 us | p95=   26.98 us | p99=   31.11 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.93 us | p50=    9.88 us | p95=   10.21 us | p99=   12.45 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.49 us | p50=    2.46 us | p95=    2.50 us | p99=    2.82 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   54.65 us | p50=   54.51 us | p95=   59.28 us | p99=   65.26 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.67 us | p50=   20.50 us | p95=   21.07 us | p99=   25.60 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.69 us | p50=    5.60 us | p95=    5.88 us | p99=    7.22 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.10 us (mean   18.29) | protect p50=  17.44 us (mean   17.69) | unmap p50=  17.91 us (mean   18.13)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.57 us (mean    9.79) | protect p50=   8.85 us (mean    8.92) | unmap p50=   9.40 us (mean    9.52)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.08 us (mean    2.13) | protect p50=   1.52 us (mean    1.56) | unmap p50=   1.92 us (mean    2.03)
+step=run-1-keys_off exit=0
+=== RUN 2 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.29 us | p50=   26.12 us | p95=   26.77 us | p99=   30.93 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.94 us | p50=    9.87 us | p95=   10.21 us | p99=   12.43 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.43 us | p50=    2.39 us | p95=    2.45 us | p99=    2.75 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   65.24 us | p50=   64.80 us | p95=   71.20 us | p99=   75.82 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.81 us | p50=   20.64 us | p95=   21.24 us | p99=   25.82 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.53 us | p50=    5.46 us | p95=    5.74 us | p99=    6.65 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.38 us (mean   18.50) | protect p50=  17.73 us (mean   17.90) | unmap p50=  18.18 us (mean   18.50)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.30 us (mean    9.42) | protect p50=   8.65 us (mean    8.78) | unmap p50=   9.36 us (mean    9.43)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.03 us (mean    2.09) | protect p50=   1.43 us (mean    1.44) | unmap p50=   1.89 us (mean    2.00)
+step=run-2-keys_on exit=0
+=== RUN 2 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.234 us (234.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   25.98 us | p50=   25.80 us | p95=   26.51 us | p99=   30.80 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.81 us | p50=    9.74 us | p95=   10.08 us | p99=   12.18 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.48 us | p50=    2.45 us | p95=    2.49 us | p99=    2.80 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   61.01 us | p50=   63.07 us | p95=   67.21 us | p99=   73.63 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   21.24 us | p50=   21.06 us | p95=   21.71 us | p99=   26.30 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.76 us | p50=    5.69 us | p95=    5.98 us | p99=    7.13 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.27 us (mean   18.38) | protect p50=  17.55 us (mean   17.65) | unmap p50=  18.02 us (mean   18.26)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.50 us (mean    9.58) | protect p50=   8.88 us (mean    8.97) | unmap p50=   9.42 us (mean    9.61)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.09 us (mean    2.23) | protect p50=   1.48 us (mean    1.49) | unmap p50=   1.92 us (mean    1.96)
+step=run-2-keys_off exit=0
+=== RUN 3 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.230 us (229.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   28.12 us | p50=   26.14 us | p95=   38.37 us | p99=   39.40 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.05 us | p50=    9.97 us | p95=   10.34 us | p99=   12.62 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.54 us | p50=    2.52 us | p95=    2.56 us | p99=    2.87 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   48.23 us | p50=   53.96 us | p95=   57.02 us | p99=   64.69 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.89 us | p50=   20.71 us | p95=   21.32 us | p99=   25.99 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.66 us | p50=    5.60 us | p95=    5.87 us | p99=    6.52 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.18 us (mean   18.40) | protect p50=  17.54 us (mean   17.79) | unmap p50=  18.00 us (mean   18.21)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.45 us (mean    9.60) | protect p50=   8.81 us (mean    8.82) | unmap p50=   9.37 us (mean    9.55)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.09 us (mean    2.22) | protect p50=   1.45 us (mean    1.46) | unmap p50=   1.93 us (mean    1.97)
+step=run-3-keys_on exit=0
+=== RUN 3 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.09 us | p50=   25.89 us | p95=   26.68 us | p99=   30.78 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.98 us | p50=    9.90 us | p95=   10.26 us | p99=   12.62 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.49 us | p50=    2.47 us | p95=    2.52 us | p99=    2.81 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   62.48 us | p50=   62.08 us | p95=   68.21 us | p99=   72.81 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.88 us | p50=   20.72 us | p95=   21.31 us | p99=   26.09 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.84 us | p50=    5.77 us | p95=    6.04 us | p99=    7.21 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.21 us (mean   18.36) | protect p50=  17.47 us (mean   17.63) | unmap p50=  17.94 us (mean   18.09)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.43 us (mean    9.54) | protect p50=   8.78 us (mean    9.01) | unmap p50=   9.35 us (mean    9.55)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.00 us (mean    2.10) | protect p50=   1.42 us (mean    1.44) | unmap p50=   1.85 us (mean    1.99)
+step=run-3-keys_off exit=0
+=== RUN 4 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.30 us | p50=   26.12 us | p95=   26.82 us | p99=   30.81 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.06 us | p50=    9.99 us | p95=   10.33 us | p99=   12.56 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.43 us | p50=    2.40 us | p95=    2.44 us | p99=    2.76 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   51.27 us | p50=   54.38 us | p95=   65.49 us | p99=   71.40 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.89 us | p50=   20.71 us | p95=   21.43 us | p99=   26.07 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.73 us | p50=    5.66 us | p95=    5.94 us | p99=    6.66 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.33 us (mean   18.52) | protect p50=  17.65 us (mean   17.79) | unmap p50=  18.12 us (mean   18.30)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.31 us (mean    9.50) | protect p50=   8.66 us (mean    8.74) | unmap p50=   9.24 us (mean    9.33)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.02 us (mean    2.03) | protect p50=   1.43 us (mean    1.49) | unmap p50=   1.92 us (mean    2.03)
+step=run-4-keys_on exit=0
+=== RUN 4 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (228.2 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   30.08 us | p50=   26.47 us | p95=   36.99 us | p99=   40.31 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.99 us | p50=    9.92 us | p95=   10.25 us | p99=   12.54 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.58 us | p50=    2.56 us | p95=    2.60 us | p99=    2.92 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   58.56 us | p50=   55.42 us | p95=   66.85 us | p99=   73.04 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   21.03 us | p50=   20.85 us | p95=   21.48 us | p99=   26.13 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.68 us | p50=    5.59 us | p95=    5.83 us | p99=    6.57 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.27 us (mean   18.38) | protect p50=  17.62 us (mean   17.73) | unmap p50=  18.05 us (mean   18.20)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.62 us (mean    9.78) | protect p50=   8.91 us (mean    8.95) | unmap p50=   9.43 us (mean    9.53)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.11 us (mean    2.26) | protect p50=   1.52 us (mean    1.51) | unmap p50=   1.88 us (mean    1.92)
+step=run-4-keys_off exit=0
+=== RUN 5 keys_on ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.236 us (235.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.38 us | p50=   26.21 us | p95=   26.93 us | p99=   31.10 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.90 us | p50=    9.80 us | p95=   10.20 us | p99=   12.30 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.44 us | p50=    2.42 us | p95=    2.49 us | p99=    2.77 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   53.59 us | p50=   62.49 us | p95=   67.21 us | p99=   73.39 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.72 us | p50=   20.53 us | p95=   21.29 us | p99=   26.11 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.81 us | p50=    5.72 us | p95=    6.00 us | p99=    7.16 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.21 us (mean   18.42) | protect p50=  17.55 us (mean   17.77) | unmap p50=  17.99 us (mean   18.26)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.43 us (mean    9.57) | protect p50=   8.74 us (mean    8.80) | unmap p50=   9.29 us (mean    9.36)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.13 us (mean    2.13) | protect p50=   1.60 us (mean    1.64) | unmap p50=   1.94 us (mean    2.07)
+step=run-5-keys_on exit=0
+=== RUN 5 keys_off ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.229 us (228.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.09 us | p50=   25.92 us | p95=   26.61 us | p99=   30.71 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.02 us | p50=    9.94 us | p95=   10.28 us | p99=   12.63 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.58 us | p50=    2.56 us | p95=    2.60 us | p99=    2.90 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   44.01 us | p50=   39.10 us | p95=   55.91 us | p99=   61.74 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.99 us | p50=   20.82 us | p95=   21.49 us | p99=   26.38 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.61 us | p50=    5.54 us | p95=    5.82 us | p99=    6.33 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.34 us (mean   18.51) | protect p50=  17.66 us (mean   17.78) | unmap p50=  18.13 us (mean   18.31)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.44 us (mean    9.58) | protect p50=   8.73 us (mean    8.78) | unmap p50=   9.30 us (mean    9.43)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   1.96 us (mean    2.00) | protect p50=   1.46 us (mean    1.45) | unmap p50=   1.87 us (mean    2.01)
+step=run-5-keys_off exit=0
+```
+
+</details>
+
+---
+
+# arm64 `SeccompTrapPlatform` Fork & Address-Space Lifecycle (`fork_cost`)
+
+Profiling `SeccompTrapPlatform` on arm64 (`fork_cost`, commit `7dd207b5`) showed that 85% of a fork-and-exit address-space lifecycle (873 µs in a single-run profile) sat in three places: `new_address_space` (~407 µs), spawning slot 0 lazily inside `first run` (~157 µs), and synchronous `wait4` inside `destroy_address_space` (~181 µs).
+
+`bb672646` (from `4eff70b6`) makes three changes in `src/systrap/arm64.rs`:
+1. **Eager slot 0 in `StubProcess::spawn`:** pre-spawns vCPU slot 0 before any guest code has ever run (using `pidfd_open` + `STATE_STUB_READY` without `/proc/<tid>/status`; slots spawned after guest code may have run keep full `/proc` verification).
+2. **Synchronous guest-memory revocation + deferred reap:** `destroy_address_space` unmaps `[0, stub_base)` on Thread 0 (flushing TLBs across all CPUs), sends `SIGKILL` to every vCPU process and the stub, and hands `wait4` reaping to a background keeper thread (falling back to synchronous `terminate_and_reap` whenever `Arc::strong_count > 1` or revocation/kill fails). `Drop for SeccompTrapPlatform` drains the keeper synchronously.
+3. **Single-thread `StubKeeper` with one pristine spare stub:** activates only on the second `new_address_space()` (zero overhead for single-space sandboxes), keeps at most one never-used spare stub (with slot 0 parked), waits if a spare is already in flight instead of double-spawning, and reaps an idle spare after 2 s.
+
+An alternative two-thread design (splitting `wait4` reaping onto a separate reaper thread) was also measured and discarded: it was slower in the same VM (Part 1 whole lifecycle 621.6 vs 570.8 µs; Part 2 `fork_guest` 731.7/758.6/799.4 vs 705.3/745.6/774.8 µs) due to kernel lock contention across concurrent `clone` and `wait4`, while adding a second thread.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden`) and `bench` profile (`fork_cost`).
+- **Commits:** baseline `7dd207b5` vs `bb672646` (identical outside `src/systrap/arm64.rs`), built into separate binaries and run interleaved over 3 rounds in one container.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && FORK_COST_ITERS=100 FORK_COST_ROUNDS=3 FORK_COST_FORKS=200 cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A/B summary (`7dd207b5` vs `bb672646`, median (min–max) in µs)
+
+| Row | baseline (`7dd207b5`) | eager slot 0 + `StubKeeper` (`bb672646`) | Delta (medians) |
+|---|---:|---:|---:|
+| Part 1: `new_address_space` p50 | 335.5 (334.8–347.0) | 413.7 (390.8–417.9) | +23% (now includes eager slot 0 when tight loop outruns 1 spare; 0.2–0.3 µs on spare hit) |
+| Part 1: `first run (to trap)` p50 | 149.2 (149.1–152.0) | 22.4 (19.2–22.8) | **6.7x faster** |
+| Part 1: `destroy_address_space` p50 | 158.7 (157.7–162.5) | 11.0 (11.0–11.1) | **14.4x faster** |
+| Part 1: `whole life cycle` p50 | 747.2 (742.2–757.8) | 578.1 (550.0–581.8) | **-22.6%** |
+| Part 2: `rvisor-warden systrap` (0 dirty) | 895.4 (895.2–914.1) | 700.4 (694.9–703.0) | **-21.8%** |
+| Part 2: `rvisor-warden systrap` (64 dirty) | 931.1 (929.7–939.2) | 728.8 (724.0–737.4) | **-21.7%** |
+| Part 2: `rvisor-warden systrap` (1024 dirty) | 998.1 (997.1–1012.4) | 768.5 (763.8–776.9) | **-23.0%** |
+| Part 2: native Linux (0 / 64 / 1024 dirty) | 61.5 / 70.9 / 85.4 | 62.1 / 70.3 / 85.3 | — |
+
+## Decision
+
+**Adopt eager `/proc`-free slot 0 + non-blocking `DyingStubs` reap sweep (`4e7ee901`), dropping `StubKeeper` and its background thread / spare stub:**
+
+1. **Baseline vs eager slot 0 + deferred reap (`7dd207b5` vs `bb672646`, above):** cuts end-to-end `rvisor-warden systrap` fork cost by 22–23% with non-overlapping spreads across all 3 interleaved rounds.
+2. **Follow-up 3-round interleaved A/B: `StubKeeper` (`45b45427`) vs `DyingStubs` (`4e7ee901`, matching x86-64 `23f7c459`):** `DyingStubs` drops the per-platform background keeper thread, `Condvar`, and 2 s idle spare stub (~175 fewer net lines; ~205 fewer in `src/systrap/arm64.rs`) and sweeps already-exited stubs without blocking on each `new_address_space` / `destroy_address_space` (capped at `MAX_DYING_STUBS = 8`, drained synchronously on `Drop`). Measured strictly interleaved (A1, B1, A2, B2, A3, B3) in `rvisor-dev:arm64` (`n=200`, `warmup=10` for Part 1; 300 forks/run for Part 2; CPU time via `wait4` `rusage` `ru_utime + ru_stime` minus a 0-fork baseline of the same command):
+
+| Row | `StubKeeper` (`45b45427`) | `DyingStubs` (`4e7ee901`) | Delta (`DyingStubs` vs `StubKeeper`) |
+|---|---:|---:|---:|
+| Part 1: `new_address_space` p50 (µs) | 409.2 (405.8–413.6) | 411.4 (401.5–413.4) | +2.2 µs (overlapping) |
+| Part 1: `map x32` p50 (µs) | 84.0 (82.2–84.7) | 82.0 (81.8–83.5) | -2.0 µs (overlapping) |
+| Part 1: `first run (to trap)` p50 (µs) | 23.5 (22.8–24.2) | 24.5 (24.0–24.7) | +1.0 µs (overlapping) |
+| Part 1: `unmap x32` p50 (µs) | 34.5 (34.2–34.7) | 34.5 (34.1–34.8) | 0.0 µs (dead heat) |
+| Part 1: `destroy_address_space` p50 (µs) | 11.1 (10.8–12.1) | 12.0 (11.0–12.3) | +0.9 µs (overlapping) |
+| Part 1: `whole life cycle` p50 (µs) | 567.1 (566.4–590.7) | 571.3 (565.6–588.5) | +4.2 µs (overlapping) |
+| Part 2: `0 / 0` wall (µs/fork) | 705.9 (697.1–745.7) | 713.3 (691.8–740.4) | +7.4 µs (+1.0%, overlapping) |
+| Part 2: `0 / 0` CPU (µs/fork) | 1673.0 (1657.3–1739.4) | 1681.0 (1657.3–1709.0) | +8.0 µs (+0.5%, overlapping) |
+| Part 2: `64 / 4` wall (µs/fork) | 730.1 (729.2–739.5) | 732.0 (731.0–736.1) | +1.9 µs (+0.3%, overlapping) |
+| Part 2: `64 / 4` CPU (µs/fork) | 1796.8 (1777.2–1814.4) | 1795.9 (1793.3–1804.3) | -0.9 µs (-0.05%, dead heat) |
+| Part 2: `1024 / 16` wall (µs/fork) | 821.8 (781.2–823.1) | 789.6 (784.3–793.9) | **-32.2 µs (-3.9%)** |
+| Part 2: `1024 / 16` CPU (µs/fork) | 2087.7 (2002.3–2109.6) | 2009.9 (2005.2–2043.4) | **-77.8 µs (-3.7%)** |
+
+`StubKeeper` gives no wall-time or CPU-time win on arm64 (dead heat on `0/0` and `64/4`; `DyingStubs` is 3.9% faster wall and 3.7% lower CPU at `1024/16` with tighter spread) while costing a background thread, an idle spare stub process, and ~205 extra lines in `arm64.rs`. Open: measure with `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw 3-round interleaved A/B lines: <code>StubKeeper</code> (<code>45b45427</code>) vs <code>DyingStubs</code> (<code>4e7ee901</code>)</summary>
+
+```text
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us, R1 / R2 / R3):
+  new_address_space:     A 413.6 / 409.2 / 405.8 | B 401.5 / 411.4 / 413.4
+  map x32:               A  84.7 /  82.2 /  84.0 | B  82.0 /  81.8 /  83.5
+  first run (to trap):   A  24.2 /  23.5 /  22.8 | B  24.7 /  24.5 /  24.0
+  unmap x32:             A  34.7 /  34.2 /  34.5 | B  34.1 /  34.5 /  34.8
+  destroy_address_space: A  12.1 /  10.8 /  11.1 | B  12.0 /  11.0 /  12.3
+  whole life cycle:      A 590.7 / 566.4 / 567.1 | B 565.6 / 571.3 / 588.5
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/fork | cpu us/fork):
+  dirty=0, touch=0:
+    R1: A 705.9 | 1673.0 (cpu0=4.1ms, cpuN=506.0ms [u=294.9, s=211.0]) -- B 740.4 | 1709.0 (cpu0=4.1ms, cpuN=516.8ms [u=301.3, s=215.5])
+    R2: A 697.1 | 1657.3 (cpu0=3.2ms, cpuN=500.4ms [u=291.2, s=209.2]) -- B 691.8 | 1657.3 (cpu0=3.2ms, cpuN=500.4ms [u=297.6, s=202.9])
+    R3: A 745.7 | 1739.4 (cpu0=3.2ms, cpuN=525.0ms [u=293.0, s=232.0]) -- B 713.3 | 1681.0 (cpu0=3.3ms, cpuN=507.6ms [u=307.3, s=200.3])
+  dirty=64, touch=4:
+    R1: A 739.5 | 1814.4 (cpu0=3.3ms, cpuN=547.6ms [u=358.9, s=188.7]) -- B 736.1 | 1804.3 (cpu0=3.3ms, cpuN=544.6ms [u=328.5, s=216.0])
+    R2: A 729.2 | 1796.8 (cpu0=3.4ms, cpuN=542.4ms [u=321.5, s=221.0]) -- B 731.0 | 1795.9 (cpu0=3.4ms, cpuN=542.2ms [u=326.0, s=216.2])
+    R3: A 730.1 | 1777.2 (cpu0=3.3ms, cpuN=536.5ms [u=329.9, s=206.6]) -- B 732.0 | 1793.3 (cpu0=3.8ms, cpuN=541.8ms [u=329.0, s=212.8])
+  dirty=1024, touch=16:
+    R1: A 781.2 | 2002.3 (cpu0=4.3ms, cpuN=604.9ms [u=376.0, s=229.0]) -- B 784.3 | 2005.2 (cpu0=4.2ms, cpuN=605.7ms [u=373.7, s=232.1])
+    R2: A 821.8 | 2109.6 (cpu0=4.1ms, cpuN=637.0ms [u=410.7, s=226.3]) -- B 789.6 | 2043.4 (cpu0=4.1ms, cpuN=617.1ms [u=395.1, s=222.0])
+    R3: A 823.1 | 2087.7 (cpu0=5.1ms, cpuN=631.4ms [u=406.1, s=225.3]) -- B 793.9 | 2009.9 (cpu0=4.6ms, cpuN=607.5ms [u=395.3, s=212.2])
+```
+
+</details>
+
+<details><summary>Raw interleaved A/B summary lines, 3 rounds (<code>7dd207b5</code> vs <code>bb672646</code>)</summary>
+
+```text
+=== ROUND 1 base ===
+new_address_space        | p50=    347.0 us | p10=    323.0 | p90=    376.8 | min=    286.0 | max=    415.4
+first run (to trap)      | p50=    149.1 us | p10=    136.5 | p90=    169.2 | min=    104.7 | max=    194.1
+destroy_address_space    | p50=    157.7 us | p10=     78.2 | p90=    200.0 | min=     63.9 | max=    263.1
+whole life cycle         | p50=    757.8 us | p10=    672.2 | p90=    816.5 | min=    575.9 | max=    942.9
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.5 | min=     55.6 | max=     62.4 | n=3
+rvisor-warden systrap      | median=    895.4 | min=    886.1 | max=    897.4 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.9 | min=     70.8 | max=     71.6 | n=3
+rvisor-warden systrap      | median=    931.1 | min=    930.1 | max=    932.2 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.4 | min=     85.4 | max=     86.4 | n=3
+rvisor-warden systrap      | median=   1012.4 | min=    995.4 | max=   1017.6 | n=3
+=== ROUND 1 keeper ===
+new_address_space        | p50=    390.8 us | p10=    324.4 | p90=    477.2 | min=    271.2 | max=    548.2
+first run (to trap)      | p50=     19.2 us | p10=     15.1 | p90=     26.0 | min=     13.2 | max=    113.9
+destroy_address_space    | p50=     11.0 us | p10=      9.6 | p90=     23.8 | min=      6.8 | max=     72.2
+whole life cycle         | p50=    550.0 us | p10=    462.8 | p90=    638.6 | min=    410.1 | max=    699.1
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.7 | min=     57.4 | max=     62.5 | n=3
+rvisor-warden systrap      | median=    694.9 | min=    694.8 | max=    695.8 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     69.7 | min=     69.5 | max=     70.6 | n=3
+rvisor-warden systrap      | median=    724.0 | min=    723.6 | max=    741.1 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.3 | min=     85.1 | max=     85.3 | n=3
+rvisor-warden systrap      | median=    768.5 | min=    765.9 | max=    793.7 | n=3
+=== ROUND 2 base ===
+new_address_space        | p50=    334.8 us | p10=    318.4 | p90=    371.3 | min=    304.5 | max=    402.5
+first run (to trap)      | p50=    149.2 us | p10=    135.5 | p90=    164.8 | min=    123.5 | max=    192.9
+destroy_address_space    | p50=    162.5 us | p10=     89.5 | p90=    194.4 | min=     62.5 | max=    214.9
+whole life cycle         | p50=    742.2 us | p10=    677.4 | p90=    790.5 | min=    637.0 | max=    844.4
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.8 | min=     62.1 | max=     63.1 | n=3
+rvisor-warden systrap      | median=    895.2 | min=    894.4 | max=    896.1 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.1 | min=     69.9 | max=     70.6 | n=3
+rvisor-warden systrap      | median=    929.7 | min=    925.6 | max=    930.3 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.0 | min=     81.2 | max=     85.5 | n=3
+rvisor-warden systrap      | median=    998.1 | min=    988.0 | max=   1067.7 | n=3
+=== ROUND 2 keeper ===
+new_address_space        | p50=    417.9 us | p10=    374.0 | p90=    496.8 | min=    308.2 | max=    600.5
+first run (to trap)      | p50=     22.4 us | p10=     19.3 | p90=     27.1 | min=     15.9 | max=    129.0
+destroy_address_space    | p50=     11.0 us | p10=      9.7 | p90=     24.0 | min=      7.8 | max=    106.5
+whole life cycle         | p50=    581.8 us | p10=    530.5 | p90=    659.0 | min=    454.7 | max=    783.2
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.3 | min=     58.7 | max=     62.4 | n=3
+rvisor-warden systrap      | median=    703.0 | min=    691.6 | max=    703.3 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.3 | min=     70.2 | max=     70.5 | n=3
+rvisor-warden systrap      | median=    737.4 | min=    733.6 | max=    741.7 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.8 | min=     85.1 | max=     86.0 | n=3
+rvisor-warden systrap      | median=    776.9 | min=    767.1 | max=    777.4 | n=3
+=== ROUND 3 base ===
+new_address_space        | p50=    335.5 us | p10=    322.2 | p90=    365.0 | min=    308.9 | max=    401.2
+first run (to trap)      | p50=    152.0 us | p10=    133.5 | p90=    172.1 | min=    128.5 | max=    203.7
+destroy_address_space    | p50=    158.7 us | p10=     71.1 | p90=    193.4 | min=     62.2 | max=    231.9
+whole life cycle         | p50=    747.2 us | p10=    668.9 | p90=    795.7 | min=    633.3 | max=    844.1
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.4 | min=     56.8 | max=     61.7 | n=3
+rvisor-warden systrap      | median=    914.1 | min=    897.3 | max=    920.6 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     71.0 | min=     70.5 | max=     71.8 | n=3
+rvisor-warden systrap      | median=    939.2 | min=    932.4 | max=    943.0 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.7 | min=     85.2 | max=     87.2 | n=3
+rvisor-warden systrap      | median=    997.1 | min=    993.8 | max=    998.6 | n=3
+=== ROUND 3 keeper ===
+new_address_space        | p50=    413.7 us | p10=    360.9 | p90=    497.6 | min=    329.4 | max=    610.5
+first run (to trap)      | p50=     22.8 us | p10=     18.3 | p90=     28.8 | min=     15.6 | max=     55.4
+destroy_address_space    | p50=     11.1 us | p10=      9.6 | p90=     23.8 | min=      7.5 | max=     86.1
+whole life cycle         | p50=    578.1 us | p10=    517.7 | p90=    661.5 | min=    487.8 | max=    782.5
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.1 | min=     42.0 | max=     64.2 | n=3
+rvisor-warden systrap      | median=    700.4 | min=    700.1 | max=    704.8 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.5 | min=     65.0 | max=     70.8 | n=3
+rvisor-warden systrap      | median=    728.8 | min=    726.6 | max=    740.6 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     84.7 | min=     84.7 | max=     85.6 | n=3
+rvisor-warden systrap      | median=    763.8 | min=    762.1 | max=    767.9 | n=3
+```
+
+</details>
+
+---
+
+## arm64 `SeccompTrapPlatform::run` hot-path cut (`trap_cost`, `systrap_smp`)
+
+Why: native Neoverse-V1 `trap_split` (`7847a909`) showed `436.2 ns` (`17.4 %` of `F1`) in `Platform::run` bookkeeping (`F1 - K4 - H1`). Disassembly of `SeccompTrapPlatform::run_in_slot` at `6ff75263` revealed: (1) an unconditional 528-byte `FpState` `memcpy@plt` + two `vcpu_state.inner` locks on every `run()`, bloating `run_in_slot`'s stack frame to 1,808 bytes (`sub sp, sp, #0x710`); (2) 5 `kick_mu` locks and 2 `notif_mu` locks per `run()`; (3) double/triple 288-byte `Regs` `memcpy@plt` stack bounces in `write_resume_cmd` and `read_exit_state`; and (4) global `RwLock<HashMap>` (SipHash) contention on `spaces` and `vcpus` across concurrent vCPUs.
+
+### Environment & commits
+
+- **Machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS host; Linux arm64 inside Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, THP `always`, outer Docker seccomp filter). Not measured: bare-metal arm64 Linux / Neoverse-V1 (deferred to the next batched native run).
+- **Toolchain & profile:** `rustc 1.100.0`, `cargo bench --no-run` (`bench` / optimized profile).
+- **Compared commits (same container, isolated target dirs, distinct binaries verified via `sha256sum`, strictly interleaved):**
+  - **A (`6ff75263`):** `origin/main` baseline (`run_in_slot`: 964 insns, 8 `memcpy@plt`, 21 outline atomics, 1,808 B stack frame).
+  - **B (`273e9c0c`):** atomic `fp_dirty`/`live_space`/`running`/`kick_pending` mirrors + `#[cold] #[inline(never)]` FP slow paths, 2 `kick_mu` + 1 `notif_mu` lock per `run()`, `ActiveGuard` raw slot pointer (no `Arc<Slot>` clone under `kick_mu`), direct word-wise volatile `Regs` transfer, and 64-shard cache-line-padded `ShardedMap` for `spaces`/`vcpus` (`run_in_slot`: 630 insns, 0 `memcpy@plt`, 11 outline atomics, 176 B stack frame).
+
+### Commands
+
+Single-variant reproduction:
+```sh
+cargo bench -p rvisor-kernel-platform --bench trap_cost
+cargo bench -p rvisor-kernel-platform --bench systrap_smp
+```
+
+Interleaved A/B inside `rvisor-dev:arm64`:
+1. 3 interleaved rounds of `trap_cost` + 3 interleaved rounds of `systrap_smp` (5 internal rounds each = 15 subrounds per variant; 3 s cooldown between binaries).
+2. 5 interleaved rounds of `trap_cost` under low container load (`loadavg 0.57–1.03`, 2 s cooldown) to verify the page-fault row after two background-load tail spikes in the first run.
+
+### Results
+
+#### 1. `trap_cost` (`SeccompTrapPlatform spin_ns=50us`, 5 interleaved rounds, median [min–max], µs)
+
+| Metric | A (`6ff75263`) | B (`273e9c0c`) | Delta |
+|---|---:|---:|---:|
+| `SYS_getpid` p50 | **0.88** (0.88–0.88) | **0.79** (0.79–0.83) | **−10.2 %** (non-overlapping 5/5) |
+| `SYS_getpid` mean | **0.90** (0.89–0.90) | **0.83** (0.81–1.07) | **−7.8 %** (faster 4/5) |
+| 4 KiB page-fault round trip p50 | **2.50** (2.42–2.54) | **2.42** (2.33–2.46) | **−3.2 %** (faster 4/5) |
+| 4 KiB page-fault round trip mean | **2.65** (2.56–3.14) | **2.49** (2.39–2.56) | **−6.0 %** (faster or tied 5/5) |
+| 4 KiB `map` / `protect` / `unmap` p50 | 1.08 / 0.71 / 0.83 | 1.08 / 0.67 / 0.83 | protect −5.6 % (4/5) |
+
+#### 2. `systrap_smp` (`spin_ns=50us`, 3 interleaved invocations × 5 subrounds = 15 subrounds)
+
+| vCPUs | Mode | A median of 3 runs (min–max) ns/trap | B median of 3 runs (min–max) ns/trap | Delta (ns) | Aggregate Mtraps/s (15-subround median) |
+|---:|---|---:|---:|---:|---:|
+| 1 | same space | 866 (860–886) | **845** (819–847) | **−2.4 %** (non-overlapping) | 1.154 → **1.184** (+2.6 %) |
+| 1 | separate spaces | 860 (857–883) | **834** (833–843) | **−3.0 %** (non-overlapping) | 1.159 → **1.199** (+3.5 %) |
+| 2 | same space | 1,062 (1,030–1,086) | **1,016** (965–1,027) | **−4.3 %** (non-overlapping) | 1.887 → **1.998** (+5.9 %) |
+| 2 | separate spaces | 1,012 (993–1,094) | **927** (918–946) | **−8.4 %** (non-overlapping) | 1.944 → **2.174** (+11.8 %) |
+| 4 | same space | 1,848 (1,819–1,884) | **1,643** (1,600–1,698) | **−11.1 %** (non-overlapping) | 2.046 → **2.254** (+10.2 %) |
+| 4 | separate spaces | 1,667 (1,650–1,696) | **1,419** (1,369–1,424) | **−14.9 %** (non-overlapping) | 2.218 → **2.602** (+17.3 %) |
+| 8 | same space | 3,542 (3,406–3,608) | **3,405** (3,150–3,494) | −3.9 % (overlap) | 1.791 → **1.920** (+7.2 %) |
+| 8 | separate spaces | 3,175 (2,991–3,216) | **2,693** (2,655–2,905) | **−15.2 %** (non-overlapping) | 2.003 → **2.204** (+10.0 %) |
+
+### Decision
+
+**Keep B (`273e9c0c`).** Single-vCPU `SYS_getpid` p50 drops from 0.88 to 0.79 µs (−10.2 %, non-overlapping across 5/5 rounds), 4 KiB page-fault round trip improves from 2.65 to 2.49 µs mean, and 7 of 8 `systrap_smp` rows improve with strictly non-overlapping spreads up to −15.2 % latency / +17.3 % throughput at 4–8 vCPUs. Re-verify `trap_split` `F1 - K4 - H1` on native Neoverse-V1 in the next batched native run.
+
+<details><summary>Raw output: 5-round interleaved trap_cost + 3-round interleaved systrap_smp summary (6ff75263 vs 273e9c0c)</summary>
+
+```text
+=== sha256sum ===
+39d28244a4f00f3404fc223fd53502af93cdc7b4bf88868ef3df4623c272f711  trap_cost (A 6ff75263)
+33496d7e7af14b64414f1b305053c9178d5f385496630c7f2b0a5d06b272803e  trap_cost (B 273e9c0c)
+fc727ed077da064a3c0b7992c5f220356b859e826db0dcdc87b4d942591323c8  systrap_smp (A 6ff75263)
+10540f0802d3c82a5fd79fa29be9e216855666177bbbf2dee1fa5305a19cef7f  systrap_smp (B 273e9c0c)
+
+=== 5-round interleaved trap_cost (spin_ns=50us, loadavg 0.57-1.03) ===
+R1 A: getpid mean=0.90 p50=0.88 p95=0.92 p99=1.17 | pf mean=3.14 p50=2.50 p95=3.29 p99=9.75 | mm map=1.08 protect=0.71 unmap=0.83
+R1 B: getpid mean=1.07 p50=0.83 p95=1.21 p99=4.17 | pf mean=2.49 p50=2.42 p95=2.79 p99=3.33 | mm map=1.08 protect=0.67 unmap=0.83
+R2 A: getpid mean=0.90 p50=0.88 p95=1.08 p99=1.21 | pf mean=2.99 p50=2.54 p95=3.21 p99=10.38 | mm map=1.08 protect=0.71 unmap=0.83
+R2 B: getpid mean=0.81 p50=0.79 p95=0.96 p99=1.08 | pf mean=2.42 p50=2.38 p95=2.46 p99=3.12 | mm map=1.08 protect=0.67 unmap=0.83
+R3 A: getpid mean=0.90 p50=0.88 p95=1.08 p99=1.21 | pf mean=2.65 p50=2.54 p95=3.17 p99=4.21 | mm map=1.04 protect=0.67 unmap=0.83
+R3 B: getpid mean=0.83 p50=0.79 p95=0.96 p99=1.08 | pf mean=2.39 p50=2.33 p95=2.46 p99=3.12 | mm map=1.04 protect=0.67 unmap=0.79
+R4 A: getpid mean=0.89 p50=0.88 p95=1.08 p99=1.17 | pf mean=2.57 p50=2.50 p95=2.79 p99=3.50 | mm map=1.08 protect=0.71 unmap=0.83
+R4 B: getpid mean=0.88 p50=0.79 p95=1.04 p99=2.33 | pf mean=2.55 p50=2.46 p95=3.04 p99=3.54 | mm map=1.08 protect=0.71 unmap=0.83
+R5 A: getpid mean=0.90 p50=0.88 p95=1.08 p99=1.17 | pf mean=2.56 p50=2.42 p95=3.04 p99=3.50 | mm map=1.08 protect=0.67 unmap=0.83
+R5 B: getpid mean=0.82 p50=0.79 p95=1.00 p99=1.08 | pf mean=2.56 p50=2.46 p95=3.04 p99=3.46 | mm map=1.08 protect=0.67 unmap=0.83
+
+=== 3-round interleaved systrap_smp (spin_ns=50us, outer-round medians, ns/trap) ===
+vcpus=1 same_space     : A=[886, 860, 866]  | B=[847, 845, 819]
+vcpus=1 separate_spaces: A=[883, 857, 860]  | B=[834, 843, 833]
+vcpus=2 same_space     : A=[1086, 1030, 1062] | B=[965, 1027, 1016]
+vcpus=2 separate_spaces: A=[1094, 1012, 993]  | B=[927, 918, 946]
+vcpus=4 same_space     : A=[1884, 1819, 1848] | B=[1698, 1643, 1600]
+vcpus=4 separate_spaces: A=[1696, 1650, 1667] | B=[1369, 1424, 1419]
+vcpus=8 same_space     : A=[3608, 3542, 3406] | B=[3494, 3150, 3405]
+vcpus=8 separate_spaces: A=[3216, 3175, 2991] | B=[2655, 2905, 2693]
+
+---
 
 # x86-64 `SeccompTrapPlatform` hand-off wait policy (`systrap_wait`): adaptive spin
 
@@ -6592,7 +9338,90 @@ cpus=32 done | loadavg 32.26 43.07 57.72
 
 </details>
 
+---
 
+# arm64 `SeccompTrapPlatform` Pipelined Slot-0 Spawn (`fork_cost`)
+
+Sub-phase profiling of `StubProcess::spawn` on arm64 (527.2 µs p50 in `rvisor-dev:arm64`) showed that three serialized `seccomp(SECCOMP_SET_MODE_FILTER)` calls took 43% of spawn time (`77.7 µs` Thread 1 `vcpu_bpf`, `76.9 µs` Thread 0 `mm_bpf`, `73.5 µs` slot 0 `noclone_fprog`), and eager slot-0 spawn (`148.5 µs`) sat serially behind `wait_for_mm_ack(0)` (`88.0 µs`) and `post_boot_install` (`8.9 µs`).
+
+`350527f6` (pipelined slot-0 spawn, `+59` net lines in `src/systrap/arm64.rs` against `main`: 109 insertions, 50 deletions) makes three minimal changes:
+1. **Bootstrap altstack `mprotect`:** child bootstrap marks slot 0's usable altstack `PROT_RW` (failing closed on error), eliminating the slot-0 `rpc_mprotect_locked` MM RPC.
+2. **Pipelined kick on `STATE_STUB_READY`:** `StubProcess::spawn` kicks slot 0 (`spawn_seq = 1`, `slot0_pending = true`) immediately upon Thread 1's `STATE_STUB_READY` — before `wait_for_mm_ack(0)`, `recv_fd(notif_fd)`, `CMD_FD_INSTALL`, and `notif_watcher.register` — and returns without waiting for slot 0. Because slot 0 is cloned with `CLONE_FILES`, Thread 0's `close(notif_fd)` closes `notif_fd` in the shared fd table before `wait_for_mm_ack(0)` completes.
+3. **Lazy adoption on first `bind_slot`:** the first `run()` adopts the pending slot 0 under `mm_lock` (`guest_may_have_run = false`, since no guest code has ever run). If the space is destroyed or the platform is dropped before any `run()`, `kill(stub_pid, SIGKILL)` kills the stub and slot 0 dies via `PR_SET_PDEATHSIG(SIGKILL)` or its immediate `getppid() != stub_pid` check.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM; loadavg `4.26 / 4.00` during Part 1). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden`) and `bench` profile (`fork_cost`), built in an isolated `CARGO_TARGET_DIR` inside one container invocation.
+- **Commits:** A = `DyingStubs` (`b7998c0a`) vs B = `DyingStubs + Pipelined Slot 0` (`350527f6`, identical except `src/systrap/arm64.rs`), strictly interleaved (`A1, B1, A2, B2, A3, B3`).
+- **Not measured here:** bare-metal arm64 Linux (Neoverse-V1), `runsc` comparator, x86-64.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A/B summary (`b7998c0a` vs `350527f6`, median (min–max))
+
+### Part 1: `SeccompTrapPlatform` (`spin_ns = 50 µs`, `n = 200`, `warmup = 10`, p50 µs)
+
+| Phase | `DyingStubs` (`b7998c0a`) | + Pipelined Slot 0 (`350527f6`) | Delta (medians) |
+|---|---:|---:|---:|
+| `new_address_space` | 539.0 (528.4–585.8) | **416.3** (400.7–417.5) | **-122.7 µs (-22.8%)** |
+| `map x32` | 70.3 (69.9–72.5) | **53.9** (53.8–55.0) | **-16.4 µs (-23.3%)** |
+| `new_vcpu` | 0.2 (0.2–0.2) | 0.2 (0.2–0.2) | 0.0 µs |
+| `first run (to trap)` | 20.8 (20.6–20.8) | **8.4** (7.9–11.1) | **-12.4 µs (-59.6%)** |
+| `second run` | 1.0 (1.0–1.0) | 1.0 (1.0–1.0) | 0.0 µs |
+| `unmap x32` | 32.5 (31.8–33.8) | 32.6 (32.2–32.9) | +0.1 µs |
+| `destroy_vcpu` | 0.2 (0.1–0.2) | 0.2 (0.2–0.2) | 0.0 µs |
+| `destroy_address_space` | 23.7 (22.1–25.8) | 24.4 (23.0–24.9) | +0.7 µs |
+| **`whole life cycle`** | **693.0** (679.1–749.8) | **548.2** (532.1–551.3) | **-144.8 µs (-20.9%)** |
+
+### Part 2: `rvisor-warden --platform=systrap` `fork_guest` (300 forks/run; wall & `wait4` `rusage` CPU minus 0-fork baseline, µs/fork)
+
+| Case & Metric | `DyingStubs` (`b7998c0a`) | + Pipelined Slot 0 (`350527f6`) | Delta (medians) |
+|---|---:|---:|---:|
+| `0 / 0` wall | 892.5 (890.5–902.0) | **758.2** (732.3–783.0) | **-134.3 µs (-15.0%)** |
+| `0 / 0` CPU | 1367.6 (1366.6–1384.9) | **1253.7** (1213.7–1279.8) | **-114.0 µs (-8.3%)** |
+| `64 / 4` wall | 942.9 (942.3–949.2) | **791.9** (789.3–814.7) | **-151.0 µs (-16.0%)** |
+| `64 / 4` CPU | 1468.2 (1466.6–1472.4) | **1333.1** (1316.4–1360.8) | **-135.1 µs (-9.2%)** |
+| `1024 / 16` wall | 1014.3 (1004.9–1070.6) | **866.3** (862.4–903.6) | **-148.0 µs (-14.6%)** |
+| `1024 / 16` CPU | 1607.1 (1595.9–1682.0) | **1474.7** (1469.0–1525.6) | **-132.5 µs (-8.2%)** |
+
+## Decision
+
+**Adopt pipelined slot-0 spawn:** strictly non-overlapping wins on every wall-time and CPU-time metric across all 3 interleaved rounds (`-20.9%` Part 1 lifecycle, `-14.6%` to `-16.0%` end-to-end `fork_guest` wall time, `-8.2%` to `-9.2%` CPU time), with `+59` net lines in `src/systrap/arm64.rs` and zero new threads. Open: measure alongside `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw 3-round interleaved A/B lines: <code>b7998c0a</code> vs <code>350527f6</code></summary>
+
+```text
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us, R1 / R2 / R3):
+  new_address_space:     A 585.8 / 539.0 / 528.4 | B 416.3 / 417.5 / 400.7
+  map x32:               A  72.5 /  69.9 /  70.3 | B  53.9 /  55.0 /  53.8
+  first run (to trap):   A  20.8 /  20.6 /  20.8 | B  11.1 /   7.9 /   8.4
+  unmap x32:             A  33.8 /  32.5 /  31.8 | B  32.9 /  32.6 /  32.2
+  destroy_address_space: A  25.8 /  23.7 /  22.1 | B  24.4 /  24.9 /  23.0
+  whole life cycle:      A 749.8 / 693.0 / 679.1 | B 551.3 / 548.2 / 532.1
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/fork | cpu us/fork):
+  dirty=0, touch=0:
+    R1: A  890.5 | 1367.6 (cpu0=5.7ms, cpuN=416.0ms [u=262.7, s=153.3]) -- B 758.2 | 1253.7 (cpu0=4.6ms, cpuN=380.7ms [u=239.0, s=141.7])
+    R2: A  892.5 | 1366.6 (cpu0=3.4ms, cpuN=413.4ms [u=276.2, s=137.2]) -- B 783.0 | 1279.8 (cpu0=3.9ms, cpuN=387.9ms [u=240.3, s=147.6])
+    R3: A  902.0 | 1384.9 (cpu0=3.3ms, cpuN=418.7ms [u=259.3, s=159.4]) -- B 732.3 | 1213.7 (cpu0=3.9ms, cpuN=368.0ms [u=228.2, s=139.9])
+  dirty=64, touch=4:
+    R1: A  942.9 | 1468.2 (cpu0=3.5ms, cpuN=444.0ms [u=288.9, s=155.1]) -- B 789.3 | 1316.4 (cpu0=3.6ms, cpuN=398.5ms [u=264.2, s=134.3])
+    R2: A  949.2 | 1472.4 (cpu0=3.5ms, cpuN=445.2ms [u=287.4, s=157.9]) -- B 814.7 | 1360.8 (cpu0=3.4ms, cpuN=411.6ms [u=245.1, s=166.5])
+    R3: A  942.3 | 1466.6 (cpu0=3.8ms, cpuN=443.8ms [u=275.8, s=168.1]) -- B 791.9 | 1333.1 (cpu0=3.2ms, cpuN=403.2ms [u=248.8, s=154.4])
+  dirty=1024, touch=16:
+    R1: A 1014.3 | 1607.1 (cpu0=4.5ms, cpuN=486.6ms [u=320.8, s=165.8]) -- B 862.4 | 1469.0 (cpu0=4.1ms, cpuN=444.8ms [u=281.0, s=163.8])
+    R2: A 1004.9 | 1595.9 (cpu0=4.5ms, cpuN=483.3ms [u=325.3, s=158.0]) -- B 866.3 | 1474.7 (cpu0=4.0ms, cpuN=446.4ms [u=293.6, s=152.8])
+    R3: A 1070.6 | 1682.0 (cpu0=4.5ms, cpuN=509.1ms [u=304.9, s=204.2]) -- B 903.6 | 1525.6 (cpu0=4.6ms, cpuN=462.3ms [u=291.8, s=170.5])
+```
+
+</details>
+
+---
 # arm64 `SeccompTrapPlatform` hand-off wait policy (`systrap_wait`): adaptive spin
 
 The arm64 seccomp-trap backend had the same fixed 50 µs spin on both sides of every hand-off as x86-64 (issue 407: about 2 × 50 µs per syscall trap on one CPU, 4 × 50 µs per page fault, and the fault path already broken on two CPUs because it has three parties: warden, vCPU thread, MM thread). It now honours `SeccompTrapConfig::adaptive` with the x86-64 meaning, and the default (`adaptive_spin_ns(50_000)`) is adaptive on arm64 too:

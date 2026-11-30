@@ -54,12 +54,20 @@ pub struct MmConfig {
     /// many pages as that run already holds (sequential growth). Clamped to
     /// `>= fault_around_pages`; equal values disable growth.
     pub fault_around_max_pages: u32,
+    /// Resident read/exec file faults map up to this many already-cached contiguous
+    /// pages (aligned window, clipped to the VMA, `file_size`, and unoccupied
+    /// `ActiveState` gap) in a single `Platform::map`. `1` disables file fault-around.
+    /// Never invokes `FileBacking::page_in` for surrounding pages and never widens
+    /// write/CoW faults. See `BENCHMARKS.md` (`fork_exec_cost`).
+    pub file_fault_around_pages: u32,
 }
 
 /// Default [`MmConfig::fault_around_pages`].
 pub const DEFAULT_FAULT_AROUND_PAGES: u32 = 16;
 /// Default [`MmConfig::fault_around_max_pages`].
 pub const DEFAULT_FAULT_AROUND_MAX_PAGES: u32 = 512;
+/// Default [`MmConfig::file_fault_around_pages`].
+pub const DEFAULT_FILE_FAULT_AROUND_PAGES: u32 = 64;
 
 impl Default for MmConfig {
     fn default() -> Self {
@@ -70,6 +78,7 @@ impl Default for MmConfig {
             trampoline: TrampolineConfig::DefaultForArch,
             fault_around_pages: DEFAULT_FAULT_AROUND_PAGES,
             fault_around_max_pages: DEFAULT_FAULT_AROUND_MAX_PAGES,
+            file_fault_around_pages: DEFAULT_FILE_FAULT_AROUND_PAGES,
         }
     }
 }
@@ -123,6 +132,7 @@ pub struct MmManager<P: Platform> {
     pub(crate) trampoline_slice: ExtentSlice,
     pub(crate) fault_around_pages: u32,
     pub(crate) fault_around_max_pages: u32,
+    pub(crate) file_fault_around_pages: u32,
 }
 
 impl<P: Platform> MmManager<P> {
@@ -281,6 +291,7 @@ impl<P: Platform> MmManager<P> {
             fault_around_max_pages: config
                 .fault_around_max_pages
                 .max(config.fault_around_pages.max(1)),
+            file_fault_around_pages: config.file_fault_around_pages.max(1),
         })
     }
 
@@ -598,23 +609,21 @@ impl<P: Platform> MmManager<P> {
                 meta.installed_pages = 0;
                 meta.active_seq = meta.active_seq.wrapping_add(1);
             }
-            for run in &runs {
-                if run.installed_prot.is_some() {
-                    let _ = self.platform.unmap(slot.platform_space, run.guest_range());
-                }
-            }
             drop(active_w);
             (runs, slot.platform_space, pending_unpins)
         };
 
-        // Release temporary rmap unpins with ZERO locks held AFTER Platform::unmap completes,
+        // Tear down the platform address space in one shot (revoking all guest mappings,
+        // TLBs, and platform tables with zero kernel locks held) BEFORE releasing
+        // temporary rmap unpins, freeing the AddressSpace row, and releasing backing extents.
+        let _ = self.platform.destroy_address_space(platform_space);
+
+        // Release temporary rmap unpins with ZERO locks held AFTER guest mappings are gone,
         // before detaching the slot, freeing the AddressSpace row, and releasing extents.
         self.release_pending_rmap_unpins(thread, &pending_unpins);
 
-        // Detach slot and free AddressSpace row, destroy platform space, then release extents with zero locks held.
         self.remove_slot(as_handle);
         self.as_table.free(thread, as_handle);
-        let _ = self.platform.destroy_address_space(platform_space);
         for run in removed_runs {
             let _ = self.pool.release_range(run.slice);
         }
@@ -2465,7 +2474,7 @@ impl<P: Platform> MmManager<P> {
 
                     let mut scan_va = cur_va;
                     let mut any_shared = false;
-                    let mut need_shared_file_fault: Option<u64> = None;
+                    let mut need_fault: Option<u64> = None;
                     while scan_va < target_end {
                         let Some(run) = active.find(scan_va) else {
                             break;
@@ -2478,8 +2487,7 @@ impl<P: Platform> MmManager<P> {
                             && !run.installed_prot.is_some_and(|p| p.write())
                         {
                             if scan_va == cur_va {
-                                need_shared_file_fault =
-                                    Some(align_down(scan_va, self.layout.page_size));
+                                need_fault = Some(align_down(scan_va, self.layout.page_size));
                             }
                             break;
                         }
@@ -2493,16 +2501,20 @@ impl<P: Platform> MmManager<P> {
                             .slice
                             .subrange(rel_start_page, page_count)
                             .map_err(MmError::from)?;
-                        if run.flags.is_private()
+                        let needs_cow = run.flags.is_private()
                             && ((run.file_content.is_valid() && !run.is_cow_private)
-                                || self.pool.is_shared(target_slice))
-                        {
-                            any_shared = true;
+                                || self.pool.is_shared(target_slice));
+                        if !needs_cow && stale_exec_view(&run) {
+                            if scan_va == cur_va {
+                                need_fault = Some(align_down(scan_va, self.layout.page_size));
+                            }
+                            break;
                         }
+                        any_shared |= needs_cow;
                         scan_va = sub_end;
                     }
 
-                    if let Some(fault_va) = need_shared_file_fault {
+                    if let Some(fault_va) = need_fault {
                         outcome = Step::NeedFault(fault_va);
                         break;
                     }
@@ -2696,6 +2708,22 @@ impl<P: Platform> MmManager<P> {
             .try_read()
             .expect("mapping_lock guarantees reader safety");
         Ok(idx.to_infos())
+    }
+
+    /// Bytes of private writable mappings other than stacks: Linux `mm->data_vm`,
+    /// what `RLIMIT_DATA` limits.
+    pub fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        let data = |v: &VmaInfo| {
+            v.flags.contains(MappingFlags::PRIVATE)
+                && !v.flags.contains(MappingFlags::STACK)
+                && v.prot.contains(Prot::WRITE)
+        };
+        Ok(self
+            .list_vmas(as_handle)?
+            .iter()
+            .filter(|v| data(v))
+            .map(|v| v.len())
+            .sum())
     }
 
     /// Look up the VMA covering `addr`, if any.
@@ -3124,9 +3152,10 @@ impl<P: Platform> MmManager<P> {
                         copied: copied_so_far + local_written,
                     });
                 }
-                if run.file_content.is_valid()
+                if (run.file_content.is_valid()
                     && run.flags.is_shared()
-                    && !run.installed_prot.is_some_and(|p| p.write())
+                    && !run.installed_prot.is_some_and(|p| p.write()))
+                    || stale_exec_view(&run)
                 {
                     break;
                 }
@@ -3877,6 +3906,20 @@ impl<P: Platform> Drop for MmManager<P> {
         }
         let _ = self.pool.release_range(self.trampoline_slice);
     }
+}
+
+/// An executable page that a platform may show some guest from its own copy (x86-64
+/// systrap patches syscall sites in pages it maps `R|X`): installed here without write
+/// (an ended fork or a snapshot write-protected it), or `MAP_SHARED` and not installed
+/// here (another space may map it). A kernel write takes the fault path first so the
+/// platform's `protect` or writable `map` drops such copies.
+#[inline]
+fn stale_exec_view(run: &ActiveRun) -> bool {
+    run.vma_prot.exec()
+        && match run.installed_prot {
+            Some(p) => !p.write(),
+            None => run.flags.is_shared(),
+        }
 }
 
 #[inline]

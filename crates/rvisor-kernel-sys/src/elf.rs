@@ -23,7 +23,7 @@ use rvisor_kernel_arch::stack::{
     ParsedElf64, StackError, build_initial_stack,
 };
 use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
-use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind};
+use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, FpStateLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
 use rvisor_kernel_core::{GuestRange, Platform, Prot};
 use rvisor_kernel_mm::{MappingKind, MmError, MmManager, VmaInfo, align_down, align_up};
@@ -287,6 +287,19 @@ pub struct LoadedElf {
 }
 
 impl LoadedElf {
+    /// The auxiliary vector placed on the initial stack, `AT_NULL` included, as
+    /// `/proc/<pid>/auxv` serves it.
+    pub fn auxv_bytes(&self) -> Vec<u8> {
+        let null = AuxvEntry::new(0, 0);
+        self.stack_image
+            .auxv
+            .iter()
+            .chain([&null])
+            .flat_map(|e| [e.key.to_le_bytes(), e.val.to_le_bytes()])
+            .flatten()
+            .collect()
+    }
+
     /// Install the loaded image's initial general registers and architectural
     /// default FP/SIMD state into `owner`.
     pub fn install_into_task(&self, tasks: &TaskTables, owner: &mut PrivateOwner<Task>) {
@@ -333,6 +346,7 @@ impl InterpResolver for NoInterp {
 /// through `&dyn GuestMm` (see `GuestMm::elf_mm`).
 pub trait ElfMm {
     fn platform_arch(&self) -> ArchKind;
+    fn fp_layout(&self) -> FpStateLayout;
     fn layout(&self) -> AddressSpaceLayout;
     fn lookup_vma(
         &self,
@@ -419,6 +433,9 @@ pub trait ElfMm {
 impl<P: Platform> ElfMm for MmManager<P> {
     fn platform_arch(&self) -> ArchKind {
         self.platform().caps().arch
+    }
+    fn fp_layout(&self) -> FpStateLayout {
+        self.platform().caps().fp_state
     }
     fn layout(&self) -> AddressSpaceLayout {
         MmManager::layout(self)
@@ -699,7 +716,10 @@ fn load_inner<A: Arch>(
     if let Some(base) = spec.vdso_base {
         auxv.push(AuxvEntry::new(AT_SYSINFO_EHDR, base));
     }
-    auxv.push(AuxvEntry::new(AT_MINSIGSTKSZ, min_sigstksz(A::KIND)));
+    auxv.push(AuxvEntry::new(
+        AT_MINSIGSTKSZ,
+        min_sigstksz(A::KIND, mm.fp_layout()),
+    ));
     auxv.push(AuxvEntry::new(AT_HWCAP, spec.hwcap));
     auxv.push(AuxvEntry::new(AT_PAGESZ, layout.page_size));
     auxv.push(AuxvEntry::new(AT_CLKTCK, 100));
@@ -1055,22 +1075,18 @@ fn check_vdso_base(layout: &AddressSpaceLayout, base: u64) -> Result<(), ElfLoad
     }
 }
 
-/// Smallest signal stack that fits the frame rvisor delivers (`AT_MINSIGSTKSZ`),
-/// never below the architecture's legacy `MINSIGSTKSZ` (2048 on x86-64, 5120 on arm64).
-pub const fn min_sigstksz(arch: ArchKind) -> u64 {
+/// Smallest signal stack that fits the frame rvisor delivers (`AT_MINSIGSTKSZ`) on a
+/// platform whose FP state has layout `fp`, never below the architecture's legacy
+/// `MINSIGSTKSZ` (2048 on x86-64, 5120 on arm64).
+pub const fn min_sigstksz(arch: ArchKind, fp: FpStateLayout) -> u64 {
     let (frame, legacy) = match arch {
         ArchKind::Arm64 => (
             rvisor_kernel_arch::arm64::signal::RT_SIGFRAME_SIZE as u64 + 16,
             5120,
         ),
         ArchKind::X86_64 => {
-            use rvisor_kernel_arch::x86_64::{
-                FP_STATE_ALIGN, FPSTATE_TOTAL_SIZE, RT_SIGFRAME_HEADER_SIZE,
-            };
-            (
-                (FPSTATE_TOTAL_SIZE + RT_SIGFRAME_HEADER_SIZE) as u64 + FP_STATE_ALIGN + 16,
-                2048,
-            )
+            use rvisor_kernel_arch::x86_64::{rt_sigframe_max_size, sigframe_xstate_size};
+            (rt_sigframe_max_size(sigframe_xstate_size(fp)), 2048)
         }
     };
     if frame > legacy { frame } else { legacy }
