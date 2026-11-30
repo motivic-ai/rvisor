@@ -379,6 +379,20 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         Ok(attr)
     }
 
+    /// Return the cached [`InodeAttr`] for `inode` (reflecting local dirty size and mtime)
+    /// without issuing any volume RPC, or `None` if `inode` is not currently cached.
+    pub fn cached_attr(&self, inode: InodeId) -> Option<InodeAttr> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.inodes.get(&inode).map(|entry| {
+            let mut attr = entry.attr.clone();
+            attr.size = entry.local_size;
+            if let Some(mtime) = entry.dirty_mtime_unix_ms {
+                attr.mtime_unix_ms = mtime;
+            }
+            attr
+        })
+    }
+
     /// Update inode attributes on the volume service (flushing parent batch first if needed).
     #[allow(clippy::too_many_arguments)]
     pub fn setattr(
@@ -1332,22 +1346,25 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get_mut(&inode) {
                 entry.truncate_local(new_size);
-                entry.dirty_mtime_unix_ms = Some(now_unix_ms());
-                return Ok(entry.attr.clone());
+                let now = now_unix_ms();
+                entry.dirty_mtime_unix_ms = Some(now);
+                let mut attr = entry.attr.clone();
+                attr.size = entry.local_size;
+                attr.mtime_unix_ms = now;
+                return Ok(attr);
             }
             drop(cache);
             self.flush_dir_batch(root)?;
         }
 
-        // Apply local truncation of dirty pages >= new_size first, then issue Truncate RPC.
+        // Read the active lease epoch without mutating local dirty pages/size yet so a
+        // rejected Truncate RPC never corrupts cached file length or discards dirty data.
         let lease_epoch = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.inodes.get_mut(&inode) {
-                entry.truncate_local(new_size);
-                entry.lease.map(|l| l.epoch)
-            } else {
-                None
-            }
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inodes
+                .get(&inode)
+                .and_then(|entry| entry.lease.map(|l| l.epoch))
         };
 
         let resp = self.rpc(VolumeRequest::Truncate {
@@ -1360,6 +1377,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             VolumeResponse::Attr { attr } => {
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = cache.inodes.get_mut(&inode) {
+                    entry.truncate_local(new_size);
                     entry.attr = attr.clone();
                     entry.local_size = new_size;
                 }
