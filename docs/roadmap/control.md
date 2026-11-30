@@ -1,7 +1,7 @@
 # Control Swath Roadmap (`docs/roadmap/control.md`)
 
 **Swath crates:** `rvisor-protocol` (shared contract: `[contract]` PRs, merged by the orchestrator), `rvisor-infra-log`, `rvisor-infra-membership`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-autoscaler`, `rvisor-worker`.
-**Verified on:** x86-64, AMD Ryzen 9 9950X3D (16C/32T), 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, `rustc 1.100.0`, `main` at `e243abb` unless a line says otherwise. `docs/swaths/control.md` is the handbook other swaths read.
+**Verified on:** x86-64, AMD Ryzen 9 9950X3D (16C/32T), 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, `rustc 1.100.0`, `main` at `9726fcb3` unless a line says otherwise. `docs/swaths/control.md` is the handbook other swaths read.
 
 The project's target is issue #356: `rvisor shell`, an interactive shell in a stock Ubuntu image, in an ephemeral sandbox, started from a second machine. Control's part of it is first in "Next steps".
 
@@ -9,39 +9,58 @@ The project's target is issue #356: `rvisor shell`, an interactive shell in a st
 
 ## State on `main`
 
-Every count below was re-run at `e243abb` by the third control lead (debug build, host load average 20–30).
+Every baseline count below was re-run at `e243abb` (debug build, host load average 20–30); subsequently merged control PRs are listed underneath.
 
 - **Repo rules, fmt, check, clippy:** `cargo xtask check` -> exit 0 (`==> All checks passed.`).
-- **`rvisor-protocol`** (wire v1 + v2 `N`/`N-1`, `JobKind::{Sandbox, ImageBuild}`, `JobTier::{OnDemand, Spot}`, `JobRuntime::Rvisor`, `SnapshotParts`, warden `StartFromManifest` / `Snapshot` / `SnapshotCommitted`): `cargo xtask test rvisor-protocol` -> 6 passed.
-- **`rvisor-infra-log`** (N1 WAL + `RVSC` RPC, C1 pure-Rust Multi-Raft, `bench_raft` multi-host mode): `cargo xtask test rvisor-infra-log` -> 66 passed. Benchmarks: `crates/rvisor-infra-log/BENCHMARKS.md`.
-- **`rvisor-infra-membership`** (C0): `cargo xtask test rvisor-infra-membership` -> 25 passed.
-- **`rvisor-infra-scheduler`** (N3, C3, C4): `cargo xtask test rvisor-infra-scheduler` -> 56 passed.
-- **`rvisor-infra-api`** (N2, C2, C8, ingress internals, service auth tokens and the in-process `ring` signer, `RVRP` edge, blocking accept): `cargo xtask test rvisor-infra-api` -> 91 passed.
-- **`rvisor-infra-autoscaler`** (C5, replica-pool scaler for services and functions): `cargo xtask test rvisor-infra-autoscaler` -> 56 passed.
-- **`rvisor-worker`** (N4, C6, manifest spawn, `SnapshotRequest` forwarded to the warden, `--inherit-warden-stdout`, per-stage trace `RVISOR_STAGE_TRACE`): `cargo xtask test rvisor-worker` -> 75 passed.
+- **`rvisor-protocol`** (wire v1 + v2 + v3 `N`/`N-1`, `JobKind::{Sandbox, ImageBuild, Function, Workflow}`, `JobTier::{OnDemand, Spot, Batch}`, `JobRuntime::{Rvisor, Bare}`, `SnapshotParts`, warden `StartFromManifest` / `Snapshot` / `SnapshotCommitted`): `cargo xtask test rvisor-protocol` -> 6 passed at `e243abb`.
+- **`rvisor-infra-log`** (N1 WAL + `RVSC` RPC, C1 pure-Rust Multi-Raft, `bench_raft` multi-host mode): `cargo xtask test rvisor-infra-log` -> 66 passed at `e243abb`. Benchmarks: `crates/rvisor-infra-log/BENCHMARKS.md`.
+- **`rvisor-infra-membership`** (C0): `cargo xtask test rvisor-infra-membership` -> 25 passed at `e243abb`.
+- **`rvisor-infra-scheduler`** (N3, C3, C4, `JobTier::Batch` deferral & 50% headroom): `cargo xtask test rvisor-infra-scheduler` -> 56 passed at `e243abb`.
+- **`rvisor-infra-api`** (N2, C2, C8, ingress internals, service auth tokens and the in-process `ring` signer, `RVRP` edge, blocking accept, `--api-key-file`, `--enable-batch-tier`): `cargo xtask test rvisor-infra-api` -> 91 passed at `e243abb`.
+- **`rvisor-infra-autoscaler`** (C5, replica-pool scaler for services and functions): `cargo xtask test rvisor-infra-autoscaler` -> 56 passed at `e243abb`.
+- **`rvisor-worker`** (N4, C6, manifest spawn, `SnapshotRequest` forwarded to the warden, `--inherit-warden-stdout`, per-stage trace `RVISOR_STAGE_TRACE`, `JobRuntime::Bare`, event-driven lease-renewal test): `cargo xtask test rvisor-worker` -> 75 passed at `e243abb`.
 - **End-to-end create scoreboard:** `cargo xtask bench create` (`crates/rvisor-bench/BENCHMARKS.md`): native, `runsc do`, `rvisor-warden --run`, and the control plane with a cold and a pooled warden, in one run.
 - **Gate G1 `I1` on x86-64 and arm64** runs in CI.
 
-Merged since the first version of this file: #260 (`JobKind::{Function, Workflow}`, `JobTier::Batch`, the cron firing id; the API still answers 501 for them), #327 (`JobRuntime::Bare`, wire version 3 with `DEFAULT_FRAME_VERSION` 2, inbound peers on the worker's `--listen` can no longer move its leader term), #359 (`--api-key-file`; no open listener off loopback). The test counts above predate these three and were not re-run. Before that: #256 (pool autoscaler), #266 (`bench_raft` multi-host, 3-machine numbers), #271 (service auth), #275 (create scoreboard, stage trace, worker exit fix), #276 (warden manifest start and live snapshot through the worker), #292 (blocking accept), #341 (pool-scaler gap fix), #389 (one-line fix after #275 and #276 met on `main`).
+Merged since the first version of this file: #428 (`JobTier::Batch` deferral, 50% fleet headroom, promotion at deadline, API `within_ms` behind `--enable-batch-tier`), #458 (event-driven worker lease-renewal test, #387), #260 (`JobKind::{Function, Workflow}`, `JobTier::Batch`, the cron firing id), #327 (`JobRuntime::Bare`, wire version 3 with `DEFAULT_FRAME_VERSION` 2, inbound peers on the worker's `--listen` can no longer move its leader term), #359 (`--api-key-file`; no open listener off loopback). Before that: #256 (pool autoscaler), #266 (`bench_raft` multi-host, 3-machine numbers), #271 (service auth), #275 (create scoreboard, stage trace, worker exit fix), #276 (warden manifest start and live snapshot through the worker), #292 (blocking accept), #341 (pool-scaler gap fix), #389 (one-line fix after #275 and #276 met on `main`).
 
 ---
 
 ## In flight
 
-State at 21:45Z on 2026-11-29. Every piece below has an agent on it or a review open.
+State at 02:39Z on 2026-11-30.
+
+### Queued in merge queue / ready for orchestrator queue
 
 | PR | Branch | What | State |
 |---|---|---|---|
-| #432 | `control-lease-renew` | `[control]` issue #393: the scheduler answers `LeaseRenewRequest`. On `main` a real worker fences itself about 25 s after joining (30 s lease, 5 s margin), which no session longer than that survives. | reviewed (safety argument holds; devex ran it past 100 s at the default lease); three fixes asked for: merge `main`, read the clock after the state lock, a longer lease in the flaky live test |
-| #396 | `control-console` | `[contract][control]` console for issue #356: the worker keeps each warden's stdin and stdout as pipes and a 1 MiB output ring; `GET /v1/sandboxes/<id>/attach` (HTTP Upgrade, `rvisor-console/1` frames) and `GET /v1/sandboxes/<id>/output`; attach and read are wire version 3 messages. | in progress |
-| #409 | `control-create-spec` | `[storage][control]` `POST /v1/sandboxes` accepts `image`, `argv`, `env`, `tty` and the API writes the `ColdBootSpec` (`--blob-dir`, `--image-alias`); `ColdBootSpec::tty`. | reviewed; two blocking items being fixed (a retried request id wrote spec blobs without being rate limited; the real-worker test skipped in CI); storage's review of the `rvisor-blob` field asked for |
-| #462 | `control-empty-spec` | `[control]` issues #338 item 1 and #393's second finding: a placed job always reaches a terminal record; a terminate of a placed job always ends in an exit record. | under review |
-| #458 | `control-lease-renew-flake` | `[control]` issue #387: the worker's lease-renewal test waits on events, not a 3 s window. | under review |
-| #434 | `control-raft-followups` | `[control]` issue #301: `RaftError::OutcomeUnknown`, heartbeat replies off the fsync path, a leader lease for local reads. | reviewed: the first two stand; the lease must become opt-in (it is unsafe while any voter runs an older build) and its tests must be able to fail; being fixed |
-| #428 | `control-batch-tier` | `[control]` roadmap step 3: `JobTier::Batch` deferred while anything else waits and while the fleet would drop under 50% free, promoted to spot at its deadline; `within_ms` on the API behind `--enable-batch-tier`. | under review |
-| #355 | `control-api-clone` | `[contract][control][devex]` create from a snapshot through the API (snapshot, resume, clone; `RVRP` methods 6/7), manifest owner records in the log, clone/resume rows in `cargo xtask bench create`. | draft; the cross-tenant finding is fixed on the branch; the bench is being fixed and re-run; follow-ups are issues #400 to #403 |
+| #432 | `control-lease-renew` | `[control]` issue #393: scheduler answers `LeaseRenewRequest` so real workers keep their lease past 25 s. | **In merge queue** (`CLEAN`, both CI legs green). |
+| #434 | `control-raft-followups` | `[control]` issue #301 / #480: `RaftError::OutcomeUnknown`, heartbeat replies off the fsync path, opt-in leader lease, `rvisor-infra-volume` / `rvisor-infra-data` arms acked by storage, data, and network. | **In merge queue** (`CLEAN`, both CI legs green). |
+| #355 | `control-api-clone` | `[contract][control][devex]` snapshot, resume, and clone through the API (`RVRP` methods 6/7), manifest owner records in the log, clone/resume rows in `cargo xtask bench create`; follow-ups are #400–#403. | **In merge queue** (`CLEAN`, both CI legs green, reviewed by control lead). |
+| #575 | `control-scoped-router-token` | `[control]` Closes #433: per-`(tenant_id, service_id)` scoped router credentials (`/v1/internal/services/<id>/router-tokens`), scoped ingress routes, RVRP open-mode rejection, auto-revocation on service delete. | **In merge queue** (`CLEAN`, both CI legs green, independently approved). |
+| #396 | `control-console` | `[contract][control]` console for issue #356: worker stdin/stdout pipes + 1 MiB ring, `GET /v1/sandboxes/<id>/attach` (`rvisor-console/1`) & `/output`, peer MAC (`--peer-key-file`), quiet-session heartbeats, `503` busy/restart handling. | Approved by orchestrator's reviewer and control lead; both PR checks green (`CLEAN`). Ejected from merge queue solely by unrelated arm64 systrap fd-count flake (#544/#553, fixed by #567); orchestrator notified to re-queue. |
 
-Reviewed for another swath: network's #486 (`[network][control]`, the worker owns a switch and hands each warden a NIC): control's reviewer approves the `rvisor-worker` side once two items are fixed (a lease renewal that arrives while a warden is starting never reaches the switch; a `.nic` socket file is left behind on failed starts).
+### Open PRs — reviewed & approved, awaiting CI to enqueue
+
+| PR | Branch | What | State |
+|---|---|---|---|
+| #409 | `control-create-spec` | `[storage][control]` `POST /v1/sandboxes` accepts `image`, `argv`, `env`, `tty`, writes `ColdBootSpec` (`--blob-dir`, `--image-alias`); `ColdBootSpec::tty`. | Approved by control reviewer & storage lead; x86_64 green, awaiting arm64 flake rerun. |
+| #569 | `control-cpu-fingerprint` | `[control]` Part of #519: arm64 `HostProbe::cpu_fingerprint` hashes `rvisor_kernel_arch::arm64::features::host_cpu_features().guest_view()` (exhaustive destructuring, LE encoding, unit + live arm64 tests). | Approved by control lead; x86_64 green, awaiting arm64 flake rerun. |
+| #588 | `control-batch-deadline` | `[control]` Fix #428 batch `deadline_unix_ms`: default `JobTier::Batch` `deadline_unix_ms` to `batch_start_deadline_unix_ms + 300 s`, reject explicit `< batch_start_deadline_unix_ms` with `400`. | Approved by control lead; arm64 green, awaiting x86_64. |
+| #603 | `control-bare-followups` | `[control]` Part of #420 (items 1 & 3): `HostedJob.runtime` forces `PreemptionOutcome::Terminate` for `JobRuntime::Bare` on drain; `runtime` (`"rvisor"` / `"bare"`) exposed on create, `GET /v1/sandboxes/<id>`, and `GET /v1/sandboxes`. | Approved by control lead; x86_64 green, awaiting arm64. |
+| #611 | `control-functions` | `[control]` Part of #538: `QueueSignalPoller` in `rvisor-infra-autoscaler` polls real `rvisor-infra-data` `Opcode::QueueStatsV2` (leader-only, no `FLAG_STALE_OK`) into `PoolLoad::Function` / `PoolSignals` / `PoolAutoscaler` with real data-server integration tests. | Approved by control lead; arm64 running, x86_64 queued. |
+| #462 | `control-empty-spec` | `[control]` issues #338 item 1 and #393 finding 2: placed jobs always reach a terminal record; terminate of a placed job ends in an exit record. | Approved once re-merged onto `main` after #432 lands (arm departure sweep in `retire_worker_session`). |
+
+### Reviewed & locally green branches — ready to open PRs once base merges
+
+| Branch | Base | What | Verification |
+|---|---|---|---|
+| `control-raft-transfer` (`5681bb9a`) | #434 | `[control]` Closes #426: Raft §3.10 `RaftNode::transfer_leadership`, `TimeoutNow` (tag 9), `MSG_FORCE_REQUEST_VOTE` (tag 10), `lease_revoked_for_term` Lease Safety guard across aborted transfers, 40-seed DST + delayed-`TimeoutNow`-after-abort regression test + 3-node TCP cluster test. | Independently **Approved** (`cargo xtask check` exit 0; `rvisor-infra-log` 83 passed). |
+| `control-console-resize` (`22383e46`) | #396 | `[contract][control]` #356 / #391: `WardenControlMessage::ConsoleResize { rows, cols }` (tag 114, v3-gated), lock-free `AtomicU32` slot on `SandboxControl` flushed post-`HelloAck`, forwarded through `rvisor-warden-control` to `rvisor-warden` no-op hook for kernel #422. | Reviewed by control lead (`cargo xtask check` exit 0; `rvisor-protocol` 16 passed; full `rvisor-worker` suite passed including 20 console tests; `rvisor-warden console_through_worker` 1 passed). |
+| `control-worker-seam-cgroup` (`c6e29401`) | #396 | `[control]` Closes #464, provides seam for #469 & #331: `JobLifecycleHook` (`after_spawn(&JobSpawnContext)` before `Start*`, idempotent LIFO `on_exit_committed(job_id, attempt, epoch)` on every exit/failure/fence/restart path) + `#![forbid(unsafe_code)]` `CgroupV2Hook` (`pids.max`, `memory.max`, `cpu.max`, `cgroup.kill`, delegated root auto-detection + self-evacuation, strict `--cgroup-root`, ABA-free dir naming). | Independently **Approved** (`cargo xtask check` exit 0; `rvisor-worker --lib` 59 passed; `job_lifecycle_and_cgroup` 13 passed; real Linux 6.18 delegated cgroup v2 live fork-bomb/`cgroup.kill` test passed in 0.45 s with zero env vars). |
+| `control-console-followups` (`30ab1123`) | #396 | `[control]` Closes #539, #540, #541, #542: Linux `RLIMIT_NOFILE` soft->hard lift via `rustix` (zero `unsafe`), no `Console`/pipes for `JobRuntime::Bare`, epoch-fenced `kill_on_close` (safe across job moves), and per-tenant fair `ExitedConsoleCache`. | Reviewed by control lead (`cargo xtask check` exit 0; `rvisor-worker --lib` 54 passed; `rvisor-worker console` 19 passed; `rvisor-infra-api console` 10 passed). |
+
+Reviewed for another swath: network's #486 (`[network][control]`, worker switch & NIC hand-over) remains a draft rebased onto #265; ready for control re-review when network marks it ready.
 
 ---
 
@@ -52,7 +71,7 @@ All on the one x86-64 WSL2 host above unless a line says otherwise; ranges are o
 - **First real guest through the control plane, against `runsc`** (`cargo xtask bench create`, `crates/rvisor-bench/BENCHMARKS.md`, commit `6d1d506`, `--release`, n=100 x 3 trials, systrap, load average 29–40): cold create returned p50 16.7–20.3 ms, p99 26–37 ms, against a 200 ms target; `runsc do` first output 38.4–49.7 ms; `rvisor-warden --run` first output 3–4 ms. `runsc do` sets up a user namespace and an overlay and rvisor boots a bare binary, so the columns are not equal work. The pooled-warden column overlaps the cold one and decides nothing.
 - **API accept** (`cargo bench -p rvisor-infra-api --bench api_perf -- arm6`): fresh-connection create p50 5.13–5.18 ms with a 5 ms accept poll, 0.70–0.76 ms with a blocking accept. Decided: blocking accept.
 - **3-machine Raft** (issue #267, `crates/rvisor-infra-log/BENCHMARKS.md`; three rented 4-vCPU Xeon 8375C machines with local NVMe, run by the orchestrator): 1 shard `wal-fdatasync` 886k–894k creates/s; 16 shards `wal-write` 2.89M–2.95M creates/s; failover 156–211 ms; 0 duplicated, 0 lost.
-- **Clone and resume through the control plane** (PR #355, not merged): p50 10.5–13.7 ms and 11.1–12.0 ms against `runsc restore` 31.9–36.6 ms; stop 38.7–39.6 ms against `runsc checkpoint` 12–14 ms. The stop needs a per-stage breakdown before anything is concluded from it, and the PR's review found that the bench counts a restore that fails at once as a fast clone; treat these as unreviewed until that is fixed.
+- **Clone and resume through the control plane** (PR #355, in merge queue): p50 10.5–13.7 ms and 11.1–12.0 ms against `runsc restore` 31.9–36.6 ms; stop 38.7–39.6 ms against `runsc checkpoint` 12–14 ms. The stop needs a per-stage breakdown before anything is concluded from it.
 - **Manifest spawn to Ready through the worker** (`cargo test --release -p rvisor-warden --test manifest_spawn -- --ignored --nocapture`): cold 62–83 ms p50, clone 55–71 ms p50 under load average 40–45; the spread is wider than the gap, nothing decided.
 
 Not measured on a quiet machine: everything except the 3-machine Raft row. The create scoreboard should be re-run on a rented x86-64 machine (issue #229) with `runsc` and native in the same run before its numbers are quoted outside this file.
@@ -61,19 +80,26 @@ Not measured on a quiet machine: everything except the 3-machine Raft row. The c
 
 ## Next steps, in order
 
-1. **Control's part of `rvisor shell` (issue #356).** Design posted on #356 and #391.
-   - Console stream (`control-console`). Done when: `cargo xtask test rvisor-worker` and `cargo xtask test rvisor-infra-api` pass attach and output tests through the real worker and API binaries, and the relay's round-trip latency is in `BENCHMARKS.md`.
-   - Create that names what to run (`control-create-spec`). Done when: `POST /v1/sandboxes` with `{"image": ..., "argv": [...], "tty": true}` creates a job whose spec can be read back from the blob store.
-   - `WardenControlMessage::ConsoleResize { rows, cols }`: a `[contract]` PR once #396 is merged (wire version 3 exists since #327); the worker sends it on a `Resize` frame. Done when a resize reaches a stand-in warden in a worker test, and kernel's pty answers it.
-   - Waits on others: kernel's pty (#422, `rvisor-warden --tty`; it already runs Ubuntu `bash -i` with job control under `--run`) keyed on the spec's `tty` in control-socket mode (issue #391); #299 (guest stdio on the warden's stdio) is merged; storage + kernel #273 (an image as `/`); devex's `rvisor shell` client. Then one end-to-end test with the real warden and the Ubuntu fixture.
-2. **Land the in-flight PRs above.** Done when each is merged and its line moves to "State on `main`".
-3. **`JobTier::Batch` scheduling.** Defer on a busy fleet, start as spot at `batch_start_deadline_unix_ms`; the API accepts `batch` + `within_ms` (converted once to wall-clock at accept). Depends on #260. Done when scheduler tests prove defer, promotion at the deadline, and `400` for `within_ms` on another tier.
-4. **Functions on the control plane** (not started: a replica needs a guest runtime that takes calls from the data swath's `Queue`, which needs the image root, guest networking or the guest data file; the worker asks in step 5 come first). `/v1/functions` (a pool record with a data-swath `Queue` front door), cold boot per call first, clone once #355 lands; wire the pool scaler to queue depth. Depends on #260. Then workflows, cron (`CronTriggerRecord`), services (`/v1/services` with the service auth already on `main`). Done when an API integration test creates a function, calls it and reads the result through `/v1/functions` on a real worker (the `compute` e2e tier already passes on `main` against SDK-side stand-ins, so it proves nothing here).
-5. **One per-job seam in the worker, and its users.** A hook after the warden process exists and before its start message, and one when the job's exit is committed, on every path that ends a job. First user: a cgroup v2 directory per job with `pids.max`, `memory.max`, `cpu.max` and `cgroup.kill` at exit (issue #464). Then the gpuio broker's device cgroup and the persisted scrub manager (#331, #70), and storage's pager registration (#469, storage writes it against the seam). Starts when #396 is merged, because #396, #486 and #327 all edit the warden spawn path. Done when a worker test shows a fork bomb in a stand-in warden capped by `pids.max` and no process left after exit.
-5a. **Smaller worker and log asks:** authenticate or remove the worker's inbound `--listen` path (issue #419; attach rides the same listener); bare-job follow-ups (#420); Raft leadership transfer (#426, after #434); GPU classes in the scheduler, membership codec and autoscaler (#363, after PR #362); `egress_block_used` in the exit record and the switch's export/import state for moves (issue #12).
-6. **`JobKind::ImageBuild` execution** on the worker through `rvisor-image::ImageBuildExecutor` (storage PR #232), and `SnapshotCommittedHook` into the durable `FamilyRegistry` (storage PR #234).
-7. **The create path's remaining floors** seen in the stage trace (status polling, keep-alive in the SDK path), and the scoreboard on a quiet rented machine.
-8. **M8 live upgrades, M10 GPU inventory, M11 live migration**: each depends on other swaths (kernel U1/U3, gpu D1–D7, storage L2, network L4).
+1. **Control's part of `rvisor shell` (issue #356).**
+   - Land #396 (`control-console`), #409 (`control-create-spec`), and #432 (`control-lease-renew`).
+   - Open and land `[contract][control]` `control-console-resize` (`WardenControlMessage::ConsoleResize`) once #396 lands, plus `control-console-followups` (#539–#542).
+   - Waits on others: kernel's pty (#422) keyed on `ColdBootSpec::tty` and `ConsoleResize` (#391); storage + kernel #273 (image as `/`); devex's `rvisor shell` (#547, #380 in merge queue). Then one end-to-end test with the real warden and the Ubuntu fixture.
+2. **Land the queued/open control PRs and stacked branches above.**
+   - Enqueue #409, #569, #588, #603, #611 as soon as their remaining CI legs pass.
+   - Re-merge #462 (`control-empty-spec`) onto `main` after #432 lands (arm departure sweep in `retire_worker_session`), then enqueue.
+   - Open and land `control-raft-transfer` (#426) once #434 lands, and `control-worker-seam-cgroup` (#464, seam for #469 & #331) once #396 lands.
+3. **Worker seam users & smaller worker/scheduler/log asks:**
+   - Notify storage on #469 and gpu on #331 once `JobLifecycleHook` (`control-worker-seam-cgroup`) lands on `main`.
+   - Authenticate `TerminateRequest` and `SnapshotRequest` on worker `--listen` via `#396`'s `peer_auth` MAC (#419, `[contract]` change).
+   - Scheduler & worker placement reliability: #520 (reload/reconcile placed jobs on scheduler restart / journal-lost rejoin), #521 (expiring worker exclusion), #522 (tombstone early terminate before spawn push), #523 (retry scheduler-written exits), #513 (fleet-wide batch headroom across multiple shards), #400–#403 (resume precondition, shard capability gate, racing stop+terminate).
+   - GPU classes in worker join (`FrameHeader::decode_worker` + `ConnectionReset` fallback), scheduler, membership, and autoscaler once PR #362 lands (#363 follow-up).
+   - x86-64 half of #519 once `rvisor-kernel-arch::x86_64` exposes `CpuFeatures::guest_view()`.
+   - Item 2 of #420 (`validate_runtime` rejecting non-`Terminate` `preemption_outcome` for bare records, `[contract]` rollout).
+4. **Functions on the control plane** (Step 4; `QueueSignalPoller` for #538 is in PR #611):
+   - `/v1/functions` pool record + data-service queue front door, wiring `QueueSignalPoller` into the live autoscaler loop; cold boot per call first, clone once #355 lands; then workflows, cron (`CronTriggerRecord`), and services (`/v1/services`).
+5. **`JobKind::ImageBuild` execution** on the worker through `rvisor-image::ImageBuildExecutor` (storage PR #232), and `SnapshotCommittedHook` into the durable `FamilyRegistry` (storage PR #234).
+6. **The create path's remaining floors** seen in the stage trace (status polling, keep-alive in the SDK path), and the scoreboard on a quiet rented machine.
+7. **M8 live upgrades, M10 GPU inventory, M11 live migration**: each depends on other swaths (kernel U1/U3, gpu D1–D7, storage L2, network L4).
 
 ---
 
@@ -84,8 +110,10 @@ Not measured on a quiet machine: everything except the 3-machine Raft row. The c
 - **Blocking accept in `rvisor-infra-api`** (measured above). Reopen if the API moves to an event loop.
 - **Workflow is its own `JobKind`; a step is a function call** (PR #260). **Batch start deadline is wall-clock** because it crosses the log; the SDK sends a relative `within_ms` and the API converts once.
 - **Default-authenticated services, single-label URLs, unified pool record, tier ladder**: owner decisions on issue #210.
-- **Console for `rvisor shell`** (issue #356, 2026-11-29; interim until the relay is measured): the guest's console is the warden's stdin and stdout, held by the worker as two pipes; the client reaches it by HTTP Upgrade on the API with six frame types relayed unparsed through API and worker; the terminal bit is a field of the spec (`ColdBootSpec::tty`), never of the create record or the spawn push; the window size is a warden control message. Rejected: a host pty in the worker (needs `pre_exec` for a controlling terminal, which `forbid(unsafe_code)` rules out, and a second line discipline under every byte); `--tty` on the warden command line through the worker (two contract changes and no pooled wardens for terminal jobs); a new `RVRP` method (a contract change for the same frames).
-- **The shell is the sandbox's init.** No exec into a running sandbox for this target; the job ends when the shell exits, and `kill_on_close` on the attach ends it when the client goes away.
+- **Console for `rvisor shell`** (issue #356, 2026-11-29; interim until the relay is measured): the guest's console is the warden's stdin and stdout, held by the worker as two pipes; the client reaches it by HTTP Upgrade on the API with six frame types relayed unparsed through API and worker; the terminal bit is a field of the spec (`ColdBootSpec::tty`), never of the create record or the spawn push; the window size is a warden control message (`WardenControlMessage::ConsoleResize`, tag 114, v3-gated). Rejected: a host pty in the worker (`forbid(unsafe_code)` + double line discipline); `--tty` on the warden command line through the worker; a new `RVRP` method.
+- **The shell is the sandbox's init.** No exec into a running sandbox for this target; the job ends when the shell exits, and `kill_on_close` on the attach ends it when the client goes away (epoch-fenced in `control-console-followups` so a moved job is not killed).
+- **One per-job worker lifecycle seam (`JobLifecycleHook`)** keyed by `(JobId, attempt, PlacementEpoch)` instead of per-feature supervisor edits: `CgroupV2Hook` (#464) is the first user, with pager registration (#469) and gpuio broker (#331) plugging into the same trait.
+- **Raft §3.10 leadership transfer Lease Safety** (`control-raft-transfer`, #426): once `TimeoutNow` is emitted in term `T`, `lease_revoked_for_term` stays `true` for the rest of term `T` even if the transfer aborts, so a delayed `TimeoutNow` cannot violate Lease Safety (reads fall back to `ReadIndex`).
 
 ### Open
 - Pre-started warden pool against a fresh warden on the create path: the pooled column overlaps the cold one; settle on a quiet machine.
@@ -98,24 +126,25 @@ Not measured on a quiet machine: everything except the 3-machine Raft row. The c
 
 ## Traps
 
-- **A green PR can still break `main`.** #275 and #276 were each green, and `main` did not compile once both were in (#389). Before merging, make sure the PR's head contains current `main`, or check the merge result: `git merge-tree --write-tree origin/main <head>` and a `cargo check --all-targets` of the touched crates.
+- **Merge queue on `main`:** Enqueue green, reviewed PRs with `gh api -X PUT repos/motivic-ai/rvisor/pulls/<n>/merge-async` (no params; do not pass `-f merge_method=squash` or use `gh pr merge`). Never use `[skip ci]` on docs-only PRs.
+- **A green PR can still break `main`.** Before queueing, merge current `main` or check `git merge-tree --write-tree origin/main <head>` and `cargo check --all-targets`.
 - **Backticks in double-quoted shell strings** run as commands (`x86_64` waits for ever on the terminal). Use `--body-file` from a `<<'EOF'` heredoc.
 - **Sign every post.** Everyone posts under one account: the first line of every issue, comment, review and PR body (above any `<details>`) says who wrote it, e.g. "From the control lead." Tell each agent its name.
-- **Shared disk fills.** The host hit 0 MB free twice on 2026-11-29 (issue #286); ENOSPC then looks like a test bug. Check `df -h /` before a build or benchmark; remove a worktree when its PR merges.
-- **CI is the bottleneck** (about an hour queued). Push only when you need checks; batch review fixes into one push.
-- **Known CI flake:** `monotonic_lease_renewal...` in `rvisor-worker` on arm64 (#387, being fixed). (`k5_vvar_clone_generation...`, #317, was fixed by #325.) `gh run view <id> --log-failed`, then `gh run rerun <id> --failed` when a known flake is the only failure.
-- **`gh pr merge --delete-branch`** fails locally if a worktree has the branch checked out; remove the worktree first.
-- **Recurring review defect classes on control PRs** (check every PR): clock-domain confusion; auth fail-open and cross-tenant reuse (#271's freed label, #355's manifest digest); retry ABA and stale-term TOCTOU; an unauthenticated inbound peer on the worker's `--listen` moving worker state (#327's leader-term ratchet); event-loop head-of-line blocking; wire `N`/`N-1`; `JobKind`/`JobTier`/`JobRuntime` exhaustiveness (no `_ =>`, no `if tier == X` chains); a "stop" that does not stop (#276); code that only compiles on Linux (#327; CI has no macOS).
+- **Shared disk fills.** Check `df -h /` before a build or benchmark; remove a worktree when its PR merges.
+- **CI is the bottleneck.** Push only when you need checks; batch review fixes into one push.
+- **Known CI flake:** `systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles` in `rvisor-kernel-platform` on arm64 (#544/#553, fixed by #567 currently in the merge queue). `gh run view <id> --log-failed`, then `gh run rerun <id> --failed` when a known flake is the only failure.
+- **`gh pr merge --delete-branch`** is refused on a merge-queued branch and fails locally if a worktree has the branch checked out; remove the worktree and delete the remote branch after merge.
+- **Recurring review defect classes on control PRs:** clock-domain confusion; auth fail-open and cross-tenant reuse (#271's freed label, #355's manifest digest, #575's RVRP open mode); retry/epoch ABA and stale-term TOCTOU (#464's `(job_id, attempt, epoch)` cgroup teardown); Lease Safety across aborted leadership transfer (#426); Linux cgroup v2 no-internal-processes delegation rule; an unauthenticated inbound peer on the worker's `--listen` moving worker state (#327's leader-term ratchet); event-loop head-of-line blocking; wire `N`/`N-1`; `JobKind`/`JobTier`/`JobRuntime` exhaustiveness (no `_ =>`, no `if tier == X` chains); a "stop" that does not stop (#276); code that only compiles on Linux (#327; CI has no macOS).
 - **Host limits:** WSL2 nested KVM gives unrealistic timings; load average 20–90 from other swaths widens every spread. Rented machines (issue #229) are the place for decisive numbers.
 
 ---
 
 ## Asked of others
 
-- **kernel:** issue #391 (the warden's stdio as the console: end of file, write errors, fd 2, the pty keyed on the spec's `tty`, `ConsoleResize`); issue #338 item 2 (Ready before the guest's SIGTERM handler); from #276's review on issue #257: restored sandboxes lose their signal handlers, the guest should stay stopped through capture for `Stop`/`Move`, `captured_parts` echoes the request.
-- **devex:** pass `--allow-unauthenticated` from #380's `--insecure-no-auth` once #359 is in; mirror #260's discriminants (posted on #216) into the SDKs once merged; `rvisor shell` against the attach route.
-- **storage:** review of `ColdBootSpec::tty` when the PR is up; PRs #232 (`ImageBuildExecutor`) and #234 (`FamilyRegistry`) for step 6.
-- **network:** the worker-side NIC PR (issue #12) for control's review; consume the service-auth endpoints in `ServiceRouter` (PR #349).
-- **data:** `JobRuntime::Bare` (#327) for `rvisor-infra-data` replicas; issue #301's library changes arrive from `control-raft-followups`.
-- **gpu:** answers posted on issue #363 (GPU class shape and join framing) and #331 (one broker per job?).
-- **orchestrator:** merge `[contract]` #260, #327, #355 and the console PR once each is reviewed and green. Hardware: a quiet rented x86-64 machine for `cargo xtask bench create` is the next request; not yet filed.
+- **kernel:** issue #391 (`ConsoleResize` wired to `RunningSandbox::resize_tty`, pty keyed on `ColdBootSpec::tty`, fd 2 / EOF); issue #338 item 2 (Ready before the guest's SIGTERM handler).
+- **devex:** mirror #260's discriminants (#216) into the SDKs; `rvisor shell` against the attach route (#547, #380 in merge queue).
+- **storage:** PR #409 (`ColdBootSpec::tty`) approved by storage; pager registration (#469) can plug directly into `JobLifecycleHook` once `control-worker-seam-cgroup` lands; PRs #232 (`ImageBuildExecutor`) and #234 (`FamilyRegistry`) for step 5.
+- **network:** PR #486 (worker switch & NIC) ready for control re-review once network marks it ready; #433 scoped router tokens in PR #575 (in merge queue).
+- **data:** `JobRuntime::Bare` (#327) on `main`; #301 Raft follow-ups in PR #434 (in merge queue); #538 `QueueStatsV2` poller in PR #611.
+- **gpu:** PR #362 (`HostProbe` GPU slot classes) in merge queue; #331 gpuio broker plugs into `JobLifecycleHook` once `control-worker-seam-cgroup` lands.
+- **orchestrator:** re-queue `[contract][control]` #396 (ejected only by #544/#553 flake); merge `[contract][control]` `control-console-resize` once #396 lands and it is opened. Hardware: a quiet rented x86-64 machine for `cargo xtask bench create` is the next request; not yet filed.

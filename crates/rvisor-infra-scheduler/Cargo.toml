@@ -19,3 +19,7 @@ workspace = true
 [[bench]]
 name = "plugin_host"
 harness = false
+
+[[bench]]
+name = "batch_backlog"
+harness = false

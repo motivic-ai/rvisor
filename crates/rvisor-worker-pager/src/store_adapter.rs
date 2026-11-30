@@ -1156,6 +1156,9 @@ fn pager_err_to_blob_err(err: PagerError, id: BlobId, range: Option<(u64, u64)>)
         PagerError::Io(e) => BlobError::Io(e),
         PagerError::NotFound(_) => BlobError::NotFound(id),
         PagerError::Unauthorized(msg) => BlobError::Unauthorized(msg),
+        PagerError::QuotaExceeded(msg) => {
+            BlobError::Io(io::Error::new(io::ErrorKind::QuotaExceeded, msg))
+        }
         PagerError::OutOfBounds { offset, len, total } => {
             BlobError::OutOfBounds { offset, len, total }
         }
