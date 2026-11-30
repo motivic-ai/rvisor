@@ -9,7 +9,7 @@
 //!   `PipeOrSocket` (`held_lock_count() == 0`).
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -19,7 +19,7 @@ use rvisor_kernel_core::kind::{Task, WaitEntry, WaitQueue};
 use rvisor_kernel_table::{DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult, WakeKind};
 
-use crate::abi::{O_CLOEXEC, O_NONBLOCK, OpenFlags, PollEvents, S_IFIFO, Stat};
+use crate::abi::{O_CLOEXEC, O_DIRECT, O_NONBLOCK, OpenFlags, PollEvents, S_IFIFO, Stat};
 use crate::epoll::EpollRegistry;
 use crate::name::host_to_errno;
 use crate::ops::{FileOpContext, FileOps};
@@ -124,11 +124,14 @@ impl Drop for TaskWaitGuard<'_> {
     }
 }
 
-/// Fixed-capacity circular byte buffer supporting O(1) read/write and resizing.
+/// Fixed-capacity circular byte buffer supporting O(1) read/write, resizing,
+/// and optional `O_DIRECT` packet boundaries.
 struct PipeRing {
     buf: Vec<u8>,
     head: usize,
     len: usize,
+    /// Packet lengths queued by `O_DIRECT` writes. Empty in normal streaming mode.
+    packets: VecDeque<usize>,
 }
 
 impl PipeRing {
@@ -137,6 +140,7 @@ impl PipeRing {
             buf: vec![0u8; capacity],
             head: 0,
             len: 0,
+            packets: VecDeque::new(),
         }
     }
 
@@ -165,7 +169,7 @@ impl PipeRing {
         self.buf.len() - self.len
     }
 
-    fn read_into(&mut self, dst: &mut [u8]) -> usize {
+    fn peek_into(&self, dst: &mut [u8]) -> usize {
         let n = self.len.min(dst.len());
         if n == 0 {
             return 0;
@@ -177,11 +181,34 @@ impl PipeRing {
         if second > 0 {
             dst[first..n].copy_from_slice(&self.buf[..second]);
         }
+        n
+    }
+
+    fn discard(&mut self, count: usize) {
+        let n = self.len.min(count);
+        if n == 0 {
+            return;
+        }
+        let cap = self.buf.len();
         self.head = (self.head + n) % cap;
         self.len -= n;
         if self.len == 0 {
             self.head = 0;
         }
+    }
+
+    fn read_into(&mut self, dst: &mut [u8]) -> usize {
+        if let Some(pkt_len) = self.packets.pop_front() {
+            let take = pkt_len.min(self.len);
+            let copied = take.min(dst.len());
+            if copied > 0 {
+                self.peek_into(&mut dst[..copied]);
+            }
+            self.discard(take);
+            return copied;
+        }
+        let n = self.peek_into(dst);
+        self.discard(n);
         n
     }
 
@@ -200,6 +227,20 @@ impl PipeRing {
         }
         self.len += n;
         n
+    }
+
+    fn write_from_direct(&mut self, src: &[u8]) -> usize {
+        let mut total = 0usize;
+        while total < src.len() && self.free_space() > 0 {
+            let chunk_len = (src.len() - total).min(PIPE_BUF).min(self.free_space());
+            let written = self.write_from(&src[total..total + chunk_len]);
+            if written == 0 {
+                break;
+            }
+            self.packets.push_back(written);
+            total += written;
+        }
+        total
     }
 
     fn resize(&mut self, new_cap: usize) -> Result<(), Errno> {
@@ -378,6 +419,75 @@ impl Pipe {
         ev
     }
 
+    /// Non-blocking peek of buffered bytes without consuming them (`tee(2)`).
+    /// Returns `Ok(0)` on EOF (`writers == 0` and empty), `Err(Errno::EAGAIN)` when empty
+    /// with live writers.
+    pub fn try_peek(&self, dst: &mut [u8]) -> Result<usize, Errno> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.lock.read();
+        let inner = self.inner.lock().unwrap();
+        if !inner.ring.is_empty() {
+            Ok(inner.ring.peek_into(dst))
+        } else if inner.writers == 0 {
+            Ok(0)
+        } else {
+            Err(Errno::EAGAIN)
+        }
+    }
+
+    /// Wait until the pipe has at least `min_space` writable bytes (clamped to `1..=capacity`),
+    /// or all readers have closed (`Err(Errno::EPIPE)`).
+    pub fn wait_writable(
+        &self,
+        min_space: usize,
+        nonblock: bool,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        tasks: &TaskTables,
+    ) -> Result<usize, Errno> {
+        let check = || -> Result<usize, Errno> {
+            let _guard = self.lock.read();
+            let inner = self.inner.lock().unwrap();
+            if inner.readers == 0 {
+                Err(Errno::EPIPE)
+            } else {
+                let need = min_space.min(inner.ring.capacity()).max(1);
+                let free = inner.ring.free_space();
+                if free >= need {
+                    Ok(free)
+                } else {
+                    Err(Errno::EAGAIN)
+                }
+            }
+        };
+        match check() {
+            Err(Errno::EAGAIN) if !nonblock => {}
+            other => return other,
+        }
+        let task = owner.handle();
+        let entry = tasks
+            .wait_table()
+            .attach(self.write_wq, WakeKind::Task { task }, 0, 0, thread)
+            .map_err(host_to_errno)?;
+        let guard = TaskWaitGuard::new(tasks, self.write_wq, entry);
+        let result = loop {
+            let ticket = tasks.prepare_wait(task);
+            match check() {
+                Err(Errno::EAGAIN) => {}
+                other => break other,
+            }
+            match tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, None) {
+                WaitResult::Woken | WaitResult::TimedOut => continue,
+                WaitResult::InterruptedBySignal => break Err(Errno::EINTR),
+                WaitResult::InterruptedByStop => break Err(Errno::ERESTARTNOINTR),
+            }
+        };
+        guard.detach(thread);
+        result
+    }
+
     /// Non-blocking read attempt. Returns `Ok(0)` on EOF (`writers == 0` and empty),
     /// `Err(Errno::EAGAIN)` when empty with live writers.
     pub fn try_read(
@@ -470,6 +580,7 @@ impl Pipe {
         &self,
         src: &[u8],
         atomic: bool,
+        direct: bool,
         thread: &RegisteredThread,
         tasks: &TaskTables,
         epoll: &EpollRegistry,
@@ -488,7 +599,11 @@ impl Pipe {
                 if free == 0 || (atomic && free < src.len()) {
                     Err(Errno::EAGAIN)
                 } else {
-                    let n = inner.ring.write_from(src);
+                    let n = if direct {
+                        inner.ring.write_from_direct(src)
+                    } else {
+                        inner.ring.write_from(src)
+                    };
                     let _ = tasks.wait_table().notify(
                         self.read_wq,
                         (PollEvents::IN | PollEvents::RDNORM).bits(),
@@ -516,7 +631,19 @@ impl Pipe {
         tasks: &TaskTables,
         epoll: &EpollRegistry,
     ) -> Result<usize, Errno> {
-        self.try_write_inner(src, src.len() <= PIPE_BUF, thread, tasks, epoll)
+        self.try_write_inner(src, src.len() <= PIPE_BUF, false, thread, tasks, epoll)
+    }
+
+    /// Non-blocking POSIX pipe write attempt with explicit `O_DIRECT` packet-mode toggle.
+    pub fn try_write_direct(
+        &self,
+        src: &[u8],
+        direct: bool,
+        thread: &RegisteredThread,
+        tasks: &TaskTables,
+        epoll: &EpollRegistry,
+    ) -> Result<usize, Errno> {
+        self.try_write_inner(src, src.len() <= PIPE_BUF, direct, thread, tasks, epoll)
     }
 
     /// Blocking (or `O_NONBLOCK`) POSIX pipe write using [`WaitKind::Interruptible`].
@@ -537,16 +664,31 @@ impl Pipe {
         tasks: &TaskTables,
         epoll: &EpollRegistry,
     ) -> Result<usize, Errno> {
+        self.write_blocking_with_mode(src, nonblock, false, owner, thread, tasks, epoll)
+    }
+
+    /// Blocking (or `O_NONBLOCK`) POSIX pipe write with optional `O_DIRECT` packet mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_blocking_with_mode(
+        &self,
+        src: &[u8],
+        nonblock: bool,
+        direct: bool,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        tasks: &TaskTables,
+        epoll: &EpollRegistry,
+    ) -> Result<usize, Errno> {
         if src.is_empty() {
             return Ok(0);
         }
         let atomic = src.len() <= PIPE_BUF;
         if nonblock {
-            return self.try_write_inner(src, atomic, thread, tasks, epoll);
+            return self.try_write_inner(src, atomic, direct, thread, tasks, epoll);
         }
 
         let mut total_written = 0usize;
-        match self.try_write_inner(src, atomic, thread, tasks, epoll) {
+        match self.try_write_inner(src, atomic, direct, thread, tasks, epoll) {
             Ok(n) => {
                 total_written += n;
                 if total_written == src.len() {
@@ -566,7 +708,8 @@ impl Pipe {
 
         let result = loop {
             let ticket = tasks.prepare_wait(task);
-            match self.try_write_inner(&src[total_written..], atomic, thread, tasks, epoll) {
+            match self.try_write_inner(&src[total_written..], atomic, direct, thread, tasks, epoll)
+            {
                 Ok(n) => {
                     total_written += n;
                     if total_written == src.len() {
@@ -932,10 +1075,10 @@ impl PipeStore {
         }
     }
 
-    /// Validate `pipe2(2)` flags (`O_NONBLOCK | O_CLOEXEC` only).
+    /// Validate `pipe2(2)` flags (`O_NONBLOCK | O_CLOEXEC | O_DIRECT` only).
     #[inline]
     pub fn validate_pipe_flags(flags: u32) -> Result<OpenFlags, Errno> {
-        if (flags & !(O_NONBLOCK | O_CLOEXEC)) != 0 {
+        if (flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT)) != 0 {
             return Err(Errno::EINVAL);
         }
         Ok(OpenFlags::from_bits(flags))
@@ -991,14 +1134,34 @@ impl PipeStore {
             return Err(Errno::EBADF);
         }
         let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
-        pipe.write_blocking(
+        pipe.write_blocking_with_mode(
             data,
             flags.contains(OpenFlags::NONBLOCK),
+            flags.contains(OpenFlags::DIRECT),
             owner,
             thread,
             &self.tasks,
             &self.epoll,
         )
+    }
+
+    /// Non-blocking peek of buffered bytes from `pipe_id` without consuming them (`tee(2)`).
+    pub fn try_peek(&self, pipe_id: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
+        pipe.try_peek(dst)
+    }
+
+    /// Wait until `pipe_id` has at least `min_space` writable bytes, or return `EPIPE`/`EAGAIN`.
+    pub fn wait_writable(
+        &self,
+        pipe_id: u64,
+        min_space: usize,
+        nonblock: bool,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<usize, Errno> {
+        let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
+        pipe.wait_writable(min_space, nonblock, owner, thread, &self.tasks)
     }
 
     /// Query `F_GETPIPE_SZ` for `pipe_id`.
@@ -1124,7 +1287,13 @@ impl FileOps for PipeStore {
             return Err(Errno::EBADF);
         }
         let pipe = self.get(ctx.backend_id).ok_or(Errno::EBADF)?;
-        pipe.try_write(data, ctx.thread, &self.tasks, &self.epoll)
+        pipe.try_write_direct(
+            data,
+            ctx.flags.contains(OpenFlags::DIRECT),
+            ctx.thread,
+            &self.tasks,
+            &self.epoll,
+        )
     }
 
     fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {

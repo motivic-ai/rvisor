@@ -137,7 +137,7 @@ pub const SEEK_CUR: i32 = 1;
 pub const SEEK_END: i32 = 2;
 
 /// Status flags mutable via `fcntl(F_SETFL)`.
-pub const SETFL_MASK: u32 = O_APPEND | O_NONBLOCK;
+pub const SETFL_MASK: u32 = O_APPEND | O_NONBLOCK | O_DIRECT;
 
 /// Strongly typed wrapper around Linux `O_*` open flags.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]

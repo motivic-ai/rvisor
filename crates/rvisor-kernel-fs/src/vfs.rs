@@ -14,7 +14,7 @@ use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThre
 use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
 
 use crate::abi::{
-    Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDONLY, O_WRONLY,
+    Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_WRONLY,
     OpenFlags, PollEvents, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT,
     S_IFREG, S_IFSOCK, SeekFrom, Stat, UtimeSpec, is_blk, is_chr, is_dir, is_fifo, is_reg, is_sock,
     is_symlink,
@@ -2389,13 +2389,13 @@ impl Vfs {
         flags: u32,
     ) -> Result<(PinnedFile, PinnedFile), Errno> {
         let parsed = PipeStore::validate_pipe_flags(flags)?;
-        let nonblock = OpenFlags::from_bits(parsed.bits() & O_NONBLOCK);
+        let pipe_flags = OpenFlags::from_bits(parsed.bits() & (O_NONBLOCK | O_DIRECT));
         let pipe_id = self.pipes.create_pipe(thread)?;
 
         let read_file = match self.create_anon_file(
             thread,
             FileKind::PIPE,
-            OpenFlags::RDONLY | nonblock,
+            OpenFlags::RDONLY | pipe_flags,
             pipe_id,
             PIPE_END_READ,
         ) {
@@ -2408,7 +2408,7 @@ impl Vfs {
         let write_file = match self.create_anon_file(
             thread,
             FileKind::PIPE,
-            OpenFlags::WRONLY | nonblock,
+            OpenFlags::WRONLY | pipe_flags,
             pipe_id,
             PIPE_END_WRITE,
         ) {
