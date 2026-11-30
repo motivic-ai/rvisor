@@ -59,3 +59,7 @@ harness = false
 [[bench]]
 name = "warden_spawn_vs_pool"
 harness = false
+
+[[bench]]
+name = "vfs_startup"
+harness = false

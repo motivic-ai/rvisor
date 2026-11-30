@@ -237,6 +237,8 @@ pub struct MappedPage {
     pub region: RegionId,
     pub offset: u64,
     pub prot: Prot,
+    /// `MapSource::Device` id (then `region` is the default and `offset` the device offset).
+    pub device: Option<u32>,
 }
 
 pub struct MockAddressSpace {
@@ -285,6 +287,10 @@ pub struct MockPlatform {
     vcpus: RwLock<HashMap<VcpuId, Mutex<MockVcpu>>>,
     events: Mutex<Vec<PlatformOpEvent>>,
     enforce_no_mapping_lock: AtomicBool,
+    /// Runs once inside the next `MapSource::Device` map, as a second guest thread would.
+    on_device_map: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Makes the next `MapSource::Device` map fail, as a driver refusing the descriptor.
+    pub fail_next_device_map: AtomicBool,
 }
 
 impl MockPlatform {
@@ -308,6 +314,8 @@ impl MockPlatform {
             vcpus: RwLock::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             enforce_no_mapping_lock: AtomicBool::new(true),
+            on_device_map: Mutex::new(None),
+            fail_next_device_map: AtomicBool::new(false),
         })
     }
 
@@ -326,6 +334,8 @@ impl MockPlatform {
             vcpus: RwLock::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             enforce_no_mapping_lock: AtomicBool::new(true),
+            on_device_map: Mutex::new(None),
+            fail_next_device_map: AtomicBool::new(false),
         })
     }
 
@@ -352,6 +362,11 @@ impl MockPlatform {
         let map = self.vcpus.read().unwrap();
         let entry = map.get(&vcpu).expect("valid MockVcpu");
         entry.lock().unwrap().fetched_insn_bytes.clone()
+    }
+
+    /// Run `hook` inside the next device map.
+    pub fn on_next_device_map(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_device_map.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub fn take_events(&self) -> Vec<PlatformOpEvent> {
@@ -490,14 +505,24 @@ impl Platform for MockPlatform {
         if at.start == self.layout.sigreturn_trampoline_page && prot.write() {
             return Err(PlatformError::InvalidArgument);
         }
-        let run = match src {
-            MapSource::Extents(r) => r,
-            MapSource::Device(_) => return Err(PlatformError::Unsupported),
+        let (region, offset, len, device) = match src {
+            MapSource::Extents(r) => (Some(r.region), r.offset, r.len, None),
+            MapSource::Device(d) => (None, d.offset, d.len, Some(d.device_id)),
         };
-        if run.len != at.len {
+        let hook = match device {
+            Some(_) => self.on_device_map.lock().unwrap().take(),
+            None => None,
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        if device.is_some() && self.fail_next_device_map.swap(false, Ordering::SeqCst) {
+            return Err(PlatformError::Backend(19));
+        }
+        if len != at.len {
             return Err(PlatformError::InvalidArgument);
         }
-        self.record_event(PlatformOpKind::Map, at, Some(prot), Some(run.region));
+        self.record_event(PlatformOpKind::Map, at, Some(prot), region);
 
         let mut pages = space.pages.write().unwrap();
         let count = at.len / self.layout.page_size;
@@ -506,9 +531,10 @@ impl Platform for MockPlatform {
             pages.insert(
                 page_va,
                 MappedPage {
-                    region: run.region,
-                    offset: run.offset + i * self.layout.page_size,
+                    region: region.unwrap_or_default(),
+                    offset: offset + i * self.layout.page_size,
                     prot,
+                    device,
                 },
             );
         }

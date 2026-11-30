@@ -526,8 +526,11 @@ fn make_in_process_worker_config(
         pass_interval_ms: 0,
         inherit_warden_stdout: false,
         peer_key_file: None,
+        cgroup_root: None,
         spec_validator: None,
         snapshot_committed_hook: None,
+        net: None,
+        job_lifecycle_hooks: Vec::new(),
     }
 }
 

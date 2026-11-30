@@ -2,12 +2,15 @@
 //! forwarding). Replication within a region is Raft (`crate::raft_log`).
 
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::Write;
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls_pki_types::ServerName;
 
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
@@ -15,10 +18,44 @@ use crate::proto::{
     decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
+use crate::tls::{
+    BufferedConn, complete_client_handshake, default_tls_server_name, shutdown_client_tls,
+};
 
 const PEER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_POOLED_CONNS_PER_REGION: usize = 16;
+
+/// Default number of consecutive cross-region transport failures before a peer region transitions
+/// from [`RegionHealth::Degraded`] to [`RegionHealth::Blackout`].
+pub const DEFAULT_BLACKOUT_FAILURE_THRESHOLD: u32 = 3;
+
+/// Explicit peer region health state tracked per configured remote region.
+///
+/// Lifecycle: `Healthy -> Degraded -> Blackout -> Recovering -> Healthy`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RegionHealth {
+    /// Peer region is reachable and synchronized.
+    #[default]
+    Healthy,
+    /// Peer region experienced one or more consecutive transport failures below the blackout
+    /// threshold.
+    Degraded,
+    /// Peer region is in confirmed blackout; global-object forwarding fails fast while periodic
+    /// health probes detect recovery.
+    Blackout,
+    /// Peer region became reachable again after `Degraded`/`Blackout` and is completing full CRDT
+    /// anti-entropy convergence before returning to `Healthy`.
+    Recovering,
+}
+
+#[inline]
+fn is_connectivity_error(err: &DataError) -> bool {
+    matches!(
+        err,
+        DataError::Io(_) | DataError::Timeout(_) | DataError::Draining(_)
+    )
+}
 
 /// Returns `true` ONLY for strictly idempotent opcodes that are safe to retry after request bytes
 /// have been written to a socket. Mutating or cursor-advancing opcodes MUST NEVER be retried
@@ -94,17 +131,27 @@ pub fn read_timeout_for_request(opcode: Opcode, payload: &[u8]) -> Duration {
 /// Bidirectional stream transport used by replication & cross-region clients.
 enum PeerTransport {
     Tcp(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
 impl PeerTransport {
-    fn connect(addr: &str) -> Result<Self, DataError> {
+    fn connect(
+        addr: &str,
+        tls_config: Option<&Arc<ClientConfig>>,
+        server_name: &ServerName<'static>,
+    ) -> Result<Self, DataError> {
         #[cfg(unix)]
         if let Some(path) = addr
             .strip_prefix("unix://")
             .or_else(|| addr.strip_prefix("unix:"))
         {
+            if tls_config.is_some() {
+                return Err(DataError::InvalidArgument(
+                    "TLS is only supported for TCP peer addresses".into(),
+                ));
+            }
             let stream = UnixStream::connect(path)?;
             let _ = stream.set_read_timeout(Some(PEER_IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(PEER_IO_TIMEOUT));
@@ -117,24 +164,34 @@ impl PeerTransport {
             .ok_or_else(|| DataError::InvalidArgument(format!("cannot resolve peer '{addr}'")))?;
         let stream = TcpStream::connect_timeout(&sock_addr, PEER_CONNECT_TIMEOUT)?;
         let _ = stream.set_nodelay(true);
+        if let Some(cfg) = tls_config {
+            let tls_stream = complete_client_handshake(
+                Arc::clone(cfg),
+                server_name.clone(),
+                stream,
+                PEER_IO_TIMEOUT,
+            )?;
+            let _ = tls_stream.sock.set_read_timeout(Some(PEER_IO_TIMEOUT));
+            let _ = tls_stream.sock.set_write_timeout(Some(PEER_IO_TIMEOUT));
+            return Ok(Self::Tls(Box::new(tls_stream)));
+        }
         let _ = stream.set_read_timeout(Some(PEER_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(PEER_IO_TIMEOUT));
         Ok(Self::Tcp(stream))
     }
 
-    fn try_clone(&self) -> Result<Self, DataError> {
-        match self {
-            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
-            #[cfg(unix)]
-            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
-        }
-    }
-
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::Tls(s) => s.sock.set_read_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn shutdown_tls(&mut self) {
+        if let Self::Tls(s) = self {
+            shutdown_client_tls(s);
         }
     }
 }
@@ -143,6 +200,7 @@ impl std::io::Read for PeerTransport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
         }
@@ -153,6 +211,7 @@ impl Write for PeerTransport {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.write(buf),
         }
@@ -161,6 +220,7 @@ impl Write for PeerTransport {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
             #[cfg(unix)]
             Self::Unix(s) => s.flush(),
         }
@@ -170,15 +230,23 @@ impl Write for PeerTransport {
 /// Persistent `RVDT` connection with auto-reconnect for peer replication or cross-region RPCs.
 struct PersistentRpcConn {
     addr: String,
-    io: Option<(BufReader<PeerTransport>, BufWriter<PeerTransport>)>,
+    tls_config: Option<Arc<ClientConfig>>,
+    server_name: ServerName<'static>,
+    io: Option<BufferedConn<PeerTransport>>,
     next_stream_id: u64,
     read_buf: Vec<u8>,
 }
 
 impl PersistentRpcConn {
-    fn new(addr: String) -> Self {
+    fn new(
+        addr: String,
+        tls_config: Option<Arc<ClientConfig>>,
+        server_name: ServerName<'static>,
+    ) -> Self {
         Self {
             addr,
+            tls_config,
+            server_name,
             io: None,
             next_stream_id: 1,
             read_buf: Vec::with_capacity(64 * 1024),
@@ -190,24 +258,31 @@ impl PersistentRpcConn {
     }
 
     fn disconnect(&mut self) {
-        self.io = None;
+        if let Some(mut io) = self.io.take() {
+            io.get_mut().shutdown_tls();
+        }
     }
+}
 
+impl Drop for PersistentRpcConn {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl PersistentRpcConn {
     fn ensure_connected(&mut self) -> Result<(), DataError> {
         if self.io.is_none() {
-            let t = PeerTransport::connect(&self.addr)?;
-            let r = t.try_clone()?;
-            self.io = Some((
-                BufReader::with_capacity(64 * 1024, r),
-                BufWriter::with_capacity(64 * 1024, t),
-            ));
+            let t =
+                PeerTransport::connect(&self.addr, self.tls_config.as_ref(), &self.server_name)?;
+            self.io = Some(BufferedConn::new(t, 64 * 1024, 64 * 1024));
         }
         Ok(())
     }
 
     fn set_read_timeout(&mut self, timeout: Duration) {
-        if let Some((ref reader, _)) = self.io {
-            let _ = reader.get_ref().set_read_timeout(Some(timeout));
+        if let Some(ref io) = self.io {
+            let _ = io.get_ref().set_read_timeout(Some(timeout));
         }
     }
 
@@ -234,13 +309,13 @@ impl PersistentRpcConn {
             self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
             let req_hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
 
-            let (reader, writer) = self.io.as_mut().unwrap();
+            let io = self.io.as_mut().unwrap();
             let mut bytes_written = false;
             let io_res = (|| -> Result<(FrameHeader, Vec<u8>), DataError> {
                 bytes_written = true;
-                write_frame(writer, &req_hdr, payload)?;
-                writer.flush()?;
-                let Some(raw) = read_raw_frame(reader, &mut self.read_buf)? else {
+                write_frame(io, &req_hdr, payload)?;
+                io.flush()?;
+                let Some(raw) = read_raw_frame(io, &mut self.read_buf)? else {
                     return Err(DataError::Io("peer closed connection".into()));
                 };
                 let hdr = raw.validate(true)?;
@@ -271,23 +346,112 @@ impl PersistentRpcConn {
     }
 }
 
+struct RegionHealthState {
+    health: RegionHealth,
+    consecutive_failures: u32,
+}
+
 struct RegionConnPool {
     addr: String,
+    tls_config: Option<Arc<ClientConfig>>,
+    server_name: ServerName<'static>,
     idle: Mutex<Vec<PersistentRpcConn>>,
+    health: Mutex<RegionHealthState>,
+    blackout_threshold: u32,
 }
 
 impl RegionConnPool {
-    fn new(addr: String) -> Self {
+    fn new(
+        addr: String,
+        blackout_threshold: u32,
+        tls_config: Option<Arc<ClientConfig>>,
+        server_name: ServerName<'static>,
+    ) -> Self {
         Self {
             addr,
+            tls_config,
+            server_name,
             idle: Mutex::new(Vec::with_capacity(MAX_POOLED_CONNS_PER_REGION)),
+            health: Mutex::new(RegionHealthState {
+                health: RegionHealth::Healthy,
+                consecutive_failures: 0,
+            }),
+            blackout_threshold: blackout_threshold.max(1),
         }
+    }
+
+    fn health(&self) -> RegionHealth {
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).health
+    }
+
+    fn clear_idle(&self) {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn set_health(&self, health: RegionHealth) {
+        {
+            let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            st.health = health;
+            st.consecutive_failures = match health {
+                RegionHealth::Healthy | RegionHealth::Recovering => 0,
+                RegionHealth::Degraded => st
+                    .consecutive_failures
+                    .max(1)
+                    .min(self.blackout_threshold.saturating_sub(1).max(1)),
+                RegionHealth::Blackout => self.blackout_threshold,
+            };
+        }
+        if health == RegionHealth::Blackout {
+            self.clear_idle();
+        }
+    }
+
+    fn record_failure(&self) -> RegionHealth {
+        let new_health = {
+            let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+            if st.health == RegionHealth::Blackout
+                || st.consecutive_failures >= self.blackout_threshold
+            {
+                st.health = RegionHealth::Blackout;
+            } else {
+                st.health = RegionHealth::Degraded;
+            }
+            st.health
+        };
+        if new_health == RegionHealth::Blackout {
+            self.clear_idle();
+        }
+        new_health
+    }
+
+    fn record_reachable(&self) -> RegionHealth {
+        let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        st.consecutive_failures = 0;
+        if matches!(st.health, RegionHealth::Blackout | RegionHealth::Degraded) {
+            st.health = RegionHealth::Recovering;
+        }
+        st.health
+    }
+
+    fn complete_recovery(&self) -> RegionHealth {
+        let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        st.consecutive_failures = 0;
+        if matches!(st.health, RegionHealth::Recovering | RegionHealth::Degraded) {
+            st.health = RegionHealth::Healthy;
+        }
+        st.health
     }
 
     fn checkout(&self) -> PersistentRpcConn {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        idle.pop()
-            .unwrap_or_else(|| PersistentRpcConn::new(self.addr.clone()))
+        idle.pop().unwrap_or_else(|| {
+            PersistentRpcConn::new(
+                self.addr.clone(),
+                self.tls_config.clone(),
+                self.server_name.clone(),
+            )
+        })
     }
 
     fn checkin(&self, mut conn: PersistentRpcConn) {
@@ -318,9 +482,36 @@ impl std::fmt::Debug for RemoteRegionPool {
 
 impl RemoteRegionPool {
     pub fn new(remote_regions: HashMap<String, String>) -> Self {
+        Self::with_blackout_threshold(remote_regions, DEFAULT_BLACKOUT_FAILURE_THRESHOLD)
+    }
+
+    pub fn with_blackout_threshold(
+        remote_regions: HashMap<String, String>,
+        blackout_failure_threshold: u32,
+    ) -> Self {
+        Self::new_with_tls(remote_regions, blackout_failure_threshold, None, None)
+    }
+
+    /// Construct a [`RemoteRegionPool`] with optional TLS 1.3 / mTLS (`rvisor-infra-svid`)
+    /// client credentials for cross-region links.
+    pub fn new_with_tls(
+        remote_regions: HashMap<String, String>,
+        blackout_failure_threshold: u32,
+        tls_config: Option<Arc<ClientConfig>>,
+        server_name: Option<ServerName<'static>>,
+    ) -> Self {
+        let server_name = server_name.unwrap_or_else(default_tls_server_name);
         let mut regions = HashMap::with_capacity(remote_regions.len());
         for (name, addr) in remote_regions {
-            regions.insert(name, Arc::new(RegionConnPool::new(addr)));
+            regions.insert(
+                name,
+                Arc::new(RegionConnPool::new(
+                    addr,
+                    blackout_failure_threshold,
+                    tls_config.clone(),
+                    server_name.clone(),
+                )),
+            );
         }
         Self { regions }
     }
@@ -337,8 +528,56 @@ impl RemoteRegionPool {
         self.regions.contains_key(name)
     }
 
+    /// Return the current [`RegionHealth`] of `region_name`, or `None` if not configured.
+    pub fn region_health(&self, region_name: &str) -> Option<RegionHealth> {
+        self.regions.get(region_name).map(|p| p.health())
+    }
+
+    /// Explicitly override the [`RegionHealth`] of `region_name` (returns `false` if unknown).
+    pub fn set_region_health(&self, region_name: &str, health: RegionHealth) -> bool {
+        if let Some(pool) = self.regions.get(region_name) {
+            pool.set_health(health);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mark a `Recovering` (or `Degraded`) peer as `Healthy` after full CRDT anti-entropy sync.
+    pub fn complete_region_recovery(&self, region_name: &str) {
+        if let Some(pool) = self.regions.get(region_name) {
+            pool.complete_recovery();
+        }
+    }
+
+    /// Probe `region_name` with an `Opcode::Ping` (bypassing the `Blackout` fast-fail gate) to
+    /// detect liveness or recovery. Transitions `Healthy -> Degraded -> Blackout` on consecutive
+    /// failures, and `Blackout`/`Degraded -> Recovering` when the peer responds again.
+    pub fn probe_region(&self, region_name: &str) -> Result<RegionHealth, DataError> {
+        let pool = self.regions.get(region_name).ok_or_else(|| {
+            DataError::InvalidArgument(format!("unknown remote region '{region_name}'"))
+        })?;
+        let mut w = BinWriter::with_capacity(8);
+        w.write_u64(0);
+        let mut conn = pool.checkout();
+        let res = conn.call_raw_with_timeout(Opcode::Ping, 0, w.as_slice(), PEER_IO_TIMEOUT);
+        pool.checkin(conn);
+        match res {
+            Ok(_) => Ok(pool.record_reachable()),
+            Err(err) => {
+                if is_connectivity_error(&err) {
+                    pool.record_failure();
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Forward an arbitrary `RVDT` request frame to `region_name` using a pooled connection and
     /// per-call timeout derived from `wait_ms` (`max(5s, wait_ms + 5s)`).
+    ///
+    /// Fails fast without attempting to connect if `region_name` is currently in
+    /// [`RegionHealth::Blackout`].
     pub fn forward_raw(
         &self,
         region_name: &str,
@@ -349,10 +588,29 @@ impl RemoteRegionPool {
         let pool = self.regions.get(region_name).ok_or_else(|| {
             DataError::InvalidArgument(format!("unknown remote region '{region_name}'"))
         })?;
+        if pool.health() == RegionHealth::Blackout {
+            return Err(DataError::Io(format!(
+                "remote region '{region_name}' is in blackout"
+            )));
+        }
         let timeout = read_timeout_for_request(opcode, payload);
         let mut conn = pool.checkout();
         let res = conn.call_raw_with_timeout(opcode, flags, payload, timeout);
         pool.checkin(conn);
+        match &res {
+            Ok(_) => {
+                if pool.health() == RegionHealth::Degraded {
+                    pool.record_reachable();
+                }
+            }
+            Err(err) => {
+                if is_connectivity_error(err) {
+                    pool.record_failure();
+                } else if pool.health() == RegionHealth::Degraded {
+                    pool.record_reachable();
+                }
+            }
+        }
         res
     }
 

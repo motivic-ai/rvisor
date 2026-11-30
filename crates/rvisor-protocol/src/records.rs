@@ -158,7 +158,8 @@ pub enum PreemptionOutcome {
 /// Bit layout:
 /// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
 /// - bit `1`: region pin (`1` = pinned to affinity region)
-/// - bits `2..=7`: reserved (must be `0`)
+/// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
+/// - bits `3..=7`: reserved (must be `0`)
 /// - bits `8..=15`: [`JobTier`] (1-byte field)
 /// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
 /// - bits `20..=31`: reserved (must be `0`)
@@ -169,12 +170,16 @@ pub struct CreateFlags(pub u32);
 impl CreateFlags {
     const MODE_BIT: u32 = 1 << 0;
     const REGION_PIN_BIT: u32 = 1 << 1;
+    const SENSITIVE_BIT: u32 = 1 << 2;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
     const OUTCOME_SHIFT: u32 = 16;
     const OUTCOME_MASK: u32 = 0x0F << Self::OUTCOME_SHIFT;
-    const RESERVED_MASK: u32 =
-        !(Self::MODE_BIT | Self::REGION_PIN_BIT | Self::TIER_MASK | Self::OUTCOME_MASK);
+    const RESERVED_MASK: u32 = !(Self::MODE_BIT
+        | Self::REGION_PIN_BIT
+        | Self::SENSITIVE_BIT
+        | Self::TIER_MASK
+        | Self::OUTCOME_MASK);
 
     /// Construct validated flags from typed fields.
     pub const fn new(
@@ -212,6 +217,21 @@ impl CreateFlags {
     /// Return whether the request is pinned to its affinity region.
     pub const fn region_pinned(self) -> bool {
         self.0 & Self::REGION_PIN_BIT != 0
+    }
+
+    /// Return a copy of these flags with the `sensitive` bit (non-bursting isolated NUMA pool)
+    /// set or cleared.
+    pub const fn with_sensitive(self, sensitive: bool) -> Self {
+        if sensitive {
+            Self(self.0 | Self::SENSITIVE_BIT)
+        } else {
+            Self(self.0 & !Self::SENSITIVE_BIT)
+        }
+    }
+
+    /// Return whether the request asks for a non-bursting isolated NUMA-pool (`sensitive`) sandbox.
+    pub const fn is_sensitive(self) -> bool {
+        self.0 & Self::SENSITIVE_BIT != 0
     }
 
     /// Decode the [`JobTier`].
