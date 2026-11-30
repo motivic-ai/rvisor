@@ -32,7 +32,7 @@ pub use congestion::{
 };
 pub use engine::{
     ControlSocketState, DEFAULT_TCP_SHARDS, SocketAddr, TCP_CONGESTION, TCP_DEFER_ACCEPT,
-    TCP_QUICKACK, TCP_SYNCNT, TcpEngine, TcpEngineSnapshot, TcpSocketId,
+    TCP_LINGER2, TCP_QUICKACK, TCP_SYNCNT, TcpEngine, TcpEngineSnapshot, TcpSocketId,
 };
 pub use flow_map::{CacheAligned, FlowKey, FlowMap};
 pub use rack::SentSegTracker;

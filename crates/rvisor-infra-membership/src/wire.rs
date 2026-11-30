@@ -5,6 +5,7 @@
 //! and caps initial streaming read allocations at 64 KiB (`Read::take`) so
 //! spoofed or truncated frame headers can never cause upfront OOM allocations.
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,8 @@ use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 use crate::codec::{
     Cursor, MAX_INITIAL_VEC_CAP, put_group_id, put_join_request, put_join_response, put_locality,
     put_membership_event, put_opt_u64, put_region_status_record, put_replicas, put_rpc_error_info,
-    put_str, put_trailing_opt_lease_term, put_u32, put_u64, put_worker_record, put_worker_status,
+    put_str, put_trailing_gpu_classes, put_trailing_opt_lease_term, put_u32, put_u64,
+    put_worker_gpu_classes_table, put_worker_record, put_worker_status,
 };
 use crate::error::{MembershipError, RpcErrorInfo};
 use crate::types::{
@@ -303,6 +305,7 @@ impl MembershipMessage {
             Self::Join { request, locality } => {
                 put_join_request(&mut payload, request)?;
                 put_locality(&mut payload, locality)?;
+                put_trailing_gpu_classes(&mut payload, &request.probe.gpu_classes)?;
                 Self::MSG_JOIN
             }
             Self::JoinReply { outcome, error } => {
@@ -317,6 +320,9 @@ impl MembershipMessage {
                     }
                 }
                 put_opt_error(&mut payload, error.as_ref())?;
+                if let Some(o) = outcome {
+                    put_trailing_gpu_classes(&mut payload, &o.record.probe.gpu_classes)?;
+                }
                 Self::MSG_JOIN_REPLY
             }
             Self::RenewLease {
@@ -362,6 +368,9 @@ impl MembershipMessage {
             Self::MarkDrainingReply { record, error } => {
                 put_opt_worker_record(&mut payload, record.as_ref())?;
                 put_opt_error(&mut payload, error.as_ref())?;
+                if let Some(r) = record {
+                    put_trailing_gpu_classes(&mut payload, &r.probe.gpu_classes)?;
+                }
                 Self::MSG_MARK_DRAINING_REPLY
             }
             Self::MarkCloudTerminated {
@@ -375,6 +384,9 @@ impl MembershipMessage {
             Self::MarkCloudTerminatedReply { record, error } => {
                 put_opt_worker_record(&mut payload, record.as_ref())?;
                 put_opt_error(&mut payload, error.as_ref())?;
+                if let Some(r) = record {
+                    put_trailing_gpu_classes(&mut payload, &r.probe.gpu_classes)?;
+                }
                 Self::MSG_MARK_CLOUD_TERMINATED_REPLY
             }
             Self::MarkDrainCompleted {
@@ -388,6 +400,9 @@ impl MembershipMessage {
             Self::MarkDrainCompletedReply { record, error } => {
                 put_opt_worker_record(&mut payload, record.as_ref())?;
                 put_opt_error(&mut payload, error.as_ref())?;
+                if let Some(r) = record {
+                    put_trailing_gpu_classes(&mut payload, &r.probe.gpu_classes)?;
+                }
                 Self::MSG_MARK_DRAIN_COMPLETED_REPLY
             }
             Self::ListWorkers { include_departed } => {
@@ -402,6 +417,7 @@ impl MembershipMessage {
                     put_worker_record(&mut payload, w)?;
                 }
                 put_opt_error(&mut payload, error.as_ref())?;
+                put_worker_gpu_classes_table(&mut payload, workers.iter())?;
                 Self::MSG_LIST_WORKERS_REPLY
             }
             Self::SubscribeEvents {
@@ -485,6 +501,9 @@ impl MembershipMessage {
             Self::MarkCordonedReply { record, error } => {
                 put_opt_worker_record(&mut payload, record.as_ref())?;
                 put_opt_error(&mut payload, error.as_ref())?;
+                if let Some(r) = record {
+                    put_trailing_gpu_classes(&mut payload, &r.probe.gpu_classes)?;
+                }
                 Self::MSG_MARK_CORDONED_REPLY
             }
             Self::UncordonWorker {
@@ -498,6 +517,9 @@ impl MembershipMessage {
             Self::UncordonWorkerReply { record, error } => {
                 put_opt_worker_record(&mut payload, record.as_ref())?;
                 put_opt_error(&mut payload, error.as_ref())?;
+                if let Some(r) = record {
+                    put_trailing_gpu_classes(&mut payload, &r.probe.gpu_classes)?;
+                }
                 Self::MSG_UNCORDON_WORKER_REPLY
             }
         };
@@ -536,12 +558,14 @@ impl MembershipMessage {
                 leader_term: LeaderTerm(cur.get_u64()?),
                 commit_index: cur.get_u64()?,
             },
-            Self::MSG_JOIN => Self::Join {
-                request: cur.get_join_request()?,
-                locality: cur.get_locality()?,
-            },
+            Self::MSG_JOIN => {
+                let mut request = cur.get_join_request()?;
+                let locality = cur.get_locality()?;
+                request.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                Self::Join { request, locality }
+            }
             Self::MSG_JOIN_REPLY => {
-                let outcome = match cur.get_u8()? {
+                let mut outcome = match cur.get_u8()? {
                     0 => None,
                     1 => Some(JoinOutcome {
                         response: cur.get_join_response()?,
@@ -557,6 +581,9 @@ impl MembershipMessage {
                     }
                 };
                 let error = get_opt_error(&mut cur)?;
+                if let Some(ref mut o) = outcome {
+                    o.record.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                }
                 Self::JoinReply { outcome, error }
             }
             Self::MSG_RENEW_LEASE => Self::RenewLease {
@@ -593,27 +620,39 @@ impl MembershipMessage {
                 lease_term: LeaseTerm(cur.get_u64()?),
                 drain_until_ms: cur.get_u64()?,
             },
-            Self::MSG_MARK_DRAINING_REPLY => Self::MarkDrainingReply {
-                record: get_opt_worker_record(&mut cur)?,
-                error: get_opt_error(&mut cur)?,
-            },
+            Self::MSG_MARK_DRAINING_REPLY => {
+                let mut record = get_opt_worker_record(&mut cur)?;
+                let error = get_opt_error(&mut cur)?;
+                if let Some(ref mut r) = record {
+                    r.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                }
+                Self::MarkDrainingReply { record, error }
+            }
             Self::MSG_MARK_CLOUD_TERMINATED => Self::MarkCloudTerminated {
                 worker_id: cur.get_u64()?,
                 expected_lease_term: cur
                     .get_trailing_opt_lease_term("mark_cloud_terminated.expected_lease_term")?,
             },
-            Self::MSG_MARK_CLOUD_TERMINATED_REPLY => Self::MarkCloudTerminatedReply {
-                record: get_opt_worker_record(&mut cur)?,
-                error: get_opt_error(&mut cur)?,
-            },
+            Self::MSG_MARK_CLOUD_TERMINATED_REPLY => {
+                let mut record = get_opt_worker_record(&mut cur)?;
+                let error = get_opt_error(&mut cur)?;
+                if let Some(ref mut r) = record {
+                    r.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                }
+                Self::MarkCloudTerminatedReply { record, error }
+            }
             Self::MSG_MARK_DRAIN_COMPLETED => Self::MarkDrainCompleted {
                 worker_id: cur.get_u64()?,
                 lease_term: LeaseTerm(cur.get_u64()?),
             },
-            Self::MSG_MARK_DRAIN_COMPLETED_REPLY => Self::MarkDrainCompletedReply {
-                record: get_opt_worker_record(&mut cur)?,
-                error: get_opt_error(&mut cur)?,
-            },
+            Self::MSG_MARK_DRAIN_COMPLETED_REPLY => {
+                let mut record = get_opt_worker_record(&mut cur)?;
+                let error = get_opt_error(&mut cur)?;
+                if let Some(ref mut r) = record {
+                    r.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                }
+                Self::MarkDrainCompletedReply { record, error }
+            }
             Self::MSG_LIST_WORKERS => Self::ListWorkers {
                 include_departed: cur.get_bool("list_workers.include_departed")?,
             },
@@ -631,6 +670,19 @@ impl MembershipMessage {
                     workers.push(cur.get_worker_record()?);
                 }
                 let error = get_opt_error(&mut cur)?;
+                let gpu_entries = cur.get_trailing_worker_gpu_classes_table()?;
+                if !gpu_entries.is_empty() {
+                    let index_by_id: HashMap<WorkerId, usize> = workers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, w)| (w.worker_id, i))
+                        .collect();
+                    for (wid, classes) in gpu_entries {
+                        if let Some(&idx) = index_by_id.get(&wid) {
+                            workers[idx].probe.gpu_classes = classes;
+                        }
+                    }
+                }
                 Self::ListWorkersReply { workers, error }
             }
             Self::MSG_SUBSCRIBE_EVENTS => Self::SubscribeEvents {
@@ -698,18 +750,26 @@ impl MembershipMessage {
                 worker_id: cur.get_u64()?,
                 lease_term: LeaseTerm(cur.get_u64()?),
             },
-            Self::MSG_MARK_CORDONED_REPLY => Self::MarkCordonedReply {
-                record: get_opt_worker_record(&mut cur)?,
-                error: get_opt_error(&mut cur)?,
-            },
+            Self::MSG_MARK_CORDONED_REPLY => {
+                let mut record = get_opt_worker_record(&mut cur)?;
+                let error = get_opt_error(&mut cur)?;
+                if let Some(ref mut r) = record {
+                    r.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                }
+                Self::MarkCordonedReply { record, error }
+            }
             Self::MSG_UNCORDON_WORKER => Self::UncordonWorker {
                 worker_id: cur.get_u64()?,
                 lease_term: LeaseTerm(cur.get_u64()?),
             },
-            Self::MSG_UNCORDON_WORKER_REPLY => Self::UncordonWorkerReply {
-                record: get_opt_worker_record(&mut cur)?,
-                error: get_opt_error(&mut cur)?,
-            },
+            Self::MSG_UNCORDON_WORKER_REPLY => {
+                let mut record = get_opt_worker_record(&mut cur)?;
+                let error = get_opt_error(&mut cur)?;
+                if let Some(ref mut r) = record {
+                    r.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                }
+                Self::UncordonWorkerReply { record, error }
+            }
             other => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "membership.msg_type",
@@ -1426,5 +1486,113 @@ mod tests {
             ),
             Err(WireError::TrailingBytes(1))
         ));
+    }
+
+    #[test]
+    fn gpu_classes_wire_roundtrip_and_legacy_compat() {
+        use rvisor_protocol::{GpuClass, GpuSlotClass};
+
+        let classes = vec![
+            GpuSlotClass {
+                class: GpuClass {
+                    pci_vendor_id: 0x10de,
+                    pci_device_id: 0x2330,
+                    memory_mib: 10_240,
+                    driver_version: "580.105.08".into(),
+                    mig_profile: "1g.10gb".into(),
+                },
+                model: "NVIDIA H100 80GB HBM3".into(),
+                count: 4,
+            },
+            GpuSlotClass {
+                class: GpuClass {
+                    pci_vendor_id: 0x10de,
+                    pci_device_id: 0x2330,
+                    memory_mib: 81_920,
+                    driver_version: "580.105.08".into(),
+                    mig_profile: String::new(),
+                },
+                model: "NVIDIA H100 80GB HBM3".into(),
+                count: 8,
+            },
+        ];
+
+        let mut rec = sample_record();
+        rec.probe.gpu_count = 8;
+        rec.probe.gpu_classes = classes.clone();
+
+        let req = JoinRequest {
+            min_protocol_version: 1,
+            max_protocol_version: 3,
+            identity: rec.identity.clone(),
+            listen_addr: rec.listen_addr.clone(),
+            probe: rec.probe.clone(),
+        };
+
+        let join_msg = MembershipMessage::Join {
+            request: req,
+            locality: Locality::new("us-east-1", "use1-az1", "vpc-gpu"),
+        };
+        let frame = join_msg.encode_frame(101).unwrap();
+        let mut cursor = std::io::Cursor::new(frame);
+        let (hdr, decoded) = read_membership_frame(&mut cursor).unwrap();
+        assert_eq!(hdr.correlation_id, 101);
+        assert_eq!(decoded, join_msg);
+
+        let cpu_rec = WorkerRecord {
+            worker_id: 99,
+            ..sample_record()
+        };
+
+        let messages = vec![
+            MembershipMessage::JoinReply {
+                outcome: Some(JoinOutcome {
+                    response: rec.to_join_response(3),
+                    record: rec.clone(),
+                    raft_index: 5,
+                    leader_term: LeaderTerm(2),
+                }),
+                error: None,
+            },
+            MembershipMessage::ListWorkersReply {
+                workers: vec![cpu_rec.clone(), rec.clone()],
+                error: None,
+            },
+            MembershipMessage::Event(MembershipEvent::WorkerJoined(rec.clone())),
+            MembershipMessage::MarkDrainingReply {
+                record: Some(rec.clone()),
+                error: None,
+            },
+            MembershipMessage::MarkCordonedReply {
+                record: Some(rec.clone()),
+                error: None,
+            },
+            MembershipMessage::UncordonWorkerReply {
+                record: Some(rec.clone()),
+                error: None,
+            },
+            MembershipMessage::MarkDrainCompletedReply {
+                record: Some(rec.clone()),
+                error: None,
+            },
+            MembershipMessage::MarkCloudTerminatedReply {
+                record: Some(rec.clone()),
+                error: None,
+            },
+        ];
+
+        for (i, msg) in messages.into_iter().enumerate() {
+            let bytes = msg.encode_frame(200 + i as u64).unwrap();
+            let mut cur = std::io::Cursor::new(bytes);
+            let (_h, got) = read_membership_frame(&mut cur).unwrap();
+            assert_eq!(got, msg);
+        }
+
+        // Empty gpu_classes encodes identically to legacy v1 and decodes with empty Vec.
+        let legacy_event = MembershipMessage::Event(MembershipEvent::WorkerJoined(cpu_rec.clone()));
+        let legacy_bytes = legacy_event.encode_frame(300).unwrap();
+        let mut cur = std::io::Cursor::new(legacy_bytes);
+        let (_h, decoded_legacy) = read_membership_frame(&mut cur).unwrap();
+        assert_eq!(decoded_legacy, legacy_event);
     }
 }

@@ -3715,6 +3715,215 @@ fn procfs_task_comm_libcuda_syscalls() {
     });
 }
 
+#[test]
+fn rlimit_fsize_enforced_for_regular_and_extent_files_and_exempt_for_non_regular() {
+    use rvisor_kernel_abi::signal::SIGXFSZ;
+    use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_FSIZE};
+
+    let set_fsize = |env: &mut Env, limit: u64| {
+        let rlim = env.alloc(16);
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&limit.to_le_bytes());
+        raw[8..16].copy_from_slice(&RLIM_INFINITY.to_le_bytes());
+        env.write(rlim, &raw);
+        env.ok("prlimit64", &[0, RLIMIT_FSIZE as u64, rlim, 0]);
+    };
+    let take_sigxfsz = |env: &mut Env| -> bool {
+        let owner = env.owner.as_ref().expect("init owner");
+        let sig = env
+            .tasks
+            .dequeue_deliverable_signal(owner, &env.thread)
+            .map(|d| d.signo);
+        if let Some(s) = sig {
+            assert_eq!(s, SIGXFSZ, "unexpected pending signal {s:?}");
+            true
+        } else {
+            false
+        }
+    };
+    let make_iov = |env: &mut Env, parts: &[(u64, u64)]| -> u64 {
+        let mut raw = Vec::with_capacity(parts.len() * 16);
+        for &(base, len) in parts {
+            raw.extend_from_slice(&base.to_le_bytes());
+            raw.extend_from_slice(&len.to_le_bytes());
+        }
+        env.put(&raw)
+    };
+
+    each_arch(|env| {
+        // Exercise BOTH TmpFs (`FileKind::REGULAR`) and ExtentFs (`FileKind::EXTENT_FILE`).
+        for path in ["/tmp/rlimit_fsize.bin", "/img/rlimit_fsize.bin"] {
+            set_fsize(env, 100);
+            let fd = env.open(path, O_CREAT | O_RDWR, 0o644);
+            let data = env.put(&[b'A'; 128]);
+
+            // 1. Write within limit succeeds without SIGXFSZ.
+            assert_eq!(env.ok("write", &[fd, data, 60]), 60);
+            assert!(!take_sigxfsz(env));
+
+            // 2. Write crossing limit truncates to `limit - offset` (40) without SIGXFSZ.
+            assert_eq!(env.ok("write", &[fd, data, 60]), 40);
+            assert!(!take_sigxfsz(env));
+
+            // 3. Write starting at/past limit returns EFBIG and queues SIGXFSZ.
+            assert_eq!(env.err("write", &[fd, data, 10]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+
+            // 4. Zero-byte write at/past limit returns 0 with no EFBIG and no SIGXFSZ.
+            assert_eq!(env.ok("write", &[fd, data, 0]), 0);
+            assert!(!take_sigxfsz(env));
+
+            // 5. pwrite64 at explicit offset 80 with len 50 truncates to 20 (no SIGXFSZ).
+            assert_eq!(env.ok("pwrite64", &[fd, data, 50, 80]), 20);
+            assert!(!take_sigxfsz(env));
+
+            // 6. pwrite64 at offset 100 with len 10 -> EFBIG + SIGXFSZ; len 0 -> 0.
+            assert_eq!(env.err("pwrite64", &[fd, data, 10, 100]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+            assert_eq!(env.ok("pwrite64", &[fd, data, 0, 100]), 0);
+            assert!(!take_sigxfsz(env));
+
+            // 7. writev & pwritev partial truncation and EFBIG + SIGXFSZ.
+            env.ok("lseek", &[fd, 75, SEEK_SET]);
+            let iov = make_iov(env, &[(data, 15), (data, 30)]);
+            assert_eq!(env.ok("writev", &[fd, iov, 2]), 25);
+            assert!(!take_sigxfsz(env));
+            assert_eq!(env.err("writev", &[fd, iov, 2]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+
+            assert_eq!(env.ok("pwritev", &[fd, iov, 2, 90]), 10);
+            assert!(!take_sigxfsz(env));
+            assert_eq!(env.err("pwritev", &[fd, iov, 2, 100]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+
+            // 8. O_APPEND uses current file size (100) even when fd offset is 0 or pwrite64 offset is 0.
+            let afd = env.open(path, O_WRONLY | O_APPEND, 0);
+            assert_eq!(env.err("write", &[afd, data, 10]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+            assert_eq!(env.err("pwrite64", &[afd, data, 10, 0]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+            env.ok("close", &[afd]);
+            env.ok("close", &[fd]);
+        }
+
+        // 9. Non-regular files (pipe and `/dev/null`) are exempt from RLIMIT_FSIZE.
+        set_fsize(env, 16);
+        let big = env.put(&[b'Z'; 200]);
+        let pipe_fds = env.alloc(8);
+        env.ok("pipe2", &[pipe_fds, 0]);
+        let (pr, pw) = (
+            u64::from(env.u32_at(pipe_fds)),
+            u64::from(env.u32_at(pipe_fds + 4)),
+        );
+        assert_eq!(env.ok("write", &[pw, big, 200]), 200);
+        assert!(!take_sigxfsz(env));
+        env.ok("close", &[pr]);
+        env.ok("close", &[pw]);
+
+        let null_fd = env.open("/dev/null", O_WRONLY, 0);
+        assert_eq!(env.ok("write", &[null_fd, big, 200]), 200);
+        assert!(!take_sigxfsz(env));
+        env.ok("close", &[null_fd]);
+
+        // 10. RLIM_INFINITY restores unrestricted writes.
+        set_fsize(env, RLIM_INFINITY);
+        let fd = env.open("/tmp/rlimit_inf.bin", O_CREAT | O_RDWR, 0o644);
+        assert_eq!(env.ok("write", &[fd, big, 200]), 200);
+        assert!(!take_sigxfsz(env));
+        env.ok("close", &[fd]);
+    });
+}
+
+#[test]
+fn partial_write_across_sigsegv_and_sigbus_page_boundaries() {
+    let make_iov = |env: &mut Env, parts: &[(u64, u64)]| -> u64 {
+        let mut raw = Vec::with_capacity(parts.len() * 16);
+        for &(base, len) in parts {
+            raw.extend_from_slice(&base.to_le_bytes());
+            raw.extend_from_slice(&len.to_le_bytes());
+        }
+        env.put(&raw)
+    };
+
+    each_arch(|env| {
+        // --- Case A: SIGSEGV boundary ([valid_page, unmapped_page]) ---
+        let segv_base = env.ok(
+            "mmap",
+            &[
+                0,
+                2 * PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1i64 as u64,
+                0,
+            ],
+        );
+        env.write(segv_base, &[0x33u8; PAGE as usize]);
+        env.ok("munmap", &[segv_base + PAGE, PAGE]);
+
+        // --- Case B: SIGBUS boundary ([valid_page, beyond_eof_mapped_file_page]) ---
+        let src_fd = env.open("/tmp/one_page.bin", O_CREAT | O_RDWR, 0o644);
+        let one_page = vec![0x77u8; PAGE as usize];
+        env.write_fd(src_fd, &one_page);
+        let bus_base = env.ok("mmap", &[0, 2 * PAGE, PROT_READ, MAP_PRIVATE, src_fd, 0]);
+        env.ok("close", &[src_fd]);
+
+        let out_fd = env.open("/tmp/partial_out.bin", O_CREAT | O_RDWR, 0o644);
+
+        for (label, base) in [("SIGSEGV", segv_base), ("SIGBUS", bus_base)] {
+            // write(fd, base, 8192) -> writes valid 4096 bytes.
+            env.ok("lseek", &[out_fd, 0, SEEK_SET]);
+            assert_eq!(env.ok("write", &[out_fd, base, 2 * PAGE]), PAGE, "{label}");
+
+            // pwrite64(fd, base, 8192, 0) -> writes valid 4096 bytes.
+            assert_eq!(
+                env.ok("pwrite64", &[out_fd, base, 2 * PAGE, 0]),
+                PAGE,
+                "{label}"
+            );
+
+            // Unaligned start (base + 2048, len 4096) -> writes 2048 bytes.
+            assert_eq!(
+                env.ok("pwrite64", &[out_fd, base + 2048, PAGE, 0]),
+                2048,
+                "{label}"
+            );
+
+            // writev / pwritev with [{4096 valid}, {4096 valid + 4096 faulting}] -> 8192 bytes!
+            let iov = make_iov(env, &[(base, PAGE), (base, 2 * PAGE)]);
+            env.ok("lseek", &[out_fd, 0, SEEK_SET]);
+            assert_eq!(env.ok("writev", &[out_fd, iov, 2]), 2 * PAGE, "{label}");
+            assert_eq!(env.ok("pwritev", &[out_fd, iov, 2, 0]), 2 * PAGE, "{label}");
+
+            // Faulting at byte 0 still returns -EFAULT for all four syscalls.
+            let bad = base + PAGE;
+            let bad_iov = make_iov(env, &[(bad, PAGE)]);
+            assert_eq!(
+                env.err("write", &[out_fd, bad, PAGE]),
+                Errno::EFAULT,
+                "{label}"
+            );
+            assert_eq!(
+                env.err("pwrite64", &[out_fd, bad, PAGE, 0]),
+                Errno::EFAULT,
+                "{label}"
+            );
+            assert_eq!(
+                env.err("writev", &[out_fd, bad_iov, 1]),
+                Errno::EFAULT,
+                "{label}"
+            );
+            assert_eq!(
+                env.err("pwritev", &[out_fd, bad_iov, 1, 0]),
+                Errno::EFAULT,
+                "{label}"
+            );
+        }
+
+        env.ok("close", &[out_fd]);
+    });
+}
+
 /// Issue #554: `TIOCGPTPEER`, `TIOCSTI`, `TIOCMGET`, and `TIOCVHANGUP` on both
 /// `Arm64` and `X86_64` syscall dispatch tables.
 #[test]

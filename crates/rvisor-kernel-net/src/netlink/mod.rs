@@ -16,7 +16,7 @@ use crate::abi::{
     WaitToken, net_errno,
 };
 use crate::iface::InterfaceTable;
-use crate::netlink::route::{build_error_msg, dispatch_route_message};
+use crate::netlink::route::{build_error_msg, dispatch_route_message_with_broadcasts};
 use crate::netlink::wire::{
     NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NlMsgHeader, parse_netlink_messages,
 };
@@ -88,6 +88,9 @@ impl NetlinkPortTable {
     }
 }
 
+/// A multicast netlink notification `(group_mask, encoded_msg)`.
+pub type NetlinkBroadcast = (u32, Vec<u8>);
+
 /// Result of [`NetlinkSocket::recv`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NetlinkRecvResult {
@@ -105,6 +108,7 @@ pub struct NetlinkSocket {
     addr: NetlinkAddr,
     recv_queue: VecDeque<Vec<u8>>,
     recv_bytes: usize,
+    enobufs_pending: bool,
     wait_token: WaitToken,
     options: SocketOptions,
 }
@@ -126,6 +130,7 @@ impl NetlinkSocket {
             addr: NetlinkAddr::default(),
             recv_queue: VecDeque::new(),
             recv_bytes: 0,
+            enobufs_pending: false,
             wait_token,
             options: SocketOptions::default(),
         })
@@ -187,6 +192,19 @@ impl NetlinkSocket {
         ifaces: &InterfaceTable,
         deferred: &mut DeferredActions,
     ) -> Result<usize, Errno> {
+        let (written, _broadcasts) = self.send_with_broadcasts(data, ports, ifaces, deferred)?;
+        Ok(written)
+    }
+
+    /// Send one or more packed netlink request messages to the kernel (`NETLINK_ROUTE`),
+    /// returning `(bytes_written, multicast_broadcasts)` where each broadcast is `(group_mask, msg)`.
+    pub fn send_with_broadcasts(
+        &mut self,
+        data: &[u8],
+        ports: &mut NetlinkPortTable,
+        ifaces: &InterfaceTable,
+        deferred: &mut DeferredActions,
+    ) -> Result<(usize, Vec<NetlinkBroadcast>), Errno> {
         if !self.bound {
             let assigned = ports.allocate(0)?;
             self.addr.port_id = assigned;
@@ -206,22 +224,29 @@ impl NetlinkSocket {
                 {
                     let err_msg = build_error_msg(hdr, self.addr.port_id, -err.raw());
                     self.enqueue_response(err_msg, deferred);
-                    return Ok(data.len());
+                    return Ok((data.len(), Vec::new()));
                 }
                 return Err(err);
             }
         };
 
         let mut produced = Vec::new();
+        let mut broadcasts = Vec::new();
         for req in &messages {
-            dispatch_route_message(req, self.addr.port_id, ifaces, &mut produced);
+            dispatch_route_message_with_broadcasts(
+                req,
+                self.addr.port_id,
+                ifaces,
+                &mut produced,
+                &mut broadcasts,
+            );
         }
 
         for msg in produced {
             self.enqueue_response(msg, deferred);
         }
 
-        Ok(data.len())
+        Ok((data.len(), broadcasts))
     }
 
     fn enqueue_response(&mut self, msg: Vec<u8>, deferred: &mut DeferredActions) {
@@ -230,8 +255,38 @@ impl NetlinkSocket {
         deferred.push_wake(self.wait_token, Readiness::IN);
     }
 
+    /// Deliver a multicast notification if this socket is subscribed to `group_mask`.
+    ///
+    /// Sets the sticky `ENOBUFS` overflow flag when queueing `msg` would exceed `SO_RCVBUF`.
+    pub fn enqueue_multicast(
+        &mut self,
+        group_mask: u32,
+        msg: &[u8],
+        deferred: &mut DeferredActions,
+    ) {
+        if (self.addr.groups & group_mask) == 0 {
+            return;
+        }
+        let limit = self.options.rcvbuf.max(1) as usize;
+        if self.recv_bytes + msg.len() > limit {
+            self.enobufs_pending = true;
+            deferred.push_wake(self.wait_token, Readiness::IN | Readiness::ERR);
+            return;
+        }
+        self.enqueue_response(msg.to_vec(), deferred);
+    }
+
+    /// Whether `SO_PASSCRED` is enabled on this netlink socket.
+    pub fn passcred_enabled(&self) -> bool {
+        self.options.passcred
+    }
+
     /// Receive the next queued netlink response datagram (`MSG_PEEK` and `MSG_TRUNC` supported).
     pub fn recv(&mut self, out: &mut [u8], flags: MsgFlags) -> Result<NetlinkRecvResult, Errno> {
+        if self.enobufs_pending {
+            self.enobufs_pending = false;
+            return Err(net_errno::ENOBUFS);
+        }
         let Some(front) = self.recv_queue.front() else {
             return Err(Errno::EAGAIN);
         };
@@ -273,8 +328,11 @@ impl NetlinkSocket {
         if !self.recv_queue.is_empty() {
             mask |= Readiness::IN;
         }
-        if self.options.last_error != 0 {
+        if self.options.last_error != 0 || self.enobufs_pending {
             mask |= Readiness::ERR;
+        }
+        if self.enobufs_pending {
+            mask |= Readiness::IN;
         }
         mask
     }

@@ -36,7 +36,18 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
             fingerprint_arm64_guest_view(&info.guest_view),
         )
     };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let (page_size_bytes, cpu_feature_fingerprint) = {
+        let info = rvisor_kernel_platform::x86_64_host_info();
+        (
+            info.page_size_bytes,
+            fingerprint_x86_64_guest_view(&info.guest_view),
+        )
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     let (page_size_bytes, cpu_feature_fingerprint) = (
         detect_page_size_bytes(),
         detect_cpu_feature_fingerprint(arch),
@@ -67,21 +78,31 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
 /// Collect [`rvisor_infra_ami::HostHardwareFacts`] for worker `Hello` verification against the
 /// offline [`rvisor_infra_ami::MachineRegistry`].
 ///
-/// On Linux arm64, `observed_cpu_caps_mask` is populated directly from
-/// [`rvisor_kernel_platform::arm64_host_info`] (`AT_HWCAP` / `AT_HWCAP2`) instead of parsing
-/// `/proc/cpuinfo`.
+/// On Linux arm64 and x86-64, `observed_cpu_caps_mask` is populated directly from
+/// [`rvisor_kernel_platform::arm64_host_info`] (`AT_HWCAP` / `AT_HWCAP2`) or
+/// [`rvisor_kernel_platform::x86_64_host_info`] (`CPUID`) instead of parsing `/proc/cpuinfo`.
 pub fn probe_host_ami_facts(
     machine_type: impl Into<String>,
     binary_version: rvisor_infra_ami::BinaryVersion,
 ) -> Result<rvisor_infra_ami::HostHardwareFacts, rvisor_infra_ami::ProbeError> {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     let mut facts = rvisor_infra_ami::collect_linux_host_facts(machine_type, binary_version)?;
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     let facts = rvisor_infra_ami::collect_linux_host_facts(machine_type, binary_version)?;
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         facts.observed_cpu_caps_mask = rvisor_kernel_platform::arm64_host_info().ami_cpu_caps_mask;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        facts.observed_cpu_caps_mask = rvisor_kernel_platform::x86_64_host_info().ami_cpu_caps_mask;
     }
     Ok(facts)
 }
@@ -94,6 +115,16 @@ pub fn probe_host_ami_facts(
 ))]
 pub const fn ami_cpu_caps_from_arm64_features(features: &Arm64CpuFeatures) -> u64 {
     rvisor_kernel_platform::arm64_ami_cpu_caps_mask(features)
+}
+
+/// Compute the [`rvisor_infra_ami::cpu_caps`] bitmask (`X86_*`, bits `0..=7`) from a raw
+/// [`X86_64CpuFeatures`] probe via [`rvisor_kernel_platform::x86_64_ami_cpu_caps_mask`].
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub const fn ami_cpu_caps_from_x86_64_features(features: &X86_64CpuFeatures) -> u64 {
+    rvisor_kernel_platform::x86_64_ami_cpu_caps_mask(features)
 }
 
 /// Derive a default local worker identity without performing DNS resolution.
@@ -223,7 +254,10 @@ fn detect_kvm_available() -> bool {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 fn detect_page_size_bytes() -> u32 {
     #[cfg(target_os = "linux")]
     {
@@ -318,17 +352,6 @@ fn detect_gpu_count() -> u16 {
     {
         0
     }
-}
-
-/// On Linux x86-64: the fingerprint of what a guest on this host is shown
-/// ([`X86_64CpuFeatures::guest_view`] of the host probe), so hosts that differ only in
-/// privileged, hypervisor, or unmanaged features (VMX, SMEP, SMAP, PKU, AMX, vendor string,
-/// ...) match, and hosts whose Ring-3 ISA, `XCR0`, `CLFLUSH` line size, or address widths
-/// differ do not. Issue #519.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
-    debug_assert_eq!(arch, HostArch::X86_64);
-    fingerprint_x86_64_guest_view(&rvisor_kernel_platform::host_cpu_features())
 }
 
 /// Everywhere else: the first `flags` / `Features` line of `/proc/cpuinfo` (or the host
@@ -1127,16 +1150,17 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn x86_64_probe_reports_the_guest_view_fingerprint() {
-        let host = rvisor_kernel_platform::host_cpu_features();
+        let info = rvisor_kernel_platform::x86_64_host_info();
         let probe = probe_host(&ProbeOptions {
             reclaimable: false,
             reclaim_notice_ms: 0,
             warden_bin: PathBuf::from("/nonexistent/rvisor-warden"),
         });
+        assert_eq!(probe.page_size_bytes, info.page_size_bytes);
         assert_ne!(probe.cpu_feature_fingerprint, [0u8; 32]);
         assert_eq!(
             probe.cpu_feature_fingerprint,
-            fingerprint_x86_64_guest_view(&host)
+            fingerprint_x86_64_guest_view(&info.guest_view)
         );
     }
 }

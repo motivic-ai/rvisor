@@ -322,7 +322,7 @@ impl<P: Platform> MmManager<P> {
             {
                 return Err(MmError::InvalidArgument);
             }
-            if !vma.prot.read() || (write && !vma.prot.write()) {
+            if !crate::space::prot_allows_read(vma.prot) || (write && !vma.prot.write()) {
                 return Err(MmError::PermissionDenied);
             }
             let active_w = self

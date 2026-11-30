@@ -1123,6 +1123,7 @@ type CellOf = fn(&RuntimeColumn) -> &MetricCell;
 /// Full 3-column runtime scoreboard report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeBenchReport {
+    pub binary_version: String,
     pub host_os: &'static str,
     pub host_arch: &'static str,
     pub host_cpus: usize,
@@ -1146,10 +1147,11 @@ impl RuntimeBenchReport {
         let mut out = String::new();
         out.push_str("=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===\n");
         out.push_str(&format!(
-            "host: {}/{} ({} CPUs) | workload: {} | startup_iters={} | syscall_iters={} | pagefault_pages={}\n\n",
+            "host: {}/{} ({} CPUs) | binary_version: {} | workload: {} | startup_iters={} | syscall_iters={} | pagefault_pages={}\n\n",
             self.host_os,
             self.host_arch,
             self.host_cpus,
+            self.binary_version,
             self.workload_kind,
             self.startup_iters,
             self.syscall_iters,
@@ -1205,7 +1207,8 @@ impl RuntimeBenchReport {
             .map(|c| format!(",\"{}\":{}", escape_json(&c.key()), c.format_json()))
             .collect();
         format!(
-            "{{\"scoreboard\":\"runtime\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"startup_iters\":{},\"syscall_iters\":{},\"pagefault_pages\":{},\"columns\":{{\"native\":{},\"runsc\":{}{}}}}}",
+            "{{\"scoreboard\":\"runtime\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"startup_iters\":{},\"syscall_iters\":{},\"pagefault_pages\":{},\"columns\":{{\"native\":{},\"runsc\":{}{}}}}}",
+            escape_json(&self.binary_version),
             self.host_os,
             self.host_arch,
             self.host_cpus,
@@ -1413,6 +1416,7 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
         .collect();
 
     Ok(RuntimeBenchReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: std::env::consts::OS,
         host_arch: std::env::consts::ARCH,
         host_cpus: std::thread::available_parallelism()

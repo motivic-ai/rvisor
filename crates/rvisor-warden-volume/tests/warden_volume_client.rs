@@ -27,12 +27,12 @@ use rvisor_protocol::{
 use rvisor_ring::{RingConfig, RingPair, RingPairConfig};
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseConfig, DirLeaseEpoch,
-    DirRecallOutcome, EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, FileKind,
-    FileRecallOutcome, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode, LocalLockTable,
-    LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RecallNotice, RecallOutcome,
-    RecallReason, RingVolumePeer, RingVolumeTransport, SessionId, SharedMmapRecallPolicy,
-    SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId, VolumeMountSnapshot,
-    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
+    DirRecallOutcome, EXTENT_ALIGN, Extent, ExtentBacking, ExtentConflictPolicy, ExtentDelta,
+    FileKind, FileRecallOutcome, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode,
+    LocalLockTable, LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RecallNotice,
+    RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport, SessionId,
+    SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId,
+    VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,6 +55,10 @@ impl MockBlobStore {
 
     fn upload_count(&self) -> usize {
         self.upload_calls.load(Ordering::Acquire)
+    }
+
+    fn read_count(&self) -> usize {
+        self.read_calls.load(Ordering::Acquire)
     }
 
     fn sync_durable_count(&self) -> usize {
@@ -2970,4 +2974,405 @@ fn post_flush_unlink_and_rmdir_in_complete_dir_rejects_missing_without_poisoning
         mount_b.lookup(sub.inode, "after.txt").unwrap().inode,
         after.inode
     );
+}
+
+#[test]
+fn concurrent_same_extent_writers_policy_comparison_and_disjoint_rebase() {
+    // Helper: two live SharedWrite mounts each lock and write a disjoint 256-byte slot inside
+    // page 0 (`[0..256)` vs `[256..512)`), then A unlocks first (v1 -> v2) and B unlocks second.
+    let run_two_writer_case =
+        |policy: ExtentConflictPolicy| -> (Result<(), VolumeClientError>, Vec<u8>) {
+            let srv = MockVolumeServer::new(101);
+            let blobs = MockBlobStore::new();
+
+            let mount_a = SharedVolumeMount::mount(
+                MountConfig::new(101, JobId::new(0, 1), PlacementEpoch(1))
+                    .with_extent_conflict_policy(policy),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+            let mount_b = SharedVolumeMount::mount(
+                MountConfig::new(101, JobId::new(0, 2), PlacementEpoch(1))
+                    .with_extent_conflict_policy(policy),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+
+            // Seed 512-byte file at extent version 1.
+            let attr = mount_a
+                .create(ROOT_INODE, "slots.bin", 0o644, 0, 0)
+                .unwrap();
+            let h_init = mount_a
+                .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+                .unwrap();
+            mount_a.write(h_init, 0, &vec![b'0'; 512]).unwrap();
+            mount_a.close(h_init).unwrap();
+
+            // Both mounts open concurrently under SharedWrite and take disjoint POSIX byte-range locks.
+            let h_a = mount_a.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+            let h_b = mount_b.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+            assert_eq!(
+                mount_a
+                    .lock(attr.inode, 1, LockKind::Exclusive, 0, 256)
+                    .unwrap(),
+                LockResult::Acquired
+            );
+            assert_eq!(
+                mount_b
+                    .lock(attr.inode, 2, LockKind::Exclusive, 256, 256)
+                    .unwrap(),
+                LockResult::Acquired
+            );
+
+            // Both buffer disjoint sub-page writes based on extent version 1.
+            mount_a.write(h_a, 0, &vec![b'A'; 256]).unwrap();
+            mount_b.write(h_b, 256, &vec![b'B'; 256]).unwrap();
+
+            // A publishes first (v1 -> v2), then B unlocks/publishes against stale base v1.
+            mount_a.unlock(attr.inode, 1, 0, 256).unwrap();
+            let b_res = mount_b.unlock(attr.inode, 2, 256, 256);
+
+            let reader = SharedVolumeMount::mount(
+                MountConfig::new(101, JobId::new(0, 3), PlacementEpoch(1)),
+                Arc::clone(&srv),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+            let h_r = reader.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+            let final_bytes = reader.read(h_r, 0, 512).unwrap();
+            reader.close(h_r).unwrap();
+            (b_res, final_bytes)
+        };
+
+    // 1. FailClosed: B fails with ExtentVersionConflict(1 vs 2); A's bytes stay intact.
+    let (res_fail, bytes_fail) = run_two_writer_case(ExtentConflictPolicy::FailClosed);
+    assert!(
+        matches!(
+            res_fail,
+            Err(VolumeClientError::ExtentVersionConflict {
+                file_offset: 0,
+                expected: 1,
+                actual: 2,
+                ..
+            })
+        ),
+        "FailClosed must reject stale base version, got {res_fail:?}"
+    );
+    assert_eq!(&bytes_fail[0..256], &vec![b'A'; 256][..]);
+    assert_eq!(&bytes_fail[256..512], &vec![b'0'; 256][..]);
+
+    // 2. LastPublishWins: B succeeds but SILENTLY CLOBBERS A's [0..256) back to stale '0's!
+    let (res_lpw, bytes_lpw) = run_two_writer_case(ExtentConflictPolicy::LastPublishWins);
+    assert!(res_lpw.is_ok());
+    assert_eq!(&bytes_lpw[0..256], &vec![b'0'; 256][..]);
+    assert_eq!(&bytes_lpw[256..512], &vec![b'B'; 256][..]);
+
+    // 3. RebaseSubPage (default): B rebases ONLY [256..512) onto v2; BOTH slots survive intact!
+    let (res_rebase, bytes_rebase) = run_two_writer_case(ExtentConflictPolicy::RebaseSubPage);
+    assert!(
+        res_rebase.is_ok(),
+        "RebaseSubPage must succeed: {res_rebase:?}"
+    );
+    assert_eq!(&bytes_rebase[0..256], &vec![b'A'; 256][..]);
+    assert_eq!(&bytes_rebase[256..512], &vec![b'B'; 256][..]);
+
+    // 4. Multi-threaded 4-sandbox stress test on 4 disjoint 256-byte slots inside page 0.
+    let srv = MockVolumeServer::new(102);
+    let blobs = MockBlobStore::new();
+    let seed = SharedVolumeMount::mount(
+        MountConfig::new(102, JobId::new(0, 10), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let attr = seed
+        .create(ROOT_INODE, "four-slots.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_seed = seed.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    seed.write(h_seed, 0, &vec![0u8; 1024]).unwrap();
+    seed.close(h_seed).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for slot in 0u64..4 {
+        let srv_t = Arc::clone(&srv);
+        let blobs_t = Arc::clone(&blobs);
+        let barrier_t = Arc::clone(&barrier);
+        let inode = attr.inode;
+        handles.push(thread::spawn(move || {
+            let mount = SharedVolumeMount::mount(
+                MountConfig::new(102, JobId::new(0, 20 + slot), PlacementEpoch(1))
+                    .with_extent_conflict_policy(ExtentConflictPolicy::RebaseSubPage),
+                srv_t,
+                Arc::clone(&blobs_t),
+                blobs_t,
+            )
+            .unwrap();
+            let h = mount.open(inode, OpenFlags::SHARED_WRITE).unwrap();
+            for round in 1u8..=8 {
+                let off = slot * 256;
+                assert_eq!(
+                    mount
+                        .lock(inode, 100 + slot, LockKind::Exclusive, off, 256)
+                        .unwrap(),
+                    LockResult::Acquired
+                );
+                let fill = (slot as u8) * 16 + round;
+                mount.write(h, off, &vec![fill; 256]).unwrap();
+                barrier_t.wait();
+                mount.unlock(inode, 100 + slot, off, 256).unwrap();
+                barrier_t.wait();
+            }
+            mount.close(h).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let hr = seed.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    let final_page = seed.read(hr, 0, 1024).unwrap();
+    seed.close(hr).unwrap();
+    for slot in 0usize..4 {
+        let expected_fill = (slot as u8) * 16 + 8;
+        assert_eq!(
+            &final_page[slot * 256..(slot + 1) * 256],
+            &vec![expected_fill; 256][..],
+            "slot {slot} lost its final write"
+        );
+    }
+}
+
+#[test]
+fn rebase_subpage_handles_server_truncate_full_page_fast_path_retry_cap_and_resume_safety() {
+    let srv = MockVolumeServer::new(103);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(103, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(103, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // (a) Server truncates file from 1024 -> 0 between B's write to [256..512) and publish.
+    // Rebase must NOT resurrect pre-truncate bytes [0..256) or [512..1024).
+    let f_trunc = mount_a
+        .create(ROOT_INODE, "trunc.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_init = mount_a
+        .open(f_trunc.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h_init, 0, &vec![b'Z'; 1024]).unwrap();
+    mount_a.close(h_init).unwrap();
+
+    let h_b = mount_b
+        .open(f_trunc.inode, OpenFlags::SHARED_WRITE)
+        .unwrap();
+    mount_b.write(h_b, 256, &vec![b'B'; 256]).unwrap();
+
+    // Mount A truncates file on the server to 0 (extent dropped -> version 0).
+    mount_a.truncate(f_trunc.inode, 0).unwrap();
+
+    // Mount B publishes: rebases onto empty server extent (v0), leaving [0..256)=0, [256..512)=B, size=512.
+    mount_b.close(h_b).unwrap();
+    let h_r = mount_a.open(f_trunc.inode, OpenFlags::READ_ONLY).unwrap();
+    let after_trunc = mount_a.read(h_r, 0, 1024).unwrap();
+    mount_a.close(h_r).unwrap();
+    assert_eq!(after_trunc.len(), 512);
+    assert_eq!(&after_trunc[0..256], &vec![0u8; 256][..]);
+    assert_eq!(&after_trunc[256..512], &vec![b'B'; 256][..]);
+
+    // (b) Full-page overwrite fast path: when B overwrites all 4096 bytes of page 0,
+    // rebasing onto A's newer version performs ZERO BlobReader::read_extent calls!
+    let f_full = mount_a.create(ROOT_INODE, "full.bin", 0o644, 0, 0).unwrap();
+    let h_init = mount_a
+        .open(f_full.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h_init, 0, &vec![b'0'; 4096]).unwrap();
+    mount_a.close(h_init).unwrap();
+
+    let h_a = mount_a.open(f_full.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let h_b = mount_b.open(f_full.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_a.write(h_a, 0, &vec![b'A'; 4096]).unwrap();
+    mount_b.write(h_b, 0, &vec![b'F'; 4096]).unwrap();
+    mount_a.close(h_a).unwrap(); // v1 -> v2
+
+    let reads_before = blobs.read_count();
+    mount_b.close(h_b).unwrap(); // conflicts (v1 vs v2), rebases full-page with 0 blob reads -> v3!
+    assert_eq!(
+        blobs.read_count(),
+        reads_before,
+        "full-page overwrite rebase must not issue any BlobReader::read_extent calls"
+    );
+    let h_r = mount_a.open(f_full.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_a.read(h_r, 0, 4096).unwrap(), vec![b'F'; 4096]);
+    mount_a.close(h_r).unwrap();
+
+    // (c) Retry budget exhaustion (`max_conflict_rebase_retries = 0`) returns ExtentVersionConflict.
+    let mount_cap = SharedVolumeMount::mount(
+        MountConfig::new(103, JobId::new(0, 3), PlacementEpoch(1))
+            .with_extent_conflict_policy(ExtentConflictPolicy::RebaseSubPage)
+            .with_max_conflict_rebase_retries(0),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let h_a = mount_a.open(f_full.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let h_c = mount_cap
+        .open(f_full.inode, OpenFlags::SHARED_WRITE)
+        .unwrap();
+    mount_a.write(h_a, 0, b"aaaa").unwrap();
+    mount_cap.write(h_c, 64, b"cccc").unwrap();
+    mount_a.close(h_a).unwrap();
+    let err = mount_cap.publish_dirty(f_full.inode).unwrap_err();
+    assert!(
+        matches!(err, VolumeClientError::ExtentVersionConflict { .. }),
+        "expected ExtentVersionConflict when retry cap is 0, got {err:?}"
+    );
+    let _ = mount_cap.close(h_c);
+
+    // (d) Resumed SharedWrite dirty page (RVVS v1, subpage_ranges_exact == false) MUST fail
+    // closed on conflict rather than overwriting the whole 4 KiB page!
+    let f_res = mount_a
+        .create(ROOT_INODE, "resumed.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_init = mount_a
+        .open(f_res.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h_init, 0, &vec![b'0'; 512]).unwrap();
+    mount_a.close(h_init).unwrap();
+
+    let h_a = mount_a.open(f_res.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let h_b = mount_b.open(f_res.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_b.write(h_b, 256, &vec![b'B'; 256]).unwrap();
+    let snap = mount_b.export_mount_state();
+
+    // A advances file version 1 -> 2 while B checkpoints/resumes.
+    mount_a.write(h_a, 0, &vec![b'A'; 256]).unwrap();
+    mount_a.close(h_a).unwrap();
+
+    let (resumed_b, revoked) = SharedVolumeMount::restore_resume(
+        &snap,
+        PlacementEpoch(2),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    let err = resumed_b.publish_dirty(f_res.inode).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VolumeClientError::ExtentVersionConflict {
+                file_offset: 0,
+                expected: 1,
+                actual: 2,
+                ..
+            }
+        ),
+        "resumed RVVS v1 dirty page without exact sub-page ranges must fail closed, got {err:?}"
+    );
+    // Verify A's bytes remain intact on the server.
+    let h_r = mount_a.open(f_res.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        &mount_a.read(h_r, 0, 256).unwrap()[..],
+        &vec![b'A'; 256][..]
+    );
+    mount_a.close(h_r).unwrap();
+}
+
+#[test]
+fn flush_dir_batch_sets_snapshot_barrier_for_concurrent_writes_before_rebase() {
+    struct HookedTransport {
+        inner: Arc<MockVolumeServer>,
+        on_publish_dir_batch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl VolumeTransport for HookedTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            if matches!(envelope.request, VolumeRequest::PublishDirBatch { .. })
+                && let Some(hook) = self.on_publish_dir_batch.lock().unwrap().take()
+            {
+                hook();
+            }
+            self.inner.send_request(envelope)
+        }
+    }
+
+    let srv = MockVolumeServer::new(104);
+    let blobs = MockBlobStore::new();
+    let hooked = Arc::new(HookedTransport {
+        inner: Arc::clone(&srv),
+        on_publish_dir_batch: Mutex::new(None),
+    });
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(104, JobId::new(0, 1), PlacementEpoch(1)),
+            Arc::clone(&hooked),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(104, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create a file under a directory lease and write [0..128) locally (`gen = 1`).
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let f = mount_a
+        .create(ROOT_INODE, "batched.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_a = mount_a.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_a.write(h_a, 0, &[b'1'; 128]).unwrap();
+
+    // Inject a concurrent local write to [128..256) (`gen = 2`) while `PublishDirBatch` is in flight!
+    let mount_a_hook = Arc::clone(&mount_a);
+    *hooked.on_publish_dir_batch.lock().unwrap() = Some(Box::new(move || {
+        mount_a_hook.write(h_a, 128, &[b'2'; 128]).unwrap();
+    }));
+
+    // Flush the dir batch: commits [0..128) at v1 while [128..256) stays dirty with `base_version=1`.
+    mount_a.flush_dir_batch(ROOT_INODE).unwrap();
+    assert_eq!(mount_a.dirty_bytes(f.inode), 256);
+
+    // Mount B now opens the published file and updates [0..128) to 'B' (v1 -> v2).
+    let h_b = mount_b.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_b.write(h_b, 0, &[b'B'; 128]).unwrap();
+    mount_b.close(h_b).unwrap();
+
+    // Mount A now publishes its remaining dirty write [128..256):
+    // RebaseSubPage MUST re-apply ONLY [128..256) and preserve Mount B's [0..128) = 'B'!
+    mount_a.close(h_a).unwrap();
+
+    let h_r = mount_b.open(f.inode, OpenFlags::READ_ONLY).unwrap();
+    let final_bytes = mount_b.read(h_r, 0, 256).unwrap();
+    mount_b.close(h_r).unwrap();
+    assert_eq!(&final_bytes[0..128], &vec![b'B'; 128][..]);
+    assert_eq!(&final_bytes[128..256], &vec![b'2'; 128][..]);
 }

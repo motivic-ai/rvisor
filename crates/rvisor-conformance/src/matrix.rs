@@ -229,6 +229,7 @@ impl MatrixSummary {
 #[derive(Clone, Debug)]
 pub struct PassMatrix {
     pub schema_version: u32,
+    pub binary_version: String,
     pub host: HostMetadata,
     pub wall_elapsed_ms: u64,
     pub summary: MatrixSummary,
@@ -240,6 +241,7 @@ impl PassMatrix {
         let summary = MatrixSummary::from_results(&results);
         Self {
             schema_version: 1,
+            binary_version: crate::BINARY_VERSION_TAG.to_owned(),
             host,
             wall_elapsed_ms,
             summary,
@@ -252,6 +254,10 @@ impl PassMatrix {
         root.insert(
             "schema_version".into(),
             JsonValue::Int(self.schema_version as i64),
+        );
+        root.insert(
+            "binary_version".into(),
+            JsonValue::Str(self.binary_version.clone()),
         );
         root.insert("host".into(), self.host.to_json());
         root.insert(
@@ -271,6 +277,11 @@ impl PassMatrix {
             .get("schema_version")
             .and_then(JsonValue::as_u64)
             .unwrap_or(1) as u32;
+        let binary_version = root
+            .get("binary_version")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_string();
         let host = root
             .get("host")
             .map(HostMetadata::from_json)
@@ -290,6 +301,7 @@ impl PassMatrix {
         let summary = MatrixSummary::from_results(&results);
         Ok(Self {
             schema_version,
+            binary_version,
             host,
             wall_elapsed_ms,
             summary,
@@ -342,8 +354,10 @@ impl PassMatrix {
         }
         md.push('\n');
         md.push_str(&format!(
-            "- **Host:** `{}` `{}` (kernel `{}`), {} CPU threads\n\
+            "- **Binary version:** `{}`\n\
+             - **Host:** `{}` `{}` (kernel `{}`), {} CPU threads\n\
              - **Wall time:** {:.2}s\n\n",
+            self.binary_version,
             self.host.os,
             self.host.arch,
             self.host.kernel,
@@ -760,6 +774,7 @@ impl RvisorPlatformColumn {
 /// conformance comparison scoreboard.
 #[derive(Clone, Debug)]
 pub struct ComparisonMatrix {
+    pub binary_version: String,
     pub native: RunnerColumn,
     pub runsc: RunnerColumn,
     pub rvisor: RunnerColumn,
@@ -771,6 +786,7 @@ pub struct ComparisonMatrix {
 impl ComparisonMatrix {
     pub fn new(native: RunnerColumn, runsc: RunnerColumn, rvisor: RunnerColumn) -> Self {
         Self {
+            binary_version: crate::BINARY_VERSION_TAG.to_owned(),
             native,
             runsc,
             rvisor,
@@ -795,6 +811,7 @@ impl ComparisonMatrix {
         }
         let rvisor = rvisor_platforms[0].column.clone();
         Self {
+            binary_version: crate::BINARY_VERSION_TAG.to_owned(),
             native,
             runsc,
             rvisor,
@@ -863,6 +880,10 @@ impl ComparisonMatrix {
         let warnings = self.host_mismatch_warnings();
         let mut root = BTreeMap::new();
         root.insert("schema_version".into(), JsonValue::Int(1));
+        root.insert(
+            "binary_version".into(),
+            JsonValue::Str(self.binary_version.clone()),
+        );
         root.insert("runners".into(), JsonValue::Object(runners));
         if !self.rvisor_platforms.is_empty() {
             root.insert(
@@ -885,6 +906,11 @@ impl ComparisonMatrix {
     }
 
     pub fn from_json(root: &JsonValue) -> Result<Self, String> {
+        let binary_version = root
+            .get("binary_version")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_string();
         let runners = root
             .get("runners")
             .ok_or("missing `runners` object in comparison matrix JSON")?;
@@ -915,6 +941,7 @@ impl ComparisonMatrix {
             None => Vec::new(),
         };
         Ok(Self {
+            binary_version,
             native,
             runsc,
             rvisor,
@@ -961,11 +988,15 @@ impl ComparisonMatrix {
         let mut out = String::new();
         if self.is_multi_platform() {
             out.push_str(&format!(
-                "Conformance Multi-Platform Pass Rate ({}):\n",
-                header_labels.join(" | ")
+                "Conformance Multi-Platform Pass Rate ({}) [binary_version={}]:\n",
+                header_labels.join(" | "),
+                self.binary_version
             ));
         } else {
-            out.push_str("Conformance 3-Column Pass Rate (native | runsc | rvisor):\n");
+            out.push_str(&format!(
+                "Conformance 3-Column Pass Rate (native | runsc | rvisor) [binary_version={}]:\n",
+                self.binary_version
+            ));
         }
         let width = header_labels
             .iter()
@@ -1027,6 +1058,10 @@ impl ComparisonMatrix {
         md.push_str(&format!(
             "# Conformance Pass Matrix ({})\n\n",
             title_cols.join(" | ")
+        ));
+        md.push_str(&format!(
+            "- **Binary version:** `{}`\n",
+            self.binary_version
         ));
 
         if let Some(host) = cols

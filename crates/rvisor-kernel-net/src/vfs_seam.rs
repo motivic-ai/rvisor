@@ -245,7 +245,20 @@ impl NetlinkTable {
         deferred: &mut DeferredActions,
     ) -> Result<usize, Errno> {
         let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
-        sock.send(data, &mut self.ports, ifaces, deferred)
+        let (written, broadcasts) =
+            sock.send_with_broadcasts(data, &mut self.ports, ifaces, deferred)?;
+        for (group_mask, msg) in broadcasts {
+            for sub in self.sockets.values_mut() {
+                sub.enqueue_multicast(group_mask, &msg, deferred);
+            }
+        }
+        Ok(written)
+    }
+
+    pub fn passcred_enabled(&self, id: NetlinkSocketId) -> bool {
+        self.sockets
+            .get(&id.0)
+            .is_some_and(NetlinkSocket::passcred_enabled)
     }
 
     pub fn recv(
@@ -2509,26 +2522,56 @@ impl NetSubsystem {
                 }
                 _ => None,
             };
+            let netlink_id = match &sock {
+                ResolvedSocket::Netlink(id) => Some(*id),
+                _ => None,
+            };
             let (bytes, src_addr, out_flags) =
                 self.recvfrom_resolved(vfs, thread, sock, buf, flags, fd_flags)?;
-            let mut extra_cmsgs = Vec::new();
-            if let Some(tcp_id) = tcp_id
-                && self.stack.tcp_inq_enabled(tcp_id)
+            let creds = if let Some(nl_id) = netlink_id
+                && self.netlink.lock().unwrap().passcred_enabled(nl_id)
             {
-                let unread = self.stack.tcp_unread_bytes(tcp_id).unwrap_or(0);
-                let inq = unread.min(i32::MAX as usize) as i32;
-                extra_cmsgs.push(LinuxCmsg::Raw {
-                    level: 6,      // IPPROTO_TCP
-                    cmsg_type: 36, // TCP_CM_INQ
-                    data: inq.to_ne_bytes().to_vec(),
-                });
+                Some(PeerCredentials {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                })
+            } else {
+                None
+            };
+            let mut extra_cmsgs = Vec::new();
+            if let Some(tcp_id) = tcp_id {
+                // Linux orders `SOL_SOCKET / SO_TIMESTAMP` ahead of `SOL_TCP / TCP_CM_INQ`.
+                if bytes > 0 && self.stack.tcp_timestamp_enabled(tcp_id) {
+                    let now_ns = rvisor_kernel_core::try_host().map_or(0, |h| h.realtime_nanos());
+                    let now_us = (now_ns / 1_000).max(self.now_us()).max(1);
+                    let tv_sec = (now_us / 1_000_000) as i64;
+                    let tv_usec = (now_us % 1_000_000) as i64;
+                    let mut data = Vec::with_capacity(16);
+                    data.extend_from_slice(&tv_sec.to_ne_bytes());
+                    data.extend_from_slice(&tv_usec.to_ne_bytes());
+                    extra_cmsgs.push(LinuxCmsg::Raw {
+                        level: 1,      // SOL_SOCKET
+                        cmsg_type: 29, // SO_TIMESTAMP
+                        data,
+                    });
+                }
+                if self.stack.tcp_inq_enabled(tcp_id) {
+                    let unread = self.stack.tcp_unread_bytes(tcp_id).unwrap_or(0);
+                    let inq = unread.min(i32::MAX as usize) as i32;
+                    extra_cmsgs.push(LinuxCmsg::Raw {
+                        level: 6,      // IPPROTO_TCP
+                        cmsg_type: 36, // TCP_CM_INQ
+                        data: inq.to_ne_bytes().to_vec(),
+                    });
+                }
             }
             return Ok(RecvMsgOutput {
                 bytes,
                 flags: out_flags,
                 src_addr,
                 rights_fds: Vec::new(),
-                creds: None,
+                creds,
                 extra_cmsgs,
             });
         };

@@ -21,11 +21,11 @@ use rvisor_protocol::{
 };
 use rvisor_ring::{RingConfig, RingPair, RingPairConfig};
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, DirBatchOp, DirLeaseConfig, DirLeaseEpoch, Extent, FileKind,
-    InodeAttr, InodeId, LeaseEpoch, LeaseMode, LocalLockTable, LockKind, MountConfig, OpenFlags,
-    ROOT_INODE, RingVolumePeer, RingVolumeTransport, SessionId, SharedVolumeMount,
-    VolumeClientError, VolumeFsyncMode, VolumeId, VolumeRequest, VolumeRequestEnvelope,
-    VolumeResponse,
+    BlobReader, BlobUploader, DirBatchOp, DirLeaseConfig, DirLeaseEpoch, Extent,
+    ExtentConflictPolicy, FileKind, InodeAttr, InodeId, LeaseEpoch, LeaseMode, LocalLockTable,
+    LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RingVolumePeer, RingVolumeTransport,
+    SessionId, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId, VolumeRequest,
+    VolumeRequestEnvelope, VolumeResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -263,9 +263,23 @@ impl BenchService {
                 inode,
                 deltas,
                 mtime_unix_ms,
+                expected_base_versions,
                 ..
             } => {
                 let n = st.inodes.get_mut(&inode).unwrap();
+                if let Some(expected_vers) = expected_base_versions {
+                    for (off, expected) in expected_vers {
+                        let actual = n.extents.get(&off).map(|e| e.version).unwrap_or(0);
+                        if actual != expected {
+                            return Err(VolumeClientError::ExtentVersionConflict {
+                                inode,
+                                file_offset: off,
+                                expected,
+                                actual,
+                            });
+                        }
+                    }
+                }
                 let mut vers = Vec::with_capacity(deltas.len());
                 let mut max_end = n.attr.size;
                 for d in deltas {
@@ -695,4 +709,279 @@ fn bench_ring_volume_rpc_rtt() {
         transport.close();
         relay.join().unwrap();
     }
+}
+
+#[derive(Default)]
+struct VerifyBenchBlobs {
+    blobs: Mutex<HashMap<BlobId, Vec<u8>>>,
+    next: AtomicUsize,
+}
+
+impl BlobUploader for VerifyBenchBlobs {
+    fn upload_extent_data(&self, bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+        let mut digest = [0u8; 32];
+        digest[0..8].copy_from_slice(&id.to_le_bytes());
+        let blob_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            digest,
+        );
+        self.blobs.lock().unwrap().insert(blob_id, bytes.to_vec());
+        Ok((blob_id, 0, bytes.len() as u32))
+    }
+}
+
+impl BlobReader for VerifyBenchBlobs {
+    fn read_extent(
+        &self,
+        blob: &BlobId,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        let guard = self.blobs.lock().unwrap();
+        let data = guard
+            .get(blob)
+            .ok_or_else(|| VolumeClientError::BlobIo(format!("missing blob {blob:?}")))?;
+        let start = offset as usize;
+        let end = start + len as usize;
+        Ok(data[start..end].to_vec())
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1"]
+fn bench_concurrent_subpage_extent_conflict_policies() {
+    let uncontended_iters: usize = if cfg!(debug_assertions) { 100 } else { 2_000 };
+    let rounds_2w: usize = if cfg!(debug_assertions) { 20 } else { 500 };
+    let rounds_4w: usize = if cfg!(debug_assertions) { 15 } else { 250 };
+    let policies = [
+        ("LastPublishWins", ExtentConflictPolicy::LastPublishWins),
+        ("FailClosed     ", ExtentConflictPolicy::FailClosed),
+        ("RebaseSubPage  ", ExtentConflictPolicy::RebaseSubPage),
+    ];
+
+    // Arm 1: Uncontended single-writer SharedWrite (4 KiB writes) overhead check.
+    println!(
+        "\n=== rvisor-warden-volume ExtentConflictPolicy: Uncontended Single-Writer SharedWrite (4 KiB, n={uncontended_iters}) ==="
+    );
+    let page_payload = vec![0x5Au8; 4096];
+    for (label, policy) in policies {
+        let srv = BenchService::new();
+        let (transport, relay) = spawn_ring_relay(Arc::clone(&srv));
+        let blobs = Arc::new(VerifyBenchBlobs::default());
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(40 as VolumeId, JobId::new(0, 40), PlacementEpoch(1))
+                .with_fsync_mode(VolumeFsyncMode::LocalOnly)
+                .with_extent_conflict_policy(policy),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let f = mount.create(ROOT_INODE, "single.bin", 0o644, 0, 0).unwrap();
+        let h = mount.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+        let rpcs_start = srv.rpc_count();
+        let t0 = Instant::now();
+        for _ in 0..uncontended_iters {
+            assert_eq!(
+                mount
+                    .lock(f.inode, 1, LockKind::Exclusive, 0, 4096)
+                    .unwrap(),
+                LockResult::Acquired
+            );
+            mount.write(h, 0, &page_payload).unwrap();
+            mount.unlock(f.inode, 1, 0, 4096).unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let rpcs = srv.rpc_count() - rpcs_start;
+        mount.close(h).unwrap();
+        transport.close();
+        relay.join().unwrap();
+        println!(
+            "  {label} | {:7.1} ns/tx | {:9.0} tx/s | rpcs={rpcs:5} | elapsed={:.4}s",
+            elapsed.as_nanos() as f64 / uncontended_iters as f64,
+            uncontended_iters as f64 / elapsed.as_secs_f64(),
+            elapsed.as_secs_f64()
+        );
+    }
+
+    // Arms 2 & 3: Concurrent 2-writer and 4-writer disjoint 256 B slots inside page 0.
+    // Every writer holds its own disjoint POSIX byte-range lock, writes its 256 B slot
+    // against the same page 0 base version, then publishes simultaneously in lockstep rounds.
+    let run_contended = |writers: usize, rounds: usize| {
+        println!(
+            "\n=== rvisor-warden-volume ExtentConflictPolicy: {writers}-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds={rounds}, RingPair) ==="
+        );
+        for (label, policy) in policies {
+            let srv = BenchService::new();
+            let blobs = Arc::new(VerifyBenchBlobs::default());
+
+            // Seed file of `writers * 256` bytes.
+            let (seed_tr, seed_relay) = spawn_ring_relay(Arc::clone(&srv));
+            let seed = SharedVolumeMount::mount(
+                MountConfig::new(50 as VolumeId, JobId::new(0, 1), PlacementEpoch(1))
+                    .with_fsync_mode(VolumeFsyncMode::LocalOnly),
+                Arc::clone(&seed_tr),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap();
+            let f = seed
+                .create(ROOT_INODE, "contended.bin", 0o644, 0, 0)
+                .unwrap();
+            let h_seed = seed.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+            seed.write(h_seed, 0, &vec![0u8; writers * 256]).unwrap();
+            seed.close(h_seed).unwrap();
+
+            // Spawn one RingVolumeTransport + SharedVolumeMount per sandbox.
+            let mut mounts = Vec::with_capacity(writers);
+            let mut transports = Vec::with_capacity(writers);
+            let mut relays = Vec::with_capacity(writers);
+            let mut handles = Vec::with_capacity(writers);
+            for w in 0..writers {
+                let (tr, rl) = spawn_ring_relay(Arc::clone(&srv));
+                let m = SharedVolumeMount::mount(
+                    MountConfig::new(
+                        50 as VolumeId,
+                        JobId::new(0, 10 + w as u64),
+                        PlacementEpoch(1),
+                    )
+                    .with_fsync_mode(VolumeFsyncMode::LocalOnly)
+                    .with_extent_conflict_policy(policy),
+                    Arc::clone(&tr),
+                    Arc::clone(&blobs),
+                    Arc::clone(&blobs),
+                )
+                .unwrap();
+                let h = m.open(f.inode, OpenFlags::SHARED_WRITE).unwrap();
+                mounts.push(m);
+                transports.push(tr);
+                relays.push(rl);
+                handles.push(h);
+            }
+
+            let mut conflict_errors = 0usize;
+            let mut lost_writes = 0usize;
+            let mut succeeded_writes = 0usize;
+            let mut expected_slots = vec![0u8; writers];
+            let mut total_elapsed = Duration::ZERO;
+            let mut total_rpcs = 0usize;
+
+            for round in 1..=rounds {
+                let round_tag = ((round % 251) + 1) as u8;
+                let rpcs_round_start = srv.rpc_count();
+                let round_t0 = Instant::now();
+
+                // Phase 1: Every sandbox acquires its disjoint lock and writes its 256 B slot
+                // locally based on the SAME initial extent version (simulating concurrent writers).
+                for w in 0..writers {
+                    let off = (w * 256) as u64;
+                    assert_eq!(
+                        mounts[w]
+                            .lock(f.inode, 100 + w as u64, LockKind::Exclusive, off, 256)
+                            .unwrap(),
+                        LockResult::Acquired
+                    );
+                    let tag = round_tag.wrapping_add((w as u8).wrapping_mul(31));
+                    mounts[w].write(handles[w], off, &vec![tag; 256]).unwrap();
+                }
+
+                // Phase 2: All sandboxes publish & unlock in order `0..writers`.
+                let mut round_attempted_ok = vec![false; writers];
+                let mut failed_writers = Vec::new();
+                for w in 0..writers {
+                    let off = (w * 256) as u64;
+                    let tag = round_tag.wrapping_add((w as u8).wrapping_mul(31));
+                    match mounts[w].unlock(f.inode, 100 + w as u64, off, 256) {
+                        Ok(()) => {
+                            succeeded_writes += 1;
+                            round_attempted_ok[w] = true;
+                            expected_slots[w] = tag;
+                        }
+                        Err(VolumeClientError::ExtentVersionConflict { .. }) => {
+                            conflict_errors += 1;
+                            failed_writers.push(w);
+                        }
+                        Err(err) => panic!("unexpected publish error under {label}: {err:?}"),
+                    }
+                }
+                total_elapsed += round_t0.elapsed();
+                total_rpcs += srv.rpc_count() - rpcs_round_start;
+
+                // Clean up failed FailClosed writers outside the timed window so each round starts cleanly.
+                for w in failed_writers {
+                    let off = (w * 256) as u64;
+                    let _ = srv.handle(VolumeRequestEnvelope {
+                        session_id: mounts[w].session_info().session_id,
+                        seq: 0,
+                        request: VolumeRequest::Lock {
+                            inode: f.inode,
+                            owner: 100 + w as u64,
+                            kind: LockKind::Unlock,
+                            start: off,
+                            len: 256,
+                        },
+                    });
+                }
+
+                // Phase 3 (outside timed/RPC window): Verify authoritative server bytes against
+                // every write that returned Ok(()).
+                let hr = seed.open(f.inode, OpenFlags::READ_ONLY).unwrap();
+                let actual = seed.read(hr, 0, writers * 256).unwrap();
+                seed.close(hr).unwrap();
+                for w in 0..writers {
+                    if round_attempted_ok[w] {
+                        let slot = &actual[w * 256..(w + 1) * 256];
+                        if slot.iter().any(|&b| b != expected_slots[w]) {
+                            lost_writes += 1;
+                        }
+                    }
+                }
+            }
+            let elapsed = total_elapsed;
+            let rpcs = total_rpcs;
+            let total_writes = writers * rounds;
+
+            println!(
+                "  {label} | {:7.1} us/round | rpcs={rpcs:6} | ok={succeeded_writes:4}/{total_writes} | conflicts={conflict_errors:4} | silent_clobbers={lost_writes:4} | elapsed={:.4}s",
+                elapsed.as_micros() as f64 / rounds as f64,
+                elapsed.as_secs_f64()
+            );
+
+            match policy {
+                ExtentConflictPolicy::RebaseSubPage => {
+                    assert_eq!(
+                        conflict_errors, 0,
+                        "RebaseSubPage must have 0 conflict errors"
+                    );
+                    assert_eq!(lost_writes, 0, "RebaseSubPage must have 0 silent clobbers");
+                    assert_eq!(succeeded_writes, total_writes);
+                }
+                ExtentConflictPolicy::FailClosed => {
+                    assert_eq!(lost_writes, 0, "FailClosed must have 0 silent clobbers");
+                    assert!(conflict_errors > 0, "FailClosed should report conflicts");
+                }
+                ExtentConflictPolicy::LastPublishWins => {
+                    assert_eq!(conflict_errors, 0);
+                    assert!(
+                        lost_writes > 0,
+                        "LastPublishWins should exhibit silent clobbers under same-page contention"
+                    );
+                }
+            }
+
+            for w in 0..writers {
+                let _ = mounts[w].close(handles[w]);
+                transports[w].close();
+            }
+            for rl in relays {
+                rl.join().unwrap();
+            }
+            seed_tr.close();
+            seed_relay.join().unwrap();
+        }
+    };
+
+    run_contended(2, rounds_2w);
+    run_contended(4, rounds_4w);
 }

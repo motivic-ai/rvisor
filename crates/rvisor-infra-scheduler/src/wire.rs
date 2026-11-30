@@ -269,7 +269,7 @@ pub fn read_worker_frame_after_magic_deadline(
     hdr_buf[0..4].copy_from_slice(&magic);
     read_exact_deadline(stream, &mut hdr_buf[4..], deadline, stop)?;
 
-    let hdr = FrameHeader::decode(&hdr_buf)
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     if payload_len > MAX_FRAME_PAYLOAD {
@@ -359,7 +359,7 @@ pub fn read_worker_frame_after_magic<R: Read>(
     hdr_buf[0..4].copy_from_slice(&magic);
     read_exact_retry(reader, &mut hdr_buf[4..])?;
 
-    let hdr = FrameHeader::decode(&hdr_buf)
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     if payload_len > MAX_FRAME_PAYLOAD {

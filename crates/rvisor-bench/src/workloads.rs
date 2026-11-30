@@ -139,6 +139,7 @@ pub struct WorkloadRow {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkloadReport {
+    pub binary_version: String,
     pub host_arch: &'static str,
     pub host_cpus: usize,
     pub loadavg_start: String,
@@ -152,11 +153,12 @@ impl WorkloadReport {
     pub fn format_table(&self) -> String {
         let mut out = format!(
             "=== rvisor real-workload rows (native | runsc | rvisor) ===\n\
-             host: linux/{} ({} CPUs) | loadavg start {} end {} | {} runs per cell, p50 (min-max) ms\n\
+             host: linux/{} ({} CPUs) | binary_version: {} | loadavg start {} end {} | {} runs per cell, p50 (min-max) ms\n\
              runsc: {}\n\n\
              | Workload | native | runsc | rvisor |\n|---|---|---|---|\n",
             self.host_arch,
             self.host_cpus,
+            self.binary_version,
             self.loadavg_start,
             self.loadavg_end,
             self.iters,
@@ -186,7 +188,8 @@ impl WorkloadReport {
             })
             .collect();
         format!(
-            "{{\"scoreboard\":\"workloads\",\"host_arch\":\"{}\",\"host_cpus\":{},\"loadavg_start\":\"{}\",\"loadavg_end\":\"{}\",\"iters\":{},\"runsc\":\"{}\",\"rows\":{{{}}}}}",
+            "{{\"scoreboard\":\"workloads\",\"binary_version\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"loadavg_start\":\"{}\",\"loadavg_end\":\"{}\",\"iters\":{},\"runsc\":\"{}\",\"rows\":{{{}}}}}",
+            escape_json(&self.binary_version),
             self.host_arch,
             self.host_cpus,
             escape_json(&self.loadavg_start),
@@ -286,6 +289,7 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
         });
     }
     Ok(WorkloadReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_arch: std::env::consts::ARCH,
         host_cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
         loadavg_start,
