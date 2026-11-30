@@ -14,6 +14,7 @@ pub mod router;
 pub mod service_domains;
 pub mod service_router;
 pub mod sni_proxy;
+pub mod svid_mtls;
 pub mod tunnel;
 
 pub use crate::service_router::DEFAULT_SERVICE_AUTH_REQUIRED;
