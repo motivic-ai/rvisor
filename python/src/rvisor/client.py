@@ -28,20 +28,30 @@ from .types import (
     CertificateList,
     CertificateMetadata,
     CreateMode,
+    CronTrigger,
+    CronTriggerList,
     CustomDomainRecord,
     DeleteAliasResponse,
+    DeleteCronTriggerResponse,
+    DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
     ExecResult,
     FrontendQuotasResponse,
     FrontendSandboxResponse,
     FrontendSandboxesResponse,
     FrontendWorkersResponse,
+    FunctionPool,
+    FunctionPoolList,
     HealthStatus,
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
     IssuedServiceToken,
+    JobRuntime,
     JobTier,
+    MAX_CRON_EXPR_LEN,
+    MAX_CRON_TARGET_LEN,
+    MAX_SCALE_WINDOW_MS,
     PreemptionOutcome,
     RevokedServiceToken,
     SandboxInfo,
@@ -56,12 +66,16 @@ from .types import (
     TerminateResponse,
     WorkerInfo,
     parse_kv_lines,
+    validate_cron_trigger_name,
     validate_digest,
+    validate_function_name,
     validate_ingress_segment,
     validate_job_id,
     validate_path_segment,
     validate_request_id,
 )
+
+_UNSET: Any = object()
 
 
 ENV_API_URL_KEYS = (
@@ -777,6 +791,18 @@ class Client:
             raise ValueError(f"{field_name} must be a u64 integer ({bound}), got {value!r}")
         return value
 
+    @staticmethod
+    def _validate_u32(value: int, field_name: str, *, non_zero: bool = False) -> int:
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < (1 if non_zero else 0)
+            or value > 0xFFFF_FFFF
+        ):
+            bound = "1..2^32-1" if non_zero else "0..2^32-1"
+            raise ValueError(f"{field_name} must be a u32 integer ({bound}), got {value!r}")
+        return value
+
     def list_aliases(self) -> AliasListResponse:
         """List alias bindings (`GET /v1/aliases`)."""
         resp = self._request("GET", "/v1/aliases")
@@ -1249,6 +1275,442 @@ class Client:
     store_ingress_cert = store_cert
     list_ingress_certs = list_certs
     get_ingress_cert = get_cert
+
+    # ------------------------------------------------------------------
+    # Function Pools (`/v1/functions*`, `/v1/internal/functions`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_non_empty_no_ctrl(value: str, field_name: str, *, max_len: int | None = None) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{field_name} must be a str, got {type(value).__name__}")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+            raise ValueError(f"{field_name} must not contain control characters")
+        if max_len is not None and len(value.encode("utf-8")) > max_len:
+            raise ValueError(f"{field_name} must be at most {max_len} bytes")
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError(f"{field_name} must not be empty")
+        return trimmed
+
+    @staticmethod
+    def _validate_cron_expr(expr: str) -> str:
+        if not isinstance(expr, str):
+            raise ValueError(f"expr must be a str, got {type(expr).__name__}")
+        if len(expr.encode("utf-8")) > MAX_CRON_EXPR_LEN:
+            raise ValueError(f"cron expression must be at most {MAX_CRON_EXPR_LEN} bytes")
+        trimmed = expr.strip()
+        if not trimmed:
+            raise ValueError("cron expression must not be empty")
+        if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in trimmed):
+            raise ValueError("cron expression must contain only printable ASCII characters")
+        fields = [f for f in trimmed.split(" ") if f]
+        if len(fields) != 5:
+            raise ValueError(
+                f"cron expression must have exactly 5 fields (minute hour dom month dow), got {len(fields)}"
+            )
+        return trimmed
+
+    def create_function(
+        self,
+        name: str,
+        queue_object_id: int,
+        *,
+        image: str | None = None,
+        spec_digest: str | None = None,
+        tenant_id: int | None = None,
+        shape_class: int | None = None,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        tier: str | JobTier | None = None,
+        runtime: str | JobRuntime | None = None,
+        target_concurrency: int | None = None,
+        min_replicas: int | None = None,
+        max_replicas: int | None = None,
+        buffer_replicas: int | None = None,
+        scaleup_window_ms: int | None = None,
+        scaledown_window_ms: int | None = None,
+        stale_after_ms: int | None = None,
+        queue_age_target_ms: int | None = None,
+    ) -> FunctionPool:
+        """Create a tenant-scoped function pool (`POST /v1/functions`)."""
+        validated_name = validate_function_name(name)
+        qid = self._validate_u64(queue_object_id, "queue_object_id", non_zero=True)
+        if image is None and spec_digest is None:
+            raise ValueError("at least one of `image` or `spec_digest` is required")
+
+        payload: dict[str, Any] = {
+            "name": validated_name,
+            "queue_object_id": qid,
+        }
+        if image is not None:
+            payload["image"] = self._validate_non_empty_no_ctrl(image, "image")
+        if spec_digest is not None:
+            payload["spec_digest"] = self._validate_non_empty_no_ctrl(spec_digest, "spec_digest")
+        if tenant_id is not None:
+            payload["tenant_id"] = self._validate_u64(tenant_id, "tenant_id")
+        if shape_class is not None:
+            payload["shape_class"] = self._validate_u32(shape_class, "shape_class")
+        if cpu_millis is not None:
+            payload["cpu_millis"] = self._validate_u32(cpu_millis, "cpu_millis", non_zero=True)
+        if memory_mib is not None:
+            payload["memory_mib"] = self._validate_u32(memory_mib, "memory_mib", non_zero=True)
+        if tier is not None:
+            payload["tier"] = JobTier.coerce(tier).value
+        if runtime is not None:
+            rt = JobRuntime.coerce(runtime)
+            if rt not in (JobRuntime.RVISOR, JobRuntime.BARE):
+                raise ValueError(f"unsupported function runtime {rt.value!r} (expected 'rvisor' or 'bare')")
+            payload["runtime"] = rt.value
+        if target_concurrency is not None:
+            payload["target_concurrency"] = self._validate_u32(
+                target_concurrency, "target_concurrency", non_zero=True
+            )
+        if min_replicas is not None:
+            payload["min_replicas"] = self._validate_u32(min_replicas, "min_replicas")
+        if max_replicas is not None:
+            payload["max_replicas"] = self._validate_u32(max_replicas, "max_replicas")
+        if (
+            min_replicas is not None
+            and max_replicas is not None
+            and payload["min_replicas"] > payload["max_replicas"]
+        ):
+            raise ValueError("min_replicas must be <= max_replicas")
+        if buffer_replicas is not None:
+            payload["buffer_replicas"] = self._validate_u32(buffer_replicas, "buffer_replicas")
+        if scaleup_window_ms is not None:
+            val = self._validate_u64(scaleup_window_ms, "scaleup_window_ms")
+            if val > MAX_SCALE_WINDOW_MS:
+                raise ValueError(f"scaleup_window_ms must be <= {MAX_SCALE_WINDOW_MS}")
+            payload["scaleup_window_ms"] = val
+        if scaledown_window_ms is not None:
+            val = self._validate_u64(scaledown_window_ms, "scaledown_window_ms")
+            if val > MAX_SCALE_WINDOW_MS:
+                raise ValueError(f"scaledown_window_ms must be <= {MAX_SCALE_WINDOW_MS}")
+            payload["scaledown_window_ms"] = val
+        if stale_after_ms is not None:
+            payload["stale_after_ms"] = self._validate_u64(
+                stale_after_ms, "stale_after_ms", non_zero=True
+            )
+        if queue_age_target_ms is not None:
+            payload["queue_age_target_ms"] = self._validate_u64(
+                queue_age_target_ms, "queue_age_target_ms", non_zero=True
+            )
+
+        resp = self._request("POST", "/v1/functions", json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/functions")
+        return FunctionPool.from_dict(parsed)
+
+    def list_functions(self, *, tenant_id: int | None = None) -> FunctionPoolList:
+        """List function pools visible to the caller (`GET /v1/functions[?tenant_id=...]`)."""
+        path = self._with_optional_tenant_query("/v1/functions", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/functions")
+        return FunctionPoolList.from_dict(parsed)
+
+    def list_internal_functions(self) -> FunctionPoolList:
+        """Admin-only discovery listing all function pools (`GET /v1/internal/functions`)."""
+        resp = self._request("GET", "/v1/internal/functions")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/internal/functions")
+        return FunctionPoolList.from_dict(parsed)
+
+    def get_function(self, name: str, *, tenant_id: int | None = None) -> FunctionPool:
+        """Fetch one function pool (`GET /v1/functions/<name>[?tenant_id=...]`)."""
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/functions/<name>")
+        return FunctionPool.from_dict(parsed)
+
+    def update_function(
+        self,
+        name: str,
+        *,
+        image: str | None = _UNSET,
+        spec_digest: str | None = _UNSET,
+        queue_object_id: int | None = None,
+        shape_class: int | None = None,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        tier: str | JobTier | None = None,
+        target_concurrency: int | None = None,
+        min_replicas: int | None = None,
+        max_replicas: int | None = None,
+        buffer_replicas: int | None = None,
+        scaleup_window_ms: int | None = None,
+        scaledown_window_ms: int | None = None,
+        stale_after_ms: int | None = None,
+        queue_age_target_ms: int | None = _UNSET,
+        tenant_id: int | None = None,
+    ) -> FunctionPool:
+        """Atomically patch a function pool (`PATCH /v1/functions/<name>[?tenant_id=...]`).
+
+        Pass ``image=None``, ``spec_digest=None``, or ``queue_age_target_ms=None`` to explicitly
+        clear those optional fields with JSON ``null``.
+        """
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
+
+        payload: dict[str, Any] = {}
+        if image is not _UNSET:
+            payload["image"] = (
+                None if image is None else self._validate_non_empty_no_ctrl(image, "image")
+            )
+        if spec_digest is not _UNSET:
+            payload["spec_digest"] = (
+                None
+                if spec_digest is None
+                else self._validate_non_empty_no_ctrl(spec_digest, "spec_digest")
+            )
+        if queue_object_id is not None:
+            payload["queue_object_id"] = self._validate_u64(
+                queue_object_id, "queue_object_id", non_zero=True
+            )
+        if shape_class is not None:
+            payload["shape_class"] = self._validate_u32(shape_class, "shape_class")
+        if cpu_millis is not None:
+            payload["cpu_millis"] = self._validate_u32(cpu_millis, "cpu_millis", non_zero=True)
+        if memory_mib is not None:
+            payload["memory_mib"] = self._validate_u32(memory_mib, "memory_mib", non_zero=True)
+        if tier is not None:
+            payload["tier"] = JobTier.coerce(tier).value
+        if target_concurrency is not None:
+            payload["target_concurrency"] = self._validate_u32(
+                target_concurrency, "target_concurrency", non_zero=True
+            )
+        if min_replicas is not None:
+            payload["min_replicas"] = self._validate_u32(min_replicas, "min_replicas")
+        if max_replicas is not None:
+            payload["max_replicas"] = self._validate_u32(max_replicas, "max_replicas")
+        if (
+            min_replicas is not None
+            and max_replicas is not None
+            and payload["min_replicas"] > payload["max_replicas"]
+        ):
+            raise ValueError("min_replicas must be <= max_replicas")
+        if buffer_replicas is not None:
+            payload["buffer_replicas"] = self._validate_u32(buffer_replicas, "buffer_replicas")
+        if scaleup_window_ms is not None:
+            val = self._validate_u64(scaleup_window_ms, "scaleup_window_ms")
+            if val > MAX_SCALE_WINDOW_MS:
+                raise ValueError(f"scaleup_window_ms must be <= {MAX_SCALE_WINDOW_MS}")
+            payload["scaleup_window_ms"] = val
+        if scaledown_window_ms is not None:
+            val = self._validate_u64(scaledown_window_ms, "scaledown_window_ms")
+            if val > MAX_SCALE_WINDOW_MS:
+                raise ValueError(f"scaledown_window_ms must be <= {MAX_SCALE_WINDOW_MS}")
+            payload["scaledown_window_ms"] = val
+        if stale_after_ms is not None:
+            payload["stale_after_ms"] = self._validate_u64(
+                stale_after_ms, "stale_after_ms", non_zero=True
+            )
+        if queue_age_target_ms is not _UNSET:
+            payload["queue_age_target_ms"] = (
+                None
+                if queue_age_target_ms is None
+                else self._validate_u64(queue_age_target_ms, "queue_age_target_ms", non_zero=True)
+            )
+
+        resp = self._request("PATCH", path, json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PATCH /v1/functions/<name>")
+        return FunctionPool.from_dict(parsed)
+
+    def delete_function(
+        self,
+        name: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> DeleteFunctionPoolResponse:
+        """Delete a function pool (`DELETE /v1/functions/<name>[?tenant_id=...]`)."""
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/functions/<name>")
+        return DeleteFunctionPoolResponse.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # Cron Triggers (`/v1/triggers/cron*`, `/v1/internal/triggers/cron`)
+    # ------------------------------------------------------------------
+
+    def create_cron_trigger(
+        self,
+        name: str,
+        expr: str,
+        *,
+        target_function: str | None = None,
+        target_image: str | None = None,
+        spec_digest: str | None = None,
+        at_least_once: bool | None = None,
+        cancel_existing_run: bool | None = None,
+        enabled: bool | None = None,
+        tenant_id: int | None = None,
+    ) -> CronTrigger:
+        """Create a tenant-scoped cron trigger (`POST /v1/triggers/cron`)."""
+        validated_name = validate_cron_trigger_name(name)
+        validated_expr = self._validate_cron_expr(expr)
+        if target_function is None and target_image is None and spec_digest is None:
+            raise ValueError(
+                "at least one of `target_function`, `target_image`, or `spec_digest` must be specified"
+            )
+
+        payload: dict[str, Any] = {
+            "name": validated_name,
+            "expr": validated_expr,
+        }
+        if target_function is not None:
+            payload["target_function"] = self._validate_non_empty_no_ctrl(
+                target_function, "target_function", max_len=MAX_CRON_TARGET_LEN
+            )
+        if target_image is not None:
+            payload["target_image"] = self._validate_non_empty_no_ctrl(
+                target_image, "target_image", max_len=MAX_CRON_TARGET_LEN
+            )
+        if spec_digest is not None:
+            payload["spec_digest"] = self._validate_non_empty_no_ctrl(
+                spec_digest, "spec_digest", max_len=MAX_CRON_TARGET_LEN
+            )
+        if at_least_once is not None:
+            if not isinstance(at_least_once, bool):
+                raise ValueError("at_least_once must be a bool")
+            payload["at_least_once"] = at_least_once
+        if cancel_existing_run is not None:
+            if not isinstance(cancel_existing_run, bool):
+                raise ValueError("cancel_existing_run must be a bool")
+            payload["cancel_existing_run"] = cancel_existing_run
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a bool")
+            payload["enabled"] = enabled
+        if tenant_id is not None:
+            payload["tenant_id"] = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+
+        resp = self._request("POST", "/v1/triggers/cron", json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/triggers/cron")
+        return CronTrigger.from_dict(parsed)
+
+    def list_cron_triggers(self, *, tenant_id: int | None = None) -> CronTriggerList:
+        """List cron triggers visible to the caller (`GET /v1/triggers/cron[?tenant_id=...]`)."""
+        path = self._with_optional_tenant_query("/v1/triggers/cron", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/triggers/cron")
+        return CronTriggerList.from_dict(parsed)
+
+    def list_internal_cron_triggers(self, *, tenant_id: int | None = None) -> CronTriggerList:
+        """Admin-only discovery listing cron triggers (`GET /v1/internal/triggers/cron[?tenant_id=...]`)."""
+        path = self._with_optional_tenant_query("/v1/internal/triggers/cron", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/internal/triggers/cron")
+        return CronTriggerList.from_dict(parsed)
+
+    def get_cron_trigger(self, name: str, *, tenant_id: int | None = None) -> CronTrigger:
+        """Fetch one cron trigger (`GET /v1/triggers/cron/<name>[?tenant_id=...]`)."""
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/triggers/cron/<name>")
+        return CronTrigger.from_dict(parsed)
+
+    def update_cron_trigger(
+        self,
+        name: str,
+        *,
+        expr: str | None = None,
+        target_function: str | None = _UNSET,
+        target_image: str | None = _UNSET,
+        spec_digest: str | None = _UNSET,
+        at_least_once: bool | None = None,
+        cancel_existing_run: bool | None = None,
+        enabled: bool | None = None,
+        tenant_id: int | None = None,
+    ) -> CronTrigger:
+        """Atomically patch a cron trigger (`PATCH /v1/triggers/cron/<name>[?tenant_id=...]`).
+
+        Pass ``target_function=None``, ``target_image=None``, or ``spec_digest=None`` to explicitly
+        clear those optional fields with JSON ``null``.
+        """
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+
+        payload: dict[str, Any] = {}
+        if expr is not None:
+            payload["expr"] = self._validate_cron_expr(expr)
+        if target_function is not _UNSET:
+            payload["target_function"] = (
+                None
+                if target_function is None
+                else self._validate_non_empty_no_ctrl(
+                    target_function, "target_function", max_len=MAX_CRON_TARGET_LEN
+                )
+            )
+        if target_image is not _UNSET:
+            payload["target_image"] = (
+                None
+                if target_image is None
+                else self._validate_non_empty_no_ctrl(
+                    target_image, "target_image", max_len=MAX_CRON_TARGET_LEN
+                )
+            )
+        if spec_digest is not _UNSET:
+            payload["spec_digest"] = (
+                None
+                if spec_digest is None
+                else self._validate_non_empty_no_ctrl(
+                    spec_digest, "spec_digest", max_len=MAX_CRON_TARGET_LEN
+                )
+            )
+        if at_least_once is not None:
+            if not isinstance(at_least_once, bool):
+                raise ValueError("at_least_once must be a bool")
+            payload["at_least_once"] = at_least_once
+        if cancel_existing_run is not None:
+            if not isinstance(cancel_existing_run, bool):
+                raise ValueError("cancel_existing_run must be a bool")
+            payload["cancel_existing_run"] = cancel_existing_run
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a bool")
+            payload["enabled"] = enabled
+
+        resp = self._request("PATCH", path, json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PATCH /v1/triggers/cron/<name>")
+        return CronTrigger.from_dict(parsed)
+
+    def delete_cron_trigger(
+        self,
+        name: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> DeleteCronTriggerResponse:
+        """Delete a cron trigger (`DELETE /v1/triggers/cron/<name>[?tenant_id=...]`)."""
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/triggers/cron/<name>")
+        return DeleteCronTriggerResponse.from_dict(parsed)
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:
