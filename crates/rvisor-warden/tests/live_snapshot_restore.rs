@@ -277,6 +277,14 @@ impl X86Asm {
         self.branch_patches.push((patch_at, label));
     }
 
+    /// `lea reg, [rip + label]` (`reg < 8`).
+    fn lea_label(&mut self, reg: u8, label: usize) {
+        self.emit(&[0x48, 0x8D, 0x05 | (reg << 3)]);
+        let patch_at = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.branch_patches.push((patch_at, label));
+    }
+
     fn jmp_rel32(&mut self, label: usize) {
         self.emit(&[0xE9]);
         let patch_at = self.code.len();
@@ -1064,6 +1072,308 @@ fn live_x86_64_guest_exit_during_commit_reports_zero_live_frames() {
         );
     }
     assert!(snapshots > 0, "no snapshot overlapped a live guest");
+}
+
+// ============================================================================
+// Test 5: Signal State Survives Resume and Clone (issue 268)
+// ============================================================================
+
+const SIG_ALT: u64 = 0x1000_0000;
+const SIG_ALT_SIZE: u64 = 0x8000;
+const SIG_DATA: u64 = SIG_ALT + SIG_ALT_SIZE;
+const SIG_ACT: u64 = SIG_DATA + 0x1000;
+const SIGUSR1_BIT: u64 = 1 << 9;
+
+fn emit_store_u64(a: &mut X86Asm, addr: u64, value: u64) {
+    a.mov_r64_imm64(7, addr);
+    a.mov_r64_imm64(0, value);
+    a.emit(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+}
+
+fn emit_syscall4(a: &mut X86Asm, nr: u64, args: [u64; 4]) {
+    for (reg, v) in [7u8, 6, 2, 10].into_iter().zip(args) {
+        a.mov_r64_imm64(reg, v);
+    }
+    a.mov_r64_imm64(0, nr);
+    a.syscall();
+}
+
+fn emit_jump_if_rax_nonzero(a: &mut X86Asm, fail: usize) {
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x85, fail);
+}
+
+/// `rt_sigaction(signo, {handler, flags | SA_RESTORER, restorer, 0}, NULL, 8)`.
+fn emit_sigaction(a: &mut X86Asm, signo: u64, handler: usize, flags: u64, restorer: usize) {
+    a.lea_label(0, handler);
+    a.mov_r64_imm64(7, SIG_ACT);
+    a.emit(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+    a.mov_r64_imm64(0, flags | 0x0400_0000);
+    a.emit(&[0x48, 0x89, 0x47, 8]); // mov [rdi + 8], rax
+    a.lea_label(0, restorer);
+    a.emit(&[0x48, 0x89, 0x47, 16]); // mov [rdi + 16], rax
+    a.mov_r64_imm64(0, 0);
+    a.emit(&[0x48, 0x89, 0x47, 24]); // mov [rdi + 24], rax
+    emit_syscall4(a, 13, [signo, SIG_ACT, 0, 8]);
+}
+
+/// Jump to `fail` unless the qword at `addr` has every bit of `bits`.
+fn emit_expect_bits(a: &mut X86Asm, addr: u64, bits: u64, fail: usize) {
+    a.mov_r64_imm64(7, addr);
+    a.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi]
+    a.mov_r64_imm64(1, bits);
+    a.emit(&[0x48, 0x21, 0xC8]); // and rax, rcx
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x85, fail);
+}
+
+/// Guest that installs SIGTERM / SIGUSR1 / SIGUSR2 handlers and a `sigaltstack`,
+/// blocks SIGUSR1 and leaves one pending, then raises SIGUSR2, whose handler
+/// (on the alternate stack) prints `READY` and waits in `pause`. The SIGTERM
+/// handler checks it runs on the alternate stack with `SS_ONSTACK`, that SIGUSR1
+/// is still blocked and pending, unblocks it, checks its handler ran, opens 1100
+/// fds (the guest raised `RLIMIT_NOFILE` to 4096 first), prints `TERM_OK` and exits 0.
+fn build_signal_state_guest_elf() -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let [h_term, h_usr1, h_usr2, restorer] = [(); 4].map(|()| a.new_label());
+    let fails: Vec<usize> = (0..8).map(|_| a.new_label()).collect();
+    let wait = a.new_label();
+
+    a.mov_r64_imm64(0, 9); // mmap(SIG_ALT, .., RW, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED)
+    a.mov_r64_imm64(7, SIG_ALT);
+    a.mov_r64_imm64(6, SIG_ALT_SIZE + 0x2000);
+    a.mov_r64_imm64(2, 3);
+    a.mov_r64_imm64(10, 0x32);
+    a.mov_r64_imm64(8, u64::MAX);
+    a.mov_r64_imm64(9, 0);
+    a.syscall();
+    a.mov_r64_imm64(1, SIG_ALT);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x85, fails[0]);
+
+    emit_store_u64(&mut a, SIG_DATA + 0x600, 4096);
+    emit_store_u64(&mut a, SIG_DATA + 0x608, 4096);
+    emit_syscall4(&mut a, 160, [7, SIG_DATA + 0x600, 0, 0]); // setrlimit(RLIMIT_NOFILE)
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
+
+    emit_store_u64(&mut a, SIG_DATA + 0x100, SIG_ALT);
+    emit_store_u64(&mut a, SIG_DATA + 0x108, 0);
+    emit_store_u64(&mut a, SIG_DATA + 0x110, SIG_ALT_SIZE);
+    emit_syscall4(&mut a, 131, [SIG_DATA + 0x100, 0, 0, 0]); // sigaltstack
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
+
+    emit_sigaction(&mut a, 15, h_term, 0x0800_0000, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
+    emit_sigaction(&mut a, 10, h_usr1, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
+    emit_sigaction(&mut a, 12, h_usr2, 0x0800_0000, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
+
+    emit_store_u64(&mut a, SIG_DATA + 0x200, SIGUSR1_BIT);
+    emit_syscall4(&mut a, 14, [0, SIG_DATA + 0x200, 0, 8]); // SIG_BLOCK SIGUSR1
+    a.mov_r64_imm64(0, 39); // getpid
+    a.syscall();
+    a.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
+    for signo in [10u64, 12] {
+        a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+        a.mov_r64_imm64(6, signo);
+        a.mov_r64_imm64(0, 62); // kill
+        a.syscall();
+    }
+    a.emit_exit_group(12);
+
+    a.bind_label(h_usr2);
+    a.emit_write_stdout(b"READY\n");
+    a.bind_label(wait);
+    a.mov_r64_imm64(0, 34); // pause
+    a.syscall();
+    a.jmp_rel32(wait);
+
+    a.bind_label(h_term);
+    a.emit(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    a.mov_r64_imm64(1, SIG_ALT);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x82, fails[2]); // jb
+    a.mov_r64_imm64(1, SIG_ALT + SIG_ALT_SIZE);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x83, fails[2]); // jae
+    emit_syscall4(&mut a, 131, [0, SIG_DATA + 0x300, 0, 0]); // sigaltstack(NULL, &old)
+    emit_expect_bits(&mut a, SIG_DATA + 0x308, 1, fails[3]); // SS_ONSTACK
+    emit_syscall4(&mut a, 127, [SIG_DATA + 0x400, 8, 0, 0]); // rt_sigpending
+    emit_expect_bits(&mut a, SIG_DATA + 0x400, SIGUSR1_BIT, fails[4]);
+    emit_syscall4(&mut a, 14, [0, 0, SIG_DATA + 0x500, 8]); // current mask
+    emit_expect_bits(&mut a, SIG_DATA + 0x500, SIGUSR1_BIT, fails[5]);
+    emit_syscall4(&mut a, 14, [1, SIG_DATA + 0x200, 0, 8]); // SIG_UNBLOCK SIGUSR1
+    emit_expect_bits(&mut a, SIG_DATA, 1, fails[6]);
+    let open_more = a.new_label();
+    a.mov_r64_imm64(13, 1100);
+    a.bind_label(open_more);
+    a.mov_r64_imm64(7, 1);
+    a.mov_r64_imm64(0, 32); // dup(1)
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x88, fails[7]); // js
+    a.emit(&[0x49, 0xFF, 0xCD]); // dec r13
+    a.jcc_rel32(0x85, open_more);
+    a.emit_write_stdout(b"TERM_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(h_usr1);
+    emit_store_u64(&mut a, SIG_DATA, 1);
+    a.emit(&[0xC3]); // ret
+
+    a.bind_label(restorer);
+    a.mov_r64_imm64(0, 15); // rt_sigreturn
+    a.syscall();
+
+    for (i, &label) in fails.iter().enumerate() {
+        a.bind_label(label);
+        a.emit_exit_group(30 + i as u64);
+    }
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_restore_keeps_handlers_mask_pending_signal_and_altstack() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-signal-state");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let mut cold = RunningSandbox::launch_native(boot_from_elf(build_signal_state_guest_elf()))
+        .expect("launch guest");
+    assert!(console.capture.wait_for("READY\n", Duration::from_secs(5)));
+    cold.send_sigterm().expect("SIGTERM");
+    let cold_comp = cold
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("cold guest exits");
+    assert_eq!(
+        cold_comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "console={:?}",
+        console.capture.text()
+    );
+    drop(cold);
+    console.capture.clear();
+
+    let mut orig = RunningSandbox::launch_native(boot_from_elf(build_signal_state_guest_elf()))
+        .expect("launch guest");
+    assert!(
+        console.capture.wait_for("READY\n", Duration::from_secs(5)),
+        "console={:?}",
+        console.capture.text()
+    );
+    let snap = orig
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(5, 1), HostArch::X86_64),
+        )
+        .expect("snapshot");
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original terminated");
+    assert_eq!(
+        orig_comp.result,
+        Ok(TaskExit::Signaled {
+            signo: 9,
+            core_dump: false
+        })
+    );
+    drop(orig);
+
+    for options in [
+        RestoreOptions::resume(1),
+        RestoreOptions::clone_sandbox(1, JobId::new(5, 2), None),
+    ] {
+        console.capture.clear();
+        let (mut restored, _) =
+            RunningSandbox::restore_native(&store, &snap.manifest_id, options).expect("restore");
+        std::thread::sleep(Duration::from_millis(50));
+        restored.send_sigterm().expect("SIGTERM");
+        let comp = restored
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("restored guest exits");
+        assert_eq!(
+            comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "console={:?}",
+            console.capture.text()
+        );
+        assert!(console.capture.text().contains("TERM_OK\n"));
+        assert_eq!(comp.live_frames_after_teardown, 0);
+    }
+}
+
+// ============================================================================
+// Test 6: A Snapshot That Ends the Sandbox Never Lets the Guest Run On (issue 257)
+// ============================================================================
+
+/// Guest that writes `.` every millisecond for ever.
+fn build_ticker_guest_elf() -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let tick = a.new_label();
+    a.bind_label(tick);
+    a.emit_write_stdout(b".");
+    a.emit_nanosleep_ms(1);
+    a.jmp_rel32(tick);
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_snapshot_and_end_keeps_the_guest_stopped_through_commit() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-snapshot-and-end");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+    let ticks = || console.capture.text().len();
+    let options = || CaptureOptions::durable_full(JobId::new(6, 1), HostArch::X86_64);
+
+    let mut sb =
+        RunningSandbox::launch_native(boot_from_elf(build_ticker_guest_elf())).expect("launch");
+    assert!(console.capture.wait_for(".", Duration::from_secs(5)));
+    sb.snapshot_live(&store, options()).expect("snapshot_live");
+    let after_live = ticks();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        ticks() > after_live,
+        "the guest runs on after snapshot_live"
+    );
+
+    let mut seen = None;
+    let snap = sb
+        .snapshot_and_end(&store, options(), &mut |_| {
+            let at_commit = ticks();
+            std::thread::sleep(Duration::from_millis(100));
+            seen = Some((at_commit, ticks()));
+            true
+        })
+        .expect("snapshot_and_end");
+    let comp = sb
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("the ended guest exits");
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::Signaled {
+            signo: 9,
+            core_dump: false
+        })
+    );
+    let (at_commit, after_hold) = seen.expect("end ran");
+    assert_eq!(at_commit, after_hold, "the guest ran while held");
+    assert_eq!(ticks(), after_hold, "the guest ran after the commit");
+    drop(sb);
+
+    console.capture.clear();
+    let (mut resumed, _) =
+        RunningSandbox::restore_native(&store, &snap.manifest_id, RestoreOptions::resume(1))
+            .expect("resume the ended snapshot");
+    assert!(console.capture.wait_for("..", Duration::from_secs(5)));
+    let _ = resumed.send_sigkill();
+    let comp = resumed
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("resumed guest exits");
+    assert_eq!(comp.live_frames_after_teardown, 0);
 }
 
 struct ChildGuard(std::process::Child);
