@@ -4,8 +4,8 @@
 //! (`rvisor-infra-autoscaler::des`, #687 Section 7).
 
 use rvisor_infra_autoscaler::{
-    AutoscalerCoreConfig, CapacityType, DesSimulator, SimCloudProfile, TraceEvent,
-    WorkloadScenario, compare_policies,
+    AutoscalerCoreConfig, CapacityType, DesSimulator, LatencyRange, QuotaLimit, SimCloudProfile,
+    TraceEvent, WorkerLifecycleState, WorkloadScenario, compare_policies,
 };
 use rvisor_protocol::JobTier;
 
@@ -334,4 +334,111 @@ fn compare_policies_demonstrates_cost_vs_latency_tradeoff() {
         conservative_lean,
     );
     assert_eq!(cmp, cmp_repeat);
+}
+
+#[test]
+fn evacuated_spot_job_ignores_stale_first_job_complete() {
+    let mut profile = SimCloudProfile::default_production();
+    profile.initial_on_demand_workers = 0;
+    profile.initial_spot_workers = 1;
+    profile.autoscaler_tick_interval_ms = 5_000;
+    // Keep a single deterministic 16-vCPU class with exact 7s total provisioning latency
+    // (5s provision->attest + 1s attest->join + 1s join->active).
+    profile.classes.truncate(1);
+    profile.classes[0].provision_to_attest_ms = LatencyRange::new(5_000, 5_000);
+    profile.classes[0].attest_to_join_ms = LatencyRange::new(1_000, 1_000);
+    profile.classes[0].join_to_active_ms = LatencyRange::new(1_000, 1_000);
+    // Allow at most 2 concurrent spot instances (the initial draining worker + 1 replacement),
+    // so Job 2 arriving at t=101s must wait on the replacement worker until Job 1 completes.
+    profile.initial_quotas.spot = QuotaLimit::new(32, 2);
+
+    let config = AutoscalerCoreConfig {
+        headroom_bps: 0,
+        idle_scale_down_cooldown_ms: 600_000,
+        idle_drain_timeout_ms: 60_000,
+        max_scale_down_per_tick: 1,
+        min_active_workers: 0,
+        allow_spot_to_on_demand_fallback: false,
+    };
+
+    // Timeline:
+    // - t=0s:     Job 1 (16 vCPU, 100s) starts on initial spot worker; stale JobComplete(attempt=1) at t=100s.
+    // - t=20s:    100% spot reclaim wave evacuates Job 1 to Pending with remaining_duration=80s,
+    //             then the t=20s autoscaler tick launches 1 replacement spot worker.
+    // - t=27s:    Replacement spot worker becomes Active; Job 1 re-placed (attempt=2), completes at t=107s.
+    // - t=100s:   Stale JobComplete(attempt=1) fires and MUST be ignored.
+    // - t=107s:   Real JobComplete(attempt=2) fires and completes Job 1.
+    let base_trace = vec![
+        TraceEvent::job_arrival(0, JobTier::Spot, 16_000, 16_384, 100_000, false),
+        TraceEvent::spot_reclaim_wave(20_000, 10_000, 120_000, None),
+    ];
+
+    // Phase A: stop at t=105s (after stale t=100s event, before real t=107s completion).
+    // Job 1 must STILL be running on the replacement active worker.
+    let mut sim_mid = DesSimulator::new(profile.clone(), config.clone(), 42);
+    let card_mid = sim_mid.run(&base_trace, 105_000);
+    assert_eq!(card_mid.spot_reclaims, 1);
+    assert_eq!(card_mid.admitted_jobs, 1);
+    assert!(
+        sim_mid
+            .tracked_workers()
+            .values()
+            .any(|w| w.lifecycle == WorkerLifecycleState::Active
+                && w.active_jobs == 1
+                && w.used_cpu_millis == 16_000),
+        "evacuated spot job was completed prematurely by stale first JobComplete event"
+    );
+
+    // Phase B: enqueue Job 2 at t=101s (full 16 vCPU) and run past both completions to t=150s.
+    // Because Job 1 finishes its remaining 80s at t=107s (27s + 80s), Job 2 must wait exactly 6s
+    // (107s - 101s), proving neither premature completion at t=100s nor full 100s duration reset.
+    let mut full_trace = base_trace;
+    full_trace.push(TraceEvent::job_arrival(
+        101_000,
+        JobTier::Spot,
+        16_000,
+        16_384,
+        20_000,
+        false,
+    ));
+    let mut sim_full = DesSimulator::new(profile, config, 42);
+    let card_full = sim_full.run(&full_trace, 150_000);
+    assert_eq!(card_full.admitted_jobs, 2);
+    assert_eq!(card_full.rejected_or_timed_out_jobs, 0);
+    assert_eq!(
+        card_full.queued_jobs_p99_wait_ms, 6_000,
+        "expected Job 2 to wait 6000ms until Job 1's remaining 80s completes at t=107s, got {}ms",
+        card_full.queued_jobs_p99_wait_ms
+    );
+    assert!(
+        sim_full
+            .tracked_workers()
+            .values()
+            .all(|w| w.active_jobs == 0),
+        "all jobs should have completed cleanly by t=150s"
+    );
+}
+
+#[test]
+fn empty_availability_zones_does_not_panic() {
+    let mut profile = SimCloudProfile::default_production();
+    profile.availability_zones.clear();
+    profile.initial_on_demand_workers = 2;
+    profile.initial_spot_workers = 2;
+    profile.autoscaler_tick_interval_ms = 5_000;
+    profile.default_job_timeout_ms = 30_000;
+
+    let trace = vec![
+        TraceEvent::job_arrival(1_000, JobTier::OnDemand, 2_000, 4_096, 60_000, true),
+        TraceEvent::job_arrival(2_000, JobTier::Spot, 2_000, 4_096, 60_000, false),
+    ];
+
+    let mut sim = DesSimulator::new(profile, AutoscalerCoreConfig::default(), 7);
+    let card = sim.run(&trace, 60_000);
+
+    assert_eq!(card.peak_workers, 0);
+    assert_eq!(card.scale_up_actions, 0);
+    assert_eq!(card.admitted_jobs, 0);
+    assert_eq!(card.rejected_or_timed_out_jobs, 2);
+    assert!(sim.tracked_workers().is_empty());
 }

@@ -891,6 +891,9 @@ impl DesCloudDriver {
         capacity_type: CapacityType,
         now_ms: u64,
     ) -> Option<CloudInstance> {
+        if self.availability_zones.is_empty() {
+            return None;
+        }
         let entry = self.catalog_entry(machine_type)?.clone();
         let mut guard = self.lock_state();
         let seq = guard.next_seq;
@@ -967,6 +970,11 @@ impl CloudDriver for DesCloudDriver {
         if req.candidate_machine_types.is_empty() {
             return Err(CloudError::InvalidRequest(
                 "candidate_machine_types must not be empty".to_owned(),
+            ));
+        }
+        if self.availability_zones.is_empty() {
+            return Err(CloudError::InvalidRequest(
+                "no availability zones configured".to_owned(),
             ));
         }
 
@@ -1198,6 +1206,7 @@ enum DesEventKind {
     },
     JobComplete {
         job_id: u64,
+        attempt: u32,
     },
     JobQueueTimeout {
         job_id: u64,
@@ -1224,6 +1233,8 @@ struct SimJob {
     remaining_duration_ms: u64,
     arrived_at_ms: u64,
     started_at_ms: Option<u64>,
+    last_started_at_ms: Option<u64>,
+    placement_attempt: u32,
     sensitive: bool,
     lifecycle: JobLifecycleState,
     assigned_worker: Option<String>,
@@ -1412,8 +1423,8 @@ impl DesSimulator {
                 } => {
                     self.handle_worker_state_advance(event.at_ms, &instance_id, next_state);
                 }
-                DesEventKind::JobComplete { job_id } => {
-                    self.handle_job_complete(event.at_ms, job_id);
+                DesEventKind::JobComplete { job_id, attempt } => {
+                    self.handle_job_complete(event.at_ms, job_id, attempt);
                 }
                 DesEventKind::JobQueueTimeout { job_id } => {
                     self.handle_job_timeout(event.at_ms, job_id);
@@ -1655,6 +1666,8 @@ impl DesSimulator {
             remaining_duration_ms: duration_ms.max(1),
             arrived_at_ms: now_ms,
             started_at_ms: None,
+            last_started_at_ms: None,
+            placement_attempt: 0,
             sensitive,
             lifecycle: JobLifecycleState::Pending,
             assigned_worker: None,
@@ -1767,6 +1780,9 @@ impl DesSimulator {
         };
         job_mut.lifecycle = running;
         job_mut.assigned_worker = Some(worker_id.clone());
+        job_mut.placement_attempt = job_mut.placement_attempt.saturating_add(1);
+        job_mut.last_started_at_ms = Some(now_ms);
+        let attempt = job_mut.placement_attempt;
         let first_admission = job_mut.started_at_ms.is_none();
         if first_admission {
             let wait_ms = now_ms.saturating_sub(job_mut.arrived_at_ms);
@@ -1804,7 +1820,7 @@ impl DesSimulator {
 
         self.push_event(
             now_ms.saturating_add(duration),
-            DesEventKind::JobComplete { job_id },
+            DesEventKind::JobComplete { job_id, attempt },
         );
         true
     }
@@ -1829,11 +1845,11 @@ impl DesSimulator {
         self.pending_queue = remaining;
     }
 
-    fn handle_job_complete(&mut self, now_ms: u64, job_id: u64) {
+    fn handle_job_complete(&mut self, now_ms: u64, job_id: u64, attempt: u32) {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             return;
         };
-        if job.lifecycle != JobLifecycleState::Running {
+        if job.lifecycle != JobLifecycleState::Running || job.placement_attempt != attempt {
             return;
         }
         let Ok(exited) = job.lifecycle.try_transition(JobLifecycleState::Exited) else {
@@ -2029,6 +2045,11 @@ impl DesSimulator {
                         && let Ok(s2) = s1.try_transition(JobLifecycleState::Stopped)
                         && let Ok(s3) = s2.try_transition(JobLifecycleState::Pending)
                     {
+                        if let Some(started) = job.last_started_at_ms.take() {
+                            let elapsed = now_ms.saturating_sub(started);
+                            job.remaining_duration_ms =
+                                job.remaining_duration_ms.saturating_sub(elapsed).max(1);
+                        }
                         job.lifecycle = s3;
                         job.assigned_worker = None;
                         self.pending_queue.push_front(job_id);
