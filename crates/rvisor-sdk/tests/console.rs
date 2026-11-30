@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_sdk::console::{
     FRAME_EXIT, FRAME_OUTPUT, FRAME_RESIZE, FRAME_START, FRAME_STDIN, FRAME_STDIN_EOF,
@@ -86,6 +86,7 @@ fn attach_sends_the_upgrade_and_reads_frames_that_share_a_segment_with_the_101()
         AttachOptions {
             offset: 7,
             kill_on_close: true,
+            heartbeat_timeout: None,
         },
     )
     .expect("attach");
@@ -342,4 +343,65 @@ fn exit_status_follows_the_exit_record() {
         .status(),
         1
     );
+}
+
+#[test]
+fn a_heartbeat_is_no_bytes_and_arms_the_liveness_timeout() {
+    let (client, server) = serve_once(|_, mut stream| {
+        let mut hello = SWITCH.to_vec();
+        hello.extend(frame(FRAME_START, &0u64.to_le_bytes()));
+        hello.extend(frame(FRAME_OUTPUT, b"$ "));
+        hello.extend(frame(FRAME_OUTPUT, b""));
+        hello.extend(frame(FRAME_OUTPUT, b"after"));
+        hello.extend(frame(FRAME_OUTPUT, b""));
+        stream.write_all(&hello).unwrap();
+        // Then silence, with the connection held open.
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+    let mut session = attach(
+        &client,
+        AttachOptions {
+            heartbeat_timeout: Some(Duration::from_millis(300)),
+            ..AttachOptions::default()
+        },
+    )
+    .expect("attach");
+    assert_eq!(session.recv().unwrap(), ConsoleEvent::Start { offset: 0 });
+    assert_eq!(session.recv().unwrap(), ConsoleEvent::Output(b"$ "));
+    assert!(!session.heartbeat_armed());
+    assert_eq!(session.recv().unwrap(), ConsoleEvent::Output(b"after"));
+    assert!(session.heartbeat_armed());
+    let started = Instant::now();
+    let Err(Error::Transport(e)) = session.recv() else {
+        panic!("a silent server after heartbeats must be declared dead");
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    session.writer().shutdown();
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_that_sends_no_heartbeats_is_never_declared_dead_for_being_quiet() {
+    let (client, server) = serve_once(|_, mut stream| {
+        let mut hello = SWITCH.to_vec();
+        hello.extend(frame(FRAME_START, &0u64.to_le_bytes()));
+        stream.write_all(&hello).unwrap();
+        thread::sleep(Duration::from_millis(800));
+        stream
+            .write_all(&exit_frame(ExitReason::Exited, 0))
+            .unwrap();
+    });
+    let mut session = attach(
+        &client,
+        AttachOptions {
+            heartbeat_timeout: Some(Duration::from_millis(200)),
+            ..AttachOptions::default()
+        },
+    )
+    .expect("attach");
+    assert_eq!(session.recv().unwrap(), ConsoleEvent::Start { offset: 0 });
+    assert!(matches!(session.recv().unwrap(), ConsoleEvent::Exit(_)));
+    server.join().unwrap();
 }
