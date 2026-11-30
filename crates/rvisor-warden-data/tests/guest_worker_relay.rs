@@ -1693,3 +1693,496 @@ fn bench_shm_vs_unix_same_run() {
         "MiB/s",
     );
 }
+
+// ===========================================================================
+// P2.7: WorkerRelayDataFile Recovery Across Daemon Restart & Side-by-Side Upgrade
+// ===========================================================================
+
+#[test]
+fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
+    let dir = TempDir::new("p27-relay-restart");
+    let sock_path = dir.0.join("worker-data.sock");
+
+    let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let h1 = v1.start_unix(&sock_path).unwrap();
+
+    let sbx = RelaySandbox::new(&sock_path, 701, Some("ns-restart"));
+    let fd = sbx.open();
+    assert_eq!(sbx.file.open_count(), 1);
+
+    // 1. Hello + create Ring and Queue on v1.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::Hello as u16,
+        0,
+        1,
+        &encode_hello_payload(1, 1, "guest-p27"),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+    let ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "ns-restart", "r-main");
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        2,
+        &encode_create_payload(&ring_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let ring_id = decode_create_resp(&body).object_id;
+
+    let queue_req = CreateOrOpenReq::named(ObjectKind::Queue, "ns-restart", "q-main");
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        3,
+        &encode_create_payload(&queue_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let queue_id = decode_create_resp(&body).object_id;
+
+    // Exercise Ring + Queue on v1.
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingAppend as u16,
+        0,
+        4,
+        &encode_ring_append_payload(ring_id, &[b"v1-msg-0", b"v1-msg-1"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ring_append_resp(&body).tail_seq, 2);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingFetch as u16,
+        0,
+        5,
+        &encode_ring_fetch_payload(ring_id, "reader-1", u64::MAX, 10, 0, 0),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ring_fetch_resp(&body).items.len(), 2);
+
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        6,
+        &encode_queue_put_payload(queue_id, &[b"v1-q0"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+    // 2. Shut down v1 completely (socket removed, all RingPairs closed).
+    assert!(h1.shutdown_with_timeout(Duration::from_secs(2)));
+    assert_eq!(h1.stats().active_sessions, 0);
+
+    // 3. Guest sends a RingAppend while daemon is DOWN on the exact same open FD:
+    //    must NOT wedge, must tear down the dead RingPair (open_count == 0), and must return a
+    //    clean RVDT error frame while keeping the FD writable for future reconnect.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::RingAppend as u16,
+        0,
+        7,
+        &encode_ring_append_payload(ring_id, &[b"during-outage"]),
+    );
+    let status = hdr.validate(true).unwrap().status;
+    assert!(
+        status == StatusCode::InternalError || status == StatusCode::Timeout,
+        "expected clean error frame during outage, got {status:?}"
+    );
+    assert_eq!(
+        sbx.file.open_count(),
+        0,
+        "dead RingPair must be dropped immediately without leaking"
+    );
+    let ev = sbx.vfs.poll_readiness(&sbx.thread, &sbx.fds, fd).unwrap();
+    assert!(
+        ev.contains(PollEvents::OUT) && !ev.contains(PollEvents::ERR),
+        "disconnected FD awaiting reconnect must remain writable and unwedged, got {ev:?}"
+    );
+
+    // 4. Start a fresh v2 daemon on the same socket path. Pre-create an unrelated object on v2 so
+    //    v2 assigns DIFFERENT internal daemon object IDs when r-main and q-main are re-registered!
+    let v2 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let h2 = v2.start_unix(&sock_path).unwrap();
+    {
+        let mut pre = rvisor_warden_data::WardenDataClient::connect_unix(&sock_path, 9999).unwrap();
+        let _ = pre
+            .ring_create_or_open("0::pre-existing-offset-1", 8)
+            .unwrap();
+        let _ = pre
+            .ring_create_or_open("0::pre-existing-offset-2", 8)
+            .unwrap();
+        pre.close();
+    }
+
+    // 5. Guest does NOT reopen /run/rvisor/data and does NOT re-call CreateOrOpenObject!
+    //    The very next Ring and Queue operations on the exact same open FD transparently reconnect,
+    //    re-register tracked objects under their preserved guest-visible IDs, and succeed.
+    let (hdr, body) = sbx.call_raw(fd, Opcode::Ping as u16, 0, 8, &encode_ping_payload(0xABCD));
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ping_resp(&body).0, 0xABCD);
+    assert_eq!(sbx.file.open_count(), 1);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingAppend as u16,
+        0,
+        9,
+        &encode_ring_append_payload(ring_id, &[b"v2-after-restart"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ring_append_resp(&body).tail_seq, 1);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingFetch as u16,
+        0,
+        10,
+        &encode_ring_fetch_payload(ring_id, "reader-1", u64::MAX, 10, 0, 0),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let fetched = decode_ring_fetch_resp(&body);
+    assert_eq!(fetched.items.len(), 1);
+    assert_eq!(fetched.items[0].payload, b"v2-after-restart");
+
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        11,
+        &encode_queue_put_payload(queue_id, &[b"v2-q0", b"v2-q1"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueGet as u16,
+        0,
+        12,
+        &encode_queue_get_payload(queue_id, "cons-1", 10, 0, 30_000, false),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let deliveries = decode_queue_get_resp(&body);
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].payload, b"v2-q0");
+    assert_eq!(deliveries[1].payload, b"v2-q1");
+
+    let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueAck as u16,
+        0,
+        13,
+        &encode_queue_ids_payload(queue_id, &ids),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_u32_resp(&body), 2);
+
+    sbx.close(fd);
+    assert_eq!(sbx.file.open_count(), 0);
+    assert!(h2.shutdown_with_timeout(Duration::from_secs(2)));
+}
+
+#[test]
+fn worker_relay_data_file_side_by_side_upgrade_continuity() {
+    let dir = TempDir::new("p27-relay-upgrade");
+    let sock_path = dir.0.join("worker-data.sock");
+
+    let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let h1 = v1.start_unix(&sock_path).unwrap();
+
+    let sbx = RelaySandbox::new(&sock_path, 808, Some("ns-upgrade"));
+    let fd = sbx.open();
+
+    // Open Ring + Queue on v1.
+    let ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "ns-upgrade", "stream");
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        1,
+        &encode_create_payload(&ring_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let ring_id = decode_create_resp(&body).object_id;
+
+    let queue_req = CreateOrOpenReq::named(ObjectKind::Queue, "ns-upgrade", "tasks");
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        2,
+        &encode_create_payload(&queue_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let queue_id = decode_create_resp(&body).object_id;
+
+    // Write 3 Ring items, read 1 as "reader-a" (advancing cursor to seq=1), and enqueue 2 Queue items.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::RingAppend as u16,
+        0,
+        3,
+        &encode_ring_append_payload(ring_id, &[b"r0", b"r1", b"r2"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingFetch as u16,
+        0,
+        4,
+        &encode_ring_fetch_payload(ring_id, "reader-a", u64::MAX, 1, 0, 0),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let pre_fetch = decode_ring_fetch_resp(&body);
+    assert_eq!(pre_fetch.items.len(), 1);
+    assert_eq!(pre_fetch.items[0].payload, b"r0");
+    assert_eq!(pre_fetch.next_seq, 1);
+
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        5,
+        &encode_queue_put_payload(queue_id, &[b"q0", b"q1"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+    // Side-by-side upgrade: export snapshot -> hand over listener -> start v2 -> import state ->
+    // shut down v1 cleanly.
+    let snap = h1.export_state();
+    let (listener, path) = h1.handover().unwrap();
+    let h2 =
+        WorkerDataDaemon::bind_with_listener(listener, path, WorkerDataConfig::default()).unwrap();
+    h2.import_state(snap).unwrap();
+    assert!(h1.shutdown_with_timeout(Duration::from_secs(2)));
+    assert_eq!(h1.stats().active_sessions, 0);
+
+    // Guest continues on the EXACT SAME open FD without reopening or re-creating objects!
+    // Because v1 closed its RingPair cleanly, WorkerRelayDataFile detects `is_closed()` before
+    // sending, drops the stale RingPair, connects to v2, re-registers objects, and serves the
+    // preserved items on the very first call with zero data loss.
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingFetch as u16,
+        0,
+        6,
+        &encode_ring_fetch_payload(ring_id, "reader-a", u64::MAX, 10, 0, 0),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let post_fetch = decode_ring_fetch_resp(&body);
+    assert_eq!(post_fetch.items.len(), 2);
+    assert_eq!(post_fetch.items[0].seq, 1);
+    assert_eq!(post_fetch.items[0].payload, b"r1");
+    assert_eq!(post_fetch.items[1].seq, 2);
+    assert_eq!(post_fetch.items[1].payload, b"r2");
+    assert_eq!(post_fetch.next_seq, 3);
+
+    // Append new item on v2 and read it back.
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingAppend as u16,
+        0,
+        7,
+        &encode_ring_append_payload(ring_id, &[b"r3"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ring_append_resp(&body).first_seq, 3);
+
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::RingFetch as u16,
+        0,
+        8,
+        &encode_ring_fetch_payload(ring_id, "reader-a", u64::MAX, 10, 0, 0),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let post_fetch2 = decode_ring_fetch_resp(&body);
+    assert_eq!(post_fetch2.items.len(), 1);
+    assert_eq!(post_fetch2.items[0].payload, b"r3");
+
+    // Queue items written on v1 are delivered on v2 with zero loss.
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueGet as u16,
+        0,
+        9,
+        &encode_queue_get_payload(queue_id, "worker-1", 10, 0, 30_000, false),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let deliveries = decode_queue_get_resp(&body);
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].payload, b"q0");
+    assert_eq!(deliveries[1].payload, b"q1");
+
+    let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueAck as u16,
+        0,
+        10,
+        &encode_queue_ids_payload(queue_id, &ids),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_u32_resp(&body), 2);
+
+    // New queue item on v2 works cleanly.
+    let (hdr, _) = sbx.call_raw(
+        fd,
+        Opcode::QueuePut as u16,
+        0,
+        11,
+        &encode_queue_put_payload(queue_id, &[b"q2"]),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let (hdr, body) = sbx.call_raw(
+        fd,
+        Opcode::QueueGet as u16,
+        0,
+        12,
+        &encode_queue_get_payload(queue_id, "worker-1", 10, 0, 30_000, true),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let d2 = decode_queue_get_resp(&body);
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].payload, b"q2");
+
+    sbx.close(fd);
+    assert!(h2.shutdown_with_timeout(Duration::from_secs(2)));
+}
+
+#[test]
+fn worker_relay_data_file_rapid_restarts_and_detach_for_clone() {
+    let dir = TempDir::new("p27-rapid-restart");
+    let sock_path = dir.0.join("worker-data.sock");
+
+    let mut current_handle = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .start_unix(&sock_path)
+        .unwrap();
+
+    let sbx = RelaySandbox::new(&sock_path, 909, Some("ns-rapid"));
+    let fd1 = sbx.open();
+    let fd2 = sbx.open();
+    assert_eq!(sbx.file.open_count(), 2);
+
+    // Open Ring + Queue on fd1 (shared sandbox-wide so fd2 can use them too).
+    let ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "ns-rapid", "r-rapid");
+    let (hdr, body) = sbx.call_raw(
+        fd1,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        1,
+        &encode_create_payload(&ring_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let ring_id = decode_create_resp(&body).object_id;
+
+    let queue_req = CreateOrOpenReq::named(ObjectKind::Queue, "ns-rapid", "q-rapid");
+    let (hdr, body) = sbx.call_raw(
+        fd1,
+        Opcode::CreateOrOpenObject as u16,
+        0,
+        2,
+        &encode_create_payload(&queue_req),
+    );
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    let queue_id = decode_create_resp(&body).object_id;
+
+    // Perform 5 rapid daemon restarts, exercising both open FDs across every restart.
+    let mut stream_id = 10u64;
+    for round in 0..5u64 {
+        assert!(current_handle.shutdown_with_timeout(Duration::from_secs(2)));
+        assert_eq!(current_handle.stats().active_sessions, 0);
+
+        current_handle = WorkerDataDaemon::new(WorkerDataConfig::default())
+            .unwrap()
+            .start_unix(&sock_path)
+            .unwrap();
+
+        let msg = format!("round-{round}");
+        stream_id += 1;
+        let (hdr, _) = sbx.call_raw(
+            fd1,
+            Opcode::RingAppend as u16,
+            0,
+            stream_id,
+            &encode_ring_append_payload(ring_id, &[msg.as_bytes()]),
+        );
+        assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+        // fd2 transparently reconnects + lazily resolves ring_id & reads what fd1 appended!
+        stream_id += 1;
+        let (hdr, body) = sbx.call_raw(
+            fd2,
+            Opcode::RingFetch as u16,
+            0,
+            stream_id,
+            &encode_ring_fetch_payload(ring_id, "r-fd2", u64::MAX, 10, 0, 0),
+        );
+        assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+        let fetched = decode_ring_fetch_resp(&body);
+        assert_eq!(fetched.items.len(), 1);
+        assert_eq!(fetched.items[0].payload, msg.as_bytes());
+
+        stream_id += 1;
+        let (hdr, _) = sbx.call_raw(
+            fd2,
+            Opcode::QueuePut as u16,
+            0,
+            stream_id,
+            &encode_queue_put_payload(queue_id, &[msg.as_bytes()]),
+        );
+        assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+
+        stream_id += 1;
+        let (hdr, body) = sbx.call_raw(
+            fd1,
+            Opcode::QueueGet as u16,
+            0,
+            stream_id,
+            &encode_queue_get_payload(queue_id, "c-fd1", 10, 0, 30_000, true),
+        );
+        assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+        let deliveries = decode_queue_get_resp(&body);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].payload, msg.as_bytes());
+
+        assert_eq!(sbx.file.open_count(), 2);
+    }
+
+    // Clone hygiene: `detach_all_connections()` drops all inherited RingPairs permanently.
+    let detached = sbx.file.detach_all_connections();
+    assert_eq!(detached, 2);
+    assert_eq!(sbx.file.open_count(), 0);
+
+    for fd in [fd1, fd2] {
+        let ev = sbx.vfs.poll_readiness(&sbx.thread, &sbx.fds, fd).unwrap();
+        assert!(ev.contains(PollEvents::ERR | PollEvents::HUP | PollEvents::RDHUP));
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            sbx.vfs.read(&sbx.thread, &sbx.fds, fd, &mut buf),
+            Err(ECONNRESET)
+        );
+        assert_eq!(sbx.vfs.read(&sbx.thread, &sbx.fds, fd, &mut buf), Ok(0));
+        let ping_frame = encode_raw_frame(Opcode::Ping as u16, 0, 999, &encode_ping_payload(1));
+        assert_eq!(
+            sbx.vfs.write(&sbx.thread, &sbx.fds, fd, &ping_frame),
+            Err(Errno::EPIPE)
+        );
+        sbx.close(fd);
+    }
+
+    // Opening a brand-new FD after detach works cleanly against the still-running daemon.
+    let fd3 = sbx.open();
+    assert_eq!(sbx.file.open_count(), 1);
+    let (hdr, body) = sbx.call_raw(fd3, Opcode::Ping as u16, 0, 1000, &encode_ping_payload(77));
+    assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
+    assert_eq!(decode_ping_resp(&body).0, 77);
+    sbx.close(fd3);
+
+    assert!(current_handle.shutdown_with_timeout(Duration::from_secs(2)));
+}
