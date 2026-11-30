@@ -761,7 +761,7 @@ mod x86_64_bench {
         // PDPT[0] -> PD at 0x3000 (0..1 GiB)
         write_pte(0x2000, 0, 0x3000 | PTE_PRESENT | PTE_WRITABLE);
         // PD[0] -> 2 MiB identity page at GPA 0
-        write_pte(0x3000, 0, 0x0000 | PTE_PRESENT | PTE_WRITABLE | PDE_PS);
+        write_pte(0x3000, 0, PTE_PRESENT | PTE_WRITABLE | PDE_PS);
 
         // Map `data_len` starting at GPA 4 GiB (PDPT indices 4..8).
         let num_2m = data_len / (HUGE_PAGE_SIZE as usize);
@@ -821,11 +821,7 @@ mod x86_64_bench {
 
     fn bench_cell(mech: Mechanism, data_len: usize, pre_touch_all: bool, dirty_count: usize) {
         let num_pages = data_len / PAGE_SIZE;
-        let stride_pages = if dirty_count == 0 {
-            1
-        } else {
-            (num_pages / dirty_count).max(1)
-        };
+        let stride_pages = num_pages.checked_div(dirty_count).unwrap_or(1).max(1);
         let stride_bytes = (stride_pages as u64) * PAGE_SIZE_U64;
 
         let expected: Vec<u64> = (0..dirty_count)
@@ -965,6 +961,214 @@ mod x86_64_bench {
             for &dirty_count in dirty_counts {
                 for &mech in &mechs {
                     bench_cell(mech, size, pre_touch, dirty_count);
+                }
+                println!("{}", "-".repeat(92));
+            }
+        }
+
+        bench_kvm_platform_before_after(configs, dirty_counts);
+    }
+
+    /// Before/after `KvmPlatform::take_dirty()` comparison:
+    /// `KvmDirtyMode::LegacyBitmap` (before) vs `KvmDirtyMode::DirtyRing` (after, default).
+    fn bench_kvm_platform_before_after(configs: &[(usize, bool)], dirty_counts: &[usize]) {
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::X86_64;
+        use rvisor_kernel_core::{
+            Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, VcpuConfig, VcpuId,
+        };
+        use rvisor_kernel_platform::{KvmDirtyMode, KvmPlatform, LinuxHost};
+
+        // Ring-3 guest loop: writes `rsi` pages at `rdi` with stride `rdx` (byte `cl`),
+        // then exits via `syscall` (SYS_getpid = 39).
+        const CODE: [u8; 23] = [
+            0x48, 0x85, 0xf6, // test rsi, rsi
+            0x74, 0x0a, // jz +10
+            0x88, 0x0f, // mov [rdi], cl
+            0x48, 0x01, 0xd7, // add rdi, rdx
+            0x48, 0xff, 0xce, // dec rsi
+            0x75, 0xf6, // jnz -10
+            0xb8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39
+            0x0f, 0x05, // syscall
+            0x90, // nop
+        ];
+
+        let probe_host = LinuxHost::new();
+        let Ok(probe) = KvmPlatform::with_registry(probe_host.registry()) else {
+            return;
+        };
+        let default_mode = probe.dirty_mode();
+        drop(probe);
+
+        println!();
+        println!("=== KvmPlatform::take_dirty() Before/After (default={default_mode:?}) ===");
+        println!(
+            "{:<24} | {:<11} | {:>5} | {:>9} | {:>9} | {:>9} | {:>9}",
+            "KvmPlatform mode", "slot", "dirty", "enable_us", "take_p50", "take_p95", "write_p50"
+        );
+        println!("{}", "-".repeat(92));
+
+        let mut modes = vec![KvmDirtyMode::LegacyBitmap];
+        if default_mode == KvmDirtyMode::DirtyRing {
+            modes.push(KvmDirtyMode::DirtyRing);
+        }
+
+        let code_va = 0x0040_0000u64;
+        let data_va = 0x1_0000_0000u64; // 4 GiB, 2 MiB-aligned
+
+        for &(data_len, pre_touch_all) in configs {
+            let num_pages = data_len / PAGE_SIZE;
+            for &dirty_count in dirty_counts {
+                let stride_pages = num_pages.checked_div(dirty_count).unwrap_or(1).max(1);
+                let stride_bytes = (stride_pages as u64) * PAGE_SIZE_U64;
+                let expected: Vec<u64> = (0..dirty_count)
+                    .map(|i| (i * stride_pages) as u64)
+                    .collect();
+
+                for &mode in &modes {
+                    let host = LinuxHost::new();
+                    let kvm = KvmPlatform::with_registry_and_dirty_mode(host.registry(), mode)
+                        .expect("KvmPlatform");
+                    let code_reg = host.alloc_backing(PAGE_SIZE).expect("alloc code");
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            CODE.as_ptr(),
+                            code_reg.base as *mut u8,
+                            CODE.len(),
+                        );
+                    }
+                    let data_reg = host.alloc_backing(data_len).expect("alloc data");
+
+                    let space = kvm.new_address_space().expect("space");
+                    let vcpu = kvm
+                        .new_vcpu(&VcpuConfig {
+                            id: VcpuId(0),
+                            ..Default::default()
+                        })
+                        .expect("vcpu");
+                    kvm.map(
+                        space,
+                        GuestRange::new(code_va, PAGE_SIZE_U64),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE_U64,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+                    kvm.map(
+                        space,
+                        GuestRange::new(data_va, data_len as u64),
+                        MapSource::Extents(ExtentRun {
+                            region: data_reg.id,
+                            offset: 0,
+                            len: data_len as u64,
+                        }),
+                        Prot::READ.union(Prot::WRITE),
+                    )
+                    .expect("map data");
+
+                    // Warm up code page + target data pages before enabling dirty tracking.
+                    let mut warm = X86_64::init_user_regs(code_va, 0x0041_0000);
+                    if pre_touch_all {
+                        warm.rdi = data_va;
+                        warm.rsi = num_pages as u64;
+                        warm.rdx = PAGE_SIZE_U64;
+                        warm.rcx = 0xaa;
+                    } else if dirty_count > 0 {
+                        warm.rdi = data_va;
+                        warm.rsi = dirty_count as u64;
+                        warm.rdx = stride_bytes;
+                        warm.rcx = 0xaa;
+                    } else {
+                        warm.rsi = 0;
+                    }
+                    assert_eq!(kvm.run(vcpu, space, &mut warm).unwrap(), Exit::Syscall);
+
+                    let t_en = Instant::now();
+                    kvm.set_dirty_tracking(true).expect("enable dirty");
+                    let enable_us = t_en.elapsed().as_secs_f64() * 1e6;
+
+                    let init = kvm.take_dirty().expect("initial take_dirty");
+                    assert!(
+                        init.ranges.is_empty(),
+                        "{mode:?}: expected empty initial take_dirty, got {:?}",
+                        init.ranges
+                    );
+
+                    let warmup = 2usize;
+                    let iters = if dirty_count >= 4096 { 10 } else { 20 };
+                    let mut take_samples = Vec::with_capacity(iters);
+                    let mut guest_samples = Vec::with_capacity(iters);
+
+                    for iter in 0..(warmup + iters) {
+                        let guest_us = if dirty_count > 0 {
+                            let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+                            regs.rdi = data_va;
+                            regs.rsi = dirty_count as u64;
+                            regs.rdx = stride_bytes;
+                            regs.rcx = ((iter + 1) & 0xff) as u64;
+                            let t0 = Instant::now();
+                            assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+                            t0.elapsed().as_secs_f64() * 1e6
+                        } else {
+                            0.0
+                        };
+
+                        let t1 = Instant::now();
+                        let dirty = kvm.take_dirty().expect("take_dirty");
+                        let take_us = t1.elapsed().as_secs_f64() * 1e6;
+
+                        let mut got = Vec::with_capacity(dirty_count);
+                        for r in &dirty.ranges {
+                            assert_eq!(r.region, data_reg.id, "{mode:?}: unexpected dirty region");
+                            for p in r.page_offset..(r.page_offset + r.page_count) {
+                                got.push(p);
+                            }
+                        }
+                        assert_eq!(
+                            got,
+                            expected,
+                            "{mode:?} KvmPlatform mismatch (size={} MiB, dirty={dirty_count})",
+                            data_len / (1024 * 1024)
+                        );
+
+                        if iter >= warmup {
+                            guest_samples.push(guest_us);
+                            take_samples.push(take_us);
+                        }
+                    }
+
+                    take_samples.sort_by(|a, b| a.total_cmp(b));
+                    guest_samples.sort_by(|a, b| a.total_cmp(b));
+
+                    let mode_label = match mode {
+                        KvmDirtyMode::LegacyBitmap => "KvmPlatform(legacy)",
+                        KvmDirtyMode::DirtyRing => "KvmPlatform(dirty_ring)",
+                        KvmDirtyMode::Auto => "KvmPlatform(auto)",
+                    };
+                    let slot_label = if pre_touch_all {
+                        format!("{}MiB(pre)", data_len / (1024 * 1024))
+                    } else {
+                        format!("{}MiB", data_len / (1024 * 1024))
+                    };
+                    println!(
+                        "{:<24} | {:<11} | {:>5} | {:>9.1} | {:>9.1} | {:>9.1} | {:>9.1}",
+                        mode_label,
+                        slot_label,
+                        dirty_count,
+                        enable_us,
+                        percentile(&take_samples, 0.50),
+                        percentile(&take_samples, 0.95),
+                        percentile(&guest_samples, 0.50),
+                    );
+
+                    kvm.set_dirty_tracking(false).expect("disable dirty");
+                    kvm.destroy_vcpu(vcpu).expect("destroy vcpu");
+                    kvm.destroy_address_space(space).expect("destroy space");
+                    host.release_region(data_reg.id).expect("release data");
+                    host.release_region(code_reg.id).expect("release code");
                 }
                 println!("{}", "-".repeat(92));
             }

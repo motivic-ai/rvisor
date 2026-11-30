@@ -24,7 +24,9 @@ use rvisor_kernel_core::{
     Access, CacheMode, DeviceRange, DirtyRange, Exit, ExtentRun, GuestRange, Host, MapSource,
     Platform, PlatformError, Prot, RegionId, SignalInfo, VcpuConfig, VcpuId,
 };
-use rvisor_kernel_platform::{BackingRegistry, KvmPageTableStats, KvmPlatform, LinuxHost};
+use rvisor_kernel_platform::{
+    BackingRegistry, KvmDirtyMode, KvmPageTableStats, KvmPlatform, LinuxHost,
+};
 
 const PAGE: usize = PAGE_SIZE as usize;
 const HUGE_2M: usize = 2 * 1024 * 1024;
@@ -4033,6 +4035,488 @@ fn kvm_x86_64_no_sync_regs_ioctl_fallback_full_lifecycle() {
     kvm.destroy_address_space(space_a).expect("destroy space_a");
     kvm.destroy_address_space(space_b).expect("destroy space_b");
     host.release_region(huge_reg.id).expect("release huge");
+    host.release_region(data_reg.id).expect("release data");
+    host.release_region(code_reg.id).expect("release code");
+}
+
+/// Helper: build a small Ring-3 guest loop that writes `rsi` pages starting at
+/// `rdi` with byte stride `rdx` (storing `cl`), then executes `syscall`.
+///
+/// ```asm
+///   test rsi, rsi       ; 48 85 f6
+///   jz done (+10)       ; 74 0a
+/// loop:
+///   mov [rdi], cl       ; 88 0f
+///   add rdi, rdx        ; 48 01 d7
+///   dec rsi             ; 48 ff ce
+///   jnz loop (-10)      ; 75 f6
+/// done:
+///   mov eax, 39         ; b8 27 00 00 00  (SYS_getpid)
+///   syscall             ; 0f 05
+/// ```
+const DIRTY_LOOP_CODE: [u8; 23] = [
+    0x48, 0x85, 0xf6, // test rsi, rsi
+    0x74, 0x0a, // jz +10
+    0x88, 0x0f, // mov [rdi], cl
+    0x48, 0x01, 0xd7, // add rdi, rdx
+    0x48, 0xff, 0xce, // dec rsi
+    0x75, 0xf6, // jnz -10
+    0xb8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39
+    0x0f, 0x05, // syscall
+    0x90, // nop
+];
+
+fn expand_dirty_ranges(ranges: &[DirtyRange], target_region: RegionId) -> Vec<u64> {
+    let mut pages = Vec::new();
+    for r in ranges {
+        if r.region == target_region {
+            for p in r.page_offset..(r.page_offset + r.page_count) {
+                pages.push(p);
+            }
+        }
+    }
+    pages.sort_unstable();
+    pages
+}
+
+/// 1. Fast path (`DirtyRing`) vs forced legacy fallback (`LegacyBitmap`) parity
+///    on clean pass (0 dirty), single-page write, multi-page sparse writes, and
+///    2 MiB huge-page write.
+#[test]
+fn kvm_x86_64_dirty_mode_parity_clean_sparse_and_2m_huge() {
+    let Some(probe) = try_kvm() else {
+        return;
+    };
+    let modes = if probe.dirty_mode() == KvmDirtyMode::DirtyRing {
+        vec![KvmDirtyMode::DirtyRing, KvmDirtyMode::LegacyBitmap]
+    } else {
+        vec![KvmDirtyMode::LegacyBitmap]
+    };
+    drop(probe);
+
+    for mode in modes {
+        let host = LinuxHost::new();
+        let kvm = KvmPlatform::with_registry_and_dirty_mode(host.registry(), mode)
+            .expect("KvmPlatform with explicit dirty mode");
+        assert_eq!(kvm.dirty_mode(), mode);
+
+        let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+        write_bytes(code_reg.base, 0, &DIRTY_LOOP_CODE);
+
+        // 4 MiB backing mapped as two 2 MiB `PDE_PS` huge pages.
+        let data_len = 2 * HUGE_2M;
+        let data_reg = host.alloc_backing(data_len).expect("alloc 4 MiB data");
+
+        let space = kvm.new_address_space().expect("new_address_space");
+        let vcpu = kvm
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(0),
+                ..Default::default()
+            })
+            .expect("new_vcpu");
+
+        let code_va = 0x0040_0000u64;
+        let data_va = 0x0080_0000u64; // 2 MiB-aligned
+        kvm.map(
+            space,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        kvm.map(
+            space,
+            GuestRange::new(data_va, data_len as u64),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: data_len as u64,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map 4 MiB huge data");
+        let stats = kvm.page_table_stats(space).expect("page_table_stats");
+        assert_eq!(stats.huge_pdes, 2, "4 MiB mapping must use two 2 MiB PDEs");
+
+        // Warm-up writes before enabling dirty tracking.
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va;
+        regs.rsi = 8;
+        regs.rdx = 128 * PAGE_SIZE;
+        regs.rcx = 0x11;
+        assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+
+        // Enable dirty tracking: immediate clean pass must return empty.
+        // Warm up `code_reg` NPT entry before opening the dirty-tracking window.
+        let mut warm = X86_64::init_user_regs(code_va, 0x0041_0000);
+        warm.rsi = 0;
+        assert_eq!(kvm.run(vcpu, space, &mut warm).unwrap(), Exit::Syscall);
+
+        kvm.set_dirty_tracking(true)
+            .expect("set_dirty_tracking(true)");
+        let clean = kvm.take_dirty().expect("take_dirty clean");
+        assert!(
+            clean.ranges.is_empty(),
+            "{mode:?}: expected empty dirty set right after enable, got {:?}",
+            clean.ranges
+        );
+
+        // Single-page write inside 2 MiB huge page (page 513 = 2nd 2 MiB page, 4 KiB page #1).
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va + 513 * PAGE_SIZE;
+        regs.rsi = 1;
+        regs.rdx = PAGE_SIZE;
+        regs.rcx = 0x22;
+        assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+        let d1 = kvm.take_dirty().expect("take_dirty single page");
+        assert_eq!(
+            d1.ranges,
+            vec![DirtyRange {
+                region: data_reg.id,
+                page_offset: 513,
+                page_count: 1,
+            }],
+            "{mode:?}: single 4 KiB write inside 2 MiB huge page must report exact 4 KiB offset"
+        );
+
+        // Clean pass after drain must be empty.
+        let clean2 = kvm.take_dirty().expect("take_dirty clean2");
+        assert!(clean2.ranges.is_empty(), "{mode:?}: expected empty clean2");
+
+        // Multi-page sparse write across both 2 MiB huge pages: pages 0, 128, 256, ..., 896.
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va;
+        regs.rsi = 8;
+        regs.rdx = 128 * PAGE_SIZE;
+        regs.rcx = 0x33;
+        assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+        let d2 = kvm.take_dirty().expect("take_dirty sparse");
+        let expected_sparse: Vec<DirtyRange> = (0..8u64)
+            .map(|i| DirtyRange {
+                region: data_reg.id,
+                page_offset: i * 128,
+                page_count: 1,
+            })
+            .collect();
+        assert_eq!(
+            d2.ranges, expected_sparse,
+            "{mode:?}: sparse dirty mismatch"
+        );
+
+        kvm.set_dirty_tracking(false)
+            .expect("set_dirty_tracking(false)");
+        kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        kvm.destroy_address_space(space).expect("destroy space");
+        host.release_region(data_reg.id).expect("release data");
+        host.release_region(code_reg.id).expect("release code");
+    }
+}
+
+/// 2. Large dirty burst (> 4096 dirty pages, 5000 pages = ~20 MiB) verifying zero
+///    lost dirty pages and exercising transparent `KVM_EXIT_DIRTY_RING_FULL`
+///    handling inside `KvmPlatform::run`.
+#[test]
+fn kvm_x86_64_dirty_tracking_large_burst_over_ring_capacity() {
+    let Some(probe) = try_kvm() else {
+        return;
+    };
+    let modes = if probe.dirty_mode() == KvmDirtyMode::DirtyRing {
+        vec![KvmDirtyMode::DirtyRing, KvmDirtyMode::LegacyBitmap]
+    } else {
+        vec![KvmDirtyMode::LegacyBitmap]
+    };
+    drop(probe);
+
+    const BURST_PAGES: usize = 5000;
+    const DATA_LEN: usize = 20 * 1024 * 1024; // 5120 pages (10 x 2 MiB)
+
+    for mode in modes {
+        let host = LinuxHost::new();
+        let kvm =
+            KvmPlatform::with_registry_and_dirty_mode(host.registry(), mode).expect("KvmPlatform");
+
+        let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+        write_bytes(code_reg.base, 0, &DIRTY_LOOP_CODE);
+        let data_reg = host.alloc_backing(DATA_LEN).expect("alloc 20 MiB data");
+
+        let space = kvm.new_address_space().expect("new_address_space");
+        let vcpu = kvm
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(0),
+                ..Default::default()
+            })
+            .expect("new_vcpu");
+
+        let code_va = 0x0040_0000u64;
+        let data_va = 0x0080_0000u64;
+        kvm.map(
+            space,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        kvm.map(
+            space,
+            GuestRange::new(data_va, DATA_LEN as u64),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: DATA_LEN as u64,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map 20 MiB data");
+
+        // Warm up `code_reg` NPT entry before opening the dirty-tracking window.
+        let mut warm = X86_64::init_user_regs(code_va, 0x0041_0000);
+        warm.rsi = 0;
+        assert_eq!(kvm.run(vcpu, space, &mut warm).unwrap(), Exit::Syscall);
+
+        kvm.set_dirty_tracking(true)
+            .expect("set_dirty_tracking(true)");
+
+        // Single guest run writes 5000 contiguous pages (exceeds 4096-entry dirty ring,
+        // forcing at least one transparent KVM_EXIT_DIRTY_RING_FULL drain & resume).
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va + 17 * PAGE_SIZE;
+        regs.rsi = BURST_PAGES as u64;
+        regs.rdx = PAGE_SIZE;
+        regs.rcx = 0x5a;
+        assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+        assert_eq!(
+            regs.rsi, 0,
+            "{mode:?}: guest loop must finish all {BURST_PAGES} iterations"
+        );
+
+        let dirty = kvm.take_dirty().expect("take_dirty after 5000-page burst");
+        assert_eq!(
+            dirty.ranges,
+            vec![DirtyRange {
+                region: data_reg.id,
+                page_offset: 17,
+                page_count: BURST_PAGES as u64,
+            }],
+            "{mode:?}: all {BURST_PAGES} dirty pages must be reported and coalesced with zero loss"
+        );
+
+        // Verify second drain is completely empty.
+        assert!(kvm.take_dirty().unwrap().ranges.is_empty());
+
+        kvm.set_dirty_tracking(false)
+            .expect("set_dirty_tracking(false)");
+        kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        kvm.destroy_address_space(space).expect("destroy space");
+        host.release_region(data_reg.id).expect("release data");
+        host.release_region(code_reg.id).expect("release code");
+    }
+}
+
+/// 3. Multi-vCPU concurrent dirtying + `destroy_vcpu` BEFORE `take_dirty()`
+///    verifying no dirty pages from the destroyed vCPU are lost.
+#[test]
+fn kvm_x86_64_dirty_tracking_multi_vcpu_and_destroy_vcpu_preserves_dirty_pages() {
+    let Some(probe) = try_kvm() else {
+        return;
+    };
+    drop(probe);
+
+    let host = LinuxHost::new();
+    let kvm = Arc::new(KvmPlatform::with_registry(host.registry()).expect("KvmPlatform"));
+
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    write_bytes(code_reg.base, 0, &DIRTY_LOOP_CODE);
+    let data_reg = host.alloc_backing(256 * PAGE).expect("alloc 1 MiB data");
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu0 = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(0),
+            ..Default::default()
+        })
+        .expect("new_vcpu 0");
+    let vcpu1 = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(1),
+            ..Default::default()
+        })
+        .expect("new_vcpu 1");
+
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0060_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(data_va, 256 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: data_reg.id,
+            offset: 0,
+            len: 256 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map data");
+
+    kvm.set_dirty_tracking(true)
+        .expect("set_dirty_tracking(true)");
+
+    // Run both vCPUs concurrently: vCPU 0 writes pages 0..64, vCPU 1 writes pages 100..164.
+    let kvm0 = Arc::clone(&kvm);
+    let t0 = std::thread::spawn(move || {
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va;
+        regs.rsi = 64;
+        regs.rdx = PAGE_SIZE;
+        regs.rcx = 0xa0;
+        assert_eq!(kvm0.run(vcpu0, space, &mut regs).unwrap(), Exit::Syscall);
+    });
+    let kvm1 = Arc::clone(&kvm);
+    let t1 = std::thread::spawn(move || {
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va + 100 * PAGE_SIZE;
+        regs.rsi = 64;
+        regs.rdx = PAGE_SIZE;
+        regs.rcx = 0xb1;
+        assert_eq!(kvm1.run(vcpu1, space, &mut regs).unwrap(), Exit::Syscall);
+    });
+    t0.join().expect("join vcpu0");
+    t1.join().expect("join vcpu1");
+
+    // Destroy vcpu1 BEFORE calling take_dirty() — its dirty pages (100..164) must NOT be lost!
+    kvm.destroy_vcpu(vcpu1).expect("destroy vcpu1");
+
+    let dirty = kvm.take_dirty().expect("take_dirty after destroy_vcpu");
+    let pages = expand_dirty_ranges(&dirty.ranges, data_reg.id);
+    let mut expected: Vec<u64> = (0..64).collect();
+    expected.extend(100..164);
+    assert_eq!(
+        pages, expected,
+        "dirty pages from both live vcpu0 and destroyed vcpu1 must be preserved"
+    );
+
+    kvm.set_dirty_tracking(false)
+        .expect("set_dirty_tracking(false)");
+    kvm.destroy_vcpu(vcpu0).expect("destroy vcpu0");
+    kvm.destroy_address_space(space).expect("destroy space");
+    host.release_region(data_reg.id).expect("release data");
+    host.release_region(code_reg.id).expect("release code");
+}
+
+/// 4. `set_dirty_tracking(true)` -> dirty -> `set_dirty_tracking(false)` ->
+///    `set_dirty_tracking(true)` -> clean `take_dirty()` returns empty (no leaked
+///    stale dirty entries from rings or pending buffer).
+#[test]
+fn kvm_x86_64_dirty_tracking_disable_reenable_clears_stale_entries() {
+    let Some(probe) = try_kvm() else {
+        return;
+    };
+    drop(probe);
+
+    let host = LinuxHost::new();
+    let kvm = KvmPlatform::with_registry(host.registry()).expect("KvmPlatform");
+
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    write_bytes(code_reg.base, 0, &DIRTY_LOOP_CODE);
+    let data_reg = host.alloc_backing(64 * PAGE).expect("alloc data");
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(0),
+            ..Default::default()
+        })
+        .expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0060_0000u64;
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(data_va, 64 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: data_reg.id,
+            offset: 0,
+            len: 64 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map data");
+
+    // Window 1: enable, dirty 16 pages, do NOT call take_dirty(), then disable.
+    kvm.set_dirty_tracking(true)
+        .expect("set_dirty_tracking(true) #1");
+    let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+    regs.rdi = data_va;
+    regs.rsi = 16;
+    regs.rdx = PAGE_SIZE;
+    regs.rcx = 0x77;
+    assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+
+    kvm.set_dirty_tracking(false)
+        .expect("set_dirty_tracking(false)");
+    assert_eq!(kvm.take_dirty(), None);
+
+    // Window 2: re-enable without any guest writes -> take_dirty() MUST be empty!
+    kvm.set_dirty_tracking(true)
+        .expect("set_dirty_tracking(true) #2");
+    let clean = kvm
+        .take_dirty()
+        .expect("take_dirty after re-enable with no writes");
+    assert!(
+        clean.ranges.is_empty(),
+        "stale dirty entries leaked across disable/re-enable: {:?}",
+        clean.ranges
+    );
+
+    // Subsequent write in window 2 must still be tracked normally.
+    let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+    regs.rdi = data_va + 5 * PAGE_SIZE;
+    regs.rsi = 1;
+    regs.rdx = PAGE_SIZE;
+    regs.rcx = 0x88;
+    assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+    let d = kvm.take_dirty().expect("take_dirty in window 2");
+    assert_eq!(
+        d.ranges,
+        vec![DirtyRange {
+            region: data_reg.id,
+            page_offset: 5,
+            page_count: 1,
+        }]
+    );
+
+    kvm.set_dirty_tracking(false)
+        .expect("set_dirty_tracking(false) final");
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space).expect("destroy space");
     host.release_region(data_reg.id).expect("release data");
     host.release_region(code_reg.id).expect("release code");
 }
