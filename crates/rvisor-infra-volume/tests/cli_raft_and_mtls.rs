@@ -283,6 +283,21 @@ fn svid_pem_loader_validates_chain_key_and_trust_domain() {
         err.to_string().contains("trust-bundle verification"),
         "expected trust bundle failure, got: {err}"
     );
+
+    // Empty expected_cluster fails closed in VolumeRaftMtlsConfig validation.
+    let empty_cluster_cfg = VolumeRaftMtlsConfig::new(
+        mat.resolver.clone(),
+        mat.trust_bundle.clone(),
+        TRUST_DOMAIN,
+        REGION,
+    )
+    .with_cluster("");
+    assert!(empty_cluster_cfg.build_raft_peer_mtls().is_err());
+    assert!(
+        empty_cluster_cfg
+            .build_rvvm_server_tls([SvidRoleKind::Worker])
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +422,15 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
             other => panic!("expected NotLeader with hint {want_hint}, got {other:?}"),
         }
     }
+
+    assert!(matches!(
+        svcs[&follower_a_id].on_leader_change(),
+        Err(VolumeError::NotLeader { .. })
+    ));
+    assert!(matches!(
+        svcs[&follower_a_id].tick_timeouts(),
+        Err(VolumeError::NotLeader { .. })
+    ));
 
     // Write initial volume + file on Leader 1.
     let vol_id: VolumeId = 77;
@@ -601,6 +625,43 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
     assert!(matches!(info, VolumeResponse::VolumeInfo { volume_id, .. } if volume_id == vol_id));
     assert_eq!(
         svc_b.read_file_bytes(vol_id, last_ino).unwrap(),
+        vec![0xB5; 4096]
+    );
+
+    // Regression test: transfer leadership to pre-opened Follower A (still sitting at
+    // last_applied_index == 0) and call on_leader_change() + tick_timeouts() BEFORE any
+    // execute(). Both must sync prior-term state first rather than jumping last_applied_index
+    // past unapplied entries.
+    assert_eq!(svcs[&follower_a_id].last_applied_index(), 0);
+    log_b
+        .transfer_leadership(Some(follower_a_id), ELECTION_TIMEOUT)
+        .unwrap();
+    let deadline_a = Instant::now() + ELECTION_TIMEOUT;
+    while !nodes[&follower_a_id].is_leader() || nodes[&follower_a_id].read_index().is_err() {
+        assert!(
+            Instant::now() < deadline_a,
+            "follower A did not become leader"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    svcs[&follower_a_id]
+        .on_leader_change()
+        .expect("on_leader_change must sync and succeed on new leader");
+    svcs[&follower_a_id]
+        .tick_timeouts()
+        .expect("tick_timeouts must succeed on new leader");
+    let info_a = svcs[&follower_a_id]
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::GetVolumeInfo { volume_id: vol_id },
+        })
+        .expect("prior-term volume must survive on_leader_change before first execute");
+    assert!(matches!(info_a, VolumeResponse::VolumeInfo { volume_id, .. } if volume_id == vol_id));
+    assert_eq!(
+        svcs[&follower_a_id]
+            .read_file_bytes(vol_id, last_ino)
+            .unwrap(),
         vec![0xB5; 4096]
     );
 

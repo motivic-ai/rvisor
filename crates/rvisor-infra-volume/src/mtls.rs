@@ -344,6 +344,11 @@ impl VolumeRaftMtlsConfig {
                 "mTLS server_name must be non-empty".into(),
             ));
         }
+        if self.expected_cluster.as_deref() == Some("") {
+            return Err(VolumeError::InvalidArgument(
+                "mTLS expected_cluster must be non-empty when set".into(),
+            ));
+        }
         if self.handshake_timeout.is_zero() {
             return Err(VolumeError::InvalidArgument(
                 "mTLS handshake_timeout must be > 0".into(),
