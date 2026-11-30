@@ -654,6 +654,11 @@ impl ShardLog {
         self.manifest_owners.contains(&(tenant_id, *manifest))
     }
 
+    /// Whether any v2 manifest-owner entries are present in this shard log.
+    pub fn has_manifest_owners(&self) -> bool {
+        !self.manifest_owners.is_empty()
+    }
+
     /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on.
     /// The tenant is read from the job's create record, never taken from the caller.
     /// Returns `false` (and writes nothing) when the pair is already recorded.
