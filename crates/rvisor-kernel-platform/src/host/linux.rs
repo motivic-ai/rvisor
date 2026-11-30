@@ -1126,4 +1126,58 @@ mod tests {
             .unregister_source(src_fb)
             .expect("unregister fb");
     }
+
+    #[test]
+    fn linux_host_vdso_clocks_match_raw_syscall_epoch_and_fallback() {
+        let host = LinuxHost::new();
+
+        // CLOCK_MONOTONIC: host vDSO read must be bracketed by raw syscall reads.
+        let raw_before = timespec_to_nanos(
+            sys::clock_gettime_raw(CLOCK_MONOTONIC).expect("raw CLOCK_MONOTONIC before"),
+        );
+        let mut prev = host.monotonic_nanos();
+        assert!(prev > 0);
+        for _ in 0..1_000 {
+            let cur = host.monotonic_nanos();
+            assert!(
+                cur >= prev,
+                "monotonic_nanos went backwards: {cur} < {prev}"
+            );
+            prev = cur;
+        }
+        let raw_after = timespec_to_nanos(
+            sys::clock_gettime_raw(CLOCK_MONOTONIC).expect("raw CLOCK_MONOTONIC after"),
+        );
+        assert!(
+            raw_before <= prev && prev <= raw_after,
+            "CLOCK_MONOTONIC vDSO ({prev}) outside raw syscall bracket [{raw_before}, {raw_after}]"
+        );
+
+        // CLOCK_BOOTTIME: same kernel clock epoch, non-decreasing.
+        let boot_before = timespec_to_nanos(
+            sys::clock_gettime_raw(CLOCK_BOOTTIME).expect("raw CLOCK_BOOTTIME before"),
+        );
+        let boot_host = host.boottime_nanos();
+        let boot_after = timespec_to_nanos(
+            sys::clock_gettime_raw(CLOCK_BOOTTIME).expect("raw CLOCK_BOOTTIME after"),
+        );
+        assert!(boot_host > 0);
+        assert!(
+            boot_before <= boot_host && boot_host <= boot_after,
+            "CLOCK_BOOTTIME vDSO ({boot_host}) outside raw syscall bracket [{boot_before}, {boot_after}]"
+        );
+
+        // CLOCK_REALTIME: same Unix epoch (within 1 s in case of NTP step).
+        let rt_raw =
+            timespec_to_nanos(sys::clock_gettime_raw(CLOCK_REALTIME).expect("raw CLOCK_REALTIME"));
+        let rt_host = host.realtime_nanos();
+        assert!(rt_host > 0);
+        assert!(
+            rt_host.abs_diff(rt_raw) < 1_000_000_000,
+            "CLOCK_REALTIME vDSO ({rt_host}) diverged from raw syscall ({rt_raw})"
+        );
+
+        // Invalid clock id exercises the fallback path and returns EINVAL.
+        assert_eq!(sys::clock_gettime(-1), Err(Errno::EINVAL.raw()));
+    }
 }

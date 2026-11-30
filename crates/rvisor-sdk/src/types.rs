@@ -21,6 +21,8 @@ pub const ENV_GATEWAY_URL: &str = "RVISOR_GATEWAY_URL";
 pub const ENV_PLATFORM_GATEWAY_URL: &str = "RVISOR_PLATFORM_GATEWAY_URL";
 /// Optional API key environment variable sent as `Authorization: Bearer <key>`.
 pub const ENV_API_KEY: &str = "RVISOR_API_KEY";
+/// File holding the API key, read when `RVISOR_API_KEY` is unset.
+pub const ENV_API_KEY_FILE: &str = "RVISOR_API_KEY_FILE";
 /// Optional `rvrp://host:port` / `rvrps://host:port` endpoint for the sandbox lifecycle calls.
 pub const ENV_RPC_URL: &str = "RVISOR_RPC_URL";
 /// PEM CA certificate file trusted for `rvrps://` (TLS 1.3).
@@ -263,6 +265,12 @@ pub struct CreateSandboxRequest {
     pub spec_digest: Option<Digest>,
     pub image_digest: Option<Digest>,
     pub image: Option<String>,
+    /// Inline-spec command argv (requires `image`; server composes `ColdBootSpec`, PR #409).
+    pub argv: Option<Vec<String>>,
+    /// Inline-spec environment variables (`KEY` -> `VALUE`, serialized as JSON object).
+    pub env: Option<BTreeMap<String, String>>,
+    /// Inline-spec guest terminal flag (`true` allocates a guest pty in the warden).
+    pub tty: Option<bool>,
     pub tier: JobTier,
     pub within_ms: Option<u64>,
     pub preemption_outcome: PreemptionOutcome,
@@ -321,6 +329,32 @@ impl CreateSandboxRequest {
         self
     }
 
+    pub fn with_argv<I, S>(mut self, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.argv = Some(argv.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    pub fn with_env_var(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env
+            .get_or_insert_with(BTreeMap::new)
+            .insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_tty(mut self, tty: bool) -> Self {
+        self.tty = Some(tty);
+        self
+    }
+
     pub fn with_tier(mut self, tier: JobTier) -> Self {
         self.tier = tier;
         self
@@ -372,6 +406,22 @@ impl CreateSandboxRequest {
                 "`within_ms` is only valid when tier is `batch`".into(),
             ));
         }
+        let inline = self.argv.is_some() || self.env.is_some() || self.tty.is_some();
+        if inline {
+            if self.image.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(Error::InvalidInput(
+                    "`image` is required when `argv`, `env`, or `tty` is set".into(),
+                ));
+            }
+            if self.spec_digest.is_some()
+                || self.manifest_digest.is_some()
+                || matches!(self.mode, CreateMode::Resume)
+            {
+                return Err(Error::InvalidInput(
+                    "`argv`/`env`/`tty` cannot be combined with `spec_digest`, `manifest_digest`, or `mode=resume`".into(),
+                ));
+            }
+        }
 
         let mut obj = JsonObject::new();
         obj.insert(
@@ -393,6 +443,22 @@ impl CreateSandboxRequest {
         }
         if let Some(ref img) = self.image {
             obj.insert("image".into(), JsonValue::from(img.as_str()));
+        }
+        if let Some(ref argv) = self.argv {
+            obj.insert(
+                "argv".into(),
+                JsonValue::Array(argv.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+            );
+        }
+        if let Some(ref env) = self.env {
+            let mut env_obj = JsonObject::new();
+            for (k, v) in env {
+                env_obj.insert(k.clone(), JsonValue::from(v.as_str()));
+            }
+            obj.insert("env".into(), JsonValue::Object(env_obj));
+        }
+        if let Some(tty) = self.tty {
+            obj.insert("tty".into(), JsonValue::from(tty));
         }
         obj.insert("tier".into(), JsonValue::from(job_tier_str(self.tier)));
         if let Some(v) = self.within_ms {
@@ -489,6 +555,8 @@ pub struct SandboxInfo {
     pub batch_start_deadline_unix_ms: Option<u64>,
     pub preemption_outcome: Option<PreemptionOutcome>,
     pub image: Option<String>,
+    pub region: Option<String>,
+    pub spec_digest: Option<Digest>,
     pub exit: Option<SandboxExit>,
 }
 
@@ -498,11 +566,31 @@ impl SandboxInfo {
         format_job_id(self.job_id)
     }
 
-    /// Returns `true` if this sandbox has reached a terminal exited state.
+    /// Returns `true` if this sandbox has reached an actual exit state (`exited` or `failed`).
     pub fn is_exited(&self) -> bool {
         self.exit.is_some()
             || self.state.eq_ignore_ascii_case("exited")
             || self.state.eq_ignore_ascii_case("failed")
+    }
+
+    /// Returns `true` if the sandbox's region is in confirmed blackout (`region_blackout`).
+    pub fn is_region_blackout(&self) -> bool {
+        self.state.eq_ignore_ascii_case("region_blackout")
+    }
+
+    /// Returns `true` if the sandbox is reported as `missing`.
+    pub fn is_missing(&self) -> bool {
+        self.state.eq_ignore_ascii_case("missing")
+    }
+
+    /// Returns `true` if the sandbox is unavailable due to `region_blackout` or `missing` state.
+    pub fn is_unavailable(&self) -> bool {
+        self.is_region_blackout() || self.is_missing()
+    }
+
+    /// Returns `true` if the sandbox has reached a terminal state (`exited`, `failed`, or `missing`).
+    pub fn is_terminal(&self) -> bool {
+        self.is_exited() || self.is_missing()
     }
 
     pub fn to_json_value(&self) -> JsonValue {
@@ -535,6 +623,12 @@ impl SandboxInfo {
         }
         if let Some(ref img) = self.image {
             obj.insert("image".into(), JsonValue::from(img.as_str()));
+        }
+        if let Some(ref region) = self.region {
+            obj.insert("region".into(), JsonValue::from(region.as_str()));
+        }
+        if let Some(d) = self.spec_digest {
+            obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
         if let Some(ref exit) = self.exit {
             obj.insert("exit".into(), exit.to_json_value());
@@ -589,6 +683,16 @@ impl SandboxInfo {
             .get("image")
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
+        let region = obj
+            .get("region")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let spec_digest = match obj.get("spec_digest").and_then(JsonValue::as_str) {
+            Some(s) if !s.is_empty() => {
+                Some(parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            _ => None,
+        };
         let exit = match obj.get("exit") {
             Some(v) if !v.is_null() => Some(SandboxExit::from_json_value(v)?),
             _ => None,
@@ -604,6 +708,8 @@ impl SandboxInfo {
             batch_start_deadline_unix_ms,
             preemption_outcome,
             image,
+            region,
+            spec_digest,
             exit,
         })
     }
@@ -647,6 +753,13 @@ impl SandboxInfo {
             None => None,
         };
         let image = map.get("image").cloned();
+        let region = map.get("region").cloned();
+        let spec_digest = match map.get("spec_digest") {
+            Some(s) if !s.is_empty() => {
+                Some(parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            _ => None,
+        };
 
         let exit = if let Some(code_str) = map.get("exit_code") {
             let exit_code = code_str.parse::<i32>().map_err(|_| {
@@ -687,6 +800,8 @@ impl SandboxInfo {
             batch_start_deadline_unix_ms,
             preemption_outcome,
             image,
+            region,
+            spec_digest,
             exit,
         })
     }
@@ -720,6 +835,12 @@ impl SandboxInfo {
         }
         if let Some(ref img) = self.image {
             let _ = writeln!(out, "image={img}");
+        }
+        if let Some(ref region) = self.region {
+            let _ = writeln!(out, "region={region}");
+        }
+        if let Some(d) = self.spec_digest {
+            let _ = writeln!(out, "spec_digest={}", encode_hex(&d));
         }
         if let Some(ref exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
@@ -1219,6 +1340,10 @@ impl ForkRequest {
 pub struct WaitOptions {
     pub poll_interval: Duration,
     pub timeout: Option<Duration>,
+    /// When `false` (default), `wait_for_exit` returns immediately if the sandbox
+    /// enters `region_blackout`. When `true`, polling continues until a terminal
+    /// state (`exited`, `failed`, `missing`) or `timeout`.
+    pub wait_through_blackout: bool,
 }
 
 impl Default for WaitOptions {
@@ -1226,6 +1351,7 @@ impl Default for WaitOptions {
         Self {
             poll_interval: Duration::from_millis(50),
             timeout: None,
+            wait_through_blackout: false,
         }
     }
 }
@@ -1244,6 +1370,11 @@ impl WaitOptions {
         self.timeout = Some(timeout);
         self
     }
+
+    pub fn wait_through_blackout(mut self, wait_through_blackout: bool) -> Self {
+        self.wait_through_blackout = wait_through_blackout;
+        self
+    }
 }
 
 /// Read-only `/v1/frontend/sandboxes` summary counters (Issue #98 / M5 C2/C8).
@@ -1254,6 +1385,8 @@ pub struct FrontendSandboxesSummary {
     pub placed: u64,
     pub running: u64,
     pub exited: u64,
+    pub region_blackout: u64,
+    pub missing: u64,
     pub shard_count: u32,
 }
 
@@ -1265,6 +1398,8 @@ impl Default for FrontendSandboxesSummary {
             placed: 0,
             running: 0,
             exited: 0,
+            region_blackout: 0,
+            missing: 0,
             shard_count: 1,
         }
     }
@@ -1278,6 +1413,11 @@ impl FrontendSandboxesSummary {
         obj.insert("placed".into(), JsonValue::from(self.placed));
         obj.insert("running".into(), JsonValue::from(self.running));
         obj.insert("exited".into(), JsonValue::from(self.exited));
+        obj.insert(
+            "region_blackout".into(),
+            JsonValue::from(self.region_blackout),
+        );
+        obj.insert("missing".into(), JsonValue::from(self.missing));
         obj.insert("shard_count".into(), JsonValue::from(self.shard_count));
         JsonValue::Object(obj)
     }
@@ -1292,6 +1432,11 @@ impl FrontendSandboxesSummary {
             placed: obj.get("placed").and_then(JsonValue::as_u64).unwrap_or(0),
             running: obj.get("running").and_then(JsonValue::as_u64).unwrap_or(0),
             exited: obj.get("exited").and_then(JsonValue::as_u64).unwrap_or(0),
+            region_blackout: obj
+                .get("region_blackout")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            missing: obj.get("missing").and_then(JsonValue::as_u64).unwrap_or(0),
             shard_count: obj
                 .get("shard_count")
                 .and_then(JsonValue::as_u64)

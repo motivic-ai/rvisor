@@ -11,6 +11,8 @@ pub mod error;
 pub mod future;
 pub mod lock;
 pub mod log;
+#[doc(hidden)]
+pub mod longpoll_probe;
 pub mod proto;
 pub mod queue;
 pub mod raft_log;

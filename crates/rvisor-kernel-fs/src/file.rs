@@ -518,23 +518,26 @@ impl FileDescriptionTable {
         ops_registry: &FileOpsRegistry,
         file: Handle<FileDescription>,
     ) {
-        let (meta, status_flags, fs) = {
+        let (meta, status_flags, offset_val, fs) = {
             let pin = thread.pin();
             let Some(m) = self.meta.get(&pin, &self.table, file).copied() else {
                 return;
             };
-            let sf = self
-                .hot
-                .get(&pin, &self.table, file)
-                .map_or(OpenFlags::RDONLY, |h| {
-                    OpenFlags::from_bits(h.status_flags.load(Ordering::Acquire))
-                });
+            let (sf, off) =
+                self.hot
+                    .get(&pin, &self.table, file)
+                    .map_or((OpenFlags::RDONLY, 0), |h| {
+                        (
+                            OpenFlags::from_bits(h.status_flags.load(Ordering::Acquire)),
+                            h.offset.load(Ordering::Acquire),
+                        )
+                    });
             let fs = if m.mount.is_valid() {
                 mounts.get_fs_for_thread(thread, m.mount)
             } else {
                 None
             };
-            (m, sf, fs)
+            (m, sf, off, fs)
         };
 
         let hooks: Vec<Arc<dyn FileReleaseHook>> = self.release_hooks.read().unwrap().clone();
@@ -542,27 +545,29 @@ impl FileDescriptionTable {
             hook.on_file_release(thread, file);
         }
 
+        // `O_PATH` descriptions never went through `on_open` (or PTY/device open),
+        // so skip `FileOps::release` just as Linux skips `f_op->release` for `O_PATH`.
+        // Also run `ops.release` with no epoch pin held so device teardown never
+        // pins reclamation.
         let kind = FileKind::from_raw(meta.kind);
         if !status_flags.contains(OpenFlags::PATH)
             && let Some(ops) = ops_registry.get(kind)
         {
-            let pin = thread.pin();
-            if let Some(offset) = self.offset_atomic(&pin, file) {
-                let ctx = FileOpContext {
-                    thread,
-                    file,
-                    kind,
-                    flags: status_flags,
-                    mount: meta.mount,
-                    dentry: meta.dentry,
-                    inode: meta.inode,
-                    backend_id: meta.backend_id,
-                    backend_aux: meta.backend_aux,
-                    offset,
-                    fs: fs.as_ref(),
-                };
-                ops.release(&ctx);
-            }
+            let offset = AtomicU64::new(offset_val);
+            let ctx = FileOpContext {
+                thread,
+                file,
+                kind,
+                flags: status_flags,
+                mount: meta.mount,
+                dentry: meta.dentry,
+                inode: meta.inode,
+                backend_id: meta.backend_id,
+                backend_aux: meta.backend_aux,
+                offset: &offset,
+                fs: fs.as_ref(),
+            };
+            ops.release(&ctx);
         }
 
         if meta.mount.is_valid() && meta.dentry.is_valid() {
@@ -594,7 +599,8 @@ impl FileDescriptionTable {
         action
     }
 
-    /// Invoke `FileOps::flush` on `file` (called on `close(2)` outside all locks).
+    /// Invoke `FileOps::flush` on `file` (called on `close(2)` outside all locks;
+    /// skipped for `O_PATH` descriptions as on Linux).
     pub fn flush(
         &self,
         thread: &RegisteredThread,
@@ -602,29 +608,33 @@ impl FileDescriptionTable {
         ops_registry: &FileOpsRegistry,
         file: Handle<FileDescription>,
     ) -> Result<(), Errno> {
-        let (meta, flags, fs) = {
+        let (meta, flags, offset_val, fs) = {
             let pin = thread.pin();
             let m = *self.meta.get(&pin, &self.table, file).ok_or(Errno::EBADF)?;
-            let sf = self
-                .hot
-                .get(&pin, &self.table, file)
-                .map_or(OpenFlags::RDONLY, |h| {
-                    OpenFlags::from_bits(h.status_flags.load(Ordering::Acquire))
-                });
+            let (sf, off) =
+                self.hot
+                    .get(&pin, &self.table, file)
+                    .map_or((OpenFlags::RDONLY, 0), |h| {
+                        (
+                            OpenFlags::from_bits(h.status_flags.load(Ordering::Acquire)),
+                            h.offset.load(Ordering::Acquire),
+                        )
+                    });
             let fs = if m.mount.is_valid() {
                 mounts.get_fs_for_thread(thread, m.mount)
             } else {
                 None
             };
-            (m, sf, fs)
+            (m, sf, off, fs)
         };
 
+        if flags.contains(OpenFlags::PATH) {
+            return Ok(());
+        }
+
         let kind = FileKind::from_raw(meta.kind);
-        if !flags.contains(OpenFlags::PATH)
-            && let Some(ops) = ops_registry.get(kind)
-        {
-            let pin = thread.pin();
-            let offset = self.offset_atomic(&pin, file).ok_or(Errno::EBADF)?;
+        if let Some(ops) = ops_registry.get(kind) {
+            let offset = AtomicU64::new(offset_val);
             let ctx = FileOpContext {
                 thread,
                 file,
@@ -635,7 +645,7 @@ impl FileDescriptionTable {
                 inode: meta.inode,
                 backend_id: meta.backend_id,
                 backend_aux: meta.backend_aux,
-                offset,
+                offset: &offset,
                 fs: fs.as_ref(),
             };
             ops.flush(&ctx)?;
