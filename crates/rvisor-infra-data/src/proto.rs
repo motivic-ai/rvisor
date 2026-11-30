@@ -4,6 +4,9 @@
 //! status codes `0..=20`, payload cap `16 MiB`, unknown-flag rejection, trailing-byte rejection).
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::time::Duration;
+
+use rvisor_blob::BlobId;
 
 use crate::error::{DataError, StatusCode};
 
@@ -26,6 +29,12 @@ pub const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Leaves enough headroom for response framing headers so every accepted item is guaranteed to
 /// fit inside a single `MAX_DATA_FRAME_LEN` response frame.
 pub const MAX_SINGLE_ITEM_PAYLOAD_LEN: usize = (MAX_DATA_FRAME_LEN as usize) - 64;
+
+/// Most blob ids one `BlobRoots` response carries (33 bytes each, about 2 MiB).
+pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
+
+/// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
+pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
@@ -158,6 +167,7 @@ pub enum Opcode {
     DeleteObject = 0x0007,
     ListObjects = 0x0008,
     CancelStream = 0x0009,
+    BlobRoots = 0x000A,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -171,6 +181,7 @@ pub enum Opcode {
     QueueAck = 0x0203,
     QueueNack = 0x0204,
     QueueStats = 0x0205,
+    QueueStatsV2 = 0x0206,
 
     // Dict (0x03xx)
     DictGet = 0x0301,
@@ -217,6 +228,7 @@ impl Opcode {
             0x0007 => Some(Self::DeleteObject),
             0x0008 => Some(Self::ListObjects),
             0x0009 => Some(Self::CancelStream),
+            0x000A => Some(Self::BlobRoots),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),
@@ -228,6 +240,7 @@ impl Opcode {
             0x0203 => Some(Self::QueueAck),
             0x0204 => Some(Self::QueueNack),
             0x0205 => Some(Self::QueueStats),
+            0x0206 => Some(Self::QueueStatsV2),
 
             0x0301 => Some(Self::DictGet),
             0x0302 => Some(Self::DictPut),
@@ -635,6 +648,17 @@ impl BinWriter {
         }
     }
 
+    #[inline]
+    pub fn write_opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            None => self.write_u8(0),
+            Some(x) => {
+                self.write_u8(1);
+                self.write_u64(x);
+            }
+        }
+    }
+
     /// Patch a previously written `u32` at byte offset `pos`.
     #[inline]
     pub fn patch_u32(&mut self, pos: usize, v: u32) {
@@ -789,6 +813,17 @@ impl<'a> BinReader<'a> {
         }
     }
 
+    #[inline]
+    pub fn read_opt_u64(&mut self) -> Result<Option<u64>, DataError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_u64()?)),
+            other => Err(DataError::InvalidFrame(format!(
+                "invalid opt_u64 tag {other}"
+            ))),
+        }
+    }
+
     /// Read a collection `count: u32` and validate that `count * min_item_bytes <= remaining()`
     /// before any `Vec::with_capacity(count)` allocation.
     #[inline]
@@ -804,6 +839,12 @@ impl<'a> BinReader<'a> {
             )));
         }
         Ok(count)
+    }
+
+    #[inline]
+    pub fn read_blob_id(&mut self) -> Result<BlobId, DataError> {
+        let b = self.take(BlobId::WIRE_LEN)?;
+        Ok(BlobId::from_bytes(b.try_into().unwrap()))
     }
 
     /// Ensure all payload bytes were consumed; reject trailing bytes with [`DataError::InvalidFrame`].
@@ -1225,6 +1266,9 @@ pub struct QueueStatsResp {
     pub total_acked: u64,
     pub total_redelivered: u64,
     pub single_reader: bool,
+    /// How long the oldest queued message has waited; `None` when nothing is queued. Carried by
+    /// `QueueStatsV2` only.
+    pub oldest_queued_age: Option<Duration>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

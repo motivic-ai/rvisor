@@ -11,6 +11,7 @@
 //! - **Standalone log mode** (`--log <host:port>`): connects to an external
 //!   `rvisor-infra-log` server over `"RVSC"` while serving workers (`"RVSP"`) on `--listen`.
 
+pub mod batch;
 pub mod filter;
 mod log_handle;
 pub mod membership_bridge;
@@ -21,6 +22,9 @@ pub mod stages;
 pub mod table;
 pub mod wire;
 
+pub use batch::{
+    BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, FleetRoom, MAX_BATCH_DEFER_MS, batch_promote_at,
+};
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
     MIN_X86_64_USER_VA_BITS, PlacementCandidate, REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec,
