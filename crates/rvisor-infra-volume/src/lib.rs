@@ -14,6 +14,7 @@ pub mod compactor;
 pub mod error;
 pub mod log;
 pub mod proto;
+pub mod raft_sm;
 pub mod server;
 pub mod service;
 pub mod tree;
@@ -36,8 +37,12 @@ pub use proto::{
     VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
     WireVolumeError, is_supported_volume_version, negotiate_volume_version,
 };
+pub use raft_sm::VolumeRaftStateMachine;
 pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};
-pub use service::{SnapshotRecord, VolumeService, VolumeServiceConfig};
+pub use service::{
+    SnapshotRecord, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeService,
+    VolumeServiceConfig,
+};
 pub use tree::{
     CowVolumeTree, TREE_SHARD_FANOUT, TreeInode, VOLUME_TREE_PAYLOAD_VERSION, VolumeTreeSnapshot,
     shard_for_inode, walk_reachable_blobs,

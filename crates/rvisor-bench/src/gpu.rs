@@ -1885,7 +1885,7 @@ fn run_cmd_capture_both(
 // Zero-dependency JSON serialization & parsing helpers
 // ---------------------------------------------------------------------------
 
-fn json_opt_str(s: Option<&str>) -> String {
+pub(crate) fn json_opt_str(s: Option<&str>) -> String {
     match s {
         Some(v) => format!("\"{}\"", escape_json(v)),
         None => "null".to_owned(),
@@ -1931,7 +1931,7 @@ fn column_status_to_json(status: &ColumnStatus) -> String {
 }
 
 #[derive(Debug)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -1941,32 +1941,39 @@ enum JsonVal {
 }
 
 #[derive(Debug)]
-struct JsonObj(BTreeMap<String, JsonVal>);
+pub(crate) struct JsonObj(pub(crate) BTreeMap<String, JsonVal>);
 
 impl JsonVal {
-    fn as_object(&self, ctx: &str) -> Result<&JsonObj, String> {
+    pub(crate) fn as_object(&self, ctx: &str) -> Result<&JsonObj, String> {
         match self {
             Self::Obj(o) => Ok(o),
             _ => Err(format!("expected JSON object for {ctx}")),
         }
     }
+
+    pub(crate) fn as_f64(&self, ctx: &str) -> Result<f64, String> {
+        match self {
+            Self::Num(n) => Ok(*n),
+            _ => Err(format!("expected JSON number for {ctx}")),
+        }
+    }
 }
 
 impl JsonObj {
-    fn req_value(&self, key: &str) -> Result<&JsonVal, String> {
+    pub(crate) fn req_value(&self, key: &str) -> Result<&JsonVal, String> {
         self.0
             .get(key)
             .ok_or_else(|| format!("missing JSON field `{key}`"))
     }
 
-    fn req_string(&self, key: &str) -> Result<String, String> {
+    pub(crate) fn req_string(&self, key: &str) -> Result<String, String> {
         match self.req_value(key)? {
             JsonVal::Str(s) => Ok(s.clone()),
             _ => Err(format!("expected string for JSON field `{key}`")),
         }
     }
 
-    fn opt_string(&self, key: &str) -> Result<Option<String>, String> {
+    pub(crate) fn opt_string(&self, key: &str) -> Result<Option<String>, String> {
         match self.0.get(key) {
             None | Some(JsonVal::Null) => Ok(None),
             Some(JsonVal::Str(s)) => Ok(Some(s.clone())),
@@ -1974,14 +1981,14 @@ impl JsonObj {
         }
     }
 
-    fn req_bool(&self, key: &str) -> Result<bool, String> {
+    pub(crate) fn req_bool(&self, key: &str) -> Result<bool, String> {
         match self.req_value(key)? {
             JsonVal::Bool(b) => Ok(*b),
             _ => Err(format!("expected boolean for JSON field `{key}`")),
         }
     }
 
-    fn opt_bool(&self, key: &str) -> Result<Option<bool>, String> {
+    pub(crate) fn opt_bool(&self, key: &str) -> Result<Option<bool>, String> {
         match self.0.get(key) {
             None | Some(JsonVal::Null) => Ok(None),
             Some(JsonVal::Bool(b)) => Ok(Some(*b)),
@@ -1989,14 +1996,30 @@ impl JsonObj {
         }
     }
 
-    fn req_f64(&self, key: &str) -> Result<f64, String> {
+    pub(crate) fn req_f64(&self, key: &str) -> Result<f64, String> {
         match self.req_value(key)? {
             JsonVal::Num(n) => Ok(*n),
             _ => Err(format!("expected number for JSON field `{key}`")),
         }
     }
 
-    fn req_usize(&self, key: &str) -> Result<usize, String> {
+    pub(crate) fn opt_f64(&self, key: &str) -> Result<Option<f64>, String> {
+        match self.0.get(key) {
+            None | Some(JsonVal::Null) => Ok(None),
+            Some(JsonVal::Num(n)) => Ok(Some(*n)),
+            _ => Err(format!("expected number or null for JSON field `{key}`")),
+        }
+    }
+
+    pub(crate) fn req_u64(&self, key: &str) -> Result<u64, String> {
+        let n = self.req_f64(key)?;
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+            return Err(format!("expected non-negative integer for `{key}`"));
+        }
+        Ok(n as u64)
+    }
+
+    pub(crate) fn req_usize(&self, key: &str) -> Result<usize, String> {
         let n = self.req_f64(key)?;
         if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
             return Err(format!("expected non-negative integer for `{key}`"));
@@ -2004,7 +2027,7 @@ impl JsonObj {
         Ok(n as usize)
     }
 
-    fn req_array(&self, key: &str) -> Result<&[JsonVal], String> {
+    pub(crate) fn req_array(&self, key: &str) -> Result<&[JsonVal], String> {
         match self.req_value(key)? {
             JsonVal::Arr(a) => Ok(a),
             _ => Err(format!("expected array for JSON field `{key}`")),
@@ -2049,7 +2072,7 @@ fn column_status_from_json(val: &JsonVal) -> Result<ColumnStatus, String> {
     }
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -2057,7 +2080,7 @@ struct JsonParser<'a> {
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(s: &'a str) -> Self {
+    pub(crate) fn new(s: &'a str) -> Self {
         Self {
             src: s,
             bytes: s.as_bytes(),
@@ -2066,7 +2089,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_root(&mut self) -> Result<JsonVal, String> {
+    pub(crate) fn parse_root(&mut self) -> Result<JsonVal, String> {
         let v = self.parse_value()?;
         self.skip_ws();
         if self.pos != self.bytes.len() {
@@ -2250,6 +2273,9 @@ impl<'a> JsonParser<'a> {
         let n = slice
             .parse::<f64>()
             .map_err(|e| format!("invalid JSON number `{slice}`: {e}"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite JSON number `{slice}`"));
+        }
         Ok(JsonVal::Num(n))
     }
 }
