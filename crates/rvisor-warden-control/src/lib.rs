@@ -10,12 +10,18 @@
 pub mod error;
 pub mod frame;
 pub mod journal;
+pub mod layout;
 pub mod lease;
 pub mod server;
+pub mod version;
 
 pub use error::{ControlError, FrameError, error_codes};
 pub use frame::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
 pub use journal::ExitJournal;
+pub use layout::{
+    WARDEN_CONTROL_SOCKET_NAME, WARDEN_EXIT_JOURNAL_NAME, WARDEN_NIC_DIR_NAME,
+    WARDEN_STAGING_DIR_NAME, WardenJobDir, format_job_dir_name, parse_job_dir_name,
+};
 pub use lease::LeaseFence;
 pub use rvisor_protocol::{
     ExitReason, ExitRecord, FrameHeader, WardenControlMessage, WardenSnapshot,
@@ -23,3 +29,7 @@ pub use rvisor_protocol::{
     WardenTerminate, WireError,
 };
 pub use server::{ControlCommand, ControlHandle, WardenControlConfig, WardenControlServer};
+pub use version::{
+    WARDEN_BINARY_VERSION, WARDEN_BINARY_VERSION_TAG, check_minimum_warden_build,
+    parse_binary_version_tag,
+};
