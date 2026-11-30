@@ -719,6 +719,22 @@ impl Switch {
         self.state.lock().unwrap().sandboxes.len()
     }
 
+    /// Return `(job_id, egress_blocks)` for every currently registered local sandbox,
+    /// sorted deterministically by `job_id`.
+    ///
+    /// Used by `rvisor-worker` after a live-upgrade switch commit to reconstruct its
+    /// attached-sandbox tracking and remaining egress port-block pool.
+    pub fn attached_sandbox_metadata(&self) -> Vec<(JobId, Vec<EgressBlock>)> {
+        let st = self.state.lock().unwrap();
+        let mut out: Vec<(JobId, Vec<EgressBlock>)> = st
+            .sandboxes
+            .values()
+            .map(|sb| (sb.job_id, sb.egress_blocks.clone()))
+            .collect();
+        out.sort_by_key(|(id, _)| (id.shard, id.sequence));
+        out
+    }
+
     /// Return the currently cached location entry for `job_id`, if fresh.
     pub fn cached_location(&self, job_id: JobId) -> Option<LocationEntry> {
         let now = self.clock.now_ms();
@@ -851,6 +867,25 @@ impl Switch {
         let mut st = self.state.lock().unwrap();
         let sb = self.remove_sandbox(&mut st, job_id)?;
         drop(st);
+        Some(
+            sb.policy_engine
+                .export_state(sb.job_id, sb.tenant_id, sb.network_id, now),
+        )
+    }
+
+    /// Unregister a sandbox from this switch, close its [`crate::SharedMemNicPort`] if backed by
+    /// shared memory (marking the ring `STATE_CLOSED`), and return its exported learned state.
+    ///
+    /// Used by `rvisor-worker` on `detach()` so both locally attached sandboxes and sandboxes
+    /// inherited across a live-upgrade switch commit close their rings uniformly.
+    pub fn close_and_unregister_sandbox(&self, job_id: JobId) -> Option<ExportedSandboxState> {
+        let now = self.clock.now_ms();
+        let mut st = self.state.lock().unwrap();
+        let sb = self.remove_sandbox(&mut st, job_id)?;
+        drop(st);
+        if let Some(shm) = sb.nic.as_shm_nic() {
+            shm.close();
+        }
         Some(
             sb.policy_engine
                 .export_state(sb.job_id, sb.tenant_id, sb.network_id, now),

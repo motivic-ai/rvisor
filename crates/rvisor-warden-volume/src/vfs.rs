@@ -1,10 +1,11 @@
 //! Guest VFS [`Filesystem`] adapter ([`VolumeFs`]) for [`SharedVolumeMount`].
 //!
 //! Mounts any [`SharedVolumeMount<T, U, R>`] directly inside [`rvisor_kernel_fs::Vfs`] so
-//! guest POSIX syscalls (`open`, `read`, `pread`, `write`, `pwrite`, `lseek`, `close` with
-//! close-to-open publish, `fstat`, `stat`, `readdir`, `mkdir`, `rmdir`, `unlink`, `rename`,
-//! `truncate`, `ftruncate`, `chmod`, `chown`, `utimens`, and local `symlink`/`readlink`)
-//! execute directly against a shared volume with `#![forbid(unsafe_code)]`.
+//! guest POSIX syscalls (`open`, `read`, `pread`, `write`, `pwrite`, `lseek`, `fsync`,
+//! `fdatasync`, `close` with close-to-open publish, `fstat`, `stat`, `readdir`, `mkdir`,
+//! `rmdir`, `unlink`, `rename`, `truncate`, `ftruncate`, `chmod`, `chown`, `utimens`, and
+//! local `symlink`/`readlink`) execute directly against a shared volume with
+//! `#![forbid(unsafe_code)]`.
 //!
 //! # Multi-mount dispatch
 //!
@@ -16,23 +17,8 @@
 //! shared volumes can be mounted simultaneously inside the same [`Vfs`] (and across
 //! independent sandbox [`Vfs`] instances) with O(1) dispatch and zero collisions.
 //!
-//! # Known `FsBacking` / protocol v1 limitations
+//! # Known protocol v1 notes
 //!
-//! - **Interim `DentryRow` write-lock-across-RPC and void-hook limitation:** In
-//!   `rvisor-kernel-fs`, [`FsBacking::on_entry_created`], [`FsBacking::on_entry_removed`],
-//!   and [`FsBacking::on_entry_renamed`] are currently void "leaf-lock-only" callbacks
-//!   invoked while holding `LockLevel::DentryRow` write guards (two `DentryRow` write guards
-//!   simultaneously during cross-directory `rename`), and [`FsBacking::on_metadata_changed`]
-//!   is also a void hook. Consequently:
-//!   1. Synchronous [`SharedVolumeMount`] RPCs issued inside `on_entry_created`,
-//!      `on_entry_removed`, and `on_entry_renamed` currently execute under `DentryRow` write
-//!      locks (an interim adapter limitation pending fallible, lock-free `FsBacking`
-//!      mutation hooks from the `kernel` swath).
-//!   2. Volume RPC errors in those void hooks (such as quota exhaustion on `mkdir` or
-//!      `create`) cannot be propagated directly back to the calling `Vfs` method and can
-//!      leave a phantom dentry in the local VFS cache until revalidation. Any error is
-//!      recorded in [`VolumeFs::last_error`] (retrievable via [`VolumeFs::take_last_error`])
-//!      so callers and diagnostics can observe and reconcile it.
 //! - **Volume wire protocol v1 omissions:** `VolumeRequest` does not yet include `Symlink`
 //!   or `Link` (hardlink) RPCs:
 //!   - Symlinks created via `Vfs::symlink` are kept locally in the mount's `Filesystem` table
@@ -41,6 +27,10 @@
 //!     and record [`VolumeClientError::Unsupported`] (`EOPNOTSUPP`) in
 //!     [`VolumeFs::last_error`] without issuing `mount.create(...)` or corrupting the
 //!     existing inode's volume mappings.
+//! - **Directory `fsync(2)`:** Regular files dispatch `Vfs::fsync` (`fsync(2)` /
+//!   `fdatasync(2)`) through [`FileOps::fsync`] on [`VOLUME_FILE_KIND`]. Directories use the
+//!   built-in `FileKind::DIRECTORY`; callers needing an explicit directory-lease batch flush
+//!   may invoke [`VolumeFs::sync_dir`] or [`VolumeFs::sync_mount`].
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
@@ -51,10 +41,10 @@ use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Dentry, FileContent, FsContext, Inode, Mount};
 use rvisor_kernel_fs::abi::{is_dir, is_reg, is_symlink};
 use rvisor_kernel_fs::{
-    BackingEntry, BackingMetaExtra, CreateInodeSpec, DT_DIR, DT_LNK, DT_REG, Dirent,
-    FileKind as FsFileKind, FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking,
-    InodeMeta, MountFlags, OpenFlags as FsOpenFlags, PollEvents, S_IFDIR, S_IFLNK, S_IFREG,
-    SeekFrom, Stat, Vfs,
+    BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec, DT_DIR, DT_LNK, DT_REG,
+    Dirent, FileKind as FsFileKind, FileOpContext, FileOps, Filesystem, FilesystemConfig,
+    FsBacking, InodeMeta, MountFlags, OpenFlags as FsOpenFlags, PollEvents, RENAME_EXCHANGE,
+    RENAME_NOREPLACE, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom, Stat, UtimeSpec, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
@@ -222,6 +212,7 @@ trait VolumeMountOps: Send + Sync {
     fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr, VolumeClientError>;
     fn readdir(&self, dir: InodeId) -> Result<Vec<DirEntry>, VolumeClientError>;
     fn getattr(&self, inode: InodeId) -> Result<InodeAttr, VolumeClientError>;
+    fn cached_attr(&self, inode: InodeId) -> Option<InodeAttr>;
     #[allow(clippy::too_many_arguments)]
     fn setattr(
         &self,
@@ -307,6 +298,10 @@ where
 
     fn getattr(&self, inode: InodeId) -> Result<InodeAttr, VolumeClientError> {
         SharedVolumeMount::getattr(self, inode)
+    }
+
+    fn cached_attr(&self, inode: InodeId) -> Option<InodeAttr> {
+        SharedVolumeMount::cached_attr(self, inode)
     }
 
     fn setattr(
@@ -503,6 +498,8 @@ struct CachedEntryMeta {
     attr: InodeAttr,
 }
 
+type PendingRenameKey = (u64, Vec<u8>, u64, Vec<u8>);
+
 #[derive(Default)]
 struct InodeMapState {
     /// Maps VFS `InodeMeta::ino` -> volume `InodeId`.
@@ -524,6 +521,14 @@ struct InodeMapState {
     entry_meta: HashMap<u64, CachedEntryMeta>,
     /// Local-only symlinks (until volume wire protocol adds a `Symlink` RPC).
     local_symlinks: HashSet<u64>,
+    /// Maps `(parent_vfs_ino, name)` -> symlink `vfs_ino` so lock-free `remove_entry_in_backing`
+    /// and `rename_entry_in_backing` recognize local-only symlinks without issuing a volume RPC.
+    local_symlink_names: HashMap<(u64, Vec<u8>), u64>,
+    /// Resulting `(new_parent_vol_ino, attr)` stashed by `rename_entry_in_backing` (keyed by
+    /// `(old_parent_ino, old_name, new_parent_ino, new_name)` so concurrent lock-free renames
+    /// to the same destination never collide) and consumed purely in memory by
+    /// `on_entry_renamed` (zero RPCs under `DentryRow` locks).
+    pending_rename_attrs: HashMap<PendingRenameKey, (InodeId, InodeAttr)>,
     /// Prepared directory non-emptiness results for `rmdir` / dir-replacing `rename`.
     dir_non_empty: HashMap<u64, bool>,
 }
@@ -837,9 +842,10 @@ impl FileOps for VolumeFsRegistry {
             .resolve_backend_id(inode_backend_id)
             .ok_or(Errno::ENOENT)?;
 
-        // Note: `Vfs::open_target_pinned` already invokes `FsBacking::truncate_inode(..., 0)`
-        // for `O_TRUNC` on regular files before calling `on_open`, so we pass `truncate: false`
-        // here to avoid issuing a redundant `Truncate` RPC.
+        // Note: `Vfs::open_target_pinned` already invokes `setattr_in_backing(..., size: Some(0))`
+        // followed by `FsBacking::truncate_inode(..., 0)` for `O_TRUNC` on regular files before
+        // calling `on_open`, so we pass `truncate: false` here to avoid issuing a redundant
+        // `Truncate` RPC.
         let vol_flags = VolOpenFlags {
             read: flags.is_readable(),
             write: flags.is_writable(),
@@ -1017,6 +1023,34 @@ impl FileOps for VolumeFsRegistry {
             }
         }
         self.sync_vfs_inode_after_write(ctx, &open);
+        Ok(())
+    }
+
+    fn fsync(&self, ctx: &FileOpContext<'_>, _datasync: bool) -> Result<(), Errno> {
+        if ctx.flags.contains(FsOpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
+        let open = self.get_open(ctx.backend_id)?;
+        {
+            let io_lock = open.state.inode_io_lock(open.vol_ino);
+            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            open.state
+                .mount
+                .fsync_file(open.vol_ino)
+                .map_err(volume_err_to_errno)?;
+        }
+        if let Some(attr) = open.state.mount.cached_attr(open.vol_ino) {
+            open.state
+                .update_cached_attr_for_vol_ino(open.vol_ino, &attr);
+            if let Some(fs) = ctx.fs {
+                let mtime_ns = ms_to_ns(attr.mtime_unix_ms);
+                let _ = fs.update_inode_meta(ctx.inode, |m| {
+                    m.size = attr.size;
+                    m.mtime_ns = mtime_ns;
+                    m.ctime_ns = mtime_ns;
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1322,10 +1356,261 @@ impl FsBacking for VolumeFsBacking {
         Ok(guard.dir_non_empty.get(&dir_ino).copied().unwrap_or(false))
     }
 
-    /// Interim adapter hook: `rvisor-kernel-fs` currently invokes `on_entry_created` as a
-    /// void callback while holding a `LockLevel::DentryRow` write guard (pending fallible,
-    /// lock-free `FsBacking` mutation hooks from the `kernel` swath). RPC failures cannot be
-    /// returned to the caller and are recorded in [`VolumeFs::last_error`].
+    fn has_backing_mutations(&self) -> bool {
+        true
+    }
+
+    fn create_entry_in_backing(
+        &self,
+        _thread: &RegisteredThread,
+        parent_ino: u64,
+        name: &[u8],
+        spec: &CreateInodeSpec,
+    ) -> Result<Option<BackingEntry>, Errno> {
+        // Local-only symlinks stay in the local VFS table (volume protocol v1 has no Symlink RPC).
+        if is_symlink(spec.mode) {
+            return Ok(None);
+        }
+        let name_str = core::str::from_utf8(name).map_err(|_| Errno::EINVAL)?;
+        let parent_vol_ino = self
+            .state
+            .resolve_vol_ino(parent_ino)
+            .ok_or(Errno::ENOENT)?;
+        let perms = spec.mode & 0o7777;
+
+        if is_reg(spec.mode) {
+            let attr = self
+                .state
+                .mount
+                .create(parent_vol_ino, name_str, perms, spec.uid, spec.gid)
+                .map_err(volume_err_to_errno)?;
+            let backend_id = if spec.backend_id != 0 {
+                spec.backend_id
+            } else {
+                self.state.get_or_alloc_backend_id(attr.inode)
+            };
+            {
+                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+                guard.link_vfs_to_vol(attr.inode, attr.inode);
+                guard.backend_to_vol.insert(backend_id, attr.inode);
+                guard.vol_to_backend.insert(attr.inode, backend_id);
+                guard.entry_meta.insert(
+                    attr.inode,
+                    CachedEntryMeta {
+                        inode: None,
+                        vol_ino: attr.inode,
+                        parent_vol_ino,
+                        name: name_str.to_owned(),
+                        attr: attr.clone(),
+                    },
+                );
+            }
+            Ok(Some(BackingEntry {
+                ino: attr.inode,
+                mode: full_posix_mode(attr.kind, attr.mode),
+                uid: attr.uid,
+                gid: attr.gid,
+                nlink: attr.nlink,
+                size: attr.size,
+                rdev: 0,
+                file_kind: VOLUME_FILE_KIND,
+                backend_id,
+                symlink_target: None,
+            }))
+        } else if is_dir(spec.mode) {
+            let attr = self
+                .state
+                .mount
+                .mkdir(parent_vol_ino, name_str, perms, spec.uid, spec.gid)
+                .map_err(volume_err_to_errno)?;
+            {
+                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+                guard.link_vfs_to_vol(attr.inode, attr.inode);
+                guard.entry_meta.insert(
+                    attr.inode,
+                    CachedEntryMeta {
+                        inode: None,
+                        vol_ino: attr.inode,
+                        parent_vol_ino,
+                        name: name_str.to_owned(),
+                        attr: attr.clone(),
+                    },
+                );
+            }
+            Ok(Some(BackingEntry {
+                ino: attr.inode,
+                mode: full_posix_mode(attr.kind, attr.mode),
+                uid: attr.uid,
+                gid: attr.gid,
+                nlink: attr.nlink,
+                size: attr.size,
+                rdev: 0,
+                file_kind: FsFileKind::DIRECTORY,
+                backend_id: 0,
+                symlink_target: None,
+            }))
+        } else {
+            Err(Errno::EOPNOTSUPP)
+        }
+    }
+
+    fn remove_entry_in_backing(
+        &self,
+        _thread: &RegisteredThread,
+        parent_ino: u64,
+        name: &[u8],
+        is_dir: bool,
+    ) -> Result<(), Errno> {
+        {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .local_symlink_names
+                .contains_key(&(parent_ino, name.to_vec()))
+            {
+                return Ok(());
+            }
+        }
+        let name_str = core::str::from_utf8(name).map_err(|_| Errno::EINVAL)?;
+        let parent_vol_ino = self
+            .state
+            .resolve_vol_ino(parent_ino)
+            .ok_or(Errno::ENOENT)?;
+        self.state
+            .mount
+            .unlink(parent_vol_ino, name_str, is_dir)
+            .map_err(volume_err_to_errno)
+    }
+
+    fn rename_entry_in_backing(
+        &self,
+        _thread: &RegisteredThread,
+        old_parent_ino: u64,
+        old_name: &[u8],
+        new_parent_ino: u64,
+        new_name: &[u8],
+        flags: u32,
+    ) -> Result<(), Errno> {
+        if (flags & RENAME_EXCHANGE) != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if (flags & RENAME_NOREPLACE) != 0 && self.exists_in_backing(new_parent_ino, new_name)? {
+            return Err(Errno::EEXIST);
+        }
+        let (old_is_local_symlink, new_is_local_symlink) = {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard
+                    .local_symlink_names
+                    .contains_key(&(old_parent_ino, old_name.to_vec())),
+                guard
+                    .local_symlink_names
+                    .contains_key(&(new_parent_ino, new_name.to_vec())),
+            )
+        };
+        if old_is_local_symlink {
+            // Local-only symlinks live only in the local VFS table. However, if the rename
+            // replaces an existing real volume entry at `(new_parent_ino, new_name)`, unlink
+            // that real entry on the volume server so it is not left behind as a ghost.
+            if !new_is_local_symlink && self.exists_in_backing(new_parent_ino, new_name)? {
+                let new_name_str = core::str::from_utf8(new_name).map_err(|_| Errno::EINVAL)?;
+                let new_parent_vol = self
+                    .state
+                    .resolve_vol_ino(new_parent_ino)
+                    .ok_or(Errno::ENOENT)?;
+                match self.state.mount.unlink(new_parent_vol, new_name_str, false) {
+                    Ok(()) | Err(VolumeClientError::NotFound(_)) => {}
+                    Err(err) => return Err(volume_err_to_errno(err)),
+                }
+            }
+            return Ok(());
+        }
+        let old_name_str = core::str::from_utf8(old_name).map_err(|_| Errno::EINVAL)?;
+        let new_name_str = core::str::from_utf8(new_name).map_err(|_| Errno::EINVAL)?;
+        let old_parent_vol = self
+            .state
+            .resolve_vol_ino(old_parent_ino)
+            .ok_or(Errno::ENOENT)?;
+        let new_parent_vol = self
+            .state
+            .resolve_vol_ino(new_parent_ino)
+            .ok_or(Errno::ENOENT)?;
+        let attr = self
+            .state
+            .mount
+            .rename(old_parent_vol, old_name_str, new_parent_vol, new_name_str)
+            .map_err(volume_err_to_errno)?;
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        guard.pending_rename_attrs.insert(
+            (
+                old_parent_ino,
+                old_name.to_vec(),
+                new_parent_ino,
+                new_name.to_vec(),
+            ),
+            (new_parent_vol, attr),
+        );
+        Ok(())
+    }
+
+    fn setattr_in_backing(
+        &self,
+        _thread: &RegisteredThread,
+        ino: u64,
+        attr: &BackingSetattr,
+    ) -> Result<(), Errno> {
+        {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            if guard.local_symlinks.contains(&ino) {
+                return Ok(());
+            }
+        }
+        let vol_ino = self.state.resolve_vol_ino(ino).ok_or(Errno::ENOENT)?;
+        let convert_time = |spec: UtimeSpec| -> Option<u64> {
+            match spec {
+                UtimeSpec::Omit => None,
+                UtimeSpec::Now => Some(rvisor_kernel_core::host().realtime_nanos() / 1_000_000),
+                UtimeSpec::Set(ns) => Some(ns / 1_000_000),
+            }
+        };
+        let atime_unix_ms = convert_time(attr.atime);
+        let mtime_unix_ms = convert_time(attr.mtime);
+
+        let updated = if let Some(new_size) = attr.size
+            && attr.mode.is_none()
+            && attr.uid.is_none()
+            && attr.gid.is_none()
+            && atime_unix_ms.is_none()
+            && mtime_unix_ms.is_none()
+        {
+            self.state
+                .mount
+                .truncate(vol_ino, new_size)
+                .map_err(volume_err_to_errno)?
+        } else {
+            self.state
+                .mount
+                .setattr(
+                    vol_ino,
+                    attr.mode.map(|m| m & 0o7777),
+                    attr.uid,
+                    attr.gid,
+                    attr.size,
+                    mtime_unix_ms,
+                    atime_unix_ms,
+                )
+                .map_err(volume_err_to_errno)?
+        };
+        self.state.update_cached_attr_for_vol_ino(vol_ino, &updated);
+        Ok(())
+    }
+
+    /// Pure in-memory post-insert bookkeeping (zero volume RPCs under `DentryRow` lock).
+    ///
+    /// - Local-only symlinks register in `local_symlinks` + `local_symlink_names`.
+    /// - Entries created via `create_entry_in_backing` attach their live `Handle<Inode>`.
+    /// - Hardlinks (`Filesystem::link_inode`, which bypasses `create_entry_in_backing` and
+    ///   reuses an already-live inode) record `VolumeClientError::Unsupported` without
+    ///   mutating existing volume mappings.
     fn on_entry_created(
         &self,
         parent_ino: u64,
@@ -1335,108 +1620,56 @@ impl FsBacking for VolumeFsBacking {
         mode: u32,
         backend_id: u64,
     ) {
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
         if is_symlink(mode) {
-            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-            guard.local_symlinks.insert(child_ino);
+            if !guard.local_symlinks.contains(&child_ino) {
+                guard.local_symlinks.insert(child_ino);
+                guard
+                    .local_symlink_names
+                    .insert((parent_ino, name.to_vec()), child_ino);
+            } else {
+                drop(guard);
+                self.state.record_error(VolumeClientError::Unsupported(
+                    "hardlinks are not supported by volume protocol v1".into(),
+                ));
+            }
             return;
         }
-        // Detect `Filesystem::link_inode` (hardlink to an already-existing inode):
-        // `child_ino` or `backend_id` is already mapped in `table`. Volume wire protocol v1
-        // has no `Link` RPC, so we must NOT call `mount.create(...)` or overwrite the
-        // existing inode's mappings.
-        {
-            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
-            let already_mapped = guard.vfs_to_vol.contains_key(&child_ino)
-                || guard.entry_meta.contains_key(&child_ino)
-                || (backend_id != 0 && guard.backend_to_vol.contains_key(&backend_id));
-            if already_mapped {
+        if let Some(meta) = guard.entry_meta.get_mut(&child_ino) {
+            if meta.inode.is_some() {
                 drop(guard);
                 self.state.record_error(VolumeClientError::Unsupported(
                     "hardlinks are not supported by volume protocol v1".into(),
                 ));
                 return;
             }
-        }
-        let Ok(name_str) = core::str::from_utf8(name) else {
-            self.state
-                .record_error(VolumeClientError::InvalidArgument("non-UTF-8 name".into()));
-            return;
-        };
-        let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
-            self.state
-                .record_error(VolumeClientError::NotFound(format!("parent {parent_ino}")));
-            return;
-        };
-        let perms = mode & 0o7777;
-        let result = if is_dir(mode) {
-            self.state
-                .mount
-                .mkdir(parent_vol_ino, name_str, perms, 0, 0)
-        } else if is_reg(mode) {
-            self.state
-                .mount
-                .create(parent_vol_ino, name_str, perms, 0, 0)
-        } else {
-            return;
-        };
-
-        match result {
-            Ok(attr) => {
-                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-                guard.link_vfs_to_vol(child_ino, attr.inode);
-                guard.register_live_inode(attr.inode, child_inode);
-                if is_reg(mode) && backend_id != 0 {
-                    guard.backend_to_vol.insert(backend_id, attr.inode);
-                    guard.vol_to_backend.insert(attr.inode, backend_id);
-                }
-                guard.entry_meta.insert(
-                    child_ino,
-                    CachedEntryMeta {
-                        inode: child_inode.is_valid().then_some(child_inode),
-                        vol_ino: attr.inode,
-                        parent_vol_ino,
-                        name: name_str.to_owned(),
-                        attr,
-                    },
-                );
-            }
-            Err(err) => {
-                self.state.record_error(err);
-            }
-        }
-    }
-
-    /// Interim adapter hook: `rvisor-kernel-fs` currently invokes `on_entry_removed` as a
-    /// void callback while holding a `LockLevel::DentryRow` write guard (pending fallible,
-    /// lock-free `FsBacking` mutation hooks from the `kernel` swath). RPC failures cannot be
-    /// returned to the caller and are recorded in [`VolumeFs::last_error`].
-    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], child_ino: u64, is_dir: bool) {
+            meta.inode = child_inode.is_valid().then_some(child_inode);
+            let vol_ino = meta.vol_ino;
+            guard.register_live_inode(vol_ino, child_inode);
+        } else if guard.vfs_to_vol.contains_key(&child_ino)
+            || (backend_id != 0 && guard.backend_to_vol.contains_key(&backend_id))
         {
-            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-            if guard.local_symlinks.remove(&child_ino) {
-                return;
-            }
-            guard.entry_meta.remove(&child_ino);
-            guard.dir_non_empty.remove(&child_ino);
-        }
-        let Ok(name_str) = core::str::from_utf8(name) else {
-            self.state
-                .record_error(VolumeClientError::InvalidArgument("non-UTF-8 name".into()));
-            return;
-        };
-        let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
-            return;
-        };
-        if let Err(err) = self.state.mount.unlink(parent_vol_ino, name_str, is_dir) {
-            self.state.record_error(err);
+            drop(guard);
+            self.state.record_error(VolumeClientError::Unsupported(
+                "hardlinks are not supported by volume protocol v1".into(),
+            ));
         }
     }
 
-    /// Interim adapter hook: `rvisor-kernel-fs` currently invokes `on_entry_renamed` as a
-    /// void callback while holding `LockLevel::DentryRow` write guards (two simultaneously
-    /// during cross-directory renames), pending fallible, lock-free `FsBacking` mutation
-    /// hooks from the `kernel` swath. RPC failures cannot be returned to the caller and are
-    /// recorded in [`VolumeFs::last_error`].
+    /// Pure in-memory post-removal bookkeeping (zero volume RPCs under `DentryRow` lock).
+    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], child_ino: u64, _is_dir: bool) {
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .local_symlink_names
+            .remove(&(parent_ino, name.to_vec()));
+        if guard.local_symlinks.remove(&child_ino) {
+            return;
+        }
+        guard.entry_meta.remove(&child_ino);
+        guard.dir_non_empty.remove(&child_ino);
+    }
+
+    /// Pure in-memory post-rename bookkeeping (zero volume RPCs under `DentryRow` locks).
     fn on_entry_renamed(
         &self,
         old_parent_ino: u64,
@@ -1447,37 +1680,38 @@ impl FsBacking for VolumeFsBacking {
         replaced_ino: Option<u64>,
         _is_dir: bool,
     ) {
-        {
-            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
-            if guard.local_symlinks.contains(&moved_ino) {
-                return;
-            }
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(r_ino) = replaced_ino {
+            guard.local_symlinks.remove(&r_ino);
+            guard
+                .local_symlink_names
+                .remove(&(new_parent_ino, new_name.to_vec()));
+            guard.entry_meta.remove(&r_ino);
+            guard.dir_non_empty.remove(&r_ino);
         }
-        let (Ok(old_name_str), Ok(new_name_str)) = (
-            core::str::from_utf8(old_name),
-            core::str::from_utf8(new_name),
-        ) else {
-            self.state
-                .record_error(VolumeClientError::InvalidArgument("non-UTF-8 name".into()));
+        if guard.local_symlinks.contains(&moved_ino) {
+            guard
+                .local_symlink_names
+                .remove(&(old_parent_ino, old_name.to_vec()));
+            guard
+                .local_symlink_names
+                .insert((new_parent_ino, new_name.to_vec()), moved_ino);
             return;
-        };
-        let (Some(old_parent_vol), Some(new_parent_vol)) = (
-            self.state.resolve_vol_ino(old_parent_ino),
-            self.state.resolve_vol_ino(new_parent_ino),
-        ) else {
-            return;
-        };
-        match self
-            .state
-            .mount
-            .rename(old_parent_vol, old_name_str, new_parent_vol, new_name_str)
-        {
-            Ok(attr) => {
-                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(r_ino) = replaced_ino {
-                    guard.entry_meta.remove(&r_ino);
-                    guard.dir_non_empty.remove(&r_ino);
-                }
+        }
+        if let Some((new_parent_vol, attr)) = guard.pending_rename_attrs.remove(&(
+            old_parent_ino,
+            old_name.to_vec(),
+            new_parent_ino,
+            new_name.to_vec(),
+        )) {
+            let matches_moved = guard
+                .vfs_to_vol
+                .get(&moved_ino)
+                .is_none_or(|&existing_vol| existing_vol == attr.inode);
+            if matches_moved {
+                let new_name_str = core::str::from_utf8(new_name)
+                    .unwrap_or_default()
+                    .to_owned();
                 let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
                 guard.link_vfs_to_vol(moved_ino, attr.inode);
                 guard.entry_meta.insert(
@@ -1486,52 +1720,27 @@ impl FsBacking for VolumeFsBacking {
                         inode: prev_inode,
                         vol_ino: attr.inode,
                         parent_vol_ino: new_parent_vol,
-                        name: new_name_str.to_owned(),
+                        name: new_name_str,
                         attr,
                     },
                 );
             }
-            Err(err) => {
-                self.state.record_error(err);
-            }
         }
     }
 
+    /// No-op: metadata mutations are already committed lock-free by [`Self::setattr_in_backing`].
     fn on_metadata_changed(
         &self,
         _thread: &RegisteredThread,
         _fs: &Filesystem,
-        ino: u64,
+        _ino: u64,
         _dentry: Option<Handle<Dentry>>,
-        meta: &InodeMeta,
+        _meta: &InodeMeta,
     ) {
-        {
-            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
-            if guard.local_symlinks.contains(&ino) {
-                return;
-            }
-        }
-        let Some(vol_ino) = self.state.resolve_vol_ino(ino) else {
-            return;
-        };
-        match self.state.mount.setattr(
-            vol_ino,
-            Some(meta.mode & 0o7777),
-            Some(meta.uid),
-            Some(meta.gid),
-            None,
-            Some(meta.mtime_ns / 1_000_000),
-            Some(meta.atime_ns / 1_000_000),
-        ) {
-            Ok(attr) => {
-                self.state.update_cached_attr_for_vol_ino(vol_ino, &attr);
-            }
-            Err(err) => {
-                self.state.record_error(err);
-            }
-        }
     }
 
+    /// Sync local VFS `InodeMeta` after [`Self::setattr_in_backing`] already issued the single
+    /// volume `Truncate` RPC (no second RPC!).
     fn truncate_inode(
         &self,
         _thread: &RegisteredThread,
@@ -1541,21 +1750,19 @@ impl FsBacking for VolumeFsBacking {
         _backend_id: u64,
         new_len: u64,
     ) -> Result<bool, Errno> {
-        let Some(vol_ino) = self.state.resolve_vol_ino(ino) else {
-            return Err(Errno::ENOENT);
+        let mtime_ns = {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(meta) = guard.entry_meta.get(&ino) {
+                ms_to_ns(meta.attr.mtime_unix_ms)
+            } else {
+                rvisor_kernel_core::host().realtime_nanos()
+            }
         };
-        let attr = self
-            .state
-            .mount
-            .truncate(vol_ino, new_len)
-            .map_err(volume_err_to_errno)?;
-        let mtime_ns = ms_to_ns(attr.mtime_unix_ms);
         fs.update_inode_meta(inode, |m| {
-            m.size = attr.size;
+            m.size = new_len;
             m.mtime_ns = mtime_ns;
             m.ctime_ns = mtime_ns;
         })?;
-        self.state.update_cached_attr_for_vol_ino(vol_ino, &attr);
         Ok(true)
     }
 
@@ -1596,7 +1803,9 @@ impl FsBacking for VolumeFsBacking {
                 guard.entry_meta.remove(&ino);
                 guard.dir_non_empty.remove(&ino);
             }
-            guard.local_symlinks.remove(&ino);
+            if guard.local_symlinks.remove(&ino) {
+                guard.local_symlink_names.retain(|_, &mut v| v != ino);
+            }
 
             // Check whether any other live VFS inode handle still references `vol_ino`.
             let no_live_vol_handles = match vol_ino {

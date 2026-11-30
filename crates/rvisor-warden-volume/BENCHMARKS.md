@@ -440,6 +440,64 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 
 ---
 
+## 2026-11-30 Update — Kernel `#1089` Lock-Free `FsBacking` Mutation Hooks & `FileOps::fsync` (`35b891bfb`)
+
+Follow-up after kernel PR `#1089` (`48d59075`, closing `#719` and `#884`) landed on `main`:
+
+1. **Real `Vfs::fsync` -> `FileOps::fsync` dispatch (`#884`):** `VolumeFsRegistry::fsync` now routes guest `fsync(2)`/`fdatasync(2)` straight through `SharedVolumeMount::fsync_file` (flushing any pending dir-lease batch, publishing dirty extents, and invoking `uploader.sync_durable()`), and `run_sqlite_rollback_journal` in `vfs_workload_bench.rs` now calls `Vfs::fsync` directly instead of bypassing to `VolumeFs::sync_file`.
+2. **Lock-free fallible `FsBacking` mutation hooks (`#719`):** `VolumeFsBacking` now enables `has_backing_mutations() == true` and runs `create_entry_in_backing`, `remove_entry_in_backing`, `rename_entry_in_backing`, and `setattr_in_backing` strictly outside all VFS/table locks (`held_lock_count() == 0`), propagating backing errors directly to guest syscalls without phantom dentries and issuing a single volume RPC per `truncate`/`ftruncate`/`open(O_TRUNC)` (with `SharedVolumeMount::truncate` also fixed to preserve local dirty pages/size if the `Truncate` RPC fails).
+
+### Command
+
+```sh
+cargo test --release -p rvisor-warden-volume --test vfs_workload_bench -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads)
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`opt-level = 3`)
+- **Commit:** `35b891bfb` (branch `storage-volumefs-kernel-hooks`)
+
+### Raw Output (`35b891bfb`)
+
+```text
+running 1 test
+test bench_vfs_volumefs_vs_extentfs ... 
+==================================================================================================
+M9 V7 Guest-VFS Comparator: ExtentFs vs VolumeFs (3 interleaved trials)
+VolumeFs stack: Vfs -> VolumeFs -> SharedVolumeMount(RemoteDurable) -> RingVolumeTransport(RingPair) -> RingVolumePeer + LocalDirStore
+==================================================================================================
+
+--- Workload 1: SQLite Rollback-Journal Transactions (n=100 txs, 16x4 KiB DB, DELETE journal) ---
+  ExtentFs (local overlay)          | med= 0.0007s [0.0006..0.0007s] |      6.5 us/tx |  153498.8 tx/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med= 0.0300s [0.0299..0.0315s] |    299.9 us/tx |    3334.6 tx/s | rpcs=  502 (5.0/tx)
+  VolumeFs (dir-lease, reval=on)    | med= 0.0302s [0.0295..0.0302s] |    301.5 us/tx |    3316.5 tx/s | rpcs=  502 (5.0/tx)
+  VolumeFs (unbatched, reval=on)    | med= 0.0306s [0.0305..0.0307s] |    306.0 us/tx |    3268.5 tx/s | rpcs= 1200 (12.0/tx)
+
+--- Workload 2a: Small-File Unpack (500 files x 512B..4KiB across 25 nested subdirs + sync_mount) ---
+  ExtentFs (local overlay)          | med=    2.06ms [  2.00..  4.16ms] |  242663.8 files/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med=   31.34ms [ 31.34.. 33.25ms] |   15952.3 files/s | rpcs=    9 (0.02/file)
+  VolumeFs (dir-lease, reval=on)    | med=   32.31ms [ 31.73.. 33.07ms] |   15477.1 files/s | rpcs=    9 (0.02/file)
+  VolumeFs (unbatched, reval=on)    | med=   77.87ms [ 76.31.. 85.28ms] |    6420.6 files/s | rpcs= 6112 (12.22/file)
+
+--- Workload 2b: Recursive readdir + stat + Full Readback Verify (500 files, 25 nested subdirs) ---
+  ExtentFs (local overlay)          | med=    1.07ms [  1.07..  1.21ms] |  465671.2 files/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med=    2.02ms [  1.98..  2.17ms] |  247742.6 files/s | rpcs=  500 (1.00/file)
+  VolumeFs (dir-lease, reval=on)    | med=    3.40ms [  3.26..  4.48ms] |  147268.6 files/s | rpcs=  500 (1.00/file)
+  VolumeFs (unbatched, reval=on)    | med=    7.67ms [  7.47..  8.20ms] |   65214.4 files/s | rpcs= 4733 (9.47/file)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.91s
+```
+
+### Decision Settled
+
+- Migrating `VolumeFs` to kernel `#1089`'s lock-free `FsBacking` mutation hooks and real `Vfs::fsync` -> `FileOps::fsync` dispatch introduces zero overhead and slightly reduces RPC counts across all workloads (SQLite rollback-journal: `502` dir-lease / `1,200` unbatched RPCs at `299.9–306.0 µs/tx`; 500-file unpack: `9` dir-lease RPCs at `31.34–32.31 ms` [`15.5–16.0k files/s`, **679.1× fewer RPCs** and **2.41–2.48× faster** than unbatched `6,112` RPCs / `77.87 ms`]; recursive verify: `500` dir-lease RPCs at `2.02–3.40 ms`).
+
+---
+
 ## Run Set 3 — Concurrent Sub-Page Extent Conflict Policies (`LastPublishWins` vs `FailClosed` vs `RebaseSubPage`, `363c7c902`, 3 back-to-back runs)
 
 ### Command
