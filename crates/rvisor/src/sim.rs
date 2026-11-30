@@ -17,10 +17,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
-    Attempt, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue, PlacementEpoch,
-    PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, TerminateResponse,
-    WorkerInfo, encode_hex, generate_request_id, parse_create_mode, parse_job_id, parse_job_tier,
-    parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    Attempt, CertificateMetadata, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue,
+    PlacementEpoch, PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome,
+    TerminateResponse, WorkerInfo, encode_hex, generate_request_id, parse_create_mode,
+    parse_job_id, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
+    parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -39,6 +40,9 @@ pub struct SimConfig {
     pub strict_g1: bool,
     pub api_key: Option<String>,
     pub state_dir: Option<PathBuf>,
+    /// An attached console that carried nothing for this long gets an empty `Output`
+    /// frame, as control's worker does every 2 s. Zero sends none, like an older server.
+    pub console_heartbeat: Duration,
 }
 
 impl Default for SimConfig {
@@ -48,6 +52,7 @@ impl Default for SimConfig {
             strict_g1: false,
             api_key: None,
             state_dir: None,
+            console_heartbeat: Duration::from_secs(2),
         }
     }
 }
@@ -81,11 +86,9 @@ impl SimServer {
         let listener = TcpListener::bind(config.bind_addr)?;
         let addr = listener.local_addr()?;
 
-        let state = Arc::new(Mutex::new(SimState::new(
-            addr,
-            config.strict_g1,
-            config.api_key,
-        )));
+        let mut sim_state = SimState::new(addr, config.strict_g1, config.api_key);
+        sim_state.console_heartbeat = config.console_heartbeat;
+        let state = Arc::new(Mutex::new(sim_state));
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
         let accept_state = Arc::clone(&state);
@@ -138,6 +141,13 @@ impl SimServer {
         state.terminate_requests
     }
 
+    /// Answer the next `count` attach and output requests with `status` and error `code`,
+    /// as an API in front of a busy, old or distrustful worker would.
+    pub fn refuse_console(&self, count: u32, status: u16, code: &'static str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_refusals = (count, status, code);
+    }
+
     /// How many sandboxes a `kill_on_close=1` attach has ended.
     pub fn kill_on_close_kills(&self) -> u64 {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -183,8 +193,13 @@ struct SimState {
     worker_endpoint: String,
     consoles: BTreeMap<JobId, console::OutputRing>,
     unplaced: BTreeSet<JobId>,
+    console_heartbeat: Duration,
+    console_refusals: (u32, u16, &'static str),
     terminate_requests: u64,
     kill_on_close_kills: u64,
+    ingress_dir_version: u64,
+    acme_challenges: BTreeMap<(String, String), (String, u64)>,
+    ingress_certs: BTreeMap<(u64, u64), CertificateMetadata>,
 }
 
 impl SimState {
@@ -201,8 +216,13 @@ impl SimState {
             worker_endpoint: format!("sim://{bind_addr}"),
             consoles: BTreeMap::new(),
             unplaced: BTreeSet::new(),
+            console_heartbeat: Duration::ZERO,
+            console_refusals: (0, 0, ""),
             terminate_requests: 0,
             kill_on_close_kills: 0,
+            ingress_dir_version: 0,
+            acme_challenges: BTreeMap::new(),
+            ingress_certs: BTreeMap::new(),
         }
     }
 
@@ -1001,6 +1021,13 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         return dispatch_frontend(req, path, &state);
     }
 
+    if path == "/v1/ingress/certs"
+        || path.starts_with("/v1/ingress/certs/")
+        || path.starts_with("/v1/ingress/acme/")
+    {
+        return dispatch_ingress_certs(req, path, &mut state);
+    }
+
     if path == "/v1/aliases"
         || path.starts_with("/v1/aliases/")
         || path == "/v1/tenants"
@@ -1075,6 +1102,16 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     "method_not_allowed",
                     "use GET",
                 ),
+                "attach" | "output" if state.console_refusals.0 > 0 => {
+                    let (left, status, code) = state.console_refusals;
+                    state.console_refusals.0 = left - 1;
+                    let reason = match status {
+                        501 => "Not Implemented",
+                        503 => "Service Unavailable",
+                        _ => "Conflict",
+                    };
+                    RawResponse::error(wants_json, status, reason, code, "refused by the simulator")
+                }
                 "attach" => console::handle_attach(id_str, req, &mut state, wants_json),
                 "output" => console::handle_output(id_str, req, &state, wants_json),
                 _ => RawResponse::error(
@@ -1100,6 +1137,325 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
     }
 
     RawResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
+}
+
+fn sim_query_tenant_id(req: &ParsedRequest) -> Result<u64, RawResponse> {
+    if let Some(ref q) = req.query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "tenant_id" {
+                let tid = v.trim().parse::<u64>().map_err(|_| {
+                    RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid tenant_id query parameter",
+                    )
+                })?;
+                return Ok(tid);
+            }
+        }
+    }
+    Ok(1)
+}
+
+fn sim_cert_metadata_to_json(meta: &CertificateMetadata) -> JsonValue {
+    let mut val = meta.to_json_value();
+    if let JsonValue::Object(ref mut obj) = val {
+        obj.insert(
+            "private_key".into(),
+            JsonValue::from("<redacted-private-key>"),
+        );
+    }
+    val
+}
+
+fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState) -> RawResponse {
+    if let Some(rest) = path.strip_prefix("/v1/ingress/acme/")
+        && let Some((host, token)) = rest.split_once('/')
+        && !host.is_empty()
+        && !token.is_empty()
+        && !token.contains('/')
+    {
+        let host_norm = host.to_ascii_lowercase();
+        return match req.method.as_str() {
+            "PUT" => {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be valid UTF-8",
+                        );
+                    }
+                };
+                let Ok(val) = parse_json(body_str) else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid JSON body",
+                    );
+                };
+                let Some(key_auth) = val
+                    .as_object()
+                    .and_then(|o| o.get("key_authorization"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`key_authorization` is required",
+                    );
+                };
+                state.ingress_dir_version = state.ingress_dir_version.saturating_add(1);
+                let ver = state.ingress_dir_version;
+                state.acme_challenges.insert(
+                    (host_norm.clone(), token.to_owned()),
+                    (key_auth.to_owned(), ver),
+                );
+                let mut out = JsonObject::new();
+                out.insert("hostname".into(), JsonValue::from(host_norm));
+                out.insert("token".into(), JsonValue::from(token));
+                out.insert("key_authorization".into(), JsonValue::from(key_auth));
+                out.insert("directory_version".into(), JsonValue::from(ver));
+                RawResponse::json(200, "OK", &JsonValue::Object(out))
+            }
+            "GET" | "HEAD" => {
+                let dir_ver = state.ingress_dir_version;
+                let Some((key_auth, _)) = state
+                    .acme_challenges
+                    .get(&(host_norm.clone(), token.to_owned()))
+                else {
+                    let mut out = JsonObject::new();
+                    out.insert("error".into(), JsonValue::from("not_found"));
+                    out.insert(
+                        "message".into(),
+                        JsonValue::from("ACME HTTP-01 challenge not found"),
+                    );
+                    out.insert("directory_version".into(), JsonValue::from(dir_ver));
+                    return RawResponse::json(404, "Not Found", &JsonValue::Object(out));
+                };
+                let mut out = JsonObject::new();
+                out.insert("hostname".into(), JsonValue::from(host_norm));
+                out.insert("token".into(), JsonValue::from(token));
+                out.insert(
+                    "key_authorization".into(),
+                    JsonValue::from(key_auth.as_str()),
+                );
+                out.insert("directory_version".into(), JsonValue::from(dir_ver));
+                RawResponse::json(200, "OK", &JsonValue::Object(out))
+            }
+            _ => RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, PUT",
+            ),
+        };
+    }
+
+    if path == "/v1/ingress/certs" {
+        return match req.method.as_str() {
+            "POST" | "PUT" => {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be valid UTF-8",
+                        );
+                    }
+                };
+                let Ok(val) = parse_json(body_str) else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid JSON body",
+                    );
+                };
+                let Some(obj) = val.as_object() else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "request body must be a JSON object",
+                    );
+                };
+                let Some(cert_id) = obj
+                    .get("cert_id")
+                    .and_then(JsonValue::as_u64)
+                    .filter(|&id| id > 0)
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`cert_id` must be a non-zero u64",
+                    );
+                };
+                let Some(cert_chain_pem) = obj
+                    .get("cert_chain_pem")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`cert_chain_pem` is required",
+                    );
+                };
+                let Some(_private_key) = obj
+                    .get("private_key")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`private_key` is required",
+                    );
+                };
+                let is_wildcard = obj
+                    .get("is_wildcard")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let hostname = if is_wildcard {
+                    Some("*.apps.rvisor.local".to_owned())
+                } else {
+                    obj.get("hostname")
+                        .and_then(JsonValue::as_str)
+                        .map(|h| h.to_ascii_lowercase())
+                };
+                let tenant_id = if is_wildcard {
+                    0
+                } else if let Some(tid) = obj.get("tenant_id").and_then(JsonValue::as_u64) {
+                    if tid == 0 {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "`tenant_id` must be non-zero",
+                        );
+                    }
+                    tid
+                } else {
+                    match sim_query_tenant_id(req) {
+                        Ok(0) => {
+                            return RawResponse::error(
+                                true,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "`tenant_id` must be non-zero",
+                            );
+                        }
+                        Ok(tid) => tid,
+                        Err(resp) => return resp,
+                    }
+                };
+                let expires_at_unix_ms = obj.get("expires_at_unix_ms").and_then(JsonValue::as_u64);
+                let meta = CertificateMetadata {
+                    tenant_id,
+                    cert_id,
+                    hostname,
+                    is_wildcard,
+                    cert_chain_pem,
+                    created_at_unix_ms: now_unix_ms(),
+                    expires_at_unix_ms,
+                };
+                state
+                    .ingress_certs
+                    .insert((tenant_id, cert_id), meta.clone());
+                RawResponse::json(201, "Created", &sim_cert_metadata_to_json(&meta))
+            }
+            "GET" | "HEAD" => {
+                let tid = match sim_query_tenant_id(req) {
+                    Ok(t) => t,
+                    Err(resp) => return resp,
+                };
+                let items: Vec<JsonValue> = state
+                    .ingress_certs
+                    .iter()
+                    .filter(|((t, _), _)| *t == tid)
+                    .map(|(_, meta)| sim_cert_metadata_to_json(meta))
+                    .collect();
+                let mut out = JsonObject::new();
+                out.insert("tenant_id".into(), JsonValue::from(tid));
+                out.insert("certificates".into(), JsonValue::Array(items));
+                RawResponse::json(200, "OK", &JsonValue::Object(out))
+            }
+            _ => RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, POST, PUT",
+            ),
+        };
+    }
+
+    if let Some(cert_id_str) = path.strip_prefix("/v1/ingress/certs/") {
+        if req.method != "GET" && req.method != "HEAD" {
+            return RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            );
+        }
+        let Ok(cert_id) = cert_id_str.trim().parse::<u64>() else {
+            return RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "cert_id must be a u64",
+            );
+        };
+        let tid = match sim_query_tenant_id(req) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        let Some(meta) = state.ingress_certs.get(&(tid, cert_id)) else {
+            return RawResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                "certificate not found",
+            );
+        };
+        return RawResponse::json(200, "OK", &sim_cert_metadata_to_json(meta));
+    }
+
+    RawResponse::error(true, 404, "Not Found", "not_found", "unknown ingress route")
 }
 
 #[derive(Default)]
@@ -1311,8 +1667,10 @@ fn handle_create_sandbox(
                 epoch: Some(PlacementEpoch(1)),
                 control_endpoint: Some(format!("sim://worker-1/{}:{}", id.shard, id.sequence)),
                 tier: Some(fields.tier),
+                batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
+                spec_digest: None,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
@@ -2133,8 +2491,10 @@ fn handle_fork(
             new_id.shard, new_id.sequence
         )),
         tier: Some(tier),
+        batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),
         image: src_image,
+        spec_digest: None,
         exit: None,
     };
     let src_resources = state

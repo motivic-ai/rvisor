@@ -31,66 +31,95 @@
 - **PR #315 (`549c68b`): RVRP v2 experiment** (`src/rpc.rs`, `tests/rvrp_bench.rs`); the binary stays on `RVDT` (decision 4).
 - **PR #337 (`f071bbc`): rented NVMe comparator run** (`COMPARATOR_BENCHMARKS.md`, "Rented NVMe run").
 
+- **PR #461 (`3b9de550`): leader/follower WAL group commit.** The writing thread writes and calls `fdatasync` itself; others wait and share the sync. The committer thread is gone. A per-key clone removed from `DictPut`. Interim: see open decision 1 for what the rented NVMe run says about it.
+- **PR #421 (`dd72797f`): `QueueStatsV2` (`0x0206`) oldest queued age.** Tracks per-message wait age inside `QueueEntry` padding (zero extra memory per message), exposes `QueueStatsV2` in `rvisor-infra-data` and `DataClient::queue_stats_v2`; `QueueStats` (`0x0205`) unchanged. Control wired it into `rvisor-infra-autoscaler` (`QueueSignalPoller`, PR #611, #538); devex opened PR #631 for Python SDK support (#616).
+- **PR #496 (`8416dcce`): test-flake hardening under high host load.** Fixed timing-sensitive integration test assertions in `rvisor-infra-data`.
+- **PR #460 (`681a1881`, `[contract][data]`): spilled blobs as registry GC roots (`BlobRoots`, `0x000A`).** Paged root enumeration + `DataBlobRootSource` + live GC sweep tests (`tests/registry_gc.rs`). Storage atomic-delete fix (#572 / #484) is **merged** (`27879b64`); registry wiring is open in storage PR #586 (#463).
+- **PR #512 (`68dd5580`): RVRP flush-hook re-measurement (decision 4: stay on `RVDT` v1).** Parked durable bursts now commit in PR #425's flush hook, but long-poll wakes still lean behind in 28/36 same-trial pairs and no row was shown level (`BENCHMARKS.md`). (Remote branch `data-rvrp-hook` is kept so `BENCHMARKS.md` commit citation `6164b654` stays reachable.)
+
 ---
 
 ## 2. In Flight
 
-State at 20:20Z on 2026-11-29. Every branch named is pushed; each piece has an agent on it.
+State at 04:20Z on 2026-11-30. Every code branch named below is pushed and independently reviewed by a non-author agent (`APPROVE`).
 
-- **PR #367 (`data-raft-multihost`): multi-host harness, 3-node Raft against NATS JetStream R3.** `tests/multihost.rs` (node agent per machine, driver on a fourth, leader-kill failover audit), `MULTIHOST.md` (the rented-machine request), a loopback baseline in `BENCHMARKS.md`. Review round 1 asked for changes; all nine findings were answered. Review round 2 asked for changes again (the driver could exit 0 with every NATS cell skipped; the commands in `MULTIHOST.md` needed bash without saying so; nine smaller items); fixes in progress. After it merges: open the `[to:orchestrator]` request with the text of `MULTIHOST.md`.
-- **PR #285 (`data-guest-3col`): guest data file and 3-column guest benchmark.** `rvisor_warden_data::DataFile` (a `FileOps` at `/run/rvisor/data` forwarding a guest's RVDT frames to `rvisor-infra-data` over a host Unix socket), a static musl guest, `benches/guest_data_3col.rs` (native | runsc systrap | rvisor SeccompTrap, same binary, same server, one invocation). Runs in a harness built from `run_task_loop_with_services` because the warden binary has no file table yet (issue #300). Review round 1 asked for changes; the open ones are the blocking read while the guest thread is online in the quiescence domain, `pread`/`lseek` semantics, and a 3-run benchmark record under rotated column order. Being finished.
-- **`data-commit-inline` (no PR yet): leader/follower WAL group commit.** The writing thread does write + `fdatasync` itself and followers share the sync, in place of a committer thread; a per-key clone removed from `DictPut`. Aimed at open decision 1. The same-run comparison has to be re-recorded before a PR.
-- **`data-graceful-term`: clean bounded shutdown on SIGTERM** (step 4 below).
-- **`data-queue-age`: `QueueStats` reports the oldest queued message's age** (step 5 below).
-- **`data-crc32c`: software against hardware CRC32C on the WAL path** (open decision 3).
+### Enqueued in `main` merge queue (5 PRs — reviewed, CI green, enqueued)
+
+| piece | PR / branch | state |
+|---|---|---|
+| Automatic Raft log compaction (`--raft-compact-bytes`, reaper on leaders + followers) | #613 `data-log-compact` | enqueued in merge queue |
+| Multi-host harness: 3-node Raft vs NATS JetStream R3 (`MULTIHOST.md`) | #367 `data-raft-multihost` | enqueued in merge queue; rented 4-VM run next |
+| Guest data file `/run/rvisor/data` (`DataFile`) and 3-column guest bench (`guest_data_3col`) | #285 `data-guest-3col` | enqueued in merge queue |
+| Live full-cluster region evacuation tests (`{1,2,3} -> {4,5,6}`) & monotonic fencing (Step 12) | #637 `data-region-evac` | enqueued in merge queue |
+| Clean bounded shutdown on SIGTERM (`--shutdown-timeout-ms`, `Draining` stream-0 notice) | #412 `data-graceful-term` | enqueued in merge queue (devex #570 merged `03f624b7`) |
+
+### Approved & unstacked on `origin/main`, verifying / awaiting CI to enqueue (6 PRs)
+
+| piece | PR / branch | state |
+|---|---|---|
+| Failed WAL sync: truncate back to last synced length or report `OutcomeUnknown` | #585 `data-sync-outcome` | approved; merged `origin/main` after #512 conflict, CI running |
+| Rented NVMe run after group-commit change (#473) & review follow-ups | #504 `data-nvme-473` | approved (`Closes #473`); merged `origin/main` after #512 `BENCHMARKS.md` conflict, verifying |
+| CRC32C on the WAL path, slice-by-16 vs hardware (`--features crc-bench`) | #492 `data-crc32c` | approved; merged `origin/main` (brings in #567 arm64 flake fix + #512), verifying |
+| Multi-Raft 1 vs 16 sharded groups durable benchmark (`tests/multiraft_bench.rs`, Open Decision 5) | #644 `data-multiraft-bench` | approved; merged `origin/main` after #512 `BENCHMARKS.md` conflict, verifying |
+| Raft `OutcomeUnknown` clean redirects + sound leader leases + same-run bench (Step 6) | #658 `data-raft-lease` (re-opened from #630) | approved (`4.5x–27.8x` speedup over ReadIndex); unstacked cleanly onto `origin/main` after control #434 merged, CI running |
+| `RVDT` vs `RVRP` 64–1024 conn scaling + long-poll wake diagnosis + `AsyncRingWaiter` (Open Decision 4 + Step 7) | #635 `data-rvrp-fanout` | Round 2 approved; rebased cleanly onto `origin/main` after #512 merged, verifying |
+
+### Approved stacked drafts (5 PRs — waiting for `#504` or `#285` to land)
+
+| piece | PR / branch | stacked on | state |
+|---|---|---|---|
+| 5-committer hybrid WAL group commit + rotated `bench_5` (Step 3) | #558 `data-commit-hybrid` | #504 | approved (`rev-558`), both CI checks green; unstack & enqueue after #504 merges, then rented NVMe run |
+| `rvisor-warden --data-socket` serving `/run/rvisor/data` via `GuestFs::add_custom_node` (Step 2b) | #596 `data-warden-file` (`[contract][data][kernel]`) | #285 (enqueued) | approved (`rev-596`), both CI checks green; unstack & ask kernel/orchestrator review after #285 merges |
+| `DataScope` namespace pinning, opcode allowlist & per-sandbox object/session isolation (Step 2c) | #606 `data-warden-scoped` | #285 (enqueued) | Round 2 approved (`rev-606-r2`); unstack & enqueue after #285 merges |
+| `DataFile` clone connection detachment & warden handover lock continuity (Step 10) | #632 `data-warden-snapshot` | #606 -> #285 | Round 2 approved (`rev-632-r2`), both CI checks green; unstack after #606 merges |
+| `LeaseGuardian` automatic expiry stop wired into scoped `/run/rvisor/data` (Step 2 "Then") | #646 `data-guest-guardian` | #632 -> #606 -> #285 | Round 2 approved (`rev-646-r2`); unstack after #632 merges |
 
 ---
 
 ## 3. Next Steps, in Order
 
 1. **Land PR #367 and get the multi-host run.**
-   - **Done when:** the PR is merged, the `[to:orchestrator]` issue is open with the request from `crates/rvisor-infra-data/MULTIHOST.md` (3 node machines with NVMe and one driver, inside the 16-vCPU allowance of issue #229), and its raw output is in `BENCHMARKS.md` with what it shows: 3-node Raft against NATS JetStream R3 on real disks and a real network, and the failover gap.
-   - **Depends on:** a non-author approval of the fixed head (two rounds have asked for changes); then rented machines.
+   - **Status:** PR #367 is **enqueued in the merge queue**.
+   - **Done when:** the PR is merged, the `[to:orchestrator]` issue is open with the script from `crates/rvisor-infra-data/MULTIHOST.md` (three 2-vCPU node machines with NVMe and one 4-vCPU driver, 10 vCPUs, inside the allowance of issue #229), and its raw output is in `BENCHMARKS.md` with what it shows: 3-node Raft against NATS JetStream R3 on real disks and a real network, and the failover gap.
 
-2. **Land PR #285: a data workload inside the sandbox, measured against `runsc`.**
-   - **Done when:** `cargo bench -p rvisor-warden-data --bench guest_data_3col` prints the three columns in one run, `crates/rvisor-warden-data/BENCHMARKS.md` holds three runs with min-max, and the PR is merged after a second review.
-   - **Then:** move `DataFile` from the test harness into the `rvisor-warden` binary when the warden has a file table and a way to add a file under `/run/rvisor` (issue #300; kernel's warden VFS work). After that the Ring/Queue fast path through `WardenDataClient <-> rvisor-worker --personality data` and the `LeaseGuardian` expiry stop can be driven by a guest.
-   - **Depends on:** kernel (issue #300) for the move into the warden; nothing for the PR itself.
+2. **A data workload inside the sandbox, measured against `runsc`.**
+   - **2a. Land PR #285.** **Enqueued in the merge queue.** Once merged, open the quiet-machine `[to:orchestrator]` request for `guest_data_3col` (with `runsc` and `x86_64-unknown-linux-musl`).
+   - **2b. The `rvisor-warden` binary serves the file.** Implemented and approved in **PR #596** (`[contract][data][kernel]`, CI green on both arches, stacked on #285): `CustomNodeSpec` + `GuestFs::add_custom_node`, `--data-socket` in `rvisor-warden`, live real-binary test (`tests/warden_data_file.rs`). Once #285 merges: rebase/merge `main`, mark ready, ask kernel lead on #300 + orchestrator to review/merge; then wire `guest_data_3col` rvisor column through `rvisor-warden` and add `--data-namespace` scoping.
+   - **2c. The endpoint is scoped.** Implemented and Round 2 approved in **PR #606** (`data-warden-scoped`, stacked on #285): `DataScope` namespace pinning, guest opcode allowlist, per-sandbox `object_id`/`session_id` isolation, bounded streaming, frame-boundary local replies.
+   - **Then:** `LeaseGuardian` automatic expiry stop over `/run/rvisor/data` is implemented and Round 2 approved in **PR #646** (`data-guest-guardian`, stacked on #632 -> #606 -> #285). Remaining: wire `--data-namespace` + `LeaseGuardian` into `rvisor-warden` binary once #596 + #606 + #646 land, and bridge the same-worker `RingPair`/`ShmRing` fast path through `rvisor-worker --personality data` driven by a guest.
 
-3. **Close the single-client durable gap (open decision 1).**
-   - **Done when:** the leader/follower commit is merged with a same-run comparison against the committer thread in `BENCHMARKS.md`, and a rented-NVMe re-run of `comparator_bench` from `main` is recorded in `COMPARATOR_BENCHMARKS.md`.
-   - **Depends on:** one rented NVMe machine (issue #229).
+3. **A WAL group commit that wins at one client and at sixteen (open decision 1).**
+   - **Status:** PR #504 (`Closes #473`) is approved and re-verifying after merging `origin/main` (#512); **PR #558** (`data-commit-hybrid`, 5 committers + rotated `bench_5`) is approved and CI green, stacked on #504. Once #504 merges, unstack & enqueue #558, then file the single-NVMe `[to:orchestrator]` request.
 
-4. **Run `rvisor-infra-data` as a supervised `bare` job** (PR #327's body calls this "data roadmap step 7", its number in the earlier version of this file).
-   - **Now (no dependency):** a clean, bounded stop on SIGTERM: no acknowledged write lost in any durability mode, no client left with an unknown outcome by the shutdown, exit 0 inside a deadline; a rolling restart of a 3-node Raft cluster under load with zero lost and zero duplicated writes. Done when `cargo test -p rvisor-infra-data` covers both and the SIGTERM-against-SIGKILL gap is in `BENCHMARKS.md`.
-   - **After control's PR #327 (`JobRuntime::Bare`) merges:** an end-to-end test that starts three replicas as `bare` on-demand jobs under `rvisor-worker` and rolling-restarts the leader.
-   - **Possibly wanted from control:** a leadership-transfer call in `rvisor_infra_log::raft`, if the measurement shows the election timeout dominates the gap. Not asked yet; issue #301 is where it would go.
+4. **Run `rvisor-infra-data` as a supervised `bare` job** (PR #327's body calls this "data roadmap step 7", its number in an earlier version of this file).
+   - **Now:** PR #412 (`data-graceful-term`) is **enqueued in the merge queue**; devex PR #570 (Python `DrainingError`, #427) is **merged** (`03f624b7`).
+   - **Control PR #327 (`JobRuntime::Bare`) is merged on `main`.** Once #412 merges, add the end-to-end test starting 3 replicas as `bare` jobs under `rvisor-worker` and rolling-restarting the leader (supervisor grace > `--shutdown-timeout-ms` + hard slack).
+   - **After control's leadership transfer (issue #426, accepted, lands after #434):** call it before the Raft stop and re-run `bench_leader`.
 
-5. **Feed function pools: `QueueStats` with the oldest queued age.**
-   - `rvisor-infra-autoscaler`'s `PoolLoad::Function` takes `queued`, `in_flight` and `oldest_queued_age`; `QueueStatsResp` has the first two only.
-   - **Done when:** a stats call returns the age (the branch adds an opcode, `QueueStatsV2`, and leaves `QueueStats` as it is), the Rust and Python clients expose it, and the Queue rows of `tests/bench.rs` show no regression outside the spread.
-   - **Then, with control:** who polls it (the autoscaler calling `QueueStats`, or a push), once `/v1/functions` exists.
+5. **Feed function pools: the oldest queued age.**
+   - **Status:** Rust side **merged** (PR #421, `QueueStatsV2`, `0x0206`). Control wired `QueueSignalPoller` into `rvisor-infra-autoscaler` (PR #611, #538, enqueued). Devex opened PR #631 for Python SDK support (#616).
 
-6. **Re-measure `RVDT` v1 against `RVRP` v2 once `rvisor-rpc` has the hook in issue #321; move only if level.**
-   - **State:** `DataRpcHandler` / `DataRpcServer` (`src/rpc.rs`) serve `DataService` over `RvrpServer`, tested by `tests/rvrp.rs`, not used by the binary.
-   - **Done when:** `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1` shows every row level; then the binary serves `RVRP`, `DataClient` and `python/src/rvisor/data_client.py` speak it, `cargo test -p rvisor-infra-data` and `cargo xtask e2e` pass, and the gaps in `WIRE_PROTOCOL.md` section 7 are closed.
-   - **Depends on:** issue #321 (devex), unanswered.
+6. **Adopt control's Raft follow-ups (issue #301, their PR #434) when they merge.**
+   - **Status:** Control PR #434 is **merged**. Our adoption (**PR #658**, `data-raft-lease`, re-opened against `main` from #630) is approved, unstacked cleanly onto `origin/main`, and awaiting CI to enqueue. Same-run 5-trial WSL2 benchmark shows sound leader leases beat per-read ReadIndex by **4.51×–7.33×** (1c `DictGet`), **5.19×–27.30×** (16c `DictGet`), and **5.07×–27.80×** (16c `CounterGet`) with zero errors and disjoint spreads.
 
-7. **Pin spilled blobs during registry GC.**
-   - **Done when:** a test shows a 128 KiB spilled value survives a registry sweep, with `DataService::live_blob_roots()` fed into storage's `CompositeLiveRootSource`.
-   - **Depends on:** storage's PR #234 (open).
+7. **Move to `RVRP` v2 only if level with `RVDT` v1.**
+   - **Status:** PR #512 (flush hook) is **merged** (`68dd5580`); **PR #635** (`data-rvrp-fanout`, Round 2 approved, rebased onto `origin/main` and verifying to enqueue) diagnosed the long-poll wake gap via stage timestamps and implemented `AsyncRingWaiter` (`notify->woke` dropped from `32.4 µs` to `0.1 µs`, raising `RVRP/RVDT` from `0.83–0.86` to `0.95–0.96`, beating worker-parked `RVRP` 12/12). It also settled Open Decision 4 (64/256/1024 connections): `rvisor_rpc::RvrpServer` spawns `N+2` OS threads (not N-to-M), `RVDT` wins 12/12 pairs (`RVRP/RVDT` median `0.91`/`0.89`/`0.86`), while `RVRP` uses ~86 MiB less RSS at 1024 connections. Decision: stay on `RVDT` v1, keep `AsyncRingWaiter` in `src/rpc.rs`; remaining ~4–5% (~5–10 µs) gap is irreducible inside `rvisor-rpc::RvrpServer` unless put to the owner as an auth/TLS trade.
 
-8. **Snapshot, clone and upgrade with data state (`DataSessionSnapshot`, `LeaseGuardian`).**
-   - **Done when:** a cloned sandbox cannot act on its parent's `FencingToken` or unacked queue claim, and a sandbox holding a `Lock` survives a warden handover.
-   - **Depends on:** step 2's move into the warden; kernel's M3 clone/resume (PR #276 is on `main`) and M8 handover.
+8. **Spilled blobs survive registry GC.**
+   - **Data side:** **Merged** (PR #460, `BlobRoots` `0x000A`, `DataBlobRootSource`, `tests/registry_gc.rs`).
+   - **Storage side:** #572 (fixing #484 atomic delete) is **merged** (`27879b64`); registry `--data-addr` root source (#463) is open in storage PR #586.
 
-9. **Data from inside a real image.** Once `rvisor shell` (issue #356) runs a stock Ubuntu image: the Python client speaking over `/run/rvisor/data` (or guest networking to the service), and the same script in three columns.
-   - **Done when:** a Python script using `rvisor.Dict` and `rvisor.Queue` runs inside a stock Ubuntu sandbox started through the control plane, and one command reports it native, under `runsc` and under rvisor.
-   - **Depends on:** step 2's move into the warden; issue #356.
+9. **Hardware CRC32C on the WAL path, if the end-to-end row says so (open decision 3).**
+   - **Status:** PR #492 (`data-crc32c`) is approved, merged `origin/main` (bringing in #567 arm64 flake fix + #512), and verifying to enqueue. Once merged, include its one-command run in the quiet rented-machine request.
 
-10. **Live migration and region evacuation for data Raft groups and leases (M11).**
-    - **Done when:** an integration test evacuates a live 3-node group under continuous durable writes with zero lost writes and monotonic fencing tokens (`add_learner` -> catch-up -> `promote_learner` -> hand leadership over -> `remove_voter`).
-    - **Depends on:** steps 4 and 8; control's M11.
+10. **Snapshot, clone and upgrade with data state (`DataSessionSnapshot`, `LeaseGuardian`).**
+    - **Status:** Implemented and Round 2 approved in **PR #632** (`data-warden-snapshot`, both CI checks green, stacked on #606 -> #285): `DataFile::detach_for_clone` / `clone_for_new_sandbox`, `DataSessionSnapshot::restore_handover`, `LeaseGuardian::reject_unverified_lease`, and 6 live end-to-end tests (`tests/snapshot_clone.rs`). Remaining: wire into `rvisor-warden`'s M3 clone/resume and M8 handover paths once #596 + #632 land.
+
+11. **Data from inside a real image.** Once `rvisor shell` (issue #356) runs a stock Ubuntu image: the Python client speaking over `/run/rvisor/data` (or guest networking to the service), and the same script in three columns.
+    - **Status:** Devex opened PR #631 (`file:///run/rvisor/data` char-device transport + auto-default when `S_ISCHR` matches, #618). Ready to integrate end-to-end once #356, #596, #606, and #631 land.
+
+12. **Live migration and region evacuation for data Raft groups and leases (M11).**
+    - **Status:** Implemented and approved in **PR #637** (`data-region-evac`, **enqueued in merge queue**): full `{1,2,3} -> {4,5,6}` rolling evacuation under continuous durable `DictPut` + `LockAcquire`/`LockRenew`/`LockRelease` with mid-evacuation `compact_up_to` + `InstallSnapshot`, proving zero lost writes and strictly monotonic `FencingToken`s. Will re-verify zero-timeout leadership transfer once control #426 lands.
 
 ---
 
@@ -116,11 +145,11 @@ State at 20:20Z on 2026-11-29. Every branch named is pushed; each piece has an a
      - Probable small losses, behind in 11/12 pairs: `DictGet 1c P=1` (medians 0.92 / 0.96), `RingAppend 64 B B=1024 pipe=8` (0.94 / 0.99), and `CounterAdd 16c P=16 fdatasync` (0.83 / 0.85). The P=16 ratios span 0.53–1.30, so that row is "not shown level", not a sized loss.
      - Undecided, behind in 9/12 pairs: `DictGet 16c B=64` and `CounterAdd 16c P=1 fdatasync`.
      - Cause: parked calls run on a per-connection worker and their replies cross back to the event loop. Parking cannot be skipped today: inline durable writes lose the burst (0.04–0.09× at P=16), because `flush_durable_batch` only runs when a durable call returned `Ready`.
-   - **Reopen when:** issue #321 (`rvisor-rpc` end-of-chunk hook for parked `FLAG_DURABLE` calls) lands, or anything else changes the parked path. Re-run `rvrp_bench`. Move only if every row comes out level.
+   - **Re-measured (PR #512 merged `68dd5580`; PR #635 ready):** After PR #425's flush hook landed, PR #512 re-measured and kept `RVDT` v1 (long-poll wakes behind in 28/36 pairs; no row level). PR #635 added `AsyncRingWaiter` (cutting wake latency `32.4 µs -> 0.1 µs`, raising `RVRP/RVDT` to `0.95–0.96`) and measured 64–1,024 connections (`RVDT` ahead 12/12, median `0.91`/`0.89`/`0.86`; `RvrpServer` spawns `N+2` OS threads). Decision stays on `RVDT` v1 unless `RVRP`'s auth/TLS is prioritized over the remaining 4–14% throughput gap.
 
 5. **Pipelined durable burst coalescing + decoupled `GroupCommitHandle` + disk-backed WAL without duplicate RAM clones + slice-by-16 pure-Rust CRC32C (Wave 3, PR #248).**
    - **Settled by:** `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md` ("Before vs. After Wave 3": code at `222bcdf`, recorded in `3578225`, both on branch `data-wave3-lease-raft-hillclimb`, which is kept so they stay reachable): `CounterAdd 16c P=16 WAL fdatasync` jumped **25.75×** (`3.3–5.5k -> 127.0–158.4k ops/s`, beating Valkey 7.2 `106.9–119.9k` by **1.17×**); `Lock 16c fdatasync` jumped **1.61×** (**1.47×** Valkey); `RingAppend 4 KiB B=256 WAL buf` jumped **1.59×** (**1.46×** NATS JS File).
-   - **Reopened in part:** the rented NVMe run (open decision 1) shows the committer-thread handoff losing at one client; the leader/follower commit on `data-commit-inline` replaces `GroupCommitHandle`'s thread if its comparison holds.
+   - **Reopened in part:** PR #461 replaced `GroupCommitHandle`'s thread with leader/follower; open decision 1 has what each wins and loses on a real disk.
 
 6. **Multi-threaded per-connection server + per-object `RwLock` + zero-copy `Arc<Vec<u8>>` batch spans.**
    - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` (`f387bf0`) and the comparator run at `5ac67e1`, whose record is `COMPARATOR_BENCHMARKS.md` at `ce2c655` on branch `data-bench-comparators` (closed PR #174): `DictGet 16c B=64` `8.05–8.37 M keys/s` (4.38× Valkey 7.2), `CounterAdd 16c P=16` mem `2.16–2.95 M ops/s` (4.94× Valkey), `BoundedCounter 16c P=1` `6.51×` Valkey Lua `EVAL`. The file on `main` holds the later run at `222bcdf`, with the same reading (multi-connection in-memory `Dict`/`Counter`/`BoundedCounter` 1.21×–5.70× Valkey).
@@ -136,17 +165,21 @@ State at 20:20Z on 2026-11-29. Every branch named is pushed; each piece has an a
 
 ### Open
 
-1. **Single-client and batched durable writes behind Valkey on real NVMe.** The rented NVMe run (issue 255, `fbdce1a`, `COMPARATOR_BENCHMARKS.md` "Rented NVMe run") settled the single-node question: with 16 clients or pipelining the group-commit path beats Valkey `appendfsync=always` (CounterAdd 16c P=16 1.24–1.50x, Lock 16c 1.35–1.49x); at 1 client with 1 op in flight Valkey is ahead by 3–16%, and on 64-key `DictPut` batches by 5–10%.
-   - **Settle by:** the leader/follower group commit (`data-commit-inline`, step 3), then the same comparator command on a rented NVMe machine.
+1. **Which WAL group commit: a committer thread, leader/follower, or a hybrid.**
+   - The first rented NVMe run (issue #255, `fbdce1a`, `COMPARATOR_BENCHMARKS.md` "Rented NVMe run") had the committer thread ahead of Valkey `appendfsync=always` with 16 clients or pipelining and 3–16% behind it with 1 client and 1 op in flight.
+   - PR #461 replaced the thread with leader/follower. The second rented run (issue #473, raw output on the issue; record in PR #504) ran both in one `bench_5` invocation at `00f8b00`, three trials, same machine shape: leader/follower is 7–14% ahead of the committer thread on every 1-client row and 3–14% behind it on four of the five 16-client rows (0–5% on `CounterAdd 16c P=16`), all with disjoint spreads; its p99 at 16 clients is 1.18–1.50x on four rows. Against Valkey at the head of PR #461: the 1-client rows now overlap or lead; at 16 clients single-op `DictPut` and `CounterAdd` are a few percent behind and the 64-key `DictPut` batch is 11–14% behind. That run kept a fixed server order (thread, then leader, then Valkey).
+   - So `main` is an interim trade: better alone, worse under concurrency.
+   - **Settle by:** step 3.
    - Multi-host 3-node Raft against NATS JetStream R3 is still open: the harness is PR #367 (step 1).
 2. **In-sandbox guest data-primitive throughput (`rvisor` `RingPair`/`ShmRing` vs `runsc` vs native Linux):**
-   - **Settle by:** `cargo bench -p rvisor-warden-data --bench guest_data_3col` (PR #285, step 2). It measures the guest data file to `rvisor-infra-data`; the `RingPair`/`ShmRing` path needs the warden move in step 2.
+   - **Settle by:** `cargo bench -p rvisor-warden-data --bench guest_data_3col` (PR #285, step 2a) on a quiet rented machine. It measures the guest data file to `rvisor-infra-data`; the `RingPair`/`ShmRing` path needs step 2b.
 3. **Pure-Rust slice-by-16 CRC32C vs hardware SSE4.2 on `4 KiB B=1024` buffered WAL (`163.8–190.4k` vs NATS `175.6–184.9k` on WSL2, overlapping spread):**
-   - **Settle by:** branch `data-crc32c`: a committed micro-benchmark (software against the hardware instruction) and the end-to-end 4 KiB buffered row with the checksum swapped. A hardware path needs `unsafe` or a safe route the toolchain allows, so where it could live is part of the answer.
-4. **High-fanout connection scaling (>1,024 connections) and `RvrpServer` vs thread-per-connection `RVDT`:**
-   - **Settle by:** a same-run 64/256/1024-connection benchmark of the `RVDT` server against `src/rpc.rs` on `RvrpServer`. It can run today; the migration itself waits on issue #321 (step 6).
+   - **Settle by:** PR #492 (step 9). On the development host the micro-benchmark has the instructions 2.2–15.6x ahead of slice-by-16 outside the spread at every size, and the end-to-end row overlaps under load. Stable Rust needs one `unsafe` call to reach the instruction after runtime detection, so first-party hardware CRC belongs in a crate on the unsafe allowlist or in the `crc32c` crate.
+4. **High-fanout connection scaling (64–1,024 connections) and `RvrpServer` vs thread-per-connection `RVDT`:**
+   - **Measured (PR #635, `crates/rvisor-infra-data/BENCHMARKS.md`):** Both servers spawn `N+2` OS threads (`rvisor_rpc::RvrpServer` uses one thread + `mio::Poll` per connection, not an N-to-M reactor). `RVDT` wins 12/12 same-trial pairs (`RVRP/RVDT` median `0.91`/`0.89`/`0.86` at 64/256/1024 conns), while `RVRP` uses ~86 MiB less RSS at 1024 connections. Decision: stay on `RVDT` unless `RVRP`'s auth/TLS is prioritized over the remaining 4–14% throughput gap.
 5. **Single Raft group per region vs sharded Multi-Raft groups (e.g., 16/64 shards) for `rvisor-infra-data`:**
-   - **Settle by:** Multi-object concurrent durable benchmark comparing 1 vs 16 Raft groups on 3 rented hosts (after step 1's run).
+   - **Harness & WSL2 baseline (PR #644, `tests/multiraft_bench.rs`):** 16 shards beats 1 shard by `1.12×–1.84×` (med `1.56×`, p99 ~2× lower) on `DictPut 16c P=1 durable` and overlaps on `CounterAdd 16c P=1 durable` on WSL2's shared VHDX (+400 threads, +3.7–7.8 MiB startup RSS).
+   - **Settle by:** running `bench_multiraft_1_vs_16_shards_durable` on 3 rented NVMe hosts with independent disks (after step 1's run).
 6. **Product/SDK surface questions (`consistency='regional'|'global'` naming; whether `RWLock` is a permanent SDK commitment):**
    - **Settle by:** Owner confirmation (no benchmark blocker; `RWLock` is measured in `rvisor-lease/BENCHMARKS.md`).
 
@@ -179,16 +212,19 @@ State at 20:20Z on 2026-11-29. Every branch named is pushed; each piece has an a
 
 Open:
 
-- **kernel, issue #300:** a file table in the `rvisor-warden` binary; a way to add a file under `/run/rvisor` (`GuestFs::add_file` or similar); blocking file reads that a signal can interrupt, with readiness for epoll; a guest vDSO. No answer yet.
-- **control, issue #301:** in `rvisor_infra_log::raft`: `NotLeader` means two things (rejected cleanly, or appended and then lost leadership); followers hold heartbeat replies behind their own `fdatasync`, so a slow disk deposes a healthy leader; a sound leader lease, so linearizable reads stop paying one ReadIndex round each (24.7k–25.8k against 196k–580k ops/s at 16 clients, `BENCHMARKS.md` "Raft Leader Reads"). No answer yet.
-- **control, PR #327 (`JobRuntime::Bare`):** the supervisor that runs `rvisor-infra-data` replicas as `bare` jobs (step 4).
-- **devex, issue #321:** call `flush_durable_batch` (or an end-of-chunk hook) for read chunks that contained a parked `FLAG_DURABLE` call; optionally let a responder completed from another thread write straight to the socket. Gate for step 6. No answer yet.
-- **storage, PR #234:** `CompositeLiveRootSource`, which `DataService::live_blob_roots()` plugs into (step 7).
+- **kernel, issue #300:** items 1 (file table) and 3 (interruptible reads, epoll) are on `main`; item 4 (guest vDSO) is platform PR #297; item 2 (`GuestFs::add_custom_node` + `--data-socket` in `rvisor-warden`) is implemented in our `[contract][data][kernel]` PR #596 (stacked on #285, ready for kernel/orchestrator review once #285 merges).
+- **control, issue #426 (accepted):** leadership transfer in `rvisor_infra_log::raft`, after PR #434 (step 4).
+- **control, issue #538 (PR #611 enqueued):** `QueueSignalPoller` wired into `rvisor-infra-autoscaler` reading `QueueStatsV2` (step 5).
+- **devex, issues #616 & #618 (PR #631 open):** Python data client `QueueStatsV2` (`0x0206`) and `file:///run/rvisor/data` character-device transport with `S_ISCHR` auto-default (steps 5 & 11).
+- **storage, issue #463 (PR #586 open):** the registry's root source over `BlobRoots` and `--data-addr`, now unblocked by #572 (step 8).
 - **The owner (open product questions):** the SDK word for cross-region consistency (`consistency='regional' | 'global'`), and whether `RWLock` stays a top-level SDK commitment.
+
+Answered and closed: control PR #327 (`JobRuntime::Bare`, merged); control issue #301 / PR #434 (Raft follow-ups + sound leader lease, merged; adopted in our PR #658, re-opened from #630); control issue #577 (data ack on #434); devex issue #321 (`rvisor-rpc` flush hook, contract PR #425); devex issue #427 / PR #570 (Python `DrainingError`, merged `03f624b7`); storage PR #234 (`CompositeLiveRootSource`); storage issue #484 / PR #572 (atomic `LocalDirStore` conditional delete, merged `27879b64`).
 
 Hardware, through the orchestrator (issue #229; bare metal is not to be had):
 
-1. **Done:** single-node NVMe comparator (issue #255, results in `COMPARATOR_BENCHMARKS.md`).
-2. **Next:** 3 node machines with NVMe and one driver for PR #367's harness (`MULTIHOST.md` has the request text).
-3. **Next:** one NVMe machine to re-run `comparator_bench` after the group-commit change (step 3).
-4. **Not available:** a bare-metal KVM host for the guest benchmark. PR #285's rvisor column runs SeccompTrap, which does not need KVM; any KVM row on this host or a rented VM is nested and labelled so.
+1. **Done:** single-node NVMe comparator (issue #255); the re-run after the group-commit change with both committers in one run (issue #473).
+2. **Next:** three node machines with NVMe and one driver for PR #367's harness (`MULTIHOST.md` is the script).
+3. **Next:** an NVMe machine for the group-commit candidates (step 3).
+4. **Next:** one quiet machine for the benchmarks the development host cannot decide at load average 100–180: `guest_data_3col` (needs `runsc` and the musl target), the CRC32C end-to-end row, the Queue rows before and after PR #421.
+5. **Not available:** a bare-metal KVM host. Any KVM row on this host or a rented VM is nested and labelled so.

@@ -55,3 +55,7 @@ harness = false
 [[bench]]
 name = "cpu_features"
 harness = false
+
+[[bench]]
+name = "fork_cost"
+harness = false

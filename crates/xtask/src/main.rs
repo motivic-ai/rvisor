@@ -116,7 +116,7 @@ fn print_usage() {
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
          \x20 bench net [args...]                    Run the network swath's guest TCP bench (`guest_tcp_3col`)\n\
          \x20 bench storage                          Run the storage swath's 3-column benches (rootfs/volume, snapshot)\n\
-         \x20 local-stack [up|smoke] [--no-build] [args...]\n\
+         \x20 local-stack [up|smoke] [--no-build] [--release] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
          \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu]\n\
@@ -144,14 +144,6 @@ fn cmd_check(root: &Path) -> Result<(), String> {
             .current_dir(root)
             .args(["fmt", "--all", "--", "--check"]),
         "cargo fmt",
-    )?;
-
-    println!("==> Checking workspace targets (cargo check --workspace --all-targets)");
-    run_checked(
-        Command::new("cargo")
-            .current_dir(root)
-            .args(["check", "--workspace", "--all-targets"]),
-        "cargo check",
     )?;
 
     println!("==> Running clippy (cargo clippy --workspace --all-targets -- -D warnings)");
@@ -360,6 +352,21 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
             "rvisor-warden",
         ]);
         run_checked(&mut build, "build create-bench binaries (--release)")?;
+    } else if args[0] == "drain"
+        && !args[1..].iter().any(|a| a == "-h" || a == "--help")
+        && flag_value(&args[1..], "--worker").is_some_and(|w| w.eq_ignore_ascii_case("real"))
+        && flag_value(&args[1..], "--bin-dir").is_none()
+    {
+        let mut build = Command::new("cargo");
+        build.current_dir(root).args([
+            "build",
+            "--release",
+            "-p",
+            "rvisor-worker",
+            "-p",
+            "rvisor-warden",
+        ]);
+        run_checked(&mut build, "build drain-bench binaries (--release)")?;
     }
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root);
@@ -443,7 +450,7 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     last
 }
 
-fn build_local_stack_bins(root: &Path, include_warden: bool) -> Result<(), String> {
+fn build_local_stack_bins(root: &Path, include_warden: bool, release: bool) -> Result<(), String> {
     let mut build = Command::new("cargo");
     build.current_dir(root).args([
         "build",
@@ -461,6 +468,7 @@ fn build_local_stack_bins(root: &Path, include_warden: bool) -> Result<(), Strin
     if include_warden {
         build.args(["--bin", "rvisor-worker", "--bin", "rvisor-warden"]);
     }
+    build.args(release.then_some("--release"));
     println!("==> Building fresh local-stack binaries");
     run_checked(&mut build, "build local-stack binaries")?;
     if include_warden {
@@ -492,12 +500,13 @@ fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
     };
 
     let mut no_build = false;
+    let mut release = false;
     let mut forwarded = Vec::with_capacity(rest.len());
     for arg in rest {
-        if arg == "--no-build" {
-            no_build = true;
-        } else {
-            forwarded.push(arg.clone());
+        match arg.as_str() {
+            "--no-build" => no_build = true,
+            "--release" => release = true,
+            _ => forwarded.push(arg.clone()),
         }
     }
 
@@ -508,12 +517,14 @@ fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
     if !no_build && !is_sim && !is_help {
         let include_warden =
             !flag_value(&forwarded, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("null"));
-        build_local_stack_bins(root, include_warden)?;
+        build_local_stack_bins(root, include_warden, release)?;
     }
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["run", "-p", "rvisor", "--", "local", subcmd])
+        .args(["run", "-p", "rvisor"])
+        .args(release.then_some("--release"))
+        .args(["--", "local", subcmd])
         .args(&forwarded);
     run_checked(&mut cmd, "cargo xtask local-stack")
 }
@@ -543,7 +554,7 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
         let include_warden = flag_value(&forwarded, "--worker")
             .is_some_and(|w| w.eq_ignore_ascii_case("real") || w.eq_ignore_ascii_case("warden"));
         if !is_sim {
-            build_local_stack_bins(root, include_warden)?;
+            build_local_stack_bins(root, include_warden, false)?;
         } else {
             run_checked(
                 Command::new("cargo").current_dir(root).args([

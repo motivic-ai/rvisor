@@ -2644,7 +2644,7 @@ impl<P: Platform> MmManager<P> {
 
                     let mut scan_va = cur_va;
                     let mut any_shared = false;
-                    let mut need_shared_file_fault: Option<u64> = None;
+                    let mut need_fault: Option<u64> = None;
                     while scan_va < target_end {
                         let Some(run) = active.find(scan_va) else {
                             break;
@@ -2657,8 +2657,7 @@ impl<P: Platform> MmManager<P> {
                             && !run.installed_prot.is_some_and(|p| p.write())
                         {
                             if scan_va == cur_va {
-                                need_shared_file_fault =
-                                    Some(align_down(scan_va, self.layout.page_size));
+                                need_fault = Some(align_down(scan_va, self.layout.page_size));
                             }
                             break;
                         }
@@ -2672,16 +2671,20 @@ impl<P: Platform> MmManager<P> {
                             .slice
                             .subrange(rel_start_page, page_count)
                             .map_err(MmError::from)?;
-                        if run.flags.is_private()
+                        let needs_cow = run.flags.is_private()
                             && ((run.file_content.is_valid() && !run.is_cow_private)
-                                || self.pool.is_shared(target_slice))
-                        {
-                            any_shared = true;
+                                || self.pool.is_shared(target_slice));
+                        if !needs_cow && stale_exec_view(&run) {
+                            if scan_va == cur_va {
+                                need_fault = Some(align_down(scan_va, self.layout.page_size));
+                            }
+                            break;
                         }
+                        any_shared |= needs_cow;
                         scan_va = sub_end;
                     }
 
-                    if let Some(fault_va) = need_shared_file_fault {
+                    if let Some(fault_va) = need_fault {
                         outcome = Step::NeedFault(fault_va);
                         break;
                     }
@@ -2875,6 +2878,22 @@ impl<P: Platform> MmManager<P> {
             .try_read()
             .expect("mapping_lock guarantees reader safety");
         Ok(idx.to_infos())
+    }
+
+    /// Bytes of private writable mappings other than stacks: Linux `mm->data_vm`,
+    /// what `RLIMIT_DATA` limits.
+    pub fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        let data = |v: &VmaInfo| {
+            v.flags.contains(MappingFlags::PRIVATE)
+                && !v.flags.contains(MappingFlags::STACK)
+                && v.prot.contains(Prot::WRITE)
+        };
+        Ok(self
+            .list_vmas(as_handle)?
+            .iter()
+            .filter(|v| data(v))
+            .map(|v| v.len())
+            .sum())
     }
 
     /// Look up the VMA covering `addr`, if any.
@@ -3303,9 +3322,10 @@ impl<P: Platform> MmManager<P> {
                         copied: copied_so_far + local_written,
                     });
                 }
-                if run.file_content.is_valid()
+                if (run.file_content.is_valid()
                     && run.flags.is_shared()
-                    && !run.installed_prot.is_some_and(|p| p.write())
+                    && !run.installed_prot.is_some_and(|p| p.write()))
+                    || stale_exec_view(&run)
                 {
                     break;
                 }
@@ -4059,6 +4079,20 @@ impl<P: Platform> Drop for MmManager<P> {
             let _ = self.pool.release_range(page.slice);
         }
     }
+}
+
+/// An executable page that a platform may show some guest from its own copy (x86-64
+/// systrap patches syscall sites in pages it maps `R|X`): installed here without write
+/// (an ended fork or a snapshot write-protected it), or `MAP_SHARED` and not installed
+/// here (another space may map it). A kernel write takes the fault path first so the
+/// platform's `protect` or writable `map` drops such copies.
+#[inline]
+fn stale_exec_view(run: &ActiveRun) -> bool {
+    run.vma_prot.exec()
+        && match run.installed_prot {
+            Some(p) => !p.write(),
+            None => run.flags.is_shared(),
+        }
 }
 
 #[inline]

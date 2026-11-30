@@ -186,6 +186,45 @@ pub enum AllocatorCommand {
         was_used: bool,
     },
     ReapExpiredQuarantine,
+    /// Mark `public_ip` in `pool` as draining: refuses new allocations while keeping existing
+    /// allocated blocks active and routable.
+    BeginIpDrain {
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+    },
+    /// Permanently retire a fully drained `public_ip` from `pool`.
+    RetireDrainedIp {
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+    },
+}
+
+/// Live drain status of a public IPv4 address within a pool.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IpDrainStatus {
+    pub public_ip: Ipv4Addr,
+    pub registered: bool,
+    pub draining: bool,
+    pub active_blocks: usize,
+    pub quarantined_blocks: usize,
+}
+
+impl Default for IpDrainStatus {
+    fn default() -> Self {
+        Self {
+            public_ip: Ipv4Addr::UNSPECIFIED,
+            registered: false,
+            draining: false,
+            active_blocks: 0,
+            quarantined_blocks: 0,
+        }
+    }
+}
+
+impl IpDrainStatus {
+    pub const fn is_fully_drained(&self) -> bool {
+        self.registered && self.draining && self.active_blocks == 0 && self.quarantined_blocks == 0
+    }
 }
 
 /// Event emitted when an [`AllocatorCommand`] commits cleanly.
@@ -218,6 +257,11 @@ pub enum AllocatorEvent {
     QuarantineReaped {
         reclaimed_blocks: usize,
     },
+    IpDrainStarted(IpDrainStatus),
+    IpRetired {
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+    },
 }
 
 /// Errors produced by [`PortBlockAllocator`].
@@ -236,6 +280,14 @@ pub enum AllocatorError {
     InvalidConfig,
     /// A replicated request id was already used for a different command.
     RequestIdReused,
+    /// The target IPv4 address is not registered in the specified pool.
+    IpNotRegistered(Ipv4Addr),
+    /// The target IPv4 address cannot be retired until it is draining with zero active and quarantined blocks.
+    IpNotDrained {
+        public_ip: Ipv4Addr,
+        active_blocks: usize,
+        quarantined_blocks: usize,
+    },
 }
 
 impl fmt::Display for AllocatorError {
@@ -258,6 +310,15 @@ impl fmt::Display for AllocatorError {
             ),
             Self::InvalidConfig => write!(f, "invalid port-block pool configuration"),
             Self::RequestIdReused => write!(f, "request id already used for another command"),
+            Self::IpNotRegistered(ip) => write!(f, "address {ip} is not registered in pool"),
+            Self::IpNotDrained {
+                public_ip,
+                active_blocks,
+                quarantined_blocks,
+            } => write!(
+                f,
+                "address {public_ip} is not fully drained (active_blocks={active_blocks}, quarantined_blocks={quarantined_blocks})"
+            ),
         }
     }
 }
@@ -344,6 +405,7 @@ struct PoolState {
     leased_chunk_blocks: usize,
     free_queue: VecDeque<SlotRef>,
     quarantine_queue: VecDeque<QuarantineEntry>,
+    draining_ips: HashSet<Ipv4Addr>,
 }
 
 /// How many recent replicated requests [`PortBlockStateMachine`] remembers for retry dedupe.
@@ -563,6 +625,16 @@ impl PortBlockAllocator {
                 let reclaimed_blocks = self.reap_all_expired(now_ms);
                 Ok(AllocatorEvent::QuarantineReaped { reclaimed_blocks })
             }
+            AllocatorCommand::BeginIpDrain { pool, public_ip } => {
+                let effective_now = self.advance_clock(now_ms);
+                self.reap_pool_expired_inner(pool, effective_now);
+                let status = self.begin_ip_drain(pool, public_ip)?;
+                Ok(AllocatorEvent::IpDrainStarted(status))
+            }
+            AllocatorCommand::RetireDrainedIp { pool, public_ip } => {
+                self.retire_drained_ip(pool, public_ip, now_ms)?;
+                Ok(AllocatorEvent::IpRetired { pool, public_ip })
+            }
         }
     }
 
@@ -654,10 +726,19 @@ impl PortBlockAllocator {
             .pools
             .get_mut(&pool)
             .ok_or(AllocatorError::PoolNotFound(pool))?;
-        let slot_ref = ps
-            .free_queue
-            .pop_front()
-            .ok_or(AllocatorError::PoolExhausted(pool))?;
+        let queue_len = ps.free_queue.len();
+        let mut chosen = None;
+        for _ in 0..queue_len {
+            let candidate = ps.free_queue.pop_front().unwrap();
+            let ip = self.addresses[candidate.addr_idx].ip;
+            if ps.draining_ips.contains(&ip) {
+                ps.free_queue.push_back(candidate);
+            } else {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        let slot_ref = chosen.ok_or(AllocatorError::PoolExhausted(pool))?;
 
         let addr = &mut self.addresses[slot_ref.addr_idx];
         debug_assert_eq!(addr.slots[slot_ref.block_idx as usize], SlotState::Free);
@@ -696,17 +777,30 @@ impl PortBlockAllocator {
             .pools
             .get_mut(&pool)
             .ok_or(AllocatorError::PoolNotFound(pool))?;
-        if ps.free_queue.len() < need {
+        let non_draining_free = ps
+            .free_queue
+            .iter()
+            .filter(|s| !ps.draining_ips.contains(&self.addresses[s.addr_idx].ip))
+            .count();
+        if non_draining_free < need {
             return Err(AllocatorError::PoolExhausted(pool));
         }
 
         let mut granted_refs = Vec::with_capacity(need);
         let worker_list = self.worker_chunks.entry(worker_id).or_default();
         for _ in 0..need {
-            let slot_ref = ps
-                .free_queue
-                .pop_front()
-                .expect("checked free_queue.len() >= need");
+            let slot_ref = loop {
+                let candidate = ps
+                    .free_queue
+                    .pop_front()
+                    .expect("checked non_draining_free >= need");
+                let ip = self.addresses[candidate.addr_idx].ip;
+                if ps.draining_ips.contains(&ip) {
+                    ps.free_queue.push_back(candidate);
+                } else {
+                    break candidate;
+                }
+            };
             let addr = &mut self.addresses[slot_ref.addr_idx];
             debug_assert_eq!(addr.slots[slot_ref.block_idx as usize], SlotState::Free);
             addr.slots[slot_ref.block_idx as usize] = SlotState::LeasedChunk {
@@ -997,6 +1091,177 @@ impl PortBlockAllocator {
         total
     }
 
+    /// Begin draining `public_ip` in `pool`.
+    ///
+    /// Idempotent: marks `public_ip` as draining so future block/chunk allocations skip it while
+    /// keeping all existing allocated blocks active and routable.
+    pub fn begin_ip_drain(
+        &mut self,
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+    ) -> Result<IpDrainStatus, AllocatorError> {
+        let Some(&addr_idx) = self.ip_to_addr_idx.get(&public_ip) else {
+            return Err(AllocatorError::IpNotRegistered(public_ip));
+        };
+        if self.addresses[addr_idx].pool != pool {
+            return Err(AllocatorError::IpNotRegistered(public_ip));
+        }
+        let ps = self
+            .pools
+            .get_mut(&pool)
+            .ok_or(AllocatorError::IpNotRegistered(public_ip))?;
+        ps.draining_ips.insert(public_ip);
+        // Move draining IP's free slots to the back of free_queue so healthy IPs stay O(1) at front.
+        let mut healthy = VecDeque::with_capacity(ps.free_queue.len());
+        let mut draining = VecDeque::new();
+        while let Some(s) = ps.free_queue.pop_front() {
+            if ps.draining_ips.contains(&self.addresses[s.addr_idx].ip) {
+                draining.push_back(s);
+            } else {
+                healthy.push_back(s);
+            }
+        }
+        healthy.append(&mut draining);
+        ps.free_queue = healthy;
+        Ok(self.ip_drain_status(pool, public_ip, self.last_time_ms))
+    }
+
+    /// Inspect live drain status for `public_ip` in `pool` at monotonic timestamp `now_ms`.
+    ///
+    /// Expired quarantines (`expires_at_ms <= max(now_ms, last_time_ms)`) are not counted as
+    /// quarantined.
+    pub fn ip_drain_status(&self, pool: PoolId, public_ip: Ipv4Addr, now_ms: u64) -> IpDrainStatus {
+        let Some(&addr_idx) = self.ip_to_addr_idx.get(&public_ip) else {
+            return IpDrainStatus {
+                public_ip,
+                registered: false,
+                draining: false,
+                active_blocks: 0,
+                quarantined_blocks: 0,
+            };
+        };
+        let addr = &self.addresses[addr_idx];
+        if addr.pool != pool {
+            return IpDrainStatus {
+                public_ip,
+                registered: false,
+                draining: false,
+                active_blocks: 0,
+                quarantined_blocks: 0,
+            };
+        }
+        let effective_now = now_ms.max(self.last_time_ms);
+        let draining = self
+            .pools
+            .get(&pool)
+            .is_some_and(|ps| ps.draining_ips.contains(&public_ip));
+        let mut active_blocks = 0usize;
+        let mut quarantined_blocks = 0usize;
+        for &slot in &addr.slots {
+            match slot {
+                SlotState::Free => {}
+                SlotState::Assigned { .. } | SlotState::LeasedChunk { .. } => {
+                    active_blocks += 1;
+                }
+                SlotState::Quarantined { expires_at_ms } => {
+                    if expires_at_ms > effective_now {
+                        quarantined_blocks += 1;
+                    }
+                }
+            }
+        }
+        IpDrainStatus {
+            public_ip,
+            registered: true,
+            draining,
+            active_blocks,
+            quarantined_blocks,
+        }
+    }
+
+    /// Permanently retire a fully drained `public_ip` from `pool` after reaping expired quarantines.
+    pub fn retire_drained_ip(
+        &mut self,
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+        now_ms: u64,
+    ) -> Result<(), AllocatorError> {
+        let effective_now = self.advance_clock(now_ms);
+        self.reap_pool_expired_inner(pool, effective_now);
+
+        let Some(&removed_idx) = self.ip_to_addr_idx.get(&public_ip) else {
+            return Err(AllocatorError::IpNotRegistered(public_ip));
+        };
+        if self.addresses[removed_idx].pool != pool {
+            return Err(AllocatorError::IpNotRegistered(public_ip));
+        }
+
+        let status = self.ip_drain_status(pool, public_ip, effective_now);
+        if !status.is_fully_drained() {
+            return Err(AllocatorError::IpNotDrained {
+                public_ip,
+                active_blocks: status.active_blocks,
+                quarantined_blocks: status.quarantined_blocks,
+            });
+        }
+
+        let blocks_removed = self.addresses[removed_idx].slots.len();
+        let remove_pool = {
+            let ps = self
+                .pools
+                .get_mut(&pool)
+                .ok_or(AllocatorError::IpNotRegistered(public_ip))?;
+            ps.free_queue.retain(|s| s.addr_idx != removed_idx);
+            ps.quarantine_queue
+                .retain(|q| q.slot.addr_idx != removed_idx);
+            ps.draining_ips.remove(&public_ip);
+            ps.ip_count = ps.ip_count.saturating_sub(1);
+            ps.total_blocks = ps.total_blocks.saturating_sub(blocks_removed);
+            ps.ip_count == 0
+        };
+        if remove_pool {
+            self.pools.remove(&pool);
+        }
+
+        self.ip_to_addr_idx.remove(&public_ip);
+        let last_idx = self.addresses.len() - 1;
+        self.addresses.swap_remove(removed_idx);
+
+        if removed_idx < self.addresses.len() {
+            let moved_ip = self.addresses[removed_idx].ip;
+            let moved_pool = self.addresses[removed_idx].pool;
+            self.ip_to_addr_idx.insert(moved_ip, removed_idx);
+            if let Some(ps) = self.pools.get_mut(&moved_pool) {
+                for s in &mut ps.free_queue {
+                    if s.addr_idx == last_idx {
+                        s.addr_idx = removed_idx;
+                    }
+                }
+                for q in &mut ps.quarantine_queue {
+                    if q.slot.addr_idx == last_idx {
+                        q.slot.addr_idx = removed_idx;
+                    }
+                }
+            }
+            for list in self.sandbox_blocks.values_mut() {
+                for s in list {
+                    if s.addr_idx == last_idx {
+                        s.addr_idx = removed_idx;
+                    }
+                }
+            }
+            for list in self.worker_chunks.values_mut() {
+                for s in list {
+                    if s.addr_idx == last_idx {
+                        s.addr_idx = removed_idx;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// `O(1)` lookup of the owning [`JobId`] for `(public_ip, port)`.
     ///
     /// Returns `None` for unregistered IPs, out-of-range ports, free blocks, non-detached worker
@@ -1212,6 +1477,22 @@ impl PortBlockAllocator {
             }
         }
 
+        // v3: draining IPv4 addresses in canonical `(PoolId, Ipv4Addr)` order.
+        let mut draining_entries: Vec<(PoolId, Ipv4Addr)> = Vec::new();
+        for (&pid, ps) in &self.pools {
+            for &ip in &ps.draining_ips {
+                draining_entries.push((pid, ip));
+            }
+        }
+        draining_entries.sort_unstable();
+        let drain_count = u32::try_from(draining_entries.len())
+            .map_err(|_| "draining IP count exceeds u32::MAX".to_owned())?;
+        out.extend_from_slice(&drain_count.to_le_bytes());
+        for (pid, ip) in draining_entries {
+            encode_pool_id(pid, &mut out);
+            out.extend_from_slice(&ip.octets());
+        }
+
         let crc = crc32_ieee(&out[SNAP_HEADER_LEN..]);
         out[0..4].copy_from_slice(&SNAP_MAGIC);
         out[4..6].copy_from_slice(&SNAP_VERSION.to_le_bytes());
@@ -1237,7 +1518,7 @@ impl PortBlockAllocator {
             ));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        if version != 1 && version != SNAP_VERSION {
+        if version != 1 && version != 2 && version != SNAP_VERSION {
             return Err(format!(
                 "unsupported port-block snapshot version: {version}"
             ));
@@ -1464,6 +1745,31 @@ impl PortBlockAllocator {
             }
         }
 
+        if version >= 3 {
+            let drain_count = r.read_u32()? as usize;
+            if drain_count > r.remaining() / 5 {
+                return Err("port-block snapshot draining IP count exceeds remaining bytes".into());
+            }
+            for _ in 0..drain_count {
+                let pid = r.read_pool_id()?;
+                let ip = r.read_ipv4()?;
+                let &addr_idx = ip_to_addr_idx.get(&ip).ok_or_else(|| {
+                    format!("port-block snapshot draining IP {ip} is not registered")
+                })?;
+                if addresses[addr_idx].pool != pid {
+                    return Err(format!(
+                        "port-block snapshot draining IP {ip} pool mismatch"
+                    ));
+                }
+                let ps = pools.get_mut(&pid).ok_or_else(|| {
+                    format!("port-block snapshot draining IP pool {pid:?} not found")
+                })?;
+                if !ps.draining_ips.insert(ip) {
+                    return Err(format!("duplicate draining IP {ip} in port-block snapshot"));
+                }
+            }
+        }
+
         r.finish()?;
 
         Ok(Self {
@@ -1528,6 +1834,8 @@ const CMD_TAG_RELEASE_WORKER_CHUNK: u8 = 7;
 const CMD_TAG_RELEASE_SANDBOX: u8 = 8;
 const CMD_TAG_RELEASE_BLOCK: u8 = 9;
 const CMD_TAG_REAP_EXPIRED_QUARANTINE: u8 = 10;
+const CMD_TAG_BEGIN_IP_DRAIN: u8 = 11;
+const CMD_TAG_RETIRE_DRAINED_IP: u8 = 12;
 
 const POOL_TAG_SHARED: u8 = 0;
 const POOL_TAG_TENANT: u8 = 1;
@@ -1548,6 +1856,8 @@ const EV_TAG_CHUNK_ALLOCATED: u8 = 4;
 const EV_TAG_BLOCK_DETACHED: u8 = 5;
 const EV_TAG_BLOCKS_RELEASED: u8 = 6;
 const EV_TAG_QUARANTINE_REAPED: u8 = 7;
+const EV_TAG_IP_DRAIN_STARTED: u8 = 8;
+const EV_TAG_IP_RETIRED: u8 = 9;
 
 const ERR_TAG_ADDRESS_ALREADY_REGISTERED: u8 = 1;
 const ERR_TAG_POOL_NOT_FOUND: u8 = 2;
@@ -1557,9 +1867,11 @@ const ERR_TAG_BLOCK_NOT_ASSIGNED: u8 = 5;
 const ERR_TAG_BLOCK_NOT_IN_WORKER_CHUNK: u8 = 6;
 const ERR_TAG_INVALID_CONFIG: u8 = 7;
 const ERR_TAG_REQUEST_ID_REUSED: u8 = 8;
+const ERR_TAG_IP_NOT_REGISTERED: u8 = 9;
+const ERR_TAG_IP_NOT_DRAINED: u8 = 10;
 
 const SNAP_MAGIC: [u8; 4] = *b"RVPB";
-const SNAP_VERSION: u16 = 2;
+const SNAP_VERSION: u16 = 3;
 const SNAP_HEADER_LEN: usize = 16;
 
 impl AllocatorCommand {
@@ -1678,6 +1990,16 @@ impl AllocatorCommand {
             Self::ReapExpiredQuarantine => {
                 out.push(CMD_TAG_REAP_EXPIRED_QUARANTINE);
             }
+            Self::BeginIpDrain { pool, public_ip } => {
+                out.push(CMD_TAG_BEGIN_IP_DRAIN);
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&public_ip.octets());
+            }
+            Self::RetireDrainedIp { pool, public_ip } => {
+                out.push(CMD_TAG_RETIRE_DRAINED_IP);
+                encode_pool_id(*pool, &mut out);
+                out.extend_from_slice(&public_ip.octets());
+            }
         }
         Ok(out)
     }
@@ -1787,6 +2109,16 @@ impl AllocatorCommand {
                 }
             }
             CMD_TAG_REAP_EXPIRED_QUARANTINE => Self::ReapExpiredQuarantine,
+            CMD_TAG_BEGIN_IP_DRAIN => {
+                let pool = r.read_pool_id()?;
+                let public_ip = r.read_ipv4()?;
+                Self::BeginIpDrain { pool, public_ip }
+            }
+            CMD_TAG_RETIRE_DRAINED_IP => {
+                let pool = r.read_pool_id()?;
+                let public_ip = r.read_ipv4()?;
+                Self::RetireDrainedIp { pool, public_ip }
+            }
             other => return Err(format!("unknown allocator command tag: {other}")),
         };
         r.finish()?;
@@ -1876,6 +2208,19 @@ fn encode_apply_reply(res: Result<AllocatorEvent, AllocatorError>) -> Vec<u8> {
                     out.push(EV_TAG_QUARANTINE_REAPED);
                     out.extend_from_slice(&(reclaimed_blocks as u64).to_le_bytes());
                 }
+                AllocatorEvent::IpDrainStarted(status) => {
+                    out.push(EV_TAG_IP_DRAIN_STARTED);
+                    out.extend_from_slice(&status.public_ip.octets());
+                    out.push(u8::from(status.registered));
+                    out.push(u8::from(status.draining));
+                    out.extend_from_slice(&(status.active_blocks as u64).to_le_bytes());
+                    out.extend_from_slice(&(status.quarantined_blocks as u64).to_le_bytes());
+                }
+                AllocatorEvent::IpRetired { pool, public_ip } => {
+                    out.push(EV_TAG_IP_RETIRED);
+                    encode_pool_id(pool, &mut out);
+                    out.extend_from_slice(&public_ip.octets());
+                }
             }
         }
         Err(err) => {
@@ -1918,6 +2263,20 @@ fn encode_apply_reply(res: Result<AllocatorEvent, AllocatorError>) -> Vec<u8> {
                 }
                 AllocatorError::RequestIdReused => {
                     out.push(ERR_TAG_REQUEST_ID_REUSED);
+                }
+                AllocatorError::IpNotRegistered(ip) => {
+                    out.push(ERR_TAG_IP_NOT_REGISTERED);
+                    out.extend_from_slice(&ip.octets());
+                }
+                AllocatorError::IpNotDrained {
+                    public_ip,
+                    active_blocks,
+                    quarantined_blocks,
+                } => {
+                    out.push(ERR_TAG_IP_NOT_DRAINED);
+                    out.extend_from_slice(&public_ip.octets());
+                    out.extend_from_slice(&(active_blocks as u64).to_le_bytes());
+                    out.extend_from_slice(&(quarantined_blocks as u64).to_le_bytes());
                 }
             }
         }
@@ -2023,6 +2382,27 @@ fn decode_apply_reply(bytes: &[u8]) -> Result<AllocatorEvent, ReplicatedAllocato
                         r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
                     AllocatorEvent::QuarantineReaped { reclaimed_blocks }
                 }
+                EV_TAG_IP_DRAIN_STARTED => {
+                    let public_ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    let registered = r.read_bool().map_err(ReplicatedAllocatorError::Codec)?;
+                    let draining = r.read_bool().map_err(ReplicatedAllocatorError::Codec)?;
+                    let active_blocks =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    let quarantined_blocks =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    AllocatorEvent::IpDrainStarted(IpDrainStatus {
+                        public_ip,
+                        registered,
+                        draining,
+                        active_blocks,
+                        quarantined_blocks,
+                    })
+                }
+                EV_TAG_IP_RETIRED => {
+                    let pool = r.read_pool_id().map_err(ReplicatedAllocatorError::Codec)?;
+                    let public_ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorEvent::IpRetired { pool, public_ip }
+                }
                 other => {
                     return Err(ReplicatedAllocatorError::Codec(format!(
                         "unknown allocator event tag: {other}"
@@ -2070,6 +2450,22 @@ fn decode_apply_reply(bytes: &[u8]) -> Result<AllocatorEvent, ReplicatedAllocato
                 }
                 ERR_TAG_INVALID_CONFIG => AllocatorError::InvalidConfig,
                 ERR_TAG_REQUEST_ID_REUSED => AllocatorError::RequestIdReused,
+                ERR_TAG_IP_NOT_REGISTERED => {
+                    let ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    AllocatorError::IpNotRegistered(ip)
+                }
+                ERR_TAG_IP_NOT_DRAINED => {
+                    let public_ip = r.read_ipv4().map_err(ReplicatedAllocatorError::Codec)?;
+                    let active_blocks =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    let quarantined_blocks =
+                        r.read_u64().map_err(ReplicatedAllocatorError::Codec)? as usize;
+                    AllocatorError::IpNotDrained {
+                        public_ip,
+                        active_blocks,
+                        quarantined_blocks,
+                    }
+                }
                 other => {
                     return Err(ReplicatedAllocatorError::Codec(format!(
                         "unknown allocator error tag: {other}"
@@ -2487,7 +2883,8 @@ impl ReplicatedPortBlockGroup {
 
     /// Propose any [`AllocatorCommand`] at timestamp `now_ms` through Raft and wait for commit.
     ///
-    /// A `Timeout` or `NotLeader` error does not mean the command was not applied. Pick one
+    /// A `Timeout` or `OutcomeUnknown` error does not mean the command was not applied
+    /// (`NotLeader` means the proposal was never appended). Pick one
     /// `request_id` per logical operation and pass the same one on every retry: the group
     /// applies it at most once and answers retries with the original reply while the request
     /// is still in the window ([`RECENT_REQUEST_WINDOW`] requests, [`RECENT_REQUEST_BYTES`]).
@@ -2735,6 +3132,57 @@ impl ReplicatedPortBlockGroup {
                 "unexpected event for ReapExpiredQuarantine: {other:?}"
             ))),
         }
+    }
+
+    /// Begin draining `public_ip` in `pool` via Raft consensus.
+    ///
+    /// Refuses new allocations from `public_ip` while keeping existing allocated blocks active and
+    /// routable across the cluster.
+    pub fn begin_ip_drain(
+        &self,
+        request_id: RequestId,
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+        now_ms: u64,
+    ) -> Result<IpDrainStatus, ReplicatedAllocatorError> {
+        match self.propose_command(
+            request_id,
+            AllocatorCommand::BeginIpDrain { pool, public_ip },
+            now_ms,
+        )? {
+            AllocatorEvent::IpDrainStarted(status) => Ok(status),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for BeginIpDrain: {other:?}"
+            ))),
+        }
+    }
+
+    /// Permanently retire a fully drained `public_ip` from `pool` via Raft consensus.
+    pub fn retire_drained_ip(
+        &self,
+        request_id: RequestId,
+        pool: PoolId,
+        public_ip: Ipv4Addr,
+        now_ms: u64,
+    ) -> Result<(), ReplicatedAllocatorError> {
+        match self.propose_command(
+            request_id,
+            AllocatorCommand::RetireDrainedIp { pool, public_ip },
+            now_ms,
+        )? {
+            AllocatorEvent::IpRetired { .. } => Ok(()),
+            other => Err(ReplicatedAllocatorError::Codec(format!(
+                "unexpected event for RetireDrainedIp: {other:?}"
+            ))),
+        }
+    }
+
+    /// Read-only query of live drain status for `public_ip` in `pool` on local applied state.
+    pub fn ip_drain_status(&self, pool: PoolId, public_ip: Ipv4Addr, now_ms: u64) -> IpDrainStatus {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ip_drain_status(pool, public_ip, now_ms)
     }
 
     /// Fast `O(1)` lookup of the committed owning [`JobId`] for `(public_ipv4, port)`.
@@ -3920,10 +4368,10 @@ mod tests {
         let stats = alloc.pool_stats(PoolId::Shared).unwrap();
         assert_eq!((stats.assigned_blocks, stats.quarantined_blocks), (1, 1));
         assert!(alloc.recent_requests.order.is_empty());
-        let v2 = alloc.encode_snapshot().unwrap();
-        assert_eq!(u16::from_le_bytes([v2[4], v2[5]]), SNAP_VERSION);
+        let v3 = alloc.encode_snapshot().unwrap();
+        assert_eq!(u16::from_le_bytes([v3[4], v3[5]]), SNAP_VERSION);
         assert_eq!(
-            &v2[SNAP_HEADER_LEN..v2.len() - 4],
+            &v3[SNAP_HEADER_LEN..v3.len() - 8],
             &bytes[SNAP_HEADER_LEN..]
         );
     }

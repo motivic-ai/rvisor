@@ -13,11 +13,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use rvisor_blob::{BlobId, BlobStore};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
 use rvisor_kernel_core::Platform;
-use rvisor_kernel_core::kind::{AddressSpace, Task};
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_sys::VcpuRegistry;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
-use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
@@ -97,10 +96,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) tasks: Arc<TaskTables>,
     pub(crate) quiescence: Arc<QuiescenceDomain>,
     pub(crate) mm: Weak<MmManager<P>>,
-    pub(crate) as_handle: Handle<AddressSpace>,
     pub(crate) as_raw_id: u64,
-    /// Init task; its current address space (it changes on `execve`) is captured.
-    pub(crate) init_task: Handle<Task>,
     pub(crate) vcpus: Arc<VcpuRegistry>,
     pub(crate) stw: StopTheWorldCoordinator,
     pub(crate) exited: Arc<AtomicBool>,
@@ -129,8 +125,10 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
-        // write-protect & freeze extents, capture live task regs/FP/restart state,
-        // resume guest immediately, then drop `mm` and `gate` before hashing/uploading.
+        // verify live task count and resolve its current AddressSpace *under STW*
+        // (preventing races with concurrent exit or `execve` AS swap), write-protect
+        // & freeze extents, capture live task regs/FP/restart state, resume guest
+        // immediately, then drop `mm` and `gate` before hashing/uploading.
         let (frozen, _commit) = 'phase1: {
             if self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
@@ -143,23 +141,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 return Err(WardenError::SandboxExited);
             };
             let commit = self.commit_gate.read().unwrap_or_else(|e| e.into_inner());
-            if self.tasks.alive_tasks().len() > 1 {
-                return Err(multi_task_unsupported());
-            }
-            let as_handle = {
-                let thread = self.quiescence.register();
-                self.tasks
-                    .task_handles(&thread, self.init_task)
-                    .map_or(self.as_handle, |h| h.address_space)
-            };
-            let spaces = [(self.as_raw_id, as_handle)];
+            check_live_tasks(self.tasks.alive_tasks().len())?;
             let input = CaptureInput {
                 tasks: &self.tasks,
                 stw: &self.stw,
                 quiescence: &self.quiescence,
                 clock_rebase: Some(self.tasks.clock_rebase()),
                 mm: Some(mm.as_ref()),
-                address_spaces: &spaces,
+                address_spaces: &[],
                 file_contents: &[],
                 tables: &[],
                 secrets_provider: None,
@@ -177,27 +166,48 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             }
             let _vdso_freeze = VdsoFreezeGuard(self.vdso.as_deref());
             let kick = |task| self.vcpus.kick_task(task);
-            let check = || self.fs_guard.check();
+            let mut stw_err: Option<WardenError> = None;
+            let res = SnapshotEngine::prepare_snapshot_stopped_with(
+                &input,
+                options,
+                &lineage_guard,
+                kick,
+                || {
+                    self.fs_guard.check()?;
+                    let alive = self.tasks.alive_tasks();
+                    if let Err(err) = check_live_tasks(alive.len()) {
+                        stw_err = Some(err);
+                        return Err(SnapshotError::InvalidArgument(
+                            "sandbox live task count changed before STW".into(),
+                        ));
+                    }
+                    let thread = self.quiescence.register();
+                    let Some(handles) = self.tasks.task_handles(&thread, alive[0]) else {
+                        stw_err = Some(WardenError::SandboxExited);
+                        return Err(SnapshotError::InvalidArgument(
+                            "sandbox task exited before STW".into(),
+                        ));
+                    };
+                    if !handles.address_space.is_valid() {
+                        stw_err = Some(WardenError::SandboxExited);
+                        return Err(SnapshotError::InvalidArgument(
+                            "sandbox address space released before STW".into(),
+                        ));
+                    }
+                    Ok(vec![(self.as_raw_id, handles.address_space)])
+                },
+            );
+            let (frozen, stopped) = match res {
+                Ok(pair) => pair,
+                Err(err) => return Err(stw_err.unwrap_or(WardenError::Snapshot(err))),
+            };
             let Some(end) = end else {
-                let frozen = SnapshotEngine::prepare_snapshot_stw_checked(
-                    &input,
-                    options,
-                    &lineage_guard,
-                    kick,
-                    check,
-                )?;
+                let _ = stopped.resume();
                 check_live_tasks(frozen.live_tasks_count())?;
                 break 'phase1 (frozen, commit);
             };
             // Ending modes: the world stays stopped through the commit, and the guest is
             // killed before it resumes, so it never runs past the captured point.
-            let (frozen, stopped) = SnapshotEngine::prepare_snapshot_stopped(
-                &input,
-                options,
-                &lineage_guard,
-                kick,
-                check,
-            )?;
             check_live_tasks(frozen.live_tasks_count())?;
             let committed = frozen.commit_to_store(store)?;
             *lineage_guard = committed.lineage.clone();
@@ -464,9 +474,7 @@ mod tests {
                 tasks,
                 quiescence: Arc::clone(&q),
                 mm: Arc::downgrade(&mm),
-                as_handle: as_h,
                 as_raw_id: 1,
-                init_task: Handle::INVALID,
                 vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
                 stw: StopTheWorldCoordinator::new(),
                 exited: Arc::new(AtomicBool::new(false)),
@@ -507,6 +515,73 @@ mod tests {
             ));
 
             mm.destroy_address_space(&reg, as_h).unwrap();
+        });
+    }
+
+    #[test]
+    fn snapshot_live_and_end_return_sandbox_exited_after_as_destroyed_before_teardown_gate() {
+        static HOST: std::sync::OnceLock<WardenUnitHost> = std::sync::OnceLock::new();
+        let host = HOST.get_or_init(|| WardenUnitHost {
+            next_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+        });
+        with_scoped_host(host, || {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+            let plat = Arc::new(DummyPlatform);
+            let mm = Arc::new(
+                MmManager::new(
+                    &ts,
+                    Arc::new(ExtentPool::new()),
+                    Arc::clone(&plat),
+                    MmConfig::default(),
+                )
+                .unwrap(),
+            );
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            // Simulate the exact race window from Issue #483: `Kernel::finish_task`
+            // has already released the guest's address space and exited the init task
+            // (0 alive tasks), while `runner_exited` is still false and `teardown_gate`
+            // is still open.
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(reg);
+
+            let state = LiveSnapshotState {
+                tasks,
+                quiescence: Arc::clone(&q),
+                mm: Arc::downgrade(&mm),
+                as_raw_id: 1,
+                vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
+                stw: StopTheWorldCoordinator::new(),
+                exited: Arc::new(AtomicBool::new(false)),
+                teardown_gate: Arc::new(RwLock::new(true)),
+                commit_gate: Arc::new(RwLock::new(())),
+                lineage: Mutex::new(SnapshotLineage::new()),
+                clock_rebase: ClockRebase::new(),
+                profile_recorder: None,
+                backings: Vec::new(),
+                fs_guard: FsSnapshotGuard::detached(),
+            };
+
+            let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+            let opts = CaptureOptions::durable_delta(JobId::new(1, 2), HostArch::Arm64);
+            let err = state
+                .snapshot_live(&store, opts.clone())
+                .expect_err("snapshot_live after task exit must return SandboxExited");
+            assert!(
+                matches!(err, WardenError::SandboxExited),
+                "expected WardenError::SandboxExited, got {err:?}"
+            );
+
+            let err_end = state
+                .snapshot_and_end(&store, opts, &mut |_| true)
+                .expect_err("snapshot_and_end after task exit must return SandboxExited");
+            assert!(
+                matches!(err_end, WardenError::SandboxExited),
+                "expected WardenError::SandboxExited, got {err_end:?}"
+            );
         });
     }
 }

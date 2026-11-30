@@ -13,10 +13,14 @@ use std::sync::{Arc, Mutex};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_arch::ArchKind;
+use rvisor_kernel_arch::x86_64::is_guest_user_addr;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
-use rvisor_kernel_fs::{FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs};
+use rvisor_kernel_fs::{
+    FdTable, LookupFlags, MountFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs,
+};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -160,6 +164,22 @@ pub struct KernelConfig {
     pub vfs: Option<Arc<Vfs>>,
     pub net: Option<Arc<NetSubsystem>>,
     pub spawner: Arc<dyn TaskSpawner>,
+    /// Guest-visible CPU feature descriptor for this sandbox, propagated into
+    /// `AT_HWCAP` / `AT_HWCAP2` on every `execve`.
+    pub guest_cpu: rvisor_kernel_arch::CpuFeatures,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+const fn guest_hwcap_pair(cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    let view = cpu.guest_view();
+    (view.hwcap, view.hwcap2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    (0, 0)
 }
 
 /// Sandbox-wide process state shared by every task of one sandbox.
@@ -170,6 +190,7 @@ pub struct Kernel {
     vfs: Option<Arc<Vfs>>,
     net: Option<Arc<NetSubsystem>>,
     spawner: Arc<dyn TaskSpawner>,
+    guest_cpu: rvisor_kernel_arch::CpuFeatures,
     vcpus: Arc<VcpuRegistry>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
@@ -191,6 +212,7 @@ impl Kernel {
             vfs: cfg.vfs,
             net: cfg.net,
             spawner: cfg.spawner,
+            guest_cpu: cfg.guest_cpu,
             vcpus,
             vforks: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
@@ -218,6 +240,16 @@ impl Kernel {
 
     pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
         &self.vcpus
+    }
+
+    /// Sandbox-wide guest-visible CPU feature descriptor.
+    pub fn guest_cpu(&self) -> rvisor_kernel_arch::CpuFeatures {
+        self.guest_cpu
+    }
+
+    /// Guest-visible `(AT_HWCAP, AT_HWCAP2)` words derived from [`Self::guest_cpu`].
+    pub fn guest_hwcap(&self) -> (u64, u64) {
+        guest_hwcap_pair(&self.guest_cpu)
     }
 
     /// Exit of the init process's last thread, once it has exited.
@@ -686,6 +718,11 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
         return Err(Errno::EINVAL);
     }
+    // Linux x86-64 `copy_thread` sets the TLS through `ARCH_SET_FS`, which refuses this.
+    if flags & CLONE_SETTLS != 0 && ctx.mm.arch() == ArchKind::X86_64 && !is_guest_user_addr(a.tls)
+    {
+        return Err(Errno::EPERM);
+    }
     let tasks = ctx.tasks;
     let thread: &RegisteredThread = ctx.thread;
     let parent_task = ctx.owner.handle();
@@ -933,10 +970,18 @@ impl ExecFile {
             .ok_or(Errno::ENOENT)
             .and_then(|fs| fs.stat_inode(target.inode))
             .map(|st| st.mode);
+        let noexec = {
+            let pin = thread.pin();
+            vfs.mounts()
+                .meta_lockfree(&pin, target.mount)
+                .is_some_and(|m| MountFlags(m.flags).contains(MountFlags::NOEXEC))
+        };
         let refused = match mode {
             Err(e) => Some(e),
             Ok(m) if is_symlink(m) => Some(Errno::ELOOP),
             Ok(m) if !is_reg(m) || m & 0o111 == 0 => Some(Errno::EACCES),
+            // Linux `path_noexec`.
+            Ok(_) if noexec => Some(Errno::EACCES),
             Ok(_) => None,
         };
         if let Some(e) = refused {
@@ -1138,7 +1183,8 @@ struct ExecImage {
     exe: ExecFile,
     /// `bprm->filename`: `AT_EXECFN`, and what a `#!` interpreter is handed.
     filename: Vec<u8>,
-    comm: Vec<u8>,
+    /// `None`: Linux 6.14+ `comm_from_dentry`, the name of the file finally run.
+    comm: Option<Vec<u8>>,
     /// `filename` names a close-on-exec descriptor, which no interpreter could open.
     inaccessible: bool,
 }
@@ -1178,19 +1224,17 @@ fn open_exec_target(
     if !by_fd {
         return Ok(ExecImage {
             exe,
-            comm: path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec(),
+            comm: Some(path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()),
             filename: path,
             inaccessible: false,
         });
     }
     let mut filename = format!("/dev/fd/{dirfd}").into_bytes();
-    let comm = if path.is_empty() {
-        exe.name(vfs, thread).unwrap_or_default()
-    } else {
+    let comm = (!path.is_empty()).then(|| {
         filename.push(b'/');
         filename.extend_from_slice(&path);
         path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()
-    };
+    });
     let cloexec = ctx
         .fd_table
         .and_then(|t| t.get_fd_flags(dirfd as u32).ok())
@@ -1274,6 +1318,9 @@ fn execve_inner(
     }
     let (path, comm) = (image.filename.clone(), image.comm.clone());
     let exe = resolve_scripts(vfs, ctx.thread, fs_ctx, image, &mut argv)?;
+    let comm = comm
+        .or_else(|| exe.name(vfs, ctx.thread))
+        .unwrap_or_default();
     let Some(elf_mm) = ctx.mm.elf_mm() else {
         exe.close(vfs, ctx.thread);
         return Err(Errno::ENOSYS);
@@ -1290,6 +1337,7 @@ fn execve_inner(
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
     spec.execfn = Some(&path);
     spec.vdso_base = ctx.mm.vdso_base();
+    (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);
     }
@@ -1367,10 +1415,6 @@ fn execve_inner(
 // wait4 / waitid
 // ============================================================================
 
-const WNOTHREAD: u32 = 0x2000_0000;
-const WALL: u32 = 0x4000_0000;
-const WCLONE: u32 = 0x8000_0000;
-
 /// Shared blocking child wait for `wait4` and `waitid`.
 ///
 /// `Ok(None)` means `WNOHANG` found no reportable child.
@@ -1380,12 +1424,6 @@ pub(crate) fn wait_child(
     options: u32,
 ) -> Result<Option<rvisor_kernel_task::WaitChildResult>, SyscallOutcome> {
     use rvisor_kernel_task::WaitChildError;
-    // `__WALL` (wait for every child) is what `wait_for_child` does anyway.
-    // `__WCLONE` (only children with a non-`SIGCHLD` exit signal) is not tracked.
-    if options & WCLONE != 0 {
-        return Err(SyscallOutcome::Error(Errno::EINVAL));
-    }
-    let options = options & !(WNOTHREAD | WALL);
     match ctx
         .tasks
         .wait_for_child(ctx.owner, pid, options, ctx.thread, ctx.deferred)

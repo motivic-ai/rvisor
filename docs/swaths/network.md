@@ -61,6 +61,7 @@ Implemented identically in `rvisor_infra_edge::port_blocks::EgressBlock` and `rv
 - Bits `15..0`: `port_count: u16` (default `64`; `0` = unassigned)
 
 ### Worker & Control-Plane Contracts
+- **Destinations no tenant rule can allow (issue `#527`):** `SwitchConfig::deny_egress(dest)` adds a destination, given as a `SocketAddr` (one port) or an `IpCidr` (every port); it also parses from strings such as `10.0.0.5:7000`, `10.0.0.0/8` or `[fd00::1]:7000`. The switch refuses these to every sandbox before the sandbox's policy, so no tenant CIDR rule and no learned DNS allowance can open them, whichever way the packet would leave (uplink or edge tunnel). It matches IPv4-mapped IPv6 as the IPv4 address, and counts the refusals in `SwitchStats::egress_denied_destination_drops`. The worker fills it with its own `--listen` address and the control-plane addresses it dials. The metadata, link-local, loopback and unspecified ranges are refused the same way, counted in `egress_protected_range_drops`: a tenant rule, however specific, can no longer open them. Only an operator can, through `SwitchConfig::special_egress_allow`.
 - **`rvisor-worker --personality switch`:** `rvisor_worker_switch::run_cli(args: &[String]) -> Result<(), String>` is already wired into `rvisor-worker` (`04af93f`).
 - **`rvisor-infra-edge` CLI:** `rvisor_infra_edge::run_cli(args: &[String]) -> Result<(), String>` supports `run`, `bench-t10`, `bench-router`, `bench-sni`.
 - **Worker-authoritative switch registration:** Only `rvisor-worker` calls `Switch::{register_sandbox, unregister_sandbox, update_lease_deadline, export_sandbox_state, import_sandbox_state, begin_move_out, prepare_move_in, attach_moved_sandbox, on_worker_departed}`. Wardens supply nothing the switch trusts.
@@ -137,6 +138,105 @@ All measurements below were repeated **3 times back-to-back** in optimized build
   - **`rvisor 4-layer` (`SeccompTrapPlatform`, NAT + `WardenShmNicPump` + `Switch` `RVTN` v2 HMAC-SHA256 + `EdgeUdpNode` + peer `NetStack`)**: **313.54 us** p50 `[301.09–314.79]` | **407.48 us** p99 | **362.7 Mbps** (`~725 Mbps` bidirectional HMAC-SHA256)
   - **`rvisor 4-layer` (`KvmPlatform`)**: **296.35 us** p50 `[287.90–299.63]` | **388.10 us** p99 | **370.1 Mbps** (`~740 Mbps` bidirectional HMAC-SHA256)
 - **Production sizing finding:** Default Linux `212 KiB` `net.core.rmem_default` on `std::net::UdpSocket` caused `+8,166` `Udp: RcvbufErrors` drops under uncapped 4 MiB TCP bursts; production `UdpTunnelTransport` / `EdgeUdpNode` sockets should configure multi-MiB `SO_RCVBUF`/`SO_SNDBUF` (or `io_uring`/AF_XDP).
+
+### 7. Internet egress without privileges: the host-socket uplink (`rvisor_worker_switch::uplink`)
+
+What it is. `HostSocketUplink` is an `EgressUplink`: when one is set on a `Switch`, every frame a
+sandbox sends to the internet that passed source validation and the switch's egress policy goes to
+it instead of the tunnel to an edge. One gateway thread runs one `mio` event loop. Per sandbox it
+keeps a `NetStack` whose one listener takes any destination
+(`NetStack::tcp_listen_any_destination`, never reachable from guest syscalls); a guest's SYN is
+held while an ordinary host `TcpStream` connects to the address the guest dialled, and only then
+does the stack complete the guest's handshake, so a destination that is refused, unreachable or
+silent is never an accepted connection: all three reach the guest as a reset (`ECONNREFUSED`), the
+last after `connect_timeout`, never as `ETIMEDOUT` or `EHOSTUNREACH`. Bytes are copied between the two sides,
+each read only while the other has room. UDP uses one host socket per sandbox source port and
+accepts replies only from addresses that source sent to. Replies go back through
+`Switch::deliver_egress_return`, under the sandbox's lease fence and receive rate limit, to the
+NIC of the sandbox that opened the flow. When the switch reports a sandbox gone (unregistered, or
+its lease expired) the uplink resets that sandbox's host connections. No root, no `CAP_NET_ADMIN`/`CAP_NET_RAW`, no namespace.
+
+Destinations. The switch's egress policy runs first (deny-all, CIDR and domain rules; domain rules
+learn addresses from the DNS proxy's answers). The uplink then refuses, whatever the policy said:
+loopback, unspecified, private (RFC 1918), carrier-grade NAT (`100.64/10`), link-local
+(`169.254/16`, so the cloud metadata address), `192.0.0.0/24`, benchmarking (`198.18/15`), the
+documentation ranges, `192.88.99.0/24`, `168.63.129.16` (a cloud platform's host service),
+multicast, reserved and broadcast, any address this host owns (checked by binding it; an error
+other than "address not available" counts as owned), and on the
+IPv6 side `::/64` (IPv4-mapped, -compatible and -translated forms), NAT64, 6to4, Teredo, ULA,
+link-local and multicast. It checks the address it is asked to connect to and that the host socket
+connected to exactly that address. `HostUplinkConfig::deny` (CIDRs) is checked first: **an operator
+must put the worker's own public address there when it sits behind 1:1 NAT** (it is not bound to an
+interface, so the host-address check misses it), and any provider address outside the built-in
+ranges. `HostUplinkConfig::allow` admits ranges explicitly, except loopback, unspecified and the
+host's own addresses, which only an entry naming exactly that address (`/32`) admits.
+`HostUplinkConfig::redirects` maps one dialled address to another (tests use it to reach loopback,
+which a guest cannot dial itself). A SYN carrying FIN or RST is dropped.
+
+Bounds. Flows in total (4096, lowered to half the process's descriptor limit; `stats().max_flows`
+shows the cap in force, so raise `RLIMIT_NOFILE` for the worker), per tenant over all its sandboxes
+on the worker (2048, and never more than half the total), and per sandbox inside that (256). Past
+three quarters of the total, a tenant holding a quarter of an even split among the tenants present
+gets no more, so no tenant, however many sandboxes it runs, can take the budget from another. A worker that runs one tenant can therefore open only half of `max_flows` through the uplink
+(2048 by default, `stats().max_flows / 2` in general; 256 under a 1024-descriptor soft limit), so an
+operator who runs one tenant raises `max_flows` and `max_flows_per_tenant` together.
+UDP sockets: 64 per sandbox, one per source port; at that cap the idlest is closed for a new port.
+A 30 s connect timeout covering the host connect and the guest's handshake, a 60 s UDP idle timeout,
+4 MiB of frames queued per sandbox towards the gateway thread. Per flow, one 64 KiB chunk each way
+beyond the stacks' buffers (the send buffer towards the sandbox is
+`HostUplinkConfig::stack_send_buffer`, 256 KiB; receive up to 1 MiB), and host sockets with fixed
+`SO_RCVBUF`/`SO_SNDBUF` (`host_recv_buffer`, `host_send_buffer`, 256 KiB each; no setting, 0
+included, turns kernel autotuning back on: values below 4 KiB are raised to 4 KiB). The two costs
+of a fixed size, which is why it is configuration: memory, where the kernel holds up to about twice
+the setting per flow and direction, so at the defaults about 1 MiB per flow and about 4 GiB with
+all 4096 flows stalled both ways, to be weighed against the host's `net.ipv4.tcp_mem` pressure
+threshold (about 3.7 GiB on the development host); and throughput, where a flow's window is
+bounded by the buffer, which by arithmetic, not measured, is about 20-40 Mbit/s per flow at a
+100 ms round trip and 70-130 Mbit/s at 30 ms (autotuning would grow towards `tcp_rmem`'s maximum,
+6 MiB on a stock kernel). On the loopback host leg of the benchmark the round trip is microseconds,
+so none of this shows there. Established TCP flows have no idle bound and host sockets no
+keepalive: a flow whose two ends both go silent holds its slot and two descriptors until the
+sandbox leaves (ordinary NAT behaviour; the per-tenant cap bounds what one tenant can hold). The
+gateway serves sandboxes round-robin, one flow each per turn. `stats().running` is false if the
+gateway thread has stopped (alarm on it). A half-closed flow is closed when the other side resets or
+times out. When a full NIC refuses a frame, the gateway offers it again after 1 ms, backing off to
+64 ms (nothing tells it when the guest drains its ring), and the NIC's `rx_dropped_frames` counts
+the refusal although the frame is not lost. An idle uplink blocks in one epoll wait: it wakes for its
+sandboxes' frames, its sockets, the stacks' TCP timers, and a sweep every 5 s while it holds a sandbox. When a sandbox is unregistered or moves out, its host connections are reset.
+
+What it does not do. Connections through it are terminated on this worker, so they do not survive a
+sandbox moving to another worker (M6 demo 3): the production path that keeps the edge stateless is a
+raw L3 uplink at the edge, behind the same `EgressUplink` seam, which needs privileges and public
+addresses. IPv4 TCP and UDP only: IPv6 destinations (their frames are dropped) and ICMP (ping, which unprivileged would depend
+on the host's `ping_group_range`) are not carried; IP fragments are dropped.
+
+Enabling it where a worker builds its switch:
+
+```rust
+let uplink = rvisor_worker_switch::HostSocketUplink::attach(
+    &switch, // Arc<Switch>, before sandboxes send
+    rvisor_worker_switch::HostUplinkConfig::default(),
+)?;
+// The switch holds the uplink; keep `uplink` only for `uplink.stats()`.
+```
+
+The worker flags proposed for this (not wired yet; the worker's switch construction is on the
+warden NIC branch): `--egress-uplink host` to attach it, `--egress-uplink-allow <cidr>` (repeatable;
+`IpCidr` parses from a string) to admit a range, and `--egress-uplink-deny <cidr>`. The allow
+flag's help text must warn that an allow entry skips the range check, so `0.0.0.0/0` admits the
+cloud metadata address and every private network (only loopback, unspecified and the host's own
+addresses stay refused). A worker without the flag keeps tunnelling to its edge.
+
+Running it against the internet by hand (the `egress_fetch` example: guest `NetStack` behind the
+switch and the uplink, `UdpUpstreamResolver` on the host's resolver, policy `allow_domains([name])`):
+
+```sh
+cargo run -p rvisor-worker-switch --example egress_fetch -- example.com
+```
+
+Numbers: `crates/rvisor-worker-switch/BENCHMARKS.md`, "Internet egress through the host-socket
+uplink" (`cargo bench -p rvisor-worker-switch --bench egress_uplink_3col`, native | `runsc
+--network=sandbox` | rvisor through the uplink).
 
 ## Next Steps
 

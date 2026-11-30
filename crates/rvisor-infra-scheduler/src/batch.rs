@@ -2,27 +2,96 @@
 //! converted to monotonic instants, and the room a shard may give them.
 //!
 //! A waiting batch job is offered only after the ordinary pass, in a pass that dispatched nothing
-//! else, and only within this shard's share of the fleet's room above
-//! [`BATCH_FLEET_HEADROOM_PERCENT`]. The fleet keeps that headroom while at most `shards`
-//! schedulers place onto it; with more, each extra shard can take another share per telemetry
-//! interval. At its start deadline a batch job joins the ordinary queue and is placed as spot.
+//! else, and only within this shard's `1/effective_shards` share of the fleet's room above
+//! [`BATCH_FLEET_HEADROOM_PERCENT`]. `effective_shards` is the maximum of:
+//! - `--batch-room-shards` (an explicit operator floor, default `1`),
+//! - the number of registered request-log shard groups discovered from C0 membership (when
+//!   `--membership-addr` is configured, active from tick 0 before any shard places), and
+//! - the number of distinct shards observed in eligible workers' `shard_watermarks` telemetry
+//!   (union this shard).
+//!
+//! At its start deadline a batch job joins the ordinary queue and is placed as spot.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
+use rvisor_infra_membership::{GroupId, MembershipClient};
 use rvisor_protocol::JobId;
 
 use crate::reservations::ReservationTracker;
 use crate::table::{REGION_FLAG_HOST_ELIGIBLE, WorkerTable};
 
-/// Share of the fleet's CPU and memory that waiting batch jobs leave free for other work. It holds
-/// while at most `--batch-room-shards` schedulers place onto the fleet; `S` schedulers configured
-/// with `n < S` can together take `S/n` times the room per telemetry interval (issue #513).
+/// Share of the fleet's CPU and memory that waiting batch jobs leave free for other work.
+/// Each scheduler shard takes at most `1/effective_shards` of the available room above this
+/// floor per telemetry interval, where `effective_shards` combines `--batch-room-shards`,
+/// C0 membership shard-group discovery, and telemetry-observed placing shards.
 pub const BATCH_FLEET_HEADROOM_PERCENT: u64 = 50;
 
 /// Longest deferral the scheduler honours: the API's bound plus an hour of clock skew.
 pub const MAX_BATCH_DEFER_MS: u64 = rvisor_infra_log::MAX_BATCH_WITHIN_MS + 60 * 60 * 1000;
+
+/// Default upper bound on shard IDs probed against C0 membership (`0..32`, matching
+/// `rvisor-infra-api`).
+pub const DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT: u16 = 32;
+
+/// Default per-RPC timeout for C0 membership shard-count discovery.
+pub const DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Default background refresh cadence for C0 membership shard-count discovery.
+pub const DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Compute the effective shard divisor for batch fleet headroom:
+/// `max(configured, membership, telemetry, 1)`.
+#[inline]
+pub fn effective_batch_room_shards(configured: u16, membership: u16, telemetry: u16) -> u16 {
+    configured.max(membership).max(telemetry).max(1)
+}
+
+/// Probe a C0 `rvisor-infra-membership` cluster over `"RVMB"` TCP for the number of registered
+/// `GroupKind::LogShard` groups (`0..max_shard_probe`), trying `addrs` starting at
+/// `*preferred_leader` and updating `*preferred_leader` on success.
+///
+/// Returns `Some(count)` when a leader answered the full probe cleanly, or `None` if no replica
+/// was reachable as leader within `rpc_timeout` (callers should retain their last known count).
+pub fn discover_membership_shard_count(
+    addrs: &[SocketAddr],
+    preferred_leader: &mut usize,
+    rpc_timeout: Duration,
+    max_shard_probe: u16,
+) -> Option<u16> {
+    if addrs.is_empty() || rpc_timeout.is_zero() || max_shard_probe == 0 {
+        return None;
+    }
+    let n = addrs.len();
+    let start_idx = *preferred_leader % n;
+    for offset in 0..n {
+        let idx = (start_idx + offset) % n;
+        let Ok(mut client) = MembershipClient::connect_timeout(addrs[idx], rpc_timeout) else {
+            continue;
+        };
+        let mut count = 0u16;
+        let mut ok = true;
+        for raw_id in 0..max_shard_probe {
+            match client.get_group_replicas(GroupId::log_shard(raw_id)) {
+                Ok(Some(replicas)) if !replicas.is_empty() => {
+                    count = count.saturating_add(1);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            *preferred_leader = idx;
+            return Some(count);
+        }
+    }
+    None
+}
 
 /// Convert a wall-clock start deadline to the monotonic instant it is promoted at.
 ///
@@ -43,8 +112,12 @@ pub struct FleetRoom {
 }
 
 impl FleetRoom {
-    /// This shard's `1/shards` share of the room over eligible workers, net of its own unreflected
-    /// reservations, in `O(W + R)`.
+    /// This shard's `1/effective_shards` share of the room over eligible workers, net of its own
+    /// unreflected reservations, in `O(W + R)`.
+    ///
+    /// `shards` is the caller-supplied floor (e.g. `configured.max(membership_shards)`). Distinct
+    /// shards observed in eligible workers' `shard_watermarks` telemetry raise the divisor
+    /// automatically via [`effective_batch_room_shards`].
     pub fn measure(table: &WorkerTable, reservations: &ReservationTracker, shards: u16) -> Self {
         let eligible = |idx: usize| table.region_flags[idx] & REGION_FLAG_HOST_ELIGIBLE != 0;
         let (mut free_cpu, mut free_mem, mut total_cpu, mut total_mem) = (0u64, 0u64, 0u64, 0u64);
@@ -60,7 +133,8 @@ impl FleetRoom {
                 free_mem = free_mem.saturating_sub(u64::from(totals.memory_mib));
             }
         }
-        let shards = u64::from(shards.max(1));
+        let telemetry_shards = reservations.telemetry_shard_count(table);
+        let shards = u64::from(effective_batch_room_shards(shards, 0, telemetry_shards));
         Self {
             cpu_millis: free_cpu.saturating_sub(total_cpu * BATCH_FLEET_HEADROOM_PERCENT / 100)
                 / shards,
@@ -254,5 +328,142 @@ mod tests {
                 memory_mib: 8000 - 1000 - 4000,
             }
         );
+    }
+
+    #[test]
+    fn effective_batch_room_shards_takes_max_with_floor_one() {
+        assert_eq!(effective_batch_room_shards(0, 0, 0), 1);
+        assert_eq!(effective_batch_room_shards(1, 0, 1), 1);
+        assert_eq!(effective_batch_room_shards(1, 3, 2), 3);
+        assert_eq!(effective_batch_room_shards(4, 2, 3), 4);
+        assert_eq!(effective_batch_room_shards(1, 2, 5), 5);
+    }
+
+    #[test]
+    fn telemetry_watermarks_divide_fleet_room_and_drop_when_worker_departs_or_drains() {
+        use crate::reservations::{ShardWatermark, WorkerTelemetryBatch};
+        use rvisor_protocol::LeaseTerm;
+
+        let now = Instant::now();
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
+        let mut table = WorkerTable::new();
+        for wid in [1u64, 2] {
+            table.upsert(
+                WorkerRow {
+                    worker_id: wid,
+                    lease_term: 1,
+                    shape_class: 1,
+                    free_cpu_millis: 4000,
+                    free_memory_mib: 8000,
+                    total_cpu_millis: 4000,
+                    total_memory_mib: 8000,
+                    ..Default::default()
+                },
+                meta,
+            );
+        }
+        table.refresh_host_eligibility(now);
+
+        let mut res = ReservationTracker::new(0);
+        assert_eq!(res.telemetry_shard_count(&table), 1);
+        assert_eq!(
+            FleetRoom::measure(&table, &res, 1),
+            FleetRoom {
+                cpu_millis: 4000,
+                memory_mib: 8000,
+            }
+        );
+
+        // Worker 1 reports watermarks from shard 0 and shard 1 -> 2 distinct shards.
+        res.reconcile_telemetry(
+            &WorkerTelemetryBatch {
+                worker_id: 1,
+                lease_term: LeaseTerm(1),
+                telemetry_seq: 1,
+                observed_at_ms: 100,
+                free_cpu_millis: 4000,
+                free_memory_mib: 8000,
+                active_jobs: 0,
+                draining: false,
+                reclaim_notice_ms: 0,
+                shard_watermarks: vec![
+                    ShardWatermark {
+                        shard_id: 0,
+                        last_applied_sequence: 1,
+                    },
+                    ShardWatermark {
+                        shard_id: 1,
+                        last_applied_sequence: 4,
+                    },
+                ],
+            },
+            LeaseTerm(1),
+        );
+        assert_eq!(res.telemetry_shard_count(&table), 2);
+        assert_eq!(
+            FleetRoom::measure(&table, &res, 1),
+            FleetRoom {
+                cpu_millis: 2000,
+                memory_mib: 4000,
+            }
+        );
+
+        // Worker 2 reports shard 2 -> 3 distinct shards ({0, 1, 2}).
+        res.reconcile_telemetry(
+            &WorkerTelemetryBatch {
+                worker_id: 2,
+                lease_term: LeaseTerm(1),
+                telemetry_seq: 1,
+                observed_at_ms: 100,
+                free_cpu_millis: 4000,
+                free_memory_mib: 8000,
+                active_jobs: 0,
+                draining: false,
+                reclaim_notice_ms: 0,
+                shard_watermarks: vec![ShardWatermark {
+                    shard_id: 2,
+                    last_applied_sequence: 7,
+                }],
+            },
+            LeaseTerm(1),
+        );
+        assert_eq!(res.telemetry_shard_count(&table), 3);
+        let per_shard = FleetRoom::measure(&table, &res, 1);
+        assert_eq!(
+            per_shard,
+            FleetRoom {
+                cpu_millis: 4000 / 3,
+                memory_mib: 8000 / 3,
+            }
+        );
+        // Combined across all 3 shards stays within the 50% fleet room.
+        assert!(per_shard.cpu_millis * 3 <= 4000);
+        assert!(per_shard.memory_mib * 3 <= 8000);
+
+        // Explicit floor > observed shards wins.
+        assert_eq!(
+            FleetRoom::measure(&table, &res, 5),
+            FleetRoom {
+                cpu_millis: 800,
+                memory_mib: 1600,
+            }
+        );
+
+        // Worker 2 becomes ineligible (draining) -> shard 2 drops out cleanly.
+        table.set_draining(2, true);
+        table.refresh_host_eligibility(now);
+        assert_eq!(res.telemetry_shard_count(&table), 2);
+        assert_eq!(
+            FleetRoom::measure(&table, &res, 1),
+            FleetRoom {
+                cpu_millis: 1000,
+                memory_mib: 2000,
+            }
+        );
+
+        // Worker 1 departs -> shard 1 drops out cleanly; count falls back to 1 (self).
+        table.remove(1);
+        res.clear_worker(1);
+        assert_eq!(res.telemetry_shard_count(&table), 1);
     }
 }

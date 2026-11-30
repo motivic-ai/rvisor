@@ -1,19 +1,22 @@
 //! Command-line interface for `rvisor`.
 
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rvisor_sdk::{
     AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
     ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest,
-    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
-    job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
+    StoreCertificateRequest, UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str,
+    format_job_id, job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
-use crate::local::{LocalMode, LocalStack, LocalUpOptions, WorkerKind, run_local_smoke};
+use crate::local::{
+    LocalMode, LocalStack, LocalUpOptions, WorkerKind, create_api_key_file_if_missing,
+    run_local_smoke,
+};
 #[cfg(unix)]
 use crate::shell;
 
@@ -22,9 +25,46 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_NOT_IMPLEMENTED: i32 = 4;
+/// `shell` and `attach` lost the console (dropped stream, silent past the heartbeat timeout)
+/// or were left with `~.`, as ssh does.
+pub const EXIT_CONNECTION_LOST: i32 = 255;
 
 /// Digest of the spec `rvisor shell` starts when `--spec-digest` is not given.
 pub const ENV_SPEC_DIGEST: &str = "RVISOR_SPEC_DIGEST";
+/// The shell spec a stack seeds, used when nothing else names one.
+pub const ENV_SHELL_SPEC_DIGEST: &str = "RVISOR_SHELL_SPEC_DIGEST";
+
+/// No frame for this long, after the server has shown it sends heartbeats (every 2 s), and
+/// the console counts as dead: five missed heartbeats, longer than TCP takes to recover a
+/// lost segment with three retransmissions (1 + 2 + 4 s).
+#[cfg(unix)]
+const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const UNAVAILABLE_RETRIES: [u64; 5] = [100, 200, 400, 800, 1600];
+
+fn worker_unavailable(err: &Error) -> bool {
+    matches!(err, Error::HttpStatus { status: 503, error: Some(code), .. } if code == "worker_unavailable")
+}
+
+/// Run `call` again while it answers `503 worker_unavailable` (the worker is busy or
+/// restarting), with backoff, until `stop` says to give up.
+pub(crate) fn retry_unavailable<T>(
+    mut call: impl FnMut() -> Result<T, Error>,
+    stop: impl Fn() -> bool,
+) -> Result<T, Error> {
+    for delay in UNAVAILABLE_RETRIES {
+        match call() {
+            Err(e) if worker_unavailable(&e) && !stop() => {
+                let until = std::time::Instant::now() + Duration::from_millis(delay);
+                while std::time::Instant::now() < until && !stop() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            other => return other,
+        }
+    }
+    call()
+}
 
 #[derive(Default)]
 struct GlobalOpts {
@@ -76,6 +116,29 @@ impl CliExit {
             code: EXIT_ERROR,
             message: Some(msg.into()),
         }
+    }
+
+    /// [`Self::from_sdk`] for the console routes, saying what their statuses mean.
+    fn from_console(err: Error) -> Self {
+        let hint = match &err {
+            Error::NotImplemented { .. } => {
+                "the worker hosting this sandbox, or its control plane, predates the console"
+            }
+            e if worker_unavailable(e) => {
+                "the worker is busy or restarting; gave up after retrying for 3 s"
+            }
+            Error::HttpStatus {
+                status: 409,
+                error: Some(code),
+                ..
+            } if code == "worker_job_not_found" => {
+                "a worker on another machine also answers this when it does not have the API's --peer-key-file"
+            }
+            _ => return Self::from_sdk(err),
+        };
+        let mut exit = Self::from_sdk(err);
+        exit.message = exit.message.map(|m| format!("{m} ({hint})"));
+        exit
     }
 
     fn from_sdk(err: Error) -> Self {
@@ -281,6 +344,10 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             "--tier" => {
                 let raw = next_value(args, &mut i, "--tier")?;
                 req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--within-ms" => {
+                let raw = next_value(args, &mut i, "--within-ms")?;
+                req.within_ms = Some(parse_u64(&raw, "--within-ms")?);
             }
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
@@ -517,6 +584,9 @@ fn cmd_attach(_: &mut GlobalOpts, _: &[String]) -> Result<i32, CliExit> {
 fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut req = CreateSandboxRequest::new().with_wait_ready(true);
     let mut no_tty = false;
+    let mut heartbeat_timeout = Some(DEFAULT_HEARTBEAT_TIMEOUT);
+    let mut cmd_argv: Option<Vec<String>> = None;
+    let mut cmd_env = std::collections::BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -524,9 +594,32 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 print_subcommand_help("shell");
                 return Ok(EXIT_OK);
             }
+            "--" => {
+                cmd_argv = Some(args[i + 1..].to_vec());
+                break;
+            }
             "--spec-digest" => {
                 let raw = next_value(args, &mut i, "--spec-digest")?;
                 req.spec_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--image" => {
+                let raw = next_value(args, &mut i, "--image")?;
+                if raw.trim().is_empty() {
+                    return Err(CliExit::usage("`--image` must not be empty"));
+                }
+                req.image = Some(raw);
+            }
+            "-e" | "--env" => {
+                let raw = next_value(args, &mut i, "--env")?;
+                let (k, v) = raw.split_once('=').ok_or_else(|| {
+                    CliExit::usage(format!("invalid --env `{raw}`: expected `KEY=VALUE`"))
+                })?;
+                if k.is_empty() {
+                    return Err(CliExit::usage(format!(
+                        "invalid --env `{raw}`: key must not be empty"
+                    )));
+                }
+                cmd_env.insert(k.to_owned(), v.to_owned());
             }
             "--tier" => {
                 let raw = next_value(args, &mut i, "--tier")?;
@@ -541,11 +634,9 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
             }
             "--no-tty" => no_tty = true,
-            "--image" | "--" => {
-                return Err(CliExit::usage(format!(
-                    "`{}` is not available for `shell` yet: the control plane starts a sandbox from a spec digest, and the spec names the image and the command",
-                    args[i]
-                )));
+            "--heartbeat-timeout" => {
+                let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
+                heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
             }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
@@ -558,16 +649,40 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         }
         i += 1;
     }
-    if req.spec_digest.is_none() {
-        let raw = std::env::var(ENV_SPEC_DIGEST)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| {
-                CliExit::usage(format!(
-                    "`rvisor shell` needs the digest of a spec that runs a shell: pass --spec-digest <64-HEX> or set {ENV_SPEC_DIGEST}"
-                ))
-            })?;
-        req.spec_digest = Some(parse_digest(raw.trim()).map_err(CliExit::from_sdk)?);
+
+    let raw = !no_tty && shell::stdin_is_tty();
+    if req.image.is_some() {
+        if req.spec_digest.is_some() {
+            return Err(CliExit::usage(
+                "pass only one of `--image` and `--spec-digest`",
+            ));
+        }
+        // `tty` puts the create body in PR #409's inline-spec form even when no `-- <cmd>` is given.
+        // Use `raw` (`!no_tty && stdin_is_tty()`) so piped stdin requests `tty=false` while a real terminal requests `tty=true`.
+        req.tty = Some(raw);
+        if let Some(argv) = cmd_argv {
+            req.argv = Some(argv);
+        }
+        if !cmd_env.is_empty() {
+            req.env = Some(cmd_env);
+        }
+    } else {
+        if cmd_argv.is_some() || !cmd_env.is_empty() {
+            return Err(CliExit::usage(
+                "`-- <cmd>` and `--env` require `--image <alias|66-HEX>`",
+            ));
+        }
+        if req.spec_digest.is_none() {
+            let raw_digest = [ENV_SPEC_DIGEST, ENV_SHELL_SPEC_DIGEST]
+                .into_iter()
+                .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+                .ok_or_else(|| {
+                    CliExit::usage(format!(
+                        "`rvisor shell` needs `--image <alias|66-HEX>` or `--spec-digest <64-HEX>` (or set {ENV_SPEC_DIGEST} / {ENV_SHELL_SPEC_DIGEST})"
+                    ))
+                })?;
+            req.spec_digest = Some(parse_digest(raw_digest.trim()).map_err(CliExit::from_sdk)?);
+        }
     }
 
     let client = global.build_client()?;
@@ -588,8 +703,8 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let options = AttachOptions {
         offset: 0,
         kill_on_close: true,
+        heartbeat_timeout,
     };
-    let raw = !no_tty && shell::stdin_is_tty();
     shell::interact(
         &client,
         info.job_id,
@@ -598,13 +713,16 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         signals,
         Some(ephemeral),
     )
-    .map_err(CliExit::from_sdk)
+    .map_err(CliExit::from_console)
 }
 
 #[cfg(unix)]
 fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut id_arg: Option<String> = None;
-    let mut options = AttachOptions::default();
+    let mut options = AttachOptions {
+        heartbeat_timeout: Some(DEFAULT_HEARTBEAT_TIMEOUT),
+        ..AttachOptions::default()
+    };
     let mut no_tty = false;
     let mut i = 0;
     while i < args.len() {
@@ -619,6 +737,10 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
             "--kill-on-close" => options.kill_on_close = true,
             "--no-tty" => no_tty = true,
+            "--heartbeat-timeout" => {
+                let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
+                options.heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
+            }
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
             }
@@ -639,7 +761,7 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     let client = global.build_client()?;
     let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
     let raw = !no_tty && shell::stdin_is_tty();
-    shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_sdk)
+    shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_console)
 }
 
 fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
@@ -674,9 +796,8 @@ fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor output <shard:sequence>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
-    let out = client
-        .sandbox_output(id, offset)
-        .map_err(CliExit::from_sdk)?;
+    let out = retry_unavailable(|| client.sandbox_output(id, offset), || false)
+        .map_err(CliExit::from_console)?;
     if global.json {
         let mut obj = JsonObject::new();
         obj.insert("offset".into(), JsonValue::from(out.offset));
@@ -1823,8 +1944,307 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             }
             Ok(EXIT_OK)
         }
+        "acme-set" => {
+            let mut positionals: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--" {
+                    positionals.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if rest[i].starts_with('-') {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `ingress acme-set`: `{}`",
+                        rest[i]
+                    )));
+                }
+                positionals.push(rest[i].clone());
+                i += 1;
+            }
+            if positionals.len() != 3 {
+                return Err(CliExit::usage(
+                    "`ingress acme-set` requires <HOSTNAME> <TOKEN> <KEY_AUTHORIZATION>",
+                ));
+            }
+            let client = global.build_client()?;
+            let rec = client
+                .set_acme_http01(&positionals[0], &positionals[1], &positionals[2])
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("token: {}", rec.token);
+                println!("key_authorization: {}", rec.key_authorization);
+                println!("directory_version: {}", rec.directory_version);
+            }
+            Ok(EXIT_OK)
+        }
+        "acme-get" => {
+            let mut positionals: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--" {
+                    positionals.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if rest[i].starts_with('-') {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `ingress acme-get`: `{}`",
+                        rest[i]
+                    )));
+                }
+                positionals.push(rest[i].clone());
+                i += 1;
+            }
+            if positionals.len() != 2 {
+                return Err(CliExit::usage(
+                    "`ingress acme-get` requires <HOSTNAME> <TOKEN>",
+                ));
+            }
+            let client = global.build_client()?;
+            let rec = client
+                .lookup_acme_http01(&positionals[0], &positionals[1])
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("token: {}", rec.token);
+                println!("key_authorization: {}", rec.key_authorization);
+                println!("directory_version: {}", rec.directory_version);
+            }
+            Ok(EXIT_OK)
+        }
+        "cert-store" => {
+            let mut cert_id: Option<u64> = None;
+            let mut cert_file: Option<String> = None;
+            let mut cert_pem: Option<String> = None;
+            let mut key_file: Option<String> = None;
+            let mut key_pem: Option<String> = None;
+            let mut hostname: Option<String> = None;
+            let mut wildcard = false;
+            let mut tenant_id: Option<u64> = None;
+            let mut expires_at_unix_ms: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--cert-file" => cert_file = Some(next_value(rest, &mut i, "--cert-file")?),
+                    "--cert-pem" => cert_pem = Some(next_value(rest, &mut i, "--cert-pem")?),
+                    "--key-file" => key_file = Some(next_value(rest, &mut i, "--key-file")?),
+                    "--key-pem" => key_pem = Some(next_value(rest, &mut i, "--key-pem")?),
+                    "--hostname" => hostname = Some(next_value(rest, &mut i, "--hostname")?),
+                    "--wildcard" => wildcard = true,
+                    "--tenant" | "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant")?);
+                    }
+                    "--expires-at-unix-ms" => {
+                        let raw = next_value(rest, &mut i, "--expires-at-unix-ms")?;
+                        expires_at_unix_ms = Some(parse_u64(&raw, "--expires-at-unix-ms")?);
+                    }
+                    arg if !arg.starts_with('-') && cert_id.is_none() => {
+                        cert_id = Some(parse_u64(arg, "<CERT_ID>")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress cert-store`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let cert_id = cert_id.ok_or_else(|| {
+                CliExit::usage(
+                    "`ingress cert-store` requires <CERT_ID> --cert-file <PATH> --key-file <PATH>",
+                )
+            })?;
+            let cert_chain = match (cert_file, cert_pem) {
+                (Some(_), Some(_)) => {
+                    return Err(CliExit::usage("pass only one of --cert-file or --cert-pem"));
+                }
+                (Some(path), None) => std::fs::read_to_string(&path).map_err(|err| {
+                    CliExit::err(format!("failed to read --cert-file `{path}`: {err}"))
+                })?,
+                (None, Some(pem)) => pem,
+                (None, None) => {
+                    return Err(CliExit::usage(
+                        "`ingress cert-store` requires --cert-file <PATH> (or --cert-pem <PEM>)",
+                    ));
+                }
+            };
+            let private_key = match (key_file, key_pem) {
+                (Some(_), Some(_)) => {
+                    return Err(CliExit::usage("pass only one of --key-file or --key-pem"));
+                }
+                (Some(path), None) => std::fs::read_to_string(&path).map_err(|err| {
+                    CliExit::err(format!("failed to read --key-file `{path}`: {err}"))
+                })?,
+                (None, Some(pem)) => pem,
+                (None, None) => {
+                    return Err(CliExit::usage(
+                        "`ingress cert-store` requires --key-file <PATH> (or --key-pem <PEM>)",
+                    ));
+                }
+            };
+            let mut req = StoreCertificateRequest::new(cert_id, cert_chain, private_key);
+            if let Some(host) = hostname {
+                req = req.hostname(host);
+            }
+            if wildcard {
+                req = req.wildcard(true);
+            }
+            if let Some(tid) = tenant_id {
+                req = req.tenant_id(tid);
+            }
+            if let Some(exp) = expires_at_unix_ms {
+                req = req.expires_at_unix_ms(exp);
+            }
+            let client = global.build_client()?;
+            let meta = client.store_ingress_cert(&req).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", meta.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "cert_id={} tenant_id={} hostname={} wildcard={} created_at_unix_ms={}{}",
+                    meta.cert_id,
+                    meta.tenant_id,
+                    meta.hostname.as_deref().unwrap_or("-"),
+                    meta.is_wildcard,
+                    meta.created_at_unix_ms,
+                    meta.expires_at_unix_ms
+                        .map_or_else(String::new, |exp| format!(" expires_at_unix_ms={exp}"))
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "cert-list" => {
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant" | "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress cert-list`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let list = client
+                .list_ingress_certs(tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", list.to_json_value().to_json_string());
+            } else if list.certificates.is_empty() {
+                println!("no certificates for tenant {}", list.tenant_id);
+            } else {
+                for meta in &list.certificates {
+                    println!(
+                        "cert_id={} tenant_id={} hostname={} wildcard={} created_at_unix_ms={}{}",
+                        meta.cert_id,
+                        meta.tenant_id,
+                        meta.hostname.as_deref().unwrap_or("-"),
+                        meta.is_wildcard,
+                        meta.created_at_unix_ms,
+                        meta.expires_at_unix_ms
+                            .map_or_else(String::new, |exp| format!(" expires_at_unix_ms={exp}"))
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "cert-get" => {
+            let mut cert_id: Option<u64> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant" | "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant")?);
+                    }
+                    arg if !arg.starts_with('-') && cert_id.is_none() => {
+                        cert_id = Some(parse_u64(arg, "<CERT_ID>")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress cert-get`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let cert_id =
+                cert_id.ok_or_else(|| CliExit::usage("`ingress cert-get` requires <CERT_ID>"))?;
+            let client = global.build_client()?;
+            let meta = client
+                .get_ingress_cert(cert_id, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", meta.to_json_value().to_json_string());
+            } else {
+                println!("cert_id: {}", meta.cert_id);
+                println!("tenant_id: {}", meta.tenant_id);
+                if let Some(ref host) = meta.hostname {
+                    println!("hostname: {host}");
+                }
+                println!("is_wildcard: {}", meta.is_wildcard);
+                println!("created_at_unix_ms: {}", meta.created_at_unix_ms);
+                if let Some(exp) = meta.expires_at_unix_ms {
+                    println!("expires_at_unix_ms: {exp}");
+                }
+                println!("cert_chain_pem_bytes: {}", meta.cert_chain_pem.len());
+            }
+            Ok(EXIT_OK)
+        }
         other => Err(CliExit::usage(format!(
-            "unknown `ingress` subcommand `{other}` (expected `route-set`, `route-delete`, `lookup`, `domain-register`, `domain-get`, `domain-verify`, or `domain-revoke`)"
+            "unknown `ingress` subcommand `{other}` (expected `route-set`, `route-delete`, `lookup`, `domain-register`, `domain-get`, `domain-verify`, `domain-revoke`, `acme-set`, `acme-get`, `cert-store`, `cert-list`, or `cert-get`)"
         ))),
     }
 }
@@ -1923,6 +2343,27 @@ fn parse_local_opts(
                     .parse::<u16>()
                     .map_err(|_| CliExit::usage(format!("invalid --port `{raw}`")))?;
             }
+            "--listen" => {
+                let raw = next_value(args, &mut i, "--listen")?;
+                let addr = raw
+                    .parse::<SocketAddr>()
+                    .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 0)))
+                    .map_err(|_| {
+                        CliExit::usage(format!("invalid --listen `{raw}`: expected IP or IP:PORT"))
+                    })?;
+                opts.bind_host = addr.ip();
+                opts.port = addr.port();
+            }
+            "--api-key-file" => {
+                opts.api_key_file =
+                    Some(PathBuf::from(next_value(args, &mut i, "--api-key-file")?));
+            }
+            "--insecure-no-auth" => {
+                opts.insecure_no_auth = true;
+            }
+            "--client-env" => {
+                opts.client_env = Some(PathBuf::from(next_value(args, &mut i, "--client-env")?));
+            }
             "--env-file" => {
                 opts.env_file = Some(PathBuf::from(next_value(args, &mut i, "--env-file")?));
             }
@@ -1969,6 +2410,15 @@ fn parse_local_opts(
         i += 1;
     }
 
+    if let Some(ref path) = opts.api_key_file {
+        if opts.api_key.is_some() {
+            return Err(CliExit::usage(
+                "pass only one of `--api-key` and `--api-key-file`",
+            ));
+        }
+        create_api_key_file_if_missing(path).map_err(CliExit::usage)?;
+        opts.api_key = Some(rvisor_sdk::read_api_key_file(path).map_err(CliExit::from_sdk)?);
+    }
     Ok(Some(opts))
 }
 
@@ -2055,6 +2505,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     if let Some(t) = info.tier {
         println!("tier: {}", job_tier_str(t));
     }
+    if let Some(ms) = info.batch_start_deadline_unix_ms {
+        println!("batch_start_deadline_unix_ms: {ms}");
+    }
     if let Some(p) = info.preemption_outcome {
         println!("preemption_outcome: {}", preemption_outcome_str(p));
     }
@@ -2084,6 +2537,23 @@ fn parse_u32(raw: &str, flag: &str) -> Result<u32, CliExit> {
         .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
 }
 
+/// Seconds, fractions allowed; `0` is `None` (off).
+#[cfg(unix)]
+fn parse_timeout_secs(raw: &str, flag: &str) -> Result<Option<Duration>, CliExit> {
+    let secs: f64 = raw
+        .trim()
+        .parse()
+        .ok()
+        .filter(|s: &f64| s.is_finite() && *s >= 0.0)
+        .ok_or_else(|| CliExit::usage(format!("{flag} takes seconds, got `{raw}`")))?;
+    if secs == 0.0 {
+        return Ok(None);
+    }
+    Duration::try_from_secs_f64(secs)
+        .map(Some)
+        .map_err(|_| CliExit::usage(format!("{flag} of `{raw}` seconds is out of range")))
+}
+
 fn parse_u64(raw: &str, flag: &str) -> Result<u64, CliExit> {
     raw.parse::<u64>()
         .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
@@ -2099,7 +2569,7 @@ fn print_root_help() {
          \x20                              an rvrp:// or rvrps:// URL talks RVRP only\n\
          \x20                              (env RVISOR_RPC_URL routes create/ls/get/wait/terminate over RVRP;\n\
          \x20                              RVISOR_RPC_CA_CERT, RVISOR_RPC_SERVER_NAME for rvrps://)\n\
-         \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY)\n\
+         \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY, or RVISOR_API_KEY_FILE naming a file)\n\
          \x20 --json                       Emit machine-readable JSON output\n\
          \x20 --request-timeout-ms <MS>    HTTP request timeout in milliseconds\n\
          \x20 -h, --help                   Show help\n\
@@ -2131,7 +2601,8 @@ fn print_root_help() {
          \x20 2  CLI usage or invalid argument\n\
          \x20 3  Resource not found (HTTP 404)\n\
          \x20 4  Endpoint not implemented (HTTP 501)\n\
-         \x20 `shell` and `attach` exit with the status of the sandbox's main process (128 + N after signal N)"
+         \x20 `shell` and `attach` exit with the status of the sandbox's main process (128 + N after signal N),\n\
+         \x20 or 255 when the console was lost or left with `~.`"
     );
 }
 
@@ -2148,7 +2619,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
              \x20 --spec-digest <64-HEX>                  Content digest of spec\n\
              \x20 --manifest-digest <64-HEX>              Content digest of manifest\n\
-             \x20 --tier <on-demand|spot>                 Scheduling tier (default: on-demand)\n\
+             \x20 --tier <on-demand|spot|batch>           Scheduling tier (default: on-demand)\n\
+             \x20 --within-ms <MS>                        Batch start deadline window in ms (required for --tier batch)\n\
              \x20 --preemption-outcome <move|stop|terminate>\n\
              \x20 --cpu-millis <N>                        CPU allocation in millicores\n\
              \x20 --memory-mib <N>                        Memory allocation in MiB\n\
@@ -2171,23 +2643,31 @@ fn print_subcommand_help(cmd: &str) {
             "Usage: rvisor exec <shard:sequence> [-e KEY=VAL]... [--workdir DIR] [--timeout-ms MS] [--snapshot] [--json] -- <CMD> [ARGS...]"
         ),
         "shell" => println!(
-            "Usage: rvisor shell --spec-digest <64-HEX> [OPTIONS]\n\n\
-             Creates a sandbox from a spec whose main process is a shell, attaches this terminal to\n\
-             its console, exits with the shell's status and terminates the sandbox on the way out.\n\
+            "Usage: rvisor shell (--image <ALIAS|66-HEX> | --spec-digest <64-HEX>) [OPTIONS] [-- <CMD> [ARGS...]]\n\n\
+             Creates an ephemeral sandbox running a shell, attaches this terminal to its console,\n\
+             exits with the shell's status and terminates the sandbox on the way out.\n\
              With a terminal on stdin the terminal is put in raw mode for the session and its size\n\
              is forwarded; otherwise stdin is sent as it is read and its end is forwarded.\n\n\
              Options:\n\
-             \x20 --spec-digest <64-HEX>      Spec to start (env: RVISOR_SPEC_DIGEST)\n\
+             \x20 --image <ALIAS|66-HEX>      Image alias (e.g. `ubuntu`) or 66-hex image id (API composes spec)\n\
+             \x20 -e, --env <KEY=VALUE>       Environment variable for `--image` (repeatable)\n\
+             \x20 --spec-digest <64-HEX>      Pre-built spec to start (env: RVISOR_SPEC_DIGEST, then RVISOR_SHELL_SPEC_DIGEST)\n\
              \x20 --tier <on-demand|spot>     Scheduling tier (default: on-demand)\n\
              \x20 --cpu-millis <N>            CPU allocation in millicores\n\
              \x20 --memory-mib <N>            Memory allocation in MiB\n\
-             \x20 --no-tty                    Leave the local terminal in line mode (for a console that is not a terminal)"
+             \x20 --no-tty                    Leave the local terminal in line mode and request `tty=false`\n\
+             \x20 --heartbeat-timeout <SECS>  Give up on a server that sends heartbeats once it is silent this long\n\
+             \x20                             (default 10, 0 = never); a server that sends none is never given up on\n\n\
+             Escape (raw mode only): `~.` at the start of a line ends the session and terminates the\n\
+             sandbox, `~~` sends one `~`. Exit status: the shell's, or 255 when the console was lost\n\
+             or left with `~.`."
         ),
         "attach" => println!(
-            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty]\n\n\
+            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty] [--heartbeat-timeout SECS]\n\n\
              Attaches this terminal to the console of a running sandbox and exits with the status\n\
              of its main process. The sandbox is left alone when the command ends first, unless\n\
-             --kill-on-close is given. --offset replays output from that byte offset."
+             --kill-on-close is given. --offset replays output from that byte offset. In raw mode\n\
+             `~.` at the start of a line detaches (exit 255) and `~~` sends one `~`."
         ),
         "output" => println!(
             "Usage: rvisor output <shard:sequence> [--offset N] [--json]\n\n\
@@ -2236,7 +2716,12 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor ingress domain-register <HOSTNAME> [--json]\n\
              \x20 rvisor ingress domain-get <HOSTNAME> [--json]\n\
              \x20 rvisor ingress domain-verify <HOSTNAME> --txt-token <TOKEN> [--json]\n\
-             \x20 rvisor ingress domain-revoke <HOSTNAME> [--json]"
+             \x20 rvisor ingress domain-revoke <HOSTNAME> [--json]\n\
+             \x20 rvisor ingress acme-set <HOSTNAME> <TOKEN> <KEY_AUTHORIZATION> [--json]\n\
+             \x20 rvisor ingress acme-get <HOSTNAME> <TOKEN> [--json]\n\
+             \x20 rvisor ingress cert-store <CERT_ID> --cert-file <PATH> --key-file <PATH> [--hostname <HOST>] [--wildcard] [--tenant <ID>] [--expires-at-unix-ms <MS>] [--json]\n\
+             \x20 rvisor ingress cert-list [--tenant <ID>] [--json]\n\
+             \x20 rvisor ingress cert-get <CERT_ID> [--tenant <ID>] [--json]"
         ),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
@@ -2245,6 +2730,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
              \x20 --worker <real|null>         Worker for real mode: rvisor-worker + rvisor-warden, or rvisor-bench null-worker (default: real)\n\
+             \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
              \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL) atomically to PATH\n\
@@ -2253,7 +2739,12 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
              \x20 --fixtures-dir <DIR>         Musl guest fixtures seeded for --worker real (default: target/fixtures/<arch>-linux-musl)\n\
              \x20 --strict-g1                  Return HTTP 501 for M2/M3 endpoints in sim mode\n\
-             \x20 --api-key <KEY>              Require Bearer auth key in sim mode / smoke client\n\
+             \x20 --api-key <KEY>              Require Bearer auth key (API, sim, smoke client)\n\
+             \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\
+             \x20                              the env file names PATH, never the key\n\
+             \x20 --insecure-no-auth           Allow a non-loopback --listen without a key\n\
+             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
+             \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
              \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
