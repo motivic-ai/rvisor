@@ -74,7 +74,10 @@
 //!   memory only drive spinning and wakeups.
 //! - Backing fds are sent to the stub once and kept at warden-chosen fd numbers
 //!   (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`); the stub always receives `SCM_RIGHTS` on
-//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer.
+//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer. A device
+//!   descriptor (`MapSource::Device`) is never cached: it goes with each `CMD_MMAP`,
+//!   which maps fd 0 and closes it, so a stub never holds one after its `map` returns
+//!   (a `recvmsg` that fails or returns 0 kills the stub).
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
 //!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), sent with `tgkill` to the
 //!   kicked vCPU's own thread (tid read from `/proc/<pid>/task`, never from shared
@@ -180,7 +183,9 @@ use rvisor_kernel_core::{
 
 use super::SeccompTrapConfig;
 use crate::host::{BackingRegistry, OwnedFd, RegionKind};
-use crate::ptrace::{prot_to_linux, resolve_map_source, validate_guest_range};
+use crate::ptrace::{
+    prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
+};
 use crate::sys;
 use crate::xsave::HostXsave;
 
@@ -1275,13 +1280,11 @@ global_asm!(
     "syscall",
     "jmp .Lst_mm_done_zero",
 
+    // The msghdr lives on a guest-writable stack: a failed `recvmsg` may leave the fd
+    // queued (the next request would get it) and an empty one may install it on fd 0.
+    // Either way the socket is out of step with the requests, so die.
     ".Lst_mm_mmap_recv_err:",
-    "test rax, rax",
-    "jnz .Lst_mm_mmap_store_err",
-    "mov rax, -5",                                  // -EIO on EOF
-    ".Lst_mm_mmap_store_err:",
-    "add rsp, 128",
-    "jmp .Lst_mm_err",
+    "jmp .Lst_mm_fatal",
 
     ".Lst_mm_mmap_bad_cmsg:",
     "add rsp, 128",
@@ -5382,7 +5385,7 @@ impl Platform for SeccompTrapPlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: true,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: true,
             fp_state: host_xsave().layout(),
         }
@@ -5499,10 +5502,16 @@ impl Platform for SeccompTrapPlatform {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC!
-        let resolved = resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?;
-        let region = match src {
-            MapSource::Extents(run) => Some(run.region),
-            MapSource::Device(_) => None,
+        // A device descriptor never enters the fd cache: `CMD_MMAP` maps it and closes it.
+        let (resolved, region) = match src {
+            MapSource::Extents(run) => (
+                resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?,
+                Some(run.region),
+            ),
+            MapSource::Device(dev) => (
+                resolve_device_range(&self.registry, &X86_64_LAYOUT, at, dev)?,
+                None,
+            ),
         };
         let cache_key = region.zip(resolved._fd_guard.as_ref());
         let mut ut = stub.ut.as_ref().map(lock_ut);
@@ -5528,8 +5537,10 @@ impl Platform for SeccompTrapPlatform {
                     let _ = stub.ut_restore(u, &self.registry, page);
                 }
             }
-            u.remove(at.start, end);
+            // On failure keep the old entries: the old mapping may still be there, and a
+            // stale entry only makes `writable_alias` more conservative.
             if res.is_ok() {
+                u.remove(at.start, end);
                 let src = match src {
                     MapSource::Extents(run) => Some((run.region, run.offset)),
                     MapSource::Device(_) => None,
