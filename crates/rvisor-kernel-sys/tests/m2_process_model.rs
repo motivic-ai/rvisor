@@ -281,6 +281,13 @@ struct Env {
 
 impl Env {
     fn new(arch: ArchKind) -> (Self, NewTask) {
+        Self::with_guest_cpu(arch, rvisor_kernel_arch::CpuFeatures::default())
+    }
+
+    fn with_guest_cpu(
+        arch: ArchKind,
+        guest_cpu: rvisor_kernel_arch::CpuFeatures,
+    ) -> (Self, NewTask) {
         let _ = host_state();
         let quiescence = QuiescenceDomain::new();
         let pool = Arc::new(ExtentPool::new());
@@ -313,6 +320,7 @@ impl Env {
             vfs: Some(Arc::clone(&vfs)),
             net: None,
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+            guest_cpu,
         });
         let as_handle = mm.create_address_space(&thread).unwrap();
         let SpawnedTask {
@@ -1165,6 +1173,59 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
     }
 }
 
+#[test]
+fn execve_propagates_guest_cpu_hwcap_into_auxv() {
+    const AT_HWCAP: u64 = 16;
+    const AT_HWCAP2: u64 = 26;
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let (guest_cpu, expected_hwcap, expected_hwcap2) = {
+        use rvisor_kernel_arch::arm64::{CpuFeatures, hwcap, hwcap2};
+        // Include both allowed and hidden bits to verify hidden bits are stripped
+        // even if a caller passes an unmasked host descriptor.
+        let raw = CpuFeatures {
+            hwcap: hwcap::FP
+                | hwcap::ASIMD
+                | hwcap::CRC32
+                | hwcap::ATOMICS
+                | hwcap::SHA2
+                | hwcap::SVE
+                | hwcap::PACA
+                | hwcap::PACG
+                | hwcap::CPUID,
+            hwcap2: hwcap2::DCPODP
+                | hwcap2::FRINT
+                | hwcap2::I8MM
+                | hwcap2::BF16
+                | hwcap2::SVE2
+                | hwcap2::BTI
+                | hwcap2::MTE,
+            ..CpuFeatures::default()
+        };
+        let view = raw.guest_view();
+        (raw, view.hwcap, view.hwcap2)
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let (guest_cpu, expected_hwcap, expected_hwcap2) =
+        (rvisor_kernel_arch::CpuFeatures::default(), 0u64, 0u64);
+
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::with_guest_cpu(arch, guest_cpu);
+        let elf = proc_model_fixture(arch);
+        let (thread, fs) = (&env.thread, init.fs_ctx.unwrap());
+        env.vfs.mkdir(thread, fs, b"/bin", 0o755).unwrap();
+        env.put_file(&init, b"/bin/prog", &elf);
+
+        let res = env.execveat(&mut init, AT_FDCWD, b"/bin/prog", &[b"/bin/prog"], 0);
+        assert_eq!(res, SyscallOutcome::NoWriteReturn);
+        assert_eq!(env.aux(&init, AT_HWCAP), Some(expected_hwcap));
+        assert_eq!(env.aux(&init, AT_HWCAP2), Some(expected_hwcap2));
+
+        env.teardown(init);
+    }
+}
+
 const AT_FDCWD: u64 = -100i64 as u64;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -1762,6 +1823,7 @@ impl<P: Platform + 'static> Live<P> {
             vfs: Some(Arc::clone(&vfs)),
             net: None,
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+            guest_cpu: rvisor_kernel_arch::CpuFeatures::default(),
         });
 
         let as_handle = mm.create_address_space(&thread).unwrap();
