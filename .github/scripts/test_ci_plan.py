@@ -37,24 +37,46 @@ class Plan(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
 
     def test_docs_only_selects_nothing(self):
-        self.assertEqual(ci_plan.plan(["docs/swaths/devex.md", "crates/rvisor/AGENTS.md", "LICENSE"]), (False, "none", False, False))
-        self.assertEqual(ci_plan.plan([]), (False, "none", False, False))
+        self.assertEqual(ci_plan.plan(["docs/swaths/devex.md", "crates/rvisor/AGENTS.md", "LICENSE"]), (False, "none", "", False, False))
+        self.assertEqual(ci_plan.plan([]), (False, "none", "", False, False))
 
     def test_root_and_workflow_files_select_everything(self):
+        self.assertEqual(ci_plan.ALL, (True, "--workspace", "", True, True))
         for f in ("Cargo.lock", ".github/workflows/ci.yml", "crates/xtask/src/main.rs", "no/such/place.rs"):
             self.assertEqual(ci_plan.plan([f]), ci_plan.ALL, f)
 
     def test_crate_selects_itself_and_its_users(self):
-        check, tests, _, _ = ci_plan.plan(["crates/rvisor-guest/src/lib.rs"])
+        check, tests, test_filter, _, _ = ci_plan.plan(["crates/rvisor-guest/src/lib.rs"])
         self.assertTrue(check)
-        self.assertIn("-p rvisor-guest", tests)
-        self.assertIn("-p rvisor-warden", tests)
+        self.assertEqual(tests, "--workspace")
+        parts = test_filter.split(" | ")
+        self.assertEqual(parts, sorted(parts))
+        self.assertIn("package(rvisor-guest)", parts)
+        self.assertIn("package(rvisor-warden)", parts)
+        self.assertTrue(all(p.startswith("package(") and p.endswith(")") for p in parts))
 
     def test_python_alone_runs_the_stack_steps_and_the_checks(self):
-        self.assertEqual(ci_plan.plan(["python/src/rvisor/__init__.py"]), (True, "none", True, False))
+        self.assertEqual(ci_plan.plan(["python/src/rvisor/__init__.py"]), (True, "none", "", True, False))
 
     def test_mixed_docs_and_code_is_the_code(self):
         self.assertEqual(ci_plan.plan(["docs/x.md", "crates/rvisor-guest/src/lib.rs"]), ci_plan.plan(["crates/rvisor-guest/src/lib.rs"]))
+
+    def test_main_all_emits_five_output_lines(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ci_plan.main(["--all"])
+        self.assertEqual(out.getvalue(), "check=true\ntests=--workspace\ntest_filter=\nstack=true\nwarden=true\n")
+
+    def test_main_files_emits_test_filter_for_partial_crate_diff(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ci_plan.main(["--files", "crates/rvisor-guest/src/lib.rs"])
+        lines = dict(line.split("=", 1) for line in out.getvalue().splitlines())
+        self.assertEqual(list(lines.keys()), ["check", "tests", "test_filter", "stack", "warden"])
+        self.assertEqual(lines["check"], "true")
+        self.assertEqual(lines["tests"], "--workspace")
+        self.assertIn("package(rvisor-guest)", lines["test_filter"])
+        self.assertIn("package(rvisor-warden)", lines["test_filter"])
 
 
 class Event(unittest.TestCase):
@@ -126,7 +148,7 @@ class Queue(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": event}), contextlib.redirect_stdout(out):
             ci_plan.main(["--event"])
-        self.assertEqual(out.getvalue(), "check=false\ntests=none\nstack=false\nwarden=false\n")
+        self.assertEqual(out.getvalue(), "check=false\ntests=none\ntest_filter=\nstack=false\nwarden=false\n")
 
 
 if __name__ == "__main__":
