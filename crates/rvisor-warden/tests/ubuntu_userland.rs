@@ -141,6 +141,7 @@ fn ubuntu_bash_script_matches_linux() {
         envp: vec![PATH.as_bytes().to_vec(), b"HOME=/root".to_vec()],
         execfn: b"/bin/bash".to_vec(),
         rootfs: None,
+        tty: false,
     };
     let fs = SandboxFsConfig::with_root(RootSource::HostDir(root));
     let mut sandbox =

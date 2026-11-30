@@ -283,6 +283,7 @@ fn boot(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
         envp: Vec::new(),
         execfn: b"/guest".to_vec(),
         rootfs: None,
+        tty: false,
     }
 }
 
