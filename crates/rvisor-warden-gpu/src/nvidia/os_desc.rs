@@ -44,16 +44,16 @@ const MAX_OS_DESC_RUNS: usize = 256;
 /// The OS-descriptor memory the proxy holds for the driver.
 #[derive(Default)]
 pub(super) struct OsDescriptors {
-    pins: BTreeMap<PinId, OsDescPin>,
+    pub(super) pins: BTreeMap<PinId, OsDescPin>,
     /// `(client, object)` of every handle naming a pin: the object and its duplicates.
-    owners: BTreeMap<(u32, u32), PinId>,
+    pub(super) owners: BTreeMap<(u32, u32), PinId>,
 }
 
-struct OsDescPin {
-    mapping: TransientMapId,
-    extra_pin_ids: Vec<PinId>,
-    pins: Vec<GuestPin>,
-    owners: BTreeSet<(u32, u32)>,
+pub(super) struct OsDescPin {
+    pub(super) mapping: TransientMapId,
+    pub(super) extra_pin_ids: Vec<PinId>,
+    pub(super) pins: Vec<GuestPin>,
+    pub(super) owners: BTreeSet<(u32, u32)>,
 }
 
 /// A released pin: what is left to undo outside the lock.
