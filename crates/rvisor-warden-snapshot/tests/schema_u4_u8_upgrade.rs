@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore, MemoryStore};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_BLOB_CAP, LocalDirStore, MemoryStore,
+};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
@@ -23,16 +25,17 @@ use rvisor_kernel_core::{
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_table::{
-    ColumnDescriptor, ColumnSpec, ColumnUpgradePlan, PersistError, QuiescenceDomain, TableConfig,
-    TableSchemaDescriptor, TableSet, define_plain,
+    ColumnDescriptor, ColumnKind, ColumnSpec, ColumnUpgradePlan, PersistError, QuiescenceDomain,
+    SNAPSHOT_PAGE_SIZE, TableConfig, TableSchemaDescriptor, TableSet, define_plain,
+    inspect_snapshot,
 };
 use rvisor_kernel_task::{ClockRebase, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     CaptureInput, CaptureOptions, ExtentBacking, ExtentTreeNode, MigrationRowView,
     MultiHopSchemaStep, RestoreInput, RestoreOptions, SchemaPhase, SchemaRegistry, SnapshotEngine,
-    SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, TableSource,
-    TableTarget, TemplateUpgradeOptions, upgrade_template_snapshot,
+    SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, TableImageIndex,
+    TableSource, TableTarget, TemplateUpgradeOptions, upgrade_template_snapshot,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
@@ -1330,4 +1333,499 @@ fn u8_offline_template_upgrade_folds_delta_layers_on_local_dir_store() {
     });
     rows.sort_by_key(|r| r.0);
     assert_eq!(rows, vec![(1, 50, 157), (2, 75, 232)]);
+}
+
+// ===========================================================================
+// Regression Tests: Metadata Verification, Malformed Schemas, Malformed Deltas
+// ===========================================================================
+
+fn recompute_rvtb_digest(bytes: &mut [u8]) {
+    const DIGEST_FIELD_OFFSET: usize = 20;
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET_BASIS;
+    let digest_end = DIGEST_FIELD_OFFSET + 8;
+    for &b in &bytes[..DIGEST_FIELD_OFFSET] {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    for _ in 0..8 {
+        h = h.wrapping_mul(PRIME);
+    }
+    for &b in &bytes[digest_end..] {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    let digest = if h == 0 { 1 } else { h };
+    bytes[DIGEST_FIELD_OFFSET..digest_end].copy_from_slice(&digest.to_le_bytes());
+}
+
+fn capture_v1_widget_snapshot(
+    store: &Arc<dyn BlobStore>,
+    q: &Arc<QuiescenceDomain>,
+) -> (BlobId, TableSchemaDescriptor) {
+    let ts1 = TableSet::new(Arc::clone(q));
+    let thread = q.register();
+    let tasks = TaskTables::new(Arc::clone(q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let clock_rebase = ClockRebase::new();
+
+    let table_v1 = ts1.create_table_with_schema_version::<Task>(
+        TableConfig {
+            chunk_shift: 4,
+            ..TableConfig::small()
+        },
+        1,
+    );
+    let lock_v1 = table_v1
+        .add_padded_lock_column(LockLevel::ProcessTree)
+        .unwrap();
+    let col_widget_v1 = table_v1
+        .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), lock_v1.domain())
+        .unwrap();
+
+    let mut d = table_v1.alloc_draft(&thread).unwrap();
+    col_widget_v1.init(&mut d, WidgetRowV1 { id: 7, value: 42 });
+    let _ = d.publish();
+
+    let mut lineage = SnapshotLineage::new();
+    let tsrc = TableSource::new("widgets", &table_v1);
+    let cap_in: CaptureInput<'_, MockPlatform> = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: q,
+        clock_rebase: Some(&clock_rebase),
+        mm: None,
+        address_spaces: &[],
+        file_contents: &[],
+        tables: &[&tsrc],
+        secrets_provider: None,
+    };
+    let mut opts =
+        CaptureOptions::filesystem_only(JobId::new(9, 1), HostArch::Arm64, SnapshotMode::Full);
+    opts.schema_epoch = 1;
+    opts.min_build = 1;
+    let committed =
+        SnapshotEngine::capture_snapshot(&cap_in, store, opts, &mut lineage, |_| {}).unwrap();
+
+    // Build canonical v2 schema descriptor.
+    let ts2 = TableSet::new(Arc::clone(q));
+    let table_v2 = ts2.create_table_with_schema_version::<Task>(
+        TableConfig {
+            chunk_shift: 4,
+            ..TableConfig::small()
+        },
+        2,
+    );
+    let lock_v2 = table_v2
+        .add_padded_lock_column(LockLevel::ProcessTree)
+        .unwrap();
+    let _ = table_v2
+        .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), lock_v2.domain())
+        .unwrap();
+    let _ = table_v2
+        .add_named_guarded_column::<WidgetExtraV2>(ColumnSpec::new("extra_v2"), lock_v2.domain())
+        .unwrap();
+    (committed.manifest_id, table_v2.schema_descriptor())
+}
+
+#[test]
+fn u8_rejects_mismatched_table_image_index_and_rvtb_metadata() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let q = QuiescenceDomain::new();
+    let (v1_manifest_id, v2_schema) = capture_v1_widget_snapshot(&store, &q);
+
+    let mut reg = SchemaRegistry::new();
+    reg.register_multi_hop_step(
+        "widgets",
+        1,
+        2,
+        Some(v2_schema),
+        Box::new(WidgetV1ToV2Upgrade),
+    );
+
+    let orig_manifest = SnapshotManifest::load(store.as_ref(), &v1_manifest_id).unwrap();
+    let orig_entry = orig_manifest.table_entry("widgets").unwrap().clone();
+    let orig_idx = TableImageIndex::load_from(store.as_ref(), &orig_entry.image_blob).unwrap();
+
+    // Case 1: TableImageIndex metadata disagrees with manifest TableImageRef
+    // (mismatched table_name, kind_id, schema_version, and schema_digest).
+    for mutate_idx in [
+        (|idx: &mut TableImageIndex| idx.table_name = "other_table".into())
+            as fn(&mut TableImageIndex),
+        |idx| idx.kind_id = idx.kind_id.wrapping_add(1),
+        |idx| idx.schema_version = idx.schema_version.wrapping_add(1),
+        |idx| idx.schema_digest ^= 0xDEAD_BEEF,
+    ] {
+        let mut bad_idx = orig_idx.clone();
+        mutate_idx(&mut bad_idx);
+        let (bad_idx_id, _) = bad_idx.store_to(store.as_ref()).unwrap();
+
+        let mut bad_manifest = orig_manifest.clone();
+        bad_manifest.table_entries[0].image_blob = bad_idx_id;
+        let (bad_manifest_id, _) = bad_manifest.commit(store.as_ref()).unwrap();
+
+        let err = upgrade_template_snapshot(
+            store.as_ref(),
+            bad_manifest_id,
+            &reg,
+            TemplateUpgradeOptions::new(2, 1),
+        )
+        .expect_err("mismatched TableImageIndex metadata must be rejected");
+        assert!(
+            matches!(err, SnapshotError::InvalidManifest(_)),
+            "expected InvalidManifest, got {err:?}"
+        );
+    }
+
+    // Case 2: TableImageIndex matches TableImageRef, but underlying RVTB0001
+    // image disagrees on schema_digest or kind_id.
+    {
+        let mut spoofed_idx = orig_idx.clone();
+        spoofed_idx.schema_digest ^= 0x1234_5678;
+        let (spoofed_idx_id, _) = spoofed_idx.store_to(store.as_ref()).unwrap();
+
+        let mut spoofed_manifest = orig_manifest.clone();
+        spoofed_manifest.table_entries[0].schema_digest = spoofed_idx.schema_digest;
+        spoofed_manifest.table_entries[0].image_blob = spoofed_idx_id;
+        let (spoofed_manifest_id, _) = spoofed_manifest.commit(store.as_ref()).unwrap();
+
+        let err = upgrade_template_snapshot(
+            store.as_ref(),
+            spoofed_manifest_id,
+            &reg,
+            TemplateUpgradeOptions::new(2, 1),
+        )
+        .expect_err("RVTB0001 schema_digest mismatch must be rejected");
+        assert!(
+            matches!(err, SnapshotError::SchemaUpgradeFailed { .. }),
+            "expected SchemaUpgradeFailed, got {err:?}"
+        );
+    }
+
+    {
+        let mut spoofed_idx = orig_idx.clone();
+        spoofed_idx.kind_id = spoofed_idx.kind_id.wrapping_add(7);
+        let (spoofed_idx_id, _) = spoofed_idx.store_to(store.as_ref()).unwrap();
+
+        let mut spoofed_manifest = orig_manifest.clone();
+        spoofed_manifest.table_entries[0].kind_id = spoofed_idx.kind_id;
+        spoofed_manifest.table_entries[0].image_blob = spoofed_idx_id;
+        let (spoofed_manifest_id, _) = spoofed_manifest.commit(store.as_ref()).unwrap();
+
+        let err = upgrade_template_snapshot(
+            store.as_ref(),
+            spoofed_manifest_id,
+            &reg,
+            TemplateUpgradeOptions::new(2, 1),
+        )
+        .expect_err("RVTB0001 kind_id mismatch must be rejected");
+        assert!(
+            matches!(err, SnapshotError::SchemaUpgradeFailed { .. }),
+            "expected SchemaUpgradeFailed, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn u8_rejects_malformed_target_schema_without_panicking() {
+    let _h = test_host();
+    let backing_store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let tracking = Arc::new(TrackingBlobStore::new(Arc::clone(&backing_store)));
+    let store: Arc<dyn BlobStore> = tracking.clone();
+    let q = QuiescenceDomain::new();
+    let (v1_manifest_id, v2_schema) = capture_v1_widget_snapshot(&store, &q);
+
+    let mut reg = SchemaRegistry::new();
+    reg.register_multi_hop_step("widgets", 1, 2, None, Box::new(WidgetV1ToV2Upgrade));
+
+    let bad_schemas: Vec<(&str, TableSchemaDescriptor)> = vec![
+        ("elem_stride == 0", {
+            let mut s = v2_schema.clone();
+            s.columns[1].elem_stride = 0;
+            s
+        }),
+        ("elem_size > elem_stride", {
+            let mut s = v2_schema.clone();
+            s.columns[1].elem_size = s.columns[1].elem_stride + 8;
+            s
+        }),
+        ("!persisted", {
+            let mut s = v2_schema.clone();
+            s.columns[1].persisted = false;
+            s
+        }),
+        ("lock column kind", {
+            let mut s = v2_schema.clone();
+            s.columns[1].kind = ColumnKind::LockPadded;
+            s
+        }),
+        ("stride overflow", {
+            let mut s = v2_schema.clone();
+            s.columns[1].elem_stride = u32::MAX;
+            s
+        }),
+        ("oversized column name", {
+            let mut s = v2_schema.clone();
+            s.columns[1].name = "x".repeat(usize::from(u16::MAX) + 1);
+            s
+        }),
+    ];
+
+    for (label, bad_schema) in bad_schemas {
+        tracking.reset_counts();
+        let err = upgrade_template_snapshot(
+            store.as_ref(),
+            v1_manifest_id,
+            &reg,
+            TemplateUpgradeOptions::new(2, 1).with_target_schema("widgets", bad_schema),
+        )
+        .expect_err("malformed target_schema must be rejected");
+        assert!(
+            matches!(err, SnapshotError::SchemaUpgradeFailed { .. }),
+            "case `{label}` expected SchemaUpgradeFailed, got {err:?}"
+        );
+        assert!(
+            tracking.puts().is_empty(),
+            "case `{label}` must not write any blobs on rejection"
+        );
+    }
+}
+
+#[test]
+fn u8_rejects_malformed_dirty_delta_without_panicking_or_allocating() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let q = QuiescenceDomain::new();
+    let ts1 = TableSet::new(Arc::clone(&q));
+    let thread = q.register();
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let clock_rebase = ClockRebase::new();
+
+    let table_v1 = ts1.create_table_with_schema_version::<Task>(
+        TableConfig {
+            chunk_shift: 4,
+            ..TableConfig::small()
+        },
+        1,
+    );
+    let lock_v1 = table_v1
+        .add_padded_lock_column(LockLevel::ProcessTree)
+        .unwrap();
+    let col_widget_v1 = table_v1
+        .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), lock_v1.domain())
+        .unwrap();
+
+    let mut d1 = table_v1.alloc_draft(&thread).unwrap();
+    col_widget_v1.init(&mut d1, WidgetRowV1 { id: 1, value: 10 });
+    let h1 = d1.publish();
+
+    let mut lineage = SnapshotLineage::new();
+    let base_committed = {
+        let tsrc = TableSource::new("widgets", &table_v1);
+        let cap_in: CaptureInput<'_, MockPlatform> = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: Some(&clock_rebase),
+            mm: None,
+            address_spaces: &[],
+            file_contents: &[],
+            tables: &[&tsrc],
+            secrets_provider: None,
+        };
+        let mut opts =
+            CaptureOptions::filesystem_only(JobId::new(10, 1), HostArch::Arm64, SnapshotMode::Full);
+        opts.schema_epoch = 1;
+        opts.min_build = 1;
+        SnapshotEngine::capture_snapshot(&cap_in, &store, opts, &mut lineage, |_| {}).unwrap()
+    };
+
+    // Mutate and capture a valid DirtyDelta snapshot.
+    {
+        let mut wg = lock_v1.write(&table_v1, h1).unwrap();
+        *wg.write(&col_widget_v1) = WidgetRowV1 { id: 1, value: 99 };
+    }
+    let delta_committed = {
+        let tsrc = TableSource::new("widgets", &table_v1);
+        let cap_in: CaptureInput<'_, MockPlatform> = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: Some(&clock_rebase),
+            mm: None,
+            address_spaces: &[],
+            file_contents: &[],
+            tables: &[&tsrc],
+            secrets_provider: None,
+        };
+        let mut opts = CaptureOptions::filesystem_only(
+            JobId::new(10, 1),
+            HostArch::Arm64,
+            SnapshotMode::Delta,
+        );
+        opts.schema_epoch = 1;
+        opts.min_build = 1;
+        SnapshotEngine::capture_snapshot(&cap_in, &store, opts, &mut lineage, |_| {}).unwrap()
+    };
+
+    let base_manifest =
+        SnapshotManifest::load(store.as_ref(), &base_committed.manifest_id).unwrap();
+    let base_idx =
+        TableImageIndex::load_from(store.as_ref(), &base_manifest.table_entries[0].image_blob)
+            .unwrap();
+
+    let delta_manifest =
+        SnapshotManifest::load(store.as_ref(), &delta_committed.manifest_id).unwrap();
+    let delta_idx =
+        TableImageIndex::load_from(store.as_ref(), &delta_manifest.table_entries[0].image_blob)
+            .unwrap();
+    let valid_delta = delta_idx
+        .load_delta_layers(store.as_ref())
+        .unwrap()
+        .remove(0);
+    let delta_info = inspect_snapshot(&valid_delta).unwrap();
+    let meta_len = delta_info.metadata_len as usize;
+
+    // Build v2 schema and registry.
+    let ts2 = TableSet::new(Arc::clone(&q));
+    let table_v2 = ts2.create_table_with_schema_version::<Task>(
+        TableConfig {
+            chunk_shift: 4,
+            ..TableConfig::small()
+        },
+        2,
+    );
+    let lock_v2 = table_v2
+        .add_padded_lock_column(LockLevel::ProcessTree)
+        .unwrap();
+    let _ = table_v2
+        .add_named_guarded_column::<WidgetRowV1>(ColumnSpec::new("widget"), lock_v2.domain())
+        .unwrap();
+    let _ = table_v2
+        .add_named_guarded_column::<WidgetExtraV2>(ColumnSpec::new("extra_v2"), lock_v2.domain())
+        .unwrap();
+    let v2_schema = table_v2.schema_descriptor();
+
+    let mut reg = SchemaRegistry::new();
+    reg.register_multi_hop_step(
+        "widgets",
+        1,
+        2,
+        Some(v2_schema),
+        Box::new(WidgetV1ToV2Upgrade),
+    );
+
+    let commit_tampered_delta = |tampered_delta: &[u8]| -> BlobId {
+        let (_, new_idx_id, _, _) = base_idx
+            .append_delta(store.as_ref(), DEFAULT_BLOB_CAP, tampered_delta)
+            .unwrap();
+        let mut m = delta_manifest.clone();
+        m.table_entries[0].image_blob = new_idx_id;
+        let (mid, _) = m.commit(store.as_ref()).unwrap();
+        mid
+    };
+
+    // Case 1: Delta chunk record referencing a non-Present chunk_idx (out-of-bounds / Absent).
+    {
+        let mut bad = valid_delta[..meta_len].to_vec();
+        bad.extend_from_slice(&1u32.to_le_bytes()); // chunk_record_count = 1
+        bad.extend_from_slice(&999u32.to_le_bytes()); // non-Present chunk_idx
+        bad.push(1u8); // ReplaceZeroed
+        bad.extend_from_slice(&0u32.to_le_bytes()); // hdr_page_count = 0
+        bad.extend_from_slice(&0u32.to_le_bytes()); // col_delta_count = 0
+        recompute_rvtb_digest(&mut bad);
+
+        let mid = commit_tampered_delta(&bad);
+        let err =
+            upgrade_template_snapshot(store.as_ref(), mid, &reg, TemplateUpgradeOptions::new(2, 1))
+                .expect_err("non-Present delta chunk record must be rejected");
+        assert!(
+            matches!(err, SnapshotError::Persist(PersistError::CorruptImage(_))),
+            "expected Persist(CorruptImage), got {err:?}"
+        );
+    }
+
+    // Case 2: Delta header page with unaligned page_offset.
+    {
+        let mut bad = valid_delta[..meta_len].to_vec();
+        bad.extend_from_slice(&1u32.to_le_bytes()); // chunk_record_count = 1
+        bad.extend_from_slice(&0u32.to_le_bytes()); // chunk_idx = 0 (Present)
+        bad.push(0u8); // OverlayExisting
+        bad.extend_from_slice(&1u32.to_le_bytes()); // hdr_page_count = 1
+        bad.extend_from_slice(&123u32.to_le_bytes()); // unaligned page_offset
+        bad.extend_from_slice(&(SNAPSHOT_PAGE_SIZE as u32).to_le_bytes());
+        bad.extend_from_slice(&vec![0u8; SNAPSHOT_PAGE_SIZE]);
+        bad.extend_from_slice(&0u32.to_le_bytes()); // col_delta_count = 0
+        recompute_rvtb_digest(&mut bad);
+
+        let mid = commit_tampered_delta(&bad);
+        let err =
+            upgrade_template_snapshot(store.as_ref(), mid, &reg, TemplateUpgradeOptions::new(2, 1))
+                .expect_err("unaligned delta page_offset must be rejected");
+        assert!(
+            matches!(err, SnapshotError::Persist(PersistError::CorruptImage(_))),
+            "expected Persist(CorruptImage), got {err:?}"
+        );
+    }
+
+    // Case 3: Delta column page with byte_len != SNAPSHOT_PAGE_SIZE.
+    {
+        let mut bad = valid_delta[..meta_len].to_vec();
+        bad.extend_from_slice(&1u32.to_le_bytes()); // chunk_record_count = 1
+        bad.extend_from_slice(&0u32.to_le_bytes()); // chunk_idx = 0 (Present)
+        bad.push(0u8); // OverlayExisting
+        bad.extend_from_slice(&0u32.to_le_bytes()); // hdr_page_count = 0
+        bad.extend_from_slice(&1u32.to_le_bytes()); // col_delta_count = 1
+        bad.extend_from_slice(&0u32.to_le_bytes()); // col_idx = 0
+        bad.extend_from_slice(&1u32.to_le_bytes()); // page_count = 1
+        bad.extend_from_slice(&0u32.to_le_bytes()); // page_offset = 0
+        bad.extend_from_slice(&512u32.to_le_bytes()); // bad byte_len != SNAPSHOT_PAGE_SIZE
+        bad.extend_from_slice(&vec![0u8; 512]);
+        recompute_rvtb_digest(&mut bad);
+
+        let mid = commit_tampered_delta(&bad);
+        let err =
+            upgrade_template_snapshot(store.as_ref(), mid, &reg, TemplateUpgradeOptions::new(2, 1))
+                .expect_err("bad delta byte_len must be rejected");
+        assert!(
+            matches!(err, SnapshotError::Persist(PersistError::CorruptImage(_))),
+            "expected Persist(CorruptImage), got {err:?}"
+        );
+    }
+
+    // Case 4: Delta with mismatched page_size (preamble bytes [12..16]).
+    {
+        let mut bad = valid_delta.clone();
+        let bad_page_size = delta_info.page_size * 2;
+        bad[12..16].copy_from_slice(&bad_page_size.to_le_bytes());
+        recompute_rvtb_digest(&mut bad);
+
+        let mid = commit_tampered_delta(&bad);
+        let err =
+            upgrade_template_snapshot(store.as_ref(), mid, &reg, TemplateUpgradeOptions::new(2, 1))
+                .expect_err("mismatched delta page_size must be rejected");
+        assert!(
+            matches!(err, SnapshotError::Persist(PersistError::CorruptImage(_))),
+            "expected Persist(CorruptImage), got {err:?}"
+        );
+    }
+
+    // Case 5: Delta with out-of-bounds metadata_len (preamble bytes [36..40]).
+    {
+        let mut bad = valid_delta.clone();
+        bad[36..40].copy_from_slice(&16u32.to_le_bytes()); // < SNAPSHOT_PREAMBLE_LEN
+        recompute_rvtb_digest(&mut bad);
+
+        let mid = commit_tampered_delta(&bad);
+        let err =
+            upgrade_template_snapshot(store.as_ref(), mid, &reg, TemplateUpgradeOptions::new(2, 1))
+                .expect_err("out-of-bounds delta metadata_len must be rejected");
+        assert!(
+            matches!(err, SnapshotError::Persist(PersistError::CorruptImage(_))),
+            "expected Persist(CorruptImage), got {err:?}"
+        );
+    }
 }
