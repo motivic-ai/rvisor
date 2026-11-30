@@ -20,7 +20,7 @@ rvisor-warden-gpuio = { workspace = true }
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 rvisor-kernel-frames = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
-rvisor-kernel-platform = { workspace = true }
+rvisor-kernel-platform = { workspace = true, features = ["test-device"] }
 rvisor-kernel-sys = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 
