@@ -7,6 +7,7 @@
 pub mod cloud;
 pub mod drain;
 pub mod error;
+pub mod function_discovery;
 pub mod host;
 pub mod json;
 pub mod membership_adapter;
@@ -30,6 +31,12 @@ pub use drain::{
     SourceWorkerState, WorkerDrainLifecycle, WorkerDrainTarget,
 };
 pub use error::AutoscalerError;
+pub use function_discovery::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, DiscoveredFunction,
+    FUNCTIONS_DISCOVERY_PATH, FunctionDiscoveryClient, FunctionDiscoveryConfig,
+    FunctionDiscoveryError, FunctionSyncReport, QueueBinding, function_pool_id,
+    parse_functions_snapshot,
+};
 pub use host::{AutoscalerHost, CloudEventOutcome, ReconcileOutcome};
 pub use json::{JsonValue, format_rfc3339_unix_ms, json_quote, parse_json, parse_rfc3339_unix_ms};
 pub use membership_adapter::{
