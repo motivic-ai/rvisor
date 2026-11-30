@@ -1042,6 +1042,29 @@ class TenantRecord:
         )
 
 
+class ServiceAuthMode(str, Enum):
+    """Authentication mode for an ingress target (`public` or `bearer_token`)."""
+
+    PUBLIC = "public"
+    BEARER_TOKEN = "bearer_token"
+
+    @classmethod
+    def coerce(cls, value: str | ServiceAuthMode) -> ServiceAuthMode:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(
+                f"invalid ServiceAuthMode {value!r} (expected 'public' or 'bearer_token')"
+            )
+        normalized = value.strip().lower()
+        for member in cls:
+            if member.value == normalized:
+                return member
+        raise ValueError(
+            f"invalid ServiceAuthMode {value!r} (expected 'public' or 'bearer_token')"
+        )
+
+
 @dataclass(frozen=True)
 class IngressRouteRecord:
     """Ingress route record returned by `POST /v1/ingress/routes`."""
@@ -1059,6 +1082,7 @@ class IngressRouteRecord:
     cert_id: int | None
     directory_version: int
     updated_at_unix_ms: int = 0
+    auth_mode: ServiceAuthMode | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IngressRouteRecord:
@@ -1071,6 +1095,7 @@ class IngressRouteRecord:
         target = raw_target if isinstance(raw_target, Mapping) else {}
         raw_jid = _opt_str(target, "job_id")
         nid = _opt_int(target, "network_id")
+        raw_am = _opt_str(target, "auth_mode")
         return cls(
             hostname=host,
             tenant_id=tenant_id,
@@ -1085,6 +1110,7 @@ class IngressRouteRecord:
             cert_id=_opt_int(data, "cert_id"),
             directory_version=_opt_int(data, "directory_version") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+            auth_mode=ServiceAuthMode.coerce(raw_am) if raw_am else None,
         )
 
 
@@ -1123,12 +1149,15 @@ class IngressLookupResponse:
     port: int | None = None
     cert_id: int | None = None
     ownership_state: str | None = None
+    service_id: str | None = None
+    auth_mode: ServiceAuthMode | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IngressLookupResponse:
         raw_target = data.get("target")
         target = raw_target if isinstance(raw_target, Mapping) else {}
         raw_jid = _opt_str(target, "job_id")
+        raw_am = _opt_str(target, "auth_mode")
         return cls(
             routable=bool(_opt_bool(data, "routable")),
             hostname=_opt_str(data, "hostname") or "",
@@ -1141,6 +1170,8 @@ class IngressLookupResponse:
             port=_opt_int(target, "port"),
             cert_id=_opt_int(data, "cert_id"),
             ownership_state=_opt_str(data, "ownership_state"),
+            service_id=_opt_str(target, "service_id"),
+            auth_mode=ServiceAuthMode.coerce(raw_am) if raw_am else None,
         )
 
 
@@ -1170,6 +1201,123 @@ class CustomDomainRecord:
             owner_since_unix_ms=_opt_int(data, "owner_since_unix_ms"),
             directory_version=_opt_int(data, "directory_version") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class ServiceTokenMetadata:
+    """Non-secret metadata for a service or workspace bearer token."""
+
+    token_id: str
+    tenant_id: int
+    scope: str
+    label: str = ""
+    created_at_unix_ms: int = 0
+    service_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ServiceTokenMetadata:
+        token_id = _opt_str(data, "token_id")
+        if not token_id:
+            raise ValueError("service token metadata missing 'token_id'")
+        tid = _opt_int(data, "tenant_id")
+        if tid is None:
+            raise ValueError("service token metadata missing 'tenant_id'")
+        scope = _opt_str(data, "scope")
+        if scope not in ("workspace", "service"):
+            raise ValueError(f"invalid service token scope {scope!r}")
+        service_id = _opt_str(data, "service_id")
+        if scope == "service" and not service_id:
+            raise ValueError("service-scoped token metadata missing 'service_id'")
+        return cls(
+            token_id=token_id,
+            tenant_id=tid,
+            scope=scope,
+            label=_opt_str(data, "label") or "",
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+            service_id=service_id if scope == "service" else None,
+        )
+
+
+@dataclass(frozen=True)
+class IssuedServiceToken:
+    """Newly issued service bearer token; plaintext `token` is redacted in `repr()`."""
+
+    metadata: ServiceTokenMetadata
+    token: str
+
+    @property
+    def token_id(self) -> str:
+        return self.metadata.token_id
+
+    @property
+    def tenant_id(self) -> int:
+        return self.metadata.tenant_id
+
+    @property
+    def scope(self) -> str:
+        return self.metadata.scope
+
+    @property
+    def service_id(self) -> str | None:
+        return self.metadata.service_id
+
+    @property
+    def label(self) -> str:
+        return self.metadata.label
+
+    @property
+    def created_at_unix_ms(self) -> int:
+        return self.metadata.created_at_unix_ms
+
+    def __repr__(self) -> str:
+        return f"IssuedServiceToken(metadata={self.metadata!r}, token='[REDACTED]')"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IssuedServiceToken:
+        metadata = ServiceTokenMetadata.from_dict(data)
+        token = _opt_str(data, "token")
+        if not token:
+            raise ValueError("issued service token missing 'token'")
+        return cls(metadata=metadata, token=token)
+
+
+@dataclass(frozen=True)
+class ServiceTokenList:
+    """Response from `GET /v1/services/<service_id>/tokens` or `GET /v1/service-tokens`."""
+
+    tenant_id: int
+    tokens: tuple[ServiceTokenMetadata, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ServiceTokenList:
+        tid = _opt_int(data, "tenant_id")
+        if tid is None:
+            raise ValueError("service token list missing 'tenant_id'")
+        raw_items = data.get("tokens")
+        if not isinstance(raw_items, list):
+            raise ValueError("service token list missing 'tokens' array")
+        return cls(
+            tenant_id=tid,
+            tokens=tuple(ServiceTokenMetadata.from_dict(item) for item in raw_items),
+        )
+
+
+@dataclass(frozen=True)
+class RevokedServiceToken:
+    """Response from `DELETE /v1/services/<id>/tokens/<tid>` or `/v1/service-tokens/<tid>`."""
+
+    revoked: bool
+    token_id: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RevokedServiceToken:
+        token_id = _opt_str(data, "token_id")
+        if not token_id:
+            raise ValueError("revoked service token response missing 'token_id'")
+        return cls(
+            revoked=bool(_opt_bool(data, "revoked")),
+            token_id=token_id,
         )
 
 
