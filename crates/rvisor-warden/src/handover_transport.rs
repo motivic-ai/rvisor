@@ -1,0 +1,691 @@
+#![forbid(unsafe_code)]
+
+//! Safe Linux Unix-socket `SCM_RIGHTS` handover transport and live blue-green
+//! handover driver for `rvisor-warden` (M8 Roadmap Step 10, U1–U3).
+//!
+//! Uses `rustix::net::{sendmsg, recvmsg}` with `SendAncillaryMessage::ScmRights`
+//! and `RecvAncillaryMessage::ScmRights` (`MSG_CMSG_CLOEXEC`) under
+//! `#![forbid(unsafe_code)]`.
+
+#[cfg(unix)]
+use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::io::{IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::mem::MaybeUninit;
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+#[cfg(unix)]
+use rvisor_blob::{BlobId, BlobStore};
+#[cfg(unix)]
+use rvisor_protocol::{JobId, PlacementEpoch};
+#[cfg(unix)]
+use rvisor_warden_snapshot::{
+    BlueHandoverCallbacks, BlueHandoverOutcome, CaptureOptions, CommittedSnapshot, CrashInjector,
+    CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, GreenHandoverCallbacks,
+    GreenHandoverOutcome, HandoverEnvelope, HandoverError, HandoverMetadata, HandoverTransport,
+    LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS, RestoreOptions, SnapshotManifest,
+    TableImageDescriptor, run_blue_handover, run_green_handover,
+};
+
+#[cfg(unix)]
+use crate::error::WardenError;
+#[cfg(unix)]
+use crate::runtime::{LiveSnapshotter, PlatformBackend, RunningSandbox};
+#[cfg(unix)]
+use crate::snapshot::LiveRestoreInfo;
+
+/// Maximum FDs sent per `sendmsg` ancillary batch (well below Linux's `SCM_MAX_FD` = 253).
+#[cfg(unix)]
+const MAX_SCM_BATCH_FDS: usize = 64;
+
+/// Continuation marker byte sent with follow-up `SCM_RIGHTS` batches when a
+/// frame carries more than [`MAX_SCM_BATCH_FDS`] file descriptors.
+#[cfg(unix)]
+const FD_BATCH_CONTINUATION_BYTE: u8 = 0xFD;
+
+/// Safe Unix-domain-socket [`HandoverTransport`] transferring framed handover
+/// messages and `OwnedFd` batches via `SCM_RIGHTS`.
+#[cfg(unix)]
+pub struct UnixSocketHandoverTransport {
+    stream: UnixStream,
+}
+
+#[cfg(unix)]
+impl UnixSocketHandoverTransport {
+    /// Wrap an already-connected `UnixStream` (from `UnixStream::pair`, `connect`, or `accept`).
+    pub fn new(stream: UnixStream) -> Self {
+        Self { stream }
+    }
+
+    /// Create a connected `(blue_end, green_end)` Unix socketpair transport.
+    pub fn pair() -> Result<(Self, Self), HandoverError> {
+        let (a, b) = UnixStream::pair().map_err(|e| {
+            HandoverError::Transport(format!("failed to create UnixStream::pair: {e}"))
+        })?;
+        Ok((Self::new(a), Self::new(b)))
+    }
+
+    /// Borrow the underlying `UnixStream`.
+    pub fn stream(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    fn send_with_fds(&mut self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), HandoverError> {
+        let mut offset = 0usize;
+        let mut fds_sent = false;
+        while offset < bytes.len() {
+            let iov = [IoSlice::new(&bytes[offset..])];
+            let written = if !fds_sent && !fds.is_empty() {
+                let mut cmsg_space =
+                    vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
+                let mut cmsg_buf = SendAncillaryBuffer::new(&mut cmsg_space);
+                if !cmsg_buf.push(SendAncillaryMessage::ScmRights(fds)) {
+                    return Err(HandoverError::Transport(
+                        "failed to encode SCM_RIGHTS ancillary buffer".into(),
+                    ));
+                }
+                let n = sendmsg(&self.stream, &iov, &mut cmsg_buf, SendFlags::NOSIGNAL).map_err(
+                    |e| HandoverError::Transport(format!("sendmsg(SCM_RIGHTS) failed: {e}")),
+                )?;
+                fds_sent = true;
+                n
+            } else {
+                let mut empty = SendAncillaryBuffer::default();
+                sendmsg(&self.stream, &iov, &mut empty, SendFlags::NOSIGNAL)
+                    .map_err(|e| HandoverError::Transport(format!("sendmsg failed: {e}")))?
+            };
+            if written == 0 {
+                return Err(HandoverError::Transport(
+                    "peer closed Unix handover socket during send".into(),
+                ));
+            }
+            offset += written;
+        }
+        Ok(())
+    }
+
+    fn recv_exact_collecting_fds(
+        &mut self,
+        buf: &mut [u8],
+        fds_out: &mut Vec<OwnedFd>,
+    ) -> Result<(), HandoverError> {
+        let mut offset = 0usize;
+        let mut cmsg_space =
+            vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_SCM_BATCH_FDS))];
+        while offset < buf.len() {
+            let mut iov = [IoSliceMut::new(&mut buf[offset..])];
+            let mut cmsg_buf = RecvAncillaryBuffer::new(&mut cmsg_space);
+            let res = recvmsg(
+                &self.stream,
+                &mut iov,
+                &mut cmsg_buf,
+                RecvFlags::CMSG_CLOEXEC,
+            )
+            .map_err(|e| HandoverError::Transport(format!("recvmsg(SCM_RIGHTS) failed: {e}")))?;
+
+            for msg in cmsg_buf.drain() {
+                if let RecvAncillaryMessage::ScmRights(iter) = msg {
+                    for fd in iter {
+                        fds_out.push(fd);
+                    }
+                }
+            }
+
+            if res.bytes == 0 {
+                return Err(HandoverError::Transport(
+                    "peer closed Unix handover socket during recv".into(),
+                ));
+            }
+            offset += res.bytes;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl HandoverTransport for UnixSocketHandoverTransport {
+    type Fd = OwnedFd;
+
+    fn send_frame(&mut self, payload: &[u8], fds: &[Self::Fd]) -> Result<(), HandoverError> {
+        if payload.len() > MAX_HANDOVER_ENVELOPE_BYTES {
+            return Err(HandoverError::Protocol(format!(
+                "handover frame exceeds max size: {} > {MAX_HANDOVER_ENVELOPE_BYTES}",
+                payload.len()
+            )));
+        }
+        if fds.len() > MAX_HANDOVER_FDS {
+            return Err(HandoverError::Protocol(format!(
+                "handover FD batch exceeds max size: {} > {MAX_HANDOVER_FDS}",
+                fds.len()
+            )));
+        }
+
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&(fds.len() as u32).to_le_bytes());
+
+        let first_batch_len = fds.len().min(MAX_SCM_BATCH_FDS);
+        let first_borrowed: Vec<BorrowedFd<'_>> =
+            fds[..first_batch_len].iter().map(AsFd::as_fd).collect();
+        self.send_with_fds(&hdr, &first_borrowed)?;
+
+        // Send any remaining FDs in batches of up to MAX_SCM_BATCH_FDS.
+        let mut cursor = first_batch_len;
+        while cursor < fds.len() {
+            let end = (cursor + MAX_SCM_BATCH_FDS).min(fds.len());
+            let batch: Vec<BorrowedFd<'_>> = fds[cursor..end].iter().map(AsFd::as_fd).collect();
+            self.send_with_fds(&[FD_BATCH_CONTINUATION_BYTE], &batch)?;
+            cursor = end;
+        }
+
+        self.stream
+            .write_all(payload)
+            .map_err(|e| HandoverError::Transport(format!("write_all payload failed: {e}")))?;
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<(Vec<u8>, Vec<Self::Fd>), HandoverError> {
+        let mut hdr = [0u8; 8];
+        let mut fds = Vec::new();
+        self.recv_exact_collecting_fds(&mut hdr, &mut fds)?;
+
+        let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let expected_fds = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+
+        if payload_len > MAX_HANDOVER_ENVELOPE_BYTES {
+            return Err(HandoverError::Protocol(format!(
+                "incoming handover frame exceeds max size: {payload_len} > {MAX_HANDOVER_ENVELOPE_BYTES}"
+            )));
+        }
+        if expected_fds > MAX_HANDOVER_FDS {
+            return Err(HandoverError::Protocol(format!(
+                "incoming handover FD count exceeds max size: {expected_fds} > {MAX_HANDOVER_FDS}"
+            )));
+        }
+
+        // Read continuation markers for any additional SCM_RIGHTS batches.
+        let extra_batches = expected_fds
+            .saturating_sub(MAX_SCM_BATCH_FDS)
+            .div_ceil(MAX_SCM_BATCH_FDS);
+        for _ in 0..extra_batches {
+            let mut marker = [0u8; 1];
+            self.recv_exact_collecting_fds(&mut marker, &mut fds)?;
+            if marker[0] != FD_BATCH_CONTINUATION_BYTE {
+                return Err(HandoverError::Protocol(format!(
+                    "invalid FD batch continuation byte: {:#x}",
+                    marker[0]
+                )));
+            }
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        self.stream
+            .read_exact(&mut payload)
+            .map_err(|e| HandoverError::Transport(format!("read_exact payload failed: {e}")))?;
+        Ok((payload, fds))
+    }
+}
+
+/// Create an anonymous, immediately-unlinked RAM-backed payload file descriptor
+/// containing `bytes` positioned at offset `0`.
+///
+/// Uses `/dev/shm` (tmpfs on Linux) when writable and falls back to
+/// `std::env::temp_dir()`. Because the directory entry is unlinked immediately
+/// after creation, no file ever persists on disk and the FD transfers zero-copy
+/// over `SCM_RIGHTS`.
+#[cfg(unix)]
+pub fn create_payload_fd(bytes: &[u8]) -> Result<OwnedFd, HandoverError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("rvisor-handover-{}-{seq}.bin", std::process::id());
+
+    let shm = PathBuf::from("/dev/shm");
+    let candidate_dirs = if shm.is_dir() {
+        vec![shm, std::env::temp_dir()]
+    } else {
+        vec![std::env::temp_dir()]
+    };
+
+    let mut opened = None;
+    let mut last_err = None;
+    for dir in candidate_dirs {
+        let path = dir.join(&filename);
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = fs::remove_file(&path);
+                opened = Some(file);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let mut file = opened.ok_or_else(|| {
+        HandoverError::Transport(format!(
+            "failed to create anonymous handover payload FD: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no writable temp dir".into())
+        ))
+    })?;
+
+    file.write_all(bytes)
+        .map_err(|e| HandoverError::Transport(format!("write payload FD failed: {e}")))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| HandoverError::Transport(format!("seek payload FD failed: {e}")))?;
+
+    Ok(OwnedFd::from(file))
+}
+
+/// Read the entire contents of a transferred payload FD from offset `0` without
+/// consuming `fd`, verifying that its length matches `expected_len`.
+#[cfg(unix)]
+pub fn read_payload_fd(
+    fd: &OwnedFd,
+    label: &str,
+    expected_len: usize,
+) -> Result<Vec<u8>, HandoverError> {
+    let cloned = fd
+        .try_clone()
+        .map_err(|e| HandoverError::Transport(format!("dup payload FD `{label}` failed: {e}")))?;
+    let mut file = File::from(cloned);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| HandoverError::Transport(format!("seek payload FD `{label}` failed: {e}")))?;
+
+    let mut buf = Vec::with_capacity(expected_len);
+    file.take((expected_len as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| HandoverError::Transport(format!("read payload FD `{label}` failed: {e}")))?;
+
+    if buf.len() != expected_len {
+        return Err(HandoverError::PayloadLengthMismatch {
+            label: label.to_owned(),
+            expected: expected_len as u64,
+            actual: buf.len(),
+        });
+    }
+    Ok(buf)
+}
+
+// ===========================================================================
+// Live Blue-Green Handover Driver (Integrating LiveSnapshotter + RunningSandbox)
+// ===========================================================================
+
+/// Configuration for the Blue side of a live blue-green handover.
+#[cfg(unix)]
+pub struct BlueLiveHandoverConfig {
+    pub build_id: u32,
+    pub min_compatible_build: u32,
+    pub schema_epoch: u32,
+    pub job_id: JobId,
+    pub placement_epoch: PlacementEpoch,
+    pub handover_id: u64,
+    pub capture_options: CaptureOptions,
+    /// Optional additional kernel table images to transfer via `SCM_RIGHTS`.
+    pub table_images: Vec<(TableImageDescriptor, OwnedFd)>,
+    /// External host FDs (console pipes, NIC, pager, etc.) to transfer via `SCM_RIGHTS`.
+    pub external_fds: Vec<(ExternalFdDescriptor, OwnedFd)>,
+}
+
+/// Result returned by [`handover_live_sandbox_blue`].
+#[cfg(unix)]
+pub struct BlueLiveHandoverResult {
+    pub outcome: BlueHandoverOutcome,
+    pub committed_snapshot: Option<CommittedSnapshot>,
+    /// Measured wall-clock duration of the stop-the-world handover window.
+    pub stw_pause: Duration,
+}
+
+/// Perform a live blue-green handover from a running Blue sandbox to Green over
+/// `transport`.
+///
+/// Uses [`LiveSnapshotter::snapshot_and_end`] so the guest stays stopped under
+/// `StopTheWorldGuard` through the entire handover handshake:
+/// - If Blue sends `Commit`, the `end` closure returns `true`, queuing `SIGKILL`
+///   before the world resumes so Blue **never** executes past the handover point.
+/// - If Green rejects or crashes strictly before `Commit`, the `end` closure
+///   returns `false`, thawing Blue's live guest seamlessly with zero data loss.
+#[cfg(unix)]
+pub fn handover_live_sandbox_blue(
+    snapshotter: &LiveSnapshotter,
+    store: &Arc<dyn BlobStore>,
+    transport: &mut UnixSocketHandoverTransport,
+    lease_fence: &mut LeaseFence,
+    injector: &CrashInjector,
+    config: BlueLiveHandoverConfig,
+) -> Result<BlueLiveHandoverResult, WardenError> {
+    let stw_start = Instant::now();
+
+    // Honor `BlueBeforePrepare` before even stopping the world.
+    if let Err(err) = injector.check(CrashPoint::BlueBeforePrepare) {
+        return Ok(BlueLiveHandoverResult {
+            outcome: BlueHandoverOutcome {
+                final_phase: rvisor_warden_snapshot::HandoverPhase::RolledBack,
+                guest_owned_by_blue: true,
+                commit_sent: false,
+                ack_received: false,
+                rolled_back: false,
+                exited_without_thaw: false,
+                error: Some(err),
+            },
+            committed_snapshot: None,
+            stw_pause: stw_start.elapsed(),
+        });
+    }
+
+    let BlueLiveHandoverConfig {
+        build_id,
+        min_compatible_build,
+        schema_epoch,
+        job_id,
+        placement_epoch,
+        handover_id,
+        capture_options,
+        table_images,
+        external_fds,
+    } = config;
+
+    let mut table_images_opt = Some(table_images);
+    let mut external_fds_opt = Some(external_fds);
+    let mut outcome_slot: Option<BlueHandoverOutcome> = None;
+
+    let committed = snapshotter.snapshot_and_end(store, capture_options, &mut |committed| {
+        struct LiveBlueCallbacks<'a> {
+            committed: &'a CommittedSnapshot,
+            build_id: u32,
+            min_compatible_build: u32,
+            schema_epoch: u32,
+            job_id: JobId,
+            placement_epoch: PlacementEpoch,
+            handover_id: u64,
+            table_images: Option<Vec<(TableImageDescriptor, OwnedFd)>>,
+            external_fds: Option<Vec<(ExternalFdDescriptor, OwnedFd)>>,
+        }
+
+        impl BlueHandoverCallbacks<OwnedFd> for LiveBlueCallbacks<'_> {
+            fn prepare(&mut self) -> Result<(HandoverEnvelope, Vec<OwnedFd>), HandoverError> {
+                let mut fds: Vec<OwnedFd> = Vec::new();
+
+                // 1. Pack the encoded SnapshotManifest into a zero-copy anonymous payload FD.
+                let manifest_bytes = self
+                    .committed
+                    .manifest
+                    .encode()
+                    .map_err(HandoverError::from)?;
+                let manifest_fd = create_payload_fd(&manifest_bytes)?;
+                let manifest_fd_idx = fds.len() as u32;
+                fds.push(manifest_fd);
+
+                let extents = vec![ExtentPayloadDescriptor {
+                    object_id: 0,
+                    label: "snapshot_manifest".into(),
+                    byte_len: manifest_bytes.len() as u64,
+                    fd_index: manifest_fd_idx,
+                    sha256: None,
+                }];
+
+                // 2. Attach any table image FDs.
+                let mut tables = Vec::new();
+                if let Some(items) = self.table_images.take() {
+                    for (mut desc, fd) in items {
+                        desc.fd_index = fds.len() as u32;
+                        fds.push(fd);
+                        tables.push(desc);
+                    }
+                }
+
+                // 3. Attach any external host FDs (console, pipes, NIC, pager, etc.).
+                let mut ext_descs = Vec::new();
+                if let Some(items) = self.external_fds.take() {
+                    for (mut desc, fd) in items {
+                        desc.fd_index = fds.len() as u32;
+                        fds.push(fd);
+                        ext_descs.push(desc);
+                    }
+                }
+
+                let envelope = HandoverEnvelope {
+                    metadata: HandoverMetadata {
+                        build_id: self.build_id,
+                        min_compatible_build: self.min_compatible_build,
+                        schema_epoch: self.schema_epoch,
+                        job_id: self.job_id,
+                        placement_epoch: self.placement_epoch,
+                        handover_id: self.handover_id,
+                    },
+                    tables,
+                    extents,
+                    external_fds: ext_descs,
+                    manifest_id: Some(self.committed.manifest_id),
+                    inline_payload: Vec::new(),
+                    expected_fd_count: fds.len() as u32,
+                };
+                Ok((envelope, fds))
+            }
+
+            fn thaw_on_rollback(&mut self) {
+                // `snapshot_and_end` thaws automatically when we return `false`.
+            }
+
+            fn exit_after_commit(&mut self) {
+                // `snapshot_and_end` queues SIGKILL before unfreezing when we return `true`.
+            }
+        }
+
+        let mut cb = LiveBlueCallbacks {
+            committed,
+            build_id,
+            min_compatible_build,
+            schema_epoch,
+            job_id,
+            placement_epoch,
+            handover_id,
+            table_images: table_images_opt.take(),
+            external_fds: external_fds_opt.take(),
+        };
+        let out = run_blue_handover(transport, lease_fence, injector, &mut cb);
+        let should_kill_blue = out.commit_sent;
+        outcome_slot = Some(out);
+        should_kill_blue
+    })?;
+
+    let stw_pause = stw_start.elapsed();
+    let outcome = outcome_slot.ok_or_else(|| {
+        WardenError::Internal("snapshot_and_end did not invoke handover closure".into())
+    })?;
+
+    Ok(BlueLiveHandoverResult {
+        outcome,
+        committed_snapshot: Some(committed),
+        stw_pause,
+    })
+}
+
+/// Configuration for the Green side of a live blue-green handover.
+#[cfg(unix)]
+pub struct GreenLiveHandoverConfig {
+    pub green_build_id: u32,
+    pub backend: PlatformBackend,
+    pub restore_options: RestoreOptions,
+}
+
+/// Result returned by [`handover_live_sandbox_green`].
+#[cfg(unix)]
+pub struct GreenLiveHandoverResult {
+    pub outcome: GreenHandoverOutcome,
+    /// Resumed sandbox on Green (present iff `Commit` was received and restore succeeded).
+    pub sandbox: Option<(RunningSandbox, LiveRestoreInfo)>,
+    /// External FDs received via `SCM_RIGHTS` (console pipes, NIC, pager, etc.).
+    pub external_fds: Vec<(ExternalFdDescriptor, OwnedFd)>,
+    /// Extent/snapshot payloads received via `SCM_RIGHTS` payload FDs.
+    pub extent_payloads: Vec<(ExtentPayloadDescriptor, Vec<u8>)>,
+    /// Table image FDs received via `SCM_RIGHTS`.
+    pub table_fds: Vec<(TableImageDescriptor, OwnedFd)>,
+}
+
+/// Perform the Green side of a live blue-green handover over `transport`.
+///
+/// Validates the incoming envelope, reads and verifies all transferred payload
+/// FDs, checks manifest/build compatibility, sends `Ready`, and **only after**
+/// receiving `Commit` resumes the live sandbox via
+/// [`RunningSandbox::restore_on_backend`].
+#[cfg(unix)]
+pub fn handover_live_sandbox_green(
+    store: &Arc<dyn BlobStore>,
+    transport: &mut UnixSocketHandoverTransport,
+    lease_fence: &mut LeaseFence,
+    injector: &CrashInjector,
+    config: GreenLiveHandoverConfig,
+) -> GreenLiveHandoverResult {
+    struct LiveGreenCallbacks<'a> {
+        store: &'a Arc<dyn BlobStore>,
+        backend: PlatformBackend,
+        restore_options: Option<RestoreOptions>,
+        staged_manifest_id: Option<BlobId>,
+        sandbox: Option<(RunningSandbox, LiveRestoreInfo)>,
+        external_fds: Vec<(ExternalFdDescriptor, OwnedFd)>,
+        extent_payloads: Vec<(ExtentPayloadDescriptor, Vec<u8>)>,
+        table_fds: Vec<(TableImageDescriptor, OwnedFd)>,
+    }
+
+    impl GreenHandoverCallbacks<OwnedFd> for LiveGreenCallbacks<'_> {
+        fn load_and_upgrade(
+            &mut self,
+            envelope: &HandoverEnvelope,
+            fds: Vec<OwnedFd>,
+        ) -> Result<(), HandoverError> {
+            let manifest_id = envelope.manifest_id.ok_or_else(|| {
+                HandoverError::InvalidEnvelope(
+                    "live handover envelope is missing manifest_id".into(),
+                )
+            })?;
+
+            // Verify manifest is readable and compatible before signalling Ready.
+            let _manifest = SnapshotManifest::load(self.store.as_ref(), &manifest_id)
+                .map_err(HandoverError::from)?;
+
+            let mut fd_slots: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
+
+            let mut extents_out = Vec::with_capacity(envelope.extents.len());
+            for desc in &envelope.extents {
+                let fd = fd_slots
+                    .get_mut(desc.fd_index as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| {
+                        HandoverError::InvalidEnvelope(format!(
+                            "missing extent fd_index {}",
+                            desc.fd_index
+                        ))
+                    })?;
+                let bytes = read_payload_fd(&fd, &desc.label, desc.byte_len as usize)?;
+                extents_out.push((desc.clone(), bytes));
+            }
+
+            let mut tables_out = Vec::with_capacity(envelope.tables.len());
+            for desc in &envelope.tables {
+                let fd = fd_slots
+                    .get_mut(desc.fd_index as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| {
+                        HandoverError::InvalidEnvelope(format!(
+                            "missing table fd_index {}",
+                            desc.fd_index
+                        ))
+                    })?;
+                tables_out.push((desc.clone(), fd));
+            }
+
+            let mut ext_out = Vec::with_capacity(envelope.external_fds.len());
+            for desc in &envelope.external_fds {
+                let fd = fd_slots
+                    .get_mut(desc.fd_index as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| {
+                        HandoverError::InvalidEnvelope(format!(
+                            "missing external fd_index {}",
+                            desc.fd_index
+                        ))
+                    })?;
+                ext_out.push((desc.clone(), fd));
+            }
+
+            self.staged_manifest_id = Some(manifest_id);
+            self.extent_payloads = extents_out;
+            self.table_fds = tables_out;
+            self.external_fds = ext_out;
+            Ok(())
+        }
+
+        fn resume_guest(&mut self) -> Result<(), HandoverError> {
+            let manifest_id = self.staged_manifest_id.ok_or_else(|| {
+                HandoverError::Callback("resume_guest called without staged manifest_id".into())
+            })?;
+            let opts = self.restore_options.take().ok_or_else(|| {
+                HandoverError::Callback("resume_guest called more than once".into())
+            })?;
+            let restored =
+                RunningSandbox::restore_on_backend(self.backend, self.store, &manifest_id, opts)
+                    .map_err(|e| HandoverError::Callback(format!("Green restore failed: {e}")))?;
+            self.sandbox = Some(restored);
+            Ok(())
+        }
+
+        fn abort_staged(&mut self) {
+            self.staged_manifest_id = None;
+            self.external_fds.clear();
+            self.extent_payloads.clear();
+            self.table_fds.clear();
+        }
+    }
+
+    let mut cb = LiveGreenCallbacks {
+        store,
+        backend: config.backend,
+        restore_options: Some(config.restore_options),
+        staged_manifest_id: None,
+        sandbox: None,
+        external_fds: Vec::new(),
+        extent_payloads: Vec::new(),
+        table_fds: Vec::new(),
+    };
+
+    let outcome = run_green_handover(
+        transport,
+        config.green_build_id,
+        lease_fence,
+        injector,
+        &mut cb,
+    );
+
+    GreenLiveHandoverResult {
+        outcome,
+        sandbox: cb.sandbox,
+        external_fds: cb.external_fds,
+        extent_payloads: cb.extent_payloads,
+        table_fds: cb.table_fds,
+    }
+}

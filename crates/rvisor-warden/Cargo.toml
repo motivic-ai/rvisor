@@ -24,6 +24,7 @@ rvisor-warden-control = { workspace = true }
 rvisor-warden-guestfs = { workspace = true }
 rvisor-warden-snapshot = { workspace = true }
 rvisor-worker-pager = { workspace = true }
+rustix = { workspace = true }
 signal-hook = { workspace = true }
 
 [dev-dependencies]
