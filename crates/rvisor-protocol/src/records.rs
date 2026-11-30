@@ -159,7 +159,9 @@ pub enum PreemptionOutcome {
 /// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
 /// - bit `1`: region pin (`1` = pinned to affinity region)
 /// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
-/// - bits `3..=7`: reserved (must be `0`)
+/// - bit `3`: resume require stopped (`1` = resume precondition requiring the job's last exit to be
+///   a clean stop; only valid when mode is [`CreateMode::Resume`])
+/// - bits `4..=7`: reserved (must be `0`)
 /// - bits `8..=15`: [`JobTier`] (1-byte field)
 /// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
 /// - bits `20..=31`: reserved (must be `0`)
@@ -171,6 +173,7 @@ impl CreateFlags {
     const MODE_BIT: u32 = 1 << 0;
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
+    const RESUME_REQUIRE_STOPPED_BIT: u32 = 1 << 3;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
     const OUTCOME_SHIFT: u32 = 16;
@@ -178,6 +181,7 @@ impl CreateFlags {
     const RESERVED_MASK: u32 = !(Self::MODE_BIT
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
+        | Self::RESUME_REQUIRE_STOPPED_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
 
@@ -234,6 +238,22 @@ impl CreateFlags {
         self.0 & Self::SENSITIVE_BIT != 0
     }
 
+    /// Return whether a resume request requires the target job's last exit to be a clean stop
+    /// ([`crate::ExitReason::Moved`]).
+    pub const fn resume_require_stopped(self) -> bool {
+        self.0 & Self::RESUME_REQUIRE_STOPPED_BIT != 0
+    }
+
+    /// Return a copy of these flags with the `resume_require_stopped` precondition bit set or
+    /// cleared.
+    pub const fn with_resume_require_stopped(self, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | Self::RESUME_REQUIRE_STOPPED_BIT)
+        } else {
+            Self(self.0 & !Self::RESUME_REQUIRE_STOPPED_BIT)
+        }
+    }
+
     /// Decode the [`JobTier`].
     pub const fn tier(self) -> Result<JobTier, WireError> {
         match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
@@ -264,6 +284,11 @@ impl CreateFlags {
     pub const fn validate(self) -> Result<(), WireError> {
         if self.0 & Self::RESERVED_MASK != 0 {
             return Err(WireError::NonZeroReserved("create_flags"));
+        }
+        if self.resume_require_stopped() && !matches!(self.mode(), CreateMode::Resume) {
+            return Err(WireError::InvalidField(
+                "create_flags.resume_require_stopped requires CreateMode::Resume",
+            ));
         }
         if let Err(e) = self.tier() {
             return Err(e);
@@ -327,7 +352,9 @@ impl AffinityHint {
 /// - `146..147`: `runtime: u8` ([`JobRuntime`])
 /// - `147..152`: `reserved: [u8; 5]` (must be zero)
 /// - `152..160`: `batch_start_deadline_unix_ms: u64` (non-zero iff the tier is [`JobTier::Batch`])
-/// - `160..192`: `reserved: [u8; 32]` (must be zero)
+/// - `160..168`: `expected_incarnation: u64` (resume precondition: `0` = unconstrained legacy
+///   resume; non-zero requires [`CreateMode::Resume`] and must match the job's current incarnation)
+/// - `168..192`: `reserved: [u8; 24]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
@@ -351,14 +378,17 @@ pub struct JobCreateRequest {
     /// one value. Zero for every other tier. Unrelated to `deadline_unix_ms`, which bounds when the
     /// log still accepts this request.
     pub batch_start_deadline_unix_ms: u64,
+    /// Resume precondition: expected job incarnation (`0` = unconstrained legacy resume).
+    /// Must be `0` when `flags.mode() == CreateMode::Create`.
+    pub expected_incarnation: u64,
 }
 
 impl JobCreateRequest {
     /// Fixed wire size: 192 bytes (three 64-byte cache lines).
     pub const WIRE_LEN: usize = 192;
 
-    /// Encode this record into a fixed 192-byte little-endian array.
-    pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
+    /// Validate all record invariants without encoding.
+    pub fn validate(&self) -> Result<(), WireError> {
         if !is_supported_record_version(self.record_version) {
             return Err(WireError::UnsupportedVersion(self.record_version));
         }
@@ -369,6 +399,11 @@ impl JobCreateRequest {
             CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
                     "job_id must be zero for CreateMode::Create",
+                ));
+            }
+            CreateMode::Create if self.expected_incarnation != 0 => {
+                return Err(WireError::InvalidField(
+                    "expected_incarnation must be zero for CreateMode::Create",
                 ));
             }
             CreateMode::Resume if self.job_id.is_zero() => {
@@ -384,6 +419,12 @@ impl JobCreateRequest {
             self.flags.preemption_outcome()?,
             &self.manifest_digest,
         )?;
+        Ok(())
+    }
+
+    /// Encode this record into a fixed 192-byte little-endian array.
+    pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
+        self.validate()?;
 
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
@@ -403,6 +444,7 @@ impl JobCreateRequest {
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
         buf[146] = self.runtime as u8;
         buf[152..160].copy_from_slice(&self.batch_start_deadline_unix_ms.to_le_bytes());
+        buf[160..168].copy_from_slice(&self.expected_incarnation.to_le_bytes());
         Ok(buf)
     }
 
@@ -423,7 +465,7 @@ impl JobCreateRequest {
         let runtime = JobRuntime::from_u8(bytes[146])?;
         if bytes[147..152]
             .iter()
-            .chain(&bytes[160..192])
+            .chain(&bytes[168..192])
             .any(|&b| b != 0)
         {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
@@ -431,35 +473,12 @@ impl JobCreateRequest {
 
         let manifest_digest: Digest = bytes[32..64].try_into().unwrap();
         let spec_digest: Digest = bytes[64..96].try_into().unwrap();
-        validate_create_blob_tag(blob_tag, &manifest_digest, &spec_digest)?;
-
         let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
-        flags.validate()?;
         let batch_start_deadline_unix_ms = u64::from_le_bytes(bytes[152..160].try_into().unwrap());
-        validate_batch_start_deadline(flags, batch_start_deadline_unix_ms)?;
-
+        let expected_incarnation = u64::from_le_bytes(bytes[160..168].try_into().unwrap());
         let job_id = JobId::from_le_bytes(bytes[136..146].try_into().unwrap());
-        match flags.mode() {
-            CreateMode::Create if !job_id.is_zero() => {
-                return Err(WireError::InvalidField(
-                    "job_id must be zero for CreateMode::Create",
-                ));
-            }
-            CreateMode::Resume if job_id.is_zero() => {
-                return Err(WireError::InvalidField(
-                    "job_id must be non-zero for CreateMode::Resume",
-                ));
-            }
-            _ => {}
-        }
-        validate_runtime(
-            runtime,
-            flags.mode(),
-            flags.preemption_outcome()?,
-            &manifest_digest,
-        )?;
 
-        Ok(Self {
+        let req = Self {
             record_version,
             blob_tag,
             kind,
@@ -477,7 +496,10 @@ impl JobCreateRequest {
             affinity_hint: AffinityHint::from_le_bytes(bytes[120..136].try_into().unwrap()),
             job_id,
             batch_start_deadline_unix_ms,
-        })
+            expected_incarnation,
+        };
+        req.validate()?;
+        Ok(req)
     }
 }
 

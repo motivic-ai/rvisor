@@ -1029,6 +1029,15 @@ impl ShardLog {
                     .jobs
                     .get(&target.sequence)
                     .ok_or(LogError::JobNotFound(target))?;
+                if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
+                    && self.state_machine_version < SHARD_SM_VERSION_V2
+                {
+                    return Err(LogError::UnsupportedCapability {
+                        feature: "resume_precondition",
+                        required: SHARD_SM_VERSION_V2,
+                        effective: self.state_machine_version,
+                    });
+                }
                 if existing.state.is_live() {
                     return Err(LogError::JobAlreadyLive(target));
                 }
@@ -1044,6 +1053,28 @@ impl ShardLog {
                         job_id: target,
                         expected: existing.create_request.runtime,
                         got: request.runtime,
+                    });
+                }
+                if request.expected_incarnation != 0
+                    && existing.incarnation != request.expected_incarnation
+                {
+                    return Err(LogError::ResumePreconditionFailed {
+                        job_id: target,
+                        expected_incarnation: request.expected_incarnation,
+                        actual_incarnation: existing.incarnation,
+                        last_exit_reason: existing.last_exit.map(|e| e.reason),
+                    });
+                }
+                if request.flags.resume_require_stopped()
+                    && !existing
+                        .last_exit
+                        .is_some_and(|e| e.reason == ExitReason::Moved)
+                {
+                    return Err(LogError::ResumePreconditionFailed {
+                        job_id: target,
+                        expected_incarnation: request.expected_incarnation,
+                        actual_incarnation: existing.incarnation,
+                        last_exit_reason: existing.last_exit.map(|e| e.reason),
                     });
                 }
                 target

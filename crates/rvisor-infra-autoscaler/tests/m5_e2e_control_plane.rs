@@ -647,6 +647,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     exit: e.last_exit,
                     exit_count: e.exit_count,
                     last_snapshot: e.last_snapshot,
+                    incarnation: e.incarnation,
                 },
                 None => ControlMessage::QueryJobReply {
                     found: false,
@@ -661,6 +662,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     exit: None,
                     exit_count: 0,
                     last_snapshot: None,
+                    incarnation: 0,
                 },
             })
         }
@@ -997,6 +999,7 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     };
     BatchPlacementRequest::new(JobId::new(0, seq), req)
 }
@@ -1035,6 +1038,7 @@ fn find_request_id_for_shard(
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
         };
         if route_shard(&probe_req, 2) == target_shard {
             let hex: String = rid.iter().map(|b| format!("{b:02x}")).collect();
