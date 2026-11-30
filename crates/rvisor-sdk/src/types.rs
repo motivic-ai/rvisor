@@ -263,6 +263,12 @@ pub struct CreateSandboxRequest {
     pub spec_digest: Option<Digest>,
     pub image_digest: Option<Digest>,
     pub image: Option<String>,
+    /// Inline-spec command argv (requires `image`; server composes `ColdBootSpec`, PR #409).
+    pub argv: Option<Vec<String>>,
+    /// Inline-spec environment variables (`KEY` -> `VALUE`, serialized as JSON object).
+    pub env: Option<BTreeMap<String, String>>,
+    /// Inline-spec guest terminal flag (`true` allocates a guest pty in the warden).
+    pub tty: Option<bool>,
     pub tier: JobTier,
     pub preemption_outcome: PreemptionOutcome,
     pub cpu_millis: Option<u32>,
@@ -320,6 +326,32 @@ impl CreateSandboxRequest {
         self
     }
 
+    pub fn with_argv<I, S>(mut self, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.argv = Some(argv.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    pub fn with_env_var(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env
+            .get_or_insert_with(BTreeMap::new)
+            .insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_tty(mut self, tty: bool) -> Self {
+        self.tty = Some(tty);
+        self
+    }
+
     pub fn with_tier(mut self, tier: JobTier) -> Self {
         self.tier = tier;
         self
@@ -361,6 +393,22 @@ impl CreateSandboxRequest {
                 "job_id is required when mode is `resume`".into(),
             ));
         }
+        let inline = self.argv.is_some() || self.env.is_some() || self.tty.is_some();
+        if inline {
+            if self.image.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(Error::InvalidInput(
+                    "`image` is required when `argv`, `env`, or `tty` is set".into(),
+                ));
+            }
+            if self.spec_digest.is_some()
+                || self.manifest_digest.is_some()
+                || matches!(self.mode, CreateMode::Resume)
+            {
+                return Err(Error::InvalidInput(
+                    "`argv`/`env`/`tty` cannot be combined with `spec_digest`, `manifest_digest`, or `mode=resume`".into(),
+                ));
+            }
+        }
 
         let mut obj = JsonObject::new();
         obj.insert(
@@ -382,6 +430,22 @@ impl CreateSandboxRequest {
         }
         if let Some(ref img) = self.image {
             obj.insert("image".into(), JsonValue::from(img.as_str()));
+        }
+        if let Some(ref argv) = self.argv {
+            obj.insert(
+                "argv".into(),
+                JsonValue::Array(argv.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+            );
+        }
+        if let Some(ref env) = self.env {
+            let mut env_obj = JsonObject::new();
+            for (k, v) in env {
+                env_obj.insert(k.clone(), JsonValue::from(v.as_str()));
+            }
+            obj.insert("env".into(), JsonValue::Object(env_obj));
+        }
+        if let Some(tty) = self.tty {
+            obj.insert("tty".into(), JsonValue::from(tty));
         }
         obj.insert("tier".into(), JsonValue::from(job_tier_str(self.tier)));
         obj.insert(
@@ -474,6 +538,7 @@ pub struct SandboxInfo {
     pub tier: Option<JobTier>,
     pub preemption_outcome: Option<PreemptionOutcome>,
     pub image: Option<String>,
+    pub spec_digest: Option<Digest>,
     pub exit: Option<SandboxExit>,
 }
 
@@ -517,6 +582,9 @@ impl SandboxInfo {
         }
         if let Some(ref img) = self.image {
             obj.insert("image".into(), JsonValue::from(img.as_str()));
+        }
+        if let Some(d) = self.spec_digest {
+            obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
         if let Some(ref exit) = self.exit {
             obj.insert("exit".into(), exit.to_json_value());
@@ -568,6 +636,12 @@ impl SandboxInfo {
             .get("image")
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
+        let spec_digest = match obj.get("spec_digest").and_then(JsonValue::as_str) {
+            Some(s) if !s.is_empty() => {
+                Some(parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            _ => None,
+        };
         let exit = match obj.get("exit") {
             Some(v) if !v.is_null() => Some(SandboxExit::from_json_value(v)?),
             _ => None,
@@ -582,6 +656,7 @@ impl SandboxInfo {
             tier,
             preemption_outcome,
             image,
+            spec_digest,
             exit,
         })
     }
@@ -622,6 +697,12 @@ impl SandboxInfo {
             None => None,
         };
         let image = map.get("image").cloned();
+        let spec_digest = match map.get("spec_digest") {
+            Some(s) if !s.is_empty() => {
+                Some(parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            _ => None,
+        };
 
         let exit = if let Some(code_str) = map.get("exit_code") {
             let exit_code = code_str.parse::<i32>().map_err(|_| {
@@ -661,6 +742,7 @@ impl SandboxInfo {
             tier,
             preemption_outcome,
             image,
+            spec_digest,
             exit,
         })
     }

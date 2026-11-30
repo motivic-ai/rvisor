@@ -708,3 +708,51 @@ fn handles_204_101_and_te_plus_cl_non_reuse() {
     let err101 = client.get_sandbox(JobId::new(0, 101)).unwrap_err();
     assert_eq!(err101.status_code(), Some(101));
 }
+
+#[test]
+fn inline_spec_create_serializes_image_argv_env_tty_and_parses_spec_digest() {
+    let digest_hex = "ab".repeat(32);
+    let digest_resp = digest_hex.clone();
+    let seen_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_body_srv = Arc::clone(&seen_body);
+    let server = MockServer::start(
+        true,
+        Arc::new(move |req, _| {
+            *seen_body_srv.lock().unwrap() = String::from_utf8_lossy(&req.body).into_owned();
+            let resp = format!(
+                r#"{{"job_id":"0:7","state":"running","image":"ubuntu","spec_digest":"{digest_resp}"}}"#
+            );
+            http_json("201 Created", &resp, true)
+        }),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    let req = CreateSandboxRequest::new()
+        .with_image("ubuntu")
+        .with_argv(["/bin/bash", "-i"])
+        .with_env_var("TERM", "xterm-256color")
+        .with_tty(true)
+        .with_wait_ready(true);
+    let info = client.create_sandbox(&req).unwrap();
+    assert_eq!(info.job_id, JobId::new(0, 7));
+    assert_eq!(info.image.as_deref(), Some("ubuntu"));
+    assert_eq!(info.spec_digest, Some([0xab; 32]));
+
+    let body = seen_body.lock().unwrap().clone();
+    assert!(body.contains(r#""image":"ubuntu""#), "body={body}");
+    assert!(body.contains(r#""argv":["/bin/bash","-i"]"#), "body={body}");
+    assert!(
+        body.contains(r#""env":{"TERM":"xterm-256color"}"#),
+        "body={body}"
+    );
+    assert!(body.contains(r#""tty":true"#), "body={body}");
+
+    // Inline-spec fields cannot be combined with spec_digest or missing image.
+    let bad_no_img = CreateSandboxRequest::new().with_tty(true);
+    assert!(client.create_sandbox(&bad_no_img).is_err());
+    let bad_both = CreateSandboxRequest::new()
+        .with_image("ubuntu")
+        .with_spec_digest([0x11; 32])
+        .with_tty(true);
+    assert!(client.create_sandbox(&bad_both).is_err());
+}

@@ -578,6 +578,8 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut req = CreateSandboxRequest::new().with_wait_ready(true);
     let mut no_tty = false;
     let mut heartbeat_timeout = Some(DEFAULT_HEARTBEAT_TIMEOUT);
+    let mut cmd_argv: Option<Vec<String>> = None;
+    let mut cmd_env = std::collections::BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -585,9 +587,27 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 print_subcommand_help("shell");
                 return Ok(EXIT_OK);
             }
+            "--" => {
+                cmd_argv = Some(args[i + 1..].to_vec());
+                break;
+            }
             "--spec-digest" => {
                 let raw = next_value(args, &mut i, "--spec-digest")?;
                 req.spec_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--image" => {
+                let raw = next_value(args, &mut i, "--image")?;
+                if raw.trim().is_empty() {
+                    return Err(CliExit::usage("`--image` must not be empty"));
+                }
+                req.image = Some(raw);
+            }
+            "-e" | "--env" => {
+                let raw = next_value(args, &mut i, "--env")?;
+                let (k, v) = raw.split_once('=').ok_or_else(|| {
+                    CliExit::usage(format!("invalid --env `{raw}`: expected `KEY=VALUE`"))
+                })?;
+                cmd_env.insert(k.to_owned(), v.to_owned());
             }
             "--tier" => {
                 let raw = next_value(args, &mut i, "--tier")?;
@@ -606,12 +626,6 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
                 heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
             }
-            "--image" | "--" => {
-                return Err(CliExit::usage(format!(
-                    "`{}` is not available for `shell` yet: the control plane starts a sandbox from a spec digest, and the spec names the image and the command",
-                    args[i]
-                )));
-            }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
                     return Err(CliExit::usage(format!(
@@ -623,16 +637,39 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         }
         i += 1;
     }
-    if req.spec_digest.is_none() {
-        let raw = [ENV_SPEC_DIGEST, ENV_SHELL_SPEC_DIGEST]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
-            .ok_or_else(|| {
-                CliExit::usage(format!(
-                    "`rvisor shell` needs the digest of a spec that runs a shell: pass --spec-digest <64-HEX> or set {ENV_SPEC_DIGEST} (or {ENV_SHELL_SPEC_DIGEST}, which a stack prints)"
-                ))
-            })?;
-        req.spec_digest = Some(parse_digest(raw.trim()).map_err(CliExit::from_sdk)?);
+
+    let raw = !no_tty && shell::stdin_is_tty();
+    if req.image.is_some() {
+        if req.spec_digest.is_some() {
+            return Err(CliExit::usage(
+                "pass only one of `--image` and `--spec-digest`",
+            ));
+        }
+        // `tty` puts the create body in PR #409's inline-spec form even when no `-- <cmd>` is given.
+        req.tty = Some(!no_tty);
+        if let Some(argv) = cmd_argv {
+            req.argv = Some(argv);
+        }
+        if !cmd_env.is_empty() {
+            req.env = Some(cmd_env);
+        }
+    } else {
+        if cmd_argv.is_some() || !cmd_env.is_empty() {
+            return Err(CliExit::usage(
+                "`-- <cmd>` and `--env` require `--image <alias|66-HEX>`",
+            ));
+        }
+        if req.spec_digest.is_none() {
+            let raw_digest = [ENV_SPEC_DIGEST, ENV_SHELL_SPEC_DIGEST]
+                .into_iter()
+                .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+                .ok_or_else(|| {
+                    CliExit::usage(format!(
+                        "`rvisor shell` needs `--image <alias|66-HEX>` or `--spec-digest <64-HEX>` (or set {ENV_SPEC_DIGEST} / {ENV_SHELL_SPEC_DIGEST})"
+                    ))
+                })?;
+            req.spec_digest = Some(parse_digest(raw_digest.trim()).map_err(CliExit::from_sdk)?);
+        }
     }
 
     let client = global.build_client()?;
@@ -655,7 +692,6 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         kill_on_close: true,
         heartbeat_timeout,
     };
-    let raw = !no_tty && shell::stdin_is_tty();
     shell::interact(
         &client,
         info.job_id,
@@ -2261,17 +2297,19 @@ fn print_subcommand_help(cmd: &str) {
             "Usage: rvisor exec <shard:sequence> [-e KEY=VAL]... [--workdir DIR] [--timeout-ms MS] [--snapshot] [--json] -- <CMD> [ARGS...]"
         ),
         "shell" => println!(
-            "Usage: rvisor shell --spec-digest <64-HEX> [OPTIONS]\n\n\
-             Creates a sandbox from a spec whose main process is a shell, attaches this terminal to\n\
-             its console, exits with the shell's status and terminates the sandbox on the way out.\n\
+            "Usage: rvisor shell (--image <ALIAS|66-HEX> | --spec-digest <64-HEX>) [OPTIONS] [-- <CMD> [ARGS...]]\n\n\
+             Creates an ephemeral sandbox running a shell, attaches this terminal to its console,\n\
+             exits with the shell's status and terminates the sandbox on the way out.\n\
              With a terminal on stdin the terminal is put in raw mode for the session and its size\n\
              is forwarded; otherwise stdin is sent as it is read and its end is forwarded.\n\n\
              Options:\n\
-             \x20 --spec-digest <64-HEX>      Spec to start (env: RVISOR_SPEC_DIGEST, then RVISOR_SHELL_SPEC_DIGEST)\n\
+             \x20 --image <ALIAS|66-HEX>      Image alias (e.g. `ubuntu`) or 66-hex image id (API composes spec)\n\
+             \x20 -e, --env <KEY=VALUE>       Environment variable for `--image` (repeatable)\n\
+             \x20 --spec-digest <64-HEX>      Pre-built spec to start (env: RVISOR_SPEC_DIGEST, then RVISOR_SHELL_SPEC_DIGEST)\n\
              \x20 --tier <on-demand|spot>     Scheduling tier (default: on-demand)\n\
              \x20 --cpu-millis <N>            CPU allocation in millicores\n\
              \x20 --memory-mib <N>            Memory allocation in MiB\n\
-             \x20 --no-tty                    Leave the local terminal in line mode (for a console that is not a terminal)\n\
+             \x20 --no-tty                    Leave the local terminal in line mode and request `tty=false`\n\
              \x20 --heartbeat-timeout <SECS>  Give up on a server that sends heartbeats once it is silent this long\n\
              \x20                             (default 10, 0 = never); a server that sends none is never given up on\n\n\
              Escape (raw mode only): `~.` at the start of a line ends the session and terminates the\n\
