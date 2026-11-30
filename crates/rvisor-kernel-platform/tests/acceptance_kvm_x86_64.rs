@@ -4520,3 +4520,197 @@ fn kvm_x86_64_dirty_tracking_disable_reenable_clears_stale_entries() {
     host.release_region(data_reg.id).expect("release data");
     host.release_region(code_reg.id).expect("release code");
 }
+
+/// 5. Continuous `dirty_tracking == true` across repeated region alloc -> map ->
+///    dirty -> unmap -> release -> `take_dirty()` cycles recycles deferred
+///    memslot IDs without leaking slots, returning `OutOfMemory`, or
+///    misattributing pre-reclaim dirty entries to recycled slot IDs.
+#[test]
+fn kvm_x86_64_dirty_tracking_continuous_slot_recycling() {
+    let Some(probe) = try_kvm() else {
+        return;
+    };
+    drop(probe);
+
+    let host = LinuxHost::new();
+    let kvm = KvmPlatform::with_registry(host.registry()).expect("KvmPlatform");
+
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    write_bytes(code_reg.base, 0, &DIRTY_LOOP_CODE);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(0),
+            ..Default::default()
+        })
+        .expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let data_va = 0x0060_0000u64;
+    let data_len = 4 * PAGE_SIZE;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+
+    // Warm up `code_reg` NPT entry before opening the dirty-tracking window.
+    let mut warm = X86_64::init_user_regs(code_va, 0x0041_0000);
+    warm.rsi = 0;
+    assert_eq!(kvm.run(vcpu, space, &mut warm).unwrap(), Exit::Syscall);
+
+    kvm.set_dirty_tracking(true)
+        .expect("set_dirty_tracking(true)");
+
+    // Phase 1: alloc -> map -> dirty -> take_dirty -> unmap -> release (64 iterations).
+    for i in 0..64u64 {
+        let data_reg = host.alloc_backing(4 * PAGE).expect("alloc data phase 1");
+        kvm.map(
+            space,
+            GuestRange::new(data_va, data_len),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: data_len,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map data phase 1");
+
+        let page_off = i % 4;
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va + page_off * PAGE_SIZE;
+        regs.rsi = 1;
+        regs.rdx = PAGE_SIZE;
+        regs.rcx = 0x40 + (i & 0x3f);
+        assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+
+        let dirty = kvm.take_dirty().expect("take_dirty phase 1");
+        // Ignore `code_reg` (a writable anonymous backing whose NPT entry may be
+        // re-faulted after KVM zaps TDP on memslot add/delete).
+        let data_ranges: Vec<_> = dirty
+            .ranges
+            .into_iter()
+            .filter(|r| r.region != code_reg.id)
+            .collect();
+        assert_eq!(
+            data_ranges,
+            vec![DirtyRange {
+                region: data_reg.id,
+                page_offset: page_off,
+                page_count: 1,
+            }],
+            "phase 1 iteration {i}: unexpected dirty ranges"
+        );
+
+        kvm.unmap(space, GuestRange::new(data_va, data_len))
+            .expect("unmap data phase 1");
+        host.release_region(data_reg.id)
+            .expect("release data phase 1");
+        assert!(
+            kvm.backing_memslot_count() <= 2,
+            "phase 1 iteration {i}: backing memslot leak ({})",
+            kvm.backing_memslot_count()
+        );
+    }
+
+    // Phase 2: alloc -> map -> dirty -> release -> unmap -> take_dirty (64 iterations).
+    // Releasing before unmap triggers immediate `reclaim_released_slots()` while a
+    // dirty-ring entry for the reclaimed `slot_id` is still unread in the vCPU ring;
+    // `take_dirty()` must harvest and drop the released slot's entry and recycle the
+    // deferred slot ID while `dirty_tracking` stays `true`.
+    for i in 0..64u64 {
+        let data_reg = host.alloc_backing(4 * PAGE).expect("alloc data phase 2");
+        kvm.map(
+            space,
+            GuestRange::new(data_va, data_len),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: data_len,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map data phase 2");
+
+        let page_off = i % 4;
+        let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs.rdi = data_va + page_off * PAGE_SIZE;
+        regs.rsi = 1;
+        regs.rdx = PAGE_SIZE;
+        regs.rcx = 0x80 + (i & 0x3f);
+        assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+
+        host.release_region(data_reg.id)
+            .expect("release data phase 2");
+        kvm.unmap(space, GuestRange::new(data_va, data_len))
+            .expect("unmap data phase 2");
+        assert_eq!(
+            kvm.backing_memslot_count(),
+            1,
+            "phase 2 iteration {i}: released slot was not reclaimed"
+        );
+
+        let dirty = kvm.take_dirty().expect("take_dirty phase 2");
+        let data_ranges: Vec<_> = dirty
+            .ranges
+            .into_iter()
+            .filter(|r| r.region != code_reg.id)
+            .collect();
+        assert!(
+            data_ranges.is_empty(),
+            "phase 2 iteration {i}: released slot leaked dirty ranges: {:?}",
+            data_ranges
+        );
+    }
+
+    // Phase 3: fresh region reusing a recycled slot ID must report exact dirty page
+    // with zero stale ABA attribution from prior iterations.
+    let final_reg = host.alloc_backing(4 * PAGE).expect("alloc final");
+    kvm.map(
+        space,
+        GuestRange::new(data_va, data_len),
+        MapSource::Extents(ExtentRun {
+            region: final_reg.id,
+            offset: 0,
+            len: data_len,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map final");
+    let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+    regs.rdi = data_va + 2 * PAGE_SIZE;
+    regs.rsi = 1;
+    regs.rdx = PAGE_SIZE;
+    regs.rcx = 0xee;
+    assert_eq!(kvm.run(vcpu, space, &mut regs).unwrap(), Exit::Syscall);
+    let dirty = kvm.take_dirty().expect("take_dirty final");
+    let data_ranges: Vec<_> = dirty
+        .ranges
+        .into_iter()
+        .filter(|r| r.region != code_reg.id)
+        .collect();
+    assert_eq!(
+        data_ranges,
+        vec![DirtyRange {
+            region: final_reg.id,
+            page_offset: 2,
+            page_count: 1,
+        }]
+    );
+
+    kvm.set_dirty_tracking(false)
+        .expect("set_dirty_tracking(false) final");
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space).expect("destroy space");
+    host.release_region(final_reg.id).expect("release final");
+    host.release_region(code_reg.id).expect("release code");
+}

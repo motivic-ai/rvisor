@@ -420,7 +420,7 @@ struct KvmEnableCap {
 
 #[repr(C)]
 struct KvmDirtyGfn {
-    flags: AtomicU32,
+    flags: u32,
     slot: u32,
     offset: u64,
 }
@@ -1578,6 +1578,9 @@ struct MemSlots {
     /// Reclaimed `dirty_logged` slot IDs held back until dirty rings are drained so
     /// a recycled `slot_id` can never misattribute a pre-reclaim dirty-ring entry.
     deferred_free_slot_ids: Vec<u32>,
+    /// Fast lock-free mirror of `!deferred_free_slot_ids.is_empty()` shared with
+    /// `KvmPlatform::take_dirty_ring` so clean passes avoid locking `memslots`.
+    has_deferred_slot_ids: Arc<AtomicBool>,
     /// Sorted, coalesced free GPA ranges `[start, start + len)` from reclaimed slots.
     free_gpa_ranges: Vec<(u64, u64)>,
     next_slot_id: u32,
@@ -1588,13 +1591,19 @@ struct MemSlots {
 }
 
 impl MemSlots {
-    fn new(max_memslots: u32, has_readonly_mem: bool, use_dirty_ring: bool) -> Self {
+    fn new(
+        max_memslots: u32,
+        has_readonly_mem: bool,
+        use_dirty_ring: bool,
+        has_deferred_slot_ids: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             slots: Vec::new(),
             region_to_slot: HashMap::new(),
             slot_id_to_idx: HashMap::new(),
             free_slot_ids: Vec::new(),
             deferred_free_slot_ids: Vec::new(),
+            has_deferred_slot_ids,
             free_gpa_ranges: Vec::new(),
             // Slot 0 = System RAM, Slot 1 = initial PT arena slab.
             next_slot_id: 2,
@@ -1617,8 +1626,26 @@ impl MemSlots {
         Some(slot.region)
     }
 
+    fn take_deferred_slot_ids(&mut self) -> Vec<u32> {
+        let taken = core::mem::take(&mut self.deferred_free_slot_ids);
+        self.has_deferred_slot_ids.store(false, Ordering::Release);
+        taken
+    }
+
+    fn restore_deferred_slot_ids(&mut self, mut ids: Vec<u32>) {
+        if !ids.is_empty() {
+            self.deferred_free_slot_ids.append(&mut ids);
+            self.has_deferred_slot_ids.store(true, Ordering::Release);
+        }
+    }
+
+    fn recycle_slot_ids(&mut self, mut ids: Vec<u32>) {
+        self.free_slot_ids.append(&mut ids);
+    }
+
     fn flush_deferred_slot_ids(&mut self) {
         self.free_slot_ids.append(&mut self.deferred_free_slot_ids);
+        self.has_deferred_slot_ids.store(false, Ordering::Release);
     }
 
     fn alloc_slot_id(&mut self) -> Result<u32, PlatformError> {
@@ -1732,6 +1759,7 @@ impl MemSlots {
                 unmap_ram(slot.owned_hva, slot.len);
                 if self.use_dirty_ring && slot.dirty_logged {
                     self.deferred_free_slot_ids.push(slot.slot_id);
+                    self.has_deferred_slot_ids.store(true, Ordering::Release);
                 } else {
                     self.free_slot_ids.push(slot.slot_id);
                 }
@@ -1886,6 +1914,7 @@ impl MemSlots {
         self.slot_id_to_idx.clear();
         self.free_slot_ids.clear();
         self.deferred_free_slot_ids.clear();
+        self.has_deferred_slot_ids.store(false, Ordering::Release);
         self.free_gpa_ranges.clear();
     }
 }
@@ -2014,9 +2043,14 @@ impl VcpuDirtyRing {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: `self.base` points to `self.entries` contiguous `KvmDirtyGfn` structs
-        // mapped for `&self`'s lifetime, and `idx < self.entries`.
-        let entry = unsafe { &*(self.base as *const KvmDirtyGfn).add(idx) };
-        (entry.flags.load(Ordering::Acquire) & KVM_DIRTY_GFN_F_MASK) == KVM_DIRTY_GFN_F_DIRTY
+        // mapped for `&self`'s lifetime, and `idx < self.entries`. Access `flags` via
+        // `AtomicU32::from_ptr` without forming `&KvmDirtyGfn` or `&mut KvmDirtyGfn`
+        // into kernel-mutated mmap memory.
+        let flags = unsafe {
+            let entry = (self.base as *mut KvmDirtyGfn).add(idx);
+            AtomicU32::from_ptr(core::ptr::addr_of_mut!((*entry).flags)).load(Ordering::Acquire)
+        };
+        (flags & KVM_DIRTY_GFN_F_MASK) == KVM_DIRTY_GFN_F_DIRTY
     }
 
     /// Harvest all `DIRTY` entries from this vCPU's ring in sequential order, marking
@@ -2028,20 +2062,27 @@ impl VcpuDirtyRing {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mask = self.entries - 1;
-        let ring_ptr = self.base as *const KvmDirtyGfn;
+        let ring_ptr = self.base as *mut KvmDirtyGfn;
         let mut harvested = 0usize;
         loop {
             // SAFETY: `self.base` points to `self.entries` (a power of 2) `KvmDirtyGfn`
-            // entries mapped for `&self`'s lifetime, and `*idx < self.entries`.
-            let entry = unsafe { &*ring_ptr.add(*idx) };
-            let flags = entry.flags.load(Ordering::Acquire);
-            if (flags & KVM_DIRTY_GFN_F_MASK) != KVM_DIRTY_GFN_F_DIRTY {
-                break;
-            }
-            // Low 16 bits of `entry.slot` are the KVM memslot ID (high 16 bits = address space ID).
-            let slot_id = entry.slot & 0xffff;
-            let offset = entry.offset;
-            entry.flags.store(KVM_DIRTY_GFN_F_RESET, Ordering::Release);
+            // entries mapped for `&self`'s lifetime, and `*idx < self.entries`. Access
+            // `flags` atomically via `AtomicU32::from_ptr`, and read `slot`/`offset`
+            // via `read_volatile` only after the `Acquire` load observes `DIRTY`,
+            // without ever creating `&KvmDirtyGfn` or `&mut KvmDirtyGfn`.
+            let (slot_id, offset) = unsafe {
+                let entry = ring_ptr.add(*idx);
+                let flags_atom = AtomicU32::from_ptr(core::ptr::addr_of_mut!((*entry).flags));
+                let flags = flags_atom.load(Ordering::Acquire);
+                if (flags & KVM_DIRTY_GFN_F_MASK) != KVM_DIRTY_GFN_F_DIRTY {
+                    break;
+                }
+                // Low 16 bits of `entry.slot` are the KVM memslot ID (high 16 bits = address space ID).
+                let slot_id = core::ptr::read_volatile(core::ptr::addr_of!((*entry).slot)) & 0xffff;
+                let offset = core::ptr::read_volatile(core::ptr::addr_of!((*entry).offset));
+                flags_atom.store(KVM_DIRTY_GFN_F_RESET, Ordering::Release);
+                (slot_id, offset)
+            };
             *idx = (*idx + 1) & mask;
             harvested += 1;
             on_entry(slot_id, offset);
@@ -2245,6 +2286,7 @@ pub enum KvmDirtyMode {
 ///
 /// Lock hierarchy (outermost to innermost, never inverted):
 /// `vcpu.exec` -> `vcpu_table` -> `memslots` -> `vcpu.dirty_ring.fetch_index` -> `pending_dirty`.
+/// Never hold `memslots.write()` while locking `vcpu_table`, per-vCPU dirty rings, or `pending_dirty`.
 pub struct KvmPlatform {
     /// Backing registry shared with [`crate::LinuxHost`] for resolving `RegionId`s.
     registry: Arc<BackingRegistry>,
@@ -2272,6 +2314,12 @@ pub struct KvmPlatform {
     kernel_pdpt_gpa: u64,
     /// VM-wide native dirty logging toggle.
     dirty_tracking: AtomicBool,
+    /// Strictly increasing generation bumped on every `set_dirty_tracking(false)`
+    /// (under `memslots.write()`, before clearing `pending_dirty`) so an in-flight
+    /// `drain_vcpu_dirty_ring()` from a previous window discards its stale entries.
+    dirty_epoch: AtomicU64,
+    /// Lock-free mirror of `!memslots.deferred_free_slot_ids.is_empty()`.
+    has_deferred_slot_ids: Arc<AtomicBool>,
     /// Translated `(RegionId, page_offset)` dirty entries drained from vCPU dirty
     /// rings during `KVM_EXIT_DIRTY_RING_FULL` or `destroy_vcpu` before `take_dirty`.
     pending_dirty: Mutex<Vec<(RegionId, u64)>>,
@@ -3085,6 +3133,7 @@ impl KvmPlatform {
             }
         };
 
+        let has_deferred_slot_ids = Arc::new(AtomicBool::new(false));
         Ok(Self {
             registry,
             pid: current_pid(),
@@ -3100,11 +3149,14 @@ impl KvmPlatform {
             sys_ram_base,
             kernel_pdpt_gpa,
             dirty_tracking: AtomicBool::new(false),
+            dirty_epoch: AtomicU64::new(0),
+            has_deferred_slot_ids: Arc::clone(&has_deferred_slot_ids),
             pending_dirty: Mutex::new(Vec::new()),
             memslots: RwLock::new(MemSlots::new(
                 max_memslots,
                 has_readonly_mem,
                 dirty_mode == KvmDirtyMode::DirtyRing,
+                has_deferred_slot_ids,
             )),
             space_table: Mutex::new(SpaceTable {
                 spaces: HashMap::new(),
@@ -3171,25 +3223,34 @@ impl KvmPlatform {
             return Ok(());
         };
         let mut local = Vec::new();
-        let harvested = {
+        let (harvested, epoch) = {
             let ms = self
                 .memslots
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tracking = self.dirty_tracking.load(Ordering::Acquire);
-            ring.harvest(|slot_id, offset| {
+            let epoch = self.dirty_epoch.load(Ordering::Acquire);
+            let n = ring.harvest(|slot_id, offset| {
                 if tracking && let Some(region) = ms.region_for_dirty_slot(slot_id, &self.registry)
                 {
                     local.push((region, offset));
                 }
-            })
+            });
+            (n, epoch)
         };
         if !local.is_empty() {
             let mut pending = self
                 .pending_dirty
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.extend(local);
+            // Re-check both `dirty_tracking` and `dirty_epoch` under `pending_dirty.lock()`
+            // so a concurrent `set_dirty_tracking(false)` (even followed immediately by
+            // `set_dirty_tracking(true)`) can never receive stale entries from an older window.
+            if self.dirty_tracking.load(Ordering::Acquire)
+                && self.dirty_epoch.load(Ordering::Acquire) == epoch
+            {
+                pending.extend(local);
+            }
         }
         if harvested > 0 || force_reset {
             kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
@@ -4900,7 +4961,13 @@ impl Platform for KvmPlatform {
                         // Drain this vCPU's dirty ring into the VM-wide pending buffer,
                         // reset dirty rings in KVM, and transparently continue `KVM_RUN`
                         // without touching live guest register state.
-                        self.drain_vcpu_dirty_ring(&vcpu, true)?;
+                        if let Err(err) = self.drain_vcpu_dirty_ring(&vcpu, true) {
+                            exec.at_sysret_stub = false;
+                            exec.sregs_ring3_synced = false;
+                            exec.loaded_space = None;
+                            exec.loaded_tlb_gen = 0;
+                            return Err(err);
+                        }
                         resuming_dirty_ring = true;
                         if self.has_sync_regs {
                             vcpu.set_valid_regs(KVM_SYNC_X86_REGS);
@@ -5063,6 +5130,9 @@ impl Platform for KvmPlatform {
             flipped_indices.push(idx);
         }
 
+        if !enabled {
+            self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.dirty_tracking.store(enabled, Ordering::Release);
         drop(ms);
 
@@ -5135,12 +5205,74 @@ impl Platform for KvmPlatform {
     }
 }
 
+/// RAII guard for deferred slot IDs snapshotted at the start of `take_dirty_ring()`.
+///
+/// While held, the slot IDs are neither in `deferred_free_slot_ids` nor in
+/// `free_slot_ids`, so no allocation can reuse them during the ring harvest.
+/// Calling [`recycle`](Self::recycle) moves them into `free_slot_ids` once all
+/// live vCPU rings have been harvested and reset; dropping without calling
+/// `recycle` (on early return, reset error, or panic) restores them to
+/// `deferred_free_slot_ids` so slot IDs are never leaked.
+struct DeferredSlotGuard<'a> {
+    platform: &'a KvmPlatform,
+    ids: Vec<u32>,
+}
+
+impl<'a> DeferredSlotGuard<'a> {
+    fn take(platform: &'a KvmPlatform) -> Self {
+        let ids = if platform.has_deferred_slot_ids.load(Ordering::Acquire) {
+            let mut ms = platform
+                .memslots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ms.take_deferred_slot_ids()
+        } else {
+            Vec::new()
+        };
+        Self { platform, ids }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    fn recycle(mut self) {
+        if !self.ids.is_empty() {
+            let ids = core::mem::take(&mut self.ids);
+            let mut ms = self
+                .platform
+                .memslots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ms.recycle_slot_ids(ids);
+        }
+    }
+}
+
+impl Drop for DeferredSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            let ids = core::mem::take(&mut self.ids);
+            let mut ms = self
+                .platform
+                .memslots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ms.restore_deferred_slot_ids(ids);
+        }
+    }
+}
+
 impl KvmPlatform {
     fn take_dirty_ring(&self) -> Option<DirtyFrames> {
+        // Snapshot already-deferred slot IDs BEFORE harvesting vCPU rings (no
+        // other locks held, respecting `vcpu_table -> memslots -> dirty_ring`).
+        let deferred_guard = DeferredSlotGuard::take(self);
+
         // Fast path for clean passes: check if any vCPU ring has a dirty entry
         // without acquiring `memslots` or issuing any KVM ioctl.
-        let mut any_ring_dirty = false;
-        {
+        let mut need_harvest = !deferred_guard.is_empty();
+        if !need_harvest {
             let vt = self
                 .vcpu_table
                 .read()
@@ -5149,7 +5281,7 @@ impl KvmPlatform {
                 if let Some(ref ring) = vcpu.dirty_ring
                     && ring.has_dirty()
                 {
-                    any_ring_dirty = true;
+                    need_harvest = true;
                     break;
                 }
             }
@@ -5158,7 +5290,7 @@ impl KvmPlatform {
         let mut dirty_pages = Vec::new();
         let mut total_harvested = 0usize;
 
-        if any_ring_dirty {
+        if need_harvest {
             let vt = self
                 .vcpu_table
                 .read()
@@ -5183,8 +5315,21 @@ impl KvmPlatform {
             return None;
         }
 
-        if total_harvested > 0 {
-            let _ = kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0);
+        let reset_ok = if total_harvested > 0 {
+            kvm_ioctl(self.vm_fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0).is_ok()
+        } else {
+            true
+        };
+
+        // Recycle deferred slot IDs only AFTER all live vCPU rings have been
+        // harvested and reset (with no other locks held). Any vCPU destroyed
+        // since the snapshot already drained its ring before leaving `vcpu_table`,
+        // and acquiring `memslots.write()` synchronizes past any concurrent
+        // `drain_vcpu_dirty_ring()` holding `memslots.read()`.
+        if reset_ok {
+            deferred_guard.recycle();
+        } else {
+            drop(deferred_guard);
         }
 
         {

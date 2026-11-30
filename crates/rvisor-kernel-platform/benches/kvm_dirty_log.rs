@@ -142,7 +142,7 @@ mod x86_64_bench {
 
     #[repr(C)]
     struct KvmDirtyGfn {
-        flags: AtomicU32,
+        flags: u32,
         slot: u32,
         offset: u64,
     }
@@ -617,14 +617,19 @@ mod x86_64_bench {
         fn harvest_dirty_ring_into_pending(&mut self) {
             let mut harvested = 0usize;
             loop {
-                let entry = unsafe { &*self.dirty_ring.add(self.fetch_index) };
-                let flags = entry.flags.load(Ordering::Acquire);
-                if (flags & KVM_DIRTY_GFN_F_MASK) != KVM_DIRTY_GFN_F_DIRTY {
-                    break;
-                }
-                let slot_id = entry.slot & 0xffff;
-                let offset = entry.offset;
-                entry.flags.store(KVM_DIRTY_GFN_F_RESET, Ordering::Release);
+                let (slot_id, offset) = unsafe {
+                    let entry = self.dirty_ring.add(self.fetch_index);
+                    let flags_atom = AtomicU32::from_ptr(core::ptr::addr_of_mut!((*entry).flags));
+                    let flags = flags_atom.load(Ordering::Acquire);
+                    if (flags & KVM_DIRTY_GFN_F_MASK) != KVM_DIRTY_GFN_F_DIRTY {
+                        break;
+                    }
+                    let slot_id =
+                        core::ptr::read_volatile(core::ptr::addr_of!((*entry).slot)) & 0xffff;
+                    let offset = core::ptr::read_volatile(core::ptr::addr_of!((*entry).offset));
+                    flags_atom.store(KVM_DIRTY_GFN_F_RESET, Ordering::Release);
+                    (slot_id, offset)
+                };
                 self.fetch_index = (self.fetch_index + 1) & (DIRTY_RING_ENTRIES - 1);
                 harvested += 1;
                 if slot_id == DATA_SLOT_ID {
