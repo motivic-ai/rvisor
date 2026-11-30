@@ -17,7 +17,7 @@ use rvisor_kernel_core::{Access, Exit, Platform, PlatformCaps, Prot, VcpuConfig,
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{
     FaultError, FaultResolution, MappingKind, MmConfig, MmError, MmManager, TrampolineConfig,
-    X86_64_SIGRETURN_TRAMPOLINE,
+    VdsoConfig, X86_64_SIGRETURN_TRAMPOLINE,
 };
 use rvisor_kernel_table::{QuiescenceDomain, TableSet};
 
@@ -1053,6 +1053,91 @@ fn copy_out_upgrades_unshared_write_protected_pages_before_writing_in_place() {
     mm.destroy_address_space(&thread, child).unwrap();
 
     mm.destroy_address_space(&thread, parent).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn vdso_pages_map_into_every_address_space_and_fork_and_release_cleanly() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let layout = rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+    let vvar_va = layout.sigreturn_trampoline_page + 2 * PAGE_U64;
+    let vdso_va = layout.sigreturn_trampoline_page + 3 * PAGE_U64;
+    let image = vec![0x7F, b'E', b'L', b'F', 2, 1, 1];
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let config = |vvar_va, vdso_va| MmConfig {
+        vdso: Some(VdsoConfig {
+            vvar_va,
+            vdso_va,
+            image: image.clone(),
+        }),
+        ..MmConfig::default()
+    };
+    let new_mm = |cfg| {
+        MmManager::new(
+            &TableSet::new(QuiescenceDomain::new()),
+            Arc::clone(&pool),
+            Arc::clone(&platform),
+            cfg,
+        )
+    };
+
+    // Rejected placements: on the trampoline, in user memory, or both pages equal.
+    for (a, b) in [
+        (layout.sigreturn_trampoline_page, vdso_va),
+        (0x0040_0000, vdso_va),
+        (vdso_va, vdso_va),
+    ] {
+        assert!(matches!(new_mm(config(a, b)), Err(MmError::InvalidLayout)));
+    }
+    assert_eq!(pool.live_frames(), 0);
+
+    let mm = new_mm(config(vvar_va, vdso_va)).unwrap();
+    assert_eq!(mm.vdso_base(), Some(vdso_va));
+    let vvar = mm.vvar_slice().expect("vvar slice");
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+
+    let vma = |as_h, va| mm.lookup_vma(as_h, va).unwrap().expect("kernel page vma");
+    assert_eq!(vma(parent, vvar_va).kind, MappingKind::Vvar);
+    assert_eq!(vma(parent, vvar_va).prot, Prot::READ);
+    assert_eq!(vma(parent, vdso_va).kind, MappingKind::Vdso);
+    assert_eq!(vma(parent, vdso_va).prot, Prot::READ.union(Prot::EXEC));
+    let mut got = vec![0u8; image.len()];
+    mm.copy_in(parent, vdso_va, &mut got).unwrap();
+    assert_eq!(got, image);
+
+    // Guests can neither unmap nor reprotect the pages.
+    assert!(mm.munmap(&thread, parent, vvar_va, PAGE_U64).is_err());
+    assert!(
+        mm.mprotect(
+            &thread,
+            parent,
+            vvar_va,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE)
+        )
+        .is_err()
+    );
+
+    // The warden's writes to the shared vvar extent are visible in every space, forks included.
+    pool.write_u64(vvar.extent, 8, 0x1234_5678).unwrap();
+    let child = mm.fork_cow(&thread, parent).unwrap();
+    let other = mm.create_address_space(&thread).unwrap();
+    for as_h in [parent, child, other] {
+        assert_eq!(vma(as_h, vdso_va).kind, MappingKind::Vdso);
+        assert_eq!(mm.read_guest_u64(as_h, vvar_va + 8).unwrap(), 0x1234_5678);
+    }
+    assert_eq!(pool.page_refcount(vvar.extent, 0), 4); // manager + 3 spaces
+
+    for as_h in [parent, child, other] {
+        mm.destroy_address_space(&thread, as_h).unwrap();
+    }
+    assert_eq!(pool.page_refcount(vvar.extent, 0), 1);
+    drop(thread);
     drop(mm);
     assert_eq!(pool.live_frames(), 0);
 }

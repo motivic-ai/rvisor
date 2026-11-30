@@ -345,14 +345,13 @@ impl State {
         self.waiters.retain(|w| w.task != task);
     }
 
-    /// Whether `owner` waiting on `blocker` closes a cycle of POSIX waiters.
+    /// Whether `owner` waiting on `blocker` closes a wait cycle (following both POSIX
+    /// and OFD record-lock waiters, as Linux's `posix_locks_deadlock` does when the
+    /// caller is a POSIX lock).
     fn deadlock(&self, owner: LockOwner, mut blocker: LockOwner) -> bool {
         for _ in 0..MAX_DEADLOCK_STEPS {
             if blocker == owner {
                 return true;
-            }
-            if !matches!(blocker, LockOwner::Posix(_)) {
-                return false;
             }
             match self.waiters.iter().find(|w| !w.flock && w.owner == blocker) {
                 Some(w) => blocker = w.blocker,

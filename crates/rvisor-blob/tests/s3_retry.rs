@@ -782,9 +782,7 @@ impl FlakyServer {
                     }
                     let Ok(conn) = conn else { continue };
                     let fate = fates.next().unwrap_or(ConnFate::CloseSilently);
-                    if let Ok(req) = handle(conn, fate) {
-                        requests.lock().unwrap().push(req);
-                    }
+                    let _ = handle(conn, fate, &requests);
                 }
             })
         };
@@ -845,20 +843,25 @@ fn peek_request_len(conn: &TcpStream) -> io::Result<usize> {
     }
 }
 
-fn handle(mut conn: TcpStream, fate: ConnFate) -> io::Result<Vec<u8>> {
+fn handle(mut conn: TcpStream, fate: ConnFate, requests: &Mutex<Vec<Vec<u8>>>) -> io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
     let len = peek_request_len(&conn)?;
     if let ConnFate::ResetUnread = fate {
-        // Report what arrived, then drop with it unread.
+        // Record what arrived before dropping the socket unread so the client
+        // cannot observe RST and inspect `server.requests()` before recording.
         let mut buf = vec![0u8; len];
         let n = conn.peek(&mut buf)?;
         buf.truncate(n);
+        requests.lock().unwrap().push(buf);
         drop(conn);
-        return Ok(buf);
+        return Ok(());
     }
     let mut req = vec![0u8; len];
     conn.read_exact(&mut req)?;
     let is_get = req.starts_with(b"GET ");
+    // Record the received request before writing the response or closing so the
+    // TCP response/EOF establishes happens-before for `server.requests()`.
+    requests.lock().unwrap().push(req);
     match fate {
         ConnFate::ResetUnread => unreachable!(),
         ConnFate::CloseSilently => {}
@@ -879,7 +882,7 @@ fn handle(mut conn: TcpStream, fate: ConnFate) -> io::Result<Vec<u8>> {
     }
     conn.flush()?;
     let _ = conn.shutdown(std::net::Shutdown::Both);
-    Ok(req)
+    Ok(())
 }
 
 #[test]

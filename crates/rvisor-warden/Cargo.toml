@@ -49,11 +49,19 @@ name = "platform_dispatch"
 harness = false
 
 [[bench]]
+name = "vdso_clock"
+harness = false
+
+[[bench]]
 name = "gpu_startup"
 harness = false
 
 [[bench]]
 name = "signal_cost"
+harness = false
+
+[[bench]]
+name = "cputime_accounting"
 harness = false
 
 [[bench]]

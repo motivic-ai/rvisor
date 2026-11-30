@@ -617,3 +617,128 @@ fn u64_max_wait_ms_blocks_and_wakes_instead_of_returning_immediately() {
 
     server.shutdown();
 }
+
+#[test]
+fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() {
+    let shard = 1u16;
+    let term = LeaderTerm(1);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let shared = SharedShardLog::new(ShardLog::in_memory(shard, term));
+    let mut server = LogServer::bind("127.0.0.1:0", shared).expect("bind LogServer");
+    let addr = server.local_addr();
+
+    let mut client = LogClient::connect(addr, Duration::from_secs(5)).expect("connect");
+
+    // 1. Create a job, place it, record a snapshot, and stop it (ExitReason::Moved).
+    let req1 = make_create([0xF1; 16], [0x10; 32], [0x00; 32], 100_000);
+    let job1 = client
+        .append_create(None, req1, 1_000)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.query_job(job1).unwrap().last_snapshot, None);
+
+    let m_stop = [0xAA; 32];
+    client
+        .record_manifest_owner(job1, m_stop)
+        .unwrap()
+        .expect("record_manifest_owner");
+    assert_eq!(client.query_job(job1).unwrap().last_snapshot, Some(m_stop));
+    assert!(client.manifest_owned(77, m_stop).unwrap());
+
+    client
+        .append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job1,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Moved,
+                exited_at_unix_ms: 2_000,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // 2. Create a second job, record a fork-template snapshot, and exit it normally.
+    let req2 = make_create([0xF2; 16], [0x20; 32], [0x00; 32], 100_000);
+    let job2 = client
+        .append_create(None, req2, 1_000)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 1),
+        )
+        .unwrap()
+        .unwrap();
+    let m_fork = [0xBB; 32];
+    client
+        .record_manifest_owner(job2, m_fork)
+        .unwrap()
+        .expect("record_manifest_owner fork");
+    client
+        .append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job2,
+                worker_id: 2,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: 2_500,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // Both stopped job's last_snapshot and exited job's fork template appear in live_job_roots().
+    let roots = client.live_job_roots().unwrap();
+    assert_eq!(
+        roots,
+        vec![
+            LiveJobRoot {
+                job_id: JobId::new(shard, 0),
+                manifest_blob: Some(BlobId::new(tag, m_fork)),
+                spec_blob: None,
+            },
+            LiveJobRoot {
+                job_id: job1,
+                manifest_blob: Some(BlobId::new(tag, m_stop)),
+                spec_blob: None,
+            },
+        ]
+    );
+
+    // 3. Remove m_stop ownership over TCP: clears last_snapshot, drops root, and is idempotent.
+    assert!(client.remove_manifest_owner(77, m_stop).unwrap().unwrap());
+    assert!(!client.remove_manifest_owner(77, m_stop).unwrap().unwrap());
+    assert_eq!(client.query_job(job1).unwrap().last_snapshot, None);
+    assert!(!client.manifest_owned(77, m_stop).unwrap());
+
+    let roots_after = client.live_job_roots().unwrap();
+    assert_eq!(
+        roots_after,
+        vec![LiveJobRoot {
+            job_id: JobId::new(shard, 0),
+            manifest_blob: Some(BlobId::new(tag, m_fork)),
+            spec_blob: None,
+        }]
+    );
+
+    server.shutdown();
+}

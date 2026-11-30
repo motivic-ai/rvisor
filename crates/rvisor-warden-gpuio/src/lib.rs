@@ -45,6 +45,8 @@ pub mod client;
 pub mod cuda_checkpoint;
 #[cfg(target_os = "linux")]
 pub mod devcgroup;
+#[cfg(target_os = "linux")]
+pub mod device_view;
 pub mod error;
 pub mod nv_query;
 #[cfg(target_os = "linux")]
@@ -72,6 +74,8 @@ pub use cuda_checkpoint::{
 pub use devcgroup::{
     ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DeviceCgroup, DeviceRule, current_cgroup_dir,
 };
+#[cfg(target_os = "linux")]
+pub use device_view::DeviceMemoryView;
 pub use error::{BrokerError, BrokerErrorCode, Result};
 pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,

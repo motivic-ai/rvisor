@@ -675,6 +675,38 @@ fn dispatch_rpc(node: &MembershipNode, msg: MembershipMessage) -> MembershipMess
                 },
             }
         }
+        MembershipMessage::UpdateRegionStatus {
+            region_id,
+            state,
+            expected_epoch,
+            updated_at_unix_ms,
+            reason,
+        } => match node.update_region_status(
+            region_id,
+            state,
+            expected_epoch,
+            updated_at_unix_ms,
+            reason,
+        ) {
+            Ok(record) => MembershipMessage::UpdateRegionStatusReply {
+                record: Some(record),
+                error: None,
+            },
+            Err(err) => MembershipMessage::UpdateRegionStatusReply {
+                record: None,
+                error: Some(RpcErrorInfo::from_error(&err)),
+            },
+        },
+        MembershipMessage::ListRegionStatuses => match node.list_region_statuses() {
+            Ok(regions) => MembershipMessage::ListRegionStatusesReply {
+                regions,
+                error: None,
+            },
+            Err(err) => MembershipMessage::ListRegionStatusesReply {
+                regions: Vec::new(),
+                error: Some(RpcErrorInfo::from_error(&err)),
+            },
+        },
         other => MembershipMessage::SubscribeEventsAck {
             ok: false,
             error: Some(RpcErrorInfo::from_error(&MembershipError::InvalidRequest(

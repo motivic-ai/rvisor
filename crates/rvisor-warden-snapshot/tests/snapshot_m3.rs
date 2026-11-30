@@ -5770,6 +5770,7 @@ fn snapshot_and_in_memory_fork_refuse_an_address_space_with_a_device_mapping() {
         offset: 0,
         cache_mode: CacheMode::Uncached,
         path: Some(Arc::from("/dev/nvidia0")),
+        io: None,
         hold: Arc::clone(&hold),
     };
     let va = 0x7000_0000u64;
