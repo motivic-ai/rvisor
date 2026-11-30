@@ -432,7 +432,7 @@ impl NetStack {
     }
 
     pub fn udp_connect(&self, id: UdpSocketId, peer: SocketAddr) -> Result<(), Errno> {
-        self.require_route(peer.ip)?;
+        self.require_udp_route(id, peer.ip)?;
         let (v4, v6) = self.default_local_addrs();
         self.udp.lock().unwrap().connect(id, peer, v4, v6)
     }
@@ -445,7 +445,7 @@ impl NetStack {
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
         if let Some(dest) = dest {
-            self.require_route(dest.ip)?;
+            self.require_udp_route(id, dest.ip)?;
         }
         let (v4, v6) = self.default_local_addrs();
         let (n, actions) = self.with_tx(now_us, |tx| {
@@ -464,6 +464,16 @@ impl NetStack {
         flags: MsgFlags,
     ) -> Result<(usize, SocketAddr, MsgFlags), Errno> {
         self.udp.lock().unwrap().recvfrom(id, dst, flags)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn udp_recvfrom_with_meta(
+        &self,
+        id: UdpSocketId,
+        dst: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, SocketAddr, SocketAddr, MsgFlags, (bool, bool, bool)), Errno> {
+        self.udp.lock().unwrap().recvfrom_with_meta(id, dst, flags)
     }
 
     pub fn udp_setsockopt(
@@ -587,6 +597,25 @@ impl NetStack {
         } else {
             Err(net_errno::ENETUNREACH)
         }
+    }
+
+    /// UDP-specific route check: in addition to `require_route`, allows IPv4 multicast
+    /// when the socket has `IP_MULTICAST_IF` configured, and allows IPv4 limited broadcast
+    /// (`255.255.255.255`) when loopback is present (checked for `SO_BROADCAST` in `udp::sendto`).
+    fn require_udp_route(&self, id: UdpSocketId, dst: IpAddrBytes) -> Result<(), Errno> {
+        if dst.version == 0 {
+            return Ok(());
+        }
+        let ip = dst.to_v4_mapped().map_or_else(|| dst.to_ip(), IpAddr::V4);
+        if let IpAddr::V4(v4) = ip {
+            if v4 == Ipv4Addr::BROADCAST {
+                return Ok(());
+            }
+            if v4.is_multicast() && self.udp.lock().unwrap().has_multicast_send_if(id) {
+                return Ok(());
+            }
+        }
+        self.require_route(dst)
     }
 
     /// Returns `true` if external outbound frames are currently queued for virtual NIC TX drain.
@@ -902,6 +931,11 @@ impl NetStack {
             _ => return false,
         };
         if dst_ip.is_loopback() {
+            return true;
+        }
+        if let IpAddr::V4(v4) = dst_ip
+            && (v4.is_multicast() || v4 == Ipv4Addr::BROADCAST)
+        {
             return true;
         }
         let tbl = self.iface.read().unwrap();

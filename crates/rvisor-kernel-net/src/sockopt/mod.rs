@@ -160,8 +160,12 @@ pub struct SocketOptions {
     pub ip_multicast_ttl: u8,
     pub ip_multicast_loop: bool,
     pub ip_multicast_if: [u8; 4],
+    pub ip_multicast_ifindex: i32,
+    pub ip_recvorigdstaddr: bool,
     pub ipv6_v6only: bool,
     pub ipv6_unicast_hops: i32,
+    pub ipv6_recvpktinfo: bool,
+    pub ipv6_recvorigdstaddr: bool,
 }
 
 impl Default for SocketOptions {
@@ -194,8 +198,12 @@ impl Default for SocketOptions {
             ip_multicast_ttl: 1,
             ip_multicast_loop: true,
             ip_multicast_if: [0; 4],
+            ip_multicast_ifindex: 0,
+            ip_recvorigdstaddr: false,
             ipv6_v6only: false,
             ipv6_unicast_hops: DEFAULT_IPV6_UNICAST_HOPS,
+            ipv6_recvpktinfo: false,
+            ipv6_recvorigdstaddr: false,
         }
     }
 }
@@ -228,6 +236,30 @@ pub trait SockoptTarget {
 
     fn on_set_sndbuf(&mut self, _size: u32) {}
     fn on_set_rcvbuf(&mut self, _size: u32) {}
+
+    fn netlink_groups(&self) -> u32 {
+        0
+    }
+
+    fn set_netlink_group(&mut self, _group: i32, _add: bool) {}
+
+    fn add_ip_membership(
+        &mut self,
+        _group: [u8; 4],
+        _iface: [u8; 4],
+        _ifindex: i32,
+    ) -> Result<(), Errno> {
+        Err(net_errno::EOPNOTSUPP)
+    }
+
+    fn drop_ip_membership(
+        &mut self,
+        _group: [u8; 4],
+        _iface: [u8; 4],
+        _ifindex: i32,
+    ) -> Result<(), Errno> {
+        Err(net_errno::EOPNOTSUPP)
+    }
 }
 
 pub type SockoptGetFn = fn(&mut dyn SockoptTarget, &mut [u8]) -> Result<usize, Errno>;

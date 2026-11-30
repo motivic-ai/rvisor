@@ -61,6 +61,10 @@ pub const UDP_FLAG_V6ONLY: u16 = 1 << 2;
 pub const UDP_FLAG_REUSEADDR: u16 = 1 << 3;
 pub const UDP_FLAG_REUSEPORT: u16 = 1 << 4;
 pub const UDP_FLAG_BROADCAST: u16 = 1 << 5;
+/// Socket was implicitly bound by `connect()` (not explicit `bind()`); `AF_UNSPEC` unbinds it.
+pub const UDP_FLAG_IMPLICIT_BIND: u16 = 1 << 6;
+/// Socket was explicitly bound to `0.0.0.0` or `::`; `AF_UNSPEC` resets `local_ip` to unspecified.
+pub const UDP_FLAG_BOUND_UNSPEC: u16 = 1 << 7;
 
 /// Fixed 64-byte plain-data UDP socket metadata column (never straddles 4 KiB pages).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -148,6 +152,7 @@ impl UdpRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UdpRxDatagram {
     pub src: SocketAddr,
+    pub dst: SocketAddr,
     pub payload: Vec<u8>,
 }
 
@@ -191,6 +196,7 @@ pub struct UdpTable {
     rows: ColumnStore<{ UdpRow::SIZE }>,
     rx_queues: Vec<VecDeque<UdpRxDatagram>>,
     sockopts: Vec<SocketOptions>,
+    mcast_groups: Vec<Vec<[u8; 4]>>,
     bind_seq: Vec<u64>,
     next_bind_seq: u64,
     free_list: Vec<u32>,
@@ -210,6 +216,7 @@ impl UdpTable {
             rows: ColumnStore::with_capacity(c),
             rx_queues: Vec::with_capacity(c),
             sockopts: Vec::with_capacity(c),
+            mcast_groups: Vec::with_capacity(c),
             bind_seq: Vec::with_capacity(c),
             next_bind_seq: 1,
             free_list: Vec::new(),
@@ -264,6 +271,7 @@ impl UdpTable {
             self.rows.ensure_row(slot);
             self.rx_queues.push(VecDeque::new());
             self.sockopts.push(SocketOptions::default());
+            self.mcast_groups.push(Vec::new());
             self.bind_seq.push(0);
             slot
         };
@@ -298,6 +306,7 @@ impl UdpTable {
         };
         row.encode(self.rows.row_bytes_mut(idx));
         self.rx_queues[idx].clear();
+        self.mcast_groups[idx].clear();
         self.bind_seq[idx] = 0;
         self.sockopts[idx] = SocketOptions {
             rcvbuf: DEFAULT_UDP_RCVBUF,
@@ -340,6 +349,12 @@ impl UdpTable {
         row.local_ip = addr.ip.bytes;
         row.local_port = port;
         row.flags |= UDP_FLAG_BOUND;
+        row.flags &= !UDP_FLAG_IMPLICIT_BIND;
+        if addr.ip.is_unspecified() {
+            row.flags |= UDP_FLAG_BOUND_UNSPEC;
+        } else {
+            row.flags &= !UDP_FLAG_BOUND_UNSPEC;
+        }
         row.encode(self.rows.row_bytes_mut(idx));
         self.bind_seq[idx] = self.next_bind_seq;
         self.next_bind_seq = self.next_bind_seq.wrapping_add(1);
@@ -360,23 +375,62 @@ impl UdpTable {
         let mut row = UdpRow::decode(self.rows.row_bytes(idx));
 
         // AF_UNSPEC disconnects a connected UDP socket.
-        if peer.ip.version == 0 || peer.port == 0 && peer.ip.is_unspecified() {
+        if peer.ip.version == 0 {
             row.flags &= !UDP_FLAG_CONNECTED;
             row.remote_ip = [0; 16];
             row.remote_port = 0;
             row.remote_ip_ver = 0;
+            if (row.flags & UDP_FLAG_IMPLICIT_BIND) != 0 {
+                row.flags &= !(UDP_FLAG_BOUND | UDP_FLAG_IMPLICIT_BIND | UDP_FLAG_BOUND_UNSPEC);
+                row.local_ip = [0; 16];
+                row.local_port = 0;
+                row.local_ip_ver = if row.domain == AF_INET as u8 { 4 } else { 6 };
+            } else if (row.flags & UDP_FLAG_BOUND_UNSPEC) != 0 {
+                let unspec = if row.domain == AF_INET as u8 {
+                    IpAddrBytes::UNSPEC_V4
+                } else {
+                    IpAddrBytes::UNSPEC_V6
+                };
+                row.local_ip_ver = unspec.version;
+                row.local_ip = unspec.bytes;
+            }
             row.encode(self.rows.row_bytes_mut(idx));
             return Ok(());
         }
 
-        let (wire_remote, resolved_local) =
-            self.resolve_dual_stack_pair(&row, &peer.ip, default_local_v4, default_local_v6)?;
+        // Linux treats `connect(0.0.0.0:port)` / `connect([::]:port)` as connecting to loopback.
+        let effective_peer_ip = if peer.ip.is_unspecified() {
+            if peer.ip.version == 4 {
+                IpAddrBytes::LOOPBACK_V4
+            } else {
+                IpAddrBytes::LOOPBACK_V6
+            }
+        } else if peer.ip.to_v4_mapped().is_some_and(|v4| v4.is_unspecified()) {
+            IpAddrBytes::to_ipv6_mapped(Ipv4Addr::LOCALHOST)
+        } else {
+            peer.ip
+        };
+
+        let (wire_remote, resolved_local) = self.resolve_dual_stack_pair(
+            &row,
+            &effective_peer_ip,
+            default_local_v4,
+            default_local_v6,
+        )?;
+        let sock_local = if row.domain == AF_INET6 as u8 && resolved_local.version == 4 {
+            IpAddrBytes::to_ipv6_mapped(resolved_local.to_v4().unwrap())
+        } else {
+            resolved_local
+        };
         if (row.flags & UDP_FLAG_BOUND) == 0 {
             let port = self.alloc_ephemeral_port(&resolved_local)?;
-            row.local_ip_ver = resolved_local.version;
-            row.local_ip = resolved_local.bytes;
+            row.local_ip_ver = sock_local.version;
+            row.local_ip = sock_local.bytes;
             row.local_port = port;
-            row.flags |= UDP_FLAG_BOUND;
+            row.flags |= UDP_FLAG_BOUND | UDP_FLAG_IMPLICIT_BIND;
+        } else if row.local_addr().is_unspecified() {
+            row.local_ip_ver = sock_local.version;
+            row.local_ip = sock_local.bytes;
         }
         row.remote_ip_ver = wire_remote.version;
         row.remote_ip = wire_remote.bytes;
@@ -429,12 +483,30 @@ impl UdpTable {
         let (wire_dst, default_src) =
             self.resolve_dual_stack_pair(&row, &target.ip, default_local_v4, default_local_v6)?;
 
+        let is_v4_multicast = wire_dst.version == 4 && (wire_dst.v4_octets()[0] & 0xf0) == 0xe0;
+        let is_v4_broadcast = wire_dst.version == 4 && wire_dst.v4_octets() == [255, 255, 255, 255];
+
+        if is_v4_broadcast && (row.flags & UDP_FLAG_BROADCAST) == 0 {
+            return Err(Errno::EACCES);
+        }
+
+        let mcast_if_v4 = self.sockopts[idx].ip_multicast_if;
+        let mcast_ifindex = self.sockopts[idx].ip_multicast_ifindex;
+
         let src_ip = if (row.flags & UDP_FLAG_BOUND) != 0 {
             let bound = row.local_addr();
-            if wire_dst.version == 4 {
+            if is_v4_multicast && mcast_if_v4 != [0; 4] {
+                IpAddrBytes::from_v4(Ipv4Addr::from(mcast_if_v4))
+            } else if is_v4_multicast && mcast_ifindex == 1 {
+                IpAddrBytes::LOOPBACK_V4
+            } else if wire_dst.version == 4 {
                 if let Some(v4) = bound.to_v4() {
                     if v4.is_unspecified() {
-                        default_src
+                        if is_v4_broadcast {
+                            IpAddrBytes::LOOPBACK_V4
+                        } else {
+                            default_src
+                        }
                     } else {
                         IpAddrBytes::from_v4(v4)
                     }
@@ -447,21 +519,34 @@ impl UdpTable {
                 bound
             }
         } else {
-            let port = self.alloc_ephemeral_port(&default_src)?;
-            row.local_ip_ver = default_src.version;
-            row.local_ip = default_src.bytes;
+            let eff_src = if is_v4_multicast && mcast_if_v4 != [0; 4] {
+                IpAddrBytes::from_v4(Ipv4Addr::from(mcast_if_v4))
+            } else if (is_v4_multicast && mcast_ifindex == 1) || is_v4_broadcast {
+                IpAddrBytes::LOOPBACK_V4
+            } else {
+                default_src
+            };
+            let port = self.alloc_ephemeral_port(&eff_src)?;
+            row.local_ip_ver = eff_src.version;
+            row.local_ip = eff_src.bytes;
             row.local_port = port;
             row.flags |= UDP_FLAG_BOUND;
             row.encode(self.rows.row_bytes_mut(idx));
-            default_src
+            eff_src
         };
+
+        if is_v4_multicast && src_ip.is_loopback() && !self.sockopts[idx].ip_multicast_loop {
+            return Ok(payload.len());
+        }
 
         let total_len = udp_packet_len(wire_dst.version, payload.len());
         let mut nic_flags = 0u16;
         if self.checksum == ChecksumMode::Offloaded {
             nic_flags |= NIC_FLAG_TX_CSUM;
         }
-        if !(src_ip.is_loopback() && wire_dst.is_loopback()) {
+        let is_local = (src_ip.is_loopback() && wire_dst.is_loopback())
+            || ((is_v4_multicast || is_v4_broadcast) && src_ip.is_loopback());
+        if !is_local {
             nic_flags |= NIC_FLAG_EGRESS;
         }
         let frame_meta = NicFrameMeta::new(nic_flags, 0, total_len as u32);
@@ -495,6 +580,19 @@ impl UdpTable {
         dst: &mut [u8],
         flags: MsgFlags,
     ) -> Result<(usize, SocketAddr, MsgFlags), Errno> {
+        let (n, src, _dst_addr, out_flags, _cmsg_opts) = self.recvfrom_with_meta(id, dst, flags)?;
+        Ok((n, src, out_flags))
+    }
+
+    /// Receive a UDP datagram along with its original destination address and
+    /// ancillary-cmsg option flags `(ipv6_recvpktinfo, ipv6_recvorigdstaddr, ip_recvorigdstaddr)`.
+    #[allow(clippy::type_complexity)]
+    pub fn recvfrom_with_meta(
+        &mut self,
+        id: UdpSocketId,
+        dst: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, SocketAddr, SocketAddr, MsgFlags, (bool, bool, bool)), Errno> {
         if !self.is_live(id) {
             return Err(Errno::EBADF);
         }
@@ -542,15 +640,98 @@ impl UdpTable {
             dgram.src
         };
 
-        Ok((ret_len, peer, out_flags))
+        let orig_dst = if row.domain == AF_INET6 as u8 && dgram.dst.ip.version == 4 {
+            SocketAddr::new(
+                IpAddrBytes::to_ipv6_mapped(dgram.dst.ip.to_v4().unwrap()),
+                dgram.dst.port,
+            )
+        } else {
+            dgram.dst
+        };
+
+        let o = self.sockopts[idx];
+        let cmsg_opts = (
+            o.ipv6_recvpktinfo,
+            o.ipv6_recvorigdstaddr,
+            o.ip_recvorigdstaddr,
+        );
+
+        Ok((ret_len, peer, orig_dst, out_flags, cmsg_opts))
     }
 
-    /// Deliver an incoming UDP datagram to the best-matching socket (connected > exact > wildcard).
+    /// Check whether UDP socket `id` has an explicit IPv4 multicast send interface
+    /// (either `IP_MULTICAST_IF` or bound to a specific non-unspecified IPv4 address).
+    pub fn has_multicast_send_if(&self, id: UdpSocketId) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let idx = id.index as usize;
+        let opts = self.sockopts[idx];
+        if opts.ip_multicast_if != [0; 4] || opts.ip_multicast_ifindex > 0 {
+            return true;
+        }
+        let row = UdpRow::decode(self.rows.row_bytes(idx));
+        (row.flags & UDP_FLAG_BOUND) != 0 && !row.local_addr().is_unspecified()
+    }
+
+    /// Deliver an incoming UDP datagram to the best-matching socket (connected > exact > wildcard),
+    /// or fan out to all matching receivers for IPv4 multicast / broadcast.
     pub fn on_udp_datagram(
         &mut self,
         dgram: &ParsedUdpDatagram<'_>,
         actions: &mut DeferredActions,
     ) -> UdpDeliverOutcome {
+        let is_v4_multicast =
+            dgram.dst_ip.version == 4 && (dgram.dst_ip.v4_octets()[0] & 0xf0) == 0xe0;
+        let is_v4_broadcast =
+            dgram.dst_ip.version == 4 && dgram.dst_ip.v4_octets() == [255, 255, 255, 255];
+
+        if is_v4_multicast || is_v4_broadcast {
+            let group_v4 = dgram.dst_ip.v4_octets();
+            let mut delivered_any: Option<UdpSocketId> = None;
+            for idx in 0..(self.next_slot as usize) {
+                let slot_gen = self.read_gen(idx);
+                if (slot_gen & 1) == 0 {
+                    continue;
+                }
+                let mut row = UdpRow::decode(self.rows.row_bytes(idx));
+                if (row.flags & UDP_FLAG_BOUND) == 0 || row.local_port != dgram.dst_port {
+                    continue;
+                }
+                if is_v4_multicast && !self.mcast_groups[idx].contains(&group_v4) {
+                    continue;
+                }
+                if self.addr_matches_dst(&row, &dgram.dst_ip) == 0 {
+                    continue;
+                }
+                if (row.flags & UDP_FLAG_CONNECTED) != 0
+                    && (row.remote_port != dgram.src_port || row.remote_addr() != dgram.src_ip)
+                {
+                    continue;
+                }
+                if self.rx_queues[idx].len() >= MAX_UDP_RX_QUEUE_PACKETS
+                    || row.rx_bytes.saturating_add(dgram.payload.len() as u32)
+                        > row.rcvbuf.max(65_535)
+                {
+                    continue;
+                }
+                let id = UdpSocketId::new(idx as u32, slot_gen);
+                self.rx_queues[idx].push_back(UdpRxDatagram {
+                    src: SocketAddr::new(dgram.src_ip, dgram.src_port),
+                    dst: SocketAddr::new(dgram.dst_ip, dgram.dst_port),
+                    payload: dgram.payload.to_vec(),
+                });
+                row.rx_bytes = row.rx_bytes.saturating_add(dgram.payload.len() as u32);
+                row.encode(self.rows.row_bytes_mut(idx));
+                actions.push_wake(id.wait_token(), Readiness::IN);
+                delivered_any = Some(id);
+            }
+            return match delivered_any {
+                Some(id) => UdpDeliverOutcome::Delivered(id),
+                None => UdpDeliverOutcome::QueueFull,
+            };
+        }
+
         let mut connected_matches = Vec::new();
         let mut exact_matches = Vec::new();
         let mut wildcard_matches = Vec::new();
@@ -627,6 +808,7 @@ impl UdpTable {
 
         self.rx_queues[idx].push_back(UdpRxDatagram {
             src: SocketAddr::new(dgram.src_ip, dgram.src_port),
+            dst: SocketAddr::new(dgram.dst_ip, dgram.dst_port),
             payload: dgram.payload.to_vec(),
         });
         row.rx_bytes = row.rx_bytes.saturating_add(dgram.payload.len() as u32);
@@ -764,6 +946,7 @@ impl UdpTable {
         let mut adapter = UdpSockoptAdapter {
             domain: row.domain as i32,
             opts: &mut self.sockopts[idx],
+            mcast_groups: &mut self.mcast_groups[idx],
         };
         sockopt::setsockopt(&mut adapter, level, optname, val)?;
         let o = self.sockopts[idx];
@@ -811,6 +994,7 @@ impl UdpTable {
         let mut adapter = UdpSockoptAdapter {
             domain: row.domain as i32,
             opts: &mut self.sockopts[idx],
+            mcast_groups: &mut self.mcast_groups[idx],
         };
         sockopt::getsockopt(&mut adapter, level, optname, out)
     }
@@ -821,6 +1005,7 @@ impl UdpTable {
         }
         let idx = id.index as usize;
         self.rx_queues[idx].clear();
+        self.mcast_groups[idx].clear();
         UdpRow::default().encode(self.rows.row_bytes_mut(idx));
         self.write_gen(idx, id.generation.wrapping_add(1));
         self.free_list.push(id.index);
@@ -903,12 +1088,14 @@ impl UdpTable {
 
         let bind_seq: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
         let next_bind_seq = (n as u64) + 1;
+        let mcast_groups = vec![Vec::new(); n];
 
         Ok(Self {
             headers,
             rows,
             rx_queues,
             sockopts,
+            mcast_groups,
             bind_seq,
             next_bind_seq,
             free_list,
@@ -984,7 +1171,15 @@ impl UdpTable {
             Ok((*target_ip, src))
         } else {
             if target_ip.version == 4 {
-                return Err(net_errno::EAFNOSUPPORT);
+                if (row.flags & UDP_FLAG_V6ONLY) != 0 {
+                    return Err(net_errno::ENETUNREACH);
+                }
+                let src = if target_ip.is_loopback() {
+                    IpAddrBytes::LOOPBACK_V4
+                } else {
+                    IpAddrBytes::from_v4(default_local_v4)
+                };
+                return Ok((*target_ip, src));
             }
             if let Some(mapped) = target_ip.to_v4_mapped() {
                 if (row.flags & UDP_FLAG_V6ONLY) != 0 {
@@ -1072,6 +1267,7 @@ impl UdpTable {
 struct UdpSockoptAdapter<'a> {
     domain: i32,
     opts: &'a mut SocketOptions,
+    mcast_groups: &'a mut Vec<[u8; 4]>,
 }
 
 impl SockoptTarget for UdpSockoptAdapter<'_> {
@@ -1101,6 +1297,42 @@ impl SockoptTarget for UdpSockoptAdapter<'_> {
     }
     fn supports_ipv6_opts(&self) -> bool {
         self.domain == AF_INET6 as i32
+    }
+    fn add_ip_membership(
+        &mut self,
+        group: [u8; 4],
+        _iface: [u8; 4],
+        ifindex: i32,
+    ) -> Result<(), Errno> {
+        if (group[0] & 0xf0) != 0xe0 {
+            return Err(Errno::EINVAL);
+        }
+        if ifindex < 0 || (ifindex > 0 && ifindex != 1 && ifindex != 2) {
+            return Err(Errno::ENODEV);
+        }
+        if self.mcast_groups.contains(&group) {
+            return Err(net_errno::EADDRINUSE);
+        }
+        self.mcast_groups.push(group);
+        Ok(())
+    }
+    fn drop_ip_membership(
+        &mut self,
+        group: [u8; 4],
+        _iface: [u8; 4],
+        ifindex: i32,
+    ) -> Result<(), Errno> {
+        if (group[0] & 0xf0) != 0xe0 {
+            return Err(Errno::EINVAL);
+        }
+        if ifindex < 0 || (ifindex > 0 && ifindex != 1 && ifindex != 2) {
+            return Err(Errno::ENODEV);
+        }
+        let Some(pos) = self.mcast_groups.iter().position(|g| *g == group) else {
+            return Err(net_errno::EADDRNOTAVAIL);
+        };
+        self.mcast_groups.swap_remove(pos);
+        Ok(())
     }
 }
 

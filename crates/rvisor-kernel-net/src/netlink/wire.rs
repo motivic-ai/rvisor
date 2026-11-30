@@ -30,6 +30,7 @@ pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
+pub const RTM_SETLINK: u16 = 19;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
 pub const RTM_GETADDR: u16 = 22;
@@ -397,12 +398,18 @@ pub fn parse_netlink_messages(buf: &[u8]) -> Result<Vec<ParsedNetlinkMsg<'_>>, E
 
     while offset < buf.len() {
         if buf.len() - offset < NlMsgHeader::LEN {
-            return Err(Errno::EINVAL);
+            if out.is_empty() {
+                return Err(Errno::EINVAL);
+            }
+            break;
         }
         let header = NlMsgHeader::from_bytes(&buf[offset..])?;
         let msg_len = header.nlmsg_len as usize;
         if msg_len < NlMsgHeader::LEN || offset + msg_len > buf.len() {
-            return Err(Errno::EINVAL);
+            if out.is_empty() {
+                return Err(Errno::EINVAL);
+            }
+            break;
         }
         let payload = &buf[offset + NlMsgHeader::LEN..offset + msg_len];
         out.push(ParsedNetlinkMsg { header, payload });
