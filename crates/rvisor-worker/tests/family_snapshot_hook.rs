@@ -528,6 +528,7 @@ fn make_in_process_worker_config(
         peer_key_file: None,
         spec_validator: None,
         snapshot_committed_hook: None,
+        net: None,
     }
 }
 

@@ -1243,6 +1243,46 @@ Future create+resolve+await (WAL fdatasync):        443 ops/s
 Counter add (durable=true fdatasync, 16-thread group-commit):       5237 ops/s (6.80x over 1-thread)
 ```
 
+## Raft Heavy-Write RSS & `MAX_SNAPSHOT_BYTES` Compaction Pre-Check (Phase 2 P2.6 / Issue #710)
+
+- **Command:** `cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1`
+- **Commits:** back-to-back on the same checkout: `743af6d1` (`origin/main`, before) vs branch `data-raft-rss-compaction` (after: `estimated_snapshot_bytes()` pre-check against `MAX_SNAPSHOT_BYTES - 64 KiB`, clean 2 s / 5 s oversized backoff, adaptive compaction threshold, pre-sized single-buffer `encode_snapshot()` without `body_w`, and `StoredValue::SharedSlice` in `WAL_CMD_RING_APPEND_INLINE`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VHDX disk, not bare-metal NVMe).
+- **Method:** Each trial spawns 3 fresh `rvisor-infra-data --node-id {1,2,3} --durability fdatasync` child processes on ephemeral loopback ports (default `raft_compact_bytes = 64 MiB`), creates one Ring with `max_bytes = 1 GiB` and `capacity = 2_000_000`, and runs 16 client threads issuing durable `RingAppend` batches of `B=64` items x `1024 B` (`64 KiB`/batch) for 5 s after a 200 ms warm-up. At the end of each trial, `VmHWM` and `VmRSS` are read from `/proc/<pid>/status` for all 3 child processes before teardown. 3 trials per variant.
+
+### Result (min-max across 3 trials)
+
+| Variant | Throughput (`MiB/s`) | Throughput (`msgs/s`) | `p50` (ms) | `p99` (ms) | Redirects | Transient `VmHWM - VmRSS` overshoot (MiB) | Max `VmHWM` (MiB) |
+|---|---|---|---|---|---|---|---|
+| Before (`743af6d1`) | 10.4–16.1 | 10,611–16,524 | 53.5–57.9 | 194.4–1,673.9 | 0 | 0.0–159.2 (`+146.5` to `+156.2` on leader when >64 MiB written) | 187.0–433.6 |
+| After (`data-raft-rss-compaction`) | 23.1–23.9 | 23,692–24,460 | 39.3–42.6 | 58.2–96.0 | 0 | **0.0** on all 9 nodes across all 3 trials | 387.0–400.7 (writing +46% more data) |
+
+### Decision & Caveats
+
+- **Decided (outside the spread):** Throughput rose **+48% to +122%** (`23.1–23.9` vs `10.4–16.1 MiB/s`), `p50` dropped **20–32%**, `p99` dropped **2x–17x** (`58.2–96.0 ms` vs `194.4–1,673.9 ms`), and transient `VmHWM - VmRSS` compaction overshoot dropped from **+146.5–159.2 MiB** down to **0.0 MiB** across every node and trial. Normalized per MiB of live ring data written in 5 s, peak `VmHWM` dropped from `5.05–5.39x` down to `3.35x` (on trials that crossed the 64 MiB compaction trigger).
+- **Not verified here:** 4-VM AWS `c6i.large` NVMe multi-host runs (where higher NVMe throughput pushes >150–400 MiB within 5–10 s and previously triggered 816 redirects and 2,569 MiB `VmHWM` on `origin/main`). Unifying `DataService` and `DataRaftStateMachine` into a single replica was evaluated and deferred because all 20+ mutating handlers in `service.rs` hold `durable_gate` across `commit_wal_bytes()` and apply locally afterward using `SystemClock` (whereas `DataRaftStateMachine` applies deterministically inside `RaftNode::propose()` with `ManualClock::new(0)`); chunked `InstallSnapshot` for >31.75 MiB states is tracked separately in Issue #891.
+
+### Raw Output (Before — `743af6d1`)
+
+```text
+=== 3-node Raft RingAppend 1024 B B=64 16c (1 GiB ring budget, durability=fdatasync, 5s x 3 trials) ===
+trial=1 batches/s=258.2 msgs/s=16524 mib/s=16.1 p50_us=53484 p99_us=194386 redirects=0 errors=0 max_vmhwm_mib=433.6 max_vmrss_mib=277.4 nodes(hwm/rss)=[n1:341.1/181.9, n2:433.6/277.4, n3:340.0/182.2]
+trial=2 batches/s=243.4 msgs/s=15577 mib/s=15.2 p50_us=54391 p99_us=230030 redirects=0 errors=0 max_vmhwm_mib=409.2 max_vmrss_mib=262.7 nodes(hwm/rss)=[n1:409.2/262.7, n2:321.0/172.0, n3:322.5/173.0]
+trial=3 batches/s=165.8 msgs/s=10611 mib/s=10.4 p50_us=57915 p99_us=1673900 redirects=0 errors=0 max_vmhwm_mib=187.0 max_vmrss_mib=187.0 nodes(hwm/rss)=[n1:187.0/187.0, n2:121.6/121.6, n3:121.7/121.7]
+SUMMARY: mib/s=10.4-16.1 p99_us=194386-1673900 redirects=0 errors=0 max_vmhwm_mib=187.0-433.6
+```
+
+### Raw Output (After — `data-raft-rss-compaction`)
+
+```text
+=== 3-node Raft RingAppend 1024 B B=64 16c (1 GiB ring budget, durability=fdatasync, 5s x 3 trials) ===
+trial=1 batches/s=375.8 msgs/s=24051 mib/s=23.5 p50_us=42596 p99_us=58227 redirects=0 errors=0 max_vmhwm_mib=393.6 max_vmrss_mib=393.6 nodes(hwm/rss)=[n1:257.9/257.9, n2:393.6/393.6, n3:258.0/258.0]
+trial=2 batches/s=370.2 msgs/s=23692 mib/s=23.1 p50_us=42031 p99_us=81422 redirects=0 errors=0 max_vmhwm_mib=387.0 max_vmrss_mib=387.0 nodes(hwm/rss)=[n1:387.0/387.0, n2:253.7/253.7, n3:253.6/253.6]
+trial=3 batches/s=382.2 msgs/s=24460 mib/s=23.9 p50_us=39271 p99_us=95989 redirects=0 errors=0 max_vmhwm_mib=400.7 max_vmrss_mib=400.7 nodes(hwm/rss)=[n1:262.7/262.7, n2:262.8/262.8, n3:400.7/400.7]
+SUMMARY: mib/s=23.1-23.9 p99_us=58227-95989 redirects=0 errors=0 max_vmhwm_mib=387.0-400.7
+```
+
 ## Raft Leader Stop: SIGTERM vs SIGKILL (write-unavailable gap)
 
 - **Command:** `cargo test --release -p rvisor-infra-data --test shutdown -- --ignored --nocapture --test-threads=1 bench_leader`, run three times back to back.
@@ -1642,6 +1682,76 @@ test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-3
 | nothing | 3 | - | - | 10.6-23.2 | 0.0-0.0 | 0.0-0.0 |
 ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 21.61s
+```
+
+### With Raft §3.10 planned leadership transfer on SIGTERM (`data-raft-transfer`)
+
+- **Command:** `RVISOR_DATA_SHUTDOWN_TRIALS=5 timeout 300 cargo test --release -p rvisor-infra-data --test shutdown bench_leader_sigterm_vs_sigkill_gap -- --ignored --nocapture --test-threads=1`
+- **Branch / base:** `data-raft-transfer` (on top of merge commit `2e7d7f4a` combining `data-graceful-term` PR #412 and `control-raft-transfer` PR #657), adding `RaftDataLog::transfer_leadership` and `DataServer::with_raft_shutdown` so a stopping leader transfers leadership via `TimeoutNow` before calling `raft_log.shutdown()`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2` (`fdatasync` on WSL2 VHDX). 1-minute load average `5.99` on 32 threads at start of run.
+
+#### Result (5 trials per kind, same run, min-max)
+
+| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere | redirects |
+|---|---|---|---|---|---|---|---|
+| SIGTERM (with transfer) | 5 | 10.0-19.8 | 21.9-27.1 | 16.1-45.5 | 0 | 0 | 8-14 |
+| SIGKILL (no transfer) | 5 | 137.0-182.4 | 135.5-182.5 | 137.0-182.4 | 4 | 0 | 96-132 |
+| nothing (control) | 5 | - | - | 7.6-204.2 | 0 | 0 | 0 |
+
+#### Decided
+
+- Planned leadership transfer before `raft_log.shutdown()` eliminates the election-timeout floor from planned leader stops: across 5/5 trials in the same run, `SIGTERM` write-unavailable `gap_ms` is `10.0-19.8 ms` vs `137.0-182.4 ms` for `SIGKILL` (zero range overlap, ~9-14x shorter) and `failover_ms` is `21.9-27.1 ms` vs `135.5-182.5 ms` (~6-7x faster).
+- Redirect churn during failover drops from `96-132` (`SIGKILL`) to `8-14` (`SIGTERM`), while preserving `0` unknown outcomes on the stopped leader (vs `4` in 5/5 trials for `SIGKILL`) and `0` lost / `0` duplicated writes across all 15 trials.
+
+#### Raw output (`data-raft-transfer`, 5 trials)
+
+```text
+running 1 test
+test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-3 led=true exit_ms=2.4 exit_code=None failover_ms=182.5 gap_ms=182.4 max_silence_ms=182.4 acked=818 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=132 lost=0 duplicated=0
+[trial=1] signal=KILL unknown at 2.3 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.3 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.2 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.2 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=13.2 acked=1084 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=1] signal=TERM leader=node-1 led=true exit_ms=167.8 exit_code=Some(0) failover_ms=24.6 gap_ms=18.0 max_silence_ms=26.3 acked=1264 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=12 lost=0 duplicated=0
+[trial=2] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=7.6 acked=1098 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=2] signal=TERM leader=node-3 led=true exit_ms=164.3 exit_code=Some(0) failover_ms=21.9 gap_ms=16.1 max_silence_ms=16.1 acked=1474 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=10 lost=0 duplicated=0
+[trial=2] signal=KILL leader=node-2 led=true exit_ms=2.3 exit_code=None failover_ms=164.3 gap_ms=164.2 max_silence_ms=164.2 acked=1264 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=120 lost=0 duplicated=0
+[trial=2] signal=KILL unknown at 2.2 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 2.2 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 2.1 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 2.1 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=TERM leader=node-2 led=true exit_ms=163.0 exit_code=Some(0) failover_ms=27.1 gap_ms=19.8 max_silence_ms=45.5 acked=1206 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=14 lost=0 duplicated=0
+[trial=3] signal=KILL leader=node-3 led=true exit_ms=2.3 exit_code=None failover_ms=164.2 gap_ms=165.0 max_silence_ms=165.0 acked=1196 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=120 lost=0 duplicated=0
+[trial=3] signal=KILL unknown at 2.2 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 2.2 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 2.1 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 2.1 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=8.3 acked=1006 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=4] signal=KILL leader=node-3 led=true exit_ms=2.0 exit_code=None failover_ms=135.5 gap_ms=137.0 max_silence_ms=137.0 acked=1270 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=96 lost=0 duplicated=0
+[trial=4] signal=KILL unknown at 1.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=4] signal=KILL unknown at 1.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=4] signal=KILL unknown at 1.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=4] signal=KILL unknown at 1.8 ms from the signal on node-3: io error: server closed connection before reply
+[trial=4] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=9.1 acked=1044 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=4] signal=TERM leader=node-2 led=true exit_ms=163.4 exit_code=Some(0) failover_ms=25.7 gap_ms=14.4 max_silence_ms=20.4 acked=680 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=10 lost=0 duplicated=0
+[trial=5] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=204.2 acked=712 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=5] signal=TERM leader=node-2 led=true exit_ms=162.6 exit_code=Some(0) failover_ms=23.5 gap_ms=10.0 max_silence_ms=42.1 acked=572 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=8 lost=0 duplicated=0
+[trial=5] signal=KILL leader=node-3 led=true exit_ms=1.5 exit_code=None failover_ms=141.3 gap_ms=143.0 max_silence_ms=143.0 acked=640 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=106 lost=0 duplicated=0
+[trial=5] signal=KILL unknown at 1.3 ms from the signal on node-3: io error: server closed connection before reply
+[trial=5] signal=KILL unknown at 1.3 ms from the signal on node-3: io error: server closed connection before reply
+[trial=5] signal=KILL unknown at 1.2 ms from the signal on node-3: io error: server closed connection before reply
+[trial=5] signal=KILL unknown at 1.3 ms from the signal on node-3: io error: server closed connection before reply
+--- leader stop, 4 durable writers, 5 trials each, min-max over trials whose signal reached the leader ---
+| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere |
+|---|---|---|---|---|---|---|
+| SIGTERM | 5 | 10.0-19.8 | 21.9-27.1 | 16.1-45.5 | 0.0-0.0 | 0.0-0.0 |
+| SIGKILL | 5 | 137.0-182.4 | 135.5-182.5 | 137.0-182.4 | 4.0-4.0 | 0.0-0.0 |
+| nothing | 5 | - | - | 7.6-204.2 | 0.0-0.0 | 0.0-0.0 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 35.10s
 ```
 
 ## WAL Group Commit: Thread Committer vs Leader/Follower (tmpfs: leader/follower; WSL2 disk: nothing decided)

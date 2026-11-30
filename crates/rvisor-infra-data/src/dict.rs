@@ -788,6 +788,19 @@ impl DictObject {
         Ok(merged)
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut total = 24usize;
+        for (key, entry) in &g.entries {
+            total = total.saturating_add(29).saturating_add(key.len());
+            if let Some(val) = &entry.value {
+                total = total.saturating_add(5).saturating_add(val.byte_len());
+            }
+        }
+        total
+    }
+
     /// Encode canonical self-contained binary state for Raft snapshotting.
     pub fn encode_snapshot(
         &self,
