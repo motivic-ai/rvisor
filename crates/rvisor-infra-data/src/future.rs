@@ -443,6 +443,21 @@ impl FutureObject {
         false
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = 45usize; // read_token(16) + write_token(16) + next_delivery_id(8) + resolved(1) + subs_len(4)
+        if let Some(res) = &g.resolution {
+            total = total
+                .saturating_add(18)
+                .saturating_add(res.payload.byte_len());
+        }
+        for sub_id in g.subscribers.keys() {
+            total = total.saturating_add(13).saturating_add(sub_id.len());
+        }
+        total
+    }
+
     /// Encode canonical self-contained binary state for Raft snapshotting.
     pub fn encode_snapshot(
         &self,

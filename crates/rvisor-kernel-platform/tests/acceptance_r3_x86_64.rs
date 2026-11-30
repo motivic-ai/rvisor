@@ -1483,3 +1483,123 @@ fn x86_64_ptrace_concurrent_destroy_race_zero_deadlock_zero_zombie() {
         assert_pid_reaped(pid);
     }
 }
+
+/// Regression test for the Linux `exit_ptrace()` missed-wakeup deadlock during
+/// multi-threaded `exit_group` teardown:
+///
+/// 1. Multiple worker OS threads each seize a stub vCPU thread in the same
+///    `Space`, then race `destroy_vcpu` + immediate OS-thread exit against a
+///    sibling worker thread calling `destroy_address_space` while still owning
+///    its own live vCPU in that `Space`.
+/// 2. An abandoned tracer OS thread exits without calling `destroy_vcpu` while
+///    another thread concurrently calls `destroy_address_space`.
+///
+/// Both cases must complete promptly with zero deadlocks and zero zombie stubs.
+#[test]
+fn x86_64_ptrace_destroy_space_vs_exiting_tracer_threads_does_not_deadlock() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        Arc::new(PtracePlatform::with_registry(registry).expect("PtracePlatform::with_registry"));
+
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    // `syscall; jmp $-2`
+    write_host_bytes(code_reg.base, 0x00, &[0x0f, 0x05, 0xeb, 0xfc]);
+    let code_addr = 0x0000_0000_0040_0000u64;
+
+    // Case 1: 3 worker tracer threads call `destroy_vcpu` and immediately exit
+    // their OS threads while a 4th worker thread (which also holds a live vCPU
+    // in `space`) concurrently calls `destroy_address_space`.
+    const ROUNDS: usize = 32;
+    const WORKERS: usize = 4;
+    for _ in 0..ROUNDS {
+        let space = plat.new_address_space().expect("space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+        map_page(
+            plat.as_ref(),
+            space,
+            code_reg.id,
+            code_addr,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for idx in 0..WORKERS {
+            let p = Arc::clone(&plat);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let vcpu = p.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+                let mut regs = X86_64::init_user_regs(code_addr, 0x0000_0000_0060_0000);
+                regs.rax = syscall::SYS_GETPID;
+                assert_eq!(p.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+
+                b.wait();
+                if idx == 0 {
+                    p.destroy_address_space(space)
+                        .expect("destroy_address_space");
+                    p.destroy_vcpu(vcpu).expect("destroy_vcpu on destroyer");
+                } else {
+                    p.destroy_vcpu(vcpu)
+                        .expect("destroy_vcpu on exiting worker");
+                }
+                // OS thread exits immediately here.
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker joined cleanly");
+        }
+        assert_pid_reaped(pid);
+    }
+
+    // Case 2: Tracer thread exits WITHOUT calling `destroy_vcpu` (triggering
+    // Linux `exit_ptrace()` unlink/auto-reap) concurrently with another worker
+    // calling `destroy_address_space` while holding its own live vCPU.
+    for _ in 0..16 {
+        let space = plat.new_address_space().expect("space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+        map_page(
+            plat.as_ref(),
+            space,
+            code_reg.id,
+            code_addr,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let p_abandoned = Arc::clone(&plat);
+        let b_abandoned = Arc::clone(&barrier);
+        let abandoned = thread::spawn(move || {
+            let vcpu = p_abandoned.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+            let mut regs = X86_64::init_user_regs(code_addr, 0x0000_0000_0060_0000);
+            regs.rax = syscall::SYS_GETPID;
+            assert_eq!(p_abandoned.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+            b_abandoned.wait();
+            // Intentionally exit OS thread without calling `destroy_vcpu`.
+        });
+
+        let p_destroyer = Arc::clone(&plat);
+        let b_destroyer = Arc::clone(&barrier);
+        let destroyer = thread::spawn(move || {
+            let vcpu = p_destroyer.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+            let mut regs = X86_64::init_user_regs(code_addr, 0x0000_0000_0060_0000);
+            regs.rax = syscall::SYS_GETPID;
+            assert_eq!(p_destroyer.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+            b_destroyer.wait();
+            p_destroyer
+                .destroy_address_space(space)
+                .expect("destroy_address_space vs abandoned tracer");
+            p_destroyer
+                .destroy_vcpu(vcpu)
+                .expect("destroy_vcpu after abandoned tracer");
+        });
+
+        abandoned.join().expect("abandoned tracer joined");
+        destroyer.join().expect("destroyer joined");
+        assert_pid_reaped(pid);
+    }
+
+    host.release_region(code_reg.id).expect("release code");
+}
