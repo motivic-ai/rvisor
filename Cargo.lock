@@ -1162,6 +1162,7 @@ dependencies = [
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-protocol",
+ "sha2 0.11.2",
  "wasmtime",
 ]
 
