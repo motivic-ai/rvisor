@@ -9,12 +9,12 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,8 @@ use rvisor_protocol::{
     SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
     SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot, WorkerMessage,
 };
-use rvisor_worker::{NetConfig, WorkerConfig};
-use rvisor_worker_switch::{SharedMemNicPort, format_sandbox_internal_name};
+use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
+use rvisor_worker_switch::{AddressConfig, IpCidr, SharedMemNicPort, format_sandbox_internal_name};
 
 const PORT: &str = "9090";
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -54,13 +54,25 @@ const GUEST_SRC: &str = r#"#![no_main]
 
 use std::ffi::{CStr, c_int, c_void};
 
+const AF_INET: c_int = 2;
 const AF_INET6: c_int = 10;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
+const SOCK_NONBLOCK: c_int = 0o4000;
+const ECONNREFUSED: c_int = 111;
+const POLLOUT: i16 = 4;
 const POLLIN: i16 = 1;
 const ROUNDS: usize = 4;
 const MSG_LEN: usize = 64;
 const DNS: [u8; 16] = [0xfd, 0, 0x72, 0x76, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53];
+
+#[repr(C)]
+struct SockAddrIn {
+    family: u16,
+    port: u16,
+    addr: [u8; 4],
+    zero: [u8; 8],
+}
 
 #[repr(C)]
 struct SockAddrIn6 {
@@ -107,6 +119,10 @@ fn fail_with(code: c_int, errno: c_int) -> c_int {
 
 fn sleep_ms(ms: i64) {
     unsafe { nanosleep(&[ms / 1000, (ms % 1000) * 1_000_000], std::ptr::null_mut()) };
+}
+
+fn sa4(addr: [u8; 4], port: u16) -> SockAddrIn {
+    SockAddrIn { family: AF_INET as u16, port: port.to_be(), addr, zero: [0; 8] }
 }
 
 fn sa6(addr: [u8; 16], port: u16) -> SockAddrIn6 {
@@ -275,6 +291,110 @@ fn dial(name: &str, port: u16) -> c_int {
     0
 }
 
+/// A connect to `ip` must not complete: the switch drops traffic across tenants.
+fn unreachable(ip: &str, port: u16) -> c_int {
+    let Ok(ip) = ip.parse::<std::net::Ipv6Addr>() else {
+        return 2;
+    };
+    let fd = unsafe { socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0) };
+    let addr = sa6(ip.octets(), port);
+    if fd < 3 {
+        return fail(40);
+    }
+    if unsafe { connect(fd, (&raw const addr).cast(), 28) } == 0 {
+        return fail(41);
+    }
+    let mut p = PollFd { fd, events: POLLOUT, revents: 0 };
+    if unsafe { poll(&mut p, 1, 2000) } != 0 {
+        return fail(42);
+    }
+    0
+}
+
+fn dial4(ip: &str, port: u16) -> c_int {
+    let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
+        return 2;
+    };
+    let addr = sa4(ip.octets(), port);
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+    if fd < 3 {
+        return fail(50);
+    }
+    if unsafe { connect(fd, (&raw const addr).cast(), 16) } != 0 {
+        return fail(51);
+    }
+    for round in 0..ROUNDS {
+        let tx = pattern(round);
+        let mut rx = [0u8; MSG_LEN];
+        if !write_all(fd, &tx) {
+            return fail(52);
+        }
+        if !read_exact(fd, &mut rx) {
+            return fail(53);
+        }
+        if rx != tx {
+            return fail(54);
+        }
+    }
+    unsafe { close(fd) };
+    0
+}
+
+fn udp4(ip: &str, port: u16) -> c_int {
+    let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
+        return 2;
+    };
+    let addr = sa4(ip.octets(), port);
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    if fd < 3 {
+        return fail(60);
+    }
+    let tx = pattern(1);
+    for _ in 0..5 {
+        if unsafe { sendto(fd, tx.as_ptr().cast(), tx.len(), 0, (&raw const addr).cast(), 16) }
+            != tx.len() as isize
+        {
+            return fail(61);
+        }
+        let mut p = PollFd { fd, events: POLLIN, revents: 0 };
+        if unsafe { poll(&mut p, 1, 1000) } == 1 {
+            let mut rx = [0u8; MSG_LEN];
+            let n = unsafe { recv(fd, rx.as_mut_ptr().cast(), rx.len(), 0) };
+            unsafe { close(fd) };
+            if n != MSG_LEN as isize {
+                return fail(62);
+            }
+            if rx != tx {
+                return fail(63);
+            }
+            return 0;
+        }
+    }
+    unsafe { close(fd) };
+    fail_with(64, 0)
+}
+
+fn refused4(ip: &str, port: u16) -> c_int {
+    let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
+        return 2;
+    };
+    let addr = sa4(ip.octets(), port);
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+    if fd < 3 {
+        return fail(70);
+    }
+    let rc = unsafe { connect(fd, (&raw const addr).cast(), 16) };
+    let errno = unsafe { *__errno_location() };
+    unsafe { close(fd) };
+    if rc == 0 {
+        return fail_with(71, 0);
+    }
+    if errno != ECONNREFUSED {
+        return fail_with(72, errno);
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
     let args: Vec<&str> = (0..argc as usize)
@@ -288,6 +408,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
             serve(port(p))
         }
         Some(["dial", name, p]) => dial(name, port(p)),
+        Some(["dial4", ip, p]) => dial4(ip, port(p)),
+        Some(["udp4", ip, p]) => udp4(ip, port(p)),
+        Some(["refused4", ip, p]) => refused4(ip, port(p)),
+        Some(["unreachable", ip, p]) => unreachable(ip, port(p)),
         Some(["exit"]) => 0,
         _ => 2,
     }
@@ -390,7 +514,7 @@ impl ControlPlane {
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
         cp.send(
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 2,
+                negotiated_protocol_version: 3,
                 worker_id: 41,
                 lease_term: cp.lease_term,
                 lease_duration_ms: 120_000,
@@ -404,7 +528,7 @@ impl ControlPlane {
     }
 
     fn send(&mut self, msg: &WorkerMessage, corr: u64) {
-        let frame = msg.encode_frame_with_version(2, corr).unwrap();
+        let frame = msg.encode_frame_with_version(3, corr).unwrap();
         self.conn.write_all(&frame).expect("write to worker");
     }
 
@@ -454,7 +578,7 @@ impl ControlPlane {
                     });
                     let _ = self
                         .conn
-                        .write_all(&resp.encode_frame_with_version(2, corr).unwrap());
+                        .write_all(&resp.encode_frame_with_version(3, corr).unwrap());
                 }
                 Ok((_, WorkerMessage::ExitReport(rep))) => {
                     let ack = WorkerMessage::ExitAck {
@@ -464,7 +588,7 @@ impl ControlPlane {
                     };
                     let _ = self
                         .conn
-                        .write_all(&ack.encode_frame_with_version(2, 0).unwrap());
+                        .write_all(&ack.encode_frame_with_version(3, 0).unwrap());
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,
@@ -521,6 +645,10 @@ impl ControlPlane {
     }
 
     fn spawn(&mut self, job_id: JobId, source: SpawnSource, mode: SpawnMode) {
+        self.spawn_for(0, job_id, source, mode);
+    }
+
+    fn spawn_for(&mut self, tenant_id: u64, job_id: JobId, source: SpawnSource, mode: SpawnMode) {
         let request_id = request_id(job_id);
         let item = SpawnItem {
             request_id,
@@ -534,7 +662,7 @@ impl ControlPlane {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
-            tenant_id: 0,
+            tenant_id,
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
@@ -717,6 +845,7 @@ fn net_config() -> NetConfig {
             ("203.0.113.7".parse().unwrap(), 1088, 64),
             ("203.0.113.7".parse().unwrap(), 1152, 64),
         ],
+        ..NetConfig::default()
     }
 }
 
@@ -777,6 +906,43 @@ fn run_pair(label: &str, pool: usize, shard: u16) {
 }
 
 #[test]
+fn sandboxes_of_two_tenants_neither_resolve_nor_reach_each_other() {
+    let _serial = serial();
+    let mut w = Worker::start("rvisor-worker-net-tenants", Some(net_config()));
+    let (server, stranger, prober, friend) = (
+        JobId::new(7, 1),
+        JobId::new(7, 2),
+        JobId::new(7, 3),
+        JobId::new(7, 4),
+    );
+    let name = format_sandbox_internal_name(server);
+    let ip = AddressConfig::default().sandbox_ipv6(server).to_string();
+    let serve = put_spec(&w.blob_dir(), &["serve", PORT]);
+    let dial = put_spec(&w.blob_dir(), &["dial", &name, PORT]);
+    let probe = put_spec(&w.blob_dir(), &["unreachable", &ip, PORT]);
+    let cold = |spec| SpawnSource::ColdBoot { spec };
+
+    let cp = w.cp();
+    cp.spawn_for(1, server, cold(serve), SpawnMode::Clone);
+    assert!(matches!(cp.ready(server), ReadyOutcome::Ready { .. }));
+    cp.spawn_for(2, stranger, cold(dial), SpawnMode::Clone);
+    let rec = cp.exit_of(stranger);
+    assert_eq!(
+        rec.exit_code, 22,
+        "another tenant's name must not resolve (22: no AAAA): {rec:?}"
+    );
+    cp.spawn_for(2, prober, cold(probe), SpawnMode::Clone);
+    assert_exit_ok(
+        &cp.exit_of(prober),
+        "another tenant's address must be unreachable",
+    );
+    cp.spawn_for(1, friend, cold(dial), SpawnMode::Clone);
+    let (c, s) = (cp.exit_of(friend), cp.exit_of(server));
+    assert_exit_ok(&c, "same-tenant client");
+    assert_exit_ok(&s, "server");
+}
+
+#[test]
 fn a_clone_from_a_manifest_gets_its_own_nic() {
     let _serial = serial();
     let mut w = Worker::start("rvisor-worker-net-clone", Some(net_config()));
@@ -823,6 +989,7 @@ fn a_full_egress_block_pool_fails_the_start_and_frees_nothing_it_did_not_take() 
         Some(NetConfig {
             tenant_id: 7,
             egress_blocks: vec![("203.0.113.9".parse().unwrap(), 1024, 64)],
+            ..NetConfig::default()
         }),
     );
     let (first, second, third) = (JobId::new(8, 1), JobId::new(8, 2), JobId::new(8, 3));
@@ -858,6 +1025,147 @@ fn a_full_egress_block_pool_fails_the_start_and_frees_nothing_it_did_not_take() 
         w.leftover_nic_sockets(),
         Vec::<PathBuf>::new(),
         "the failed start must not leave its .nic file"
+    );
+}
+
+/// Discover a non-loopback IPv4 address assigned to this host so a real sandbox's `eth0`
+/// routes packets to the worker switch instead of the sandbox's own `lo` (`127.0.0.0/8`).
+fn host_non_loopback_ipv4() -> Option<Ipv4Addr> {
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.0.2.1:9").ok()?;
+    match probe.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+#[test]
+fn host_egress_uplink_allows_tcp_and_udp_and_enforces_guardrails() {
+    let _serial = serial();
+    let Some(host_ip) = host_non_loopback_ipv4() else {
+        eprintln!("skipping host_egress_uplink E2E: host has no non-loopback IPv4 address");
+        return;
+    };
+    let host_ip_str = host_ip.to_string();
+    let host_cidr = IpCidr::v4(host_ip, 32);
+
+    // 1. Allowed path: `--net --egress-uplink host --egress-uplink-allow <host_ip>/32`
+    //    reaches both an external host TCP echo listener and an external host UDP echo listener.
+    let tcp_listener = TcpListener::bind((host_ip, 0)).expect("bind host TCP echo");
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let tcp_port_str = tcp_port.to_string();
+    let tcp_server = thread::spawn(move || {
+        tcp_listener.set_nonblocking(false).unwrap();
+        let (mut conn, _) = tcp_listener.accept().expect("accept TCP echo");
+        conn.set_read_timeout(Some(WAIT_TIMEOUT)).unwrap();
+        conn.set_write_timeout(Some(WAIT_TIMEOUT)).unwrap();
+        let mut buf = [0u8; 64];
+        for _ in 0..4 {
+            conn.read_exact(&mut buf).expect("read TCP echo");
+            conn.write_all(&buf).expect("write TCP echo");
+        }
+    });
+
+    let udp_sock = UdpSocket::bind((host_ip, 0)).expect("bind host UDP echo");
+    let udp_port = udp_sock.local_addr().unwrap().port();
+    let udp_port_str = udp_port.to_string();
+    udp_sock.set_read_timeout(Some(WAIT_TIMEOUT)).unwrap();
+    let udp_server = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let (n, peer) = udp_sock.recv_from(&mut buf).expect("recv UDP echo");
+        udp_sock.send_to(&buf[..n], peer).expect("send UDP echo");
+    });
+
+    {
+        let mut w = Worker::start(
+            "rvisor-worker-net-uplink-allow",
+            Some(NetConfig {
+                egress_uplink: EgressUplinkMode::Host,
+                egress_uplink_allow: vec![host_cidr],
+                ..NetConfig::default()
+            }),
+        );
+        let tcp_spec = put_spec(&w.blob_dir(), &["dial4", &host_ip_str, &tcp_port_str]);
+        let udp_spec = put_spec(&w.blob_dir(), &["udp4", &host_ip_str, &udp_port_str]);
+        let (tcp_job, udp_job) = (JobId::new(13, 1), JobId::new(13, 2));
+        let cp = w.cp();
+        cp.spawn(
+            tcp_job,
+            SpawnSource::ColdBoot { spec: tcp_spec },
+            SpawnMode::Clone,
+        );
+        assert!(matches!(cp.ready(tcp_job), ReadyOutcome::Ready { .. }));
+        assert_exit_ok(&cp.exit_of(tcp_job), "host uplink TCP echo client");
+
+        cp.spawn(
+            udp_job,
+            SpawnSource::ColdBoot { spec: udp_spec },
+            SpawnMode::Clone,
+        );
+        assert!(matches!(cp.ready(udp_job), ReadyOutcome::Ready { .. }));
+        assert_exit_ok(&cp.exit_of(udp_job), "host uplink UDP echo client");
+        assert_eq!(w.leftover_nic_sockets(), Vec::<PathBuf>::new());
+    }
+    tcp_server.join().expect("TCP echo thread");
+    udp_server.join().expect("UDP echo thread");
+
+    // 2. Default SSRF guardrail: without `--egress-uplink-allow <host_ip>/32`, the host address
+    //    is refused cleanly (`ECONNREFUSED`) and the listener never receives a connection.
+    let blocked_listener = TcpListener::bind((host_ip, 0)).expect("bind blocked TCP listener");
+    let blocked_port = blocked_listener.local_addr().unwrap().port().to_string();
+    blocked_listener.set_nonblocking(true).unwrap();
+    let accepted_any = std::sync::Arc::new(AtomicBool::new(false));
+
+    {
+        let mut w = Worker::start(
+            "rvisor-worker-net-uplink-default-deny",
+            Some(NetConfig {
+                egress_uplink: EgressUplinkMode::Host,
+                ..NetConfig::default()
+            }),
+        );
+        let spec = put_spec(&w.blob_dir(), &["refused4", &host_ip_str, &blocked_port]);
+        let job = JobId::new(14, 1);
+        let cp = w.cp();
+        cp.spawn(job, SpawnSource::ColdBoot { spec }, SpawnMode::Clone);
+        assert!(matches!(cp.ready(job), ReadyOutcome::Ready { .. }));
+        assert_exit_ok(
+            &cp.exit_of(job),
+            "host address must be refused by default SSRF guardrails",
+        );
+    }
+    if blocked_listener.accept().is_ok() {
+        accepted_any.store(true, Ordering::Relaxed);
+    }
+    assert!(
+        !accepted_any.load(Ordering::Relaxed),
+        "default SSRF guardrail must not open a host socket to {host_ip}"
+    );
+
+    // 3. Explicit `--egress-uplink-deny` always wins over `--egress-uplink-allow`.
+    {
+        let mut w = Worker::start(
+            "rvisor-worker-net-uplink-explicit-deny",
+            Some(NetConfig {
+                egress_uplink: EgressUplinkMode::Host,
+                egress_uplink_allow: vec![host_cidr],
+                egress_uplink_deny: vec![host_cidr],
+                ..NetConfig::default()
+            }),
+        );
+        let spec = put_spec(&w.blob_dir(), &["refused4", &host_ip_str, &blocked_port]);
+        let job = JobId::new(15, 1);
+        let cp = w.cp();
+        cp.spawn(job, SpawnSource::ColdBoot { spec }, SpawnMode::Clone);
+        assert!(matches!(cp.ready(job), ReadyOutcome::Ready { .. }));
+        assert_exit_ok(
+            &cp.exit_of(job),
+            "--egress-uplink-deny must override --egress-uplink-allow",
+        );
+    }
+    assert!(
+        blocked_listener.accept().is_err(),
+        "--egress-uplink-deny must not open a host socket to {host_ip}"
     );
 }
 

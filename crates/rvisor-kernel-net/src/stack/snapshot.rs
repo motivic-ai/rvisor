@@ -17,6 +17,7 @@ use crate::tcp::{
 };
 use crate::udp::{UdpRxDatagram, UdpTableSnapshot};
 use crate::wire::ip::IpAddrBytes;
+use crate::wire::nic::{CapturedFrame, NicFrameMeta};
 
 /// Binary magic header for serialized [`NetStackSnapshot`] payloads (`"RVNS"`).
 pub const NET_STACK_SNAPSHOT_MAGIC: [u8; 4] = *b"RVNS";
@@ -47,6 +48,9 @@ pub struct NetStackSnapshot {
     pub sandbox_epoch: SandboxEpoch,
     /// Exact batch-boundary virtual NIC RX consumer index (zero double-delivery on resume/upgrade).
     pub rx_consumer_idx: u64,
+    /// Monotonic clock value in microseconds on the source host when this snapshot was captured
+    /// (`None` for legacy snapshots that did not record a clock base).
+    pub clock_base_us: Option<u64>,
     pub iface: InterfaceTableSnapshot,
     pub nat: NatTableSnapshot,
     pub guardrail_policy: DomainPolicy,
@@ -54,6 +58,8 @@ pub struct NetStackSnapshot {
     pub tcp: TcpEngineSnapshot,
     pub udp: UdpTableSnapshot,
     pub icmp: IcmpTableSnapshot,
+    /// Queued, not-yet-drained loopback frames at snapshot time (empty for legacy snapshots).
+    pub lo_queue: Vec<CapturedFrame>,
 }
 
 impl NetStackSnapshot {
@@ -168,6 +174,25 @@ impl NetStackSnapshot {
         // 7. ICMP table snapshot.
         encode_icmp_table(&mut out, &self.icmp);
 
+        // 8. Monotonic clock base (for cross-host TCP timer rebasing).
+        match self.clock_base_us {
+            None => out.push(0),
+            Some(us) => {
+                out.push(1);
+                out.extend_from_slice(&us.to_le_bytes());
+            }
+        }
+
+        // 9. Queued loopback frames.
+        out.extend_from_slice(&(self.lo_queue.len() as u32).to_le_bytes());
+        for frame in &self.lo_queue {
+            out.extend_from_slice(&frame.meta.version.to_le_bytes());
+            out.extend_from_slice(&frame.meta.flags.to_le_bytes());
+            out.extend_from_slice(&frame.meta.gso_mss.to_le_bytes());
+            out.extend_from_slice(&frame.meta.payload_len.to_le_bytes());
+            encode_bytes(&mut out, &frame.bytes);
+        }
+
         out
     }
 
@@ -228,6 +253,31 @@ impl NetStackSnapshot {
         let udp = decode_udp_table(&mut r)?;
         let icmp = decode_icmp_table(&mut r)?;
 
+        let clock_base_us = if r.take_bool()? {
+            Some(r.take_u64()?)
+        } else {
+            None
+        };
+
+        let lo_len = r.take_u32()? as usize;
+        let mut lo_queue = Vec::with_capacity(lo_len.min(1024));
+        for _ in 0..lo_len {
+            let version = r.take_u16()?;
+            let flags = r.take_u16()?;
+            let gso_mss = r.take_u16()?;
+            let payload_len = r.take_u32()?;
+            let bytes = r.take_bytes()?.to_vec();
+            lo_queue.push(CapturedFrame {
+                meta: NicFrameMeta {
+                    version,
+                    flags,
+                    gso_mss,
+                    payload_len,
+                },
+                bytes,
+            });
+        }
+
         if !r.is_empty() {
             return Err(SnapshotError::InvalidData(
                 "trailing bytes in NetStackSnapshot",
@@ -241,6 +291,7 @@ impl NetStackSnapshot {
             v3_activated,
             sandbox_epoch,
             rx_consumer_idx,
+            clock_base_us,
             iface,
             nat,
             guardrail_policy,
@@ -248,6 +299,7 @@ impl NetStackSnapshot {
             tcp,
             udp,
             icmp,
+            lo_queue,
         })
     }
 }
@@ -530,6 +582,13 @@ fn encode_tcp_engine(out: &mut Vec<u8>, tcp: &TcpEngineSnapshot) {
     out.extend_from_slice(&tcp.ephemeral_cursor.to_le_bytes());
     out.extend_from_slice(&tcp.port_range.0.to_le_bytes());
     out.extend_from_slice(&tcp.port_range.1.to_le_bytes());
+    match tcp.clock_base_us {
+        None => out.push(0),
+        Some(us) => {
+            out.push(1);
+            out.extend_from_slice(&us.to_le_bytes());
+        }
+    }
 
     out.extend_from_slice(&(tcp.control_sockets.len() as u32).to_le_bytes());
     for c in &tcp.control_sockets {
@@ -582,6 +641,13 @@ fn encode_tcp_engine(out: &mut Vec<u8>, tcp: &TcpEngineSnapshot) {
         out.extend_from_slice(&s.isn_counter.to_le_bytes());
         out.extend_from_slice(&(s.dirty_pages_total as u32).to_le_bytes());
         out.extend_from_slice(&(s.dirty_bytes_copied as u32).to_le_bytes());
+        match s.clock_base_us {
+            None => out.push(0),
+            Some(us) => {
+                out.push(1);
+                out.extend_from_slice(&us.to_le_bytes());
+            }
+        }
         encode_dirty_pages(out, &s.headers);
         encode_dirty_pages(out, &s.tuples);
         encode_dirty_pages(out, &s.hot);
@@ -628,6 +694,11 @@ fn decode_tcp_engine(r: &mut Reader<'_>) -> Result<TcpEngineSnapshot, SnapshotEr
     let next_control_id = r.take_u32()?;
     let ephemeral_cursor = r.take_u16()?;
     let port_range = (r.take_u16()?, r.take_u16()?);
+    let clock_base_us = if r.take_bool()? {
+        Some(r.take_u64()?)
+    } else {
+        None
+    };
 
     let ctrl_len = r.take_u32()? as usize;
     let mut control_sockets = Vec::with_capacity(ctrl_len.min(1024));
@@ -702,6 +773,11 @@ fn decode_tcp_engine(r: &mut Reader<'_>) -> Result<TcpEngineSnapshot, SnapshotEr
         let isn_counter = r.take_u32()?;
         let dirty_pages_total = r.take_u32()? as usize;
         let dirty_bytes_copied = r.take_u32()? as usize;
+        let clock_base_us = if r.take_bool()? {
+            Some(r.take_u64()?)
+        } else {
+            None
+        };
         let headers = decode_dirty_pages(r)?;
         let tuples = decode_dirty_pages(r)?;
         let hot = decode_dirty_pages(r)?;
@@ -754,6 +830,7 @@ fn decode_tcp_engine(r: &mut Reader<'_>) -> Result<TcpEngineSnapshot, SnapshotEr
             isn_counter,
             dirty_pages_total,
             dirty_bytes_copied,
+            clock_base_us,
             headers,
             tuples,
             hot,
@@ -779,6 +856,7 @@ fn decode_tcp_engine(r: &mut Reader<'_>) -> Result<TcpEngineSnapshot, SnapshotEr
         next_control_id,
         ephemeral_cursor,
         port_range,
+        clock_base_us,
         control_sockets,
         shards,
     })

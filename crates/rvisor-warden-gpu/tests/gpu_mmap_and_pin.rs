@@ -66,6 +66,13 @@ struct Driver {
     early_closes: Mutex<u32>,
     /// `("close" | "export", broker descriptor)` in the order they happened.
     events: Mutex<Vec<(&'static str, u32)>>,
+    /// Active transient mappings: `TransientMapId -> (ExtentRun, Prot)`.
+    transient_live: Mutex<BTreeMap<u64, (ExtentRun, Prot)>>,
+    /// History of every transient mapping created.
+    transient_ever: Mutex<Vec<(ExtentRun, Prot)>>,
+    /// Sequence of `unmap_transient` calls.
+    transient_unmapped: Mutex<Vec<u64>>,
+    next_transient_id: Mutex<u64>,
 }
 
 impl Driver {
@@ -77,6 +84,10 @@ impl Driver {
             live_inodes,
             early_closes: Mutex::new(0),
             events: Mutex::new(Vec::new()),
+            transient_live: Mutex::new(BTreeMap::new()),
+            transient_ever: Mutex::new(Vec::new()),
+            transient_unmapped: Mutex::new(Vec::new()),
+            next_transient_id: Mutex::new(1),
         }
     }
 
@@ -161,11 +172,29 @@ impl BrokerTransport for Driver {
         Ok(file.try_clone().unwrap().into())
     }
 
-    fn map_transient(&self, _: ExtentRun, _: Prot) -> Result<TransientMapping, PassthroughError> {
-        unused()
+    fn map_transient(
+        &self,
+        extent: ExtentRun,
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        let mut next = self.next_transient_id.lock().unwrap();
+        let id = *next;
+        *next += 1;
+        self.transient_live
+            .lock()
+            .unwrap()
+            .insert(id, (extent, prot));
+        self.transient_ever.lock().unwrap().push((extent, prot));
+        Ok(TransientMapping {
+            id: TransientMapId(id),
+            broker_va: 0x0000_7E00_0000_0000 + id * 0x10_0000,
+            len: extent.len,
+        })
     }
 
-    fn unmap_transient(&self, _: TransientMapId) -> Result<(), PassthroughError> {
+    fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError> {
+        self.transient_live.lock().unwrap().remove(&id.0);
+        self.transient_unmapped.lock().unwrap().push(id.0);
         Ok(())
     }
 
@@ -371,5 +400,57 @@ fn gpu_device_copy_read_write_syscalls_work_end_to_end() {
     assert!(live.lock().unwrap().is_empty(), "registrations leaked");
     assert_eq!(driver.open_count(), 0, "broker descriptors leaked");
     assert_eq!(*driver.early_closes.lock().unwrap(), 0);
+    assert!(proxy.passthrough().open_fds().is_empty());
+}
+
+#[test]
+fn gpu_os_descriptor_pin_backing_end_to_end() {
+    let elf = compile_guest();
+    let live = Arc::new(Mutex::new(BTreeMap::new()));
+    let proxy = proxy(Driver::new(Arc::clone(&live)));
+    let registry = Arc::new(TestRegistry {
+        platform: sandbox::platform_registry(),
+        live: Arc::clone(&live),
+        ever: Mutex::new(Vec::new()),
+    });
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"osdesc"],
+        GUEST_TIMEOUT,
+        |vfs, thread, dev| {
+            let reg = Arc::clone(&registry) as Arc<dyn DeviceRegistry>;
+            install_nvidia_devices_mappable(vfs, thread, dev, Arc::clone(&proxy), reg).unwrap();
+        },
+        |_| {},
+    );
+    eprintln!("guest stdout:\n{}", run.stdout);
+    assert!(!run.timed_out, "guest timed out; stdout: {}", run.stdout);
+    assert_eq!(run.exit, TaskExit::GroupExited(0), "stdout: {}", run.stdout);
+    assert!(run.stdout.contains(PASS_MARKER), "stdout: {}", run.stdout);
+
+    let driver = proxy.passthrough().broker();
+    let ever = driver.transient_ever.lock().unwrap().clone();
+    assert_eq!(
+        ever.len(),
+        2,
+        "expected 2 OS-descriptor transient mappings: {ever:?}"
+    );
+    let rw = Prot::READ.union(Prot::WRITE);
+    assert_eq!(ever[0].0.len, 2 * PAGE);
+    assert_eq!(ever[0].1, rw);
+    assert_eq!(ever[1].0.len, PAGE);
+    assert_eq!(ever[1].1, rw);
+
+    // Both transient mappings were unmapped (first by RM_FREE, second by close(ctl)).
+    assert!(
+        driver.transient_live.lock().unwrap().is_empty(),
+        "transient mappings leaked"
+    );
+    assert_eq!(
+        driver.transient_unmapped.lock().unwrap().as_slice(),
+        &[1, 2]
+    );
+    assert_eq!(proxy.os_descriptor_mappings(), 0);
+    assert_eq!(driver.open_count(), 0, "broker descriptors leaked");
     assert!(proxy.passthrough().open_fds().is_empty());
 }

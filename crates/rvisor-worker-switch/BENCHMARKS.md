@@ -1579,3 +1579,103 @@ runsc: runsc version release-20261123.2
 ```
 
 </details>
+
+---
+
+## Quiet x86-64 `l2_wakeup_bench` Run (`c8i.2xlarge`, Issue `#1059` Cell 1 — Settles Open Decision 2)
+
+### Environment & Reproduction
+
+- **Date**: 2026-11-30
+- **Issue**: `#1059` (Cell 1, Phase 2 Step 3 under `#229`)
+- **Commit**: `6fa6f10fe3a608bfa1a04555daf30526e75d0c20` (`6fa6f10f`, `origin/main`)
+- **Command**:
+  ```bash
+  ulimit -n 16384 && cargo bench -p rvisor-worker-switch --bench l2_wakeup_bench
+  ```
+- **Toolchain & Build Profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimised)
+- **Hardware / OS / Kernel**: AWS EC2 `c8i.2xlarge` (Intel Xeon 6975P-C Granite Rapids, 8 vCPU / 4 cores × 2 threads, 16 GiB RAM, AWS Nitro nested KVM `--cpu-options NestedVirtualization=enabled`, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws x86_64`), `net.core.rmem_max=4194304`, `net.core.wmem_max=4194304`. Quiet dedicated instance (no concurrent builds).
+- **Operational FD finding**: `100` idle `WardenShmNicPump` instances hold `1,436` file descriptors, which exceeds Ubuntu's default `ulimit -n 1024` soft limit; `ulimit -n 16384` was required for the run (matching the arm64 `#373` finding). Production workers hosting dense sandboxes must raise `RLIMIT_NOFILE` accordingly.
+
+### Summary (5 Interleaved Trials, Median `[min–max]`)
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 35.04 `[32.96–52.20]` | 56.02 `[46.76–70.58]` | 27.73 `[26.91–39.65]` | 2.436 `[2.229–3.306]` | 12.80 `[12.50–14.43]` |
+| inline TX (`rx_spin = 0`, default) | **30.12** `[27.57–36.24]` | **42.86** `[40.31–46.58]` | **19.24** `[13.59–20.26]` | **0.090** `[0.089–0.092]` | **7.27** `[4.09–7.75]` |
+| inline TX + 25us spin | **4.71** `[4.46–4.78]` | **14.32** `[11.29–15.64]` | **10.20** `[9.42–10.31]` | **0.091** `[0.087–0.092]` | **31.88** `[30.68–32.92]` |
+| inline TX + 50us spin | 4.71 `[4.40–4.82]` | 12.18 `[11.07–14.79]` | 9.77 `[9.54–10.15]` | 0.090 `[0.089–0.093]` | 56.96 `[55.75–57.98]` |
+
+### Decisions Guided by These Numbers (Settles Open Decision 2)
+
+1. **Keep `WardenNicPumpConfig::rx_spin = 0` (`inline TX`) as the dense multi-tenant default:**
+   - Across 5 interleaved trials on a quiet Granite Rapids x86-64 host, `inline TX` (`rx_spin = 0`) delivers **`30.12 us`** p50 RTT (`42.86 us` p99), **`0.090%`** idle CPU across 100 pumps (a **27×** reduction from the old `25 ms` blocking pump's `2.436%`), and **`7.27%`** trickle CPU across 100 pumps.
+   - Enabling `rx_spin = 25 us` raises trickle CPU to **`31.88%`** of a core across 100 pumps (**`4.4×`** higher, costing an extra **`24.6%`** of a core per 100 trickling sandboxes), and `rx_spin = 50 us` burns **`56.96%`** of a core with zero p50 RTT improvement over `25 us` (`4.71 us` vs `4.71 us`). For dense multi-tenant workers where idle and trickle efficiency govern packing density, `rx_spin = 0` remains the right default (consistent with the quiet arm64 Neoverse-V1 run in `#373`, where `25 us` spin cost `7.4×` trickle CPU).
+2. **Keep `rx_spin = 25 us` as the documented opt-in for latency-sensitive / dedicated-core sandboxes:**
+   - On a quiet x86-64 host, `rx_spin = 25 us` cuts 64 B RTT p50 by **`6.4×`** (`30.12 -> 4.71 us`, disjoint spreads `[27.57–36.24]` vs `[4.46–4.78]`) and p99 by **`3.0×`** (`42.86 -> 14.32 us`) while keeping idle CPU unchanged at **`0.091%`** across 100 pumps and lowering active pump CPU/RTT (`19.24 -> 10.20 us` by avoiding `eventfd` sleep/wake syscalls on back-to-back traffic). Operators running latency-critical or dedicated-core sandboxes can opt into `WardenNicPumpConfig::rx_spin = Duration::from_micros(25)`.
+3. **File descriptor budget for dense workers:** `100` idle pumps require `1,436` FDs; workers should configure `ulimit -n >= 16384` (or scale linearly with max sandboxes per worker).
+
+### What Was Not Measured Here
+
+- Bare-metal Linux without AWS Nitro nested virtualization (`c8i.2xlarge` has `NestedVirtualization=enabled` hypervisor).
+- Native `arm64` in this same invocation (see `#373` Neoverse-V1 section above for the separate arm64 run).
+- Cross-process warden/switch (`SCM_RIGHTS`) and the production `Switch::run` epoll loop (the bench runs pumps and a spinning switch thread in one process).
+
+### Raw Output (Verbatim from Issue `#1059`, Hostname Redacted)
+
+<details>
+<summary>Host metadata and <code>l2_wakeup_bench</code> output at <code>6fa6f10fe3a608bfa1a04555daf30526e75d0c20</code></summary>
+
+```text
+=== HOST METADATA ===
+commit: 6fa6f10fe3a608bfa1a04555daf30526e75d0c20
+Linux <redacted> 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+Ubuntu 24.04.5 LTS
+Architecture:                            x86_64
+CPU(s):                                  8
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Thread(s) per core:                      2
+Core(s) per socket:                      4
+Socket(s):                               1
+Virtualization:                          VT-x
+Virtualization type:                     full
+               total        used        free      shared  buff/cache   available
+Mem:              15           1          11           0           3          14
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+=== Cell 1: l2_wakeup_bench (Open Decision 2) ===
+=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===
+trials=5 rtt=200+2000 x 64 B echo | idle/trickle: 100 pumps, 3 s window, trickle 1 frame/pump/10 ms
+  trial 1 | blocking, 25ms (old)     | rtt p50=  32.96 us p99=  65.64 us cpu/rtt= 29.14 us | idle= 3.306% | trickle= 14.43%
+  trial 1 | inline TX                | rtt p50=  27.57 us p99=  40.31 us cpu/rtt= 13.59 us | idle= 0.089% | trickle=  7.75%
+  trial 1 | inline TX + 25us spin    | rtt p50=   4.71 us p99=  14.81 us cpu/rtt= 10.31 us | idle= 0.091% | trickle= 31.88%
+  trial 1 | inline TX + 50us spin    | rtt p50=   4.82 us p99=  11.90 us cpu/rtt= 10.14 us | idle= 0.089% | trickle= 56.96%
+  trial 2 | blocking, 25ms (old)     | rtt p50=  35.04 us p99=  56.02 us cpu/rtt= 26.91 us | idle= 2.229% | trickle= 12.80%
+  trial 2 | inline TX                | rtt p50=  30.12 us p99=  42.86 us cpu/rtt= 19.98 us | idle= 0.090% | trickle=  6.68%
+  trial 2 | inline TX + 25us spin    | rtt p50=   4.61 us p99=  14.25 us cpu/rtt=  9.79 us | idle= 0.091% | trickle= 31.36%
+  trial 2 | inline TX + 50us spin    | rtt p50=   4.82 us p99=  12.63 us cpu/rtt= 10.15 us | idle= 0.089% | trickle= 57.98%
+  trial 3 | blocking, 25ms (old)     | rtt p50=  52.20 us p99=  70.58 us cpu/rtt= 39.65 us | idle= 2.436% | trickle= 13.83%
+  trial 3 | inline TX                | rtt p50=  36.24 us p99=  46.58 us cpu/rtt= 19.24 us | idle= 0.089% | trickle=  7.52%
+  trial 3 | inline TX + 25us spin    | rtt p50=   4.78 us p99=  15.64 us cpu/rtt= 10.20 us | idle= 0.092% | trickle= 32.92%
+  trial 3 | inline TX + 50us spin    | rtt p50=   4.55 us p99=  14.79 us cpu/rtt=  9.54 us | idle= 0.090% | trickle= 56.60%
+  trial 4 | blocking, 25ms (old)     | rtt p50=  36.25 us p99=  50.80 us cpu/rtt= 27.60 us | idle= 2.387% | trickle= 12.68%
+  trial 4 | inline TX                | rtt p50=  30.41 us p99=  42.07 us cpu/rtt= 20.26 us | idle= 0.091% | trickle=  4.09%
+  trial 4 | inline TX + 25us spin    | rtt p50=   4.71 us p99=  11.29 us cpu/rtt= 10.31 us | idle= 0.087% | trickle= 32.44%
+  trial 4 | inline TX + 50us spin    | rtt p50=   4.71 us p99=  12.18 us cpu/rtt=  9.77 us | idle= 0.093% | trickle= 55.75%
+  trial 5 | blocking, 25ms (old)     | rtt p50=  33.56 us p99=  46.76 us cpu/rtt= 27.73 us | idle= 2.439% | trickle= 12.50%
+  trial 5 | inline TX                | rtt p50=  30.04 us p99=  44.33 us cpu/rtt= 13.96 us | idle= 0.092% | trickle=  7.27%
+  trial 5 | inline TX + 25us spin    | rtt p50=   4.46 us p99=  14.32 us cpu/rtt=  9.42 us | idle= 0.090% | trickle= 30.68%
+  trial 5 | inline TX + 50us spin    | rtt p50=   4.40 us p99=  11.07 us cpu/rtt=  9.57 us | idle= 0.092% | trickle= 57.15%
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 35.04 `[32.96–52.20]` | 56.02 `[46.76–70.58]` | 27.73 `[26.91–39.65]` | 2.436 `[2.229–3.306]` | 12.80 `[12.50–14.43]` |
+| inline TX | 30.12 `[27.57–36.24]` | 42.86 `[40.31–46.58]` | 19.24 `[13.59–20.26]` | 0.090 `[0.089–0.092]` | 7.27 `[4.09–7.75]` |
+| inline TX + 25us spin | 4.71 `[4.46–4.78]` | 14.32 `[11.29–15.64]` | 10.20 `[9.42–10.31]` | 0.091 `[0.087–0.092]` | 31.88 `[30.68–32.92]` |
+| inline TX + 50us spin | 4.71 `[4.40–4.82]` | 12.18 `[11.07–14.79]` | 9.77 `[9.54–10.15]` | 0.090 `[0.089–0.093]` | 56.96 `[55.75–57.98]` |
+step=l2-wakeup exit=0
+```
+
+</details>
