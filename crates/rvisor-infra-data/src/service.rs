@@ -462,7 +462,10 @@ pub struct DataService {
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
-    /// Serializes WAL-before-mutate `SessionOpenFenced` epoch checks and revocations.
+    /// Serializes WAL-before-mutate `SessionOpenFenced` epoch checks/revocations against
+    /// concurrent session-bound `LockAcquire`, `LockRenew`, and `LockRelease`. Always acquired
+    /// outermost (before `entry.durable_gate`, `self.sessions`, and lock inner mutexes) and
+    /// dropped before parking in `wait_until_retryable`.
     fenced_session_gate: Mutex<()>,
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
@@ -4550,10 +4553,17 @@ impl DataService {
             Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
         };
 
-        // WAL-before-mutate lock acquisition: hold `durable_gate` ONLY during preview + WAL commit
-        // + commit_acquire, NEVER while parked waiting for contention to clear!
+        // WAL-before-mutate lock acquisition: hold `fenced_session_gate` (for session-bound
+        // holders) and `durable_gate` ONLY during session validation + preview + WAL commit +
+        // commit_acquire + attach_lock, NEVER while parked waiting for contention to clear!
+        // Lock order: `fenced_session_gate` -> `entry.durable_gate` -> `self.sessions` / `lock`.
         let holder_session_id = parse_session_holder_id(holder_id);
         let resp = loop {
+            let _fenced_gate = holder_session_id.map(|_| {
+                self.fenced_session_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
             if let Some(sid) = holder_session_id {
                 self.sessions
                     .lock()
@@ -4599,6 +4609,7 @@ impl DataService {
                 Err(DataError::LockContended { .. }) if deadline.is_some() => {
                     drop(_commit_guard);
                     drop(_gate);
+                    drop(_fenced_gate);
                     lock.wait_until_retryable(
                         holder_id,
                         mode,
@@ -4641,7 +4652,13 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        if let Some(sid) = parse_session_holder_id(holder_id) {
+        let holder_session_id = parse_session_holder_id(holder_id);
+        let _fenced_gate = holder_session_id.map(|_| {
+            self.fenced_session_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(sid) = holder_session_id {
             self.sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4662,7 +4679,7 @@ impl DataService {
         self.commit_wal_bytes(w.as_slice())?;
         let remaining_depth = lock.commit_release(holder_id, fencing_token, now_ms)?;
         if remaining_depth == 0
-            && let Some(sid) = parse_session_holder_id(holder_id)
+            && let Some(sid) = holder_session_id
         {
             self.sessions
                 .lock()
@@ -4697,7 +4714,13 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        if let Some(sid) = parse_session_holder_id(holder_id) {
+        let holder_session_id = parse_session_holder_id(holder_id);
+        let _fenced_gate = holder_session_id.map(|_| {
+            self.fenced_session_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(sid) = holder_session_id {
             self.sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

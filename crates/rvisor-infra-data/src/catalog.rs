@@ -1,6 +1,6 @@
 //! Value blob-spilling (`rvisor-blob`), session management, ephemeral lifetimes, and catalog types.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use rvisor_blob::{BlobId, BlobStore, BlobTag};
@@ -18,6 +18,10 @@ pub const DEFAULT_SESSION_TTL_MS: u64 = 60_000;
 
 /// Default standalone ephemeral object TTL when `session_id == 0` (5 minutes).
 pub const DEFAULT_EPHEMERAL_TTL_MS: u64 = 300_000;
+
+/// Maximum number of revoked session IDs retained for explicit `FencingTokenStale` diagnostics.
+/// Older revoked IDs are evicted FIFO and still fail closed with `NotFound`.
+pub const MAX_REVOKED_SESSIONS: usize = 16_384;
 
 /// Stored byte payload that stays inline (or zero-copy shared slice) for small values and
 /// transparently spills to content-addressed `rvisor-blob` storage for large values.
@@ -295,8 +299,10 @@ pub struct SessionTable {
     next_session_id: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
     highest_placement_epoch: HashMap<JobId, u64, FastBuildHasher>,
-    /// Session IDs explicitly revoked by a higher `placement_epoch` for the same `JobId`.
+    /// Session IDs explicitly revoked by a higher `placement_epoch` for the same `JobId`,
+    /// bounded at [`MAX_REVOKED_SESSIONS`] via FIFO eviction in `revoked_sessions_order`.
     revoked_sessions: HashSet<u64, FastBuildHasher>,
+    revoked_sessions_order: VecDeque<u64>,
 }
 
 impl Default for SessionTable {
@@ -312,6 +318,7 @@ impl SessionTable {
             sessions: HashMap::with_hasher(FastBuildHasher::new()),
             highest_placement_epoch: HashMap::with_hasher(FastBuildHasher::new()),
             revoked_sessions: HashSet::with_hasher(FastBuildHasher::new()),
+            revoked_sessions_order: VecDeque::new(),
         }
     }
 
@@ -418,6 +425,17 @@ impl SessionTable {
         self.revoked_sessions.contains(&session_id)
     }
 
+    fn record_revoked_session(&mut self, sid: u64) {
+        if self.revoked_sessions.insert(sid) {
+            self.revoked_sessions_order.push_back(sid);
+            while self.revoked_sessions_order.len() > MAX_REVOKED_SESSIONS {
+                if let Some(evicted) = self.revoked_sessions_order.pop_front() {
+                    self.revoked_sessions.remove(&evicted);
+                }
+            }
+        }
+    }
+
     /// Revoke all active sessions owned by `job_id` whose `placement_epoch < new_epoch`.
     ///
     /// Returns `(ephemeral_object_ids, held_locks)` where each held lock is
@@ -440,7 +458,7 @@ impl SessionTable {
         let mut ephemeral_oids = Vec::new();
         let mut held_locks = Vec::new();
         for sid in to_revoke {
-            self.revoked_sessions.insert(sid);
+            self.record_revoked_session(sid);
             if let Some(entry) = self.sessions.remove(&sid) {
                 ephemeral_oids.extend(entry.ephemeral_objects);
                 for ((oid, holder_id), token) in entry.held_locks {
@@ -634,4 +652,60 @@ pub struct ObjectMeta {
     pub durable_default: bool,
     pub home_region: String,
     pub remote_object_id: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoked_sessions_table_is_fifo_bounded_and_evicted_entries_fail_closed() {
+        let mut table = SessionTable::new();
+        let job = JobId::new(1, 7);
+        let overflow = 64usize;
+        let total = MAX_REVOKED_SESSIONS + overflow;
+        let now_ms = 1_000;
+
+        let mut revoked_ids = Vec::with_capacity(total);
+        for i in 0..total {
+            let epoch = (i as u64) + 1;
+            let (sid, ttl_ms, exp) = table.reserve(60_000, now_ms);
+            table.insert_fenced(sid, ttl_ms, exp, job, epoch);
+            let _ = table.revoke_superseded_sessions(job, epoch + 1);
+            revoked_ids.push(sid);
+        }
+
+        assert_eq!(table.revoked_sessions.len(), MAX_REVOKED_SESSIONS);
+        assert_eq!(table.revoked_sessions_order.len(), MAX_REVOKED_SESSIONS);
+
+        // Oldest `overflow` revoked sessions were evicted FIFO and still fail closed with NotFound.
+        for &evicted_sid in &revoked_ids[..overflow] {
+            assert!(!table.is_revoked(evicted_sid));
+            assert!(matches!(
+                table.validate_active_session(evicted_sid, now_ms),
+                Err(DataError::NotFound(_))
+            ));
+            assert!(matches!(
+                table.attach_ephemeral(evicted_sid, 999, now_ms),
+                Err(DataError::NotFound(_))
+            ));
+        }
+
+        // Most recent `MAX_REVOKED_SESSIONS` revoked sessions remain tracked as FencingTokenStale.
+        for &retained_sid in &[
+            revoked_ids[overflow],
+            revoked_ids[total / 2],
+            revoked_ids[total - 1],
+        ] {
+            assert!(table.is_revoked(retained_sid));
+            assert!(matches!(
+                table.validate_active_session(retained_sid, now_ms),
+                Err(DataError::FencingTokenStale(_))
+            ));
+            assert!(matches!(
+                table.attach_ephemeral(retained_sid, 999, now_ms),
+                Err(DataError::FencingTokenStale(_))
+            ));
+        }
+    }
 }
