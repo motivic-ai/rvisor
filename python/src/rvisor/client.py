@@ -387,13 +387,16 @@ class Client:
         shape_class: int | None = None,
         deadline_unix_ms: int | None = None,
         wait_ready: bool | None = None,
+        name: str | None = None,
     ) -> SandboxInfo:
-        """Create or resume a sandbox via `POST /v1/sandboxes`."""
+        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
         tier_enum = JobTier.coerce(tier)
         po_enum = PreemptionOutcome.coerce(preemption_outcome)
 
+        if mode_enum == CreateMode.CLONE and not manifest_digest:
+            raise ValueError("manifest_digest is required when mode='clone'")
         if mode_enum == CreateMode.RESUME and not job_id:
             raise ValueError("job_id is required when mode='resume'")
         if within_ms is not None:
@@ -420,7 +423,7 @@ class Client:
                     "argv/env/tty cannot be combined with spec_digest, manifest_digest, or mode='resume'"
                 )
 
-        # RVRP CreateSandbox has no resume mode, manifest digest, shape class, deadline, batch tier,
+        # RVRP CreateSandbox has no resume/clone mode, manifest digest, shape class, deadline, batch tier,
         # or inline spec (argv/env/tty).
         if (
             self._rpc is not None
@@ -442,7 +445,40 @@ class Client:
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
                 wait_ready=wait_ready,
+                name=name,
             )
+
+        # RVRP RestoreSandbox handles clone and resume when manifest_digest is set and no HTTP-only fields are present.
+        if (
+            self._rpc is not None
+            and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
+            and manifest_digest is not None
+            and spec_digest is None
+            and image_digest is None
+            and image is None
+            and not inline_spec
+            and shape_class is None
+            and deadline_unix_ms is None
+            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
+            and (
+                (mode_enum == CreateMode.CLONE and job_id is None)
+                or (mode_enum == CreateMode.RESUME and job_id is not None)
+            )
+        ):
+            validated_jid = validate_job_id(job_id) if job_id is not None else None
+            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != "0:0"):
+                return self._rpc.restore_sandbox(
+                    request_id=req_id,
+                    manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
+                    mode=mode_enum,
+                    job_id=validated_jid,
+                    tier=tier_enum,
+                    preemption_outcome=po_enum,
+                    cpu_millis=cpu_millis,
+                    memory_mib=memory_mib,
+                    wait_ready=wait_ready,
+                    name=name,
+                )
 
         payload: dict[str, Any] = {
             "request_id": req_id,
@@ -480,6 +516,8 @@ class Client:
             payload["within_ms"] = int(within_ms)
         if wait_ready is not None:
             payload["wait_ready"] = bool(wait_ready)
+        if name is not None:
+            payload["name"] = str(name)
 
         path = "/v1/sandboxes?wait=false" if wait_ready is False else "/v1/sandboxes"
         resp = self._request(
@@ -687,9 +725,18 @@ class Client:
         *,
         mode: str | SnapshotMode = SnapshotMode.STOP,
     ) -> Snapshot:
-        """Snapshot a sandbox via `POST /v1/sandboxes/<id>/snapshot` (M2+/M3+)."""
+        """Snapshot a sandbox via `RVRP` `SnapshotSandbox` (for `fork`/`stop`) or `POST /v1/sandboxes/<id>/snapshot`."""
         jid = validate_job_id(job_id)
         mode_enum = SnapshotMode.coerce(mode)
+        if self._rpc is not None:
+            if mode_enum in (SnapshotMode.FORK, SnapshotMode.STOP):
+                return self._rpc.snapshot_sandbox(jid, mode=mode_enum)
+            if self._transport is None:
+                raise UnsupportedOperationError(
+                    501,
+                    f"rvrp:SnapshotSandbox: snapshot mode '{mode_enum.value}' is not supported over RVRP",
+                    code="unimplemented",
+                )
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/snapshot",
@@ -697,9 +744,12 @@ class Client:
             idempotent=False,
         )
         parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from POST /v1/sandboxes/<id>/snapshot")
-        return Snapshot.from_dict(parsed, source_job_id=jid, mode=mode_enum)
+        if isinstance(parsed, dict):
+            return Snapshot.from_dict(parsed, source_job_id=jid, mode=mode_enum)
+        kv = parse_kv_lines(self._decode_text(resp))
+        if kv:
+            return Snapshot.from_dict(kv, source_job_id=jid, mode=mode_enum)
+        raise TransportError("expected JSON object from POST /v1/sandboxes/<id>/snapshot")
 
     def fork_sandbox(
         self,

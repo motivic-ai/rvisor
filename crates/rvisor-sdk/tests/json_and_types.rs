@@ -225,6 +225,7 @@ fn ids_hex_and_enums_roundtrip() {
     assert_eq!(decode_hex::<2>("AbCd", "test").unwrap(), [0xab, 0xcd]);
 
     assert_eq!(parse_create_mode("create").unwrap(), CreateMode::Create);
+    assert_eq!(parse_create_mode("CLONE").unwrap(), CreateMode::Clone);
     assert_eq!(parse_create_mode("RESUME").unwrap(), CreateMode::Resume);
     assert!(parse_create_mode("other").is_err());
 
@@ -303,6 +304,34 @@ fn request_validation_and_config_errors() {
         client.create_sandbox(&resume_without_id),
         Err(Error::InvalidInput(_))
     ));
+
+    let clone_without_digest = CreateSandboxRequest::new().with_mode(CreateMode::Clone);
+    assert!(matches!(
+        client.create_sandbox(&clone_without_digest),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // SnapshotResponse JSON & KV roundtrip (both full M3 fields and legacy minimal fields).
+    let snap_full = rvisor_sdk::SnapshotResponse::from_json_value(
+        &parse_json(
+            r#"{"job_id":"1:9","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_full.job_id, Some(JobId::new(1, 9)));
+    assert_eq!(snap_full.mode, Some(SnapshotMode::Fork));
+    assert_eq!(snap_full.captured_parts, Some(3));
+    let snap_kv = rvisor_sdk::SnapshotResponse::from_kv_text(&snap_full.to_kv_text()).unwrap();
+    assert_eq!(snap_kv, snap_full);
+
+    let snap_legacy = rvisor_sdk::SnapshotResponse::from_json_value(
+        &parse_json(r#"{"snapshot_id":"s1","manifest_digest":"cd"}"#).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_legacy.job_id, None);
+    assert_eq!(snap_legacy.mode, None);
+    assert_eq!(snap_legacy.captured_parts, None);
 
     // IPv6 loopback and default port 80 URLs parse cleanly.
     assert_eq!(

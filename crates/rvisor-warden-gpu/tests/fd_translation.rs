@@ -522,8 +522,8 @@ fn rm_control_relocates_nested_params_and_translates_os_unix_fd_controls() {
 
     let before = rig.dispatched();
     for (cmd, size, nested_fd) in [
-        // Topology leaks: refused with a status, as gVisor refuses a control.
-        (c::NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS, 4, 0),
+        // System-wide host topology leaks: refused with a status, as gVisor refuses a control.
+        (c::NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE, 1, 0),
         // Wrong paramsSize, unknown fd, wrong fd class.
         (
             c::NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,

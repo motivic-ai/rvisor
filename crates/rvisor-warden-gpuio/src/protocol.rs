@@ -12,10 +12,16 @@ use crate::error::{BrokerError, BrokerErrorCode, Result};
 pub const BROKER_MAGIC: [u8; 4] = *b"RVGI";
 
 /// Current broker wire protocol version (`N`).
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Minimum supported broker wire protocol version (`N - 1`).
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 3;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 4;
+
+/// First protocol version with `MapTransientScatter` (multi-extent contiguous transient maps).
+pub const MAP_TRANSIENT_SCATTER_MIN_VERSION: u16 = 5;
+
+/// Maximum number of extent runs accepted in a single `MapTransientScatter` request.
+pub const MAX_TRANSIENT_SCATTER_RUNS: usize = 256;
 
 /// First protocol version with `PollNotifier` (an `N - 1` peer never gets readiness notifications).
 pub const POLL_NOTIFIER_MIN_VERSION: u16 = 4;
@@ -287,7 +293,15 @@ pub struct IoctlResult {
     pub ret: i32,
 }
 
-/// Result of `MapTransient`.
+/// One file-backed extent run inside a [`Request::MapTransientScatter`] call.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TransientScatterRun {
+    pub fd: BrokerFd,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Result of `MapTransient` or `MapTransientScatter`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TransientMapInfo {
     pub mapping_id: TransientMappingId,
@@ -400,6 +414,7 @@ pub mod msg_type {
     pub const ARM_POLL: u16 = 13;
     pub const TAKE_POLL_LATCH: u16 = 14;
     pub const POLL_NOTIFIER: u16 = 15;
+    pub const MAP_TRANSIENT_SCATTER: u16 = 16;
 
     // Responses (101..=199)
     pub const OK: u16 = 101;
@@ -457,6 +472,12 @@ pub enum Request {
         offset: u64,
         len: u64,
         prot: u32,
+    },
+    /// Maps multiple broker-held backing runs contiguously into one broker VA span.
+    /// Requires [`MAP_TRANSIENT_SCATTER_MIN_VERSION`].
+    MapTransientScatter {
+        prot: u32,
+        runs: Vec<TransientScatterRun>,
     },
     UnmapTransient {
         mapping_id: TransientMappingId,
@@ -586,6 +607,27 @@ impl Request {
                 buf.extend_from_slice(&len.to_le_bytes());
                 msg_type::MAP_TRANSIENT
             }
+            Self::MapTransientScatter { prot, runs } => {
+                if version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
+                    return Err(BrokerError::Protocol(format!(
+                        "MapTransientScatter needs protocol version {MAP_TRANSIENT_SCATTER_MIN_VERSION}"
+                    )));
+                }
+                if runs.is_empty() || runs.len() > MAX_TRANSIENT_SCATTER_RUNS {
+                    return Err(BrokerError::InvalidArgument(format!(
+                        "MapTransientScatter run count {} outside 1..={MAX_TRANSIENT_SCATTER_RUNS}",
+                        runs.len()
+                    )));
+                }
+                buf.extend_from_slice(&prot.to_le_bytes());
+                buf.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+                for run in runs {
+                    buf.extend_from_slice(&run.fd.0.to_le_bytes());
+                    buf.extend_from_slice(&run.offset.to_le_bytes());
+                    buf.extend_from_slice(&run.len.to_le_bytes());
+                }
+                msg_type::MAP_TRANSIENT_SCATTER
+            }
             Self::UnmapTransient { mapping_id } => {
                 buf.extend_from_slice(&mapping_id.0.to_le_bytes());
                 msg_type::UNMAP_TRANSIENT
@@ -703,6 +745,37 @@ impl Request {
                     len,
                     prot,
                 }
+            }
+            msg_type::MAP_TRANSIENT_SCATTER => {
+                if header.version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
+                    return Err(BrokerError::Protocol(format!(
+                        "MapTransientScatter needs protocol version {MAP_TRANSIENT_SCATTER_MIN_VERSION}"
+                    )));
+                }
+                let prot = cur.get_u32()?;
+                let count = cur.get_u32()? as usize;
+                if count == 0 || count > MAX_TRANSIENT_SCATTER_RUNS {
+                    return Err(BrokerError::Protocol(format!(
+                        "MapTransientScatter run count {count} outside 1..={MAX_TRANSIENT_SCATTER_RUNS}"
+                    )));
+                }
+                if count
+                    .checked_mul(20)
+                    .is_none_or(|need| need > cur.remaining())
+                {
+                    return Err(BrokerError::Protocol(format!(
+                        "MapTransientScatter run count {count} exceeds remaining {} byte(s)",
+                        cur.remaining()
+                    )));
+                }
+                let mut runs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let fd = BrokerFd(cur.get_u32()?);
+                    let offset = cur.get_u64()?;
+                    let len = cur.get_u64()?;
+                    runs.push(TransientScatterRun { fd, offset, len });
+                }
+                Self::MapTransientScatter { prot, runs }
             }
             msg_type::UNMAP_TRANSIENT => Self::UnmapTransient {
                 mapping_id: TransientMappingId(cur.get_u64()?),
@@ -1149,13 +1222,13 @@ mod tests {
 
     #[test]
     fn version_negotiation_supports_n_and_n_minus_1() {
-        assert_eq!(negotiate_version(3, 4), Some(4));
-        assert_eq!(negotiate_version(3, 3), Some(3));
+        assert_eq!(negotiate_version(4, 5), Some(5));
         assert_eq!(negotiate_version(4, 4), Some(4));
-        assert_eq!(negotiate_version(1, 9), Some(4));
-        assert_eq!(negotiate_version(2, 2), None);
-        assert_eq!(negotiate_version(5, 6), None);
-        assert_eq!(negotiate_version(4, 3), None);
+        assert_eq!(negotiate_version(5, 5), Some(5));
+        assert_eq!(negotiate_version(1, 9), Some(5));
+        assert_eq!(negotiate_version(3, 3), None);
+        assert_eq!(negotiate_version(6, 7), None);
+        assert_eq!(negotiate_version(5, 4), None);
         assert!(is_supported_version(PROTOCOL_VERSION));
         assert!(is_supported_version(MIN_SUPPORTED_PROTOCOL_VERSION));
         assert!(!is_supported_version(0));
@@ -1210,6 +1283,21 @@ mod tests {
                 offset: 4096,
                 len: 8192,
                 prot: 3,
+            },
+            Request::MapTransientScatter {
+                prot: 3,
+                runs: vec![
+                    TransientScatterRun {
+                        fd: BrokerFd(12),
+                        offset: 4096,
+                        len: 8192,
+                    },
+                    TransientScatterRun {
+                        fd: BrokerFd(14),
+                        offset: 0,
+                        len: 4096,
+                    },
+                ],
             },
             Request::UnmapTransient {
                 mapping_id: TransientMappingId(42),
@@ -1395,6 +1483,47 @@ mod tests {
         assert!(matches!(
             FrameHeader::decode(&big),
             Err(BrokerError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn map_transient_scatter_validates_version_and_run_bounds() {
+        let req = Request::MapTransientScatter {
+            prot: 3,
+            runs: vec![TransientScatterRun {
+                fd: BrokerFd(1),
+                offset: 0,
+                len: 4096,
+            }],
+        };
+        assert!(matches!(
+            req.encode(MAP_TRANSIENT_SCATTER_MIN_VERSION - 1, 1),
+            Err(BrokerError::Protocol(_))
+        ));
+
+        let empty = Request::MapTransientScatter {
+            prot: 3,
+            runs: Vec::new(),
+        };
+        assert!(matches!(
+            empty.encode(PROTOCOL_VERSION, 1),
+            Err(BrokerError::InvalidArgument(_))
+        ));
+
+        let too_many = Request::MapTransientScatter {
+            prot: 3,
+            runs: vec![
+                TransientScatterRun {
+                    fd: BrokerFd(1),
+                    offset: 0,
+                    len: 4096,
+                };
+                MAX_TRANSIENT_SCATTER_RUNS + 1
+            ],
+        };
+        assert!(matches!(
+            too_many.encode(PROTOCOL_VERSION, 1),
+            Err(BrokerError::InvalidArgument(_))
         ));
     }
 }

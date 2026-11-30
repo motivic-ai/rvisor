@@ -1525,7 +1525,7 @@ impl<P: Platform> MmManager<P> {
                 .read(&self.fc_table, fc)
                 .ok_or_else(|| FaultError::bus_error(addr))?;
 
-            let (file_size, backing_valid_bytes, fc_page_opt) = {
+            let (file_size, backing_valid_bytes, fc_ext_opt) = {
                 let st = fc_slot
                     .state
                     .try_read()
@@ -1533,11 +1533,7 @@ impl<P: Platform> MmManager<P> {
                 if st.destroyed {
                     return Err(FaultError::bus_error(addr));
                 }
-                (
-                    st.size,
-                    st.backing_valid_bytes,
-                    st.extents.find_page_slice(file_page),
-                )
+                (st.size, st.backing_valid_bytes, st.extents.find(file_page))
             };
 
             // Linux SIGBUS check: page completely beyond align_up(file_size, PAGE_SIZE).
@@ -1592,7 +1588,7 @@ impl<P: Platform> MmManager<P> {
             }
 
             // Fast path 2: Page is missing from FileContent cache (hole or lazy backing).
-            let Some((fc_slice, cow_on_write)) = fc_page_opt else {
+            let Some(fc_ext) = fc_ext_opt else {
                 let has_valid_backing =
                     fc_slot.backing.is_some() && file_page < valid_file_pages(backing_valid_bytes);
                 let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
@@ -1674,8 +1670,12 @@ impl<P: Platform> MmManager<P> {
                 continue;
             };
 
-            // Page IS resident in FileContent's cache (`fc_slice`, `cow_on_write`).
+            // Page IS resident in FileContent's cache (`fc_ext`).
             // Hold `fc_r (50)` + `active_w (100)` with `AddressSpaceMapping (40)` dropped.
+            // Always drop `fc_r` right after acquiring/copying the backing slice so `FileContent`
+            // is never held across `Platform::map`.
+            let fc_slice = fc_ext.slice_for_page(file_page);
+            let cow_on_write = fc_ext.cow_on_write;
             if vma.flags.is_private() {
                 // MAP_PRIVATE clean page.
                 let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
@@ -1691,6 +1691,7 @@ impl<P: Platform> MmManager<P> {
                 if wants_write {
                     // Break CoW into a private extent without mutating FileContent!
                     let (new_slice, new_run) = self.alloc_cow_copy(fc_slice)?;
+                    drop(fc_r);
                     // Ensure partial EOF tail is zeroed on the private copy per Linux semantics.
                     let eof_page = file_size / PAGE_SIZE_U64;
                     let eof_off = (file_size % PAGE_SIZE_U64) as usize;
@@ -1721,7 +1722,6 @@ impl<P: Platform> MmManager<P> {
                     );
                     self.bump_active_meta(&mut active_w, backed, installed);
                     drop(active_w);
-                    drop(fc_r);
                     if let Some(s) = old {
                         let _ = self.pool.release_range(s);
                     }
@@ -1735,6 +1735,7 @@ impl<P: Platform> MmManager<P> {
                 if let Some((cur_slice, Some(cur_prot), false)) = existing
                     && cur_slice == fc_slice
                 {
+                    drop(fc_r);
                     if !cur_prot.contains(ro_prot) {
                         self.platform
                             .protect(slot.platform_space, page_range, ro_prot)?;
@@ -1761,7 +1762,60 @@ impl<P: Platform> MmManager<P> {
                     }
                 }
 
+                if existing.is_none() {
+                    let (run_start_va, run_file_page, sub_slice) = self
+                        .compute_file_fault_around_window(
+                            slot, vma, page_va, file_page, file_size, fc_ext,
+                        );
+                    let mapped_slice = self.pool.share_range(sub_slice)?;
+                    drop(fc_r);
+                    let extent_run = match self.pool.extent_run(mapped_slice) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = self.pool.release_range(mapped_slice);
+                            return Err(FaultError::from(e));
+                        }
+                    };
+                    let run_range = GuestRange::new(
+                        run_start_va,
+                        (mapped_slice.page_count as u64) * PAGE_SIZE_U64,
+                    );
+                    if let Err(e) = self.platform.map_extent(
+                        slot.platform_space,
+                        run_range,
+                        extent_run,
+                        ro_prot,
+                    ) {
+                        let _ = self.pool.release_range(mapped_slice);
+                        return Err(FaultError::from(e));
+                    }
+                    let (backed, installed) = {
+                        let mut active = slot
+                            .active
+                            .try_write()
+                            .expect("active_lock guarantees exclusivity");
+                        active.insert(ActiveRun::new_file(
+                            run_start_va,
+                            mapped_slice,
+                            vma.prot,
+                            Some(ro_prot),
+                            vma.flags,
+                            fc,
+                            run_file_page,
+                            false,
+                        ));
+                        (active.backed_pages(), active.installed_pages())
+                    };
+                    self.bump_active_meta(&mut active_w, backed, installed);
+                    drop(active_w);
+                    return Ok(FaultResolution::Mapped {
+                        page_va,
+                        installed_prot: ro_prot,
+                    });
+                }
+
                 let mapped_slice = self.pool.share_range(fc_slice)?;
+                drop(fc_r);
                 let extent_run = match self.pool.extent_run(mapped_slice) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1789,7 +1843,6 @@ impl<P: Platform> MmManager<P> {
                 );
                 self.bump_active_meta(&mut active_w, backed, installed);
                 drop(active_w);
-                drop(fc_r);
                 if let Some(s) = old {
                     let _ = self.pool.release_range(s);
                 }
@@ -1835,6 +1888,7 @@ impl<P: Platform> MmManager<P> {
             if let Some((cur_slice, Some(cur_prot), false)) = existing
                 && cur_slice == fc_slice
             {
+                drop(fc_r);
                 if !cur_prot.contains(target_prot) {
                     if target_prot.write() {
                         fc_slot.dirty.store(true, Ordering::Release);
@@ -1872,7 +1926,60 @@ impl<P: Platform> MmManager<P> {
                 }
             }
 
+            if !wants_write && !target_prot.write() && existing.is_none() {
+                let (run_start_va, run_file_page, sub_slice) = self
+                    .compute_file_fault_around_window(
+                        slot, vma, page_va, file_page, file_size, fc_ext,
+                    );
+                let mapped_slice = self.pool.share_range(sub_slice)?;
+                drop(fc_r);
+                let extent_run = match self.pool.extent_run(mapped_slice) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.pool.release_range(mapped_slice);
+                        return Err(FaultError::from(e));
+                    }
+                };
+                let run_range = GuestRange::new(
+                    run_start_va,
+                    (mapped_slice.page_count as u64) * PAGE_SIZE_U64,
+                );
+                if let Err(e) = self.platform.map_extent(
+                    slot.platform_space,
+                    run_range,
+                    extent_run,
+                    target_prot,
+                ) {
+                    let _ = self.pool.release_range(mapped_slice);
+                    return Err(FaultError::from(e));
+                }
+                let (backed, installed) = {
+                    let mut active = slot
+                        .active
+                        .try_write()
+                        .expect("active_lock guarantees exclusivity");
+                    active.insert(ActiveRun::new_file(
+                        run_start_va,
+                        mapped_slice,
+                        vma.prot,
+                        Some(target_prot),
+                        vma.flags,
+                        fc,
+                        run_file_page,
+                        false,
+                    ));
+                    (active.backed_pages(), active.installed_pages())
+                };
+                self.bump_active_meta(&mut active_w, backed, installed);
+                drop(active_w);
+                return Ok(FaultResolution::Mapped {
+                    page_va,
+                    installed_prot: target_prot,
+                });
+            }
+
             let mapped_slice = self.pool.share_range(fc_slice)?;
+            drop(fc_r);
             let extent_run = match self.pool.extent_run(mapped_slice) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1904,7 +2011,6 @@ impl<P: Platform> MmManager<P> {
             );
             self.bump_active_meta(&mut active_w, backed, installed);
             drop(active_w);
-            drop(fc_r);
             if let Some(s) = old {
                 let _ = self.pool.release_range(s);
             }
@@ -1920,6 +2026,64 @@ impl<P: Platform> MmManager<P> {
                 }
             });
         }
+    }
+
+    /// Compute the resident contiguous file fault-around window `(run_start_va, run_file_page, sub_slice)`
+    /// containing unbacked `page_va`, clamped to:
+    /// 1. `[vma.start, vma.end)`
+    /// 2. `file_page < valid_file_pages(file_size)` (preserving `SIGBUS` past EOF)
+    /// 3. The single already-resident contiguous [`FileExtent`] containing `file_page`
+    ///    (never invoking `FileBacking::page_in` and always mapping in one `Platform::map`)
+    /// 4. The unoccupied gap in `ActiveState` (never overwriting any existing run or CoW page)
+    /// 5. An aligned `self.file_fault_around_pages` window around `page_va`.
+    ///
+    /// Caller holds `active_lock` exclusively and has verified `page_va` is not in `ActiveState`.
+    fn compute_file_fault_around_window(
+        &self,
+        slot: &SpaceSlot,
+        vma: VmaEntry,
+        page_va: u64,
+        file_page: u64,
+        file_size: u64,
+        fc_ext: FileExtent,
+    ) -> (u64, u64, ExtentSlice) {
+        if self.file_fault_around_pages <= 1 {
+            return (page_va, file_page, fc_ext.slice_for_page(file_page));
+        }
+
+        let valid_pages = valid_file_pages(file_size);
+        let fc_valid_end = fc_ext.end_page().min(valid_pages);
+        let ext_below = file_page - fc_ext.file_page;
+        let ext_above = fc_valid_end - file_page;
+        let vma_below = (page_va - vma.start) / PAGE_SIZE_U64;
+        let vma_above = (vma.end - page_va) / PAGE_SIZE_U64;
+
+        let lo_va = page_va - ext_below.min(vma_below) * PAGE_SIZE_U64;
+        let hi_va = page_va + ext_above.min(vma_above) * PAGE_SIZE_U64;
+
+        let (gap_lo, gap_hi) = {
+            let active = slot
+                .active
+                .try_read()
+                .expect("active_lock guarantees exclusivity");
+            active.unbacked_span(page_va, lo_va, hi_va)
+        };
+
+        let window_bytes = u64::from(self.file_fault_around_pages) * PAGE_SIZE_U64;
+        let win_lo = (page_va / window_bytes) * window_bytes;
+        let win_hi = win_lo.saturating_add(window_bytes);
+        let run_start_va = gap_lo.max(win_lo);
+        let run_end_va = gap_hi.min(win_hi);
+        let run_pages = ((run_end_va - run_start_va) / PAGE_SIZE_U64) as u32;
+        debug_assert!(run_pages >= 1 && run_pages <= self.file_fault_around_pages);
+
+        let run_file_page = vma.file_offset_at(run_start_va) / PAGE_SIZE_U64;
+        let rel_start = (run_file_page - fc_ext.file_page) as u32;
+        let sub_slice = fc_ext
+            .slice
+            .subrange(rel_start, run_pages)
+            .expect("fault-around run clamped within fc_ext");
+        (run_start_va, run_file_page, sub_slice)
     }
 
     #[allow(clippy::too_many_arguments)]
