@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitQueue};
 use rvisor_kernel_fs::{
     AttrOps, AttrReadMode, AttrTree, EpollRegistry, FdTable, FileDescDropAction, FileKind,
-    FileOpContext, FileOps, MountFlags, O_NONBLOCK, OpenFlags, PinnedFile, PollEvents,
-    ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFSOCK, Stat, Vfs,
+    FileOpContext, FileOps, GuestMemoryIo, IoctlFileContext, MountFlags, O_NONBLOCK, OpenFlags,
+    PinnedFile, PollEvents, ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFSOCK, Stat, Vfs,
 };
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -30,14 +30,14 @@ use rvisor_kernel_task::TaskTables;
 use crate::abi::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, DeferredActions, EndpointId, Errno, FdHandle,
     IPPROTO_TCP, IPPROTO_UDP, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SOCK_DGRAM,
-    SOCK_STREAM, ShutdownHow, WaitToken, net_errno,
+    SOCK_RAW, SOCK_STREAM, ShutdownHow, WaitToken, net_errno,
 };
 use crate::addr::SandboxId;
 use crate::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpSocketId};
 use crate::netlink::{NetlinkAddr, NetlinkPortTable, NetlinkRecvResult, NetlinkSocket};
 use crate::sockabi::{
     FIONBIO, FIONREAD, IFNAMSIZ, IFREQ_LEN, LinuxCmsg, LinuxSockAddr, SIOCGIFADDR, SIOCGIFFLAGS,
-    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNETMASK, decode_accept4_flags,
+    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNETMASK, TIOCOUTQ, decode_accept4_flags,
     decode_sock_type, encode_sockaddr,
 };
 use crate::sockopt;
@@ -485,6 +485,8 @@ pub struct NetSubsystem {
     /// Optional explicit [`TaskTables`] handle (when attached independently of [`Vfs`]).
     tasks: RwLock<Option<Weak<TaskTables>>>,
     unix_files: Mutex<HashMap<EndpointId, Handle<FileDescription>>>,
+    /// Per-UDP-socket `(shut_rd, shut_wr)` flags tracked across `shutdown(2)` and `close(2)`.
+    udp_shutdown: RwLock<HashMap<UdpSocketId, (bool, bool)>>,
     next_waiter_id: AtomicU64,
 }
 
@@ -536,6 +538,7 @@ impl NetSubsystem {
             vfs: RwLock::new(None),
             tasks: RwLock::new(None),
             unix_files: Mutex::new(HashMap::new()),
+            udp_shutdown: RwLock::new(HashMap::new()),
             next_waiter_id: AtomicU64::new(1),
         })
     }
@@ -548,6 +551,26 @@ impl NetSubsystem {
     #[inline]
     pub fn unix(&self) -> &Arc<UnixTable> {
         &self.unix
+    }
+
+    #[inline]
+    fn udp_shutdown_flags(&self, id: UdpSocketId) -> (bool, bool) {
+        self.udp_shutdown
+            .read()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or((false, false))
+    }
+
+    #[inline]
+    fn udp_is_rd_shutdown(&self, id: UdpSocketId) -> bool {
+        self.udp_shutdown_flags(id).0
+    }
+
+    #[inline]
+    fn udp_is_wr_shutdown(&self, id: UdpSocketId) -> bool {
+        self.udp_shutdown_flags(id).1
     }
 
     /// Install or clear a callback invoked (with zero locks held) whenever outbound
@@ -1164,10 +1187,16 @@ impl NetSubsystem {
                 _ => Err(net_errno::ESOCKTNOSUPPORT),
             },
             AF_UNIX => {
-                if protocol != 0 {
+                if protocol != 0 && protocol != i32::from(AF_UNIX) {
                     return Err(net_errno::EPROTONOSUPPORT);
                 }
-                let utype = UnixSockType::from_raw(decoded.sock_type)?;
+                // Linux `af_unix.c`: `SOCK_RAW` is silently treated as `SOCK_DGRAM`.
+                let effective_type = if decoded.sock_type == SOCK_RAW {
+                    SOCK_DGRAM
+                } else {
+                    decoded.sock_type
+                };
+                let utype = UnixSockType::from_raw(effective_type)?;
                 let ep = self.unix.socket(utype, creds)?;
                 self.alloc_unix_fd(
                     vfs,
@@ -1243,10 +1272,15 @@ impl NetSubsystem {
             AF_INET | AF_INET6 | AF_NETLINK => return Err(net_errno::EOPNOTSUPP),
             _ => return Err(net_errno::EAFNOSUPPORT),
         }
-        if protocol != 0 {
+        if protocol != 0 && protocol != i32::from(AF_UNIX) {
             return Err(net_errno::EPROTONOSUPPORT);
         }
-        let utype = UnixSockType::from_raw(decoded.sock_type)?;
+        let effective_type = if decoded.sock_type == SOCK_RAW {
+            SOCK_DGRAM
+        } else {
+            decoded.sock_type
+        };
+        let utype = UnixSockType::from_raw(effective_type)?;
         let open_flags = make_socket_open_flags(decoded.nonblock, decoded.cloexec);
         let (ep_a, ep_b) = self.unix.socketpair(utype, creds)?;
 
@@ -1343,6 +1377,26 @@ impl NetSubsystem {
                 let LinuxSockAddr::Unix(uaddr) = addr else {
                     return Err(Errno::EINVAL);
                 };
+                if let UnixAddr::Pathname(path) = uaddr
+                    && path.starts_with(b"/")
+                    && !path.contains(&0)
+                    && let Ok(fs_ctx) = vfs.create_root_fs_context(thread, 0)
+                {
+                    let mknod_res = vfs.mknod(thread, fs_ctx, path, S_IFSOCK | 0o777, 0);
+                    let res = match mknod_res {
+                        Ok(()) => match self.unix.bind_pathname_vfs(ep, path.clone()) {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                let _ = vfs.unlink(thread, fs_ctx, path);
+                                Err(e)
+                            }
+                        },
+                        Err(Errno::EEXIST) => Err(net_errno::EADDRINUSE),
+                        Err(e) => Err(e),
+                    };
+                    vfs.unpin_fs_context(thread, fs_ctx);
+                    return res;
+                }
                 self.unix.bind(ep, uaddr.clone())
             }
             ResolvedSocket::Netlink(id) => {
@@ -1738,6 +1792,9 @@ impl NetSubsystem {
                     Ok(n)
                 }
                 InetSocketKey::Udp { id, domain } => {
+                    if self.udp_is_wr_shutdown(id) {
+                        return Err(Errno::EPIPE);
+                    }
                     let dest_sa = match dest {
                         Some(d) => Some(linux_to_inet_addr(domain, d)?),
                         None => None,
@@ -1848,8 +1905,15 @@ impl NetSubsystem {
                     Ok((n, peer, MsgFlags::EMPTY))
                 }
                 InetSocketKey::Udp { id, domain } => {
-                    let (n, src, out_flags) = self.stack.udp_recvfrom(id, buf, flags)?;
-                    Ok((n, Some(inet_addr_to_linux(domain, src)), out_flags))
+                    match self.stack.udp_recvfrom(id, buf, flags) {
+                        Ok((n, src, out_flags)) => {
+                            Ok((n, Some(inet_addr_to_linux(domain, src)), out_flags))
+                        }
+                        Err(Errno::EAGAIN) if self.udp_is_rd_shutdown(id) => {
+                            Ok((0, None, MsgFlags::EMPTY))
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 InetSocketKey::Icmp { id, domain } => {
                     let msg = self.stack.icmp_recv_echo(id)?;
@@ -1873,7 +1937,9 @@ impl NetSubsystem {
                 } else {
                     Some(LinuxSockAddr::Unix(out.src_addr))
                 };
-                Ok((out.bytes, src, out.flags))
+                // Linux `af_unix.c` does not emit `MSG_EOR` in `msg_flags` to userspace.
+                let out_flags = MsgFlags::from_bits(out.flags.bits() & !MsgFlags::EOR.bits());
+                Ok((out.bytes, src, out_flags))
             }
             ResolvedSocket::Netlink(id) => {
                 let res = self.netlink.lock().unwrap().recv(id, buf, flags)?;
@@ -2043,7 +2109,8 @@ impl NetSubsystem {
 
         let peek = flags.contains(MsgFlags::PEEK);
         let cloexec = flags.contains(MsgFlags::CMSG_CLOEXEC);
-        let mut out_flags = out.flags;
+        // Linux `af_unix.c` does not emit `MSG_EOR` in `msg_flags` to userspace.
+        let mut out_flags = MsgFlags::from_bits(out.flags.bits() & !MsgFlags::EOR.bits());
         let mut installed_fds = Vec::with_capacity(out.rights.len());
 
         for fd_h in out.rights {
@@ -2121,6 +2188,28 @@ impl NetSubsystem {
                 }
                 InetSocketKey::Udp { id, .. } => {
                     let _ = self.stack.udp_getpeername(id)?;
+                    let (rd, wr) = {
+                        let mut map = self.udp_shutdown.write().unwrap();
+                        let entry = map.entry(id).or_insert((false, false));
+                        entry.0 |= how.shuts_read();
+                        entry.1 |= how.shuts_write();
+                        *entry
+                    };
+                    let mut wake = Readiness::EMPTY;
+                    if how.shuts_read() {
+                        wake |= Readiness::IN | Readiness::RDHUP;
+                    }
+                    if how.shuts_write() {
+                        wake |= Readiness::OUT;
+                    }
+                    if rd && wr {
+                        wake |= Readiness::HUP;
+                    }
+                    if !wake.is_empty() {
+                        let mut deferred = DeferredActions::new();
+                        deferred.push_wake(id.wait_token(), wake);
+                        self.execute_deferred(deferred, Some(vfs), Some(thread));
+                    }
                     Ok(())
                 }
                 InetSocketKey::Icmp { .. } => Err(net_errno::ENOTCONN),
@@ -2373,8 +2462,11 @@ impl FileOps for InetSocketFileOps {
                 Ok(n)
             }
             InetSocketKey::Udp { id, .. } => {
-                let (n, _, _) = self.net.stack.udp_recvfrom(id, buf, MsgFlags::EMPTY)?;
-                Ok(n)
+                match self.net.stack.udp_recvfrom(id, buf, MsgFlags::EMPTY) {
+                    Ok((n, _, _)) => Ok(n),
+                    Err(Errno::EAGAIN) if self.net.udp_is_rd_shutdown(id) => Ok(0),
+                    Err(e) => Err(e),
+                }
             }
             InetSocketKey::Icmp { id, .. } => {
                 let msg = self.net.stack.icmp_recv_echo(id)?;
@@ -2406,6 +2498,9 @@ impl FileOps for InetSocketFileOps {
                 Ok(n)
             }
             InetSocketKey::Udp { id, .. } => {
+                if self.net.udp_is_wr_shutdown(id) {
+                    return Err(Errno::EPIPE);
+                }
                 let (n, actions) = self
                     .net
                     .stack
@@ -2429,7 +2524,17 @@ impl FileOps for InetSocketFileOps {
             InetSocketKey::TcpConn { handle, .. } => {
                 self.net.stack.tcp_poll_readiness(TcpSocketId::Conn(handle))
             }
-            InetSocketKey::Udp { id, .. } => self.net.stack.udp_poll_readiness(id),
+            InetSocketKey::Udp { id, .. } => {
+                let mut r = self.net.stack.udp_poll_readiness(id);
+                let (rd, wr) = self.net.udp_shutdown_flags(id);
+                if rd {
+                    r |= Readiness::IN | Readiness::RDHUP;
+                }
+                if rd && wr {
+                    r |= Readiness::HUP;
+                }
+                r
+            }
             InetSocketKey::Icmp { id, .. } => self.net.stack.icmp_poll_readiness(id),
         };
         readiness_to_poll_events(r)
@@ -2504,6 +2609,7 @@ impl FileOps for InetSocketFileOps {
                 self.net.destroy_wait_queue(wt, ctx.thread);
             }
             InetSocketKey::Udp { id, .. } => {
+                self.net.udp_shutdown.write().unwrap().remove(&id);
                 let _ = self.net.stack.udp_close(id);
                 self.net.waiters.write().unwrap().remove_token(wt);
                 self.net.destroy_wait_queue(wt, ctx.thread);
@@ -2596,7 +2702,29 @@ impl FileOps for UnixSocketFileOps {
                 let ep = decode_unix_endpoint(ctx.backend_id);
                 Ok(self.net.unix.unread_bytes(ep)? as u64)
             }
+            TIOCOUTQ => {
+                let ep = decode_unix_endpoint(ctx.backend_id);
+                Ok(self.net.unix.outq_bytes(ep)? as u64)
+            }
             FIONBIO => self.net.apply_fionbio(ctx, arg),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn ioctl_with_memory(
+        &self,
+        ctx: &IoctlFileContext<'_>,
+        cmd: u64,
+        arg: u64,
+        mem: &dyn GuestMemoryIo,
+    ) -> Result<u64, Errno> {
+        match cmd {
+            TIOCOUTQ => {
+                let ep = decode_unix_endpoint(ctx.backend_id);
+                let n = self.net.unix.outq_bytes(ep)?.min(i32::MAX as usize) as i32;
+                mem.copy_out(arg, &n.to_ne_bytes())?;
+                Ok(0)
+            }
             _ => Err(Errno::ENOTTY),
         }
     }
