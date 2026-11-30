@@ -26,6 +26,7 @@ from rvisor.errors import (
     NotFoundError,
     TimeoutError as RvisorTimeoutError,
     TransportError,
+    UnsupportedOperationError,
 )
 from rvisor.rvrpc_runtime import RvrpError, StatusCode
 from rvisor.types import JobTier, PreemptionOutcome
@@ -230,10 +231,45 @@ class LiveApiTest(unittest.TestCase):
         self.assertEqual([ch.data for ch in chunks], [b"x" * 8, b"x" * 8, b"hi"])
         self.assertEqual([ch.seq for ch in chunks], [0, 1, 2])
 
-        # Resume is not expressible over RVRP and stays on HTTP.
+        # Resume without manifest_digest is not expressible over RVRP and stays on HTTP.
         with self.assertRaises(NotFoundError) as resume:
             c.create_sandbox(mode="resume", job_id="0:999999998", wait_ready=False)
         self.assertNotIn("rvrp:", str(resume.exception))
+
+        # Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
+        with self.assertRaises(NotFoundError) as clone_err:
+            c.create_sandbox(
+                mode="clone",
+                manifest_digest="ab" * 32,
+                tier=JobTier.SPOT,
+                name="py-clone",
+                wait_ready=False,
+            )
+        self.assertIn("rvrp:RestoreSandbox", str(clone_err.exception))
+
+        with self.assertRaises(NotFoundError) as resume_manifest_err:
+            c.create_sandbox(
+                mode="resume",
+                job_id="0:999999997",
+                manifest_digest="ab" * 32,
+                wait_ready=False,
+            )
+        self.assertIn("rvrp:RestoreSandbox", str(resume_manifest_err.exception))
+
+        # Snapshot with fork/stop routes over RVRP SnapshotSandbox.
+        with self.assertRaises(ApiError) as snap_pending:
+            c.snapshot_sandbox(created.id, mode="fork")
+        self.assertEqual(snap_pending.exception.status, 409)
+        self.assertIn("rvrp:SnapshotSandbox", str(snap_pending.exception))
+
+        with self.assertRaises(NotFoundError) as snap_missing:
+            c.snapshot_sandbox("0:999999996", mode="stop")
+        self.assertIn("rvrp:SnapshotSandbox", str(snap_missing.exception))
+
+        # Snapshot with template falls back to HTTP (501) on dual client.
+        with self.assertRaises(UnsupportedOperationError) as snap_tpl:
+            c.snapshot_sandbox(created.id, mode="template")
+        self.assertNotIn("rvrp:", str(snap_tpl.exception))
 
     def test_auth_and_rpc_only(self) -> None:
         with self.assertRaises(ApiError) as bad:
@@ -245,6 +281,9 @@ class LiveApiTest(unittest.TestCase):
         self.assertTrue(only.health().ok)
         sb = only.create_sandbox(wait_ready=False)
         self.assertEqual(only.get_sandbox(sb.id).id, sb.id)
+        with self.assertRaises(UnsupportedOperationError) as only_tpl:
+            only.snapshot_sandbox(sb.id, mode="template")
+        self.assertIn("rvrp:SnapshotSandbox", str(only_tpl.exception))
 
     def test_threads_share_one_connection(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
