@@ -553,3 +553,226 @@ fn cli_flag_parsing_max_tenant_bytes_and_sparse_accounting() {
         .expect_err("missing --max-tenant-bytes value must fail");
     assert!(matches!(err, PagerError::InvalidConfig(_)));
 }
+
+#[test]
+fn present_units_partial_tail_unit_caps_at_blob_size_without_overcharge() {
+    let tmp = UniqueTempDir::new("present-units-partial-tail");
+    let store = Arc::new(MemoryStore::new());
+    let tail_len = 4096u64;
+    let partial_blob_len = UNIT + tail_len;
+    let (blob, data) = make_blob(&store, 0x81, partial_blob_len as usize);
+
+    // Budget equals exact blob length (UNIT + 4096), strictly less than 2 * UNIT.
+    let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    cfg.max_cache_bytes = 4 * MIB;
+    cfg.max_job_bytes = Some(partial_blob_len);
+    cfg.max_tenant_bytes = Some(partial_blob_len);
+    cfg.accounting_mode = CacheAccountingMode::PresentUnits;
+    cfg.boot_id_override = Some("boot-tail".into());
+    let cache = PagerCache::open(cfg, store).unwrap();
+
+    let tenant_a = 801u64;
+    let job1 = JobId::new(1, 1);
+    let job2 = JobId::new(1, 2);
+    cache.register_job_tenant(job1, tenant_a);
+    cache.register_job_tenant(job2, tenant_a);
+
+    // Fault unit 0 -> charged UNIT (256 KiB).
+    let r0 = cache.resolve(job1, blob, 0, 4096).unwrap();
+    assert_eq!(read_at(&r0.file, 0, 4096), data[..4096]);
+    assert_eq!(cache.job_charged_bytes(job1), UNIT);
+    assert_eq!(cache.tenant_bytes(tenant_a), UNIT);
+
+    // Fault partial tail unit 1 -> capped at partial_blob_len (UNIT + 4096), NOT 2 * UNIT.
+    let r1 = cache.resolve(job1, blob, UNIT, tail_len).unwrap();
+    assert_eq!(
+        read_at(&r1.file, UNIT, tail_len as usize),
+        data[UNIT as usize..partial_blob_len as usize]
+    );
+    assert_eq!(cache.job_charged_bytes(job1), partial_blob_len);
+    assert_eq!(cache.tenant_bytes(tenant_a), partial_blob_len);
+
+    // Second job of the same tenant hitting the full blob must not overcharge.
+    let r2 = cache.resolve(job2, blob, 0, partial_blob_len).unwrap();
+    assert_eq!(read_at(&r2.file, 0, partial_blob_len as usize), data);
+    assert_eq!(cache.job_charged_bytes(job2), partial_blob_len);
+    assert_eq!(cache.tenant_bytes(tenant_a), partial_blob_len);
+
+    drop((r0, r1, r2));
+    cache.release_job(job1);
+    assert_eq!(cache.tenant_bytes(tenant_a), partial_blob_len);
+    cache.release_job(job2);
+    assert_eq!(cache.tenant_bytes(tenant_a), 0);
+    assert_eq!(cache.active_tenants(), 0);
+}
+
+#[test]
+fn late_register_job_tenant_preserves_shared_refcount_and_exact_costs() {
+    let tmp = UniqueTempDir::new("late-register-tenant");
+    let store = Arc::new(MemoryStore::new());
+    let shared_len = MIB;
+    // Non-unit-aligned length so `total_len != file_charge(total_len, UNIT)`.
+    let detached_len = UNIT + 4096;
+    let (blob_shared, _) = make_blob(&store, 0x91, shared_len as usize);
+    let (blob_detached, _) = make_blob(&store, 0x92, detached_len as usize);
+    let (filler, _) = make_blob(&store, 0x93, (2 * MIB) as usize);
+
+    let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+    // 2 MiB cache so resolving `filler` evicts unpinned `blob_detached`.
+    cfg.max_cache_bytes = 2 * MIB;
+    cfg.max_job_bytes = Some(8 * MIB);
+    cfg.max_tenant_bytes = Some(8 * MIB);
+    cfg.accounting_mode = CacheAccountingMode::FullBlob;
+    cfg.boot_id_override = Some("boot-late-reg".into());
+    let cache = PagerCache::open(cfg, store).unwrap();
+
+    let tenant_a = 901u64;
+    let job1 = JobId::new(1, 1);
+    let job2_late = JobId::new(1, 2);
+    let job_evictor = JobId::new(1, 3);
+
+    // Job 1 is registered to Tenant A and resolves `blob_shared`.
+    cache.register_job_tenant(job1, tenant_a);
+    let r1 = cache.resolve(job1, blob_shared, 0, 4096).unwrap();
+    assert_eq!(cache.tenant_bytes(tenant_a), shared_len);
+
+    // Job 2 resolves `blob_shared` and `blob_detached` BEFORE calling `register_job_tenant`.
+    let r2_shared = cache.resolve(job2_late, blob_shared, 0, 4096).unwrap();
+    let r2_detached = cache.resolve(job2_late, blob_detached, 0, 4096).unwrap();
+    assert_eq!(cache.tenant_bytes(tenant_a), shared_len);
+
+    // Unpin and evict `blob_detached` while `job2_late` is still active and unregistered.
+    drop(r2_detached);
+    cache.unpin_blob(job2_late, blob_detached);
+    let rf = cache.resolve(job_evictor, filler, 0, 2 * MIB).unwrap();
+    assert!(
+        !cache.contains_blob(&blob_detached),
+        "blob_detached should be evicted before late registration"
+    );
+    drop(rf);
+    cache.release_job(job_evictor);
+
+    // Late-register `job2_late` to Tenant A: acquires refs for both `blob_shared` (deduped)
+    // and detached `blob_detached` (exact `total_len`, NOT `file_charge`).
+    cache.register_job_tenant(job2_late, tenant_a);
+    assert_eq!(
+        cache.tenant_bytes(tenant_a),
+        shared_len + detached_len,
+        "late registration must account detached blob at exact total_len and dedup shared blob"
+    );
+
+    // Releasing `job2_late` must refund ONLY `blob_detached` and keep `blob_shared` charged
+    // for still-active `job1` (no refcount undercount!).
+    drop(r2_shared);
+    cache.release_job(job2_late);
+    assert_eq!(
+        cache.tenant_bytes(tenant_a),
+        shared_len,
+        "releasing late-registered job2 must not prematurely drop job1's shared tenant charge"
+    );
+
+    drop(r1);
+    cache.release_job(job1);
+    assert_eq!(cache.tenant_bytes(tenant_a), 0);
+    assert_eq!(cache.active_tenants(), 0);
+}
+
+#[test]
+fn migrate_job_tenant_transfers_exact_bytes_across_modes_and_detached_gens() {
+    // 1. FullBlob mode with both a live blob and a detached non-unit-aligned blob.
+    {
+        let tmp = UniqueTempDir::new("migrate-fullblob");
+        let store = Arc::new(MemoryStore::new());
+        let detached_len = UNIT + 4096;
+        let live_len = MIB;
+        let (blob_detached, _) = make_blob(&store, 0xa1, detached_len as usize);
+        let (blob_live, _) = make_blob(&store, 0xa2, live_len as usize);
+        let (filler, _) = make_blob(&store, 0xa3, (2 * MIB) as usize);
+
+        let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+        cfg.max_cache_bytes = 2 * MIB;
+        cfg.max_job_bytes = Some(8 * MIB);
+        cfg.max_tenant_bytes = Some(8 * MIB);
+        cfg.accounting_mode = CacheAccountingMode::FullBlob;
+        cfg.boot_id_override = Some("boot-mig-full".into());
+        let cache = PagerCache::open(cfg, store).unwrap();
+
+        let tenant_a = 1001u64;
+        let tenant_b = 1002u64;
+        let job1 = JobId::new(1, 1);
+        let job_evictor = JobId::new(1, 2);
+        cache.register_job_tenant(job1, tenant_a);
+
+        // Resolve `blob_detached`, then unpin & evict it so it becomes a detached generation.
+        let rd = cache.resolve(job1, blob_detached, 0, detached_len).unwrap();
+        drop(rd);
+        cache.unpin_blob(job1, blob_detached);
+        let rf = cache.resolve(job_evictor, filler, 0, 2 * MIB).unwrap();
+        assert!(!cache.contains_blob(&blob_detached));
+        drop(rf);
+        cache.release_job(job_evictor);
+
+        // Also resolve a live blob.
+        let rl = cache.resolve(job1, blob_live, 0, 4096).unwrap();
+        assert_eq!(cache.tenant_bytes(tenant_a), detached_len + live_len);
+
+        // Migrate job1 from Tenant A -> Tenant B: exact byte transfer with zero drift.
+        cache.register_job_tenant(job1, tenant_b);
+        assert_eq!(cache.tenant_bytes(tenant_a), 0);
+        assert_eq!(cache.tenant_bytes(tenant_b), detached_len + live_len);
+        assert_eq!(cache.active_tenants(), 1);
+
+        drop(rl);
+        cache.release_job(job1);
+        assert_eq!(cache.tenant_bytes(tenant_b), 0);
+        assert_eq!(cache.active_tenants(), 0);
+    }
+
+    // 2. PresentUnits mode with both a sparsely faulted live blob and a detached sparse blob.
+    {
+        let tmp = UniqueTempDir::new("migrate-present-units");
+        let store = Arc::new(MemoryStore::new());
+        let (blob_detached, _) = make_blob(&store, 0xb1, (2 * MIB) as usize);
+        let (blob_live, _) = make_blob(&store, 0xb2, (4 * MIB) as usize);
+        let (filler, _) = make_blob(&store, 0xb3, MIB as usize);
+
+        let mut cfg = CacheConfig::new(tmp.path().join("cache"));
+        cfg.max_cache_bytes = MIB;
+        cfg.max_job_bytes = Some(8 * MIB);
+        cfg.max_tenant_bytes = Some(8 * MIB);
+        cfg.accounting_mode = CacheAccountingMode::PresentUnits;
+        cfg.boot_id_override = Some("boot-mig-sparse".into());
+        let cache = PagerCache::open(cfg, store).unwrap();
+
+        let tenant_a = 2001u64;
+        let tenant_b = 2002u64;
+        let job1 = JobId::new(1, 1);
+        let job_evictor = JobId::new(1, 2);
+        cache.register_job_tenant(job1, tenant_a);
+
+        // Fault 1 unit (256 KiB) of `blob_detached`, then unpin & evict it.
+        let rd = cache.resolve(job1, blob_detached, 0, 4096).unwrap();
+        assert_eq!(cache.tenant_bytes(tenant_a), UNIT);
+        drop(rd);
+        cache.unpin_blob(job1, blob_detached);
+        let rf = cache.resolve(job_evictor, filler, 0, MIB).unwrap();
+        assert!(!cache.contains_blob(&blob_detached));
+        drop(rf);
+        cache.release_job(job_evictor);
+
+        // Fault 1 unit (256 KiB) of `blob_live` (4 MiB total).
+        let rl = cache.resolve(job1, blob_live, 0, 4096).unwrap();
+        assert_eq!(cache.tenant_bytes(tenant_a), 2 * UNIT);
+
+        // Migrate job1 from Tenant A -> Tenant B: must transfer 2 * UNIT, NOT 6 MiB!
+        cache.register_job_tenant(job1, tenant_b);
+        assert_eq!(cache.tenant_bytes(tenant_a), 0);
+        assert_eq!(cache.tenant_bytes(tenant_b), 2 * UNIT);
+        assert_eq!(cache.active_tenants(), 1);
+
+        drop(rl);
+        cache.release_job(job1);
+        assert_eq!(cache.tenant_bytes(tenant_b), 0);
+        assert_eq!(cache.active_tenants(), 0);
+    }
+}

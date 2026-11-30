@@ -197,6 +197,13 @@ pub enum CacheAccountingMode {
     /// units (`present_units * unit_size`, capped at `total_len`). Enables large sparse restores
     /// to fit inside tight per-job and per-tenant budgets while charging newly faulted units as
     /// they arrive.
+    ///
+    /// **Trade-off (blob-level presence tracking):** Because presence is tracked per cached
+    /// `(BlobId, generation)` rather than per-job unit sets, if two tenants share the same cached
+    /// blob and one tenant faults additional units, another tenant's subsequent resolves of that
+    /// blob observe the larger `committed_bytes()` and may be charged for (or rejected with
+    /// [`PagerError::QuotaExceeded`] on) those additional units under a tight `max_job_bytes` /
+    /// `max_tenant_bytes` budget.
     PresentUnits,
 }
 
@@ -431,14 +438,21 @@ impl FailureLimiter {
 
 type BlobGenKey = (BlobId, u64);
 
+#[derive(Clone, Copy, Debug)]
+struct HeldGenCharge {
+    job_bytes: u64,
+    tenant_bytes: u64,
+}
+
 /// What one job has been handed: `bytes` only grows, `blobs` tracks the currently-live blob IDs
 /// already paid for (cleared on eviction/detach so a replacement generation is charged again),
 /// and `held_gens` tracks every distinct `(BlobId, generation)` this job has opened (including
-/// unlinked/detached files) so tenant refcounts stay accurate until [`PagerCache::release_job`].
+/// unlinked/detached files) along with its job and tenant costs so tenant refcounts stay accurate
+/// across late registration, tenant migration, and [`PagerCache::release_job`].
 #[derive(Default)]
 struct JobCharge {
     blobs: HashSet<BlobId>,
-    held_gens: HashMap<BlobGenKey, u64>,
+    held_gens: HashMap<BlobGenKey, HeldGenCharge>,
     bytes: u64,
 }
 
@@ -517,51 +531,112 @@ impl CacheState {
 
     #[cfg(debug_assertions)]
     fn debug_assert_accounting_invariants(&self) {
-        for charge in self.charges.values() {
-            let sum: u64 = charge.held_gens.values().copied().sum();
+        let mut expected_refs: HashMap<(TenantId, BlobGenKey), usize> = HashMap::new();
+        for (&job_id, charge) in &self.charges {
+            let sum: u64 = charge.held_gens.values().map(|h| h.job_bytes).sum();
             debug_assert_eq!(charge.bytes, sum, "job charge bytes mismatch");
+            if let Some(&tenant_id) = self.job_tenants.get(&job_id) {
+                for &key in charge.held_gens.keys() {
+                    *expected_refs.entry((tenant_id, key)).or_insert(0) += 1;
+                }
+            }
         }
-        for tenant in self.tenants.values() {
+        let mut actual_ref_entries = 0usize;
+        for (&tenant_id, tenant) in &self.tenants {
             debug_assert!(
                 !tenant.blobs.is_empty(),
                 "empty TenantAccounting should be removed"
             );
             let mut sum = 0u64;
-            for tref in tenant.blobs.values() {
+            for (&key, tref) in &tenant.blobs {
+                actual_ref_entries += 1;
                 debug_assert!(tref.refcount > 0, "zero-refcount TenantBlobRef leaked");
+                let expected = expected_refs.get(&(tenant_id, key)).copied().unwrap_or(0);
+                debug_assert_eq!(
+                    tref.refcount, expected,
+                    "TenantBlobRef refcount mismatch for tenant {tenant_id} key {key:?}"
+                );
                 sum = sum.saturating_add(tref.charged_bytes);
             }
             debug_assert_eq!(tenant.total_bytes, sum, "tenant total_bytes mismatch");
         }
+        debug_assert_eq!(
+            actual_ref_entries,
+            expected_refs.len(),
+            "missing TenantBlobRef entry for registered job held_gens"
+        );
     }
 
-    fn register_job_tenant(&mut self, job_id: JobId, tenant_id: TenantId) {
-        if let Some(&prev_tenant) = self.job_tenants.get(&job_id) {
-            if prev_tenant == tenant_id {
-                return;
+    fn register_job_tenant(
+        &mut self,
+        job_id: JobId,
+        tenant_id: TenantId,
+        accounting_mode: CacheAccountingMode,
+    ) {
+        match self.job_tenants.get(&job_id).copied() {
+            Some(prev_tenant) if prev_tenant == tenant_id => return,
+            Some(prev_tenant) => {
+                // Migrate any already-held generations from `prev_tenant` to `tenant_id`,
+                // preserving the exact `charged_bytes` recorded on `prev_tenant` (handles
+                // `FullBlob`, `PresentUnits`, and detached/evicted generations uniformly).
+                if let Some(charge) = self.charges.get(&job_id) {
+                    let prev_blobs = self.tenants.get(&prev_tenant).map(|t| &t.blobs);
+                    let held_costs: Vec<(BlobGenKey, u64)> = charge
+                        .held_gens
+                        .iter()
+                        .map(|(&key, &held)| {
+                            let exact_cost = prev_blobs
+                                .and_then(|blobs| blobs.get(&key))
+                                .map_or(held.tenant_bytes, |tref| tref.charged_bytes);
+                            (key, exact_cost)
+                        })
+                        .collect();
+                    for &(key, _) in &held_costs {
+                        self.release_tenant_ref(prev_tenant, key);
+                    }
+                    self.job_tenants.insert(job_id, tenant_id);
+                    for (key, cost) in held_costs {
+                        self.acquire_tenant_ref(tenant_id, key, cost);
+                    }
+                    #[cfg(debug_assertions)]
+                    self.debug_assert_accounting_invariants();
+                    return;
+                }
             }
-            // Migrate any already-held generations from `prev_tenant` to `tenant_id`.
-            if let Some(charge) = self.charges.get(&job_id) {
-                let held_keys: Vec<(BlobGenKey, u64)> =
-                    charge.held_gens.iter().map(|(&k, &v)| (k, v)).collect();
-                for (key, _) in &held_keys {
-                    self.release_tenant_ref(prev_tenant, *key);
-                }
+            None => {
+                // Late registration: if `job_id` already resolved blobs before being associated
+                // with `tenant_id`, acquire tenant refs for all its `held_gens` so a later
+                // `release_job` never undercounts or prematurely refunds shared refs.
                 self.job_tenants.insert(job_id, tenant_id);
-                for (key, fallback_cost) in held_keys {
-                    let cost = self
-                        .entries
-                        .get(&key.0)
-                        .filter(|e| e.generation == key.1)
-                        .map_or(fallback_cost, |e| e.presence.total_len);
-                    self.acquire_tenant_ref(tenant_id, key, cost);
+                if let Some(charge) = self.charges.get(&job_id) {
+                    let held_costs: Vec<(BlobGenKey, u64)> = charge
+                        .held_gens
+                        .iter()
+                        .map(|(&key, &held)| {
+                            let live_entry =
+                                self.entries.get(&key.0).filter(|e| e.generation == key.1);
+                            let cost = match (accounting_mode, live_entry) {
+                                (CacheAccountingMode::FullBlob, Some(e)) => e.presence.total_len,
+                                (CacheAccountingMode::PresentUnits, Some(e)) => {
+                                    e.presence.committed_bytes().max(held.tenant_bytes)
+                                }
+                                (_, None) => held.tenant_bytes,
+                            };
+                            (key, cost)
+                        })
+                        .collect();
+                    for (key, cost) in held_costs {
+                        self.acquire_tenant_ref(tenant_id, key, cost);
+                    }
+                    #[cfg(debug_assertions)]
+                    self.debug_assert_accounting_invariants();
                 }
-                #[cfg(debug_assertions)]
-                self.debug_assert_accounting_invariants();
                 return;
             }
         }
         self.job_tenants.insert(job_id, tenant_id);
+        #[cfg(debug_assertions)]
+        self.debug_assert_accounting_invariants();
     }
 
     fn acquire_tenant_ref(&mut self, tenant_id: TenantId, key: BlobGenKey, target_bytes: u64) {
@@ -770,7 +845,7 @@ impl CacheState {
             Some(c) => {
                 let delta = if let Some(entry_gen) = generation {
                     if let Some(&prev) = c.held_gens.get(&(*blob_id, entry_gen)) {
-                        job_target_cost.saturating_sub(prev)
+                        job_target_cost.saturating_sub(prev.job_bytes)
                     } else {
                         job_target_cost
                     }
@@ -856,15 +931,24 @@ impl CacheState {
         charge.blobs.insert(blob_id);
         let newly_held_by_job = match charge.held_gens.get_mut(&key) {
             Some(prev) => {
-                if job_target_cost > *prev {
-                    let diff = job_target_cost - *prev;
-                    *prev = job_target_cost;
+                if job_target_cost > prev.job_bytes {
+                    let diff = job_target_cost - prev.job_bytes;
+                    prev.job_bytes = job_target_cost;
                     charge.bytes = charge.bytes.saturating_add(diff);
+                }
+                if tenant_target_cost > prev.tenant_bytes {
+                    prev.tenant_bytes = tenant_target_cost;
                 }
                 false
             }
             None => {
-                charge.held_gens.insert(key, job_target_cost);
+                charge.held_gens.insert(
+                    key,
+                    HeldGenCharge {
+                        job_bytes: job_target_cost,
+                        tenant_bytes: tenant_target_cost,
+                    },
+                );
                 charge.bytes = charge.bytes.saturating_add(job_target_cost);
                 true
             }
@@ -1329,7 +1413,7 @@ impl PagerCache {
     /// on re-registration for the same tenant; cleaned up on [`Self::release_job`].
     pub fn register_job_tenant(&self, job_id: JobId, tenant_id: TenantId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.register_job_tenant(job_id, tenant_id);
+        guard.register_job_tenant(job_id, tenant_id, self.config.accounting_mode);
     }
 
     /// Return the total cache bytes currently accounted to `tenant_id` across all active jobs of
@@ -2713,20 +2797,14 @@ fn estimate_present_units_target(
     total_len: u64,
     unit_bytes: u64,
 ) -> u64 {
-    let existing_bytes = state
-        .entries
-        .get(blob_id)
-        .map_or(0, |e| e.presence.committed_bytes());
+    let entry = state.entries.get(blob_id);
+    let existing_bytes = entry.map_or(0, |e| e.presence.committed_bytes());
     let Some((first, last)) = unit_range else {
         return existing_bytes;
     };
     let mut missing_bytes = 0u64;
     for u in first..=last {
-        if !state
-            .entries
-            .get(blob_id)
-            .is_some_and(|e| e.presence.is_present(u))
-        {
+        if !entry.is_some_and(|e| e.presence.is_present(u)) {
             let start = u64::from(u).saturating_mul(unit_bytes);
             let end = start.saturating_add(unit_bytes).min(total_len);
             missing_bytes = missing_bytes.saturating_add(end.saturating_sub(start));
