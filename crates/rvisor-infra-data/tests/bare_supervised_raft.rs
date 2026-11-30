@@ -329,6 +329,7 @@ impl BareRaftStack {
                 image: self.data_image,
                 argv,
                 env: Vec::new(),
+                tty: false,
             })
             .expect("put cold boot spec")
             .0
