@@ -4,19 +4,20 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, BalancingPolicy, CertificateKeySource, DomainOwnership,
-    ExposureMode, IngressDirectory, IngressTarget, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes,
+    ExposureMode, IngressDirectory, IngressTarget, IngressWakeupError, IngressWakeupHandler,
+    IngressWakeupRequest, IngressWakeupResult, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes,
     RingIngressRemoteSigner, ServiceAuthMode, TenantQuotaMode, TenantRecord, TenantRegistry,
     build_tls13_server_cert_verify_payload,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{LeaderTerm, TenantId};
+use rvisor_protocol::{JobId, LeaderTerm, TenantId};
 
 const ADMIN_KEY: &str = "router-token-admin-key-01";
 const TENANT_A: u64 = 10;
@@ -130,6 +131,10 @@ fn verify_domain(ingress: &IngressDirectory, tid: TenantId, host: &str) {
 }
 
 fn start_stack() -> ApiServer {
+    start_stack_with_wakeup(None)
+}
+
+fn start_stack_with_wakeup(wakeup: Option<Arc<dyn IngressWakeupHandler>>) -> ApiServer {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let tenants = TenantRegistry::new();
     for (tid, key) in [(TENANT_A, KEY_A), (TENANT_B, KEY_B)] {
@@ -245,12 +250,15 @@ fn start_stack() -> ApiServer {
         )
         .unwrap();
 
-    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+    let mut cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
         .with_api_key(Some(ADMIN_KEY.to_owned()))
         .with_tenants(tenants)
         .with_ingress(ingress)
         .with_certs(certs)
         .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new()));
+    if let Some(handler) = wakeup {
+        cfg = cfg.with_ingress_wakeup_handler(handler);
+    }
     ApiServer::start(cfg).expect("start api")
 }
 
@@ -429,11 +437,6 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
             "/v1/internal/ingress/service-auth/verify",
             r#"{"service_id":"svc-a","token":"x"}"#,
         ),
-        (
-            "POST",
-            "/v1/internal/ingress/wakeup",
-            r#"{"service_id":"svc-a"}"#,
-        ),
         ("GET", "/v1/internal/aliases?network_id=1&alias=a", ""),
         ("GET", "/v1/sandboxes", ""),
         ("POST", "/v1/sandboxes", "{}"),
@@ -554,4 +557,259 @@ fn deleting_all_routes_of_a_service_revokes_its_scoped_router_tokens() {
         "",
     );
     assert_eq!(st, 401);
+}
+
+#[derive(Default)]
+struct RecordingWakeupHandler {
+    calls: Mutex<Vec<IngressWakeupRequest>>,
+}
+
+impl RecordingWakeupHandler {
+    fn take_calls(&self) -> Vec<IngressWakeupRequest> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+impl IngressWakeupHandler for RecordingWakeupHandler {
+    fn wakeup_service(
+        &self,
+        request: &IngressWakeupRequest,
+        ingress: &IngressDirectory,
+    ) -> Result<IngressWakeupResult, IngressWakeupError> {
+        self.calls.lock().unwrap().push(request.clone());
+        Ok(IngressWakeupResult {
+            ready: true,
+            endpoint: "127.0.0.1:9001".parse().unwrap(),
+            job_id: JobId {
+                shard: 0,
+                sequence: 42,
+            },
+            directory_version: ingress.directory_version(),
+        })
+    }
+}
+
+#[test]
+fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
+    let recorder = Arc::new(RecordingWakeupHandler::default());
+    let api = start_stack_with_wakeup(Some(recorder.clone()));
+    let addr = api.local_addr();
+
+    // Mint a scoped router token for (TENANT_A, svc-a).
+    let (st, body) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/services/svc-a/router-tokens",
+        r#"{"label":"wakeup-router-a"}"#,
+    );
+    assert_eq!(st, 201, "{body}");
+    let router_tok = json_str(&body, "token").expect("token");
+    let token_id = json_str(&body, "token_id").expect("token_id");
+
+    // 1. Own service_id succeeds (200) and invokes IngressWakeupHandler with exact service_id.
+    let (st, body) = http_req(
+        addr,
+        Some(&router_tok),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-a","timeout_ms":250}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(r#""ready":true"#), "{body}");
+    assert!(body.contains(r#""endpoint":"127.0.0.1:9001""#), "{body}");
+    let calls = recorder.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].service_id, "svc-a");
+    assert_eq!(calls[0].hostname, None);
+
+    // Own service_id + own hostname also succeeds (200).
+    let (st, body) = http_req(
+        addr,
+        Some(&router_tok),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-a","hostname":"shop.a.example","timeout_ms":250}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    let calls = recorder.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].service_id, "svc-a");
+    assert_eq!(calls[0].hostname.as_deref(), Some("shop.a.example"));
+
+    // 2. Different service_id (same tenant, other tenant, unknown) -> identical 403, ZERO handler calls.
+    let mut denied_bodies = Vec::new();
+    for other in ["svc-a2", "svc-b", "nonexistent-svc"] {
+        let (st, b) = http_req(
+            addr,
+            Some(&router_tok),
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            &format!(r#"{{"service_id":"{other}"}}"#),
+        );
+        assert_eq!(st, 403, "wakeup {other}: {b}");
+        denied_bodies.push(b);
+    }
+    denied_bodies.dedup();
+    assert_eq!(
+        denied_bodies.len(),
+        1,
+        "foreign and unknown services must return identical 403 bodies: {denied_bodies:?}"
+    );
+    assert!(
+        recorder.take_calls().is_empty(),
+        "out-of-scope service_id must never invoke IngressWakeupHandler"
+    );
+
+    // 3. Own service_id with a foreign or unknown hostname -> 403, ZERO handler calls.
+    for foreign_host in [
+        "web-a2.apps.rvisor.local",
+        "shop.b.example",
+        "pending.b.example",
+        "ghost.apps.rvisor.local",
+    ] {
+        let (st, b) = http_req(
+            addr,
+            Some(&router_tok),
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            &format!(r#"{{"service_id":"svc-a","hostname":"{foreign_host}"}}"#),
+        );
+        assert_eq!(st, 403, "wakeup foreign host {foreign_host}: {b}");
+    }
+    assert!(
+        recorder.take_calls().is_empty(),
+        "foreign hostname must never invoke IngressWakeupHandler"
+    );
+
+    // 4. Wrong HTTP method with scoped token -> 405, ZERO handler calls.
+    let (st, _) = http_req(
+        addr,
+        Some(&router_tok),
+        "GET",
+        "/v1/internal/ingress/wakeup",
+        "",
+    );
+    assert_eq!(st, 405);
+    assert!(recorder.take_calls().is_empty());
+
+    // 5. Non-admin tenant API keys -> 403, ZERO handler calls.
+    for tenant_key in [KEY_A, KEY_B] {
+        let (st, b) = http_req(
+            addr,
+            Some(tenant_key),
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            r#"{"service_id":"svc-a"}"#,
+        );
+        assert_eq!(st, 403, "tenant key wakeup: {b}");
+    }
+    assert!(recorder.take_calls().is_empty());
+
+    // 6. Missing, malformed, or unknown token -> 401 (even on invalid JSON body), ZERO handler calls.
+    for (tok, req_body) in [
+        (None, r#"{"service_id":"svc-a"}"#),
+        (None, "not-json"),
+        (Some("rvrt_malformed"), r#"{"service_id":"svc-a"}"#),
+        (
+            Some("rvrt_rt_0000000000000000.deadbeef"),
+            r#"{"service_id":"svc-a"}"#,
+        ),
+        (Some("rvrt_rt_0000000000000000.deadbeef"), "{}"),
+    ] {
+        let (st, b) = http_req(addr, tok, "POST", "/v1/internal/ingress/wakeup", req_body);
+        assert_eq!(st, 401, "unauth wakeup tok={tok:?}: {b}");
+    }
+    assert!(recorder.take_calls().is_empty());
+
+    // 7. Admin API key still works for any service_id (regression check).
+    for svc in ["svc-a", "svc-a2", "svc-b"] {
+        let (st, b) = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            &format!(r#"{{"service_id":"{svc}"}}"#),
+        );
+        assert_eq!(st, 200, "admin wakeup {svc}: {b}");
+    }
+    let admin_calls = recorder.take_calls();
+    assert_eq!(admin_calls.len(), 3);
+    assert_eq!(admin_calls[0].service_id, "svc-a");
+    assert_eq!(admin_calls[1].service_id, "svc-a2");
+    assert_eq!(admin_calls[2].service_id, "svc-b");
+
+    // 8. Explicit revoke -> 401, ZERO handler calls.
+    let (st, b) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "DELETE",
+        &format!("/v1/internal/services/svc-a/router-tokens/{token_id}"),
+        "",
+    );
+    assert_eq!(st, 200, "revoke: {b}");
+    let (st, b) = http_req(
+        addr,
+        Some(&router_tok),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-a"}"#,
+    );
+    assert_eq!(st, 401, "revoked token wakeup: {b}");
+    assert!(
+        recorder.take_calls().is_empty(),
+        "revoked token must never invoke IngressWakeupHandler"
+    );
+}
+
+#[test]
+fn deleting_all_routes_of_a_service_revokes_router_token_for_wakeup() {
+    let recorder = Arc::new(RecordingWakeupHandler::default());
+    let api = start_stack_with_wakeup(Some(recorder.clone()));
+    let addr = api.local_addr();
+
+    let (st, body) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/services/svc-a2/router-tokens",
+        "{}",
+    );
+    assert_eq!(st, 201, "{body}");
+    let tok = json_str(&body, "token").expect("token");
+
+    // Works before route deletion.
+    let (st, b) = http_req(
+        addr,
+        Some(&tok),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-a2"}"#,
+    );
+    assert_eq!(st, 200, "wakeup before delete: {b}");
+    assert_eq!(recorder.take_calls().len(), 1);
+
+    // Delete svc-a2's only route -> auto-revokes router token.
+    let (st, b) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "DELETE",
+        "/v1/ingress/routes?host=web-a2.apps.rvisor.local&tenant_id=10",
+        "",
+    );
+    assert_eq!(st, 200, "delete route: {b}");
+
+    // Wakeup now fails closed with 401 and ZERO handler invocations.
+    let (st, b) = http_req(
+        addr,
+        Some(&tok),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-a2"}"#,
+    );
+    assert_eq!(st, 401, "wakeup after service route delete: {b}");
+    assert!(
+        recorder.take_calls().is_empty(),
+        "auto-revoked token must never invoke IngressWakeupHandler"
+    );
 }

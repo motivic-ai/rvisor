@@ -17,11 +17,13 @@ use rvisor_ring as _;
 
 pub mod bare;
 pub mod cli;
+pub mod console;
 pub mod exposure;
 pub mod family_hook;
 pub mod hooks;
 pub mod imds;
 pub mod journal;
+pub mod peer_auth;
 pub mod pool;
 pub mod probe;
 pub mod stage_trace;
