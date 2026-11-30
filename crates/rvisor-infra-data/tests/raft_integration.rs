@@ -257,7 +257,7 @@ impl RaftDataCluster {
             configure: Box::new(configure),
         };
         cluster
-            .wait_for_leader(Duration::from_secs(30), None)
+            .wait_for_leader(Duration::from_secs(45), None)
             .expect("initial 3-node Raft leader elected");
         cluster
     }
@@ -2879,10 +2879,11 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
         |rcfg| {
             // In unoptimized debug builds (especially 4-vCPU arm64 CI), encoding/restoring +
             // fdatasync'ing a 33 MiB snapshot (including `query_state` during `sync_from_log`)
-            // can exceed the 5s default op timeout; widen Raft timeouts accordingly.
-            rcfg.election_timeout_min_ms = 5_000;
-            rcfg.election_timeout_max_ms = 8_000;
-            rcfg.check_quorum_timeout_ms = 10_000;
+            // can take ~10s; widen Raft election/quorum/op timeouts to avoid spurious elections
+            // and timeouts while synchronous encoding runs.
+            rcfg.election_timeout_min_ms = 12_000;
+            rcfg.election_timeout_max_ms = 15_000;
+            rcfg.check_quorum_timeout_ms = 20_000;
             rcfg.default_timeout = Duration::from_secs(30);
         },
     );
@@ -2958,20 +2959,40 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
         rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES
     );
 
-    // Wait for automatic compaction on the leader to succeed above 31.75 MiB!
+    // Wait for automatic compaction on both live voters to succeed above 31.75 MiB so whichever
+    // voter leads when the lagging follower restarts must stream the >32 MiB chunked snapshot.
     // Auto-compaction fires only once the 66th batch (>= 33 MiB) has been applied, so
     // `snapshot_index` is guaranteed to cover all 33 MiB (> MAX_SNAPSHOT_BYTES = 31.75 MiB).
     let min_oversized_snap_idx = commit_idx;
-    let compact_deadline = Instant::now() + Duration::from_secs(45);
-    while cluster.replicas[&leader_id].raft.snapshot_index() < min_oversized_snap_idx {
+    let compact_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let all_live_compacted = cluster
+            .replicas
+            .iter()
+            .filter(|&(&id, _)| id != lagging_id)
+            .all(|(_, rep)| rep.raft.snapshot_index() >= min_oversized_snap_idx);
+        if all_live_compacted {
+            break;
+        }
         assert!(
             Instant::now() < compact_deadline,
-            "timed out waiting for >32 MiB auto-compaction on leader {leader_id}; snap={} min_snap={min_oversized_snap_idx} commit={commit_idx}",
-            cluster.replicas[&leader_id].raft.snapshot_index()
+            "timed out waiting for >32 MiB auto-compaction on live replicas; snaps={:?} min_snap={min_oversized_snap_idx} commit={commit_idx}",
+            cluster
+                .replicas
+                .iter()
+                .filter(|&(&id, _)| id != lagging_id)
+                .map(|(&id, r)| (id, r.raft.snapshot_index()))
+                .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(50));
     }
-    let leader_snap_idx = cluster.replicas[&leader_id].raft.snapshot_index();
+    let leader_snap_idx = cluster
+        .replicas
+        .iter()
+        .filter(|&(&id, _)| id != lagging_id)
+        .map(|(_, rep)| rep.raft.snapshot_index())
+        .min()
+        .expect("live replicas");
     assert!(leader_snap_idx >= min_oversized_snap_idx);
 
     // Restart the lagging follower: because the leader's log is compacted past the follower's
@@ -3009,14 +3030,20 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
     }
 
     // Transfer leadership to the recovered follower and verify linearizable reads across all
-    // 33 MiB of Ring payloads and all Dict entries.
-    let transferred = cluster.replicas[&leader_id]
-        .raft_log
-        .transfer_leadership(Some(lagging_id), Duration::from_secs(15))
-        .expect("transfer leadership to recovered follower");
-    assert_eq!(transferred, lagging_id);
+    // 33 MiB of Ring payloads and all Dict entries. Query the current leader dynamically in case
+    // leadership rotated between the live voters during 33 MiB debug-build compaction.
+    let current_leader = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("current leader before transfer");
+    if current_leader != lagging_id {
+        let transferred = cluster.replicas[&current_leader]
+            .raft_log
+            .transfer_leadership(Some(lagging_id), Duration::from_secs(30))
+            .expect("transfer leadership to recovered follower");
+        assert_eq!(transferred, lagging_id);
+    }
 
-    let leader_deadline = Instant::now() + Duration::from_secs(15);
+    let leader_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < leader_deadline {
         if cluster.replicas[&lagging_id].raft_log.is_leader()
             && cluster.replicas[&lagging_id].raft_log.read_index().is_ok()
