@@ -15,5 +15,13 @@ rvisor-protocol = { workspace = true }
 sha2 = { workspace = true }
 webpki-roots = { workspace = true }
 
+[[bench]]
+name = "http_keepalive"
+harness = false
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "local_dir_lock"
+harness = false

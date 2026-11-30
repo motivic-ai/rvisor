@@ -11,6 +11,10 @@
 //! - `exec-race`: two threads call `execve` at once; exactly one image runs.
 //! - `exec-script`: fork, child `execveat`s a `#!` script relative to a directory descriptor; its interpreter is `exec-target`.
 //! - `exec-target`: prints `target <argv[2]> <envp[0]>` and exits 42.
+//! - `rwx-fork` (x86-64): an RWX private page holding a libc-shaped `getpid` site is
+//!   shared by `fork`, unshared when the child exits, made hot, then `uname` writes into
+//!   the same page; the guest must read what the kernel wrote.
+//! - `exec-hot` (x86-64): makes an R|X `getpid` site hot, then execs `exec-target`.
 
 #![no_main]
 
@@ -38,6 +42,20 @@ unsafe extern "C" {
     ) -> c_int;
     fn pthread_join(t: usize, ret: *mut *mut c_void) -> c_int;
     fn syscall(n: i64, ...) -> i64;
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        off: i64,
+    ) -> *mut c_void;
+    fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    fn uname(buf: *mut c_void) -> c_int;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -219,6 +237,65 @@ fn mode_exec_race() -> c_int {
     81
 }
 
+/// One private anonymous page with `mov $39,%eax; syscall; ret` at its start, `prot`.
+#[cfg(target_arch = "x86_64")]
+fn getpid_site_page(prot: c_int) -> Option<(*mut u8, extern "C" fn() -> c_int)> {
+    const SITE: [u8; 8] = [0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3];
+    let page = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0) };
+    if page as isize == -1 {
+        return None;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(SITE.as_ptr(), page.cast(), SITE.len()) };
+    if unsafe { mprotect(page, 4096, prot) } != 0 {
+        return None;
+    }
+    Some((page.cast(), unsafe { std::mem::transmute(page) }))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn call_hot(site: extern "C" fn() -> c_int) -> bool {
+    let me = unsafe { getpid() };
+    (0..500).all(|_| site() == me)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn mode_rwx_fork() -> c_int {
+    let Some((page, site)) = getpid_site_page(7) else {
+        return 100;
+    };
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        unsafe { _exit(0) };
+    }
+    if pid < 0 || wait_code(pid) != 0 {
+        return 101;
+    }
+    if !call_hot(site) {
+        return 102;
+    }
+    let buf = unsafe { page.add(2048) };
+    if unsafe { uname(buf.cast()) } != 0 {
+        return 103;
+    }
+    if unsafe { std::slice::from_raw_parts(buf, 6) } != b"Linux\0" {
+        return 104;
+    }
+    say(b"rwx-fork ok\n");
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+fn mode_exec_hot() -> c_int {
+    let Some((_, site)) = getpid_site_page(5) else {
+        return 105;
+    };
+    if !call_hot(site) {
+        return 106;
+    }
+    exec_target();
+    107
+}
+
 fn mode_exec_script() -> c_int {
     let line = b"#!/bin/proc-model exec-target\n";
     let fd = unsafe { open(c"/bin/script".as_ptr(), O_WRONLY_CREAT, 0o755) };
@@ -283,6 +360,10 @@ pub extern "C" fn main(
         Some(b"exec-race") => mode_exec_race(),
         Some(b"exec-script") => mode_exec_script(),
         Some(b"exec-target") => mode_exec_target(&args, envp),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"rwx-fork") => mode_rwx_fork(),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"exec-hot") => mode_exec_hot(),
         _ => 2,
     }
 }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{
     BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_LEAF_SIZE, ExternalRangeStore,
-    LocalDirStore, S3Config, S3Store, Tier, TieredStore,
+    LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
 };
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
@@ -1398,7 +1398,15 @@ fn dispatch_admin_line(line: &str, shared: &DaemonShared) -> String {
     match parts.as_slice() {
         ["PING"] => "PONG".to_owned(),
         ["STATS"] => format!("OK {}", encode_stats(&shared.cache.stats())),
-        ["REGISTER", shard_s, seq_s, tenant_s, epoch_s, vols_s] => {
+        [
+            "REGISTER",
+            shard_s,
+            seq_s,
+            tenant_s,
+            epoch_s,
+            vols_s,
+            peer @ ..,
+        ] => {
             let (Ok(shard), Ok(seq), Ok(tenant), Ok(epoch)) = (
                 shard_s.parse::<u16>(),
                 seq_s.parse::<u64>(),
@@ -1416,7 +1424,7 @@ fn dispatch_admin_line(line: &str, shared: &DaemonShared) -> String {
                     volumes.push(vid);
                 }
             }
-            let reg = SandboxRegistration::new(
+            let mut reg = SandboxRegistration::new(
                 JobId {
                     shard,
                     sequence: seq,
@@ -1425,6 +1433,17 @@ fn dispatch_admin_line(line: &str, shared: &DaemonShared) -> String {
                 PlacementEpoch(epoch),
             )
             .with_volume_allowlist(volumes);
+            for kv in peer {
+                match kv.split_once('=') {
+                    Some(("uid", v)) if let Ok(uid) = v.parse() => {
+                        reg.expected_peer_uid = Some(uid)
+                    }
+                    Some(("pid", v)) if let Ok(pid) = v.parse() => {
+                        reg.expected_peer_pid = Some(pid)
+                    }
+                    _ => return format!("ERR invalid REGISTER peer expectation {kv:?}"),
+                }
+            }
             if let Err(err) = shared.register_sandbox(reg) {
                 return format!("ERR {err}");
             }
@@ -1439,6 +1458,48 @@ fn dispatch_admin_line(line: &str, shared: &DaemonShared) -> String {
                 sequence: seq,
             });
             "OK".to_owned()
+        }
+        ["RECORD", shard_s, seq_s] => {
+            let (Ok(shard), Ok(sequence)) = (shard_s.parse::<u16>(), seq_s.parse::<u64>()) else {
+                return "ERR invalid numeric argument in RECORD".to_owned();
+            };
+            shared
+                .recorders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(JobId { shard, sequence }, WorkingSetRecorder::new());
+            "OK".to_owned()
+        }
+        ["SAVE", shard_s, seq_s] => {
+            let (Ok(shard), Ok(sequence)) = (shard_s.parse::<u16>(), seq_s.parse::<u64>()) else {
+                return "ERR invalid numeric argument in SAVE".to_owned();
+            };
+            let Some(rec) = shared
+                .recorders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&JobId { shard, sequence })
+            else {
+                return "ERR job is not recording".to_owned();
+            };
+            let list = rec.finish();
+            match list.store_to(shared.cache.store().as_ref()) {
+                Ok((id, _)) => format!("OK {} {}", hex_encode(&id.to_bytes()), list.entries.len()),
+                Err(err) => format!("ERR {err}"),
+            }
+        }
+        ["PREFETCH", id_s] => {
+            let Some(id) = parse_blob_id_hex(id_s) else {
+                return "ERR invalid blob id in PREFETCH".to_owned();
+            };
+            match WorkingSetList::load_from(shared.cache.store().as_ref(), &id) {
+                Ok(list) => {
+                    let n = list.entries.len();
+                    shared.prefetch_pool.enqueue(list.entries);
+                    format!("OK {n}")
+                }
+                Err(err) => format!("ERR {err}"),
+            }
         }
         _ => format!("ERR unknown admin command: {line:?}"),
     }
@@ -1510,25 +1571,70 @@ impl PagerAdminClient {
         placement_epoch: PlacementEpoch,
         volume_allowlist: &[u64],
     ) -> Result<(), PagerError> {
-        let vols = if volume_allowlist.is_empty() {
-            "-".to_owned()
-        } else {
-            volume_allowlist
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let cmd = format!(
-            "REGISTER {} {} {} {} {}",
-            job_id.shard, job_id.sequence, tenant_id, placement_epoch.0, vols
+        let cmd = register_line(job_id, tenant_id, placement_epoch, volume_allowlist);
+        self.expect_ok(&cmd, "REGISTER")
+    }
+
+    /// Register `reg` (its job, tenant, epoch, volume allowlist and `SO_PEERCRED` uid / pid
+    /// expectations; bucket grants cannot be sent over this socket).
+    pub fn register(&mut self, reg: &SandboxRegistration) -> Result<(), PagerError> {
+        if !reg.bucket_grants.is_empty() {
+            return Err(PagerError::InvalidRequest(
+                "bucket grants cannot be registered over the admin socket".into(),
+            ));
+        }
+        let mut cmd = register_line(
+            reg.job_id,
+            reg.tenant_id,
+            reg.placement_epoch,
+            &reg.volume_allowlist,
         );
-        let resp = self.round_trip(&cmd)?;
+        if let Some(uid) = reg.expected_peer_uid {
+            cmd.push_str(&format!(" uid={uid}"));
+        }
+        if let Some(pid) = reg.expected_peer_pid {
+            cmd.push_str(&format!(" pid={pid}"));
+        }
+        self.expect_ok(&cmd, "REGISTER")
+    }
+
+    /// Start recording the ranges `job_id` resolves, in first-touch order.
+    pub fn start_recording(&mut self, job_id: JobId) -> Result<(), PagerError> {
+        self.expect_ok(
+            &format!("RECORD {} {}", job_id.shard, job_id.sequence),
+            "RECORD",
+        )
+    }
+
+    /// Stop recording `job_id` and store what it resolved as a [`WorkingSetList`] index blob in
+    /// the pager's backing store; returns the blob's id and its number of ranges.
+    pub fn save_recording(&mut self, job_id: JobId) -> Result<(BlobId, usize), PagerError> {
+        let resp = self.round_trip(&format!("SAVE {} {}", job_id.shard, job_id.sequence))?;
+        let parsed = resp.strip_prefix("OK ").and_then(|rest| {
+            let (id, n) = rest.split_once(' ')?;
+            Some((parse_blob_id_hex(id)?, n.parse().ok()?))
+        });
+        parsed.ok_or_else(|| PagerError::Protocol(format!("unexpected admin SAVE reply: {resp:?}")))
+    }
+
+    /// Queue every range of the [`WorkingSetList`] `ws_blob_id` on the pager's prefetch pool;
+    /// returns how many ranges were queued. The fetches run in the background.
+    pub fn prefetch_working_set(&mut self, ws_blob_id: &BlobId) -> Result<usize, PagerError> {
+        let resp = self.round_trip(&format!("PREFETCH {}", hex_encode(&ws_blob_id.to_bytes())))?;
+        resp.strip_prefix("OK ")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| {
+                PagerError::Protocol(format!("unexpected admin PREFETCH reply: {resp:?}"))
+            })
+    }
+
+    fn expect_ok(&mut self, cmd: &str, what: &str) -> Result<(), PagerError> {
+        let resp = self.round_trip(cmd)?;
         if resp == "OK" {
             Ok(())
         } else {
             Err(PagerError::Protocol(format!(
-                "unexpected admin REGISTER reply: {resp:?}"
+                "unexpected admin {what} reply: {resp:?}"
             )))
         }
     }
@@ -1545,6 +1651,38 @@ impl PagerAdminClient {
             )))
         }
     }
+}
+
+fn register_line(
+    job_id: JobId,
+    tenant_id: TenantId,
+    placement_epoch: PlacementEpoch,
+    volume_allowlist: &[u64],
+) -> String {
+    let vols = if volume_allowlist.is_empty() {
+        "-".to_owned()
+    } else {
+        volume_allowlist
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "REGISTER {} {} {} {} {}",
+        job_id.shard, job_id.sequence, tenant_id, placement_epoch.0, vols
+    )
+}
+
+fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
+    if s.len() != BlobId::WIRE_LEN * 2 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; BlobId::WIRE_LEN];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(BlobId::from_bytes(out))
 }
 
 fn encode_stats(s: &CacheStats) -> String {
@@ -1653,5 +1791,57 @@ mod tests {
             boot_cache_discarded: true,
         };
         assert_eq!(decode_stats(&encode_stats(&s)).unwrap(), s);
+    }
+
+    #[test]
+    fn admin_peer_expectations_and_working_set_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-pager-admin-ws-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let store = Arc::new(rvisor_blob::MemoryStore::new());
+        let daemon = PagerDaemon::new(PagerConfig::new(&dir), store).unwrap();
+        let shared = &daemon.shared;
+        let job = JobId {
+            shard: 1,
+            sequence: 2,
+        };
+
+        assert_eq!(
+            dispatch_admin_line("REGISTER 1 2 3 4 - uid=5 pid=6", shared),
+            "OK"
+        );
+        let reg = shared.lookup_sandbox(job).unwrap();
+        assert_eq!(
+            (reg.expected_peer_uid, reg.expected_peer_pid),
+            (Some(5), Some(6))
+        );
+        assert!(dispatch_admin_line("REGISTER 1 2 3 4 - gid=5", shared).starts_with("ERR"));
+        assert!(dispatch_admin_line("REGISTER 1 2 3 4 - uid=x", shared).starts_with("ERR"));
+
+        assert!(dispatch_admin_line("SAVE 1 2", shared).starts_with("ERR"));
+        assert_eq!(dispatch_admin_line("RECORD 1 2", shared), "OK");
+        let blob = rvisor_blob::hash_data(b"blob");
+        shared.record_fault_if_active(job, blob, 0, 4096);
+        shared.record_fault_if_active(job, blob, 0, 4096);
+        shared.record_fault_if_active(job, blob, 262_144, 4096);
+        let saved = dispatch_admin_line("SAVE 1 2", shared);
+        let (id, n) = saved.strip_prefix("OK ").unwrap().split_once(' ').unwrap();
+        assert_eq!(n, "2");
+        let ws = WorkingSetList::load_from(
+            shared.cache.store().as_ref(),
+            &parse_blob_id_hex(id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ws.entries.len(), 2);
+        assert_eq!(ws.entries[1].offset, 262_144);
+        assert_eq!(
+            dispatch_admin_line(&format!("PREFETCH {id}"), shared),
+            "OK 2"
+        );
+        assert!(dispatch_admin_line("PREFETCH 00", shared).starts_with("ERR"));
+        daemon.shutdown();
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -76,6 +76,8 @@ fn host_gpu(host_gpu_id: u32, host_minor: u32, pci_device_id: u16) -> HostGpuCon
         uuid: GpuUuid::from_bytes([host_minor as u8; 16]),
         total_vram_bytes: 32 << 30,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     }
 }
 
@@ -730,6 +732,8 @@ mod embedded_fds {
                 mig_uuid: GpuUuid::from_bytes(VISIBLE_UUID),
                 memory_bytes: 8 << 30,
             }),
+            guest_uuid: None,
+            guest_pci: None,
         };
         let proxy = NvidiaProxy::with_driver_version_str(
             RealLayoutDriver::default(),
@@ -763,7 +767,7 @@ mod embedded_fds {
 
     #[test]
     fn embedded_descriptor_closed_and_reused_mid_call_stays_the_file_that_was_resolved() {
-        let env = host_vfs();
+        let mut env = host_vfs();
         let proxy = abi_proxy();
         install_nvidia_devices(&env.vfs, &env.thread, &env.dev, Arc::clone(&proxy)).unwrap();
         let open = |path: &[u8]| {
@@ -777,15 +781,15 @@ mod embedded_fds {
         let ctl_broker = driver.fd_of("/dev/nvidiactl", 0);
         let request = nv_iowr(c::NV_ESC_REGISTER_FD, 4);
         let mem = HostMemory(Mutex::new(ctl.to_le_bytes().to_vec()));
-        let register = || {
+        let (vfs, fds, fs_ctx) = (Arc::clone(&env.vfs), Arc::clone(&env.fds), env.fs_ctx);
+        let domain = Arc::clone(env.thread.domain());
+        let mut register = || {
             env.vfs
-                .ioctl_with_memory(&env.thread, &env.fds, gpu, request, MEM_BASE, &mem)
+                .ioctl_with_memory(&mut env.thread, &env.fds, gpu, request, MEM_BASE, &mem)
         };
 
         // A second guest thread at the worst moment: while the driver runs the ioctl it
         // closes `ctl` and gets the number back as a UVM file.
-        let (vfs, fds, fs_ctx) = (Arc::clone(&env.vfs), Arc::clone(&env.fds), env.fs_ctx);
-        let domain = Arc::clone(env.thread.domain());
         *driver.mid_call.lock().unwrap() = Some(Box::new(move |driver| {
             let racer = std::thread::spawn(move || {
                 let thread = domain.register();

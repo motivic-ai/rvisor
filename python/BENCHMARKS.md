@@ -254,3 +254,119 @@ python=3.12.3 iters=4000 create_iters=400 threads=16 server=rvisor-infra-api (re
 - `rvrps://` (TLS 1.3) through the Python SDK (no stdlib way to mint a test certificate; plumbing only).
 - A pooled blocking Python `RVRP` client, `asyncio`, free-threaded CPython.
 - A quiet machine, cross-host network, bare-metal Linux, arm64 hosts.
+
+
+---
+
+# Python `RVRP` v2: Pooled Blocking vs Multiplexed Reader Thread vs HTTP/1.1
+
+## What Was Measured
+
+Same-run comparison of three Python 3.12 stdlib transports against one shared `rvisor-infra-api --rpc-listen` (release build, state-dir backend, API key) to settle the open decision from Step 4:
+
+- `http`: `rvisor.Client(http_url)` — pooled `http.client` keep-alive (`pool_size=16`).
+- `rvrp-mux`: `rvisor.Client(rpc_url)` — production `RvrpClientConn` (`rvrpc_runtime.py`): one multiplexed TCP connection with a dedicated reader thread shared across all caller threads.
+- `rvrp-pool`: `_SyncRvrpPool` (`python/benchmarks/rpc_bench.py`) — bounded LIFO pool (`list + threading.Lock`, `pool_size=16`, `TCP_NODELAY`) of blocking `RVRP` v2 connections with no reader thread, reusing `rvisor.rvisor_edge_rvrpc` request/response codecs and `SandboxInfo` mapping so Python serialization work is identical to `rvrp-mux`.
+
+Before timing each run, `verify_arms` asserts that `http`, `rvrp-mux`, and `rvrp-pool` return identical `job_id` and `state` on `CreateSandbox` (including idempotent `request_id` replay) and `GetSandbox`, and that `NotFoundError` leaves the pooled connection healthy.
+
+Workloads: `4,000` `GetSandbox` and `400` `CreateSandbox` (`wait_ready=False`) calls per arm at `1` and `16` threads, after a 20-call warm-up per thread.
+
+## How to Reproduce
+
+```sh
+cargo build --release --bin rvisor-infra-api && \
+  for i in 1 2 3; do
+    echo "=== RUN $i ==="
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python/src python3 python/benchmarks/rpc_bench.py
+  done
+```
+
+## Environment
+
+- **Benchmark source:** `python/benchmarks/rpc_bench.py`
+- **Commit measured:** `devex-py-rpc-bench` based on `origin/main` `6ff75263` (squashed when merged; exact code in this PR).
+- **Toolchain:** CPython `3.12.3` (stdlib only, zero external packages); `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` profile for `rvisor-infra-api`.
+- **Machine & OS:** x86-64 Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM), AMD Ryzen 9 9950X3D (16 cores / 32 logical threads), 78 GiB RAM. Shared host; 1-minute / 5-minute / 15-minute load averages were `(3.86, 4.43, 6.50)`, `(4.82, 4.62, 6.53)`, and `(5.68, 4.81, 6.58)` across the 3 runs.
+- **Server:** one `target/release/rvisor-infra-api --listen 127.0.0.1:0 --rpc-listen 127.0.0.1:0 --state-dir <fresh temp dir> --api-key <key>` per run, shared by all three arms.
+
+## Summary (3 Back-to-Back Runs, Min–Max Spread, req/s)
+
+| Workload | `http` | `rvrp-mux` | `rvrp-pool` | `rvrp-pool / http` (per run) | `rvrp-pool / rvrp-mux` (per run) | `rvrp-mux / http` (per run) |
+|---|---:|---:|---:|---|---|---|
+| 1T `GetSandbox` | 4,138 – 4,300 | 4,675 – 7,859 | 6,303 – 10,799 | 1.49x, 2.40x, 2.51x | 1.35x, 1.26x, 2.12x | 1.11x, 1.90x, 1.19x |
+| 16T `GetSandbox` | 2,541 – 3,585 | 3,622 – 3,946 | 3,390 – 3,449 | 0.95x, 1.16x, 1.36x | 0.86x, 0.92x, 0.95x | 1.10x, 1.26x, 1.43x |
+| 1T `CreateSandbox` | 276 – 500 | 378 – 455 | 272 – 505 | 1.83x, 0.91x, 0.73x | 1.11x, 1.18x, 0.72x | 1.65x, 0.77x, 1.02x |
+| 16T `CreateSandbox` | 374 – 517 | 410 – 483 | 404 – 615 | 1.13x, 1.19x, 1.08x | 1.42x, 1.34x, 0.84x | 0.79x, 0.89x, 1.29x |
+
+Latency spreads (p50 / p99):
+
+| Workload | `http` p50 / p99 | `rvrp-mux` p50 / p99 | `rvrp-pool` p50 / p99 |
+|---|---|---|---|
+| 1T `GetSandbox` | 221.7–227.6 us / 351.9–513.6 us | 99.4–208.3 us / 304.5–460.9 us | 67.1–152.5 us / 236.0–325.2 us |
+| 16T `GetSandbox` | 3.76–5.01 ms / 12.3–21.4 ms | 3.80–4.57 ms / 10.3–13.1 ms | 3.78–4.30 ms / 10.4–16.0 ms |
+| 1T `CreateSandbox` | 1.94–2.77 ms / 3.1–12.2 ms | 2.06–2.11 ms / 5.8–8.6 ms | 1.92–2.68 ms / 3.2–12.0 ms |
+| 16T `CreateSandbox` | 16.4–22.1 ms / 163.2–439.7 ms | 29.7–35.6 ms / 42.5–73.9 ms | 12.1–20.5 ms / 135.9–304.5 ms |
+
+## Raw Output
+
+```text
+=== RUN 1 ===
+python=3.12.3 iters=4000 create_iters=400 threads=16 pool_size=16 loadavg=(3.86, 4.43, 6.50) server=rvisor-infra-api (release, state-dir backend, api key)
+1T GetSandbox        | http      |     4230 req/s | mean    235.4 us | p50    227.6 us | p95    293.6 us | p99    351.9 us
+1T GetSandbox        | rvrp-mux  |     4675 req/s | mean    212.9 us | p50    205.6 us | p95    258.8 us | p99    304.5 us
+1T GetSandbox        | rvrp-pool |     6303 req/s | mean    157.7 us | p50    152.5 us | p95    194.1 us | p99    236.0 us
+16T GetSandbox       | http      |     3585 req/s | mean   4325.8 us | p50   3760.3 us | p95   8821.6 us | p99  12281.0 us
+16T GetSandbox       | rvrp-mux  |     3946 req/s | mean   3995.1 us | p50   3803.2 us | p95   7090.4 us | p99  10321.7 us
+16T GetSandbox       | rvrp-pool |     3390 req/s | mean   4574.6 us | p50   4111.6 us | p95  10176.9 us | p99  13990.2 us
+1T CreateSandbox     | http      |      276 req/s | mean   3621.7 us | p50   2766.9 us | p95   7568.9 us | p99  12168.8 us
+1T CreateSandbox     | rvrp-mux  |      455 req/s | mean   2193.8 us | p50   2063.4 us | p95   2641.5 us | p99   5812.9 us
+1T CreateSandbox     | rvrp-pool |      505 req/s | mean   1979.1 us | p50   1916.9 us | p95   2201.0 us | p99   3232.9 us
+16T CreateSandbox    | http      |      516 req/s | mean  24992.3 us | p50  17378.0 us | p95  42581.3 us | p99 255634.7 us
+16T CreateSandbox    | rvrp-mux  |      410 req/s | mean  38616.6 us | p50  35640.6 us | p95  60295.9 us | p99  72136.7 us
+16T CreateSandbox    | rvrp-pool |      581 req/s | mean  20871.3 us | p50  15456.2 us | p95  27808.5 us | p99 304537.3 us
+=== RUN 2 ===
+python=3.12.3 iters=4000 create_iters=400 threads=16 pool_size=16 loadavg=(4.82, 4.62, 6.53) server=rvisor-infra-api (release, state-dir backend, api key)
+1T GetSandbox        | http      |     4138 req/s | mean    240.7 us | p50    224.3 us | p95    340.5 us | p99    407.8 us
+1T GetSandbox        | rvrp-mux  |     7859 req/s | mean    126.5 us | p50     99.4 us | p95    256.4 us | p99    460.9 us
+1T GetSandbox        | rvrp-pool |     9925 req/s | mean    100.0 us | p50     68.7 us | p95    237.3 us | p99    325.2 us
+16T GetSandbox       | http      |     2962 req/s | mean   5233.8 us | p50   4211.4 us | p95  12520.9 us | p99  18201.2 us
+16T GetSandbox       | rvrp-mux  |     3724 req/s | mean   4146.3 us | p50   4570.1 us | p95   6660.7 us | p99  10655.9 us
+16T GetSandbox       | rvrp-pool |     3441 req/s | mean   4574.1 us | p50   4302.3 us | p95   8211.5 us | p99  10364.7 us
+1T CreateSandbox     | http      |      500 req/s | mean   1996.7 us | p50   1939.3 us | p95   2335.0 us | p99   3059.5 us
+1T CreateSandbox     | rvrp-mux  |      383 req/s | mean   2608.6 us | p50   2109.2 us | p95   6229.8 us | p99   8438.8 us
+1T CreateSandbox     | rvrp-pool |      453 req/s | mean   2204.1 us | p50   2109.8 us | p95   2748.7 us | p99   3813.7 us
+16T CreateSandbox    | http      |      517 req/s | mean  23217.1 us | p50  16360.7 us | p95  19838.4 us | p99 439731.9 us
+16T CreateSandbox    | rvrp-mux  |      460 req/s | mean  34310.6 us | p50  35080.7 us | p95  38145.1 us | p99  42458.4 us
+16T CreateSandbox    | rvrp-pool |      615 req/s | mean  21210.5 us | p50  12060.9 us | p95  48287.8 us | p99 220180.5 us
+=== RUN 3 ===
+python=3.12.3 iters=4000 create_iters=400 threads=16 pool_size=16 loadavg=(5.68, 4.81, 6.58) server=rvisor-infra-api (release, state-dir backend, api key)
+1T GetSandbox        | http      |     4300 req/s | mean    231.6 us | p50    221.7 us | p95    402.1 us | p99    513.6 us
+1T GetSandbox        | rvrp-mux  |     5099 req/s | mean    193.8 us | p50    208.3 us | p95    337.7 us | p99    443.2 us
+1T GetSandbox        | rvrp-pool |    10799 req/s | mean     89.7 us | p50     67.1 us | p95    205.0 us | p99    284.0 us
+16T GetSandbox       | http      |     2541 req/s | mean   6108.2 us | p50   5013.0 us | p95  14259.7 us | p99  21398.6 us
+16T GetSandbox       | rvrp-mux  |     3622 req/s | mean   4345.0 us | p50   4380.7 us | p95   8245.2 us | p99  13080.3 us
+16T GetSandbox       | rvrp-pool |     3449 req/s | mean   4534.5 us | p50   3777.8 us | p95  10635.7 us | p99  16011.4 us
+1T CreateSandbox     | http      |      371 req/s | mean   2693.8 us | p50   2209.6 us | p95   5604.0 us | p99   8260.7 us
+1T CreateSandbox     | rvrp-mux  |      378 req/s | mean   2639.3 us | p50   2094.6 us | p95   6830.8 us | p99   8600.6 us
+1T CreateSandbox     | rvrp-pool |      272 req/s | mean   3671.1 us | p50   2677.2 us | p95   8766.1 us | p99  11973.8 us
+16T CreateSandbox    | http      |      374 req/s | mean  37929.9 us | p50  22139.9 us | p95 117034.2 us | p99 163206.5 us
+16T CreateSandbox    | rvrp-mux  |      483 req/s | mean  32591.8 us | p50  29674.7 us | p95  63197.0 us | p99  73903.3 us
+16T CreateSandbox    | rvrp-pool |      404 req/s | mean  34482.7 us | p50  20462.7 us | p95  97218.1 us | p99 135931.5 us
+```
+
+## Decision
+
+- **Keep the multiplexed `RvrpClientConn` (`rvrp-mux`) as the production Python `RVRP` v2 transport (`python/src/rvisor/rpc.py`).**
+  - **Decided at 16T `GetSandbox` (non-overlapping ranges):** `rvrp-mux` (`3,622–3,946` req/s) beat both `http` (`2,541–3,585` req/s; `1.10x`, `1.26x`, `1.43x`) and `rvrp-pool` (`3,390–3,449` req/s; `rvrp-pool / rvrp-mux` = `0.86x`, `0.92x`, `0.95x`) in all 3 runs. Unlike Rust (where blocking threads run in parallel across cores without a GIL), under CPython 3.12's GIL 16 threads contending across 16 pooled sockets and a pool lock did not beat one multiplexed connection with a single reader thread.
+  - **Decided at 1T `GetSandbox` (`RVRP` v2 vs `HTTP/1.1`, non-overlapping ranges):** both `rvrp-pool` (`6,303–10,799` req/s; `1.49x–2.51x`) and `rvrp-mux` (`4,675–7,859` req/s; `1.11x–1.90x`) beat `http` (`4,138–4,300` req/s) in all 3 runs, closing the 1T `RVRP` vs `HTTP/1.1` question left open under heavy load in Step 4.
+  - **Not decided by non-overlapping spread at 1T (`rvrp-pool` vs `rvrp-mux`):** `rvrp-pool` won all 3 paired 1T `GetSandbox` runs (`1.35x`, `1.26x`, `2.12x`) with lower p50 (`67.1–152.5` us vs `99.4–208.3` us) and lower p99 (`236.0–325.2` us vs `304.5–460.9` us) in every run by avoiding the reader-thread wakeup and `queue.Queue` handoff, but the 3-run min–max throughput ranges overlap (`6,303–10,799` vs `4,675–7,859` req/s).
+  - **Simplicity:** keeping `RvrpClientConn` avoids maintaining a second `RVRP` wire client in Python alongside the vendored `rvrpc_runtime.py` (which is still required for `StreamExec` bidirectional streaming and `PING`).
+  - **Not decided on `CreateSandbox`:** at both 1T (`272–505` req/s across all arms) and 16T (`374–615` req/s across all arms), throughput ranges overlap because the workload is bound by the server's durable log append.
+  - **TLS caveat:** `RvrpClientConn` shares one `ssl.SSLSocket` between its reader thread and caller threads, which is not guaranteed thread-safe by OpenSSL/CPython. `rvrps://` was not measured here; if `rvrps://` exhibits concurrent-read/write failures under TLS 1.3, moving unary calls to a pooled blocking client (one socket per in-flight call) remains the clean fallback.
+
+## Not Measured Here
+
+- `rvrps://` (TLS 1.3) concurrent safety and throughput.
+- Free-threaded CPython (3.13t/3.14t without the GIL) or `asyncio`.
+- Bare-metal Linux, arm64 Linux / macOS hosts, or cross-host networks.
