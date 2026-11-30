@@ -7,16 +7,17 @@ use std::sync::Arc;
 
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIGCHLD, SIGKILL,
-    SIGSTOP, SIGUSR1, SIGUSR2, SS_DISABLE, SigInfo, SigSet, SignalStack,
+    SIGSTOP, SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
 };
-use rvisor_kernel_core::kind::{AddressSpace, FdTable, FsContext};
+use rvisor_kernel_core::kind::{AddressSpace, FdTable, FileDescription, FsContext, WaitQueue};
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, TableConfig, held_lock_count};
 use rvisor_kernel_task::{
-    ClockId, Deadline, ExitStatus, ForkOptions, MINSIGSTKSZ_ARM64, PlainSigAction, QueuedSigInfo,
-    RESTART_FLAG_BYPASS_SECCOMP, RLIMIT_NOFILE, RLimit, ROBUST_LIST_HEAD_SIZE, RestartKind,
-    RestartRecord, SignalHandlersSnapshot, TASK_TREE_SNAPSHOT_MAGIC, TaskFpState, TaskGeneralRegs,
-    TaskHandleSet, TaskResourceIds, TaskTables, TaskTreeSnapshot, TaskTreeSnapshotError,
-    ThreadCloneOptions, ThreadGroupLifecycleSnapshot, WNOHANG, wexitstatus, wifexited,
+    ClockId, Deadline, ExitStatus, FUTEX_TID_MASK, ForkOptions, MINSIGSTKSZ_ARM64, PlainSigAction,
+    QueuedSigInfo, RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
+    RLIMIT_NOFILE, RLimit, ROBUST_LIST_HEAD_SIZE, RestartKind, RestartRecord,
+    SignalHandlersSnapshot, TASK_TREE_SNAPSHOT_MAGIC, TaskFpState, TaskGeneralRegs, TaskHandleSet,
+    TaskResourceIds, TaskTables, TaskTreeSnapshot, TaskTreeSnapshotError, ThreadCloneOptions,
+    ThreadGroupLifecycleSnapshot, WNOHANG, wexitstatus, wifexited,
 };
 
 fn make_siginfo(signo: i32, code: i32, byte: u8) -> SigInfo {
@@ -132,17 +133,17 @@ fn test1_multiprocess_fork_tree_zombies_pgid_sid_subreaper() {
             restored_resource_map.insert(tid, ids);
             TaskHandleSet {
                 address_space: if ids.address_space_id != 0 {
-                    Handle::<AddressSpace>::from_raw_parts(ids.address_space_id, 1)
+                    Handle::<AddressSpace>::from_raw_parts(ids.address_space_id - 1, 1)
                 } else {
                     Handle::INVALID
                 },
                 fd_table: if ids.fd_table_id != 0 {
-                    Handle::<FdTable>::from_raw_parts(ids.fd_table_id, 1)
+                    Handle::<FdTable>::from_raw_parts(ids.fd_table_id - 1, 1)
                 } else {
                     Handle::INVALID
                 },
                 fs_context: if ids.fs_context_id != 0 {
-                    Handle::<FsContext>::from_raw_parts(ids.fs_context_id, 1)
+                    Handle::<FsContext>::from_raw_parts(ids.fs_context_id - 1, 1)
                 } else {
                     Handle::INVALID
                 },
@@ -157,20 +158,21 @@ fn test1_multiprocess_fork_tree_zombies_pgid_sid_subreaper() {
     assert_eq!(rt.sandbox_epoch(), epoch);
     assert_eq!(restored.thread_groups.len(), 4);
     assert_eq!(restored.tasks.len(), 3);
+    // 1-based slot IDs: slot N -> N + 1, Handle::INVALID -> 0.
     assert_eq!(
         restored_resource_map[&1],
         TaskResourceIds {
-            address_space_id: 10,
-            fs_context_id: 30,
-            fd_table_id: 20,
+            address_space_id: 11,
+            fs_context_id: 31,
+            fd_table_id: 21,
         }
     );
     assert_eq!(
         restored_resource_map[&2],
         TaskResourceIds {
-            address_space_id: 11,
-            fs_context_id: 31,
-            fd_table_id: 21,
+            address_space_id: 12,
+            fs_context_id: 32,
+            fd_table_id: 22,
         }
     );
 
@@ -906,4 +908,475 @@ fn test4_adversarial_validation_and_corrupt_codec() {
 
     // Suppress unused import warnings if any helper was only used in assertions.
     let _ = (SIGCHLD, SS_DISABLE, RestartRecord::default());
+}
+
+#[test]
+fn test5_slot_zero_resource_ids_and_process_group_ops() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+
+    // Must-Fix 5: Slot 0 (`Handle::from_raw_parts(0, 1)`) must NOT collide with `Handle::INVALID` (0).
+    let slot0_handles = TaskHandleSet {
+        address_space: Handle::<AddressSpace>::from_raw_parts(0, 1),
+        fd_table: Handle::<FdTable>::from_raw_parts(0, 1),
+        fs_context: Handle::INVALID,
+        ..TaskHandleSet::default()
+    };
+    let ids = TaskResourceIds::from_handle_set(slot0_handles);
+    assert_eq!(ids.address_space_id, 1);
+    assert_eq!(ids.fd_table_id, 1);
+    assert_eq!(ids.fs_context_id, 0);
+
+    let init = tables.spawn_init_process(&thread, slot0_handles).unwrap();
+    let child_a = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let child_b = tables
+        .fork_process(&child_a.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    // Put child_a and child_b in pgid = child_a.tgid (2) within init's session (1).
+    assert_eq!(tables.set_pgid(child_a.thread_group, 0), Ok(2));
+    assert_eq!(tables.set_pgid(child_b.thread_group, 2), Ok(2));
+
+    let live_owners = [
+        (init.task, &init.owner),
+        (child_a.task, &child_a.owner),
+        (child_b.task, &child_b.owner),
+    ];
+    let snap = tables
+        .capture_task_tree_snapshot(&thread, &live_owners, |_, h| {
+            TaskResourceIds::from_handle_set(h)
+        })
+        .unwrap();
+    let decoded = TaskTreeSnapshot::decode(&snap.encode()).unwrap();
+
+    let mut restored_ids = HashMap::new();
+    let restored = TaskTables::restore_task_tree_snapshot(
+        Arc::clone(&domain),
+        TableConfig::small(),
+        &thread,
+        &decoded,
+        |tid, r_ids| {
+            restored_ids.insert(tid, r_ids);
+            TaskHandleSet {
+                address_space: if r_ids.address_space_id != 0 {
+                    Handle::<AddressSpace>::from_raw_parts(r_ids.address_space_id - 1, 1)
+                } else {
+                    Handle::INVALID
+                },
+                fd_table: if r_ids.fd_table_id != 0 {
+                    Handle::<FdTable>::from_raw_parts(r_ids.fd_table_id - 1, 1)
+                } else {
+                    Handle::INVALID
+                },
+                fs_context: if r_ids.fs_context_id != 0 {
+                    Handle::<FsContext>::from_raw_parts(r_ids.fs_context_id - 1, 1)
+                } else {
+                    Handle::INVALID
+                },
+                ..TaskHandleSet::default()
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(restored_ids[&1], ids);
+    let rt = &restored.tables;
+    let restored_init_handles = rt.task_handles(&thread, restored.tasks[&1].0).unwrap();
+    assert_eq!(
+        restored_init_handles.address_space,
+        Handle::<AddressSpace>::from_raw_parts(0, 1)
+    );
+    assert_eq!(
+        restored_init_handles.fd_table,
+        Handle::<FdTable>::from_raw_parts(0, 1)
+    );
+    assert!(restored_init_handles.fs_context.is_invalid());
+
+    // Nit 3: Verify `kill_process_group` and `set_sid` work on the restored process tree.
+    let delivered = rt
+        .kill_process_group(2, SIGUSR1, make_siginfo(SIGUSR1, -1, 0x77), &thread)
+        .unwrap();
+    assert_eq!(delivered, 2);
+    assert!(rt.has_deliverable_signal(&restored.tasks[&2].1, &thread));
+    assert!(rt.has_deliverable_signal(&restored.tasks[&3].1, &thread));
+    assert!(!rt.has_deliverable_signal(&restored.tasks[&1].1, &thread));
+
+    // child_b (tgid 3) is NOT a process group leader (pgid == 2), so set_sid() succeeds!
+    assert_eq!(rt.set_sid(restored.thread_groups[&3]), Ok(3));
+    assert_eq!(
+        rt.thread_group_pgid_sid(restored.thread_groups[&3]),
+        Some((3, 3))
+    );
+    // child_a (tgid 2) IS a process group leader (pgid == 2), so set_sid() fails with EPERM.
+    assert!(rt.set_sid(restored.thread_groups[&2]).is_err());
+}
+
+#[test]
+fn test6_must_fix_and_should_fix_validation_regressions() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+
+    let init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let mut child = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let live_owners = [(init.task, &init.owner), (child.task, &child.owner)];
+    let valid = tables
+        .capture_task_tree_snapshot(&thread, &live_owners, |_, h| {
+            TaskResourceIds::from_handle_set(h)
+        })
+        .unwrap();
+
+    // Must-Fix 1: Cross-group PID/TID collision (tg2 is Zombie, tg3 has worker tid == 2).
+    {
+        let mut bad = valid.clone();
+        // Make tg2 a zombie (no tasks).
+        bad.thread_groups[1].lifecycle = ThreadGroupLifecycleSnapshot::Zombie { wait_status: 0 };
+        bad.thread_groups[1].member_tids.clear();
+        // Add tg3 (alive, leader tid 3 + worker tid 2 colliding with tg2's tgid!).
+        let mut tg3 = valid.thread_groups[1].clone();
+        tg3.tgid = 3;
+        tg3.pgid = 3;
+        tg3.sid = 1;
+        tg3.member_tids = vec![3, 2];
+        bad.thread_groups[0].child_tgids.push(3);
+        bad.thread_groups.push(tg3);
+        let mut t3 = valid.tasks[1].clone();
+        t3.tid = 3;
+        t3.tgid = 3;
+        let mut t_collide = valid.tasks[1].clone();
+        t_collide.tid = 2;
+        t_collide.tgid = 3;
+        bad.tasks = vec![valid.tasks[0].clone(), t3, t_collide];
+        bad.next_tid = 10;
+        assert!(matches!(
+            bad.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+
+    // Must-Fix 2: Invalid pgid / sid (0, > FUTEX_TID_MASK, >= next_tid).
+    for (pgid, sid) in [
+        (0, 1),
+        (1, 0),
+        (FUTEX_TID_MASK + 1, 1),
+        (1, FUTEX_TID_MASK + 1),
+        (valid.next_tid, 1),
+        (1, valid.next_tid),
+    ] {
+        let mut bad = valid.clone();
+        bad.thread_groups[1].pgid = pgid;
+        bad.thread_groups[1].sid = sid;
+        assert!(
+            matches!(bad.validate(), Err(TaskTreeSnapshotError::Validation(_))),
+            "pgid={pgid}, sid={sid} must be rejected"
+        );
+    }
+
+    // Must-Fix 4: RestartRecord raw pinned handles, unknown flags, invalid clock_id.
+    {
+        // Reject non-invalid pinned_wait_queue, pinned_fd0, pinned_fd1 in validate().
+        let mut bad_wq = valid.clone();
+        bad_wq.tasks[1].restart.pinned_wait_queue = Handle::<WaitQueue>::from_raw_parts(0, 1);
+        assert!(matches!(
+            bad_wq.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        let mut bad_fd0 = valid.clone();
+        bad_fd0.tasks[1].restart.pinned_fd0 = Handle::<FileDescription>::from_raw_parts(1, 1);
+        assert!(matches!(
+            bad_fd0.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        let mut bad_fd1 = valid.clone();
+        bad_fd1.tasks[1].restart.pinned_fd1 = Handle::<FileDescription>::from_raw_parts(2, 1);
+        assert!(matches!(
+            bad_fd1.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        // Reject unknown flags bit.
+        let mut bad_flags = valid.clone();
+        bad_flags.tasks[1].restart.flags = RESTART_FLAG_ACTIVE | (1 << 31);
+        assert!(matches!(
+            bad_flags.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        // Reject invalid clock_id when RESTART_FLAG_DEADLINE_ARMED is set.
+        let mut bad_clk = valid.clone();
+        bad_clk.tasks[1].restart.flags = RESTART_FLAG_ACTIVE | RESTART_FLAG_DEADLINE_ARMED;
+        bad_clk.tasks[1].restart.clock_id = 999;
+        assert!(matches!(
+            bad_clk.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        // Capture also refuses non-invalid pinned handles in RestartRecord.
+        tables
+            .restart_record_mut(&mut child.owner)
+            .pinned_wait_queue = Handle::<WaitQueue>::from_raw_parts(0, 1);
+        let live_owners_ref = [(init.task, &init.owner), (child.task, &child.owner)];
+        assert!(matches!(
+            tables.capture_task_tree_snapshot(&thread, &live_owners_ref, |_, h| {
+                TaskResourceIds::from_handle_set(h)
+            }),
+            Err(TaskTreeSnapshotError::UnsupportedState { tgid: 2, .. })
+        ));
+        tables.restart_record_mut(&mut child.owner).clear();
+    }
+
+    // Should-Fix 1: Pending SIGKILL and duplicate standard signals rejected in validate().
+    {
+        let mut bad_kill_g = valid.clone();
+        bad_kill_g.thread_groups[0]
+            .group_pending
+            .push(QueuedSigInfo {
+                signo: SIGKILL,
+                ..QueuedSigInfo::default()
+            });
+        assert!(matches!(
+            bad_kill_g.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        let mut bad_kill_t = valid.clone();
+        bad_kill_t.tasks[0].task_pending.push(QueuedSigInfo {
+            signo: SIGKILL,
+            ..QueuedSigInfo::default()
+        });
+        assert!(matches!(
+            bad_kill_t.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        let mut bad_dup_std = valid.clone();
+        bad_dup_std.tasks[0].task_pending.push(QueuedSigInfo {
+            signo: SIGUSR1,
+            ..QueuedSigInfo::default()
+        });
+        bad_dup_std.tasks[0].task_pending.push(QueuedSigInfo {
+            signo: SIGUSR1,
+            ..QueuedSigInfo::default()
+        });
+        assert!(matches!(
+            bad_dup_std.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+
+        // Duplicate RT signals (>= 32) ARE allowed.
+        let mut ok_dup_rt = valid.clone();
+        ok_dup_rt.tasks[0].task_pending.push(QueuedSigInfo {
+            signo: 40,
+            ..QueuedSigInfo::default()
+        });
+        ok_dup_rt.tasks[0].task_pending.push(QueuedSigInfo {
+            signo: 40,
+            ..QueuedSigInfo::default()
+        });
+        assert_eq!(ok_dup_rt.validate(), Ok(()));
+    }
+
+    // Should-Fix 2: Invalid sigaltstack_flags and has_saved_sigmask rejected.
+    for bad_flags in [SS_ONSTACK, 0x1234] {
+        let mut bad = valid.clone();
+        bad.tasks[0].private_state.sigaltstack_flags = bad_flags;
+        assert!(matches!(
+            bad.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+    {
+        let mut bad = valid.clone();
+        bad.tasks[0].private_state.has_saved_sigmask = 2;
+        assert!(matches!(
+            bad.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+
+    // Should-Fix 4: Extra/unmatched handle in live_owners rejected by capture.
+    {
+        let other_tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+        let f1 = other_tables
+            .spawn_init_process(&thread, TaskHandleSet::default())
+            .unwrap();
+        let f2 = other_tables
+            .fork_process(&f1.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let f3 = other_tables
+            .fork_process(&f2.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        // `f3.task` has a distinct raw slot index not present in `tables`.
+        let extra_owners = [
+            (init.task, &init.owner),
+            (child.task, &child.owner),
+            (f3.task, &f3.owner),
+        ];
+        assert!(matches!(
+            tables.capture_task_tree_snapshot(&thread, &extra_owners, |_, h| {
+                TaskResourceIds::from_handle_set(h)
+            }),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+
+    // Should-Fix 5: Mismatched address_space_id within same ThreadGroup rejected.
+    {
+        let mut bad = valid.clone();
+        bad.thread_groups[1].member_tids.push(3);
+        let mut worker = bad.tasks[1].clone();
+        worker.tid = 3;
+        worker.tgid = 2;
+        worker.resources.address_space_id = 99;
+        bad.tasks.push(worker);
+        bad.next_tid = 10;
+        assert!(matches!(
+            bad.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+
+    // Nit 1: Unreferenced SignalHandlersSnapshot entry rejected.
+    {
+        let mut bad = valid.clone();
+        bad.signal_handlers.push(SignalHandlersSnapshot {
+            sighand_id: 99,
+            actions: Vec::new(),
+        });
+        assert!(matches!(
+            bad.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+
+    // Nit 2: Non-empty group_pending on Zombie rejected.
+    {
+        let mut bad = valid.clone();
+        bad.thread_groups[1].lifecycle = ThreadGroupLifecycleSnapshot::Zombie { wait_status: 0 };
+        bad.thread_groups[1].member_tids.clear();
+        bad.thread_groups[1].group_pending.push(QueuedSigInfo {
+            signo: SIGUSR1,
+            ..QueuedSigInfo::default()
+        });
+        bad.tasks.pop();
+        assert!(matches!(
+            bad.validate(),
+            Err(TaskTreeSnapshotError::Validation(_))
+        ));
+    }
+}
+
+#[test]
+fn test7_deep_chain_linear_validation_and_raised_max_rt_pending() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+
+    // Should-Fix 3: Raised max_rt_pending (> DEFAULT_MAX_RT_PENDING = 1024) round-trips cleanly!
+    const RT_COUNT: usize = 1100;
+    tables.set_max_rt_pending(2048);
+    let mut init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    // Block RT signal 40 so all 1100 queued instances stay pending.
+    tables
+        .sigprocmask(&mut init.owner, SIG_BLOCK, Some(SigSet::of(40)))
+        .unwrap();
+    for i in 0..RT_COUNT {
+        tables
+            .queue_task_signal(
+                init.task,
+                40,
+                make_siginfo(40, i as i32, (i & 0xff) as u8),
+                &thread,
+            )
+            .unwrap();
+    }
+    let snap = tables
+        .capture_task_tree_snapshot(&thread, &[(init.task, &init.owner)], |_, h| {
+            TaskResourceIds::from_handle_set(h)
+        })
+        .unwrap();
+    assert_eq!(snap.tasks[0].task_pending.len(), RT_COUNT);
+
+    let decoded = TaskTreeSnapshot::decode(&snap.encode()).unwrap();
+    let restored = TaskTables::restore_task_tree_snapshot(
+        Arc::clone(&domain),
+        TableConfig::small(),
+        &thread,
+        &decoded,
+        |_, _| TaskHandleSet::default(),
+    )
+    .unwrap();
+    assert!(restored.tables.max_rt_pending() >= RT_COUNT as u32);
+    let mut restored_tasks = restored.tasks;
+    let (_, r_owner) = restored_tasks.get_mut(&1).unwrap();
+    restored.tables.set_blocked_mask(r_owner, SigSet::EMPTY);
+    let mut count = 0usize;
+    while restored
+        .tables
+        .dequeue_deliverable_signal(r_owner, &thread)
+        .is_some()
+    {
+        count += 1;
+    }
+    assert_eq!(count, RT_COUNT);
+
+    // Must-Fix 3: O(N) deep-chain validation (8,192 nodes) completes quickly without O(N^2) blowup
+    // and rejects a cycle at the tail cleanly.
+    const CHAIN_LEN: u32 = 8_192;
+    let base_tg = snap.thread_groups[0].clone();
+    let base_task = snap.tasks[0].clone();
+    let mut chain = TaskTreeSnapshot {
+        init_tgid: 1,
+        next_tid: CHAIN_LEN + 1,
+        sandbox_epoch: 1,
+        snapshot_clocks: snap.snapshot_clocks,
+        signal_handlers: snap.signal_handlers.clone(),
+        thread_groups: Vec::with_capacity(CHAIN_LEN as usize),
+        tasks: Vec::with_capacity(CHAIN_LEN as usize),
+    };
+    for id in 1..=CHAIN_LEN {
+        let mut tg = base_tg.clone();
+        tg.tgid = id;
+        tg.parent_tgid = if id == 1 { 0 } else { id - 1 };
+        tg.pgid = 1;
+        tg.sid = 1;
+        tg.group_pending.clear();
+        tg.member_tids = vec![id];
+        tg.child_tgids = if id == CHAIN_LEN {
+            Vec::new()
+        } else {
+            vec![id + 1]
+        };
+        chain.thread_groups.push(tg);
+
+        let mut t = base_task.clone();
+        t.tid = id;
+        t.tgid = id;
+        t.task_pending.clear();
+        chain.tasks.push(t);
+    }
+    assert_eq!(chain.validate(), Ok(()));
+
+    // Introduce a cycle at the tail (node 2 -> parent = CHAIN_LEN) and verify rejection.
+    chain.thread_groups[1].parent_tgid = CHAIN_LEN;
+    chain.thread_groups[0].child_tgids.clear();
+    chain.thread_groups[(CHAIN_LEN - 1) as usize]
+        .child_tgids
+        .push(2);
+    assert!(matches!(
+        chain.validate(),
+        Err(TaskTreeSnapshotError::Validation(_))
+    ));
 }

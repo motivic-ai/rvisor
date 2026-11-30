@@ -208,16 +208,28 @@ use core::fmt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use rvisor_kernel_abi::signal::SS_DISABLE;
 use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileDescription, SignalHandlers, WaitQueue};
 use rvisor_kernel_table::{DeferredList, QuiescenceDomain, TableConfig, held_lock_count};
 
-use crate::clock::SnapshotClocks;
+use crate::clock::{ClockId, SnapshotClocks};
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, PROC_STATE_ZOMBIE};
 use crate::regs::{TaskFpState, TaskGeneralRegs};
-use crate::restart::{RestartKind, RestartRecord};
-use crate::signal::{SignalActionTable, is_uncatchable, is_valid_signal};
-use crate::tables::{TaskHandleSet, TaskPrivateState};
+use crate::restart::{
+    RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
+    RESTART_FLAG_SAVED_SIGMASK, RestartKind, RestartRecord,
+};
+use crate::signal::{
+    SignalActionTable, is_rt_signal, is_std_signal, is_uncatchable, is_valid_signal,
+};
+use crate::tables::{TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TaskHandleSet, TaskPrivateState};
+
+/// Bitmask of all valid `RESTART_FLAG_*` bits in [`RestartRecord::flags`].
+const VALID_RESTART_FLAGS: u32 = RESTART_FLAG_ACTIVE
+    | RESTART_FLAG_DEADLINE_ARMED
+    | RESTART_FLAG_SAVED_SIGMASK
+    | RESTART_FLAG_BYPASS_SECCOMP;
 
 /// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0001`).
 pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0001";
@@ -324,6 +336,12 @@ impl From<Errno> for TaskTreeSnapshotError {
 }
 
 /// Caller-mapped portable logical resource IDs for a task's external handles.
+///
+/// # Scope (Step 3)
+/// Carries `address_space_id`, `fs_context_id`, and `fd_table_id`.
+/// `TaskHandleSet::{credentials, namespace}` are intentionally outside Step-3
+/// scope and are not serialized here; callers that require custom credential
+/// or namespace handles supply them via `resolve_handles` during restore.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct TaskResourceIds {
     pub address_space_id: u32,
@@ -332,23 +350,28 @@ pub struct TaskResourceIds {
 }
 
 impl TaskResourceIds {
-    /// Default mapping extracting raw slot indices from a [`TaskHandleSet`]
-    /// (`0` for invalid handles).
+    /// Default mapping encoding valid handles as 1-based slot indices (`index + 1`)
+    /// and [`Handle::INVALID`] as `0`.
+    ///
+    /// Because slot `0` (`Handle::from_raw_parts(0, 1)`) is a valid first slot in
+    /// `rvisor-kernel-table`, 1-based encoding keeps `0` unambiguously reserved for
+    /// [`Handle::INVALID`]. Callers decoding these IDs back to slot indices should
+    /// subtract `1` when non-zero (or supply their own logical resource ID table).
     #[inline]
     pub const fn from_handle_set(handles: TaskHandleSet) -> Self {
         Self {
             address_space_id: if handles.address_space.is_valid() {
-                handles.address_space.to_u64() as u32
+                handles.address_space.index.saturating_add(1)
             } else {
                 0
             },
             fs_context_id: if handles.fs_context.is_valid() {
-                handles.fs_context.to_u64() as u32
+                handles.fs_context.index.saturating_add(1)
             } else {
                 0
             },
             fd_table_id: if handles.fd_table.is_valid() {
-                handles.fd_table.to_u64() as u32
+                handles.fd_table.index.saturating_add(1)
             } else {
                 0
             },
@@ -379,6 +402,11 @@ pub enum ThreadGroupLifecycleSnapshot {
 }
 
 /// Snapshot of a single [`ThreadGroup`] (either live or unreaped zombie).
+///
+/// # Scope (Step 3)
+/// `ProcessLifecycleState::{wait_event_flags, parent_task}` (`WCONTINUED` and
+/// `__WNOTHREAD` thread-specific wait filtering) are intentionally outside
+/// Step-3 scope and are not persisted in `RVPT0001`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThreadGroupSnapshot {
     pub tgid: u32,
@@ -500,6 +528,8 @@ impl TaskTreeSnapshot {
 
         // 2. Validate ThreadGroups and index by tgid.
         let mut tg_index: HashMap<u32, usize> = HashMap::with_capacity(self.thread_groups.len());
+        let mut referenced_sighands: HashSet<u32> =
+            HashSet::with_capacity(self.signal_handlers.len());
         let mut max_id = 0u32;
         let mut total_member_tids = 0usize;
 
@@ -507,14 +537,21 @@ impl TaskTreeSnapshot {
             if tg.tgid == 0 || tg.tgid > FUTEX_TID_MASK {
                 return Err(TaskTreeSnapshotError::Validation("invalid tgid"));
             }
+            if tg.pgid == 0 || tg.pgid > FUTEX_TID_MASK {
+                return Err(TaskTreeSnapshotError::Validation("invalid pgid"));
+            }
+            if tg.sid == 0 || tg.sid > FUTEX_TID_MASK {
+                return Err(TaskTreeSnapshotError::Validation("invalid sid"));
+            }
             if tg_index.insert(tg.tgid, idx).is_some() {
                 return Err(TaskTreeSnapshotError::Validation("duplicate tgid"));
             }
-            max_id = max_id.max(tg.tgid);
+            max_id = max_id.max(tg.tgid).max(tg.pgid).max(tg.sid);
 
             if !sighand_ids.contains(&tg.sighand_id) {
                 return Err(TaskTreeSnapshotError::Validation("dangling sighand_id"));
             }
+            referenced_sighands.insert(tg.sighand_id);
             if tg.exit_signal != 0 && !is_valid_signal(tg.exit_signal) {
                 return Err(TaskTreeSnapshotError::Validation(
                     "invalid exit_signal in thread group",
@@ -537,13 +574,12 @@ impl TaskTreeSnapshot {
                 tg.group_pending.len() as u64,
                 u64::from(MAX_SNAPSHOT_PENDING_PER_QUEUE),
             )?;
-            for info in &tg.group_pending {
-                if !is_valid_signal(info.signo) {
-                    return Err(TaskTreeSnapshotError::Validation(
-                        "out-of-range signal number in group_pending",
-                    ));
-                }
-            }
+            validate_pending_queue(
+                &tg.group_pending,
+                "out-of-range signal number in group_pending",
+                "pending SIGKILL not allowed in group_pending",
+                "duplicate standard signal in group_pending",
+            )?;
 
             check_bound(
                 "member_tids.len",
@@ -575,6 +611,11 @@ impl TaskTreeSnapshot {
                             "zombie thread group cannot have children",
                         ));
                     }
+                    if !tg.group_pending.is_empty() {
+                        return Err(TaskTreeSnapshotError::Validation(
+                            "zombie thread group cannot have group_pending signals",
+                        ));
+                    }
                 }
             }
 
@@ -598,7 +639,13 @@ impl TaskTreeSnapshot {
             }
         }
 
-        // 3. Validate init_tgid, parent links, child links, and acyclicity.
+        if referenced_sighands.len() != self.signal_handlers.len() {
+            return Err(TaskTreeSnapshotError::Validation(
+                "unreferenced signal_handlers entry",
+            ));
+        }
+
+        // 3. Validate init_tgid, parent links, child links, and acyclicity in O(N).
         let Some(&init_idx) = tg_index.get(&self.init_tgid) else {
             return Err(TaskTreeSnapshotError::Validation(
                 "init_tgid missing from thread_groups",
@@ -648,33 +695,6 @@ impl TaskTreeSnapshot {
                 *expected_child_counts.entry(tg.parent_tgid).or_insert(0) += 1;
             }
 
-            // Walk ancestry to prove acyclicity and reachability to init_tgid.
-            let mut cur = tg.tgid;
-            let mut steps = 0usize;
-            loop {
-                let cur_tg = &self.thread_groups[tg_index[&cur]];
-                if cur_tg.parent_tgid == 0 {
-                    if cur_tg.tgid != self.init_tgid {
-                        return Err(TaskTreeSnapshotError::Validation(
-                            "thread group ancestry does not reach init_tgid",
-                        ));
-                    }
-                    break;
-                }
-                steps += 1;
-                if steps > self.thread_groups.len() {
-                    return Err(TaskTreeSnapshotError::Validation(
-                        "parent-child cycle detected in thread_groups",
-                    ));
-                }
-                let Some(&next_idx) = tg_index.get(&cur_tg.parent_tgid) else {
-                    return Err(TaskTreeSnapshotError::Validation(
-                        "dangling parent_tgid reference",
-                    ));
-                };
-                cur = self.thread_groups[next_idx].tgid;
-            }
-
             // Verify every listed child_tgid points back to this parent.
             for &child_tgid in &tg.child_tgids {
                 let Some(&child_idx) = tg_index.get(&child_tgid) else {
@@ -687,6 +707,48 @@ impl TaskTreeSnapshot {
                         "child_tgids inconsistent with parent_tgid",
                     ));
                 }
+            }
+        }
+
+        // 3-state memoized ancestry check (0 = unvisited, 1 = visiting, 2 = verified)
+        // proving acyclicity and reachability to init_tgid in strict O(N) time.
+        let mut visit_state = vec![0u8; self.thread_groups.len()];
+        visit_state[init_idx] = 2;
+        let mut path = Vec::new();
+        for start_idx in 0..self.thread_groups.len() {
+            if visit_state[start_idx] == 2 {
+                continue;
+            }
+            path.clear();
+            let mut cur_idx = start_idx;
+            loop {
+                match visit_state[cur_idx] {
+                    2 => break,
+                    1 => {
+                        return Err(TaskTreeSnapshotError::Validation(
+                            "parent-child cycle detected in thread_groups",
+                        ));
+                    }
+                    _ => {
+                        visit_state[cur_idx] = 1;
+                        path.push(cur_idx);
+                        let parent_tgid = self.thread_groups[cur_idx].parent_tgid;
+                        if parent_tgid == 0 {
+                            return Err(TaskTreeSnapshotError::Validation(
+                                "thread group ancestry does not reach init_tgid",
+                            ));
+                        }
+                        let Some(&next_idx) = tg_index.get(&parent_tgid) else {
+                            return Err(TaskTreeSnapshotError::Validation(
+                                "dangling parent_tgid reference",
+                            ));
+                        };
+                        cur_idx = next_idx;
+                    }
+                }
+            }
+            for &idx in &path {
+                visit_state[idx] = 2;
             }
         }
 
@@ -708,6 +770,11 @@ impl TaskTreeSnapshot {
             if task_index.insert(task.tid, idx).is_some() {
                 return Err(TaskTreeSnapshotError::Validation("duplicate tid"));
             }
+            if task.tid != task.tgid && tg_index.contains_key(&task.tid) {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "non-leader task tid collides with another thread group tgid",
+                ));
+            }
             max_id = max_id.max(task.tid);
 
             let Some(&owner_tg_idx) = tg_index.get(&task.tgid) else {
@@ -728,9 +795,41 @@ impl TaskTreeSnapshot {
                     "out-of-range pdeathsig in task",
                 ));
             }
+            if task.private_state.sigaltstack_flags != 0
+                && task.private_state.sigaltstack_flags != SS_DISABLE
+            {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "invalid sigaltstack_flags in task private_state",
+                ));
+            }
+            if task.private_state.has_saved_sigmask > 1 {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "invalid has_saved_sigmask in task private_state",
+                ));
+            }
             if RestartKind::from_u32(task.restart.restart_kind).is_none() {
                 return Err(TaskTreeSnapshotError::Validation(
                     "invalid restart_kind in task RestartRecord",
+                ));
+            }
+            if (task.restart.flags & !VALID_RESTART_FLAGS) != 0 {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "unknown flags in task RestartRecord",
+                ));
+            }
+            if (task.restart.flags & RESTART_FLAG_DEADLINE_ARMED) != 0
+                && ClockId::from_u32(task.restart.clock_id).is_none()
+            {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "invalid clock_id in task RestartRecord",
+                ));
+            }
+            if !task.restart.pinned_wait_queue.is_invalid()
+                || !task.restart.pinned_fd0.is_invalid()
+                || !task.restart.pinned_fd1.is_invalid()
+            {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "non-invalid raw pinned handle in task RestartRecord",
                 ));
             }
             check_bound(
@@ -738,13 +837,12 @@ impl TaskTreeSnapshot {
                 task.task_pending.len() as u64,
                 u64::from(MAX_SNAPSHOT_PENDING_PER_QUEUE),
             )?;
-            for info in &task.task_pending {
-                if !is_valid_signal(info.signo) {
-                    return Err(TaskTreeSnapshotError::Validation(
-                        "out-of-range signal number in task_pending",
-                    ));
-                }
-            }
+            validate_pending_queue(
+                &task.task_pending,
+                "out-of-range signal number in task_pending",
+                "pending SIGKILL not allowed in task_pending",
+                "duplicate standard signal in task_pending",
+            )?;
         }
 
         if total_member_tids != self.tasks.len() {
@@ -753,24 +851,35 @@ impl TaskTreeSnapshot {
             ));
         }
         for tg in &self.thread_groups {
+            let mut expected_as_id: Option<u32> = None;
             for &tid in &tg.member_tids {
                 let Some(&idx) = task_index.get(&tid) else {
                     return Err(TaskTreeSnapshotError::Validation(
                         "member_tids references missing task",
                     ));
                 };
-                if self.tasks[idx].tgid != tg.tgid {
+                let task = &self.tasks[idx];
+                if task.tgid != tg.tgid {
                     return Err(TaskTreeSnapshotError::Validation(
                         "member_tids task has mismatched tgid",
                     ));
                 }
+                match expected_as_id {
+                    None => expected_as_id = Some(task.resources.address_space_id),
+                    Some(as_id) if as_id != task.resources.address_space_id => {
+                        return Err(TaskTreeSnapshotError::Validation(
+                            "tasks in the same thread group must share address_space_id",
+                        ));
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
-        // 5. Verify next_tid strictly exceeds every existing tgid and tid.
+        // 5. Verify next_tid strictly exceeds every existing tgid, tid, pgid, and sid.
         if self.next_tid <= max_id {
             return Err(TaskTreeSnapshotError::Validation(
-                "next_tid must be strictly greater than all existing tgids and tids",
+                "next_tid must be strictly greater than all existing tgids, tids, pgids, and sids",
             ));
         }
 
@@ -1274,6 +1383,12 @@ impl TaskTables {
         if held != 0 {
             return Err(TaskTreeSnapshotError::LocksHeld(held));
         }
+        if self.exiting_in_flight() != 0 {
+            return Err(TaskTreeSnapshotError::UnsupportedState {
+                tgid: 0,
+                reason: "one or more tasks are currently exiting in flight",
+            });
+        }
 
         // Index caller-provided live task owners and reject mismatches/duplicates.
         let mut owner_map: HashMap<Handle<Task>, &PrivateOwner<Task>> =
@@ -1475,7 +1590,13 @@ impl TaskTables {
                 };
 
                 let resources = *tg_guard.read(&self.tg_resources);
-                let group_pending = self.pending_infos_locked(&tg_guard, &sig.pending, thread);
+                // Zombies never deliver signals; omit any stale group_pending entries.
+                let group_pending = match node.lifecycle {
+                    ThreadGroupLifecycleSnapshot::Alive => {
+                        self.pending_infos_locked(&tg_guard, &sig.pending, thread)
+                    }
+                    ThreadGroupLifecycleSnapshot::Zombie { .. } => Vec::new(),
+                };
 
                 let tasks_head = *tg_guard.read(&self.tg_tasks);
                 let mut member_tids = Vec::with_capacity(tasks_head.len() as usize);
@@ -1489,6 +1610,22 @@ impl TaskTables {
                             reason: "task metadata missing during capture",
                         },
                     )?;
+                    let task_flags = self
+                        .task_atomics
+                        .get_guarded(&self.tasks, cur)
+                        .ok_or(TaskTreeSnapshotError::UnsupportedState {
+                            tgid: node.tgid,
+                            reason: "task atomics missing during capture",
+                        })?
+                        .state_flags
+                        .load(Ordering::Acquire);
+                    if (task_flags & TASK_FLAG_EXITING) != 0 || (task_flags & TASK_FLAG_ALIVE) == 0
+                    {
+                        return Err(TaskTreeSnapshotError::UnsupportedState {
+                            tgid: node.tgid,
+                            reason: "task is exiting or not alive",
+                        });
+                    }
                     let owner =
                         *owner_map
                             .get(&cur)
@@ -1509,6 +1646,16 @@ impl TaskTables {
                             reason: "task has pending SIGKILL",
                         });
                     }
+                    let restart = *self.restart_record(owner);
+                    if !restart.pinned_wait_queue.is_invalid()
+                        || !restart.pinned_fd0.is_invalid()
+                        || !restart.pinned_fd1.is_invalid()
+                    {
+                        return Err(TaskTreeSnapshotError::UnsupportedState {
+                            tgid: node.tgid,
+                            reason: "task RestartRecord holds unmapped pinned handles",
+                        });
+                    }
                     let task_pending = self.pending_infos_locked(&tg_guard, &task_queue, thread);
                     let mut private_state = *self.private_state(owner);
                     private_state.deferred = DeferredList::new();
@@ -1524,7 +1671,7 @@ impl TaskTables {
                         general_regs: *self.general_regs(owner),
                         fp_state: *self.fp_state(owner),
                         private_state,
-                        restart: *self.restart_record(owner),
+                        restart,
                         task_pending,
                     });
 
@@ -1588,6 +1735,12 @@ impl TaskTables {
             }
         }
 
+        if owner_map.len() != tasks.len() {
+            return Err(TaskTreeSnapshotError::Validation(
+                "live_owners contains extra task handles not present in the process tree",
+            ));
+        }
+
         let snapshot = TaskTreeSnapshot {
             init_tgid,
             next_tid: self.next_tid.load(Ordering::Relaxed),
@@ -1624,6 +1777,26 @@ impl TaskTables {
         snapshot.validate()?;
 
         let tables = Arc::new(TaskTables::with_config(quiescence, config)?);
+        let max_rt_needed = snapshot
+            .thread_groups
+            .iter()
+            .map(|tg| {
+                tg.group_pending
+                    .iter()
+                    .filter(|info| is_rt_signal(info.signo))
+                    .count() as u32
+            })
+            .chain(snapshot.tasks.iter().map(|t| {
+                t.task_pending
+                    .iter()
+                    .filter(|info| is_rt_signal(info.signo))
+                    .count() as u32
+            }))
+            .max()
+            .unwrap_or(0);
+        if max_rt_needed > tables.max_rt_pending() {
+            tables.set_max_rt_pending(max_rt_needed);
+        }
         tables
             .clock_rebase()
             .rebase_from_snapshot(snapshot.snapshot_clocks);
@@ -1800,9 +1973,9 @@ impl TaskTables {
                         }
                     }
 
-                    for info in &tg_snap.group_pending {
-                        let _ = tables.queue_group_signal(tg, info.signo, info.to_abi(), thread);
-                    }
+                    // Zombies never deliver signals; `validate()` already rejects
+                    // non-empty zombie `group_pending`.
+                    debug_assert!(tg_snap.group_pending.is_empty());
 
                     restored_tgs.insert(tg_snap.tgid, tg);
                 }
@@ -1880,8 +2053,33 @@ fn restore_task_fields(
 }
 
 // ----------------------------------------------------------------------------
-// Binary Codec Helpers
+// Validation & Binary Codec Helpers
 // ----------------------------------------------------------------------------
+
+fn validate_pending_queue(
+    queue: &[QueuedSigInfo],
+    err_invalid: &'static str,
+    err_sigkill: &'static str,
+    err_dup_std: &'static str,
+) -> Result<(), TaskTreeSnapshotError> {
+    let mut seen_std = 0u64;
+    for info in queue {
+        if !is_valid_signal(info.signo) {
+            return Err(TaskTreeSnapshotError::Validation(err_invalid));
+        }
+        if info.signo == SIGKILL {
+            return Err(TaskTreeSnapshotError::Validation(err_sigkill));
+        }
+        if is_std_signal(info.signo) {
+            let bit = SigSet::of(info.signo).0;
+            if (seen_std & bit) != 0 {
+                return Err(TaskTreeSnapshotError::Validation(err_dup_std));
+            }
+            seen_std |= bit;
+        }
+    }
+    Ok(())
+}
 
 #[inline]
 fn check_bound(field: &'static str, value: u64, max: u64) -> Result<(), TaskTreeSnapshotError> {
