@@ -21,7 +21,7 @@ use rvisor_blob::{
     DEFAULT_LEAF_SIZE, FRAMED_MAGIC, FramedHeader, LeafManifest, LocalDirStore, MIN_LEAF_SIZE,
     MemoryStore, S3Store, TieredStore, decode_framed_header, decode_framed_leaf, hex_encode,
 };
-use rvisor_protocol::JobId;
+use rvisor_protocol::{JobId, TenantId};
 
 use crate::error::{ErrorCode, PagerError};
 use crate::presence::{
@@ -184,6 +184,22 @@ pub enum VerifyMode {
     SkipTrusted,
 }
 
+/// How [`PagerCache`] charges cached blobs against per-job (`max_job_bytes`) and per-tenant
+/// (`max_tenant_bytes`) budgets.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum CacheAccountingMode {
+    /// Charge each distinct `(BlobId, generation)` by its full blob size ([`file_charge`] for
+    /// per-job accounting, `total_len` for per-tenant accounting) regardless of how many fetch
+    /// units are materialized (default; conservative upper bound).
+    #[default]
+    FullBlob,
+    /// Charge each distinct `(BlobId, generation)` incrementally by its actual materialized fetch
+    /// units (`present_units * unit_size`, capped at `total_len`). Enables large sparse restores
+    /// to fit inside tight per-job and per-tenant budgets while charging newly faulted units as
+    /// they arrive.
+    PresentUnits,
+}
+
 /// Callback invoked in [`VerifyMode::Lazy`] if a background verification fails.
 pub type LazyVerifyFailureHook = Arc<dyn Fn(BlobId, Vec<JobId>) + Send + Sync>;
 
@@ -197,14 +213,26 @@ pub struct CacheConfig {
     /// Most bytes of cache files one job may be handed over its whole life (`None`: as much as
     /// `max_cache_bytes`, so each job can add at most one budget's worth of disk past it).
     ///
-    /// Each distinct cache file a job pins or is handed a descriptor for costs [`file_charge`] of
-    /// its blob's full length, however little of it is read. A descriptor keeps its whole file on
-    /// disk whatever the budget says, and the pager cannot see one being closed (the `flock` is
-    /// advisory), so nothing is refunded until [`PagerCache::release_job`]. A blob larger than
-    /// the bound, or a job whose distinct blobs over its life (a file evicted and fetched again
-    /// counts again) add up to more, is refused: size the bound, or the budget, for the largest
-    /// guest the worker places. Jobs sharing a blob are each charged all of it.
+    /// In [`CacheAccountingMode::FullBlob`] (default), each distinct cache file a job pins or is
+    /// handed a descriptor for costs [`file_charge`] of its blob's full length, however little of
+    /// it is read. A descriptor keeps its whole file on disk whatever the budget says, and the
+    /// pager cannot see one being closed (the `flock` is advisory), so nothing is refunded until
+    /// [`PagerCache::release_job`]. A blob larger than the bound, or a job whose distinct blobs
+    /// over its life (a file evicted and fetched again counts again) add up to more, is refused:
+    /// size the bound, or the budget, for the largest guest the worker places. Jobs sharing a blob
+    /// are each charged all of it.
     pub max_job_bytes: Option<u64>,
+    /// Optional per-tenant byte budget across all active jobs of a tenant (`None` = unlimited).
+    ///
+    /// Distinct `(BlobId, generation)` cache files held by multiple active jobs of the same tenant
+    /// (e.g. a warm pool) are reference-counted and charged **once** to that tenant, not once per
+    /// job. If a file is evicted or detached while a job still holds its open descriptor, the
+    /// tenant charge for that `(BlobId, generation)` remains accounted until the last job of that
+    /// tenant holding it calls [`PagerCache::release_job`].
+    pub max_tenant_bytes: Option<u64>,
+    /// Accounting mode for per-job and per-tenant cache budgets (default
+    /// [`CacheAccountingMode::FullBlob`]).
+    pub accounting_mode: CacheAccountingMode,
     /// Fetch-unit granularity in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
     /// Must be a non-zero multiple of each fetched blob's `LeafManifest.leaf_size`.
     pub fetch_unit_bytes: usize,
@@ -222,6 +250,8 @@ impl fmt::Debug for CacheConfig {
             .field("cache_dir", &self.cache_dir)
             .field("max_cache_bytes", &self.max_cache_bytes)
             .field("max_job_bytes", &self.max_job_bytes)
+            .field("max_tenant_bytes", &self.max_tenant_bytes)
+            .field("accounting_mode", &self.accounting_mode)
             .field("fetch_unit_bytes", &self.fetch_unit_bytes)
             .field("verify_mode", &self.verify_mode)
             .field("boot_id_override", &self.boot_id_override)
@@ -261,6 +291,8 @@ impl CacheConfig {
             cache_dir: cache_dir.into(),
             max_cache_bytes: 256 * 1024 * 1024,
             max_job_bytes: None,
+            max_tenant_bytes: None,
+            accounting_mode: CacheAccountingMode::FullBlob,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             boot_id_override: None,
@@ -315,8 +347,13 @@ pub struct CacheStats {
     /// Unpinned blobs the last eviction pass skipped because a descriptor still holds them.
     pub held_blobs: usize,
     pub held_bytes: u64,
-    /// Resolves refused because they would take a job past `max_job_bytes`.
+    /// Resolves refused because they would take a job past `max_job_bytes` or a tenant past
+    /// `max_tenant_bytes` (or exceed the failed-resolve rate limit).
     pub quota_denials: u64,
+    /// Resolves refused specifically because they would take a tenant past `max_tenant_bytes`.
+    pub tenant_budget_rejections: u64,
+    /// Number of tenants currently holding at least one accounted blob generation.
+    pub active_tenants: usize,
     /// Blobs whose verified metadata (manifest, length, layout) the daemon keeps in memory.
     pub metadata_entries: usize,
     pub recovered_blobs: usize,
@@ -392,12 +429,48 @@ impl FailureLimiter {
     }
 }
 
-/// What one job has been handed: `bytes` only grows, and `blobs` are the ones whose current cache
-/// file is already paid for.
+type BlobGenKey = (BlobId, u64);
+
+/// What one job has been handed: `bytes` only grows, `blobs` tracks the currently-live blob IDs
+/// already paid for (cleared on eviction/detach so a replacement generation is charged again),
+/// and `held_gens` tracks every distinct `(BlobId, generation)` this job has opened (including
+/// unlinked/detached files) so tenant refcounts stay accurate until [`PagerCache::release_job`].
 #[derive(Default)]
 struct JobCharge {
     blobs: HashSet<BlobId>,
+    held_gens: HashMap<BlobGenKey, u64>,
     bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TenantBlobRef {
+    refcount: usize,
+    charged_bytes: u64,
+}
+
+/// Per-tenant active cache accounting across all jobs belonging to a tenant.
+#[derive(Default)]
+struct TenantAccounting {
+    /// Distinct `(BlobId, generation)` cache files held by active jobs of this tenant.
+    blobs: HashMap<BlobGenKey, TenantBlobRef>,
+    /// Sum of `charged_bytes` across all entries in `blobs`.
+    total_bytes: u64,
+}
+
+/// Budget denial reason returned by [`CacheState::check_budgets`] /
+/// [`CacheState::charge_job_and_tenant`].
+enum BudgetDenial {
+    Job {
+        charged: u64,
+        limit: u64,
+        needed: u64,
+    },
+    Tenant {
+        tenant_id: TenantId,
+        charged: u64,
+        limit: u64,
+        needed: u64,
+    },
 }
 
 struct CacheState {
@@ -406,6 +479,8 @@ struct CacheState {
     pins: HashMap<BlobId, HashSet<JobId>>,
     job_pins: HashMap<JobId, HashSet<BlobId>>,
     charges: HashMap<JobId, JobCharge>,
+    job_tenants: HashMap<JobId, TenantId>,
+    tenants: HashMap<TenantId, TenantAccounting>,
     failure_limiters: HashMap<JobId, FailureLimiter>,
     active_fetches: HashMap<BlobId, usize>,
     held: HashSet<BlobId>,
@@ -427,6 +502,8 @@ impl CacheState {
             pins: HashMap::new(),
             job_pins: HashMap::new(),
             charges: HashMap::new(),
+            job_tenants: HashMap::new(),
+            tenants: HashMap::new(),
             failure_limiters: HashMap::new(),
             active_fetches: HashMap::new(),
             held: HashSet::new(),
@@ -436,6 +513,116 @@ impl CacheState {
             evictions: 0,
             evicted_bytes: 0,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_accounting_invariants(&self) {
+        for charge in self.charges.values() {
+            let sum: u64 = charge.held_gens.values().copied().sum();
+            debug_assert_eq!(charge.bytes, sum, "job charge bytes mismatch");
+        }
+        for tenant in self.tenants.values() {
+            debug_assert!(
+                !tenant.blobs.is_empty(),
+                "empty TenantAccounting should be removed"
+            );
+            let mut sum = 0u64;
+            for tref in tenant.blobs.values() {
+                debug_assert!(tref.refcount > 0, "zero-refcount TenantBlobRef leaked");
+                sum = sum.saturating_add(tref.charged_bytes);
+            }
+            debug_assert_eq!(tenant.total_bytes, sum, "tenant total_bytes mismatch");
+        }
+    }
+
+    fn register_job_tenant(&mut self, job_id: JobId, tenant_id: TenantId) {
+        if let Some(&prev_tenant) = self.job_tenants.get(&job_id) {
+            if prev_tenant == tenant_id {
+                return;
+            }
+            // Migrate any already-held generations from `prev_tenant` to `tenant_id`.
+            if let Some(charge) = self.charges.get(&job_id) {
+                let held_keys: Vec<(BlobGenKey, u64)> =
+                    charge.held_gens.iter().map(|(&k, &v)| (k, v)).collect();
+                for (key, _) in &held_keys {
+                    self.release_tenant_ref(prev_tenant, *key);
+                }
+                self.job_tenants.insert(job_id, tenant_id);
+                for (key, fallback_cost) in held_keys {
+                    let cost = self
+                        .entries
+                        .get(&key.0)
+                        .filter(|e| e.generation == key.1)
+                        .map_or(fallback_cost, |e| e.presence.total_len);
+                    self.acquire_tenant_ref(tenant_id, key, cost);
+                }
+                #[cfg(debug_assertions)]
+                self.debug_assert_accounting_invariants();
+                return;
+            }
+        }
+        self.job_tenants.insert(job_id, tenant_id);
+    }
+
+    fn acquire_tenant_ref(&mut self, tenant_id: TenantId, key: BlobGenKey, target_bytes: u64) {
+        let tenant = self.tenants.entry(tenant_id).or_default();
+        match tenant.blobs.get_mut(&key) {
+            Some(tref) => {
+                tref.refcount += 1;
+                if target_bytes > tref.charged_bytes {
+                    let diff = target_bytes - tref.charged_bytes;
+                    tref.charged_bytes = target_bytes;
+                    tenant.total_bytes = tenant.total_bytes.saturating_add(diff);
+                }
+            }
+            None => {
+                tenant.blobs.insert(
+                    key,
+                    TenantBlobRef {
+                        refcount: 1,
+                        charged_bytes: target_bytes,
+                    },
+                );
+                tenant.total_bytes = tenant.total_bytes.saturating_add(target_bytes);
+            }
+        }
+    }
+
+    fn release_tenant_ref(&mut self, tenant_id: TenantId, key: BlobGenKey) {
+        let remove_tenant = if let Some(tenant) = self.tenants.get_mut(&tenant_id) {
+            if let Some(tref) = tenant.blobs.get_mut(&key) {
+                if tref.refcount <= 1 {
+                    let charged = tref.charged_bytes;
+                    tenant.blobs.remove(&key);
+                    tenant.total_bytes = tenant.total_bytes.saturating_sub(charged);
+                } else {
+                    tref.refcount -= 1;
+                }
+            }
+            tenant.blobs.is_empty()
+        } else {
+            false
+        };
+        if remove_tenant {
+            self.tenants.remove(&tenant_id);
+        }
+    }
+
+    fn release_job_accounting(&mut self, job_id: JobId) {
+        let tenant_id = self.job_tenants.remove(&job_id);
+        if let Some(charge) = self.charges.remove(&job_id)
+            && let Some(tid) = tenant_id
+        {
+            for key in charge.held_gens.into_keys() {
+                self.release_tenant_ref(tid, key);
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_accounting_invariants();
+    }
+
+    fn tenant_bytes(&self, tenant_id: TenantId) -> u64 {
+        self.tenants.get(&tenant_id).map_or(0, |t| t.total_bytes)
     }
 
     fn allow_slow_resolve(&mut self, job_id: JobId) -> bool {
@@ -516,46 +703,193 @@ impl CacheState {
         }
     }
 
-    /// A pin is charged like a resolve, so only cached blobs that fit under `limit` are pinned:
-    /// one that is not cached has nothing to protect, and pinning it would make it free later.
-    fn redeclare_pins(&mut self, job_id: JobId, new_blobs: &[BlobId], unit: u64, limit: u64) {
+    /// A pin is charged like a resolve, so only cached blobs that fit under `job_limit` and
+    /// `tenant_limit` are pinned: one that is not cached has nothing to protect, and pinning it
+    /// would make it free later.
+    fn redeclare_pins(
+        &mut self,
+        job_id: JobId,
+        new_blobs: &[BlobId],
+        unit: u64,
+        accounting_mode: CacheAccountingMode,
+        job_limit: u64,
+        tenant_limit: Option<u64>,
+    ) {
         self.release_all_pins(job_id);
         for &blob_id in new_blobs {
-            let Some(entry) = self.entries.get_mut(&blob_id) else {
+            let Some((generation, job_cost, tenant_cost)) =
+                self.entries.get_mut(&blob_id).map(|e| {
+                    self.lru_clock = self.lru_clock.wrapping_add(1);
+                    e.last_access = self.lru_clock;
+                    let (jc, tc) = match accounting_mode {
+                        CacheAccountingMode::FullBlob => (
+                            file_charge(e.presence.total_len, unit),
+                            e.presence.total_len,
+                        ),
+                        CacheAccountingMode::PresentUnits => {
+                            let present = e.presence.committed_bytes();
+                            (present, present)
+                        }
+                    };
+                    (e.generation, jc, tc)
+                })
+            else {
                 continue;
             };
-            entry.last_access = self.lru_clock.wrapping_add(1);
-            self.lru_clock = entry.last_access;
-            let cost = file_charge(entry.presence.total_len, unit);
-            if self.charge(job_id, blob_id, cost, limit) {
+            if self
+                .charge_job_and_tenant(
+                    job_id,
+                    blob_id,
+                    generation,
+                    job_cost,
+                    tenant_cost,
+                    job_limit,
+                    tenant_limit,
+                )
+                .is_ok()
+            {
                 self.pin_blob(job_id, blob_id);
             }
         }
     }
 
-    /// Charge `cost` for `blob_id`'s cache file to `job_id` unless it already is, refusing
-    /// (`false`) when that would take the job past `limit`.
-    fn charge(&mut self, job_id: JobId, blob_id: BlobId, cost: u64, limit: u64) -> bool {
-        let charge = self.charges.entry(job_id).or_default();
-        if charge.blobs.contains(&blob_id) {
-            return true;
-        }
-        let Some(bytes) = charge.bytes.checked_add(cost).filter(|b| *b <= limit) else {
-            return false;
+    /// Check whether `job_id` (and its registered tenant, if any) can accommodate
+    /// `(job_target_cost, tenant_target_cost)` for `(blob_id, generation)` without mutating state.
+    #[allow(clippy::too_many_arguments)]
+    fn check_budgets(
+        &self,
+        job_id: JobId,
+        blob_id: &BlobId,
+        generation: Option<u64>,
+        job_target_cost: u64,
+        tenant_target_cost: u64,
+        job_limit: u64,
+        tenant_limit: Option<u64>,
+    ) -> Result<(), BudgetDenial> {
+        let (job_charged, job_delta) = match self.charges.get(&job_id) {
+            Some(c) => {
+                let delta = if let Some(entry_gen) = generation {
+                    if let Some(&prev) = c.held_gens.get(&(*blob_id, entry_gen)) {
+                        job_target_cost.saturating_sub(prev)
+                    } else {
+                        job_target_cost
+                    }
+                } else if c.blobs.contains(blob_id) {
+                    0
+                } else {
+                    job_target_cost
+                };
+                (c.bytes, delta)
+            }
+            None => (0, job_target_cost),
         };
-        charge.bytes = bytes;
-        charge.blobs.insert(blob_id)
+        if job_charged
+            .checked_add(job_delta)
+            .is_none_or(|b| b > job_limit)
+        {
+            return Err(BudgetDenial::Job {
+                charged: job_charged,
+                limit: job_limit,
+                needed: job_delta,
+            });
+        }
+
+        if let Some(t_limit) = tenant_limit
+            && let Some(&tenant_id) = self.job_tenants.get(&job_id)
+        {
+            let (tenant_charged, tenant_delta) = match self.tenants.get(&tenant_id) {
+                Some(t) => {
+                    let delta = if let Some(entry_gen) = generation {
+                        if let Some(tref) = t.blobs.get(&(*blob_id, entry_gen)) {
+                            tenant_target_cost.saturating_sub(tref.charged_bytes)
+                        } else {
+                            tenant_target_cost
+                        }
+                    } else {
+                        tenant_target_cost
+                    };
+                    (t.total_bytes, delta)
+                }
+                None => (0, tenant_target_cost),
+            };
+            if tenant_charged
+                .checked_add(tenant_delta)
+                .is_none_or(|b| b > t_limit)
+            {
+                return Err(BudgetDenial::Tenant {
+                    tenant_id,
+                    charged: tenant_charged,
+                    limit: t_limit,
+                    needed: tenant_delta,
+                });
+            }
+        }
+
+        Ok(())
     }
 
-    /// Whether [`Self::charge`] could take `cost` for `blob_id`, without taking it.
-    fn fits(&self, job_id: JobId, blob_id: &BlobId, cost: u64, limit: u64) -> bool {
-        self.charges.get(&job_id).map_or(cost <= limit, |c| {
-            c.blobs.contains(blob_id) || c.bytes.checked_add(cost).is_some_and(|b| b <= limit)
-        })
+    /// Atomically validate and commit both per-job and per-tenant budget charges for
+    /// `(blob_id, generation)`. If either budget would be exceeded, neither is modified.
+    #[allow(clippy::too_many_arguments)]
+    fn charge_job_and_tenant(
+        &mut self,
+        job_id: JobId,
+        blob_id: BlobId,
+        generation: u64,
+        job_target_cost: u64,
+        tenant_target_cost: u64,
+        job_limit: u64,
+        tenant_limit: Option<u64>,
+    ) -> Result<(), BudgetDenial> {
+        self.check_budgets(
+            job_id,
+            &blob_id,
+            Some(generation),
+            job_target_cost,
+            tenant_target_cost,
+            job_limit,
+            tenant_limit,
+        )?;
+
+        let key = (blob_id, generation);
+        let charge = self.charges.entry(job_id).or_default();
+        charge.blobs.insert(blob_id);
+        let newly_held_by_job = match charge.held_gens.get_mut(&key) {
+            Some(prev) => {
+                if job_target_cost > *prev {
+                    let diff = job_target_cost - *prev;
+                    *prev = job_target_cost;
+                    charge.bytes = charge.bytes.saturating_add(diff);
+                }
+                false
+            }
+            None => {
+                charge.held_gens.insert(key, job_target_cost);
+                charge.bytes = charge.bytes.saturating_add(job_target_cost);
+                true
+            }
+        };
+
+        if let Some(&tenant_id) = self.job_tenants.get(&job_id) {
+            if newly_held_by_job {
+                self.acquire_tenant_ref(tenant_id, key, tenant_target_cost);
+            } else if let Some(tenant) = self.tenants.get_mut(&tenant_id)
+                && let Some(tref) = tenant.blobs.get_mut(&key)
+                && tenant_target_cost > tref.charged_bytes
+            {
+                let diff = tenant_target_cost - tref.charged_bytes;
+                tref.charged_bytes = tenant_target_cost;
+                tenant.total_bytes = tenant.total_bytes.saturating_add(diff);
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        self.debug_assert_accounting_invariants();
+        Ok(())
     }
 
     /// `blob_id`'s cache file is gone: whoever was handed it may still hold it, so they stay
-    /// charged and pay again for its successor.
+    /// charged (both in `held_gens` and in `tenants`) and pay again for its successor.
     fn file_gone(&mut self, blob_id: &BlobId) {
         for charge in self.charges.values_mut() {
             charge.blobs.remove(blob_id);
@@ -788,6 +1122,7 @@ type InflightUnitMap = Mutex<HashMap<(BlobId, u32), Arc<InflightOp<()>>>>;
 
 struct FastHitInfo {
     total_len: u64,
+    present_bytes: u64,
     unit_range: Option<(u32, u32)>,
     all_present: bool,
     path: PathBuf,
@@ -809,6 +1144,7 @@ pub struct PagerCache {
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     quota_denials: AtomicU64,
+    tenant_budget_rejections: AtomicU64,
     inflight_coalesced: AtomicU64,
     upstream_fetches: AtomicU64,
     upstream_bytes_fetched: AtomicU64,
@@ -900,6 +1236,7 @@ impl PagerCache {
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             quota_denials: AtomicU64::new(0),
+            tenant_budget_rejections: AtomicU64::new(0),
             inflight_coalesced: AtomicU64::new(0),
             upstream_fetches: AtomicU64::new(0),
             upstream_bytes_fetched: AtomicU64::new(0),
@@ -975,6 +1312,49 @@ impl PagerCache {
         Ok(())
     }
 
+    /// Return the configured per-tenant byte budget, if any.
+    pub fn max_tenant_bytes(&self) -> Option<u64> {
+        self.config.max_tenant_bytes
+    }
+
+    /// Return the configured [`CacheAccountingMode`].
+    pub fn accounting_mode(&self) -> CacheAccountingMode {
+        self.config.accounting_mode
+    }
+
+    /// Register the authoritative owning [`TenantId`] for `job_id`.
+    ///
+    /// Called when a sandbox is registered with the pager so `PagerCache` can enforce
+    /// `max_tenant_bytes` with per-tenant `(BlobId, generation)` reference counting. Idempotent
+    /// on re-registration for the same tenant; cleaned up on [`Self::release_job`].
+    pub fn register_job_tenant(&self, job_id: JobId, tenant_id: TenantId) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.register_job_tenant(job_id, tenant_id);
+    }
+
+    /// Return the total cache bytes currently accounted to `tenant_id` across all active jobs of
+    /// that tenant (deduplicated per distinct `(BlobId, generation)`).
+    pub fn tenant_bytes(&self, tenant_id: TenantId) -> u64 {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tenant_bytes(tenant_id)
+    }
+
+    /// Return the number of tenants currently holding at least one accounted blob generation.
+    pub fn active_tenants(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tenants.len()
+    }
+
+    fn compute_costs(&self, total_len: u64, present_bytes: u64) -> (u64, u64) {
+        match self.config.accounting_mode {
+            CacheAccountingMode::FullBlob => (
+                file_charge(total_len, self.config.fetch_unit_bytes as u64),
+                total_len,
+            ),
+            CacheAccountingMode::PresentUnits => (present_bytes, present_bytes),
+        }
+    }
+
     fn resolve_internal(
         &self,
         pin_for: Option<JobId>,
@@ -996,9 +1376,18 @@ impl PagerCache {
                     && hit.all_present
                 {
                     if let Some(job_id) = pin_for {
-                        let cost = file_charge(hit.total_len, unit_bytes);
-                        if !guard.fits(job_id, &blob_id, cost, self.config.job_limit()) {
-                            return Err(self.quota_exceeded(&guard, job_id, cost));
+                        let (job_cost, tenant_cost) =
+                            self.compute_costs(hit.total_len, hit.present_bytes);
+                        if let Err(denial) = guard.check_budgets(
+                            job_id,
+                            &blob_id,
+                            Some(hit.generation),
+                            job_cost,
+                            tenant_cost,
+                            self.config.job_limit(),
+                            self.config.max_tenant_bytes,
+                        ) {
+                            return Err(self.budget_denial_error(job_id, denial));
                         }
                     }
                     Some(hit)
@@ -1006,9 +1395,20 @@ impl PagerCache {
                     // A job that cannot afford even the smallest file is refused before any
                     // upstream metadata fetch.
                     if let Some(job_id) = pin_for {
-                        let cost = file_charge(0, unit_bytes);
-                        if !guard.fits(job_id, &blob_id, cost, self.config.job_limit()) {
-                            return Err(self.quota_exceeded(&guard, job_id, cost));
+                        if self.config.accounting_mode == CacheAccountingMode::FullBlob {
+                            let min_job_cost = file_charge(0, unit_bytes);
+                            let existing_gen = guard.entries.get(&blob_id).map(|e| e.generation);
+                            if let Err(denial) = guard.check_budgets(
+                                job_id,
+                                &blob_id,
+                                existing_gen,
+                                min_job_cost,
+                                0,
+                                self.config.job_limit(),
+                                self.config.max_tenant_bytes,
+                            ) {
+                                return Err(self.budget_denial_error(job_id, denial));
+                            }
                         }
                         if !guard.allow_slow_resolve(job_id) {
                             self.quota_denials.fetch_add(1, Ordering::Relaxed);
@@ -1033,12 +1433,25 @@ impl PagerCache {
                     continue;
                 }
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.entries.get(&blob_id).map(|e| e.generation) != Some(hit.generation) {
+                let Some(present_bytes) = guard
+                    .entries
+                    .get(&blob_id)
+                    .filter(|e| e.generation == hit.generation)
+                    .map(|e| e.presence.committed_bytes())
+                else {
                     continue;
-                }
+                };
                 let (file, locked) = opened?;
                 if let Some(job_id) = pin_for {
-                    self.charge_job(&mut guard, job_id, blob_id, hit.total_len)?;
+                    let (job_cost, tenant_cost) = self.compute_costs(hit.total_len, present_bytes);
+                    self.charge_job_and_tenant(
+                        &mut guard,
+                        job_id,
+                        blob_id,
+                        hit.generation,
+                        job_cost,
+                        tenant_cost,
+                    )?;
                     guard.pin_blob(job_id, blob_id);
                 }
                 let tick = guard.next_tick();
@@ -1137,15 +1550,30 @@ impl PagerCache {
 
         // Register an active fetch hold (and provisional pin) so eviction cannot touch this blob
         // while we fetch units. Automatically cleaned up on error/panic via RAII guard.
-        // Like the fast path, check `fits` upfront and take the actual charge inside
+        // Like the fast path, check budgets upfront and take the actual charge inside
         // `open_for_checked` once the final generation is stably opened, so a mid-resolve detach
         // or quarantine cannot leave `charge.bytes` incremented without `blob_id` in `charge.blobs`.
         let already_pinned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = pin_for {
-                let cost = file_charge(total_len, unit_bytes);
-                if !guard.fits(job, &blob_id, cost, self.config.job_limit()) {
-                    return Err(self.quota_exceeded(&guard, job, cost));
+                let existing_gen = guard.entries.get(&blob_id).map(|e| e.generation);
+                let target_present = match self.config.accounting_mode {
+                    CacheAccountingMode::FullBlob => 0,
+                    CacheAccountingMode::PresentUnits => estimate_present_units_target(
+                        &guard, &blob_id, unit_range, total_len, unit_bytes,
+                    ),
+                };
+                let (job_cost, tenant_cost) = self.compute_costs(total_len, target_present);
+                if let Err(denial) = guard.check_budgets(
+                    job,
+                    &blob_id,
+                    existing_gen,
+                    job_cost,
+                    tenant_cost,
+                    self.config.job_limit(),
+                    self.config.max_tenant_bytes,
+                ) {
+                    return Err(self.budget_denial_error(job, denial));
                 }
             }
             let prev_pinned = pin_for
@@ -1268,12 +1696,25 @@ impl PagerCache {
             return Ok(None);
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.entries.get(&blob_id).map(|e| e.generation) != Some(expected_gen) {
+        let Some(present_bytes) = guard
+            .entries
+            .get(&blob_id)
+            .filter(|e| e.generation == expected_gen)
+            .map(|e| e.presence.committed_bytes())
+        else {
             return Ok(None);
-        }
+        };
         let (file, locked) = opened?;
         if let Some(job_id) = pin_for {
-            self.charge_job(&mut guard, job_id, blob_id, total_len)?;
+            let (job_cost, tenant_cost) = self.compute_costs(total_len, present_bytes);
+            self.charge_job_and_tenant(
+                &mut guard,
+                job_id,
+                blob_id,
+                expected_gen,
+                job_cost,
+                tenant_cost,
+            )?;
         }
         if !locked {
             guard.note_unlocked(pin_for, blob_id);
@@ -1301,13 +1742,14 @@ impl PagerCache {
         drop(evicted);
     }
 
-    /// Forget `job_id`: release its pins and its `max_job_bytes` charge. For when the job is gone
-    /// and its descriptors with it; a ring session ending proves neither, so that only releases
-    /// the pins.
+    /// Forget `job_id`: release its pins, its `max_job_bytes` charge, and decrement its tenant
+    /// refcounts (refunding `max_tenant_bytes` for any `(BlobId, generation)` whose last active
+    /// job in that tenant has now exited). For when the job is gone and its descriptors with it;
+    /// a ring session ending proves neither, so that only releases the pins.
     pub fn release_job(&self, job_id: JobId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.release_all_pins(job_id);
-        guard.charges.remove(&job_id);
+        guard.release_job_accounting(job_id);
         guard.failure_limiters.remove(&job_id);
         guard.unlocked.retain(|_, jobs| {
             jobs.remove(&job_id);
@@ -1324,38 +1766,64 @@ impl PagerCache {
         guard.charges.get(&job_id).map_or(0, |c| c.bytes)
     }
 
-    fn charge_job(
+    fn charge_job_and_tenant(
         &self,
         state: &mut CacheState,
         job_id: JobId,
         blob_id: BlobId,
-        total_len: u64,
+        generation: u64,
+        job_target_cost: u64,
+        tenant_target_cost: u64,
     ) -> Result<(), PagerError> {
-        let cost = file_charge(total_len, self.config.fetch_unit_bytes as u64);
-        if state.charge(job_id, blob_id, cost, self.config.job_limit()) {
-            return Ok(());
-        }
-        Err(self.quota_exceeded(state, job_id, cost))
+        state
+            .charge_job_and_tenant(
+                job_id,
+                blob_id,
+                generation,
+                job_target_cost,
+                tenant_target_cost,
+                self.config.job_limit(),
+                self.config.max_tenant_bytes,
+            )
+            .map_err(|denial| self.budget_denial_error(job_id, denial))
     }
 
-    fn quota_exceeded(&self, state: &CacheState, job_id: JobId, cost: u64) -> PagerError {
+    fn budget_denial_error(&self, job_id: JobId, denial: BudgetDenial) -> PagerError {
         self.quota_denials.fetch_add(1, Ordering::Relaxed);
-        let charged = state.charges.get(&job_id).map_or(0, |c| c.bytes);
-        PagerError::QuotaExceeded(format!(
-            "job {job_id:?} was charged {charged} of {} bytes for its life and asked for {cost} more",
-            self.config.job_limit()
-        ))
+        match denial {
+            BudgetDenial::Job {
+                charged,
+                limit,
+                needed,
+            } => PagerError::QuotaExceeded(format!(
+                "job {job_id:?} was charged {charged} of {limit} bytes for its life and asked for {needed} more"
+            )),
+            BudgetDenial::Tenant {
+                tenant_id,
+                charged,
+                limit,
+                needed,
+            } => {
+                self.tenant_budget_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                PagerError::QuotaExceeded(format!(
+                    "tenant {tenant_id} was charged {charged} of {limit} bytes and asked for {needed} more (job {job_id:?})"
+                ))
+            }
+        }
     }
 
     /// Replace `job_id`'s pin set with those of `blobs` that are cached and fit under its
-    /// `max_job_bytes` (called after a pager daemon restart).
+    /// `max_job_bytes` and `max_tenant_bytes` (called after a pager daemon restart).
     pub fn redeclare_pins(&self, job_id: JobId, blobs: &[BlobId]) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.redeclare_pins(
             job_id,
             blobs,
             self.config.fetch_unit_bytes as u64,
+            self.config.accounting_mode,
             self.config.job_limit(),
+            self.config.max_tenant_bytes,
         );
         let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
@@ -1430,6 +1898,8 @@ impl PagerCache {
             held_blobs: held.len(),
             held_bytes: held.iter().map(|e| e.committed_bytes).sum(),
             quota_denials: self.quota_denials.load(Ordering::Relaxed),
+            tenant_budget_rejections: self.tenant_budget_rejections.load(Ordering::Relaxed),
+            active_tenants: guard.tenants.len(),
             metadata_entries: guard.metadata.len(),
             recovered_blobs: self.recovered_blobs,
             recovered_units: self.recovered_units,
@@ -2228,11 +2698,41 @@ fn check_fast_hit(
     };
     Ok(Some(FastHitInfo {
         total_len,
+        present_bytes: entry.presence.committed_bytes(),
         unit_range,
         all_present,
         path: entry.path.clone(),
         generation: entry.generation,
     }))
+}
+
+fn estimate_present_units_target(
+    state: &CacheState,
+    blob_id: &BlobId,
+    unit_range: Option<(u32, u32)>,
+    total_len: u64,
+    unit_bytes: u64,
+) -> u64 {
+    let existing_bytes = state
+        .entries
+        .get(blob_id)
+        .map_or(0, |e| e.presence.committed_bytes());
+    let Some((first, last)) = unit_range else {
+        return existing_bytes;
+    };
+    let mut missing_bytes = 0u64;
+    for u in first..=last {
+        if !state
+            .entries
+            .get(blob_id)
+            .is_some_and(|e| e.presence.is_present(u))
+        {
+            let start = u64::from(u).saturating_mul(unit_bytes);
+            let end = start.saturating_add(unit_bytes).min(total_len);
+            missing_bytes = missing_bytes.saturating_add(end.saturating_sub(start));
+        }
+    }
+    existing_bytes.saturating_add(missing_bytes).min(total_len)
 }
 
 fn compute_unit_range(
@@ -2638,5 +3138,57 @@ mod tests {
             file_charge(2 * UNIT, UNIT),
             "mid-resolve detach/quarantine must not double-charge on subsequent resolves"
         );
+    }
+
+    #[test]
+    fn unlinked_fd_retains_tenant_charge_across_detach_until_release_job() {
+        let dir = TempDir::new("tenant-unlinked-fd");
+        let data: Vec<u8> = (0..4 * UNIT).map(|i| (i * 13 + 5) as u8).collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+
+        let mut cfg = CacheConfig::new(dir.0.join("cache"));
+        cfg.boot_id_override = Some("boot".into());
+        cfg.max_tenant_bytes = Some(8 * UNIT);
+        let cache = PagerCache::open(cfg, Arc::new(store)).unwrap();
+
+        let tenant_a = 42u64;
+        let job1 = JobId::new(1, 10);
+        let job2 = JobId::new(1, 11);
+        cache.register_job_tenant(job1, tenant_a);
+        cache.register_job_tenant(job2, tenant_a);
+
+        let r1 = cache.resolve(job1, blob, 0, UNIT).unwrap();
+        let old_ino = r1.file.metadata().unwrap().ino();
+        let old_gen = cache.state.lock().unwrap().entries[&blob].generation;
+        assert_eq!(cache.tenant_bytes(tenant_a), 4 * UNIT);
+
+        // Detach the live file while job1 still holds its open unlinked FD `r1.file`.
+        cache.detach_leased_file(&blob, Some(old_gen));
+        assert!(!cache.contains_blob(&blob));
+        assert_eq!(
+            cache.tenant_bytes(tenant_a),
+            4 * UNIT,
+            "tenant charge for unlinked generation must remain until job1 releases"
+        );
+        assert_eq!(read(&r1.file, 0, UNIT), data[..UNIT as usize]);
+
+        // Job 2 fetches a fresh generation of the same BlobId: tenant A is charged for both.
+        let r2 = cache.resolve(job2, blob, 0, UNIT).unwrap();
+        assert_ne!(r2.file.metadata().unwrap().ino(), old_ino);
+        assert_eq!(cache.tenant_bytes(tenant_a), 8 * UNIT);
+
+        // Releasing job1 refunds only old_gen; new_gen stays charged for job2.
+        drop(r1);
+        cache.release_job(job1);
+        assert_eq!(cache.tenant_bytes(tenant_a), 4 * UNIT);
+
+        drop(r2);
+        cache.release_job(job2);
+        assert_eq!(cache.tenant_bytes(tenant_a), 0);
+        assert_eq!(cache.active_tenants(), 0);
     }
 }
