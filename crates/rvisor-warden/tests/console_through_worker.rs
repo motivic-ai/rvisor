@@ -195,8 +195,14 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         peer_key_file: None,
         cgroup_root: None,
         pager_admin_sock: None,
+        gpu_broker_cgroup_parent: None,
+        gpu_broker_uid: None,
+        gpu_broker_gid: None,
+        nvidia_driver_layer: None,
         net: None,
         job_lifecycle_hooks: Vec::new(),
+        gpu_broker_manager: None,
+        gpu_scrub_adapter: None,
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
 
