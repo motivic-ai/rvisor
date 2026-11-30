@@ -19,7 +19,8 @@ use rvisor_infra_data::rpc::{from_rpc_error, method_id, rpc_flags};
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError, DataLog,
     DataLogEntry, DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode,
-    FLAG_DURABLE, ListenEndpoint, LocalWalDataLog, ManualClock, ObjectKind, Opcode, SystemClock,
+    FLAG_DURABLE, FLAG_STALE_OK, ListenEndpoint, LocalWalDataLog, ManualClock, ObjectKind, Opcode,
+    SystemClock,
 };
 use rvisor_protocol::LeaderTerm;
 use rvisor_rpc::{
@@ -853,4 +854,121 @@ fn direct_parked_ring_fetch_cancels_cleanly_via_cancel_stream_and_frame_cancel()
     let got = raw.replies(&[7, 9], false);
     assert_eq!(got[&7], Err(RpcStatus::Cancelled as u32));
     assert!(got[&9].is_ok());
+}
+
+/// Minimal replicated `DataLog` whose leadership flag can flip to simulate a Raft follower or
+/// stepped-down leader.
+#[derive(Debug)]
+struct StepDownLog {
+    inner: LocalWalDataLog,
+    leader: Arc<AtomicBool>,
+}
+
+impl DataLog for StepDownLog {
+    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+        self.inner.append(payload)
+    }
+
+    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        self.inner.append_batch(payloads)
+    }
+
+    fn replay_from(&self, after_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
+        self.inner.replay_from(after_index)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.inner.last_index()
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        self.inner.leader_term()
+    }
+
+    fn advance_leader_term(&self, min_term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+        self.inner.advance_leader_term(min_term)
+    }
+
+    fn compact_up_to(&self, index: u64) -> Result<(), DataError> {
+        self.inner.compact_up_to(index)
+    }
+
+    fn flush(&self) -> Result<(), DataError> {
+        self.inner.flush()
+    }
+
+    fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Acquire)
+    }
+
+    fn is_replicated(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn stale_ok_direct_parked_ring_fetch_reaps_on_replicated_follower() {
+    let leader = Arc::new(AtomicBool::new(true));
+    let log = Arc::new(StepDownLog {
+        inner: LocalWalDataLog::in_memory(),
+        leader: Arc::clone(&leader),
+    });
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SystemClock::new()),
+    )
+    .expect("open service");
+    let server = start(svc);
+    let mut c = connect(&server);
+    let ring = create(&mut c, ObjectKind::Ring, "follower-ring");
+    let tail = ring_tail(&mut c, ring);
+
+    // Step down so `is_replicated() == true && !is_leader()`.
+    leader.store(false, Ordering::Release);
+
+    let mut stats_req = BinWriter::new();
+    stats_req.write_u64(ring);
+
+    // 1. Short-timeout FLAG_STALE_OK RingFetch must time out cleanly via tick_reaper()
+    // (returning Ok with 0 items) and release AsyncGate for the next call.
+    let mut short_fetch = BinWriter::new();
+    short_fetch.write_u64(ring);
+    short_fetch.write_str("");
+    short_fetch.write_u64(tail);
+    short_fetch.write_u32(1);
+    short_fetch.write_u32(0);
+    short_fetch.write_u32(80);
+
+    let mut raw = RawConn::connect(&server);
+    raw.stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set read timeout");
+    raw.open(1, Opcode::RingFetch, FLAG_STALE_OK, short_fetch.as_slice());
+    raw.open(3, Opcode::RingStats, FLAG_STALE_OK, stats_req.as_slice());
+    raw.send();
+    let got = raw.replies(&[1, 3], false);
+    assert!(got[&1].is_ok(), "timed-out stale_ok RingFetch reply");
+    assert!(got[&3].is_ok(), "subsequent RingStats unblocked");
+
+    // 2. Long-timeout FLAG_STALE_OK RingFetch cancelled by FRAME_CANCEL must also reap
+    // on a follower / stepped-down leader without hanging.
+    let mut long_fetch = BinWriter::new();
+    long_fetch.write_u64(ring);
+    long_fetch.write_str("");
+    long_fetch.write_u64(tail);
+    long_fetch.write_u32(1);
+    long_fetch.write_u32(0);
+    long_fetch.write_u32(30_000);
+
+    raw.open(5, Opcode::RingFetch, FLAG_STALE_OK, long_fetch.as_slice());
+    raw.send();
+    thread::sleep(Duration::from_millis(20));
+    raw.frame(FRAME_CANCEL, 0, 0, 5, RpcStatus::Cancelled as u32, &[]);
+    raw.open(7, Opcode::RingStats, FLAG_STALE_OK, stats_req.as_slice());
+    raw.send();
+    let got = raw.replies(&[5, 7], false);
+    assert_eq!(got[&5], Err(RpcStatus::Cancelled as u32));
+    assert!(got[&7].is_ok());
 }

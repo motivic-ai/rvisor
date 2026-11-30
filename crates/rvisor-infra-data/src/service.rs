@@ -773,11 +773,33 @@ impl DataService {
         Ok(())
     }
 
-    /// Periodic maintenance tick: expire sessions + ephemeral objects, queue visibility timeouts,
-    /// and lock TTL leases.
+    /// Periodic maintenance tick: expire local async ring waiters, sessions + ephemeral objects,
+    /// queue visibility timeouts, and lock TTL leases.
     pub fn tick_reaper(&self) {
-        // Only a Raft leader that has synced its term reaps: until then its local session
-        // expiries and object set may predate committed heartbeats.
+        // Reap local async ring long-poll waiters (timeouts and cancellations) on every node
+        // regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` calls may park on followers
+        // or stepped-down leaders, and this only touches local connection state (no WAL writes).
+        {
+            let ring_entries: Vec<Arc<ObjectEntry>> = {
+                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.by_id
+                    .values()
+                    .filter(|entry| matches!(entry.body, PrimitiveBody::Ring(_)))
+                    .cloned()
+                    .collect()
+            };
+            if !ring_entries.is_empty() {
+                let now = Instant::now();
+                for entry in ring_entries {
+                    if let PrimitiveBody::Ring(r) = &entry.body {
+                        r.reap_async_waiters(now);
+                    }
+                }
+            }
+        }
+
+        // Only a Raft leader that has synced its term reaps replicated state: until then its
+        // local session expiries and object set may predate committed heartbeats.
         if self.log.is_replicated()
             && (!self.log.is_leader() || self.ensure_leader_synced().is_err())
         {
@@ -810,9 +832,6 @@ impl DataService {
                 continue;
             }
             match &entry.body {
-                PrimitiveBody::Ring(r) => {
-                    r.reap_async_waiters(Instant::now());
-                }
                 PrimitiveBody::Queue(q) => {
                     q.tick(now_ms);
                 }
