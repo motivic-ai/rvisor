@@ -992,6 +992,7 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-ami",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",

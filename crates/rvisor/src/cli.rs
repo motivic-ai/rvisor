@@ -255,6 +255,10 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "token" | "tokens" => cmd_token(&mut global, rest),
         "function" | "functions" | "fn" => cmd_function(&mut global, rest),
         "cron" | "crons" => cmd_cron(&mut global, rest),
+        "machines" | "machine" => crate::machines::run(global.json, rest).map_err(|e| CliExit {
+            code: e.code,
+            message: Some(e.message),
+        }),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
         other => Err(CliExit::usage(format!(
@@ -3759,6 +3763,7 @@ fn print_root_help() {
          \x20 token <SUBCMD>               Manage service and workspace bearer tokens (issue|list|revoke)\n\
          \x20 function <SUBCMD>            Manage function pools (create|ls|get|update|rm|internal-ls)\n\
          \x20 cron <SUBCMD>                Manage cron triggers (create|ls|get|update|rm|internal-ls)\n\
+         \x20 machines <SUBCMD>            Inspect offline Machine Registry and binary rollout skew (ls|show|cpu-class|check-version)\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\
@@ -3945,6 +3950,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --enabled | --disabled                    Enable or pause trigger (default: enabled)\n\
              \x20 --tenant-id <ID>                          Target tenant ID (admin)"
         ),
+        "machines" | "machine" => crate::machines::print_help(),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\
