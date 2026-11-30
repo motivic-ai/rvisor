@@ -1,6 +1,6 @@
 # Platform (arm64) swath handbook
 
-For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today, what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; every number is in `crates/rvisor-kernel-platform/BENCHMARKS.md` with its command, commit, machine and raw output.
+For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`9726fcb3`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; every number is in `crates/rvisor-kernel-platform/BENCHMARKS.md` with its command, commit, machine and raw output.
 
 Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7. Hardware this swath lacks is tracked on issue #14.
 
@@ -13,55 +13,70 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | Role | the arm64 warden's default | fallback, `RVISOR_PLATFORM=ptrace` |
 | How a guest syscall is caught | `SECCOMP_RET_TRAP` in a stub process, hand-off over shared memory | `PTRACE_SYSEMU` |
 | `caps().precise_fault_access` | `true` (read, write or execute from `ESR_EL1`) | `false` (`Access::UNKNOWN`; the memory manager infers) |
-| `caps().device_mapping` | `false` | `true` (the gpu swath's #364) |
+| `caps().device_mapping` | `false` (`MapSource::Device` in flight in #532) | `true` (the gpu swath's #364) |
 | `caps().cpu_feature_masking`, `native_dirty_tracking` | `false`, `false` | `false`, `false` |
 | `caps().vcpu_thread_movable` | `true` | `true` |
 | FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |
-| Several vCPUs of one address space at once | **no, until #322**: they share one stub thread, so a guest thread that spins without trapping starves its siblings (issue #298) | yes |
-| Needs | `seccomp`, `pidfd_open`, memfd sealing; works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
+| Several vCPUs of one address space at once | **yes** (#322, fixes #298): one stub thread per vCPU slot concurrently | yes |
+| Needs | `seccomp`, `pidfd_open`, memfd sealing (pre-6.13 sealed stub code memfd fix in flight in #620 / #597); works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
 
-Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap one also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose one knob is how long both sides spin before sleeping on a futex (default 50 µs; `SeccompTrapConfig::pure_futex()` for none).
+Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap backend also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose arm64 knob is `spin_ns` — how long both sides spin before sleeping on a futex (default 50 µs; `SeccompTrapConfig::pure_futex()` for none; adaptive hand-off spin is in flight in #565). Arm64 ignores `patch_threshold`.
 
-There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the project has (roadmap, step 7).
+There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the project has (roadmap; issue #14).
 
-Three limits a caller will meet:
+### CPU features, PAC, and SVE
 
-- **A guest is told nothing about the CPU.** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` in `rvisor-kernel-sys` defaults to 0 and the warden does not set them). glibc and libgcc then take baseline code: no LSE atomics, no AES or SHA instructions. Correct, slower, and a cost any benchmark of a real workload carries. The policy is being defined (roadmap, step 5; issue #407).
-- **SVE state is not carried.** Only the FPSIMD image is saved and restored. What happens to `z`, `p` and `FFR` state on a host that has SVE is not verified; a guest that obeys its auxv does not use SVE today because of the point above.
-- **The host needs a 48-bit user address space.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. The constructors check only the page size, so a 39-bit host fails later, when the first address space is created. Read from the layout; not run on such a host.
+- **Host probing, guest allowlist, and PAC (#453, #454):** `rvisor_kernel_arch::arm64::CpuFeatures` provides `hwcap::GUEST`, `hwcap2::GUEST`, and `CpuFeatures::guest_view()`. `rvisor-kernel-platform` provides `host_cpu_features()` and `guest_pac_keys_disabled()`, and disables guest pointer-authentication address keys (`PR_PAC_SET_ENABLED_KEYS`) in every stub so snapshots stay portable across host processes (a clean native Neoverse-V1 A/B in #537 confirmed zero measurable cost outside run-to-run spread).
+- **Warden `AT_HWCAP` / `AT_HWCAP2` wiring:** on `main` (`9726fcb3`), `rvisor-warden` still leaves `AT_HWCAP` and `AT_HWCAP2` at 0 (so glibc and libgcc take baseline code without LSE atomics or crypto instructions); wiring `CpuFeatures::guest_view()` into the guest auxv is in flight in kernel PR #590 (#457).
+- **SVE state is not carried.** Only the 528-byte FPSIMD image is saved and restored, and `hwcap::GUEST` / `hwcap2::GUEST` hide all SVE and SME bits. Native Neoverse-V1 runs (#526, 256-bit SVE) verified that when a guest obeys its auxv (and even after writing `z0-z31`, since the arm64 syscall ABI discards SVE state above 128 bits on syscall entry), the Linux kernel puts only a 16-byte header-only `sve` record (no SVE register payload; 544 bytes total with `fpsimd`) in the `SIGSYS` frame.
+- **48-bit host user address space required.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. Constructors check only the page size, so a 39-bit host fails later when the first address space is created. Read from the layout; not run on such a host.
 
 ### Host (`LinuxHost`, `PortableHost`, `BackingRegistry`)
 
-- `LinuxHost` implements `rvisor_kernel_core::Host` with raw syscalls and no external crate, the same code on arm64 and x86-64. `alloc_region` returns a fresh private anonymous mapping every time (zero-filled, advised `MADV_NOHUGEPAGE`); backings a guest maps are memfds registered in the `BackingRegistry`, which keeps each descriptor open for as long as a platform may still map it.
+- `LinuxHost` implements `rvisor_kernel_core::Host` with raw syscalls and no external crate, the same code on arm64 and x86-64. `alloc_region` returns a fresh private anonymous mapping every time (zero-filled, advised `MADV_NOHUGEPAGE`); backings a guest maps are memfds registered in the `BackingRegistry`, which keeps each descriptor open for as long as a platform may still map it. vDSO clock reads in `LinuxHost` are in flight in #571.
 - `dirty_pages` uses `PAGEMAP_SCAN` where the kernel has it (6.7 and later) and falls back to batched `pread64` of `/proc/self/pagemap`; private file mappings always use the fallback.
 - `register_readonly_file` and `register_readonly_path` give a source id for `map_readonly_private`; a descriptor not opened `O_RDONLY` is refused.
 - `PortableHost` keeps non-Linux builds (macOS) compiling and unit-testable. It runs no guest.
 
 ### Arch module (`rvisor_kernel_arch::arm64`, a shared contract crate)
 
-`Regs`, `FpState`, `CpuFeatures`, `ARM64_LAYOUT`, the `Arch` trait items, the arm64 `rt_sigframe` (4,688 bytes, `fpsimd_context` only) with `build_rt_sigframe`, `parse_rt_sigframe` and `restore_rt_sigframe`, the trampoline bytes, the arm64 syscall numbers, and the shared ELF64 parser and initial-stack builder. `#![forbid(unsafe_code)]`, no dependency but `rvisor-kernel-abi`. Changes go through `[contract]` pull requests.
+`Regs`, `FpState`, `CpuFeatures` (with `hwcap::GUEST`, `hwcap2::GUEST`, and `guest_view()`), `ARM64_LAYOUT`, the `Arch` trait items, the arm64 `rt_sigframe` (4,688 bytes, `fpsimd_context` only) with `build_rt_sigframe`, `parse_rt_sigframe` and `restore_rt_sigframe`, the trampoline bytes, the arm64 syscall numbers, and the shared ELF64 parser and initial-stack builder. `#![forbid(unsafe_code)]`, no dependency but `rvisor-kernel-abi`. Changes go through `[contract]` pull requests.
 
 ### vDSO
 
 `build_arm64_vdso_image`, `install_arm64_vdso`, `VvarUpdater` and friends exist and are tested at platform level: `__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres`, `__kernel_rt_sigreturn`, one `vvar` page read under a seqlock. **The warden does not map them into guests on `main`**, so every guest `clock_gettime` traps. #297 wires them through `guest_vdso_for_host` and `PooledVvar` (with it, `install_arm64_vdso` has only test callers, and the `vvar` page is rebuilt on restore rather than carried in the snapshot); a guest `clock_gettime` then costs 22.5 ns in the development VM instead of a trap.
 
+### In-flight work callers may care about
+
+- `MapSource::Device` on arm64 `SeccompTrapPlatform` (#532)
+- Adaptive hand-off spin on arm64 `SeccompTrapPlatform` (#565)
+- `LinuxHost` vDSO clock reads (#571)
+- Arm64 `fork_cost` improvements: eager slot 0 and single-thread `StubKeeper` (#578)
+- Pre-6.13 sealed stub code memfd fix (#620 / #597)
+- Warden guest vDSO wiring (#297) and `AT_HWCAP`/`AT_HWCAP2` wiring (kernel PR #590, #457)
+
 ## What it costs
 
-Native arm64 machine (4 vCPUs Neoverse-V1, Linux 7.0, a rented VM), medians of 5 runs; the rvisor column is the backend under a 6-syscall runner:
+Post-#485 and #322 native arm64 runs (#526; 4 vCPUs Arm Neoverse-V1, 15 GiB, Ubuntu 24.04.5 LTS, Linux 7.0, rented VM, no container or outer seccomp filter, `runsc release-20261123.2`), medians of 5 runs:
 
-| | native | `runsc --platform=systrap` | `SeccompTrapPlatform` | `PtracePlatform` |
+**Platform scoreboard (`runsc_scoreboard`, 6-syscall runner):**
+
+| | native | `runsc --platform=systrap` | `SeccompTrapPlatform` (`spin_ns=50us`) | `PtracePlatform` |
 |---|---:|---:|---:|---:|
-| `getpid` | 0.22 µs | 3.83 µs | 2.35 µs | 30.2 µs |
-| `mmap` + touch, per 4 KiB page (rvisor: one platform fault per page; native and `runsc`: their kernel's choice) | 1.36 µs | 2.29 µs | 10.5 µs | 48.1 µs |
-| the same, range installed up front | | | 1.85 µs | 1.91 µs |
+| `getpid` | 218 ns | 3,780 ns | 2,487 ns | 27,268 ns |
+| 16-byte `write` | 262 ns | 4,479 ns | 2,845 ns | 32,894 ns |
+| `mmap` + touch, per 4 KiB page (lazy: one fault per page) | 1.27 µs | 2.01 µs | 7.48 µs | 41.23 µs |
+| the same, range installed up front (eager) | | | 1.65 µs | 1.78 µs |
 
-Per-operation costs on the same machine shape, another session: seccomp-trap `map` 5.1 µs, `protect` 1.0 µs, `unmap` 1.4 µs for a 4 KiB range; ptrace about 18 µs each.
+**Platform micro-ops (`trap_cost`, same machine and session):** `SeccompTrapPlatform (spin_ns=50us)` 4 KiB `map` **2.02 µs** (down from 5.08 µs pre-#485), `protect` **1.44 µs**, `unmap` **1.87 µs**, and 4 KiB page-fault round trip **5.73 µs** (down from 8.50 µs pre-#485). `PtracePlatform` is ~18–19 µs per 4 KiB MM op (`map` 18.62 µs, `protect` 17.92 µs, `unmap` 18.38 µs).
+
+**Whole warden (`cargo xtask bench runtime`, `RVISOR_PLATFORM=systrap`, same machine and session):** start-up **4.83 ms** (native 0.25 ms), `getpid` **2.61 µs** (native 0.22 µs), 4 KiB anonymous page fault **2.08 µs/4KiB** (`mmap+fault` 2.16 µs/4KiB; native 1.29 µs/4KiB — matching `runsc --platform=systrap`'s 2.01 µs/page in `runsc_scoreboard` on the same host), host PSS **6,191 KiB**, snapshot (256 pages) **2.25 ms** (stop-the-world 0.14 ms), restore (lazy) **2.87 ms**. (`runsc` failed with exit 128 loading `rvisor_runtime_probe` in this run, so its `runtime` column is empty.)
 
 What that means for callers:
 
-- A fault costs a trap plus a `map`; installing the whole range at `mmap` cost 1.85 µs per page against 10.5 µs faulting each page (seccomp-trap, native). Install ranges, not pages, wherever the policy allows. How one `map` call's cost grows with its length was not measured on arm64.
-- A trap on the default backend is cheaper than `runsc`'s on arm64. On ptrace a trap costs about 13 times as much, a lazy fault about 5 times and an MM operation 4 to 18 times; an installed range costs the same. Use ptrace to debug, not to measure.
-- The seccomp-trap hand-off spins for up to 50 µs on both sides. On a host with fewer cores than running vCPUs that has not been measured.
+- **Install ranges, not pages, wherever policy allows.** A lazy per-page fault costs a trap plus a `map` (7.48 µs/page in `runsc_scoreboard`, 5.73 µs round trip in `trap_cost`), whereas installing the range up front costs 1.65 µs/page on `SeccompTrapPlatform` (and 2.08 µs/4KiB in whole-warden `runtime`), matching or beating `runsc`.
+- **The default backend is ~1.5× faster than `runsc --platform=systrap` on arm64 syscalls** (2,487 vs 3,780 ns for `getpid`, 2,845 vs 4,479 ns for 16-byte `write`). On `PtracePlatform`, syscalls cost ~11× as much and MM operations ~9–12× as much; use ptrace to debug, not to measure.
+- **Oversubscription under fixed 50 µs spin (`systrap_smp`, 4 host vCPUs):** at 1–2 vCPUs (2–4 runnable threads), `spin_ns=50us` beats `spin_ns=0` by ~3.7–4× (0.720–0.760 vs 0.195 Mtraps/s at 2 vCPUs) with same-space and separate-spaces within ~5%. Once runnable threads exceed host cores (4–8 vCPUs = 8–16 threads on 4 cores), fixed `spin_ns=50us` collapses under spin-wait contention (50.6–60.8 µs/trap, 0.074–0.077 Mtraps/s), while `spin_ns=0` holds 3.3–4× higher aggregate throughput at 8 vCPUs (0.294 / 0.245 vs 0.076 / 0.074 Mtraps/s). This directly motivates adaptive hand-off spin (#565).
 
 ## How to run the arm64 side
 
@@ -74,10 +89,8 @@ docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work \
   timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
 ```
 
-Other benches: `trap_cost`, `dirty_pages`. `runsc_scoreboard` leaves the `runsc` cells empty, with the reason, where `runsc` is not installed.
-
-The container has no `curl`, and `cargo xtask fixtures` needs it once for busybox (issue #388): fetch the package on the host and save it as `target/fixtures/downloads/aarch64-busybox-static-1.37.0-r14.apk` first (the name must match exactly; its checksum is verified).
+Arm64 benches in `crates/rvisor-kernel-platform/Cargo.toml`: `trap_cost`, `trap_split`, `systrap_smp`, `dirty_pages`, `cpu_features`, `runsc_scoreboard`. `runsc_scoreboard` leaves the `runsc` cells empty, with the reason, where `runsc` is not installed.
 
 ## What cannot be checked on this swath's machine
 
-The development machine is an Apple M3 Pro; Linux arm64 runs in Docker's VM (Linux 6.12, 11 vCPUs, 7.7 GiB, Docker's seccomp filter). It has no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE, a 24 MHz counter and THP `always`. So arm64 KVM, write-protect dirty tracking, any `runsc` column, anything about SVE state, and anything about many cores or much memory are measured on a rented native arm64 machine through the orchestrator (issue #14) or not at all, and are reported as such. Bare-metal arm64 has not been available.
+The development machine is an Apple M3 Pro; Linux arm64 runs in Docker's VM (Linux 6.12, 11 vCPUs, 7.7 GiB, Docker's seccomp filter). It has no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE, a 24 MHz counter and THP `always`. So `runsc` columns, SVE signal-frame behavior, PAC A/B runs, and non-containerized scaling are measured on a rented native arm64 VM through the orchestrator (#14, #526, #537). Bare-metal arm64 and nested-virtualization arm64 (`/dev/kvm`) have not been available, so arm64 KVM and bare-metal write-protect dirty-tracking costs remain unverified.
