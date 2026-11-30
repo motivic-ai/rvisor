@@ -16,6 +16,8 @@ use std::mem::MaybeUninit;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 #[cfg(unix)]
@@ -54,6 +56,10 @@ use crate::snapshot::LiveRestoreInfo;
 /// Maximum FDs sent per `sendmsg` ancillary batch (well below Linux's `SCM_MAX_FD` = 253).
 #[cfg(unix)]
 const MAX_SCM_BATCH_FDS: usize = 64;
+
+/// Maximum payload size accepted from a transferred handover payload FD (512 MiB).
+#[cfg(unix)]
+pub const MAX_HANDOVER_PAYLOAD_FD_BYTES: usize = 512 * 1024 * 1024;
 
 /// Continuation marker byte sent with follow-up `SCM_RIGHTS` batches when a
 /// frame carries more than [`MAX_SCM_BATCH_FDS`] file descriptors.
@@ -101,15 +107,30 @@ impl UnixSocketHandoverTransport {
                         "failed to encode SCM_RIGHTS ancillary buffer".into(),
                     ));
                 }
-                let n = sendmsg(&self.stream, &iov, &mut cmsg_buf, SendFlags::NOSIGNAL).map_err(
-                    |e| HandoverError::Transport(format!("sendmsg(SCM_RIGHTS) failed: {e}")),
-                )?;
+                let n = loop {
+                    match sendmsg(&self.stream, &iov, &mut cmsg_buf, SendFlags::NOSIGNAL) {
+                        Ok(n) => break n,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(e) => {
+                            return Err(HandoverError::Transport(format!(
+                                "sendmsg(SCM_RIGHTS) failed: {e}"
+                            )));
+                        }
+                    }
+                };
                 fds_sent = true;
                 n
             } else {
                 let mut empty = SendAncillaryBuffer::default();
-                sendmsg(&self.stream, &iov, &mut empty, SendFlags::NOSIGNAL)
-                    .map_err(|e| HandoverError::Transport(format!("sendmsg failed: {e}")))?
+                loop {
+                    match sendmsg(&self.stream, &iov, &mut empty, SendFlags::NOSIGNAL) {
+                        Ok(n) => break n,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(e) => {
+                            return Err(HandoverError::Transport(format!("sendmsg failed: {e}")));
+                        }
+                    }
+                }
             };
             if written == 0 {
                 return Err(HandoverError::Transport(
@@ -130,23 +151,40 @@ impl UnixSocketHandoverTransport {
         let mut cmsg_space =
             vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_SCM_BATCH_FDS))];
         while offset < buf.len() {
-            let mut iov = [IoSliceMut::new(&mut buf[offset..])];
-            let mut cmsg_buf = RecvAncillaryBuffer::new(&mut cmsg_space);
-            let res = recvmsg(
-                &self.stream,
-                &mut iov,
-                &mut cmsg_buf,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-            .map_err(|e| HandoverError::Transport(format!("recvmsg(SCM_RIGHTS) failed: {e}")))?;
-
-            for msg in cmsg_buf.drain() {
-                if let RecvAncillaryMessage::ScmRights(iter) = msg {
-                    for fd in iter {
-                        fds_out.push(fd);
+            let res = loop {
+                let mut iov = [IoSliceMut::new(&mut buf[offset..])];
+                let mut cmsg_buf = RecvAncillaryBuffer::new(&mut cmsg_space);
+                match recvmsg(
+                    &self.stream,
+                    &mut iov,
+                    &mut cmsg_buf,
+                    RecvFlags::CMSG_CLOEXEC,
+                ) {
+                    Ok(res) => {
+                        // Drain ancillary messages first so any FDs already installed
+                        // in our FD table are wrapped in OwnedFd (and cleanly closed on error).
+                        for msg in cmsg_buf.drain() {
+                            if let RecvAncillaryMessage::ScmRights(iter) = msg {
+                                for fd in iter {
+                                    fds_out.push(fd);
+                                }
+                            }
+                        }
+                        if res.flags.contains(ReturnFlags::CTRUNC) {
+                            return Err(HandoverError::Transport(
+                                "recvmsg(SCM_RIGHTS) ancillary data truncated (MSG_CTRUNC)".into(),
+                            ));
+                        }
+                        break res;
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => {
+                        return Err(HandoverError::Transport(format!(
+                            "recvmsg(SCM_RIGHTS) failed: {e}"
+                        )));
                     }
                 }
-            }
+            };
 
             if res.bytes == 0 {
                 return Err(HandoverError::Transport(
@@ -235,6 +273,13 @@ impl HandoverTransport for UnixSocketHandoverTransport {
             }
         }
 
+        if fds.len() != expected_fds {
+            return Err(HandoverError::Protocol(format!(
+                "handover FD count mismatch: header declared {expected_fds}, received {}",
+                fds.len()
+            )));
+        }
+
         let mut payload = vec![0u8; payload_len];
         self.stream
             .read_exact(&mut payload)
@@ -263,56 +308,77 @@ pub fn create_payload_fd(bytes: &[u8]) -> Result<OwnedFd, HandoverError> {
         vec![std::env::temp_dir()]
     };
 
-    let mut opened = None;
     let mut last_err = None;
     for dir in candidate_dirs {
         let path = dir.join(&filename);
-        match OpenOptions::new()
+        let mut file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(file) => {
                 let _ = fs::remove_file(&path);
-                opened = Some(file);
-                break;
+                file
             }
             Err(err) => {
                 last_err = Some(err);
+                continue;
             }
+        };
+
+        if let Err(err) = file
+            .write_all(bytes)
+            .and_then(|()| file.seek(SeekFrom::Start(0)))
+        {
+            last_err = Some(err);
+            continue;
         }
+
+        return Ok(OwnedFd::from(file));
     }
 
-    let mut file = opened.ok_or_else(|| {
-        HandoverError::Transport(format!(
-            "failed to create anonymous handover payload FD: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "no writable temp dir".into())
-        ))
-    })?;
-
-    file.write_all(bytes)
-        .map_err(|e| HandoverError::Transport(format!("write payload FD failed: {e}")))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| HandoverError::Transport(format!("seek payload FD failed: {e}")))?;
-
-    Ok(OwnedFd::from(file))
+    Err(HandoverError::Transport(format!(
+        "failed to create anonymous handover payload FD: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no writable temp dir".into())
+    )))
 }
 
 /// Read the entire contents of a transferred payload FD from offset `0` without
-/// consuming `fd`, verifying that its length matches `expected_len`.
+/// consuming `fd`, verifying that its length matches `expected_len` and does
+/// not exceed [`MAX_HANDOVER_PAYLOAD_FD_BYTES`].
 #[cfg(unix)]
 pub fn read_payload_fd(
     fd: &OwnedFd,
     label: &str,
     expected_len: usize,
 ) -> Result<Vec<u8>, HandoverError> {
+    if expected_len > MAX_HANDOVER_PAYLOAD_FD_BYTES {
+        return Err(HandoverError::Protocol(format!(
+            "payload FD `{label}` expected length exceeds max size: {expected_len} > {MAX_HANDOVER_PAYLOAD_FD_BYTES}"
+        )));
+    }
+
     let cloned = fd
         .try_clone()
         .map_err(|e| HandoverError::Transport(format!("dup payload FD `{label}` failed: {e}")))?;
     let mut file = File::from(cloned);
+
+    let actual_len = file
+        .metadata()
+        .map_err(|e| HandoverError::Transport(format!("stat payload FD `{label}` failed: {e}")))?
+        .len();
+    if actual_len != expected_len as u64 {
+        return Err(HandoverError::PayloadLengthMismatch {
+            label: label.to_owned(),
+            expected: expected_len as u64,
+            actual: usize::try_from(actual_len).unwrap_or(usize::MAX),
+        });
+    }
+
     file.seek(SeekFrom::Start(0))
         .map_err(|e| HandoverError::Transport(format!("seek payload FD `{label}` failed: {e}")))?;
 
@@ -601,7 +667,13 @@ pub fn handover_live_sandbox_green(
                             desc.fd_index
                         ))
                     })?;
-                let bytes = read_payload_fd(&fd, &desc.label, desc.byte_len as usize)?;
+                let expected_len = usize::try_from(desc.byte_len).map_err(|_| {
+                    HandoverError::Protocol(format!(
+                        "extent `{}` byte_len exceeds usize: {}",
+                        desc.label, desc.byte_len
+                    ))
+                })?;
+                let bytes = read_payload_fd(&fd, &desc.label, expected_len)?;
                 extents_out.push((desc.clone(), bytes));
             }
 
@@ -687,5 +759,127 @@ pub fn handover_live_sandbox_green(
         external_fds: cb.external_fds,
         extent_payloads: cb.extent_payloads,
         table_fds: cb.table_fds,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    #[test]
+    fn recv_frame_rejects_fd_count_mismatch() {
+        // Case 1: header declares 2 FDs, peer sends only 1 FD.
+        let (mut tx, mut rx) = UnixSocketHandoverTransport::pair().expect("pair");
+        let fd = create_payload_fd(b"fd-payload").expect("create_payload_fd");
+        let payload = b"hello";
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
+        tx.send_with_fds(&hdr, &[fd.as_fd()])
+            .expect("send header with 1 fd");
+        tx.stream.write_all(payload).expect("write payload");
+
+        let err = rx
+            .recv_frame()
+            .expect_err("must reject fewer FDs than declared");
+        assert!(
+            matches!(err, HandoverError::Protocol(ref msg) if msg.contains("FD count mismatch")),
+            "expected Protocol FD count mismatch error, got {err:?}"
+        );
+
+        // Case 2: header declares 0 FDs, peer attaches 1 FD.
+        let (mut tx2, mut rx2) = UnixSocketHandoverTransport::pair().expect("pair");
+        let mut hdr2 = [0u8; 8];
+        hdr2[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        hdr2[4..8].copy_from_slice(&0u32.to_le_bytes());
+        tx2.send_with_fds(&hdr2, &[fd.as_fd()])
+            .expect("send header with unexpected fd");
+        tx2.stream.write_all(payload).expect("write payload");
+
+        let err2 = rx2
+            .recv_frame()
+            .expect_err("must reject more FDs than declared");
+        assert!(
+            matches!(err2, HandoverError::Protocol(ref msg) if msg.contains("FD count mismatch")),
+            "expected Protocol FD count mismatch error, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn read_payload_fd_rejects_size_mismatch_and_oversized() {
+        let fd = create_payload_fd(b"0123456789abcdef").expect("create_payload_fd");
+
+        // Larger expected_len than actual file length.
+        let err_short = read_payload_fd(&fd, "too_short", 32).expect_err("must reject short FD");
+        assert!(
+            matches!(
+                err_short,
+                HandoverError::PayloadLengthMismatch {
+                    expected: 32,
+                    actual: 16,
+                    ..
+                }
+            ),
+            "expected PayloadLengthMismatch(32 vs 16), got {err_short:?}"
+        );
+
+        // Smaller expected_len than actual file length.
+        let err_long = read_payload_fd(&fd, "too_long", 8).expect_err("must reject long FD");
+        assert!(
+            matches!(
+                err_long,
+                HandoverError::PayloadLengthMismatch {
+                    expected: 8,
+                    actual: 16,
+                    ..
+                }
+            ),
+            "expected PayloadLengthMismatch(8 vs 16), got {err_long:?}"
+        );
+
+        // Oversized expected_len must fail immediately without allocating.
+        let err_max = read_payload_fd(&fd, "oversized", MAX_HANDOVER_PAYLOAD_FD_BYTES + 1)
+            .expect_err("must reject expected_len above MAX_HANDOVER_PAYLOAD_FD_BYTES");
+        assert!(
+            matches!(err_max, HandoverError::Protocol(ref msg) if msg.contains("exceeds max size")),
+            "expected Protocol max-size error, got {err_max:?}"
+        );
+
+        let err_usize_max = read_payload_fd(&fd, "usize_max", usize::MAX)
+            .expect_err("must reject usize::MAX without allocating");
+        assert!(
+            matches!(err_usize_max, HandoverError::Protocol(_)),
+            "expected Protocol error for usize::MAX, got {err_usize_max:?}"
+        );
+    }
+
+    #[test]
+    fn create_payload_fd_is_unlinked_0600_rw_and_round_trips() {
+        let payload = b"m8-handover-payload-roundtrip-check";
+        let fd = create_payload_fd(payload).expect("create_payload_fd");
+
+        // Verify permissions are 0o600 and the inode is already unlinked (nlink == 0).
+        let mut file = File::from(fd.try_clone().expect("try_clone"));
+        let meta = file.metadata().expect("metadata");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "payload FD must be created with 0o600 permissions"
+        );
+        assert_eq!(meta.nlink(), 0, "payload FD must be immediately unlinked");
+        assert_eq!(meta.len(), payload.len() as u64);
+
+        // Verify exact round-trip contents.
+        let round_tripped = read_payload_fd(&fd, "roundtrip", payload.len()).expect("read_payload");
+        assert_eq!(round_tripped.as_slice(), payload);
+
+        // Verify the FD is writable as well as readable.
+        file.seek(SeekFrom::End(0)).expect("seek end");
+        file.write_all(b"!").expect("write to payload FD");
+        let updated = read_payload_fd(&fd, "updated", payload.len() + 1).expect("read updated");
+        assert_eq!(&updated[..payload.len()], payload);
+        assert_eq!(updated[payload.len()], b'!');
     }
 }
