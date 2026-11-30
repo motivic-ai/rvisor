@@ -8,6 +8,23 @@
 //! 2. [`CudaCheckpointCliDriver`] (100% safe `std::process::Command`): invokes
 //!    the `cuda-checkpoint` CLI binary (default `/usr/local/bin/cuda-checkpoint`)
 //!    as a comparator and fallback.
+//!
+//! ## Process placement & PID/TID boundary
+//!
+//! `LibcudaCheckpointDriver` calls `cuInit(0)` in the process that opens it, which
+//! opens `/dev/nvidiactl`. In production it is therefore intended to run inside the
+//! worker or a privileged checkpoint helper process—**never** inside the confined
+//! sandbox warden (preserving the broker split and device-cgroup isolation).
+//!
+//! Both drivers invoke host CUDA APIs and therefore expect `tgid` to be the **host
+//! Linux PID** of the stub process running `libcuda.so.1`, and return a **host TID**
+//! from `get_restore_thread_id`. The warden/worker integration layer translates
+//! guest/host PIDs and TIDs at the sandbox boundary.
+//!
+//! Note: `checkpoint_process` and `restore_process` are synchronous blocking calls
+//! without an independent driver timeout; `checkpoint_process` returns
+//! `guest_ram_bytes: 0` because `libcuda`'s default copy lands in the target process's
+//! own guest RAM, which the warden's memory manager accounts for directly.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,6 +139,8 @@ pub fn remapping_to_uuid_pairs(remapping: &DeviceRemapping) -> Vec<([u8; 16], [u
 /// Format [`DeviceRemapping`] for `cuda-checkpoint --device-map old=new,...`.
 ///
 /// Returns `None` when `remapping` is empty or purely identity.
+/// Formats whole-GPU `GPU-...` UUIDs via [`crate::nvidia::GpuUuid`]'s `Display`;
+/// MIG `MIG-...` UUID remapping is not yet supported.
 pub fn format_device_map(remapping: &DeviceRemapping) -> Option<String> {
     if remapping.uuid_map.is_empty() || remapping.uuid_map.iter().all(|(old, new)| old == new) {
         return None;
@@ -223,8 +242,8 @@ pub fn parse_restore_tid(output: &str) -> Result<u32, String> {
 
 /// Direct `libcuda.so.1` [`CudaCheckpointDriver`] backed by `rvisor-warden-gpuio`.
 ///
-/// Avoids per-phase subprocess spawning (~92 ms / 28% faster per 64 MiB cycle
-/// than `cuda-checkpoint` CLI on RTX 5090).
+/// Avoids per-phase subprocess spawning (~32 ms / ~12% faster per 64 MiB cycle
+/// than `cuda-checkpoint` CLI on RTX 5090; see `BENCHMARKS.md`).
 #[cfg(target_os = "linux")]
 #[derive(Copy, Clone, Debug)]
 pub struct LibcudaCheckpointDriver {
@@ -261,10 +280,9 @@ fn map_op_error(
     expected_state: &'static str,
 ) -> CudaDriverError {
     match err {
-        CudaCheckpointError::OutOfMemory => CudaDriverError::OutOfMemory {
+        CudaCheckpointError::OutOfMemory => CudaDriverError::OperationFailed {
             tgid,
-            requested: 0,
-            available: 0,
+            reason: "CUDA checkpoint out of memory (driver did not report byte counts)".into(),
         },
         CudaCheckpointError::InvalidState => CudaDriverError::InvalidState {
             tgid,
@@ -405,19 +423,18 @@ impl CudaCheckpointCliDriver {
     pub fn get_state(&self, tgid: u32) -> Result<CuCheckpointState, CudaDriverError> {
         let _ = tgid_to_pid(tgid)?;
         let args = build_get_state_args(tgid);
-        let stdout = self.run_cli(tgid, &args)?;
+        let stdout = self
+            .run_cli(&args)
+            .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))?;
         parse_checkpoint_state(&stdout)
             .map_err(|reason| CudaDriverError::OperationFailed { tgid, reason })
     }
 
-    fn run_cli(&self, tgid: u32, args: &[String]) -> Result<String, CudaDriverError> {
+    fn run_cli(&self, args: &[String]) -> Result<String, CliFailure> {
         let output = Command::new(&self.binary_path)
             .args(args)
             .output()
-            .map_err(|err| CudaDriverError::OperationFailed {
-                tgid,
-                reason: format!("failed to spawn `{}`: {err}", self.binary_path.display()),
-            })?;
+            .map_err(|err| CliFailure::Spawn(err.to_string()))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
@@ -432,14 +449,44 @@ impl CudaCheckpointCliDriver {
         } else {
             format!("exited with status {}", output.status)
         };
-        Err(CudaDriverError::OperationFailed {
-            tgid,
-            reason: format!(
+        Err(CliFailure::NonZero { detail })
+    }
+}
+
+enum CliFailure {
+    Spawn(String),
+    NonZero { detail: String },
+}
+
+impl CliFailure {
+    fn is_lock_timeout(&self) -> bool {
+        match self {
+            Self::Spawn(_) => false,
+            Self::NonZero { detail } => {
+                let lower = detail.to_ascii_lowercase();
+                lower.contains("timeout")
+                    || lower.contains("timed out")
+                    || lower.contains("not ready")
+            }
+        }
+    }
+
+    fn format_reason(&self, binary_path: &Path, args: &[String]) -> String {
+        match self {
+            Self::Spawn(err) => format!("failed to spawn `{}`: {err}", binary_path.display()),
+            Self::NonZero { detail } => format!(
                 "`{}` ({}) failed: {detail}",
-                self.binary_path.display(),
+                binary_path.display(),
                 args.join(" ")
             ),
-        })
+        }
+    }
+
+    fn into_op_error(self, tgid: u32, binary_path: &Path, args: &[String]) -> CudaDriverError {
+        CudaDriverError::OperationFailed {
+            tgid,
+            reason: self.format_reason(binary_path, args),
+        }
     }
 }
 
@@ -456,16 +503,14 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
             });
         }
         let args = build_lock_args(tgid, timeout);
-        self.run_cli(tgid, &args).map(|_| ()).map_err(|err| {
-            let msg = err.to_string();
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("timeout")
-                || lower.contains("timed out")
-                || lower.contains("not ready")
-            {
+        self.run_cli(&args).map(|_| ()).map_err(|err| {
+            if err.is_lock_timeout() {
                 CudaDriverError::LockTimeout { tgid }
             } else {
-                CudaDriverError::LockFailed { tgid, reason: msg }
+                CudaDriverError::LockFailed {
+                    tgid,
+                    reason: err.format_reason(&self.binary_path, &args),
+                }
             }
         })
     }
@@ -473,13 +518,17 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
     fn unlock_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
         let _ = tgid_to_pid(tgid)?;
         let args = build_unlock_args(tgid);
-        self.run_cli(tgid, &args).map(|_| ())
+        self.run_cli(&args)
+            .map(|_| ())
+            .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))
     }
 
     fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError> {
         let _ = tgid_to_pid(tgid)?;
         let args = build_get_restore_tid_args(tgid);
-        let stdout = self.run_cli(tgid, &args)?;
+        let stdout = self
+            .run_cli(&args)
+            .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))?;
         let tid = parse_restore_tid(&stdout)
             .map_err(|reason| CudaDriverError::OperationFailed { tgid, reason })?;
         Ok(Some(tid))
@@ -499,7 +548,8 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
         }
         let _ = tgid_to_pid(tgid)?;
         let args = build_checkpoint_args(tgid);
-        self.run_cli(tgid, &args)?;
+        self.run_cli(&args)
+            .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))?;
         Ok(CheckpointArtifact {
             tgid,
             opaque_driver_bytes: Vec::new(),
@@ -527,6 +577,8 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
         }
         let _ = tgid_to_pid(tgid)?;
         let args = build_restore_args(tgid, remapping);
-        self.run_cli(tgid, &args).map(|_| ())
+        self.run_cli(&args)
+            .map(|_| ())
+            .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))
     }
 }

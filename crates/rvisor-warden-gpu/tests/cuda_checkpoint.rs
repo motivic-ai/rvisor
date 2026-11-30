@@ -348,6 +348,75 @@ fn libcuda_driver_custom_storage_refusal_when_available() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_lock_classifies_non_timeout_vs_timeout_from_child_output_only() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "rvisor-cuda-ckpt-cli-test-{}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // Script 1: fails with a non-timeout error even though `--timeout` is in argv.
+    let eperm_script = dir.join("fake-eperm.sh");
+    fs::write(
+        &eperm_script,
+        "#!/bin/sh\necho 'Error: OPERATION NOT PERMITTED' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&eperm_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut eperm_drv = CudaCheckpointCliDriver::new(&eperm_script);
+    let err = eperm_drv
+        .lock_process(1234, Duration::from_millis(500))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CudaDriverError::LockFailed { tgid: 1234, ref reason }
+                if reason.contains("OPERATION NOT PERMITTED")
+        ),
+        "non-timeout failure must be LockFailed, not LockTimeout; got {err:?}"
+    );
+
+    // Script 2: exits non-zero with empty output (like /bin/false) must also be LockFailed.
+    let empty_script = dir.join("fake-empty.sh");
+    fs::write(&empty_script, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&empty_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut empty_drv = CudaCheckpointCliDriver::new(&empty_script);
+    let err = empty_drv
+        .lock_process(1234, Duration::from_millis(500))
+        .unwrap_err();
+    assert!(
+        matches!(err, CudaDriverError::LockFailed { tgid: 1234, .. }),
+        "silent non-zero exit must be LockFailed, not LockTimeout; got {err:?}"
+    );
+
+    // Script 3: stderr reporting a timeout must classify as LockTimeout.
+    let timeout_script = dir.join("fake-timeout.sh");
+    fs::write(
+        &timeout_script,
+        "#!/bin/sh\necho 'CUDA_ERROR_TIMEOUT: lock timed out' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&timeout_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut timeout_drv = CudaCheckpointCliDriver::new(&timeout_script);
+    let err = timeout_drv
+        .lock_process(1234, Duration::from_millis(500))
+        .unwrap_err();
+    assert_eq!(err, CudaDriverError::LockTimeout { tgid: 1234 });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Live RTX / CUDA checkpoint test gated by `RVISOR_REQUIRE_CUDA_CHECKPOINT=1`
 /// and `RVISOR_CUDA_CHECKPOINT_PID=<pid>`.
 #[cfg(target_os = "linux")]
@@ -359,10 +428,8 @@ fn live_cuda_checkpoint_roundtrip() {
         println!("skipping live_cuda_checkpoint_roundtrip (RVISOR_REQUIRE_CUDA_CHECKPOINT != 1)");
         return;
     }
-    let Some(pid_raw) = std::env::var_os("RVISOR_CUDA_CHECKPOINT_PID") else {
-        println!("skipping live_cuda_checkpoint_roundtrip (RVISOR_CUDA_CHECKPOINT_PID unset)");
-        return;
-    };
+    let pid_raw = std::env::var_os("RVISOR_CUDA_CHECKPOINT_PID")
+        .expect("RVISOR_REQUIRE_CUDA_CHECKPOINT=1 requires RVISOR_CUDA_CHECKPOINT_PID to be set");
     let pid: u32 = pid_raw
         .to_string_lossy()
         .trim()

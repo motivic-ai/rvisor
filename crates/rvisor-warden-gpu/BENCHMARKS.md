@@ -4797,7 +4797,9 @@ wall time: 47 s of TRACE_BUDGET_S=900
 
 ### Decision
 
-`LibcudaCheckpointDriver` (process-global `dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)` + direct `cuCheckpointProcess*` FFI in `rvisor-warden-gpuio`, wrapped safely in `#![forbid(unsafe_code)]` `rvisor-warden-gpu`) is selected as the default production `CudaCheckpointDriver`: every phase has disjoint spreads, cutting total cycle latency by `32–33 ms` (`lock` `27x–73x` faster, `unlock` `6x–9x` faster, `restore` `9–11 ms` faster) because `cuda-checkpoint` CLI spawns four subprocesses and re-initializes `libcuda.so.1` on every step. `CudaCheckpointCliDriver` stays in the crate as a zero-`unsafe` fallback and benchmark comparator.
+`LibcudaCheckpointDriver` (process-global `dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)` + direct `cuCheckpointProcess*` FFI in `rvisor-warden-gpuio`, wrapped safely in `#![forbid(unsafe_code)]` `rvisor-warden-gpu`) is selected as the default production `CudaCheckpointDriver`: every phase has disjoint spreads in steady rounds 2–5 (all 5 rounds at 64 MiB, and rounds 2–5 at 512 MiB after round 1's first-touch host RAM faults), cutting median total cycle latency by `32–33 ms` (~12%; `lock` `27x–73x` faster, `unlock` `6x–9x` faster, `restore` `9–11 ms` faster) because `cuda-checkpoint` CLI spawns four subprocesses and re-initializes `libcuda.so.1` on every step. `CudaCheckpointCliDriver` stays in the crate as a zero-`unsafe` fallback and benchmark comparator.
+
+*(Note: `bench_cuda_checkpoint` is committed and reproducible against any CUDA PID. The `--- VRAM ... ---` headers and trailing `VERIFY mb=... bad=0` lines in the raw output below were emitted by the ad-hoc CUDA target harness process used during the hardware run, which is not committed to the repository.)*
 
 ### Raw Output
 

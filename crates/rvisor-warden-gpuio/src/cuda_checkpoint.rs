@@ -133,14 +133,25 @@ pub const fn validate_pid(pid: i32) -> Result<i32, CudaCheckpointError> {
 }
 
 /// Map a raw `CUresult` integer into `Result<(), CudaCheckpointError>`.
+///
+/// Maps `CUDA_ERROR_NOT_READY` / `CUDA_ERROR_TIMEOUT` to [`CudaCheckpointError::Timeout`]
+/// only for `cuCheckpointProcessLock`; other operations report [`CudaCheckpointError::DriverError`].
 pub const fn map_cu_result(code: i32, op: &'static str) -> Result<(), CudaCheckpointError> {
     match code {
         CUDA_SUCCESS => Ok(()),
         CUDA_ERROR_OUT_OF_MEMORY => Err(CudaCheckpointError::OutOfMemory),
         CUDA_ERROR_ILLEGAL_STATE => Err(CudaCheckpointError::InvalidState),
-        CUDA_ERROR_NOT_READY | CUDA_ERROR_TIMEOUT => Err(CudaCheckpointError::Timeout),
         CUDA_ERROR_NOT_SUPPORTED => Err(CudaCheckpointError::NotSupported),
         other => Err(CudaCheckpointError::DriverError { code: other, op }),
+    }
+}
+
+/// Map a raw `CUresult` from `cuCheckpointProcessLock`, mapping `CUDA_ERROR_TIMEOUT`
+/// and `CUDA_ERROR_NOT_READY` to [`CudaCheckpointError::Timeout`].
+pub const fn map_cu_lock_result(code: i32, op: &'static str) -> Result<(), CudaCheckpointError> {
+    match code {
+        CUDA_ERROR_NOT_READY | CUDA_ERROR_TIMEOUT => Err(CudaCheckpointError::Timeout),
+        other => map_cu_result(other, op),
     }
 }
 
@@ -244,12 +255,12 @@ const _: () = {
 mod platform {
     use std::ffi::{CStr, c_int, c_void};
     use std::ptr;
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
 
     use super::{
         CUDA_ERROR_INVALID_VALUE, CuCheckpointCheckpointArgs, CuCheckpointGpuPair,
         CuCheckpointLockArgs, CuCheckpointRestoreArgs, CuCheckpointState, CuCheckpointUnlockArgs,
-        CudaCheckpointError, map_cu_result,
+        CudaCheckpointError, map_cu_lock_result, map_cu_result,
     };
 
     type CuInitFn = unsafe extern "C" fn(u32) -> i32;
@@ -284,7 +295,7 @@ mod platform {
         }
     }
 
-    static DEFAULT_LIBCUDA: OnceLock<Result<LibcudaSymbols, CudaCheckpointError>> = OnceLock::new();
+    static DEFAULT_LIBCUDA: Mutex<Option<LibcudaSymbols>> = Mutex::new(None);
 
     unsafe fn resolve_symbol(
         handle: *mut c_void,
@@ -393,18 +404,28 @@ mod platform {
     }
 
     impl LibcudaCheckpoint {
-        /// Open `libcuda.so.1` (cached process-globally in a `OnceLock` and never unloaded).
+        /// Open `libcuda.so.1`, caching only successful initialization process-globally
+        /// (transient `cuInit` failures are not permanently cached) and never unloading it.
         pub fn open() -> Result<Self, CudaCheckpointError> {
-            let symbols = DEFAULT_LIBCUDA
-                .get_or_init(|| load_symbols(c"libcuda.so.1"))
-                .clone()?;
+            let mut slot = DEFAULT_LIBCUDA.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(symbols) = *slot {
+                return Ok(Self { symbols });
+            }
+            let symbols = load_symbols(c"libcuda.so.1")?;
+            *slot = Some(symbols);
             Ok(Self { symbols })
         }
 
         /// Load a specific library name without touching the default process-global cache.
         ///
         /// Useful for testing missing-library error handling or alternate driver paths.
-        pub fn open_with_library_name(lib_name: &CStr) -> Result<Self, CudaCheckpointError> {
+        ///
+        /// # Safety
+        ///
+        /// If `lib_name` resolves to a loadable shared library that exports `cuInit` and
+        /// the `cuCheckpointProcess*` symbols, those symbols MUST match the CUDA 13.0
+        /// `extern "C"` ABI signatures expected by this crate.
+        pub unsafe fn open_with_library_name(lib_name: &CStr) -> Result<Self, CudaCheckpointError> {
             let symbols = load_symbols(lib_name)?;
             Ok(Self { symbols })
         }
@@ -453,7 +474,7 @@ mod platform {
             };
             // SAFETY: `args` is a properly aligned, zero-initialized 64-byte `CUcheckpointLockArgs`.
             let rc = unsafe { (self.symbols.lock)(pid as c_int, &mut args) };
-            map_cu_result(rc, "cuCheckpointProcessLock")
+            map_cu_lock_result(rc, "cuCheckpointProcessLock")
         }
 
         /// Checkpoint GPU memory of a locked process `pid` into host RAM.
@@ -537,7 +558,14 @@ mod platform {
         }
 
         /// Always returns [`CudaCheckpointError::NotSupported`] on non-Linux hosts.
-        pub fn open_with_library_name(_lib_name: &CStr) -> Result<Self, CudaCheckpointError> {
+        ///
+        /// # Safety
+        ///
+        /// Matches the Linux `unsafe fn` contract: on Linux `lib_name` must only name a
+        /// library exporting CUDA 13.0 ABI-compatible `cuInit` / `cuCheckpointProcess*` symbols.
+        pub unsafe fn open_with_library_name(
+            _lib_name: &CStr,
+        ) -> Result<Self, CudaCheckpointError> {
             Err(CudaCheckpointError::NotSupported)
         }
 
@@ -639,11 +667,25 @@ mod tests {
             Err(CudaCheckpointError::InvalidState)
         );
         assert_eq!(
-            map_cu_result(CUDA_ERROR_NOT_READY, "lock"),
+            map_cu_result(CUDA_ERROR_NOT_READY, "checkpoint"),
+            Err(CudaCheckpointError::DriverError {
+                code: CUDA_ERROR_NOT_READY,
+                op: "checkpoint",
+            })
+        );
+        assert_eq!(
+            map_cu_result(CUDA_ERROR_TIMEOUT, "restore"),
+            Err(CudaCheckpointError::DriverError {
+                code: CUDA_ERROR_TIMEOUT,
+                op: "restore",
+            })
+        );
+        assert_eq!(
+            map_cu_lock_result(CUDA_ERROR_NOT_READY, "lock"),
             Err(CudaCheckpointError::Timeout)
         );
         assert_eq!(
-            map_cu_result(CUDA_ERROR_TIMEOUT, "lock"),
+            map_cu_lock_result(CUDA_ERROR_TIMEOUT, "lock"),
             Err(CudaCheckpointError::Timeout)
         );
         assert_eq!(
@@ -709,8 +751,12 @@ mod tests {
 
     #[test]
     fn missing_library_returns_unavailable_or_not_supported() {
-        let err = LibcudaCheckpoint::open_with_library_name(c"libcuda_nonexistent_rvisor_test.so")
-            .unwrap_err();
+        // SAFETY: `libcuda_nonexistent_rvisor_test.so` does not exist so `dlopen` fails before
+        // any symbol resolution or FFI call.
+        let err = unsafe {
+            LibcudaCheckpoint::open_with_library_name(c"libcuda_nonexistent_rvisor_test.so")
+        }
+        .unwrap_err();
         #[cfg(target_os = "linux")]
         assert!(
             matches!(err, CudaCheckpointError::LibraryUnavailable(_)),
