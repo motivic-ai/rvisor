@@ -17,14 +17,29 @@
 //!    - `50 ms` scale-from-zero per-request hold p50 / p99 TTFB
 //! 3. Same-run `HAProxy 2.8` (`haproxy:2.8-alpine`, `nbthread 1`) comparator when Docker is
 //!    runnable on this host (skipped cleanly with explicit reason otherwise).
+//!
+//! Remote TLS 1.3 Signer comparison mode (local in-process key vs `TlsKeySource::RemoteSigner`
+//! backed by `AsyncRemoteSignerPool` -> real `rvisor-infra-api` `POST /v1/internal/ingress/sign`):
+//!   `cargo bench -p rvisor-infra-edge --bench service_router_bench -- remote-signer`
+//!   (or `RVISOR_BENCH_MODE=remote-signer` / `RVISOR_BENCH_REMOTE_SIGNER=1`).
+//!
+//! External 2-host real-NIC mode:
+//!   `RVISOR_BENCH_API_ADDR=10.0.1.20:8080 RVISOR_BENCH_API_TOKEN=<token> \
+//!    cargo bench -p rvisor-infra-edge --bench service_router_bench -- remote-signer`
+//!   Optional env vars: `RVISOR_BENCH_HOSTNAME`, `RVISOR_BENCH_TENANT_ID`, `RVISOR_BENCH_CERT_ID`,
+//!   `RVISOR_BENCH_SIGNER_WORKERS`, `RVISOR_BENCH_TRIALS`, `RVISOR_BENCH_CLIENT_CONCURRENCY`,
+//!   `RVISOR_BENCH_CONNS_PER_TRIAL`, `RVISOR_BENCH_ROUTER_THREADS`, `RVISOR_BENCH_CERT_PEM`,
+//!   `RVISOR_BENCH_CA_CERT_PEM`, `RVISOR_BENCH_TLS_VERIFY_INSECURE`, `RVISOR_INFRA_API_BIN`.
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
-use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::io::{self, Read as _, Write as _};
+use std::net::{
+    SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, ToSocketAddrs,
+};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,12 +55,21 @@ use hyper::server::conn::http2 as h2_server;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::ClientConfig;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use rvisor_infra_edge::api_client::{
+    ApiClientConfig, AsyncRemoteSignerConfig, AsyncRemoteSignerPool, HttpCertFetchClient,
+    HttpRemoteSignBackend, RemoteSignBackend, base64_decode, base64_encode,
+};
 use rvisor_infra_edge::proxy_tier::{
     BalancingPolicy, DomainConfig, ExposureMode, InMemoryIngressDirectory, NoopReplicaWakeup,
     ProxyTierConfig, ProxyTierServer, ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator,
     ServicePool, ServiceSpec, WakeupError,
 };
-use rvisor_infra_edge::service_router::{ServiceRouter, ServiceRouterConfig, ServiceTlsConfig};
+use rvisor_infra_edge::service_router::{
+    ServiceRouter, ServiceRouterConfig, ServiceTlsConfig, TlsKeySource,
+};
 use rvisor_infra_edge::sni_proxy::{PROXY_V2_SIGNATURE, ProxyV2Header};
 use rvisor_protocol::JobId;
 use tokio::io::AsyncReadExt;
@@ -1222,6 +1246,10 @@ async fn run_one_trial(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if is_remote_signer_mode() {
+        return run_remote_signer_bench();
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -1432,6 +1460,1185 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fmt_mmm2(&s0_p50, "ms"),
         fmt_mmm2(&s0_p99, "ms")
     );
+
+    Ok(())
+}
+
+// ===========================================================================
+// Remote TLS 1.3 Signer Mode (`-- remote-signer` / `RVISOR_BENCH_MODE=remote-signer`)
+// ===========================================================================
+
+const REMOTE_SIGNER_ADMIN_TOKEN: &str = "rvisor-bench-remote-signer-admin";
+const REMOTE_SIGNER_TOKEN: &str = "rvisor-bench-remote-signer-token";
+const REMOTE_SIGNER_APPS_DOMAIN: &str = "apps.rvisor.test";
+const REMOTE_SIGNER_DEFAULT_CONNS: usize = 400;
+const REMOTE_SIGNER_DEFAULT_CONCURRENCY: usize = 16;
+
+static REMOTE_API_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_remote_signer_mode() -> bool {
+    if std::env::args()
+        .skip(1)
+        .any(|a| a == "remote-signer" || a == "--remote-signer")
+    {
+        return true;
+    }
+    if let Ok(mode) = std::env::var("RVISOR_BENCH_MODE")
+        && mode.trim().eq_ignore_ascii_case("remote-signer")
+    {
+        return true;
+    }
+    if let Ok(flag) = std::env::var("RVISOR_BENCH_REMOTE_SIGNER") {
+        let v = flag.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+            return true;
+        }
+    }
+    false
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_bool(key: &str) -> bool {
+    env_non_empty(key).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn env_usize(key: &str, default: usize) -> Result<usize, String> {
+    match env_non_empty(key) {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| format!("invalid {key}=`{raw}` (expected positive integer)")),
+        None => Ok(default),
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> Result<u64, String> {
+    match env_non_empty(key) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid {key}=`{raw}` (expected unsigned integer)")),
+        None => Ok(default),
+    }
+}
+
+fn parse_worker_list() -> Result<Vec<usize>, String> {
+    match env_non_empty("RVISOR_BENCH_SIGNER_WORKERS") {
+        Some(raw) => {
+            let mut out = Vec::new();
+            for part in raw.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let n = p.parse::<usize>().map_err(|_| {
+                    format!("invalid RVISOR_BENCH_SIGNER_WORKERS entry `{p}` in `{raw}`")
+                })?;
+                if n == 0 {
+                    return Err("RVISOR_BENCH_SIGNER_WORKERS entries must be >= 1".to_owned());
+                }
+                out.push(n);
+            }
+            if out.is_empty() {
+                return Err("RVISOR_BENCH_SIGNER_WORKERS must list at least one count".to_owned());
+            }
+            Ok(out)
+        }
+        None => Ok(vec![4, 16]),
+    }
+}
+
+struct RemoteSignerBenchConfig {
+    external_api_addr: Option<SocketAddr>,
+    api_token: Option<String>,
+    hostnames_override: Option<Vec<String>>,
+    tenant_id: u64,
+    cert_id: u64,
+    signer_workers: Vec<usize>,
+    trials: usize,
+    client_concurrency: usize,
+    conns_per_trial: usize,
+    router_threads: usize,
+    cert_pem_override: Option<String>,
+    ca_cert_pem_override: Option<String>,
+    tls_verify_insecure: bool,
+}
+
+impl RemoteSignerBenchConfig {
+    fn from_env() -> Result<Self, String> {
+        let external_api_addr = match env_non_empty("RVISOR_BENCH_API_ADDR") {
+            Some(raw) => {
+                let addr = raw
+                    .to_socket_addrs()
+                    .map_err(|e| format!("resolve RVISOR_BENCH_API_ADDR `{raw}`: {e}"))?
+                    .next()
+                    .ok_or_else(|| format!("RVISOR_BENCH_API_ADDR `{raw}` resolved to no addr"))?;
+                Some(addr)
+            }
+            None => None,
+        };
+        let api_token = env_non_empty("RVISOR_BENCH_API_TOKEN");
+        if external_api_addr.is_some() && api_token.is_none() {
+            return Err(
+                "RVISOR_BENCH_API_TOKEN must be set when RVISOR_BENCH_API_ADDR is set".to_owned(),
+            );
+        }
+
+        let hostnames_override = env_non_empty("RVISOR_BENCH_HOSTNAME").map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        });
+        if let Some(ref hs) = hostnames_override
+            && hs.is_empty()
+        {
+            return Err("RVISOR_BENCH_HOSTNAME must not be empty".to_owned());
+        }
+
+        let tenant_id = env_u64("RVISOR_BENCH_TENANT_ID", 0)?;
+        let cert_id = env_u64("RVISOR_BENCH_CERT_ID", 1)?;
+        let signer_workers = parse_worker_list()?;
+        let trials = env_usize("RVISOR_BENCH_TRIALS", TRIALS)?.max(1);
+        let client_concurrency = env_usize(
+            "RVISOR_BENCH_CLIENT_CONCURRENCY",
+            REMOTE_SIGNER_DEFAULT_CONCURRENCY,
+        )?
+        .max(1);
+        let conns_per_trial =
+            env_usize("RVISOR_BENCH_CONNS_PER_TRIAL", REMOTE_SIGNER_DEFAULT_CONNS)?.max(1);
+        let router_threads = env_usize("RVISOR_BENCH_ROUTER_THREADS", 1)?.max(1);
+        let cert_pem_override = env_non_empty("RVISOR_BENCH_CERT_PEM");
+        let ca_cert_pem_override = env_non_empty("RVISOR_BENCH_CA_CERT_PEM");
+        let tls_verify_insecure = env_bool("RVISOR_BENCH_TLS_VERIFY_INSECURE");
+
+        Ok(Self {
+            external_api_addr,
+            api_token,
+            hostnames_override,
+            tenant_id,
+            cert_id,
+            signer_workers,
+            trials,
+            client_concurrency,
+            conns_per_trial,
+            router_threads,
+            cert_pem_override,
+            ca_cert_pem_override,
+            tls_verify_insecure,
+        })
+    }
+}
+
+struct RemoteSignerTempDir(PathBuf);
+
+impl RemoteSignerTempDir {
+    fn new() -> io::Result<Self> {
+        let seq = REMOTE_API_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-svc-router-remote-signer-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for RemoteSignerTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct LocalApiProcess {
+    addr: SocketAddr,
+    child: Option<Child>,
+    _temp_dir: RemoteSignerTempDir,
+}
+
+impl LocalApiProcess {
+    fn spawn() -> Result<Self, String> {
+        let bin = find_rvisor_infra_api_bin()?;
+        let temp_dir =
+            RemoteSignerTempDir::new().map_err(|e| format!("create bench temp dir: {e}"))?;
+        let state_dir = temp_dir.0.join("state");
+        let addr_file = temp_dir.0.join("api.addr");
+
+        let child = Command::new(&bin)
+            .args(["--listen", "127.0.0.1:0", "--state-dir"])
+            .arg(&state_dir)
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .args([
+                "--api-key",
+                REMOTE_SIGNER_ADMIN_TOKEN,
+                "--ingress-signer-token",
+                REMOTE_SIGNER_TOKEN,
+                "--apps-domain",
+                REMOTE_SIGNER_APPS_DOMAIN,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn `{}`: {e}", bin.display()))?;
+
+        let mut proc = Self {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            child: Some(child),
+            _temp_dir: temp_dir,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&addr_file)
+                && let Ok(parsed) = raw.trim().parse::<SocketAddr>()
+            {
+                proc.addr = parsed;
+                return Ok(proc);
+            }
+            if let Some(ref mut ch) = proc.child
+                && let Ok(Some(status)) = ch.try_wait()
+            {
+                let mut err_msg = String::new();
+                if let Some(mut se) = ch.stderr.take() {
+                    let _ = se.read_to_string(&mut err_msg);
+                }
+                return Err(format!(
+                    "rvisor-infra-api exited prematurely ({status}): {}",
+                    err_msg.trim()
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for rvisor-infra-api --addr-file".to_owned());
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+impl Drop for LocalApiProcess {
+    fn drop(&mut self) {
+        if let Some(mut ch) = self.child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+fn find_rvisor_infra_api_bin() -> Result<PathBuf, String> {
+    if let Some(explicit) = env_non_empty("RVISOR_INFRA_API_BIN") {
+        let p = PathBuf::from(&explicit);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "RVISOR_INFRA_API_BIN=`{explicit}` does not exist or is not a file"
+        ));
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| "failed to locate workspace root from CARGO_MANIFEST_DIR".to_owned())?;
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let bin_name = format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX);
+
+    let prefer_release = std::env::current_exe().ok().is_none_or(|p| {
+        p.ancestors()
+            .any(|a| a.file_name().and_then(|n| n.to_str()) == Some("release"))
+    });
+
+    let candidates = if prefer_release {
+        [
+            target.join("release").join(&bin_name),
+            target.join("debug").join(&bin_name),
+        ]
+    } else {
+        [
+            target.join("debug").join(&bin_name),
+            target.join("release").join(&bin_name),
+        ]
+    };
+
+    for cand in &candidates {
+        if cand.is_file() {
+            return Ok(cand.clone());
+        }
+    }
+
+    Err(format!(
+        "rvisor-infra-api binary not found (checked {} and {}); build it with `cargo build --release -p rvisor-infra-api` or set RVISOR_INFRA_API_BIN",
+        candidates[0].display(),
+        candidates[1].display()
+    ))
+}
+
+fn raw_api_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: &str,
+) -> Result<(u16, String), String> {
+    let mut s = StdTcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {bearer}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes())
+        .map_err(|e| format!("write {method} {path}: {e}"))?;
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP response from {addr} on {path}: {text}"))?;
+    Ok((status, resp_body.to_owned()))
+}
+
+fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn escape_json_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_cert_pem(der: &[u8]) -> String {
+    let b64 = base64_encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).expect("ascii b64"));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+fn decode_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            return Err("unterminated CERTIFICATE PEM block".to_owned());
+        };
+        let b64: String = after_begin[..end].split_ascii_whitespace().collect();
+        let der = base64_decode(&b64).map_err(|e| format!("decode CERTIFICATE PEM base64: {e}"))?;
+        certs.push(der);
+        rest = &after_begin[end + END.len()..];
+    }
+    if certs.is_empty() {
+        return Err("no CERTIFICATE PEM blocks found".to_owned());
+    }
+    Ok(certs)
+}
+
+fn load_pem_arg(raw: &str) -> Result<String, String> {
+    if raw.contains("-----BEGIN ") {
+        return Ok(raw.to_owned());
+    }
+    fs::read_to_string(raw).map_err(|e| format!("read PEM file `{raw}`: {e}"))
+}
+
+#[derive(Debug)]
+struct InsecureBenchCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for InsecureBenchCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        // Always cryptographically verify the TLS 1.3 CertificateVerify signature produced by
+        // the remote signer, even when skipping CA chain trust.
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_remote_bench_client_config(
+    trust_ders: &[Vec<u8>],
+    insecure: bool,
+) -> Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = if insecure {
+        let verifier = Arc::new(InsecureBenchCertVerifier {
+            provider: Arc::clone(&provider),
+        });
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("tls 1.3 client config: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        for der in trust_ders {
+            roots
+                .add(CertificateDer::from(der.clone()))
+                .map_err(|e| format!("add root cert: {e}"))?;
+        }
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("tls 1.3 client config: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemoteSignerLatencyStats {
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+}
+
+fn summarize_ms(samples: &mut [f64]) -> RemoteSignerLatencyStats {
+    if samples.is_empty() {
+        return RemoteSignerLatencyStats {
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+        };
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let pct = |q: f64| -> f64 {
+        let idx = ((n as f64) * q).ceil() as usize;
+        samples[idx.saturating_sub(1).min(n - 1)]
+    };
+    RemoteSignerLatencyStats {
+        p50_ms: samples[n / 2],
+        p95_ms: pct(0.95),
+        p99_ms: pct(0.99),
+    }
+}
+
+async fn connect_h2_tls_host(
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+    client_cfg: Arc<ClientConfig>,
+) -> io::Result<(
+    h2_client::SendRequest<Full<Bytes>>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let tcp = TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
+    let connector = TlsConnector::from(client_cfg);
+    let tls_stream = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| io::Error::other(format!("tls connect {addr}: {e}")))?;
+
+    let mut builder = h2_client::Builder::new(TokioExecutor::new());
+    builder
+        .initial_connection_window_size(4 * 1024 * 1024)
+        .initial_stream_window_size(1024 * 1024);
+
+    let (sender, conn) = builder
+        .handshake(TokioIo::new(tls_stream))
+        .await
+        .map_err(|e| io::Error::other(format!("h2 handshake {addr}: {e}")))?;
+    let handle = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((sender, handle))
+}
+
+async fn send_one_h2_host(
+    sender: &mut h2_client::SendRequest<Full<Bytes>>,
+    host: &str,
+) -> io::Result<u16> {
+    sender
+        .ready()
+        .await
+        .map_err(|e| io::Error::other(format!("h2 ready: {e}")))?;
+    let req = Request::builder()
+        .uri(format!("https://{host}/infer"))
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| io::Error::other(format!("build req: {e}")))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| io::Error::other(format!("h2 send: {e}")))?;
+    let status = resp.status().as_u16();
+    let _ = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| io::Error::other(format!("h2 body: {e}")))?;
+    Ok(status)
+}
+
+#[derive(Clone, Debug)]
+struct FixedConnsOutcome {
+    cps: f64,
+    latency: RemoteSignerLatencyStats,
+    completed: usize,
+    client_errors: usize,
+    first_error: Option<String>,
+}
+
+async fn bench_fixed_conns_tls13_h2(
+    addr: SocketAddr,
+    hostnames: &[String],
+    client_cfg: Arc<ClientConfig>,
+    concurrency: usize,
+    total_conns: usize,
+) -> Result<FixedConnsOutcome, String> {
+    let server_names: Vec<ServerName<'static>> = hostnames
+        .iter()
+        .map(|h| {
+            ServerName::try_from(h.clone()).map_err(|e| format!("invalid SNI hostname `{h}`: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    // Brief untimed warmup.
+    let warmup_n = 4usize.min(total_conns);
+    for i in 0..warmup_n {
+        let h_idx = i % hostnames.len();
+        let (mut s, h) =
+            connect_h2_tls_host(addr, server_names[h_idx].clone(), Arc::clone(&client_cfg))
+                .await
+                .map_err(|e| format!("warmup connect failed: {e}"))?;
+        let status = send_one_h2_host(&mut s, &hostnames[h_idx])
+            .await
+            .map_err(|e| format!("warmup request failed: {e}"))?;
+        if status != 200 {
+            return Err(format!("warmup returned HTTP {status}"));
+        }
+        drop(s);
+        h.abort();
+    }
+
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let hosts_arc = Arc::new(hostnames.to_vec());
+    let names_arc = Arc::new(server_names);
+    let err_count = Arc::new(AtomicUsize::new(0));
+    let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let start = Instant::now();
+    let mut tasks = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let next_c = Arc::clone(&next_idx);
+        let hosts_c = Arc::clone(&hosts_arc);
+        let names_c = Arc::clone(&names_arc);
+        let cfg_c = Arc::clone(&client_cfg);
+        let errs_c = Arc::clone(&err_count);
+        let first_err_c = Arc::clone(&first_err);
+        tasks.push(tokio::spawn(async move {
+            let mut lats_ms = Vec::with_capacity(total_conns.div_ceil(concurrency));
+            loop {
+                let idx = next_c.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_conns {
+                    break;
+                }
+                let h_idx = idx % hosts_c.len();
+                let t0 = Instant::now();
+                match connect_h2_tls_host(addr, names_c[h_idx].clone(), Arc::clone(&cfg_c)).await {
+                    Ok((mut s, h)) => {
+                        match send_one_h2_host(&mut s, &hosts_c[h_idx]).await {
+                            Ok(200) => {
+                                lats_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+                            }
+                            Ok(st) => {
+                                errs_c.fetch_add(1, Ordering::Relaxed);
+                                let mut g = first_err_c.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(format!("unexpected HTTP status {st}"));
+                                }
+                            }
+                            Err(e) => {
+                                errs_c.fetch_add(1, Ordering::Relaxed);
+                                let mut g = first_err_c.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e.to_string());
+                                }
+                            }
+                        }
+                        drop(s);
+                        h.abort();
+                    }
+                    Err(e) => {
+                        errs_c.fetch_add(1, Ordering::Relaxed);
+                        let mut g = first_err_c.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            lats_ms
+        }));
+    }
+
+    let mut all_lats = Vec::with_capacity(total_conns);
+    for t in tasks {
+        if let Ok(mut v) = t.await {
+            all_lats.append(&mut v);
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+    let completed = all_lats.len();
+    let cps = (completed as f64) / elapsed;
+    let latency = summarize_ms(&mut all_lats);
+    let client_errors = err_count.load(Ordering::Relaxed);
+    let first_error = first_err.lock().unwrap().clone();
+
+    Ok(FixedConnsOutcome {
+        cps,
+        latency,
+        completed,
+        client_errors,
+        first_error,
+    })
+}
+
+fn setup_local_api_certs_and_routes(
+    api_addr: SocketAddr,
+    tls: &BenchTlsMaterial,
+    conns_per_trial: usize,
+) -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
+    // Register platform wildcard cert (cert_id=1, tenant_id=0) covering `*.apps.rvisor.test`.
+    let cert_chain_pem = format!(
+        "{}{}",
+        encode_cert_pem(&tls.leaf_cert_der),
+        encode_cert_pem(&tls.ca_cert_der)
+    );
+    let cert_body = format!(
+        r#"{{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"{}","private_key":"{}"}}"#,
+        escape_json_str(&cert_chain_pem),
+        base64_encode(&tls.key_pkcs8_der)
+    );
+    let (status, body) = raw_api_http(
+        api_addr,
+        "POST",
+        "/v1/ingress/certs",
+        REMOTE_SIGNER_ADMIN_TOKEN,
+        &cert_body,
+    )?;
+    if status != 201 {
+        return Err(format!("register wildcard cert failed ({status}): {body}"));
+    }
+
+    // Spread routes across multiple tenants under the shared platform wildcard cert so each
+    // tenant stays below `rvisor-infra-api`'s per-tenant signing rate limit (100/s, burst 20)
+    // and we measure the real cross-process RPC throughput with 0 signer errors.
+    let num_tenants = (conns_per_trial / 10).clamp(16, 128);
+    let mut hostnames = Vec::with_capacity(num_tenants);
+    for tid in 1..=(num_tenants as u64) {
+        let tenant_body =
+            format!(r#"{{"tenant_id":{tid},"name":"bench-signer-{tid}","issue_key":true}}"#);
+        let (st, resp) = raw_api_http(
+            api_addr,
+            "POST",
+            "/v1/tenants",
+            REMOTE_SIGNER_ADMIN_TOKEN,
+            &tenant_body,
+        )?;
+        if st != 201 {
+            return Err(format!("create tenant {tid} failed ({st}): {resp}"));
+        }
+        let tenant_key = extract_json_string(&resp, "api_key")
+            .ok_or_else(|| format!("missing api_key for tenant {tid}: {resp}"))?;
+
+        let host = format!("t{tid}.{REMOTE_SIGNER_APPS_DOMAIN}");
+        let route_body = format!(
+            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"bench-svc-{tid}","network_id":{tid},"auth_mode":"public"}}}}"#
+        );
+        let (rst, rresp) = raw_api_http(
+            api_addr,
+            "POST",
+            "/v1/ingress/routes",
+            &tenant_key,
+            &route_body,
+        )?;
+        if rst != 201 {
+            return Err(format!("register route `{host}` failed ({rst}): {rresp}"));
+        }
+        hostnames.push(host);
+    }
+
+    // Exercise `POST /v1/internal/ingress/certs/fetch` via `HttpCertFetchClient` to retrieve
+    // the cert chain from the live `rvisor-infra-api` process.
+    let fetch_client = HttpCertFetchClient::new(
+        ApiClientConfig::new(api_addr).with_ingress_signer_token(REMOTE_SIGNER_TOKEN),
+    );
+    let fetched = fetch_client
+        .fetch_cert(&hostnames[0], 0, 1)
+        .map_err(|e| format!("fetch cert from local rvisor-infra-api: {e}"))?;
+    let cert_chain_der = decode_pem_certificates(&fetched.cert_chain_pem)?;
+    Ok((hostnames, cert_chain_der))
+}
+
+#[derive(Clone, Debug)]
+struct RemoteSignerRowResult {
+    cps: f64,
+    latency: RemoteSignerLatencyStats,
+    completed: usize,
+    client_errors: usize,
+    signer_completed: u64,
+    signer_errors: u64,
+}
+
+fn run_remote_signer_bench() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = RemoteSignerBenchConfig::from_env().map_err(io::Error::other)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?;
+
+    let local_generated_tls = BenchTlsMaterial::generate();
+
+    // Resolve peer configuration: either external 2-host `rvisor-infra-api` or self-contained
+    // local cross-process `rvisor-infra-api` child process.
+    let _local_api_guard: Option<LocalApiProcess>;
+    let api_addr: SocketAddr;
+    let api_token: String;
+    let peer_mode_label: &'static str;
+    let hostnames: Vec<String>;
+    let remote_cert_chain_der: Vec<Vec<u8>>;
+    let local_cert_chain_der: Vec<Vec<u8>>;
+    let local_key_der: Vec<u8>;
+    let local_client_cfg: Arc<ClientConfig>;
+    let remote_client_cfg: Arc<ClientConfig>;
+
+    if let Some(ext_addr) = cfg.external_api_addr {
+        peer_mode_label = "external-peer";
+        _local_api_guard = None;
+        api_addr = ext_addr;
+        api_token = cfg.api_token.clone().expect("validated above");
+        hostnames = cfg
+            .hostnames_override
+            .clone()
+            .unwrap_or_else(|| vec![BENCH_SNI_HOST.to_owned()]);
+
+        if let Some(ref pem_arg) = cfg.cert_pem_override {
+            let pem = load_pem_arg(pem_arg).map_err(io::Error::other)?;
+            remote_cert_chain_der = decode_pem_certificates(&pem).map_err(io::Error::other)?;
+            // Row A baseline uses local generated ECDSA P-256 key when external private key is not fetched.
+            local_cert_chain_der = vec![local_generated_tls.leaf_cert_der.clone()];
+            local_key_der = local_generated_tls.key_pkcs8_der.clone();
+            local_client_cfg = build_remote_bench_client_config(
+                std::slice::from_ref(&local_generated_tls.ca_cert_der),
+                true,
+            )
+            .map_err(io::Error::other)?;
+        } else {
+            let fetch_client = HttpCertFetchClient::new(
+                ApiClientConfig::new(api_addr).with_ingress_signer_token(api_token.clone()),
+            );
+            let fetched = fetch_client
+                .fetch_cert(&hostnames[0], cfg.tenant_id, cfg.cert_id)
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "fetch cert ({}, tenant_id={}, cert_id={}) from {api_addr}: {e}",
+                        hostnames[0], cfg.tenant_id, cfg.cert_id
+                    ))
+                })?;
+            remote_cert_chain_der =
+                decode_pem_certificates(&fetched.cert_chain_pem).map_err(io::Error::other)?;
+            local_cert_chain_der = remote_cert_chain_der.clone();
+            local_key_der = fetched.into_private_key_bytes();
+            let trust_ders = if let Some(ref ca_arg) = cfg.ca_cert_pem_override {
+                let pem = load_pem_arg(ca_arg).map_err(io::Error::other)?;
+                decode_pem_certificates(&pem).map_err(io::Error::other)?
+            } else {
+                remote_cert_chain_der.clone()
+            };
+            local_client_cfg =
+                build_remote_bench_client_config(&trust_ders, cfg.tls_verify_insecure)
+                    .map_err(io::Error::other)?;
+        }
+
+        let trust_ders = if let Some(ref ca_arg) = cfg.ca_cert_pem_override {
+            let pem = load_pem_arg(ca_arg).map_err(io::Error::other)?;
+            decode_pem_certificates(&pem).map_err(io::Error::other)?
+        } else {
+            remote_cert_chain_der.clone()
+        };
+        remote_client_cfg = build_remote_bench_client_config(&trust_ders, cfg.tls_verify_insecure)
+            .map_err(io::Error::other)?;
+    } else {
+        peer_mode_label = "local-cross-process";
+        let api_proc = LocalApiProcess::spawn().map_err(io::Error::other)?;
+        api_addr = api_proc.addr;
+        api_token = REMOTE_SIGNER_TOKEN.to_owned();
+        let (local_hosts, fetched_chain_der) =
+            setup_local_api_certs_and_routes(api_addr, &local_generated_tls, cfg.conns_per_trial)
+                .map_err(io::Error::other)?;
+        _local_api_guard = Some(api_proc);
+        hostnames = local_hosts;
+        remote_cert_chain_der = fetched_chain_der;
+        local_cert_chain_der = remote_cert_chain_der.clone();
+        local_key_der = local_generated_tls.key_pkcs8_der.clone();
+        let shared_client_cfg = build_remote_bench_client_config(
+            std::slice::from_ref(&local_generated_tls.ca_cert_der),
+            cfg.tls_verify_insecure,
+        )
+        .map_err(io::Error::other)?;
+        local_client_cfg = Arc::clone(&shared_client_cfg);
+        remote_client_cfg = shared_client_cfg;
+    }
+
+    println!(
+        "# ServiceRouter Remote TLS 1.3 Signer Benchmark ({} Back-to-Back Trials)",
+        cfg.trials
+    );
+    println!(
+        "mode={peer_mode_label} api_addr={api_addr} hosts={} tenant_id={} cert_id={} router_threads={} client_concurrency={} conns_per_trial={} signer_workers={:?}",
+        hostnames.len(),
+        cfg.tenant_id,
+        cfg.cert_id,
+        cfg.router_threads,
+        cfg.client_concurrency,
+        cfg.conns_per_trial,
+        cfg.signer_workers,
+    );
+    println!();
+
+    let mut local_trials: Vec<RemoteSignerRowResult> = Vec::with_capacity(cfg.trials);
+    let mut remote_trials_by_w: Vec<(usize, Vec<RemoteSignerRowResult>)> = cfg
+        .signer_workers
+        .iter()
+        .map(|&w| (w, Vec::with_capacity(cfg.trials)))
+        .collect();
+
+    for trial in 1..=cfg.trials {
+        println!("=== TRIAL {trial}/{} ===", cfg.trials);
+
+        let (local_res, remote_results) = rt.block_on(async {
+            let h2c_cluster =
+                ReplicaCluster::spawn(8, ReplicaMode::CleartextH2c, &local_generated_tls)
+                    .await
+                    .map_err(|e| format!("spawn h2c cluster: {e}"))?;
+
+            // Row A: ServiceRouter with local in-process key.
+            let local_pool = Arc::new(ServicePool::new(
+                "bench-remote-signer-local".into(),
+                1,
+                1,
+                BalancingPolicy::LeastInFlight,
+                false,
+            ));
+            for (i, addr) in h2c_cluster.addrs.iter().enumerate() {
+                local_pool.add_replica(JobId::new(10, (i as u64) + 1), *addr);
+            }
+            let mut local_router = ServiceRouter::start(
+                ServiceRouterConfig {
+                    service_id: "bench-remote-signer-local".into(),
+                    tenant_id: 1,
+                    worker_threads: cfg.router_threads,
+                    tls: Some(ServiceTlsConfig::local_der(
+                        local_cert_chain_der.clone(),
+                        local_key_der.clone(),
+                    )),
+                    upstream_h2_prior_knowledge: true,
+                    ..ServiceRouterConfig::default()
+                },
+                local_pool,
+            )
+            .map_err(|e| format!("start local-key ServiceRouter: {e}"))?;
+
+            let local_out = bench_fixed_conns_tls13_h2(
+                local_router.local_addr(),
+                &hostnames,
+                Arc::clone(&local_client_cfg),
+                cfg.client_concurrency,
+                cfg.conns_per_trial,
+            )
+            .await?;
+            let _ = local_router
+                .drain_and_shutdown_async(Duration::from_millis(300))
+                .await;
+
+            if let Some(ref err) = local_out.first_error {
+                eprintln!("WARN: trial {trial} local-key client error: {err}");
+            }
+            let local_row = RemoteSignerRowResult {
+                cps: local_out.cps,
+                latency: local_out.latency,
+                completed: local_out.completed,
+                client_errors: local_out.client_errors,
+                signer_completed: 0,
+                signer_errors: 0,
+            };
+
+            // Row B: ServiceRouter with TlsKeySource::RemoteSigner for each worker count.
+            let mut remote_rows = Vec::with_capacity(cfg.signer_workers.len());
+            for &workers in &cfg.signer_workers {
+                let backend = Arc::new(HttpRemoteSignBackend::new(
+                    ApiClientConfig::new(api_addr).with_ingress_signer_token(api_token.clone()),
+                )) as Arc<dyn RemoteSignBackend>;
+                let signer_pool = Arc::new(
+                    AsyncRemoteSignerPool::start(
+                        AsyncRemoteSignerConfig {
+                            worker_threads: workers,
+                            max_queue_depth: (cfg.client_concurrency * 4).max(256),
+                            per_tenant_rate_per_sec: 0.0,
+                            per_tenant_burst: 1_000,
+                        },
+                        backend,
+                    )
+                    .map_err(|e| format!("start AsyncRemoteSignerPool(workers={workers}): {e}"))?,
+                );
+
+                let mut tls_cfg = ServiceTlsConfig::remote_signer(
+                    remote_cert_chain_der.clone(),
+                    Arc::clone(&signer_pool),
+                    cfg.tenant_id,
+                    hostnames[0].clone(),
+                    cfg.cert_id,
+                );
+                if hostnames.len() > 1 {
+                    for host in &hostnames {
+                        tls_cfg = tls_cfg.with_custom_domain_cert(
+                            host.clone(),
+                            TlsKeySource::RemoteSigner {
+                                cert_chain_der: remote_cert_chain_der.clone(),
+                                signer_pool: Arc::clone(&signer_pool),
+                                tenant_id: cfg.tenant_id,
+                                hostname: host.clone(),
+                                cert_id: cfg.cert_id,
+                            },
+                        );
+                    }
+                }
+
+                let remote_pool = Arc::new(ServicePool::new(
+                    format!("bench-remote-signer-w{workers}"),
+                    1,
+                    1,
+                    BalancingPolicy::LeastInFlight,
+                    false,
+                ));
+                for (i, addr) in h2c_cluster.addrs.iter().enumerate() {
+                    let shard = 20u16.saturating_add(workers.min(u16::MAX as usize) as u16);
+                    remote_pool.add_replica(JobId::new(shard, (i as u64) + 1), *addr);
+                }
+
+                let mut remote_router = ServiceRouter::start(
+                    ServiceRouterConfig {
+                        service_id: format!("bench-remote-signer-w{workers}"),
+                        tenant_id: 1,
+                        worker_threads: cfg.router_threads,
+                        tls: Some(tls_cfg),
+                        upstream_h2_prior_knowledge: true,
+                        ..ServiceRouterConfig::default()
+                    },
+                    remote_pool,
+                )
+                .map_err(|e| format!("start RemoteSigner ServiceRouter(w={workers}): {e}"))?;
+
+                let out = bench_fixed_conns_tls13_h2(
+                    remote_router.local_addr(),
+                    &hostnames,
+                    Arc::clone(&remote_client_cfg),
+                    cfg.client_concurrency,
+                    cfg.conns_per_trial,
+                )
+                .await?;
+
+                let stats = signer_pool.stats();
+                let signer_errors = stats.failed
+                    + stats.rejected_prefix
+                    + stats.rejected_rate_limited
+                    + stats.rejected_queue_full;
+
+                let _ = remote_router
+                    .drain_and_shutdown_async(Duration::from_millis(300))
+                    .await;
+                drop(signer_pool);
+
+                if let Some(ref err) = out.first_error {
+                    eprintln!(
+                        "WARN: trial {trial} remote-signer(workers={workers}) client error: {err}"
+                    );
+                }
+
+                remote_rows.push((
+                    workers,
+                    RemoteSignerRowResult {
+                        cps: out.cps,
+                        latency: out.latency,
+                        completed: out.completed,
+                        client_errors: out.client_errors,
+                        signer_completed: stats.completed,
+                        signer_errors,
+                    },
+                ));
+            }
+
+            Ok::<_, String>((local_row, remote_rows))
+        })
+        .map_err(io::Error::other)?;
+
+        println!(
+            "  local_key:                  cps={:.1} p50={:.2}ms p95={:.2}ms p99={:.2}ms ok={}/{} client_errs={}",
+            local_res.cps,
+            local_res.latency.p50_ms,
+            local_res.latency.p95_ms,
+            local_res.latency.p99_ms,
+            local_res.completed,
+            cfg.conns_per_trial,
+            local_res.client_errors,
+        );
+        local_trials.push(local_res);
+
+        for (idx, (workers, res)) in remote_results.into_iter().enumerate() {
+            println!(
+                "  remote_signer(workers={workers:>2}):  cps={:.1} p50={:.2}ms p95={:.2}ms p99={:.2}ms ok={}/{} client_errs={} signer_ok={} signer_errs={}",
+                res.cps,
+                res.latency.p50_ms,
+                res.latency.p95_ms,
+                res.latency.p99_ms,
+                res.completed,
+                cfg.conns_per_trial,
+                res.client_errors,
+                res.signer_completed,
+                res.signer_errors,
+            );
+            remote_trials_by_w[idx].1.push(res);
+        }
+        println!();
+    }
+
+    let fmt_mmm1 = |vals: &[f64], unit: &str| -> String {
+        let (med, min, max) = med_min_max(vals);
+        format!("{med:.1} [{min:.1}–{max:.1}] {unit}")
+    };
+    let fmt_mmm2 = |vals: &[f64], unit: &str| -> String {
+        let (med, min, max) = med_min_max(vals);
+        format!("{med:.2} [{min:.2}–{max:.2}] {unit}")
+    };
+
+    println!(
+        "## {}-Trial Summary (Median [Min–Max], {peer_mode_label})",
+        cfg.trials
+    );
+    println!(
+        "| Mode | New TLS 1.3+H2 CPS | Handshake+1-req p50 | Handshake+1-req p95 | Handshake+1-req p99 | Signer Errors |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|");
+
+    let l_cps: Vec<f64> = local_trials.iter().map(|r| r.cps).collect();
+    let l_p50: Vec<f64> = local_trials.iter().map(|r| r.latency.p50_ms).collect();
+    let l_p95: Vec<f64> = local_trials.iter().map(|r| r.latency.p95_ms).collect();
+    let l_p99: Vec<f64> = local_trials.iter().map(|r| r.latency.p99_ms).collect();
+    println!(
+        "| ServiceRouter (local key) | {} | {} | {} | {} | N/A |",
+        fmt_mmm1(&l_cps, "conns/s"),
+        fmt_mmm2(&l_p50, "ms"),
+        fmt_mmm2(&l_p95, "ms"),
+        fmt_mmm2(&l_p99, "ms"),
+    );
+
+    let mut total_signer_errors = 0u64;
+    let mut total_client_errors: usize = local_trials.iter().map(|r| r.client_errors).sum();
+    for (workers, rows) in &remote_trials_by_w {
+        let r_cps: Vec<f64> = rows.iter().map(|r| r.cps).collect();
+        let r_p50: Vec<f64> = rows.iter().map(|r| r.latency.p50_ms).collect();
+        let r_p95: Vec<f64> = rows.iter().map(|r| r.latency.p95_ms).collect();
+        let r_p99: Vec<f64> = rows.iter().map(|r| r.latency.p99_ms).collect();
+        let errs: u64 = rows.iter().map(|r| r.signer_errors).sum();
+        let c_errs: usize = rows.iter().map(|r| r.client_errors).sum();
+        total_signer_errors += errs;
+        total_client_errors += c_errs;
+        println!(
+            "| ServiceRouter (RemoteSigner, workers={workers}) | {} | {} | {} | {} | {} |",
+            fmt_mmm1(&r_cps, "conns/s"),
+            fmt_mmm2(&r_p50, "ms"),
+            fmt_mmm2(&r_p95, "ms"),
+            fmt_mmm2(&r_p99, "ms"),
+            errs,
+        );
+    }
+
+    if total_signer_errors > 0 || total_client_errors > 0 {
+        return Err(io::Error::other(format!(
+            "remote-signer bench observed errors: signer_errors={total_signer_errors}, client_errors={total_client_errors}"
+        ))
+        .into());
+    }
 
     Ok(())
 }

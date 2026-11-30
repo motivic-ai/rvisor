@@ -65,6 +65,7 @@ ENV_API_URL_KEYS = (
     "RVISOR_PLATFORM_GATEWAY_URL",
 )
 ENV_API_KEY = "RVISOR_API_KEY"
+ENV_API_KEY_FILE = "RVISOR_API_KEY_FILE"
 DEFAULT_TERMINATE_GRACE_MS = 5000
 
 
@@ -87,13 +88,25 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
 
 
 def resolve_api_key(api_key: str | None = None, env: Mapping[str, str] | None = None) -> str | None:
-    """Resolve an optional Bearer API key."""
+    """Resolve an optional Bearer API key: argument, `RVISOR_API_KEY`, then `RVISOR_API_KEY_FILE`."""
     if api_key is not None:
         trimmed = api_key.strip()
         return trimmed or None
     source = os.environ if env is None else env
     val = source.get(ENV_API_KEY, "").strip()
-    return val or None
+    if val:
+        return val
+    path = source.get(ENV_API_KEY_FILE, "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            key = fh.read().strip()
+    except OSError as exc:
+        raise ConfigurationError(f"cannot read API key file {path!r}: {exc}") from exc
+    if not key or any(ch.isspace() for ch in key):
+        raise ConfigurationError(f"API key file {path!r} must hold one key without whitespace")
+    return key
 
 
 def generate_request_id() -> str:

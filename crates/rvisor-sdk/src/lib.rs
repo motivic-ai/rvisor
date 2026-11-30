@@ -5,7 +5,8 @@
 //! # Environment Configuration
 //!
 //! - `RVISOR_API_URL` (fallbacks: `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`)
-//! - `RVISOR_API_KEY` (optional; sent as `Authorization: Bearer <key>`)
+//! - `RVISOR_API_KEY` (optional; sent as `Authorization: Bearer <key>`), or `RVISOR_API_KEY_FILE`
+//!   naming a file that holds it
 //! - `RVISOR_RPC_URL` (optional `rvrp://host:port` or `rvrps://host:port`), with
 //!   `RVISOR_RPC_CA_CERT` (PEM file) and `RVISOR_RPC_SERVER_NAME` for `rvrps://`
 //!
@@ -25,8 +26,8 @@ mod rpc;
 pub mod types;
 
 pub use client::{
-    Client, ClientConfig, resolve_api_key_from_env, resolve_api_key_with, resolve_api_url_from_env,
-    resolve_api_url_with,
+    Client, ClientConfig, read_api_key_file, resolve_api_key_from_env, resolve_api_key_with,
+    resolve_api_url_from_env, resolve_api_url_with,
 };
 pub use console::{
     AttachOptions, ConsoleEvent, ConsoleExit, ConsoleSession, ConsoleWriter, SandboxOutput,
@@ -41,15 +42,16 @@ pub use rvisor_protocol::{
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{
     AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
-    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_URL,
-    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
-    ExecRequest, ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxItem,
-    FrontendSandboxResponse, FrontendSandboxesResponse, FrontendSandboxesSummary,
-    FrontendWorkersResponse, FrontendWorkersSummary, HealthResponse, IngressLookupResponse,
-    IngressRouteRecord, IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxExit,
-    SandboxInfo, ServiceAuthMode, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope,
-    ShardQuotaUsage, SnapshotMode, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot,
-    TenantRecord, TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
+    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY,
+    ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT,
+    ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
+    FrontendQuotasResponse, FrontendSandboxItem, FrontendSandboxResponse,
+    FrontendSandboxesResponse, FrontendSandboxesSummary, FrontendWorkersResponse,
+    FrontendWorkersSummary, HealthResponse, IngressLookupResponse, IngressRouteRecord,
+    IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxExit, SandboxInfo,
+    ServiceAuthMode, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, ShardQuotaUsage,
+    SnapshotMode, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
+    TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, create_mode_str, decode_hex, encode_hex,
     exit_reason_str, format_job_id, generate_request_id, job_tier_str, parse_create_mode,
     parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_kv_lines,

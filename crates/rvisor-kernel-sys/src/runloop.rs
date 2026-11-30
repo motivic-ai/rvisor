@@ -23,10 +23,12 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet,
+    SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSTOP, SIGTERM, SigInfo, SigSet,
 };
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
-use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
+use rvisor_kernel_arch::x86_64::{
+    FpState as X86_64FpState, Regs as X86_64Regs, X86_64, xsave_image,
+};
 use rvisor_kernel_arch::{Arch, ArchKind, Regs as PlatformRegs, SignalFrameLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Exit, Platform, PlatformError, SpaceId, VcpuId};
@@ -441,9 +443,14 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     let insn_len = syscall_insn_len(guest_arch);
     let mut stats = RunLoopStats::default();
 
+    // Bind `/proc/self` to this task's TGID for the lifetime of its run loop.
+    let _proc_tgid_guard = tasks
+        .task_meta(thread, owner.handle())
+        .map(|m| rvisor_kernel_fs::enter_proc_tgid(m.tgid));
+
     // Load any initial or restored FP/SIMD state from the task's `TaskFpState`
     // column into the vCPU once before entering the execution loop.
-    sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+    sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;
 
     loop {
         // 0. A sibling's `execve` killed this thread.
@@ -463,12 +470,12 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
         //    live vCPU FP state via `sync_fp_from_platform` (and subsequently
         //    clobbering vCPU FP with stale `TaskFpState` on unpark).
         if thread.domain().is_park_requested() || tasks.is_task_stop_requested(owner.handle()) {
-            sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+            let xstate = fetch_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
             let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
             owner = returned_owner;
             if parked {
                 stats.stop_parks += 1;
-                sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                sync_fp_to_platform(platform, vcpu, tasks, &owner, xstate.as_deref())?;
             }
         }
 
@@ -515,7 +522,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                 if is_zapped(&services, &owner, thread_group) {
                     continue;
                 }
-                sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+                let xstate = fetch_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
                 let me = owner.handle();
                 let zapped = || {
                     services
@@ -531,13 +538,14 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     thread,
                     None,
                     &zapped,
+                    xstate.as_deref(),
                 ) {
                     SignalDeliveryResult::None if zapped() => continue,
                     SignalDeliveryResult::None => {}
                     SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                         stats.signals_delivered += 1;
                         // Signal handler enters with clean default FP/SIMD state.
-                        sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                        sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;
                         notify_signal_delivered_hooks(
                             hooks, guest_arch, tasks, &owner, signo, &layout,
                         );
@@ -660,7 +668,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                 );
 
                 let nr_usize = usize::try_from(nr).unwrap_or(usize::MAX);
-                let (outcome, fp_restored) = {
+                let (outcome, fp_restored, fp_xstate) = {
                     let mut ctx = SyscallCtx {
                         mm,
                         tasks,
@@ -672,6 +680,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         syscall_nr: nr,
                         orig_arg0,
                         fp_restored: false,
+                        fp_xstate: None,
                         vfs: services.vfs,
                         fd_table: services.fd_table,
                         fs_ctx: services.fs_ctx,
@@ -688,7 +697,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             space = s;
                         }
                     }
-                    (outcome, ctx.fp_restored)
+                    (outcome, ctx.fp_restored, ctx.fp_xstate)
                 };
 
                 hooks.on_syscall_exit(nr, outcome);
@@ -719,7 +728,13 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         // parsed and restored FP state (a faulting `rt_sigreturn` leaves live
                         // vCPU FP untouched for any `SA_ONSTACK` `SIGSEGV` handler!).
                         if fp_restored {
-                            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                            sync_fp_to_platform(
+                                platform,
+                                vcpu,
+                                tasks,
+                                &owner,
+                                fp_xstate.as_deref(),
+                            )?;
                         }
                     }
                     SyscallOutcome::ExitTask(code) => {
@@ -747,12 +762,12 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             &mut owner,
                             RestartKind::StopTheWorld,
                         );
-                        sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+                        let xstate = fetch_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
                         let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
                         owner = returned_owner;
                         if parked {
                             stats.stop_parks += 1;
-                            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                            sync_fp_to_platform(platform, vcpu, tasks, &owner, xstate.as_deref())?;
                         }
                     }
                     SyscallOutcome::Restart(_) if is_zapped(&services, &owner, thread_group) => {
@@ -767,7 +782,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         // Slow interrupted-blocking-syscall path: always capture live vCPU
                         // FP/SIMD state before `deliver_pending_signals` so a concurrently
                         // arriving signal never builds a sigframe from stale `TaskFpState`.
-                        sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+                        let xstate = fetch_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
                         let me = owner.handle();
                         let zapped = || {
                             services
@@ -783,6 +798,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             thread,
                             Some(kind),
                             &zapped,
+                            xstate.as_deref(),
                         ) {
                             SignalDeliveryResult::None if zapped() => {
                                 return Ok(RunLoopOutcome {
@@ -794,7 +810,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             SignalDeliveryResult::None => {}
                             SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                                 stats.signals_delivered += 1;
-                                sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                                sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;
                                 notify_signal_delivered_hooks(
                                     hooks, guest_arch, tasks, &owner, signo, &layout,
                                 );
@@ -839,13 +855,13 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     if let Some(siginfo) = err.to_siginfo() {
                         // If a synchronous fault occurs while attempting to re-execute a
                         // rewound `StopTheWorld` syscall instruction, clear the STW
-                        // restart record so `SIGSEGV` is delivered immediately.
+                        // restart record so the fault signal is delivered immediately.
                         if tasks.restart_record(&owner).kind()
                             == rvisor_kernel_task::RestartKind::StopTheWorld
                         {
                             tasks.restart_record_mut(&mut owner).clear();
                         }
-                        let _ = tasks.force_task_signal(&mut owner, SIGSEGV, siginfo, thread);
+                        let _ = tasks.force_task_signal(&mut owner, siginfo.signo, siginfo, thread);
                     } else {
                         return Err(RunLoopError::Fault(err));
                     }
@@ -930,6 +946,19 @@ pub(crate) fn sync_fp_from_platform(
     tasks: &TaskTables,
     owner: &mut PrivateOwner<Task>,
 ) -> Result<(), PlatformError> {
+    fetch_fp_from_platform(platform, vcpu, tasks, owner).map(drop)
+}
+
+/// [`sync_fp_from_platform`], also returning the platform's whole image when it holds
+/// more than `TaskFpState` does (x86-64 XSAVE: `TaskFpState` gets the FXSAVE part).
+/// Signal delivery saves it in the guest's frame; a park hands it back on resume.
+#[inline]
+fn fetch_fp_from_platform(
+    platform: &dyn Platform,
+    vcpu: VcpuId,
+    tasks: &TaskTables,
+    owner: &mut PrivateOwner<Task>,
+) -> Result<Option<Vec<u8>>, PlatformError> {
     let caps = platform.caps();
     match caps.arch {
         ArchKind::Arm64 => {
@@ -951,20 +980,26 @@ pub(crate) fn sync_fp_from_platform(
                 let fx: [u8; X86_64FpState::FXSAVE_SIZE] =
                     buf[..X86_64FpState::FXSAVE_SIZE].try_into().unwrap();
                 store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&fx));
+                return Ok(Some(buf));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Push `TaskFpState` onto `vcpu` using the platform's architecture-native
 /// layout (528-byte arm64 FPSIMD or 512-byte x86-64 FXSAVE).
+///
+/// On an x86-64 XSAVE layout the components `TaskFpState` cannot hold come from
+/// `x86_64_xstate` (an image of the platform's layout), and are initialised when it is
+/// `None`: start-up, handler entry, `execve`.
 #[inline]
 fn sync_fp_to_platform(
     platform: &dyn Platform,
     vcpu: VcpuId,
     tasks: &TaskTables,
     owner: &PrivateOwner<Task>,
+    x86_64_xstate: Option<&[u8]>,
 ) -> Result<(), PlatformError> {
     let caps = platform.caps();
     match caps.arch {
@@ -976,15 +1011,11 @@ fn sync_fp_to_platform(
         }
         ArchKind::X86_64 => {
             let sz = caps.fp_state.size as usize;
+            let fp = load_x86_64_fp_state(tasks, owner);
             if sz == X86_64FpState::FXSAVE_SIZE {
-                let fp = load_x86_64_fp_state(tasks, owner);
                 platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
             } else if sz > X86_64FpState::FXSAVE_SIZE {
-                let mut buf = vec![0u8; sz];
-                platform.get_fp_state(vcpu, &mut buf)?;
-                let fp = load_x86_64_fp_state(tasks, owner);
-                buf[..X86_64FpState::FXSAVE_SIZE].copy_from_slice(&fp.to_le_bytes());
-                platform.set_fp_state(vcpu, &buf)?;
+                platform.set_fp_state(vcpu, &xsave_image(&fp, x86_64_xstate, sz))?;
             }
         }
     }
@@ -1146,12 +1177,12 @@ fn wait_while_stopped(
         //    is always captured before parking.
         tasks.set_blocked_mask(&mut owner, saved_blocked);
         if thread.domain().is_park_requested() || tasks.is_task_stop_requested(owner.handle()) {
-            sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+            let xstate = fetch_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
             let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
             owner = returned_owner;
             if parked {
                 stats.stop_parks += 1;
-                sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                sync_fp_to_platform(platform, vcpu, tasks, &owner, xstate.as_deref())?;
             }
         }
 

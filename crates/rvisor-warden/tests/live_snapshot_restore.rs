@@ -1453,3 +1453,67 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
         "manifest={manifest}"
     );
 }
+
+// ============================================================================
+// Test 7: Live Snapshot Racing a Rapidly Exiting Guest (Issue #483)
+// ============================================================================
+
+/// Minimal guest that allocates `pages` pages, touches them, optionally sleeps
+/// `sleep_ms` ms, and exits 0.
+fn build_quick_exit_guest_elf(pages: u64, sleep_ms: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let fail = a.new_label();
+    a.emit_mmap_anon_to_r12(pages, fail);
+    a.emit_fill_pages(0, pages, SALT_V0);
+    if sleep_ms > 0 {
+        a.emit_nanosleep_ms(sleep_ms);
+    }
+    a.emit_exit_group(0);
+    a.bind_label(fail);
+    a.emit_exit_group(99);
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_snapshot_racing_exiting_guest_never_returns_invalid_address_space() {
+    use rvisor_warden::error::WardenError;
+
+    let _console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-exit-race");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    // Sweep sleep durations (0..=4 ms) and interleave `snapshot_live` and
+    // `snapshot_and_end` across 25 iterations so snapshots land before, during,
+    // and right after `Kernel::finish_task` releases the guest's address space.
+    for iter in 0..25u64 {
+        let sleep_ms = iter % 5;
+        let elf = build_quick_exit_guest_elf(8, sleep_ms);
+        let mut sb =
+            RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch quick-exit guest");
+        if iter % 3 == 0 {
+            std::thread::sleep(Duration::from_micros((iter % 7) * 500));
+        }
+
+        let opts = CaptureOptions::durable_delta(JobId::new(483, iter + 1), HostArch::X86_64);
+        let res = if iter % 5 == 4 {
+            sb.snapshot_and_end(&store, opts, &mut |_| true)
+        } else {
+            sb.snapshot_live(&store, opts)
+        };
+        match res {
+            Ok(_) | Err(WardenError::SandboxExited) => {}
+            Err(other) => {
+                panic!("iter {iter} (sleep_ms={sleep_ms}): unexpected snapshot error: {other:?}")
+            }
+        }
+
+        let comp = sb
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("quick-exit guest completes");
+        assert_eq!(
+            comp.live_frames_after_teardown, 0,
+            "iter {iter}: leaked frames on teardown"
+        );
+    }
+}
