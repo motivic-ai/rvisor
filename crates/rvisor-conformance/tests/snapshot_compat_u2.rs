@@ -13,13 +13,17 @@
 //! - Live `rvisor-warden` snapshot capture -> on-disk manifest verification ->
 //!   fresh-process restore-on-HEAD -> mutated-version restore rejection.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
+use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, ObjectKind, RegionId, init_host};
 use rvisor_kernel_table::{
-    ColumnDescriptor, ColumnKind, ColumnUpgradePlan, Handle, PersistError, TableSchemaDescriptor,
+    ColumnDescriptor, ColumnKind, ColumnSpec, ColumnUpgradePlan, Handle, PersistError,
+    QuiescenceDomain, Table, TableConfig, TableSchemaDescriptor,
 };
 use rvisor_kernel_task::{
     PlainSigAction, ProcessSnapshotState, QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord,
@@ -318,6 +322,150 @@ fn store_raw_manifest_envelope(store: &LocalDirStore, raw: &[u8]) -> BlobId {
     assert_eq!(env.kind, IndexKind::Manifest);
     let (id, _) = store.put_index(&env).expect("put_index into LocalDirStore");
     id
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Safe (`#![forbid(unsafe_code)]`) Test Host for `Table` Round-Trips
+// ---------------------------------------------------------------------------
+
+const TEST_PAGE_SIZE: usize = 4096;
+
+#[repr(C, align(4096))]
+struct AtomicPage([AtomicU8; TEST_PAGE_SIZE]);
+
+impl AtomicPage {
+    fn new_zeroed() -> Self {
+        Self([const { AtomicU8::new(0) }; TEST_PAGE_SIZE])
+    }
+}
+
+struct U2TableTestHost {
+    next_region_id: AtomicU64,
+    regions: Mutex<HashMap<RegionId, Arc<Vec<AtomicPage>>>>,
+}
+
+impl U2TableTestHost {
+    fn new() -> Self {
+        Self {
+            next_region_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Host for U2TableTestHost {
+    fn page_size(&self) -> usize {
+        TEST_PAGE_SIZE
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let page_count = len.div_ceil(TEST_PAGE_SIZE);
+        let actual_len = page_count
+            .checked_mul(TEST_PAGE_SIZE)
+            .ok_or(HostError::OutOfMemory)?;
+        let mut pages = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            pages.push(AtomicPage::new_zeroed());
+        }
+        let arc = Arc::new(pages);
+        let base = arc.as_ptr().expose_provenance();
+        let id = RegionId(self.next_region_id.fetch_add(1, Ordering::Relaxed));
+        self.regions.lock().unwrap().insert(id, arc);
+        Ok(HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .map(|_| ())
+            .ok_or(HostError::NotFound)
+    }
+
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError> {
+        let regions = self.regions.lock().unwrap();
+        let pages = regions.get(&region).ok_or(HostError::NotFound)?;
+        let slice = pages
+            .get(page_offset..page_offset + page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        for byte in slice.iter().flat_map(|p| &p.0) {
+            byte.store(0, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+        bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        bitmap_out.fill(0);
+        Ok(0)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(17);
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        1_000_000_000
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        1_000_000_000
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_700_000_000_000_000_000
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+fn ensure_test_host() {
+    static HOST: OnceLock<U2TableTestHost> = OnceLock::new();
+    let host = HOST.get_or_init(U2TableTestHost::new);
+    let _ = init_host(host);
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+struct U2CompatKind;
+
+impl ObjectKind for U2CompatKind {
+    const KIND_ID: u16 = 7;
+    const NAME: &'static str = "u2_compat_table";
+    const IS_COUNTED: bool = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -757,6 +905,89 @@ fn u2_schema_digest_stability_and_multihop_upgrade() {
         "unchanged columns must stay DirectFromSource across multi-hop v1 -> v2 -> v3"
     );
 
+    // Execute the full multi-hop v1 -> v2 -> v3 upgrade on a real `rvisor_kernel_table::Table`
+    // so both `U2StepV1ToV2::transform_row` and `U2StepV2ToV3::transform_row` actually run.
+    ensure_test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let cfg = TableConfig {
+        chunk_shift: 4,
+        ..TableConfig::small()
+    };
+
+    let table_v1: Table<U2CompatKind> = Table::with_schema_version(Arc::clone(&domain), cfg, 1);
+    let lock_v1 = table_v1
+        .add_named_lock_column("lock", LockLevel::ProcessTree)
+        .expect("add v1 lock column");
+    let col_id_v1 = table_v1
+        .add_named_guarded_column::<u64>(ColumnSpec::new("id"), lock_v1.domain())
+        .expect("add v1 id column");
+    let col_flags_v1 = table_v1
+        .add_named_guarded_column::<u32>(ColumnSpec::new("flags"), lock_v1.domain())
+        .expect("add v1 flags column");
+
+    let expected_inputs: [(u64, u32); 2] = [(10, 0x11), (42, 0x22)];
+    let mut handles = Vec::with_capacity(expected_inputs.len());
+    for &(id_val, flags_val) in &expected_inputs {
+        let mut draft = table_v1.alloc_draft(&thread).expect("alloc v1 draft row");
+        col_id_v1.init(&mut draft, id_val);
+        col_flags_v1.init(&mut draft, flags_val);
+        handles.push(draft.publish());
+    }
+    table_v1.flush_for_snapshot(&mut thread);
+    let v1_snapshot = table_v1.dump_full().expect("dump_full v1 table");
+
+    let mut table_v3: Table<U2CompatKind> = Table::with_schema_version(Arc::clone(&domain), cfg, 3);
+    let lock_v3 = table_v3
+        .add_named_lock_column("lock", LockLevel::ProcessTree)
+        .expect("add v3 lock column");
+    let col_id_v3 = table_v3
+        .add_named_guarded_column::<u64>(ColumnSpec::new("id"), lock_v3.domain())
+        .expect("add v3 id column");
+    let col_flags_v3 = table_v3
+        .add_named_guarded_column::<u32>(ColumnSpec::new("flags"), lock_v3.domain())
+        .expect("add v3 flags column");
+    let col_scaled_v3 = table_v3
+        .add_named_guarded_column::<u64>(ColumnSpec::new("scaled"), lock_v3.domain())
+        .expect("add v3 scaled column");
+    let col_tag_v3 = table_v3
+        .add_named_guarded_column::<u32>(ColumnSpec::new("tag"), lock_v3.domain())
+        .expect("add v3 tag column");
+
+    table_v3
+        .restore_full_with_upgrade(&v1_snapshot, &[], chained.as_ref())
+        .expect("restore_full_with_upgrade v1 -> v2 -> v3");
+
+    let mut live_count = 0usize;
+    table_v3.for_each_live(|_| live_count += 1);
+    assert_eq!(live_count, expected_inputs.len());
+
+    for (&h, &(id_val, flags_val)) in handles.iter().zip(expected_inputs.iter()) {
+        let guard = lock_v3
+            .read(&table_v3, h)
+            .expect("restored handle must be live in v3 table");
+        assert_eq!(
+            *guard.read(&col_id_v3),
+            id_val,
+            "id must be preserved identically via DirectFromSource"
+        );
+        assert_eq!(
+            *guard.read(&col_flags_v3),
+            flags_val,
+            "flags must be preserved identically via DirectFromSource"
+        );
+        assert_eq!(
+            *guard.read(&col_scaled_v3),
+            id_val * 3 + 7 + 100,
+            "scaled must reflect both U2StepV1ToV2 and U2StepV2ToV3 transform_row steps in order"
+        );
+        assert_eq!(
+            *guard.read(&col_tag_v3),
+            0,
+            "additive tag column must be zero-initialized via ZeroDefault"
+        );
+    }
+
     // Verify TableImageIndex GC-rooting (`IndexEnvelope::refs`) and base + delta round-trip.
     let dir = TempDirGuard::new("rvisor-u2-table-index");
     let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
@@ -829,7 +1060,6 @@ mod live_warden {
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
-    use std::sync::OnceLock;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -955,16 +1185,30 @@ mod live_warden {
         fs::read(&out).expect("read compiled spinloop")
     }
 
+    fn read_stderr_tail(path: &Path) -> String {
+        const MAX_TAIL_BYTES: usize = 4096;
+        match fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let start = bytes.len().saturating_sub(MAX_TAIL_BYTES);
+                let tail = String::from_utf8_lossy(&bytes[start..]);
+                format!("\n--- warden stderr ({}) ---\n{}", path.display(), tail)
+            }
+            _ => String::new(),
+        }
+    }
+
     struct WardenProc {
         child: Option<Child>,
         conn: UnixStream,
         stdout: PathBuf,
+        stderr: PathBuf,
     }
 
     impl WardenProc {
         fn spawn(dir: &Path, name: &str, blob_dir: &Path) -> Self {
             let sock = dir.join(format!("{name}.sock"));
             let stdout = dir.join(format!("{name}.out"));
+            let stderr = dir.join(format!("{name}.err"));
             let journal = dir.join(format!("{name}.exit"));
             let child = Command::new(warden_bin())
                 .arg("--control-socket")
@@ -975,7 +1219,7 @@ mod live_warden {
                 .arg(&journal)
                 .stdin(Stdio::null())
                 .stdout(fs::File::create(&stdout).expect("create warden stdout"))
-                .stderr(Stdio::piped())
+                .stderr(fs::File::create(&stderr).expect("create warden stderr"))
                 .spawn()
                 .expect("spawn rvisor-warden");
             let mut child = Some(child);
@@ -991,7 +1235,11 @@ mod live_warden {
                             let _ = c.kill();
                             let _ = c.wait();
                         }
-                        panic!("warden {name} never bound {}: {e}", sock.display());
+                        panic!(
+                            "warden {name} never bound {}: {e}{}",
+                            sock.display(),
+                            read_stderr_tail(&stderr)
+                        );
                     }
                 }
             };
@@ -1001,13 +1249,18 @@ mod live_warden {
                 child,
                 conn,
                 stdout,
+                stderr,
             }
+        }
+
+        fn stderr_tail_diag(&self) -> String {
+            read_stderr_tail(&self.stderr)
         }
 
         fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
             self.conn
                 .write_all(&msg.encode_frame(corr).expect("encode control frame"))
-                .expect("write control frame");
+                .unwrap_or_else(|e| panic!("write control frame: {e}{}", self.stderr_tail_diag()));
         }
 
         fn try_recv(&mut self) -> Option<(u64, WardenControlMessage)> {
@@ -1015,21 +1268,28 @@ mod live_warden {
             match self.conn.read_exact(&mut hdr) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return None,
-                Err(e) => panic!("read warden control header: {e}"),
+                Err(e) => panic!("read warden control header: {e}{}", self.stderr_tail_diag()),
             }
             let h = FrameHeader::decode(&hdr).expect("decode control frame header");
             let mut frame = hdr.to_vec();
             frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
             self.conn
                 .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
-                .expect("read control frame payload");
+                .unwrap_or_else(|e| {
+                    panic!("read control frame payload: {e}{}", self.stderr_tail_diag())
+                });
             let (h, msg) =
                 WardenControlMessage::decode_frame(&frame).expect("decode control frame");
             Some((h.correlation_id, msg))
         }
 
         fn recv(&mut self) -> (u64, WardenControlMessage) {
-            self.try_recv().expect("warden closed control socket")
+            self.try_recv().unwrap_or_else(|| {
+                panic!(
+                    "warden closed control socket unexpectedly{}",
+                    self.stderr_tail_diag()
+                )
+            })
         }
 
         fn wait_guest_ready(&self) {
@@ -1037,7 +1297,8 @@ mod live_warden {
             while !fs::read_to_string(&self.stdout).is_ok_and(|out| out.contains("ready")) {
                 assert!(
                     Instant::now() < deadline,
-                    "guest never printed `ready` to stdout"
+                    "guest never printed `ready` to stdout{}",
+                    self.stderr_tail_diag()
                 );
                 thread::sleep(Duration::from_millis(5));
             }
@@ -1055,16 +1316,30 @@ mod live_warden {
                     Some(_) => {}
                 }
             };
-            let mut child = self.child.take().expect("child present");
             let deadline = Instant::now() + Duration::from_secs(10);
             let status = loop {
-                if let Some(s) = child.try_wait().expect("try_wait warden") {
+                let maybe_status = self
+                    .child
+                    .as_mut()
+                    .expect("child present")
+                    .try_wait()
+                    .unwrap_or_else(|e| panic!("try_wait warden: {e}{}", self.stderr_tail_diag()));
+                if let Some(s) = maybe_status {
+                    self.child = None;
                     break s;
                 }
-                assert!(Instant::now() < deadline, "warden did not exit cleanly");
+                assert!(
+                    Instant::now() < deadline,
+                    "warden did not exit cleanly{}",
+                    self.stderr_tail_diag()
+                );
                 thread::sleep(Duration::from_millis(10));
             };
-            assert!(status.success(), "warden exited with {status}");
+            assert!(
+                status.success(),
+                "warden exited with {status}{}",
+                self.stderr_tail_diag()
+            );
             rec
         }
     }
@@ -1114,7 +1389,10 @@ mod live_warden {
         );
         match orig.recv() {
             (1, WardenControlMessage::Ready) => {}
-            other => panic!("expected Ready from cold boot, got {other:?}"),
+            other => panic!(
+                "expected Ready from cold boot, got {other:?}{}",
+                orig.stderr_tail_diag()
+            ),
         }
         orig.wait_guest_ready();
 
@@ -1132,7 +1410,10 @@ mod live_warden {
                 assert!(done.bytes_written > 0);
                 done.manifest
             }
-            other => panic!("expected SnapshotCommitted, got {other:?}"),
+            other => panic!(
+                "expected SnapshotCommitted, got {other:?}{}",
+                orig.stderr_tail_diag()
+            ),
         };
 
         // Terminate original warden and confirm clean exit 0.
@@ -1174,7 +1455,10 @@ mod live_warden {
         );
         match restored.recv() {
             (10, WardenControlMessage::Ready) => {}
-            other => panic!("expected Ready from restored warden, got {other:?}"),
+            other => panic!(
+                "expected Ready from restored warden, got {other:?}{}",
+                restored.stderr_tail_diag()
+            ),
         }
         thread::sleep(Duration::from_millis(50));
         let restored_exit = restored
@@ -1213,10 +1497,14 @@ mod live_warden {
             (20, WardenControlMessage::Error { message, .. }) => {
                 assert!(
                     message.contains("99") || message.contains("unsupported"),
-                    "expected unsupported version error from warden, got: {message}"
+                    "expected unsupported version error from warden, got: {message}{}",
+                    bad_warden.stderr_tail_diag()
                 );
             }
-            other => panic!("expected Error rejecting v99 manifest, got {other:?}"),
+            other => panic!(
+                "expected Error rejecting v99 manifest, got {other:?}{}",
+                bad_warden.stderr_tail_diag()
+            ),
         }
         assert!(
             bad_warden.terminate_and_wait().is_none(),

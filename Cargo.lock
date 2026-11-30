@@ -969,6 +969,7 @@ name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-kernel-core",
  "rvisor-kernel-sys",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
