@@ -1092,6 +1092,7 @@ dependencies = [
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1150,6 +1151,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-data",
  "rvisor-infra-log",
+ "rvisor-infra-volume",
  "rvisor-protocol",
 ]
 
@@ -1358,6 +1360,8 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
+ "rvisor-warden-gpu",
+ "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
  "rvisor-worker",
@@ -1417,6 +1421,7 @@ name = "rvisor-warden-gpuio"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rvisor-kernel-core",
  "rvisor-protocol",
  "rvisor-warden-gpu",
 ]

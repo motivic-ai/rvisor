@@ -795,7 +795,7 @@ impl DataService {
     }
 
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Relaxed)
+        self.shutdown.load(Ordering::SeqCst)
     }
 
     /// Persist `WAL_CMD_DELETE_OBJECT` if `entry` has been logged to the WAL (prevents reaped or
@@ -1460,7 +1460,10 @@ impl DataService {
         let (res, payload) =
             self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
         if !CONFIRMED.get()
-            && !matches!(res, Err(DataError::NotLeader { .. }))
+            && !matches!(
+                res,
+                Err(DataError::NotLeader { .. } | DataError::Draining(_))
+            )
             && let Err(err) = self.log.linearize_barrier()
         {
             out.clear();
