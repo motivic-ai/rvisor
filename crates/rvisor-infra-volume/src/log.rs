@@ -136,7 +136,9 @@ fn map_raft_error(err: RaftError) -> VolumeError {
             leader_hint: None,
             term: actual,
         },
-        RaftError::Timeout => VolumeError::Io(io::Error::new(ErrorKind::TimedOut, err.to_string())),
+        RaftError::Timeout | RaftError::OutcomeUnknown { .. } => {
+            VolumeError::Io(io::Error::new(ErrorKind::TimedOut, err.to_string()))
+        }
         RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
         RaftError::InvalidConfig(msg) => VolumeError::InvalidArgument(msg),
         RaftError::Io(msg) => VolumeError::Io(io::Error::other(msg)),
@@ -736,6 +738,13 @@ mod tests {
         ));
         assert!(matches!(
             map_raft_error(RaftError::Timeout),
+            VolumeError::Io(ref e) if e.kind() == ErrorKind::TimedOut
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::OutcomeUnknown {
+                leader_hint: Some(3),
+                current_term: LeaderTerm(6),
+            }),
             VolumeError::Io(ref e) if e.kind() == ErrorKind::TimedOut
         ));
         assert!(matches!(

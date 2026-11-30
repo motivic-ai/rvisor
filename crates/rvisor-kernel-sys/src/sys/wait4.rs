@@ -3,6 +3,9 @@
 use rvisor_kernel_arch::arm64::syscall::SYS_WAIT4 as SYS_WAIT4_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_WAIT4 as SYS_WAIT4_X86_64;
 
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_task::{WALL, WCLONE, WCONTINUED, WNOHANG, WNOTHREAD, WUNTRACED};
+
 use crate::process::wait_child;
 use crate::sys::getrusage::rusage_bytes;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
@@ -14,7 +17,14 @@ pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_WAIT4_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let [pid, wstatus_ptr, options, rusage_ptr, _, _] = args.args;
-    let found = match wait_child(ctx, pid as i32, options as u32) {
+    let options = options as u32;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
+        return Errno::EINVAL.into();
+    }
+    if pid as i32 == i32::MIN {
+        return Errno::ESRCH.into();
+    }
+    let found = match wait_child(ctx, pid as i32, options) {
         Ok(f) => f,
         Err(outcome) => return outcome,
     };

@@ -51,8 +51,18 @@ pub const WCONTINUED: u32 = 0x0000_0008;
 /// Leave the child in a waitable state without reaping (`WNOWAIT`).
 pub const WNOWAIT: u32 = 0x0100_0000;
 
-/// Allowed option bits for `wait4`/`waitpid`.
-const WAIT4_VALID_OPTIONS: u32 = WNOHANG | WUNTRACED | WCONTINUED | WNOWAIT;
+/// Only wait for children the calling thread forked (`__WNOTHREAD`).
+pub const WNOTHREAD: u32 = 0x2000_0000;
+/// Wait for every child, whatever its exit signal (`__WALL`).
+pub const WALL: u32 = 0x4000_0000;
+/// Wait only for children whose exit signal is not `SIGCHLD` (`__WCLONE`).
+pub const WCLONE: u32 = 0x8000_0000;
+/// Do not report exited children (rvisor's own bit: `waitid` without `WEXITED`).
+pub const WSKIP_EXITED: u32 = 0x0200_0000;
+
+/// Allowed option bits for [`TaskTables::wait_for_child`].
+const WAIT4_VALID_OPTIONS: u32 =
+    WNOHANG | WUNTRACED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE | WSKIP_EXITED;
 
 /// Encoded `wstatus` reported for a continued child (`WCONTINUED`).
 pub const WSTATUS_CONTINUED: i32 = 0xffff;
@@ -202,13 +212,15 @@ pub const WAIT_EVENT_CONTINUED: u32 = 1 << 1;
 define_plain! {
     /// Per-[`ThreadGroup`] lifecycle, zombie status, wait queue, and subreaper
     /// state guarded by [`LockLevel::ProcessTree`](rvisor_kernel_core::LockLevel::ProcessTree)
-    /// (48 bytes, zero padding).
+    /// (56 bytes, zero padding).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct ProcessLifecycleState {
         /// Lazily allocated wait queue woken when any child exits, stops, or continues.
         pub child_wait_queue: Handle<WaitQueue>,
         /// Lazily allocated wait queue woken when a non-last sibling exits during `exit_group`.
         pub group_exit_wait_queue: Handle<WaitQueue>,
+        /// Thread that forked this process (`__WNOTHREAD`); invalid once reparented.
+        pub parent_task: Handle<Task>,
         /// Signal sent to parent when this process exits (`SIGCHLD` by default; `0` = none).
         pub exit_signal: i32,
         /// Encoded Linux `wstatus` once `state == PROC_STATE_ZOMBIE` (or set by `initiate_group_exit_status`).
@@ -229,7 +241,7 @@ define_plain! {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<ProcessLifecycleState>() == 48);
+    assert!(core::mem::size_of::<ProcessLifecycleState>() == 56);
 };
 
 // ============================================================================
@@ -480,6 +492,16 @@ impl TaskTables {
         )?;
         self.set_comm(spawned.task, &self.comm(parent_task));
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
+        {
+            let mut pt_guard = self.process_tree_lock.write();
+            if let Some(lc) = self.tg_lifecycle.write_with(
+                &mut pt_guard,
+                &self.thread_groups,
+                spawned.thread_group,
+            ) {
+                lc.parent_task = parent_task;
+            }
+        }
 
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
@@ -836,6 +858,14 @@ impl TaskTables {
                 child_links.parent = new_parent;
                 child_links.sibling_links = ListLinks::unlinked();
             }
+            // Linux `reparent_leader`: the new parent waits for it as for any child.
+            if let Some(lc) = self
+                .tg_lifecycle
+                .write_with(pt_guard, &self.thread_groups, cur)
+            {
+                lc.exit_signal = SIGCHLD;
+                lc.parent_task = Handle::INVALID;
+            }
 
             if new_parent.is_valid() {
                 self.append_child_locked(pt_guard, new_parent, cur);
@@ -1143,16 +1173,11 @@ impl TaskTables {
             .ok_or(WaitChildError::Errno(Errno::ESRCH))?;
         let parent_tg = meta.thread_group;
 
-        let wnohang = (options & WNOHANG) != 0;
-        let wuntraced = (options & WUNTRACED) != 0;
-        let wcontinued = (options & WCONTINUED) != 0;
-        let wnowait = (options & WNOWAIT) != 0;
-
         // Fast non-blocking path avoids allocating a child WaitQueue when a
         // child is already zombie / WNOHANG / ECHILD!
-        if let Some(outcome) = self.try_wait_child_once(
-            parent_tg, pid, wnohang, wuntraced, wcontinued, wnowait, thread, deferred,
-        )? {
+        if let Some(outcome) =
+            self.try_wait_child_once(parent_tg, parent_task, pid, options, thread, deferred)?
+        {
             return Ok(outcome);
         }
 
@@ -1170,9 +1195,7 @@ impl TaskTables {
             // so no child exit/stop/continue notification can be lost.
             let ticket = self.prepare_wait(parent_task);
 
-            match self.try_wait_child_once(
-                parent_tg, pid, wnohang, wuntraced, wcontinued, wnowait, thread, deferred,
-            ) {
+            match self.try_wait_child_once(parent_tg, parent_task, pid, options, thread, deferred) {
                 Ok(Some(found)) => break Ok(found),
                 Ok(None) => {}
                 Err(e) => break Err(e),
@@ -1200,18 +1223,19 @@ impl TaskTables {
     /// - `Ok(Some(None))` -> `wnohang` was true and matching children exist (none ready).
     /// - `Ok(None)` -> `wnohang` is false and matching children exist (caller must block).
     /// - `Err(ECHILD)` -> no matching children exist.
-    #[allow(clippy::too_many_arguments)]
     fn try_wait_child_once(
         &self,
         parent_tg: Handle<ThreadGroup>,
+        caller: Handle<Task>,
         pid: i32,
-        wnohang: bool,
-        wuntraced: bool,
-        wcontinued: bool,
-        wnowait: bool,
+        options: u32,
         thread: &RegisteredThread,
         deferred: &mut DeferredList,
     ) -> Result<Option<Option<WaitChildResult>>, WaitChildError> {
+        let wnohang = (options & WNOHANG) != 0;
+        let wuntraced = (options & WUNTRACED) != 0;
+        let wcontinued = (options & WCONTINUED) != 0;
+        let wnowait = (options & WNOWAIT) != 0;
         enum FoundChild {
             ReapZombie {
                 child_tg: Handle<ThreadGroup>,
@@ -1271,14 +1295,26 @@ impl TaskTables {
                     child_links.pgid == pid.unsigned_abs()
                 };
 
-                if !matches {
+                // Linux `eligible_child`: a "clone" child (exit signal not `SIGCHLD`)
+                // only for `__WCLONE`, the others only without it; both for `__WALL`.
+                let clone_child = child_lc.exit_signal != SIGCHLD;
+                let matches = matches
+                    && (options & WALL != 0 || clone_child == (options & WCLONE != 0))
+                    && (options & WNOTHREAD == 0
+                        || child_lc.parent_task == caller
+                        || !child_lc.parent_task.is_valid()
+                        || self.task_meta(thread, child_lc.parent_task).is_none());
+                // A zombie is no candidate unless exits are waited for (Linux
+                // `wait_task_zombie` without `WEXITED`), so it alone gives `ECHILD`.
+                let exited = child_lc.state == PROC_STATE_ZOMBIE;
+                if !matches || (exited && options & WSKIP_EXITED != 0) {
                     cur = next;
                     continue;
                 }
                 any_matching = true;
 
                 // 1. Check zombie first.
-                if child_lc.state == PROC_STATE_ZOMBIE {
+                if exited {
                     if wnowait {
                         result = FoundChild::EventOnly(WaitChildResult {
                             pid: child_lc.tgid,

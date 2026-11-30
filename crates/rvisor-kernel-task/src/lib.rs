@@ -54,6 +54,7 @@ pub mod regs;
 pub mod resources;
 pub mod restart;
 pub mod signal;
+pub mod snapshot;
 pub mod stw;
 pub mod tables;
 pub mod wait;
@@ -77,10 +78,11 @@ pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerV
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
     ForkOptions, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE, ProcessLifecycleState,
-    ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WCONTINUED, WEXITED, WNOHANG,
-    WNOWAIT, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult,
-    make_sigchld_info, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
-    wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
+    ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WALL, WCLONE, WCONTINUED,
+    WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED,
+    WaitChildError, WaitChildResult, make_sigchld_info, wcoredump, wexitstatus, wifcontinued,
+    wifexited, wifsignaled, wifstopped, wstatus_exited, wstatus_signaled, wstatus_stopped,
+    wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{
@@ -99,6 +101,7 @@ pub use signal::{
     SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
     is_uncatchable, is_valid_signal,
 };
+pub use snapshot::ProcessSnapshotState;
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
     GroupSignalState, ProcessTreeLinks, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING,

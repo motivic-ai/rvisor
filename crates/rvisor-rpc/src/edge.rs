@@ -67,6 +67,44 @@ impl SandboxState {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum RestoreMode {
+    Resume = 0,
+    Clone = 1,
+}
+
+impl RestoreMode {
+    pub fn from_u8(v: u8) -> Result<Self, RpcError> {
+        match v {
+            0 => Ok(Self::Resume),
+            1 => Ok(Self::Clone),
+            other => Err(RpcError::protocol(format!(
+                "invalid RestoreMode discriminant {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SnapshotMode {
+    Fork = 0,
+    Stop = 1,
+}
+
+impl SnapshotMode {
+    pub fn from_u8(v: u8) -> Result<Self, RpcError> {
+        match v {
+            0 => Ok(Self::Fork),
+            1 => Ok(Self::Stop),
+            other => Err(RpcError::protocol(format!(
+                "invalid SnapshotMode discriminant {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateSandboxRequest {
     pub request_id: [u8; 16],
@@ -504,6 +542,182 @@ impl TerminateSandboxResponse {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoreSandboxRequest {
+    pub request_id: [u8; 16],
+    pub manifest_digest: [u8; 32],
+    pub mode: RestoreMode,
+    pub job_shard: u16,
+    pub job_seq: u64,
+    pub tier: JobTier,
+    pub preemption: PreemptionOutcome,
+    pub wait_ready: bool,
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+    pub name: String,
+}
+
+impl RestoreSandboxRequest {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.manifest_digest);
+        out.push(self.mode as u8);
+        out.extend_from_slice(&self.job_shard.to_le_bytes());
+        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        out.push(self.tier as u8);
+        out.push(self.preemption as u8);
+        out.push(u8::from(self.wait_ready));
+        out.extend_from_slice(&self.cpu_millis.to_le_bytes());
+        out.extend_from_slice(&self.memory_mib.to_le_bytes());
+        let b = self.name.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+        let body_len = (out.len() - body_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode_from(cur: &mut WireCursor<'_>) -> Result<Self, RpcError> {
+        let body_len = cur.read_u32()? as usize;
+        let body = cur.read_slice(body_len)?;
+        let mut sub = WireCursor::new(body);
+        let request_id = sub.read_array::<16>()?;
+        let manifest_digest = sub.read_array::<32>()?;
+        let mode = RestoreMode::from_u8(sub.read_u8()?)?;
+        let job_shard = sub.read_u16()?;
+        let job_seq = sub.read_u64()?;
+        let tier = JobTier::from_u8(sub.read_u8()?)?;
+        let preemption = PreemptionOutcome::from_u8(sub.read_u8()?)?;
+        let wait_ready = sub.read_bool()?;
+        let cpu_millis = sub.read_u32()?;
+        let memory_mib = sub.read_u32()?;
+        let name = sub.read_string()?;
+        // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
+        Ok(Self {
+            request_id,
+            manifest_digest,
+            mode,
+            job_shard,
+            job_seq,
+            tier,
+            preemption,
+            wait_ready,
+            cpu_millis,
+            memory_mib,
+            name,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
+        let mut cur = WireCursor::new(bytes);
+        Self::decode_from(&mut cur)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotSandboxRequest {
+    pub job_shard: u16,
+    pub job_seq: u64,
+    pub mode: SnapshotMode,
+}
+
+impl SnapshotSandboxRequest {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        out.extend_from_slice(&self.job_shard.to_le_bytes());
+        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        out.push(self.mode as u8);
+        let body_len = (out.len() - body_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode_from(cur: &mut WireCursor<'_>) -> Result<Self, RpcError> {
+        let body_len = cur.read_u32()? as usize;
+        let body = cur.read_slice(body_len)?;
+        let mut sub = WireCursor::new(body);
+        let job_shard = sub.read_u16()?;
+        let job_seq = sub.read_u64()?;
+        let mode = SnapshotMode::from_u8(sub.read_u8()?)?;
+        // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
+        Ok(Self {
+            job_shard,
+            job_seq,
+            mode,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
+        let mut cur = WireCursor::new(bytes);
+        Self::decode_from(&mut cur)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotSandboxResponse {
+    pub job_shard: u16,
+    pub job_seq: u64,
+    pub manifest_digest: [u8; 32],
+    pub captured_parts: u8,
+}
+
+impl SnapshotSandboxResponse {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        out.extend_from_slice(&self.job_shard.to_le_bytes());
+        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        out.extend_from_slice(&self.manifest_digest);
+        out.push(self.captured_parts);
+        let body_len = (out.len() - body_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode_from(cur: &mut WireCursor<'_>) -> Result<Self, RpcError> {
+        let body_len = cur.read_u32()? as usize;
+        let body = cur.read_slice(body_len)?;
+        let mut sub = WireCursor::new(body);
+        let job_shard = sub.read_u16()?;
+        let job_seq = sub.read_u64()?;
+        let manifest_digest = sub.read_array::<32>()?;
+        let captured_parts = sub.read_u8()?;
+        // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
+        Ok(Self {
+            job_shard,
+            job_seq,
+            manifest_digest,
+            captured_parts,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
+        let mut cur = WireCursor::new(bytes);
+        Self::decode_from(&mut cur)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecStreamRequest {
     pub job_shard: u16,
     pub job_seq: u64,
@@ -607,6 +821,8 @@ pub const METHOD_GET_SANDBOX: u16 = 2;
 pub const METHOD_LIST_SANDBOXES: u16 = 3;
 pub const METHOD_TERMINATE_SANDBOX: u16 = 4;
 pub const METHOD_STREAM_EXEC: u16 = 5;
+pub const METHOD_RESTORE_SANDBOX: u16 = 6;
+pub const METHOD_SNAPSHOT_SANDBOX: u16 = 7;
 
 pub struct EdgeServiceClient {
     conn: ClientConn,
@@ -661,5 +877,25 @@ impl EdgeServiceClient {
     }
     pub fn open_stream_exec(&self, opts: &CallOptions) -> Result<ClientStream, RpcError> {
         self.conn.open_stream(METHOD_STREAM_EXEC, opts)
+    }
+    pub fn restore_sandbox(
+        &self,
+        req: &RestoreSandboxRequest,
+        opts: &CallOptions,
+    ) -> Result<CreateSandboxResponse, RpcError> {
+        let raw = self
+            .conn
+            .call_unary(METHOD_RESTORE_SANDBOX, &req.encode(), opts)?;
+        CreateSandboxResponse::decode(&raw)
+    }
+    pub fn snapshot_sandbox(
+        &self,
+        req: &SnapshotSandboxRequest,
+        opts: &CallOptions,
+    ) -> Result<SnapshotSandboxResponse, RpcError> {
+        let raw = self
+            .conn
+            .call_unary(METHOD_SNAPSHOT_SANDBOX, &req.encode(), opts)?;
+        SnapshotSandboxResponse::decode(&raw)
     }
 }
