@@ -713,7 +713,7 @@ impl RunningSandbox {
             &setup_thread,
             &tasks,
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-            SandboxFsConfig::default(),
+            SandboxFsConfig::for_job(restored.effective_job_id),
         ) {
             Ok(fs) => fs,
             Err(err) => {

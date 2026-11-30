@@ -2806,3 +2806,278 @@ fn renameat2_exchange_swaps_entries_and_rejects_ancestors() {
         );
     });
 }
+
+#[test]
+fn o_path_open_of_fifo_socket_and_special_nodes_fstat_without_side_effects() {
+    const O_PATH: u64 = 0o10000000;
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o640, 0));
+        ret(env.mknod("/tmp/sock", S_IFSOCK | 0o600, 0));
+        ret(env.mknod("/tmp/blk", S_IFBLK | 0o600, 7 << 8));
+        ret(env.mknod("/tmp/null", S_IFCHR | 0o666, (1 << 8) | 3));
+        env.create("/tmp/reg", b"abc");
+        let d = env.cstr("/tmp/dir");
+        env.ok("mkdirat", &[AT_FDCWD, d, 0o755]);
+        let (tgt, lnk) = (env.cstr("/tmp/reg"), env.cstr("/tmp/lnk"));
+        env.ok("symlinkat", &[tgt, AT_FDCWD, lnk]);
+
+        // O_PATH open of a FIFO must not block, must not create a pipe or touch refcounts,
+        // and fstat must report S_IFIFO with the inode's mode and ino.
+        let expected_fifo = env.stat_path("/tmp/fifo", 0);
+        let fifo_fd = env.open("/tmp/fifo", O_PATH, 0);
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+        let buf = env.alloc(env.stat_size() as u64);
+        env.ok("fstat", &[fifo_fd, buf]);
+        assert_eq!(env.stat_fields(buf), expected_fifo);
+        assert_eq!(env.stat_fields(buf).0 & S_IFMT, S_IFIFO);
+        // I/O and pipe fcntl on an O_PATH FIFO must fail with EBADF (not ENOSYS).
+        let io_buf = env.alloc(8);
+        assert_eq!(env.err("read", &[fifo_fd, io_buf, 8]), Errno::EBADF);
+        assert_eq!(env.err("write", &[fifo_fd, io_buf, 1]), Errno::EBADF);
+        assert_eq!(env.err("fcntl", &[fifo_fd, F_GETPIPE_SZ]), Errno::EBADF);
+        // A non-blocking writer still sees ENXIO (O_PATH open is not a reader).
+        assert_eq!(
+            env.open_err("/tmp/fifo", O_WRONLY | O_NONBLOCK),
+            Errno::ENXIO
+        );
+        env.ok("close", &[fifo_fd]);
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+
+        // O_PATH open of a Unix socket, block device, char device, regular file, dir, symlink.
+        let nofollow = env.o_nofollow();
+        for (path, flags, expected_type) in [
+            ("/tmp/sock", O_PATH, S_IFSOCK),
+            ("/tmp/blk", O_PATH, S_IFBLK),
+            ("/tmp/null", O_PATH, S_IFCHR),
+            ("/tmp/reg", O_PATH, S_IFREG),
+            ("/tmp/dir", O_PATH, S_IFDIR),
+            ("/tmp/lnk", O_PATH | nofollow, S_IFLNK),
+        ] {
+            let expected = env.stat_path(path, AT_SYMLINK_NOFOLLOW);
+            let fd = env.open(path, flags, 0);
+            let sb = env.alloc(env.stat_size() as u64);
+            env.ok("fstat", &[fd, sb]);
+            let got = env.stat_fields(sb);
+            assert_eq!(got, expected, "fstat mismatch for O_PATH {path}");
+            assert_eq!(got.0 & S_IFMT, expected_type, "file type for {path}");
+            assert_eq!(env.err("read", &[fd, io_buf, 1]), Errno::EBADF, "{path}");
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
+fn unlink_and_rmdir_dot_dotdot_and_trailing_slash_errnos_match_linux() {
+    each_arch(|env| {
+        let d = env.cstr("/tmp/dir");
+        env.ok("mkdirat", &[AT_FDCWD, d, 0o755]);
+        env.create("/tmp/file", b"x");
+
+        let unlink = |env: &mut Env, path: &str, flags: u64| {
+            let p = env.cstr(path);
+            env.err("unlinkat", &[AT_FDCWD, p, flags])
+        };
+
+        // Non-AT_REMOVEDIR unlink of `.`, `..`, `dir/.`, `dir/./`, `dir/..`, `dir/../`, `dir/`, `/`.
+        for path in [
+            ".",
+            "..",
+            "/tmp/dir/.",
+            "/tmp/dir/./",
+            "/tmp/dir/..",
+            "/tmp/dir/../",
+            "/tmp/dir/",
+            "/",
+        ] {
+            assert_eq!(unlink(env, path, 0), Errno::EISDIR, "unlink({path:?})");
+        }
+        for path in ["/tmp/file/", "/tmp/file/.", "/tmp/file/./"] {
+            assert_eq!(unlink(env, path, 0), Errno::ENOTDIR, "unlink({path:?})");
+        }
+
+        // AT_REMOVEDIR (rmdir) errnos.
+        for path in [".", "/tmp/dir/.", "/tmp/dir/./"] {
+            assert_eq!(
+                unlink(env, path, AT_REMOVEDIR),
+                Errno::EINVAL,
+                "rmdir({path:?})"
+            );
+        }
+        for path in ["..", "/tmp/dir/..", "/tmp/dir/../"] {
+            assert_eq!(
+                unlink(env, path, AT_REMOVEDIR),
+                Errno::ENOTEMPTY,
+                "rmdir({path:?})"
+            );
+        }
+        assert_eq!(unlink(env, "/tmp/file/", AT_REMOVEDIR), Errno::ENOTDIR);
+        assert_eq!(unlink(env, "/", AT_REMOVEDIR), Errno::EBUSY);
+    });
+}
+
+#[test]
+fn fifo_blocked_open_survives_stop_the_world_and_unblocks_on_writer() {
+    use rvisor_kernel_sys::RestartKind;
+    use rvisor_kernel_task::StopTheWorldCoordinator;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o644, 0));
+        let path = env.cstr("/tmp/fifo");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let restarts_peer = Arc::clone(&restarts);
+
+        // Peer task blocks in open("/tmp/fifo", O_RDONLY), parking cleanly on STW restart.
+        let (peer_task, join_peer) = spawn_peer(env, move |peer| {
+            loop {
+                match peer.call("openat", &[AT_FDCWD, path, O_RDONLY, 0]) {
+                    SyscallOutcome::Return(fd) => return fd,
+                    SyscallOutcome::Restart(RestartKind::StopTheWorld) => {
+                        let owner = peer.owner.take().unwrap();
+                        let (owner, parked) =
+                            peer.p.tasks.park_if_stop_requested(owner, &mut peer.thread);
+                        peer.owner = Some(owner);
+                        assert!(parked, "peer must observe stop-the-world park");
+                        restarts_peer.fetch_add(1, Ordering::Release);
+                    }
+                    other => panic!("unexpected openat outcome: {other:?}"),
+                }
+            }
+        });
+        wait_until_blocked(env, peer_task);
+
+        // Run a stop-the-world pause while the peer is blocked in FIFO open.
+        let tasks_coord = Arc::clone(&env.tasks);
+        let q_coord = Arc::clone(&env._quiescence);
+        let vfs_coord = Arc::clone(&env.vfs);
+        let coord = std::thread::spawn(move || {
+            let stw = StopTheWorldCoordinator::new();
+            let guard = stw
+                .stop_the_world(&tasks_coord, &q_coord, Duration::from_secs(5), |_| {})
+                .expect("stop-the-world must succeed while a task is blocked in FIFO open");
+            assert!(
+                guard.parked_tasks().contains(&peer_task),
+                "blocked FIFO reader must be parked during STW"
+            );
+            assert_eq!(
+                vfs_coord.pipe_store().active_count(),
+                0,
+                "abandoned FIFO open must leave no dangling pipe refcount during STW"
+            );
+            guard.resume();
+        });
+
+        // Park the main Env task so STW can complete.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let owner = env.owner.take().unwrap();
+            let (owner, parked) = env.tasks.park_if_stop_requested(owner, &mut env.thread);
+            env.owner = Some(owner);
+            if parked {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "main task never observed STW request"
+            );
+            std::thread::yield_now();
+        }
+        coord.join().unwrap();
+
+        // Wait for the peer to re-enter open("/tmp/fifo", O_RDONLY) after resume.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while restarts.load(Ordering::Acquire) < 1 {
+            assert!(std::time::Instant::now() < deadline, "peer never restarted");
+            std::thread::yield_now();
+        }
+        wait_until_blocked(env, peer_task);
+
+        // A writer opening the FIFO now unblocks the reader cleanly.
+        let w = env.ok("openat", &[AT_FDCWD, path, O_WRONLY, 0]);
+        let r = join_peer.join().unwrap();
+        assert_eq!(env.write_fd(w, b"stw-ok"), 6);
+        assert_eq!(env.read_fd(r, 8), b"stw-ok");
+        env.ok("close", &[r]);
+        env.ok("close", &[w]);
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+    });
+}
+
+#[test]
+fn tmpfs_linked_and_mapped_at_exit_tears_down_with_zero_leaks() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let initial = vec![0xABu8; 2 * PAGE as usize];
+        env.create("/tmp/still_linked", &initial);
+        let fd = env.open("/tmp/still_linked", O_RDWR, 0);
+
+        // Map the still-linked TmpFs file both MAP_SHARED and MAP_PRIVATE, and dirty both.
+        let SyscallOutcome::Return(shared_va) = mmap(
+            &mut env,
+            2 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        ) else {
+            panic!("tmpfs MAP_SHARED failed");
+        };
+        let SyscallOutcome::Return(priv_va) = mmap(
+            &mut env,
+            2 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            fd,
+            0,
+        ) else {
+            panic!("tmpfs MAP_PRIVATE failed");
+        };
+        env.write(shared_va, b"shared-page0");
+        env.write(shared_va + PAGE, b"shared-page1");
+        env.write(priv_va, b"private-cow0");
+        env.write(priv_va + PAGE, b"private-cow1");
+        let fc = env
+            .vfs
+            .file_content_for_fd(&env.thread, &env.fds, fd as u32)
+            .unwrap()
+            .expect("mapped tmpfs file has a FileContent");
+        let pool = Arc::clone(env.mm.pool());
+        assert!(
+            pool.live_frames() > 1,
+            "faulted TmpFs + CoW pages must allocate live frames"
+        );
+        assert_eq!(env.tmp.stats().used_inodes, 2, "root + still_linked");
+
+        // Guest exits with `/tmp/still_linked` STILL LINKED, STILL OPEN, and STILL MAPPED.
+        // Run the warden teardown order: destroy address space -> close fds -> release file contents.
+        env.mm
+            .destroy_address_space(&env.thread, env.as_handle)
+            .expect("destroy_address_space");
+        env.vfs.close_all_fds(&env.thread, &env.fds);
+        env.vfs.release_file_contents(&env.thread);
+
+        assert!(
+            env.mm.file_content_size(fc).is_err(),
+            "{arch:?}: FileContent for still-linked TmpFs file must be destroyed at teardown"
+        );
+        assert_eq!(
+            env.vfs.file_table().stats().live_rows,
+            0,
+            "{arch:?}: zero file descriptions may leak after teardown"
+        );
+        assert_eq!(
+            env.tmp.filesystem().memory_stats().inode_live_rows,
+            2,
+            "{arch:?}: no leaked inodes (only root + still_linked)"
+        );
+
+        // Dropping the sandbox without unlinking `/tmp/still_linked` must free every frame.
+        env.teardown();
+        assert_eq!(
+            pool.live_frames(),
+            0,
+            "{arch:?}: zero frames may leak after teardown of a linked+mapped TmpFs file"
+        );
+    }
+}

@@ -543,7 +543,9 @@ impl FileDescriptionTable {
         }
 
         let kind = FileKind::from_raw(meta.kind);
-        if let Some(ops) = ops_registry.get(kind) {
+        if !status_flags.contains(OpenFlags::PATH)
+            && let Some(ops) = ops_registry.get(kind)
+        {
             let pin = thread.pin();
             if let Some(offset) = self.offset_atomic(&pin, file) {
                 let ctx = FileOpContext {
@@ -618,7 +620,9 @@ impl FileDescriptionTable {
         };
 
         let kind = FileKind::from_raw(meta.kind);
-        if let Some(ops) = ops_registry.get(kind) {
+        if !flags.contains(OpenFlags::PATH)
+            && let Some(ops) = ops_registry.get(kind)
+        {
             let pin = thread.pin();
             let offset = self.offset_atomic(&pin, file).ok_or(Errno::EBADF)?;
             let ctx = FileOpContext {
