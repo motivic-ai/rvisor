@@ -1227,8 +1227,14 @@ impl CtrlHandle {
         // the calling thread's original signal mask immediately afterward.
         let all_masked = !0u64;
         let mut old_mask = 0u64;
-        sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask))
-            .map_err(errno_to_platform)?;
+        if let Err(e) = sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask)) {
+            // SAFETY: Control thread was never cloned; safe to reclaim immediately.
+            unsafe {
+                let _ = sys::munmap(stack_map_base, CTRL_MAP_SIZE);
+                drop(Box::from_raw(shared_ptr));
+            }
+            return Err(errno_to_platform(e));
+        }
 
         // SAFETY: `stack_top` is 16-byte aligned top of `CTRL_STACK_SIZE` RW mapping;
         // `shared_ptr` stays valid until `ctid` drops to 0.
@@ -2488,9 +2494,12 @@ impl PtracePlatform {
                 if let Some(prev) = prev_runner
                     && prev.id != runner.id
                 {
-                    // Drop `runner.call_lock` before locking `prev.call_lock` to keep lock order acyclic.
+                    // Drop `runner.call_lock` before locking `prev.call_lock` (and drop `prev`
+                    // before re-locking `runner.call_lock` in case `prev` is the last `Arc`
+                    // and invokes `ExecRunner::drop` -> `shutdown`) to keep lock order acyclic.
                     drop(call);
                     prev.evict_if_owner(vcpu, &vcpu_state);
+                    drop(prev);
                     call = runner.call_lock.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
