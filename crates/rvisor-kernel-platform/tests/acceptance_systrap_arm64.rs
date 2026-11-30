@@ -2485,9 +2485,11 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
                 .count()
         };
         let _fds = FD_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
-        // Warm up once before measuring baseline fd count.
+        // Warm up once and let the background keeper reap it before measuring baseline fds.
         let warm = plat.new_address_space().expect("warm space");
+        let warm_pid = plat.stub_pid(warm).expect("warm pid");
         plat.destroy_address_space(warm).expect("destroy warm");
+        assert_pid_fully_reaped(warm_pid);
         let fds_before = count_open_fds();
 
         for i in 0..64u64 {
@@ -2527,9 +2529,14 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
             assert_pid_fully_reaped(pid);
         }
 
-        // Allow `NotifWatcher` epoll loop a brief moment to drop any in-flight `Arc<OwnedFd>`.
-        std::thread::sleep(Duration::from_millis(20));
-        let fds_after = count_open_fds();
+        // Wait up to 5 s for `NotifWatcher` to drop any final `Arc<OwnedFd>` and for
+        // `StubKeeper`'s 2 s idle timer to reap its spare stub. A real leak never returns.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut fds_after = count_open_fds();
+        while fds_after > fds_before + 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            fds_after = count_open_fds();
+        }
         assert!(
             fds_after <= fds_before + 4,
             "file descriptor leak across 64 rapid space cycles: before={fds_before}, after={fds_after}"

@@ -5222,13 +5222,17 @@ impl StubKeeper {
         })
     }
 
-    fn ensure_started_locked(self: &Arc<Self>, st: &mut KeeperState) {
+    /// Start the keeper thread if not already running; returns any previous idle-exited
+    /// handle so the caller can join it after releasing `self.state`.
+    #[must_use]
+    fn ensure_started_locked(
+        self: &Arc<Self>,
+        st: &mut KeeperState,
+    ) -> Option<std::thread::JoinHandle<()>> {
         if st.running || st.shutdown {
-            return;
+            return None;
         }
-        if let Some(prev) = st.thread.take() {
-            let _ = prev.join();
-        }
+        let prev = st.thread.take();
         st.running = true;
         let me = Arc::clone(self);
         match std::thread::Builder::new()
@@ -5238,45 +5242,58 @@ impl StubKeeper {
             Ok(h) => st.thread = Some(h),
             Err(_) => st.running = false,
         }
+        prev
     }
 
     /// Take the pre-warmed spare stub (waiting if the keeper is already spawning one), and
     /// schedule a background refill. Returns `None` only if the keeper cannot provide one.
     fn take_spare(self: &Arc<Self>) -> Option<Arc<StubProcess>> {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.shutdown {
-            return None;
-        }
-        st.want_spare = true;
-        self.ensure_started_locked(&mut st);
-        while st.spare.is_none() && st.filling && !st.shutdown {
-            st = self
-                .cv
-                .wait(st)
+        let (taken, prev) = {
+            let mut st = self
+                .state
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.shutdown {
+                return None;
+            }
+            st.want_spare = true;
+            let prev = self.ensure_started_locked(&mut st);
+            while st.spare.is_none() && st.filling && !st.shutdown {
+                st = self
+                    .cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            let taken = st.spare.take();
+            self.cv.notify_all();
+            (taken, prev)
+        };
+        if let Some(h) = prev {
+            let _ = h.join();
         }
-        let taken = st.spare.take();
-        self.cv.notify_all();
         taken
     }
 
     /// Queue a `SIGKILL`ed stub for background `wait4` reaping and drop.
     fn defer_reap(self: &Arc<Self>, stub: Arc<StubProcess>) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.shutdown {
-            drop(st);
-            stub.terminate_and_reap();
-            return;
+        let prev = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.shutdown {
+                drop(st);
+                stub.terminate_and_reap();
+                return;
+            }
+            st.dead.push(stub);
+            let prev = self.ensure_started_locked(&mut st);
+            self.cv.notify_all();
+            prev
+        };
+        if let Some(h) = prev {
+            let _ = h.join();
         }
-        st.dead.push(stub);
-        self.ensure_started_locked(&mut st);
-        self.cv.notify_one();
     }
 
     /// Stop the keeper thread synchronously, killing and reaping any spare and all queued
