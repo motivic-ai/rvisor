@@ -10,6 +10,7 @@ use rvisor_blob::{
 use crate::clock::Clock;
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
 use crate::family::FamilyRegistry;
+use crate::region::SweepGate;
 use crate::registry::{ManifestRegistry, MarkLease};
 use crate::roots::{LiveRootSource, VolumeRootSource};
 
@@ -156,6 +157,7 @@ pub struct GarbageCollector {
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
     families: Option<FamilyArenas>,
+    sweep_gate: Option<Arc<SweepGate>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -164,6 +166,7 @@ impl std::fmt::Debug for GarbageCollector {
         f.debug_struct("GarbageCollector")
             .field("config", &self.config)
             .field("has_family_registry", &self.families.is_some())
+            .field("has_sweep_gate", &self.sweep_gate.is_some())
             .finish()
     }
 }
@@ -186,8 +189,16 @@ impl GarbageCollector {
             live_roots,
             volume_roots,
             families: None,
+            sweep_gate: None,
             clock,
         })
+    }
+
+    /// Attach a [`SweepGate`] so GC sweeps fail closed while a planned region evacuation
+    /// holds a sweep pause.
+    pub fn with_sweep_gate(mut self, gate: Arc<SweepGate>) -> Self {
+        self.sweep_gate = Some(gate);
+        self
     }
 
     /// Attach a [`FamilyRegistry`] so global mark protects every active family's `base_image`,
@@ -317,6 +328,11 @@ impl GarbageCollector {
     /// - younger than `grace_period_g_ms` relative to `mark.mark_start_ms`, or
     /// - concurrently rewritten between `list` and `delete` (`BlobError::VersionMismatch`).
     pub fn sweep(&self, mark: &MarkResult) -> Result<GcReport, RegistryError> {
+        let _sweep_guard = match &self.sweep_gate {
+            Some(gate) => Some(gate.try_enter_sweep()?),
+            None => None,
+        };
+
         if self.config.abort_on_missing_index && !mark.dangling_refs.is_empty() {
             return Err(RegistryError::MarkAborted {
                 dangling_refs: mark.dangling_refs.clone(),
@@ -419,6 +435,11 @@ impl GarbageCollector {
 
     /// Run a complete fail-closed mark-and-sweep cycle.
     pub fn collect(&self) -> Result<GcReport, RegistryError> {
+        if let Some(gate) = &self.sweep_gate
+            && let Some(reason) = gate.pause_reason()
+        {
+            return Err(RegistryError::SweepPaused { reason });
+        }
         let mark = self.mark()?;
         self.sweep(&mark)
     }
