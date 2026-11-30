@@ -159,6 +159,11 @@ where
     {
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
     }
+    if let Some(parent) = args.exit_journal.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
