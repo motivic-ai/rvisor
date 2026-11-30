@@ -331,6 +331,13 @@ pub struct RaftCore {
     /// `(read_ctx, first send time)` for the contexts recent enough to extend the lease.
     read_ctx_sent: VecDeque<(u64, u64)>,
     pending_reads: VecDeque<PendingRead>,
+    /// Raft §3.10 active leadership transfer target (`Some` only while leader and transferring).
+    /// While `Some`, new proposals are rejected and `lease_until_ms()` returns `None`.
+    lead_transferee: Option<NodeId>,
+    /// Set to `true` once this leader emits `TimeoutNow` in `current_term`; cleared only in
+    /// `become_leader()`. Prevents an aborted transfer from re-enabling a term-`T` leader lease
+    /// while a delayed `TimeoutNow` could still trigger a forced term-`T+1` election.
+    lease_revoked_for_term: bool,
 }
 
 impl RaftCore {
@@ -407,6 +414,8 @@ impl RaftCore {
             read_ctx_seq: 0,
             read_ctx_sent: VecDeque::new(),
             pending_reads: VecDeque::new(),
+            lead_transferee: None,
+            lease_revoked_for_term: false,
         };
         core.rebuild_effective_config();
         core.reset_election_deadline(now_ms);
@@ -443,6 +452,18 @@ impl RaftCore {
     #[inline]
     pub fn leader_id(&self) -> Option<NodeId> {
         self.leader_id
+    }
+
+    /// Active leadership-transfer target, if this leader is currently transferring leadership.
+    #[inline]
+    pub fn lead_transferee(&self) -> Option<NodeId> {
+        self.lead_transferee
+    }
+
+    /// Returns `true` while this leader is transferring leadership (proposals paused, lease ended).
+    #[inline]
+    pub fn is_transferring_leadership(&self) -> bool {
+        self.role == Role::Leader && self.lead_transferee.is_some()
     }
 
     #[inline]
@@ -576,6 +597,8 @@ impl RaftCore {
     pub fn lease_until_ms(&self) -> Option<u64> {
         if !self.cfg.lease_reads
             || self.role != Role::Leader
+            || self.lead_transferee.is_some()
+            || self.lease_revoked_for_term
             || !self.cfg.check_quorum
             || self.applied_index < self.leader_noop_index
         {
@@ -637,6 +660,13 @@ impl RaftCore {
                     >= self.cfg.heartbeat_interval_ms
                 {
                     self.send_heartbeats_or_retries(now_ms, effects);
+                    if let Some(target) = self.lead_transferee {
+                        if !self.config.is_voter(target) {
+                            self.lead_transferee = None;
+                        } else {
+                            self.maybe_send_timeout_now(target, effects);
+                        }
+                    }
                     self.last_heartbeat_sent_ms = now_ms;
                 }
             }
@@ -668,6 +698,12 @@ impl RaftCore {
         if self.role != Role::Leader {
             return Err(RaftError::NotLeader {
                 leader_hint: self.leader_id,
+                current_term: self.current_term,
+            });
+        }
+        if self.lead_transferee.is_some() {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.lead_transferee,
                 current_term: self.current_term,
             });
         }
@@ -741,6 +777,12 @@ impl RaftCore {
         if self.role != Role::Leader {
             return Err(RaftError::NotLeader {
                 leader_hint: self.leader_id,
+                current_term: self.current_term,
+            });
+        }
+        if self.lead_transferee.is_some() {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.lead_transferee,
                 current_term: self.current_term,
             });
         }
@@ -987,11 +1029,13 @@ impl RaftCore {
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                force,
             } => self.on_request_vote(
                 term,
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                force,
                 now_ms,
                 effects,
             ),
@@ -1000,6 +1044,7 @@ impl RaftCore {
                 from,
                 vote_granted,
             } => self.on_request_vote_resp(term, from, vote_granted, now_ms, effects),
+            RaftRpc::TimeoutNow { term, from } => self.on_timeout_now(term, from, now_ms, effects),
             RaftRpc::AppendEntries {
                 term,
                 leader_id,
@@ -1064,6 +1109,93 @@ impl RaftCore {
         }
     }
 
+    /// Begin a Raft §3.10 leadership transfer to `target` (or the most caught-up voter when
+    /// `None`). Stops accepting new proposals, ends the local leader lease immediately, catches
+    /// the target up if lagging, and sends `TimeoutNow` once `match_index >= last_log_index()`.
+    pub fn start_transfer_leadership(
+        &mut self,
+        target: Option<NodeId>,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) -> Result<NodeId, RaftError> {
+        if self.role != Role::Leader {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.leader_id,
+                current_term: self.current_term,
+            });
+        }
+        let chosen = match target {
+            Some(id) => {
+                if id == self.cfg.id {
+                    return Err(RaftError::InvalidConfig(
+                        "cannot transfer leadership to self".to_owned(),
+                    ));
+                }
+                if !self.config.is_voter(id) {
+                    return Err(RaftError::InvalidConfig(format!(
+                        "leadership transfer target {id} is not a voter"
+                    )));
+                }
+                id
+            }
+            None => {
+                let mut best: Option<(u64, NodeId)> = None;
+                for &v in &self.config.voters {
+                    if v == self.cfg.id {
+                        continue;
+                    }
+                    let matched = self.peers.get(&v).map_or(0, |p| p.match_index);
+                    match best {
+                        None => best = Some((matched, v)),
+                        Some((best_m, best_id))
+                            if matched > best_m || (matched == best_m && v < best_id) =>
+                        {
+                            best = Some((matched, v));
+                        }
+                        _ => {}
+                    }
+                }
+                best.map(|(_, id)| id).ok_or_else(|| {
+                    RaftError::InvalidConfig("no other voter to transfer leadership to".to_owned())
+                })?
+            }
+        };
+
+        self.lead_transferee = Some(chosen);
+        if !self.maybe_send_timeout_now(chosen, effects) {
+            self.send_to_peer(chosen, false, now_ms, effects);
+        }
+        Ok(chosen)
+    }
+
+    /// Abort an in-flight leadership transfer (e.g. on timeout) so this leader resumes accepting
+    /// proposals if it is still leader. If `TimeoutNow` was already emitted in this term,
+    /// `lease_revoked_for_term` stays `true` so a delayed `TimeoutNow` cannot violate Lease Safety
+    /// (reads fall back to `ReadIndex` for the remainder of the term).
+    pub fn abort_transfer_leadership(&mut self) {
+        self.lead_transferee = None;
+    }
+
+    fn maybe_send_timeout_now(&mut self, target: NodeId, effects: &mut Vec<RaftEffect>) -> bool {
+        if self
+            .peers
+            .get(&target)
+            .is_some_and(|p| p.match_index >= self.last_log_index())
+        {
+            self.lease_revoked_for_term = true;
+            effects.push(RaftEffect::SendRpc {
+                to: target,
+                rpc: RaftRpc::TimeoutNow {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                },
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     // --- Internal RPC handlers ---
 
     fn on_pre_vote(
@@ -1124,19 +1256,23 @@ impl RaftCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_request_vote(
         &mut self,
         term: LeaderTerm,
         candidate_id: NodeId,
         last_log_index: u64,
         last_log_term: LeaderTerm,
+        force: bool,
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
     ) {
         // Raft §4.2.3: when CheckQuorum is enabled, ignore disruptive RequestVotes
         // arriving while we have heard from a valid leader within `election_timeout_min_ms`
         // so removed or reconnecting servers cannot disrupt a healthy cluster.
-        if self.cfg.check_quorum && self.is_leader_lease_active(now_ms) {
+        // Raft §3.10: a forced RequestVote triggered by `TimeoutNow` bypasses this guard
+        // (the old leader ended its lease before sending `TimeoutNow`).
+        if !force && self.cfg.check_quorum && self.is_leader_lease_active(now_ms) {
             let resp = RaftRpc::RequestVoteResp {
                 term: self.current_term,
                 from: self.cfg.id,
@@ -1273,6 +1409,7 @@ impl RaftCore {
             let was_leader = self.role == Role::Leader;
             self.role = Role::Follower;
             self.leader_id = Some(leader_id);
+            self.lead_transferee = None;
             self.votes_granted.clear();
             self.peers.clear();
             if was_leader {
@@ -1557,6 +1694,9 @@ impl RaftCore {
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
+        if success && self.role == Role::Leader && self.lead_transferee == Some(from) {
+            self.maybe_send_timeout_now(from, effects);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1597,6 +1737,7 @@ impl RaftCore {
             let was_leader = self.role == Role::Leader;
             self.role = Role::Follower;
             self.leader_id = Some(leader_id);
+            self.lead_transferee = None;
             self.votes_granted.clear();
             self.peers.clear();
             if was_leader {
@@ -1740,6 +1881,28 @@ impl RaftCore {
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
+        if success && self.role == Role::Leader && self.lead_transferee == Some(from) {
+            self.maybe_send_timeout_now(from, effects);
+        }
+    }
+
+    fn on_timeout_now(
+        &mut self,
+        term: LeaderTerm,
+        _from: NodeId,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) {
+        if term < self.current_term || !self.config.is_voter(self.cfg.id) {
+            return;
+        }
+        if self.role == Role::Leader && term == self.current_term {
+            return;
+        }
+        if term > self.current_term {
+            self.step_down_for_higher_term(term, None, now_ms, effects);
+        }
+        self.start_election_inner(true, now_ms, effects);
     }
 
     // --- Elections & role transitions ---
@@ -1776,10 +1939,15 @@ impl RaftCore {
     }
 
     fn start_election(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
+        self.start_election_inner(false, now_ms, effects);
+    }
+
+    fn start_election_inner(&mut self, force: bool, now_ms: u64, effects: &mut Vec<RaftEffect>) {
         self.current_term = LeaderTerm(self.current_term.0 + 1);
         self.role = Role::Candidate;
         self.voted_for = Some(self.cfg.id);
         self.leader_id = None;
+        self.lead_transferee = None;
         self.votes_granted.clear();
         self.votes_granted.insert(self.cfg.id);
         self.reset_election_deadline(now_ms);
@@ -1790,6 +1958,7 @@ impl RaftCore {
             candidate_id: self.cfg.id,
             last_log_index: self.last_log_index(),
             last_log_term: self.last_log_term(),
+            force,
         };
         let deferred: Vec<(LeaderTerm, NodeId, RaftRpc)> = self
             .config
@@ -1820,6 +1989,8 @@ impl RaftCore {
     fn become_leader(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.id);
+        self.lead_transferee = None;
+        self.lease_revoked_for_term = false;
         self.last_leader_heard_ms = None;
         self.leader_elected_ms = now_ms;
         self.last_heartbeat_sent_ms = now_ms;
@@ -1885,6 +2056,7 @@ impl RaftCore {
         self.voted_for = None;
         self.role = Role::Follower;
         self.leader_id = leader;
+        self.lead_transferee = None;
         self.votes_granted.clear();
         self.peers.clear();
         self.reset_election_deadline(now_ms);
@@ -1925,6 +2097,7 @@ impl RaftCore {
             let was_leader = self.role == Role::Leader;
             self.role = Role::Follower;
             self.leader_id = leader;
+            self.lead_transferee = None;
             self.votes_granted.clear();
             self.peers.clear();
             self.reset_election_deadline(now_ms);

@@ -7,12 +7,16 @@
 //! fixed buffers, `CreateOrOpenObject` payloads are capped at [`MAX_CREATE_PAYLOAD`], and
 //! validated data payloads stream straight through without full-frame buffering.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mio::net::UnixStream;
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_lease::FencingToken;
+
+use super::guardian::{DEFAULT_SAFETY_MARGIN, HeldLeaseRecord, LeaseGuardian, LeaseKind};
 
 /// Fixed `RVDT` v1 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
@@ -21,11 +25,25 @@ const DATA_PROTO_VERSION: u16 = 1;
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum `CreateOrOpenObject` payload buffered for inspection.
 const MAX_CREATE_PAYLOAD: usize = 64 * 1024;
+/// Maximum `LockAcquire` / `LockRelease` / `LockRenew` payload buffered when a guardian is attached.
+const MAX_LOCK_PAYLOAD: usize = 64 * 1024;
 /// Minimum valid `CreateOrOpenObject` prefix (`kind: u8` + `ns_len: u32` + `name_len: u32` + `session_id: u64`).
 const MIN_CREATE_PAYLOAD: usize = 1 + 4 + 4 + 8;
+/// Minimum valid `LockAcquire` payload (`object_id: u64` + `holder_len: u32` + `mode: u8` + `ttl_ms: u64` + `wait_ms: u32`).
+const MIN_LOCK_ACQUIRE_PAYLOAD: usize = 8 + 4 + 1 + 8 + 4;
+/// Minimum valid `LockRelease` payload (`object_id: u64` + `holder_len: u32` + `fencing_token: u64`).
+const MIN_LOCK_RELEASE_PAYLOAD: usize = 8 + 4 + 8;
+/// Minimum valid `LockRenew` payload (`object_id: u64` + `holder_len: u32` + `fencing_token: u64` + `ttl_ms: u64`).
+const MIN_LOCK_RENEW_PAYLOAD: usize = 8 + 4 + 8 + 8;
+/// Fixed `Ok` response payload sizes for lock opcodes.
+const LOCK_ACQUIRE_RESP_LEN: usize = 20;
+const LOCK_RENEW_RESP_LEN: usize = 16;
+const LOCK_RELEASE_RESP_LEN: usize = 4;
+/// Maximum response prefix bytes captured by [`RxTracker`].
+const MAX_CAPTURE_BYTES: usize = LOCK_ACQUIRE_RESP_LEN;
 /// Maximum `object_id`s or `session_id`s tracked per sandbox scope.
 const MAX_TRACKED_IDS: usize = 65_536;
-/// Maximum in-flight `CreateOrOpenObject` or `OpenSession` stream IDs tracked per connection.
+/// Maximum in-flight `CreateOrOpenObject`, `OpenSession`, or tracked lock stream IDs per connection.
 const MAX_PENDING_CAPTURES: usize = 1024;
 /// Maximum queued local error replies per connection before backpressure (`EAGAIN`).
 const MAX_LOCAL_REPLY_BYTES: usize = 64 * 1024;
@@ -48,6 +66,17 @@ const OP_CLOSE_SESSION: u16 = 0x0005;
 const OP_CREATE_OR_OPEN: u16 = 0x0006;
 const OP_CANCEL_STREAM: u16 = 0x0009;
 
+const OP_LOCK_ACQUIRE: u16 = 0x0501;
+const OP_LOCK_RELEASE: u16 = 0x0502;
+const OP_LOCK_RENEW: u16 = 0x0503;
+
+const OBJECT_KIND_LOCK: u8 = 5;
+const OBJECT_KIND_RLOCK: u8 = 6;
+const OBJECT_KIND_RWLOCK: u8 = 7;
+
+const LOCK_MODE_REENTRANT: u8 = 2;
+const LOCK_MODE_SHARED: u8 = 3;
+
 /// Per-sandbox isolation policy for [`crate::DataFile`].
 ///
 /// When configured on a [`crate::DataFile`], only guest-permitted `RVDT` v1 opcodes pass to the
@@ -60,20 +89,28 @@ const OP_CANCEL_STREAM: u16 = 0x0009;
 /// - Admin/replication opcodes (`DeleteObject`, `ListObjects`, `BlobRoots`, `0x07xx` sync) and
 ///   unknown opcodes are rejected locally with `StatusCode::Unauthorized` and never reach the
 ///   upstream server.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DataScope {
     /// Exact namespace this sandbox is pinned to.
     pub namespace: String,
     /// Pre-authorized `object_id`s (e.g., a Function pool queue or handed-off Future).
     pub allowed_objects: Vec<u64>,
+    /// Optional [`LeaseGuardian`] that automatically tracks guest `Lock`/`RLock`/`RWLock`
+    /// leases acquired, renewed, and released through this scoped `/run/rvisor/data` file.
+    pub guardian: Option<Arc<LeaseGuardian>>,
+    /// Safety lead time before each lease's monotonic deadline at which [`LeaseGuardian`]
+    /// triggers the guest expiry stop. Defaults to [`DEFAULT_SAFETY_MARGIN`].
+    pub guardian_safety_margin: Duration,
 }
 
 impl DataScope {
-    /// Create a scope pinned to `namespace` with no pre-authorized objects.
+    /// Create a scope pinned to `namespace` with no pre-authorized objects and no lease guardian.
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
             namespace: namespace.into(),
             allowed_objects: Vec::new(),
+            guardian: None,
+            guardian_safety_margin: DEFAULT_SAFETY_MARGIN,
         }
     }
 
@@ -88,6 +125,23 @@ impl DataScope {
         self.allowed_objects.extend(ids);
         self
     }
+
+    /// Attach a [`LeaseGuardian`] to automatically track guest `Lock`/`RLock`/`RWLock` leases
+    /// over `/run/rvisor/data` and fail closed once [`LeaseGuardian::is_frozen`] trips.
+    pub fn with_guardian(mut self, guardian: Arc<LeaseGuardian>) -> Self {
+        self.guardian = Some(guardian);
+        self
+    }
+
+    /// Configure the safety lead time before server lock TTL expiration used when recording
+    /// guest-acquired leases into the attached [`LeaseGuardian`].
+    ///
+    /// Clamped to at least 1 nanosecond so every tracked lease enforces a strictly-before-expiry
+    /// stop lead time.
+    pub fn with_guardian_safety_margin(mut self, margin: Duration) -> Self {
+        self.guardian_safety_margin = margin.max(Duration::from_nanos(1));
+        self
+    }
 }
 
 /// Sandbox-wide scope state shared across all open descriptions of one [`crate::DataFile`].
@@ -95,6 +149,10 @@ pub(crate) struct ScopeState {
     namespace: String,
     allowed_objects: RwLock<HashSet<u64>>,
     allowed_sessions: RwLock<HashSet<u64>>,
+    /// Lock object kinds (`Lock=5`, `RLock=6`, `RWLock=7`) captured from `CreateOrOpenObject`.
+    lock_kinds: RwLock<HashMap<u64, u8>>,
+    guardian: Option<Arc<LeaseGuardian>>,
+    guardian_safety_margin: Duration,
 }
 
 impl ScopeState {
@@ -104,10 +162,14 @@ impl ScopeState {
             .into_iter()
             .take(MAX_TRACKED_IDS)
             .collect();
+        let guardian_safety_margin = scope.guardian_safety_margin.max(Duration::from_nanos(1));
         Arc::new(Self {
             namespace: scope.namespace,
             allowed_objects: RwLock::new(objects),
             allowed_sessions: RwLock::new(HashSet::new()),
+            lock_kinds: RwLock::new(HashMap::new()),
+            guardian: scope.guardian,
+            guardian_safety_margin,
         })
     }
 
@@ -128,6 +190,42 @@ impl ScopeState {
         }
     }
 
+    fn record_lock_kind(&self, id: u64, kind_raw: u8) {
+        if matches!(
+            kind_raw,
+            OBJECT_KIND_LOCK | OBJECT_KIND_RLOCK | OBJECT_KIND_RWLOCK
+        ) {
+            let mut map = self.lock_kinds.write().unwrap_or_else(|e| e.into_inner());
+            if map.len() < MAX_TRACKED_IDS || map.contains_key(&id) {
+                map.insert(id, kind_raw);
+            }
+        }
+    }
+
+    fn lock_kind(&self, id: u64) -> Option<u8> {
+        self.lock_kinds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+    }
+
+    pub(crate) fn guardian(&self) -> Option<&Arc<LeaseGuardian>> {
+        self.guardian.as_ref()
+    }
+
+    fn has_guardian(&self) -> bool {
+        self.guardian.is_some()
+    }
+
+    fn guardian_safety_margin(&self) -> Duration {
+        self.guardian_safety_margin
+    }
+
+    fn is_guardian_frozen(&self) -> bool {
+        self.guardian.as_ref().is_some_and(|g| g.is_frozen())
+    }
+
     fn is_session_allowed(&self, id: u64) -> bool {
         self.allowed_sessions
             .read()
@@ -143,6 +241,42 @@ impl ScopeState {
         if set.len() < MAX_TRACKED_IDS {
             set.insert(id);
         }
+    }
+
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Clear all granted object and session IDs (used on snapshot/clone so a clone cannot
+    /// inherit parent `object_id` or `session_id` access).
+    pub(crate) fn clear_grants(&self) {
+        self.allowed_objects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.allowed_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.lock_kinds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Current `(allowed_objects, allowed_sessions)` counts.
+    pub(crate) fn grant_counts(&self) -> (usize, usize) {
+        let objs = self
+            .allowed_objects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let sess = self
+            .allowed_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        (objs, sess)
     }
 }
 
@@ -204,6 +338,13 @@ enum TxState {
         buf: Vec<u8>,
         target: usize,
     },
+    BufferLock {
+        hdr: [u8; FRAME_HEADER_LEN],
+        opcode: u16,
+        stream_id: u64,
+        buf: Vec<u8>,
+        target: usize,
+    },
     StreamBody {
         remaining: usize,
     },
@@ -214,10 +355,42 @@ enum TxState {
     Poisoned,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+/// In-flight guest lock RPC awaiting its upstream `RVDT` reply on the same `(stream_id, opcode)`.
+#[derive(Clone, Debug)]
+struct PendingLockOp {
+    opcode: u16,
+    object_id: u64,
+    holder_id: String,
+    /// Wire `LockMode` byte (`1 = Exclusive`, `2 = Reentrant`, `3 = Shared`) for `LockAcquire`.
+    mode: u8,
+    /// Requested TTL in ms (`0` = server object default) for `LockAcquire` / `LockRenew`.
+    ttl_ms: u64,
+    /// Request fencing token for `LockRelease` / `LockRenew`.
+    fencing_token: u64,
+    /// Monotonic timestamp captured strictly BEFORE forwarding the request to the host socket.
+    send_instant: Instant,
+    /// Wall-clock Unix ms captured BEFORE forwarding (fallback only when `ttl_ms == 0`).
+    send_wall_ms: u64,
+}
+
+#[derive(Clone, Debug)]
 enum CaptureKind {
-    Object,
+    Object { kind_raw: u8 },
     Session,
+    LockAcquire(PendingLockOp),
+    LockRenew(PendingLockOp),
+    LockRelease(PendingLockOp),
+}
+
+impl CaptureKind {
+    const fn target_len(&self) -> usize {
+        match self {
+            Self::Object { .. } | Self::Session => 8,
+            Self::LockAcquire(_) => LOCK_ACQUIRE_RESP_LEN,
+            Self::LockRenew(_) => LOCK_RENEW_RESP_LEN,
+            Self::LockRelease(_) => LOCK_RELEASE_RESP_LEN,
+        }
+    }
 }
 
 struct RxTracker {
@@ -225,7 +398,7 @@ struct RxTracker {
     hdr_len: usize,
     body_rem: usize,
     capture: Option<CaptureKind>,
-    cap_buf: [u8; 8],
+    cap_buf: [u8; MAX_CAPTURE_BYTES],
     cap_len: usize,
     desynced: bool,
 }
@@ -237,7 +410,7 @@ impl RxTracker {
             hdr_len: 0,
             body_rem: 0,
             capture: None,
-            cap_buf: [0u8; 8],
+            cap_buf: [0u8; MAX_CAPTURE_BYTES],
             cap_len: 0,
             desynced: false,
         }
@@ -248,13 +421,15 @@ impl RxTracker {
     }
 
     /// Observe bytes read from the upstream server, capturing `object_id` / `session_id`
-    /// from `Ok` replies to tracked `CreateOrOpenObject` / `OpenSession` streams.
+    /// from `Ok` replies to tracked `CreateOrOpenObject` / `OpenSession` streams, and
+    /// updating the attached [`LeaseGuardian`] on `Ok` replies to tracked lock RPCs.
     fn observe(
         &mut self,
         mut bytes: &[u8],
         scope: &ScopeState,
-        pending_creates: &mut HashSet<u64>,
+        pending_creates: &mut HashMap<u64, u8>,
         pending_sessions: &mut HashSet<u64>,
+        pending_locks: &mut HashMap<u64, PendingLockOp>,
     ) {
         if self.desynced {
             return;
@@ -262,18 +437,15 @@ impl RxTracker {
         while !bytes.is_empty() {
             if self.body_rem > 0 {
                 let take = bytes.len().min(self.body_rem);
-                if let Some(kind) = self.capture {
-                    let need = 8 - self.cap_len;
+                if let Some(target_len) = self.capture.as_ref().map(CaptureKind::target_len) {
+                    let need = target_len - self.cap_len;
                     let copy = take.min(need);
                     self.cap_buf[self.cap_len..self.cap_len + copy].copy_from_slice(&bytes[..copy]);
                     self.cap_len += copy;
-                    if self.cap_len == 8 {
-                        let id = u64::from_le_bytes(self.cap_buf);
-                        match kind {
-                            CaptureKind::Object => scope.allow_object(id),
-                            CaptureKind::Session => scope.allow_session(id),
-                        }
-                        self.capture = None;
+                    if self.cap_len == target_len
+                        && let Some(kind) = self.capture.take()
+                    {
+                        apply_capture(kind, &self.cap_buf[..target_len], scope);
                     }
                 }
                 self.body_rem -= take;
@@ -304,16 +476,139 @@ impl RxTracker {
                 let payload_len = payload_len as usize;
                 self.body_rem = payload_len;
                 self.cap_len = 0;
-                // Match BOTH opcode and stream_id so a pipelined Ping (or OpenSession vs
-                // CreateOrOpenObject) reusing the same stream_id can never forge an allowed ID.
-                self.capture = if opcode == OP_CREATE_OR_OPEN && pending_creates.remove(&stream_id)
+                // Match BOTH opcode and stream_id so a pipelined Ping (or mismatched opcode)
+                // reusing the same stream_id can never forge an allowed ID or corrupt
+                // LeaseGuardian.
+                self.capture = if opcode == OP_CREATE_OR_OPEN
+                    && let Some(kind_raw) = pending_creates.remove(&stream_id)
                 {
-                    (status == STATUS_OK && payload_len >= 8).then_some(CaptureKind::Object)
+                    (status == STATUS_OK && payload_len >= 8)
+                        .then_some(CaptureKind::Object { kind_raw })
                 } else if opcode == OP_OPEN_SESSION && pending_sessions.remove(&stream_id) {
                     (status == STATUS_OK && payload_len >= 8).then_some(CaptureKind::Session)
+                } else if matches!(opcode, OP_LOCK_ACQUIRE | OP_LOCK_RELEASE | OP_LOCK_RENEW)
+                    && pending_locks
+                        .get(&stream_id)
+                        .is_some_and(|op| op.opcode == opcode)
+                {
+                    let op = pending_locks.remove(&stream_id).expect("checked");
+                    if status == STATUS_OK {
+                        match opcode {
+                            OP_LOCK_ACQUIRE if payload_len >= LOCK_ACQUIRE_RESP_LEN => {
+                                Some(CaptureKind::LockAcquire(op))
+                            }
+                            OP_LOCK_RENEW if payload_len >= LOCK_RENEW_RESP_LEN => {
+                                Some(CaptureKind::LockRenew(op))
+                            }
+                            OP_LOCK_RELEASE if payload_len >= LOCK_RELEASE_RESP_LEN => {
+                                Some(CaptureKind::LockRelease(op))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
+            }
+        }
+    }
+}
+
+fn apply_capture(kind: CaptureKind, buf: &[u8], scope: &ScopeState) {
+    match kind {
+        CaptureKind::Object { kind_raw } => {
+            let id = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            scope.allow_object(id);
+            scope.record_lock_kind(id, kind_raw);
+        }
+        CaptureKind::Session => {
+            let id = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            scope.allow_session(id);
+        }
+        CaptureKind::LockAcquire(op) => {
+            let Some(guardian) = scope.guardian() else {
+                return;
+            };
+            let fencing_token = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let expires_at_ms = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let reentrant_depth = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+            let effective_ttl_ms = if op.ttl_ms > 0 {
+                op.ttl_ms
+            } else {
+                expires_at_ms.saturating_sub(op.send_wall_ms)
+            };
+            let monotonic_deadline = op
+                .send_instant
+                .checked_add(Duration::from_millis(effective_ttl_ms))
+                .unwrap_or(op.send_instant);
+            let lease_kind =
+                resolve_lease_kind(scope.lock_kind(op.object_id), op.mode, reentrant_depth);
+            let record = HeldLeaseRecord::new(
+                op.object_id,
+                op.holder_id,
+                lease_kind,
+                FencingToken(fencing_token),
+                monotonic_deadline,
+                expires_at_ms,
+                scope.guardian_safety_margin(),
+            )
+            .with_reentrant_depth(reentrant_depth);
+            let _ = guardian.apply_server_acquire(record);
+        }
+        CaptureKind::LockRenew(op) => {
+            let Some(guardian) = scope.guardian() else {
+                return;
+            };
+            let fencing_token = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let expires_at_ms = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let effective_ttl_ms = if op.ttl_ms > 0 {
+                op.ttl_ms
+            } else {
+                expires_at_ms.saturating_sub(op.send_wall_ms)
+            };
+            let new_monotonic_deadline = op
+                .send_instant
+                .checked_add(Duration::from_millis(effective_ttl_ms))
+                .unwrap_or(op.send_instant);
+            let _ = guardian.apply_server_renew(
+                op.object_id,
+                &op.holder_id,
+                FencingToken(fencing_token),
+                new_monotonic_deadline,
+                expires_at_ms,
+            );
+        }
+        CaptureKind::LockRelease(op) => {
+            let Some(guardian) = scope.guardian() else {
+                return;
+            };
+            let remaining_depth = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let tok = FencingToken(op.fencing_token);
+            let _ =
+                guardian.apply_server_release(op.object_id, &op.holder_id, tok, remaining_depth);
+        }
+    }
+}
+
+const fn resolve_lease_kind(object_kind: Option<u8>, mode: u8, reentrant_depth: u32) -> LeaseKind {
+    match object_kind {
+        Some(OBJECT_KIND_RLOCK) => LeaseKind::RLock,
+        Some(OBJECT_KIND_RWLOCK) => {
+            if mode == LOCK_MODE_SHARED {
+                LeaseKind::RWLockRead
+            } else {
+                LeaseKind::RWLockWrite
+            }
+        }
+        _ => {
+            if mode == LOCK_MODE_REENTRANT || reentrant_depth > 1 {
+                LeaseKind::RLock
+            } else if mode == LOCK_MODE_SHARED {
+                LeaseKind::RWLockRead
+            } else {
+                LeaseKind::Lock
             }
         }
     }
@@ -325,10 +620,13 @@ pub(crate) struct ConnFilter {
     tx: TxState,
     /// Validated header/prefix/create bytes waiting to flush to the upstream socket.
     tx_out: VecDeque<u8>,
-    /// Stream IDs of forwarded `CreateOrOpenObject` requests awaiting a reply.
-    pending_creates: HashSet<u64>,
+    /// Stream IDs of forwarded `CreateOrOpenObject` requests awaiting a reply, mapped to `kind`.
+    pending_creates: HashMap<u64, u8>,
     /// Stream IDs of forwarded `OpenSession` requests awaiting a reply.
     pending_sessions: HashSet<u64>,
+    /// Stream IDs of forwarded `LockAcquire` / `LockRenew` / `LockRelease` requests awaiting a
+    /// reply (populated only when `scope.guardian` is `Some`).
+    pending_locks: HashMap<u64, PendingLockOp>,
     /// Locally-synthesized error frames waiting for an upstream response frame boundary.
     local_replies: VecDeque<u8>,
     /// True when `write()` paused solely due to `local_replies` backpressure (not upstream socket
@@ -346,8 +644,9 @@ impl ConnFilter {
                 len: 0,
             },
             tx_out: VecDeque::new(),
-            pending_creates: HashSet::new(),
+            pending_creates: HashMap::new(),
             pending_sessions: HashSet::new(),
+            pending_locks: HashMap::new(),
             local_replies: VecDeque::new(),
             local_backpressure: false,
             rx_tracker: RxTracker::new(),
@@ -383,6 +682,12 @@ impl ConnFilter {
     /// Flush queued validated bytes to `stream`. Returns `Ok(true)` if `tx_out` is now empty,
     /// `Ok(false)` on `WouldBlock`, or `Err` on a socket error.
     pub(crate) fn flush_tx(&mut self, stream: &mut UnixStream) -> io::Result<bool> {
+        if self.scope.is_guardian_frozen() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "lease guardian frozen",
+            ));
+        }
         while !self.tx_out.is_empty() {
             let (front, _) = self.tx_out.as_slices();
             match stream.write(front) {
@@ -410,6 +715,7 @@ impl ConnFilter {
             &self.scope,
             &mut self.pending_creates,
             &mut self.pending_sessions,
+            &mut self.pending_locks,
         );
     }
 
@@ -437,6 +743,9 @@ impl ConnFilter {
         stream: &mut UnixStream,
         data: &[u8],
     ) -> Result<(usize, bool), Errno> {
+        if self.scope.is_guardian_frozen() {
+            return Err(Errno::EPIPE);
+        }
         if data.is_empty() {
             return Ok((0, false));
         }
@@ -571,7 +880,34 @@ impl ConnFilter {
                         }
                     }
                 }
+                TxState::BufferLock {
+                    hdr,
+                    opcode,
+                    stream_id,
+                    buf,
+                    target,
+                } => {
+                    let take = slice.len().min(*target - buf.len());
+                    buf.extend_from_slice(&slice[..take]);
+                    consumed += take;
+                    if buf.len() == *target {
+                        let hdr = *hdr;
+                        let opcode = *opcode;
+                        let stream_id = *stream_id;
+                        let payload = std::mem::take(buf);
+                        if self.handle_lock_request(hdr, opcode, stream_id, payload) {
+                            produced_reply = true;
+                        }
+                    }
+                }
                 TxState::StreamBody { remaining } => {
+                    if self.scope.is_guardian_frozen() {
+                        return if consumed > 0 {
+                            Ok((consumed, produced_reply))
+                        } else {
+                            Err(Errno::EPIPE)
+                        };
+                    }
                     let to_send = slice.len().min(*remaining);
                     match stream.write(&slice[..to_send]) {
                         Ok(0) => {
@@ -759,6 +1095,42 @@ impl ConnFilter {
                 false
             }
             OpcodeClass::ObjectIdPrefix => {
+                if self.scope.has_guardian()
+                    && matches!(opcode, OP_LOCK_ACQUIRE | OP_LOCK_RELEASE | OP_LOCK_RENEW)
+                {
+                    let min_len = match opcode {
+                        OP_LOCK_ACQUIRE => MIN_LOCK_ACQUIRE_PAYLOAD,
+                        OP_LOCK_RELEASE => MIN_LOCK_RELEASE_PAYLOAD,
+                        OP_LOCK_RENEW => MIN_LOCK_RENEW_PAYLOAD,
+                        _ => unreachable!(),
+                    };
+                    if payload_len < min_len {
+                        return self.reject_frame(
+                            opcode,
+                            stream_id,
+                            payload_len,
+                            STATUS_INVALID_FRAME,
+                            "truncated lock request payload",
+                        );
+                    }
+                    if payload_len > MAX_LOCK_PAYLOAD {
+                        return self.reject_frame(
+                            opcode,
+                            stream_id,
+                            payload_len,
+                            STATUS_INVALID_ARGUMENT,
+                            "lock request payload exceeds sandbox limit",
+                        );
+                    }
+                    self.tx = TxState::BufferLock {
+                        hdr,
+                        opcode,
+                        stream_id,
+                        buf: Vec::with_capacity(payload_len),
+                        target: payload_len,
+                    };
+                    return false;
+                }
                 if payload_len < 8 {
                     return self.reject_frame(
                         opcode,
@@ -820,7 +1192,8 @@ impl ConnFilter {
             buf: [0u8; FRAME_HEADER_LEN],
             len: 0,
         };
-        let Some((namespace, session_id)) = parse_create_or_open_scope_fields(&payload) else {
+        let Some((kind_raw, namespace, session_id)) = parse_create_or_open_scope_fields(&payload)
+        else {
             self.local_replies.extend(make_error_frame(
                 OP_CREATE_OR_OPEN,
                 stream_id,
@@ -847,7 +1220,7 @@ impl ConnFilter {
             ));
             return true;
         }
-        if self.pending_creates.contains(&stream_id)
+        if self.pending_creates.contains_key(&stream_id)
             || self.pending_creates.len() >= MAX_PENDING_CAPTURES
         {
             self.local_replies.extend(make_error_frame(
@@ -858,7 +1231,84 @@ impl ConnFilter {
             ));
             return true;
         }
-        self.pending_creates.insert(stream_id);
+        self.pending_creates.insert(stream_id, kind_raw);
+        self.tx_out.extend(hdr);
+        self.tx_out.extend(payload);
+        false
+    }
+
+    fn handle_lock_request(
+        &mut self,
+        hdr: [u8; FRAME_HEADER_LEN],
+        opcode: u16,
+        stream_id: u64,
+        payload: Vec<u8>,
+    ) -> bool {
+        self.tx = TxState::Header {
+            buf: [0u8; FRAME_HEADER_LEN],
+            len: 0,
+        };
+        if payload.len() < 8 {
+            self.local_replies.extend(make_error_frame(
+                opcode,
+                stream_id,
+                STATUS_INVALID_FRAME,
+                "truncated lock request payload",
+            ));
+            return true;
+        }
+        let object_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        if !self.scope.is_object_allowed(object_id) {
+            self.local_replies.extend(make_error_frame(
+                opcode,
+                stream_id,
+                STATUS_UNAUTHORIZED,
+                "object not permitted in sandbox scope",
+            ));
+            return true;
+        }
+        let Some(parsed) = parse_lock_request_fields(opcode, &payload) else {
+            self.local_replies.extend(make_error_frame(
+                opcode,
+                stream_id,
+                STATUS_INVALID_FRAME,
+                "malformed lock request payload",
+            ));
+            return true;
+        };
+        if self.pending_locks.contains_key(&stream_id)
+            || self.pending_locks.len() >= MAX_PENDING_CAPTURES
+        {
+            self.local_replies.extend(make_error_frame(
+                opcode,
+                stream_id,
+                STATUS_INVALID_FRAME,
+                "duplicate or too many in-flight lock stream ids",
+            ));
+            return true;
+        }
+        // CRITICAL SOUNDNESS INVARIANT: capture `send_instant` strictly BEFORE forwarding the
+        // request to the host socket so local lease deadlines are anchored conservatively at
+        // request-send time, never after an arbitrary network or scheduling delay.
+        let send_instant = Instant::now();
+        let send_wall_ms = if parsed.ttl_ms == 0 && opcode != OP_LOCK_RELEASE {
+            unix_now_ms()
+        } else {
+            0
+        };
+        self.pending_locks.insert(
+            stream_id,
+            PendingLockOp {
+                opcode,
+                object_id,
+                holder_id: parsed.holder_id.to_owned(),
+                mode: parsed.mode,
+                ttl_ms: parsed.ttl_ms,
+                fencing_token: parsed.fencing_token,
+                send_instant,
+                send_wall_ms,
+            },
+        );
         self.tx_out.extend(hdr);
         self.tx_out.extend(payload);
         false
@@ -890,14 +1340,15 @@ impl ConnFilter {
     }
 }
 
-/// Extract `(namespace, session_id)` from a `CreateOrOpenObject` (`0x0006`) payload:
+/// Extract `(kind, namespace, session_id)` from a `CreateOrOpenObject` (`0x0006`) payload:
 /// `kind: u8, namespace: str, name: str, session_id: u64, ...`
-fn parse_create_or_open_scope_fields(payload: &[u8]) -> Option<(&str, u64)> {
+fn parse_create_or_open_scope_fields(payload: &[u8]) -> Option<(u8, &str, u64)> {
     let mut off = 0usize;
     // kind: u8
     if payload.is_empty() {
         return None;
     }
+    let kind_raw = payload[0];
     off += 1;
     // namespace: str (u32 len + utf8)
     let ns_len = read_u32(payload, &mut off)? as usize;
@@ -909,12 +1360,81 @@ fn parse_create_or_open_scope_fields(payload: &[u8]) -> Option<(&str, u64)> {
     // session_id: u64
     let sid_bytes = read_slice(payload, &mut off, 8)?;
     let session_id = u64::from_le_bytes(sid_bytes.try_into().ok()?);
-    Some((namespace, session_id))
+    Some((kind_raw, namespace, session_id))
+}
+
+struct ParsedLockRequest<'a> {
+    holder_id: &'a str,
+    mode: u8,
+    ttl_ms: u64,
+    fencing_token: u64,
+}
+
+/// Strictly parse `LockAcquire` (`0x0501`), `LockRelease` (`0x0502`), or `LockRenew` (`0x0503`)
+/// request payloads, rejecting truncated or trailing bytes.
+fn parse_lock_request_fields(opcode: u16, payload: &[u8]) -> Option<ParsedLockRequest<'_>> {
+    let mut off = 8usize; // object_id already validated
+    let holder_len = read_u32(payload, &mut off)? as usize;
+    let holder_bytes = read_slice(payload, &mut off, holder_len)?;
+    let holder_id = std::str::from_utf8(holder_bytes).ok()?;
+    match opcode {
+        OP_LOCK_ACQUIRE => {
+            let mode = read_slice(payload, &mut off, 1)?[0];
+            let ttl_ms = read_u64(payload, &mut off)?;
+            let _wait_ms = read_u32(payload, &mut off)?;
+            if off != payload.len() {
+                return None;
+            }
+            Some(ParsedLockRequest {
+                holder_id,
+                mode,
+                ttl_ms,
+                fencing_token: 0,
+            })
+        }
+        OP_LOCK_RELEASE => {
+            let fencing_token = read_u64(payload, &mut off)?;
+            if off != payload.len() {
+                return None;
+            }
+            Some(ParsedLockRequest {
+                holder_id,
+                mode: 0,
+                ttl_ms: 0,
+                fencing_token,
+            })
+        }
+        OP_LOCK_RENEW => {
+            let fencing_token = read_u64(payload, &mut off)?;
+            let ttl_ms = read_u64(payload, &mut off)?;
+            if off != payload.len() {
+                return None;
+            }
+            Some(ParsedLockRequest {
+                holder_id,
+                mode: 0,
+                ttl_ms,
+                fencing_token,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
     let s = read_slice(buf, off, 4)?;
     Some(u32::from_le_bytes(s.try_into().ok()?))
+}
+
+fn read_u64(buf: &[u8], off: &mut usize) -> Option<u64> {
+    let s = read_slice(buf, off, 8)?;
+    Some(u64::from_le_bytes(s.try_into().ok()?))
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn read_slice<'a>(buf: &'a [u8], off: &mut usize, len: usize) -> Option<&'a [u8]> {

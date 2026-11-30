@@ -55,8 +55,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 
@@ -71,6 +71,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
+use super::guardian::LeaseGuardian;
 use super::scope::{ConnFilter, DataScope, ScopeState, read_and_observe};
 
 /// Default guest directory of the data file.
@@ -88,14 +89,24 @@ pub const RX_BUF: usize = 64 << 10;
 pub const DATA_FILE_NAME: &[u8] = b"data";
 /// Device number of the data file character node (major 240: Linux local/experimental char).
 pub const DATA_FILE_RDEV: u64 = makedev(240, 0);
+/// Linux `ECONNRESET` (104), returned on the first `read` after clone detachment.
+const ECONNRESET: Errno = Errno(104);
 /// Never a connection id: ids start at 1, and `O_PATH` descriptions carry 0.
 const STOP: Token = Token(0);
 const INTEREST: Interest = Interest::READABLE.add(Interest::WRITABLE);
 const FAILED: PollEvents =
     PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
+const DETACHED: PollEvents = PollEvents(
+    PollEvents::IN.0
+        | PollEvents::OUT.0
+        | PollEvents::ERR.0
+        | PollEvents::HUP.0
+        | PollEvents::RDHUP.0,
+);
 
 struct State {
-    stream: UnixStream,
+    /// Host Unix-socket connection; `None` once detached for snapshot/clone.
+    stream: Option<UnixStream>,
     /// `OUT`, `RDHUP`, `HUP`, `ERR` as last reported; `IN` only once the file has failed.
     ready: PollEvents,
     rx: Box<[u8]>,
@@ -130,6 +141,9 @@ impl State {
     /// Move what the socket holds (and any frame-boundary-aligned local error replies) into
     /// the receive buffer, until it would block or the buffer is full.
     fn fill(&mut self) {
+        if self.stream.is_none() {
+            return;
+        }
         if self.start == self.end {
             (self.start, self.end) = (0, 0);
         } else if self.end == self.rx.len() {
@@ -152,11 +166,10 @@ impl State {
         }
 
         while self.end < self.rx.len() && !self.eof && self.rx_err.is_none() {
-            match read_and_observe(
-                &mut self.stream,
-                &mut self.rx[self.end..],
-                self.filter.as_mut(),
-            ) {
+            let Some(stream) = self.stream.as_mut() else {
+                break;
+            };
+            match read_and_observe(stream, &mut self.rx[self.end..], self.filter.as_mut()) {
                 Ok(0) => self.eof = true,
                 Ok(n) => {
                     self.end += n;
@@ -264,6 +277,9 @@ impl Conn {
         let mut notify_in = false;
         let res = {
             let mut st = self.state();
+            if st.stream.is_none() {
+                return Err(Errno::EPIPE);
+            }
             if st.filter.is_some() {
                 let State {
                     stream,
@@ -271,6 +287,7 @@ impl Conn {
                     filter,
                     ..
                 } = &mut *st;
+                let stream = stream.as_mut().expect("checked");
                 let f = filter.as_mut().expect("checked");
                 match f.write(stream, data) {
                     Ok((n, produced_reply)) => {
@@ -291,7 +308,8 @@ impl Conn {
                     }
                 }
             } else {
-                match st.stream.write(data) {
+                let stream = st.stream.as_mut().expect("checked");
+                match stream.write(data) {
                     Ok(n) => {
                         if n < data.len() {
                             st.ready.0 &= !PollEvents::OUT.0;
@@ -330,6 +348,8 @@ struct Shared {
     tasks: Arc<TaskTables>,
     epoll: Arc<EpollRegistry>,
     conns: RwLock<HashMap<u64, Arc<Conn>>>,
+    /// Number of entries in `conns` currently holding a live host `UnixStream`.
+    active_conns: AtomicUsize,
     next_id: AtomicU64,
     stop: AtomicBool,
     failed: AtomicBool,
@@ -351,6 +371,13 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         if let Some(conn) = conn {
+            let had_stream = {
+                let mut st = conn.state();
+                st.stream.take().is_some()
+            };
+            if had_stream {
+                self.active_conns.fetch_sub(1, Ordering::AcqRel);
+            }
             self.tasks.wait_table().destroy_queue(conn.queue, thread);
         }
     }
@@ -421,33 +448,38 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
                 continue;
             };
             let mut ev = guest_events(event);
-            {
+            let detached = {
                 let mut st = conn.state();
-                if ev.contains(PollEvents::OUT) && st.filter.is_some() {
-                    let State { stream, filter, .. } = &mut *st;
-                    if let Some(f) = filter.as_mut()
-                        && matches!(f.flush_tx(stream), Ok(false))
-                    {
-                        ev.0 &= !PollEvents::OUT.0;
+                if st.stream.is_none() {
+                    true
+                } else {
+                    if ev.contains(PollEvents::OUT) && st.filter.is_some() {
+                        let State { stream, filter, .. } = &mut *st;
+                        if let (Some(stream), Some(f)) = (stream.as_mut(), filter.as_mut())
+                            && matches!(f.flush_tx(stream), Ok(false))
+                        {
+                            ev.0 &= !PollEvents::OUT.0;
+                        }
                     }
+                    st.ready |= ev;
+                    if event.is_readable() || event.is_read_closed() || event.is_error() {
+                        st.fill();
+                        if st.readable() {
+                            ev |= PollEvents::IN;
+                        }
+                        if st
+                            .filter
+                            .as_mut()
+                            .is_some_and(ConnFilter::take_cleared_local_backpressure)
+                        {
+                            st.ready |= PollEvents::OUT;
+                            ev |= PollEvents::OUT;
+                        }
+                    }
+                    false
                 }
-                st.ready |= ev;
-                if event.is_readable() || event.is_read_closed() || event.is_error() {
-                    st.fill();
-                    if st.readable() {
-                        ev |= PollEvents::IN;
-                    }
-                    if st
-                        .filter
-                        .as_mut()
-                        .is_some_and(ConnFilter::take_cleared_local_backpressure)
-                    {
-                        st.ready |= PollEvents::OUT;
-                        ev |= PollEvents::OUT;
-                    }
-                }
-            }
-            if ev != PollEvents::EMPTY {
+            };
+            if !detached && ev != PollEvents::EMPTY {
                 shared.notify(&conn, ev, &thread);
             }
         }
@@ -458,6 +490,7 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
 pub struct DataFile {
     socket: PathBuf,
     scope: Option<Arc<ScopeState>>,
+    domain: Arc<QuiescenceDomain>,
     shared: Arc<Shared>,
     registry: Registry,
     waker: Waker,
@@ -548,18 +581,21 @@ impl DataFile {
             tasks: Arc::clone(vfs.tasks()),
             epoll: Arc::clone(vfs.epoll_registry()),
             conns: RwLock::new(HashMap::new()),
+            active_conns: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
         let bg = Arc::clone(&shared);
         let domain = Arc::clone(vfs.quiescence());
+        let bg_domain = Arc::clone(&domain);
         let wake_thread = thread::Builder::new()
             .name("data-file-wake".into())
-            .spawn(move || wake_loop(poll, &bg, &domain))?;
+            .spawn(move || wake_loop(poll, &bg, &bg_domain))?;
         Ok(Arc::new(Self {
             socket,
             scope,
+            domain,
             shared,
             registry,
             waker,
@@ -567,13 +603,127 @@ impl DataFile {
         }))
     }
 
-    /// Number of open file descriptions holding a host connection.
+    /// Number of open file descriptions currently holding a live host connection.
     pub fn open_count(&self) -> usize {
+        self.shared.active_conns.load(Ordering::Acquire)
+    }
+
+    /// Number of open file description entries tracked in the connection table (including
+    /// detached descriptions not yet closed by the guest). Drops to `0` once all fds close.
+    pub fn tracked_fd_count(&self) -> usize {
         self.shared
             .conns
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Upstream host Unix socket path backing this data file.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Current `(allowed_objects, allowed_sessions)` grant counts when scoped, or `(0, 0)` when
+    /// unscoped.
+    pub fn scope_grant_counts(&self) -> (usize, usize) {
+        self.scope.as_ref().map_or((0, 0), |s| s.grant_counts())
+    }
+
+    /// Attached [`LeaseGuardian`] when scoped with a guardian, or `None` otherwise.
+    pub fn guardian(&self) -> Option<&Arc<LeaseGuardian>> {
+        self.scope.as_ref().and_then(|s| s.guardian())
+    }
+
+    /// Detach every open `/run/rvisor/data` host connection and wipe all scoped object/session
+    /// grants and per-connection buffers for snapshot/clone hygiene.
+    ///
+    /// - Immediately deregisters and closes every live host Unix-socket connection so a cloned
+    ///   sandbox can never inherit or reuse its parent's host connection or `session_id`.
+    /// - Clears buffered RX/TX frames, pending capture state, and scoped `allowed_objects` /
+    ///   `allowed_sessions` grants (preserving namespace pinning).
+    /// - Marks each pre-clone open description as detached (`POLLHUP | POLLERR | POLLIN | POLLOUT
+    ///   | POLLRDHUP`), returning `EPIPE` on `write` and `ECONNRESET` then EOF (`0`) on `read`,
+    ///   and wakes any blocked readers/writers/pollers immediately.
+    /// - Subsequent `open("/run/rvisor/data")` calls establish brand-new host connections cleanly.
+    ///
+    /// Returns the number of live host connections detached.
+    pub fn detach_for_clone(&self) -> usize {
+        let thread = self.domain.register();
+        self.detach_for_clone_with_thread(&thread)
+    }
+
+    /// Same as [`Self::detach_for_clone`], reusing the caller's [`RegisteredThread`].
+    pub fn detach_for_clone_with_thread(&self, thread: &RegisteredThread) -> usize {
+        let mut detached = 0usize;
+        let to_notify: Vec<Arc<Conn>> = {
+            // Hold the `conns` write lock across the per-connection detach loop and
+            // `scope.clear_grants()` so no concurrent `on_open()` can insert a fresh host
+            // connection mid-detach and the wake thread cannot observe a late parent reply and
+            // re-grant an object_id or session_id before grants are cleared.
+            // Preserves the `conns` -> `conn.state` -> `scope` lock order; wait-queue
+            // notifications run after dropping `conns`.
+            let conns_guard = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
+            let conns: Vec<Arc<Conn>> = conns_guard.values().cloned().collect();
+
+            for conn in &conns {
+                let mut st = conn.state();
+                let had = if let Some(mut stream) = st.stream.take() {
+                    let _ = self.registry.deregister(&mut stream);
+                    drop(stream);
+                    self.shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    detached += 1;
+                    true
+                } else {
+                    false
+                };
+                // Wipe all buffered bytes and per-connection filter state (`tx_out`,
+                // `local_replies`, `pending_creates`, `pending_sessions`, parser state).
+                st.rx = Box::new([]);
+                st.start = 0;
+                st.end = 0;
+                st.drained = true;
+                st.eof = true;
+                if had {
+                    st.rx_err = Some(ECONNRESET);
+                }
+                st.filter = None;
+                st.ready |= DETACHED;
+            }
+
+            if let Some(ref scope) = self.scope {
+                scope.clear_grants();
+            }
+
+            conns
+        };
+
+        for conn in to_notify {
+            self.shared.notify(&conn, DETACHED, thread);
+        }
+
+        detached
+    }
+
+    /// Create a fresh [`DataFile`] for a cloned sandbox backed by the same upstream socket path,
+    /// with zero inherited host connections, buffers, session/object grants, or [`LeaseGuardian`].
+    ///
+    /// If `new_scope` is `Some(scope)`, installs that fresh [`DataScope`]; if `None` and `self`
+    /// was scoped, preserves only the pinned `namespace` with empty `allowed_objects`, empty
+    /// `allowed_sessions`, and `guardian: None` so a clone never drops namespace pinning, inherits
+    /// parent grants, or aliases the parent's [`LeaseGuardian`].
+    pub fn clone_for_new_sandbox(
+        &self,
+        vfs: &Vfs,
+        new_scope: Option<DataScope>,
+    ) -> io::Result<Arc<Self>> {
+        let scope = match new_scope {
+            Some(s) => Some(ScopeState::new(s)),
+            None => self
+                .scope
+                .as_ref()
+                .map(|existing| ScopeState::new(DataScope::new(existing.namespace()))),
+        };
+        Self::build(vfs, self.socket.clone(), scope)
     }
 
     fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<Conn>, Errno> {
@@ -639,7 +789,7 @@ impl FileOps for DataFile {
         // Held across the connect so the cap cannot be overshot, and so the wake thread, which
         // looks a token up under the read lock, cannot drop the first event of a new connection.
         let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
-        if conns.len() >= MAX_CONNS {
+        if self.shared.active_conns.load(Ordering::Acquire) >= MAX_CONNS {
             return Err(Errno::ENFILE);
         }
         let mut stream = UnixStream::connect(&self.socket).map_err(|e| errno(&e))?;
@@ -657,7 +807,7 @@ impl FileOps for DataFile {
         let conn = Conn {
             queue,
             state: Mutex::new(State {
-                stream,
+                stream: Some(stream),
                 ready: PollEvents::OUT,
                 rx: vec![0u8; RX_BUF].into_boxed_slice(),
                 start: 0,
@@ -669,6 +819,7 @@ impl FileOps for DataFile {
             }),
         };
         conns.insert(id, Arc::new(conn));
+        self.shared.active_conns.fetch_add(1, Ordering::AcqRel);
         Ok((inode_backend_id, id))
     }
 

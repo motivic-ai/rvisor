@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_guest::{
     CpuMax, ForkRequest, GuestError, GuestInterface, HoldRequest, Limit, MaintenanceEvent,
-    MaintenanceKind, SnapshotRequest,
+    MaintenanceKind, SignalEvent, SnapshotRequest,
 };
 use rvisor_protocol::{JobId, JobTier};
 
@@ -48,6 +48,7 @@ impl FakeSandbox {
     fn populate_defaults(&self) {
         self.write_guest("events", "cloned 0\nresumed 0\nmaintenance 0\n");
         self.write_guest("maintenance", "");
+        self.write_guest("signal", "");
         self.write_guest("hold", "");
         self.write_guest("lifetime", "3600\n");
         self.write_guest("snapshot", "");
@@ -93,7 +94,7 @@ impl Drop for FakeSandbox {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for name in ["hold", "lifetime", "snapshot", "fork", "events"] {
+            for name in ["hold", "lifetime", "snapshot", "fork", "events", "signal"] {
                 let path = self.guest_dir.join(name);
                 if path.exists() {
                     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
@@ -410,6 +411,76 @@ fn lifetime_read_and_truncating_write() {
 }
 
 #[test]
+fn signal_read_write_batch_clear_and_validation() {
+    let sb = FakeSandbox::new("signal");
+    sb.populate_defaults();
+    let guest = sb.guest_interface();
+
+    // Empty initial table
+    let empty = guest.read_signals().expect("read empty signal table");
+    assert!(empty.is_empty());
+
+    // Single signal registration writes `<event> <signal>\n`
+    guest
+        .set_signal(SignalEvent::Maintenance, "SIGUSR1")
+        .expect("set maintenance SIGUSR1");
+    assert_eq!(
+        fs::read_to_string(sb.guest_path("signal")).unwrap(),
+        "maintenance SIGUSR1\n"
+    );
+
+    // Multi-line atomic batch overwrites cleanly in one write
+    guest
+        .set_signals(&[
+            (SignalEvent::Cloned, "10"),
+            (SignalEvent::Resumed, "RTMIN+2"),
+            (SignalEvent::Maintenance, "SIGUSR2"),
+        ])
+        .expect("set batch signals");
+    assert_eq!(
+        fs::read_to_string(sb.guest_path("signal")).unwrap(),
+        "cloned 10\nresumed RTMIN+2\nmaintenance SIGUSR2\n"
+    );
+
+    // Clear writes `<event> clear\n` and truncates prior content
+    guest
+        .clear_signal(SignalEvent::Maintenance)
+        .expect("clear maintenance");
+    assert_eq!(
+        fs::read_to_string(sb.guest_path("signal")).unwrap(),
+        "maintenance clear\n"
+    );
+
+    // Simulate kernel `SignalAttr::show` read output and parse back
+    sb.write_guest("signal", "cloned 10\nresumed 34\nmaintenance 12\n");
+    let table = guest.read_signals().expect("parse signal table");
+    assert_eq!(table.len(), 3);
+    assert_eq!(table.get(SignalEvent::Cloned), Some(10));
+    assert_eq!(table.get(SignalEvent::Resumed), Some(34));
+    assert_eq!(table.get(SignalEvent::Maintenance), Some(12));
+
+    // Invalid / uncatchable signals fail client-side before touching the file
+    for bad in ["SIGKILL", "9", "SIGSTOP", "19", "65", "-1", "bad\nline", ""] {
+        assert!(
+            matches!(
+                guest.set_signal(SignalEvent::Cloned, bad).unwrap_err(),
+                GuestError::InvalidInput { .. }
+            ),
+            "expected InvalidInput for `{bad:?}`"
+        );
+    }
+    assert!(matches!(
+        guest.set_signals(&[]).unwrap_err(),
+        GuestError::InvalidInput { .. }
+    ));
+    // File content unchanged after rejected writes
+    assert_eq!(
+        fs::read_to_string(sb.guest_path("signal")).unwrap(),
+        "cloned 10\nresumed 34\nmaintenance 12\n"
+    );
+}
+
+#[test]
 fn cgroup_limits_reads_full_and_partial_hierarchies() {
     let sb = FakeSandbox::new("cgroup");
     sb.populate_defaults();
@@ -498,6 +569,19 @@ fn missing_sandbox_dir_vs_missing_files_and_malformed_inputs() {
             .unwrap_err()
             .is_not_inside_sandbox()
     );
+    assert!(outside.read_signals().unwrap_err().is_not_inside_sandbox());
+    assert!(
+        outside
+            .set_signal(SignalEvent::Maintenance, "SIGUSR1")
+            .unwrap_err()
+            .is_not_inside_sandbox()
+    );
+    assert!(
+        outside
+            .clear_signal(SignalEvent::Maintenance)
+            .unwrap_err()
+            .is_not_inside_sandbox()
+    );
     assert!(outside.read_cgroup_limits().unwrap_err().is_not_found());
 
     // A regular file at guest_dir also counts as NotInsideSandbox.
@@ -515,6 +599,13 @@ fn missing_sandbox_dir_vs_missing_files_and_malformed_inputs() {
     assert!(inside.read_maintenance().unwrap_err().is_not_found());
     assert!(inside.read_meta("missing").unwrap_err().is_not_found());
     assert!(inside.read_lifetime().unwrap_err().is_not_found());
+    assert!(inside.read_signals().unwrap_err().is_not_found());
+    assert!(
+        inside
+            .set_signal(SignalEvent::Cloned, "SIGUSR1")
+            .unwrap_err()
+            .is_not_found()
+    );
     assert!(
         inside
             .acquire_hold(HoldRequest::new("migrate", 1000))
