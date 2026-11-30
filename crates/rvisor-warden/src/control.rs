@@ -564,6 +564,10 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
+        ControlCommand::ConsoleResize { rows, cols } => {
+            // Forward to `RunningSandbox::resize_tty` once kernel #422 lands (#391).
+            let _ = (rows, cols);
+        }
         _ => {}
     }
 }

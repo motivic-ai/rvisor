@@ -2263,7 +2263,8 @@ fn admit_fresh_item(
         shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
     };
     let now = Instant::now();
-    // v3 changed no warden message, and a fresh warden has agreed to nothing yet.
+    // Start fresh wardens at DEFAULT_FRAME_VERSION (v2) before Hello negotiation;
+    // the supervisor upgrades rvisor wardens up to negotiated_protocol_version post-Ready.
     let warden_protocol_version = shared
         .negotiated_protocol_version
         .min(DEFAULT_FRAME_VERSION);
@@ -2281,6 +2282,9 @@ fn admit_fresh_item(
         },
         JobRuntime::Bare => None,
     };
+    if !bare && let Some(ref console) = console {
+        console.attach_control(&control);
+    }
 
     let record = ActiveSandboxRecord {
         job_id: item.job_id,
@@ -2333,6 +2337,7 @@ fn admit_fresh_item(
         item,
         worker_id: state.worker_id,
         warden_protocol_version,
+        max_warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
         warden_bin: bare_bin.unwrap_or_else(|| shared.warden_bin.clone()),

@@ -9,15 +9,15 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, SpawnSource,
-    WorkerId, WorkerMessage, is_supported_version,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem,
+    SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage, is_supported_version,
 };
 use rvisor_warden_control::{
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
@@ -36,6 +36,7 @@ const WARDEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WARDEN_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const FENCE_NOTIFY_WRITE_TIMEOUT: Duration = Duration::from_millis(25);
 const RENEW_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const RESIZE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const REATTACH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXITED_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
@@ -102,6 +103,10 @@ pub struct SandboxControl {
     force_fence_killed: AtomicBool,
     ready: AtomicBool,
     next_corr_id: AtomicU64,
+    /// Latest pending non-zero `(rows, cols)` console resize packed as `(rows << 16) | cols`,
+    /// or `0` when none is pending. Written lock-free from the console thread and flushed
+    /// on the sandbox's own supervisor thread once the warden session negotiates >= v3.
+    pending_resize: AtomicU32,
 }
 
 impl Default for SandboxControl {
@@ -125,6 +130,7 @@ impl SandboxControl {
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
+            pending_resize: AtomicU32::new(0),
         }
     }
 
@@ -145,6 +151,7 @@ impl SandboxControl {
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
+            pending_resize: AtomicU32::new(0),
         }
     }
 
@@ -338,7 +345,45 @@ impl SandboxControl {
         }
     }
 
+    /// Record the latest non-zero console window size for delivery to the warden on
+    /// its supervisor thread. Lock-free and non-blocking so the console event loop
+    /// never stalls on a busy or closed warden control socket.
+    pub fn notify_console_resize(&self, rows: u16, cols: u16) {
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let packed = (u32::from(rows) << 16) | u32::from(cols);
+        self.pending_resize.store(packed, Ordering::Release);
+    }
+
+    /// Deliver any pending console resize to the warden once the control session
+    /// has negotiated wire protocol >= [`CONSOLE_PROTOCOL_VERSION`].
+    pub fn flush_pending_resize(&self) -> bool {
+        let ver = self.protocol_version();
+        if ver < CONSOLE_PROTOCOL_VERSION {
+            return false;
+        }
+        let packed = self.pending_resize.swap(0, Ordering::AcqRel);
+        if packed == 0 {
+            return false;
+        }
+        let rows = (packed >> 16) as u16;
+        let cols = (packed & 0xffff) as u16;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.terminated {
+            return false;
+        }
+        let Some(ref mut stream) = guard.write_stream else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(RESIZE_WRITE_TIMEOUT));
+        let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let msg = WardenControlMessage::ConsoleResize { rows, cols };
+        write_warden_frame_with_version(stream, ver, &msg, corr).is_ok()
+    }
+
     pub fn mark_closed(&self) {
+        self.pending_resize.store(0, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         guard.write_stream = None;
@@ -687,6 +732,8 @@ pub struct FreshLaunchSpec {
     pub item: SpawnItem,
     pub worker_id: WorkerId,
     pub warden_protocol_version: u16,
+    /// Upper bound for optional post-`Ready` `Hello` negotiation with the warden.
+    pub max_warden_protocol_version: u16,
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub warden_bin: PathBuf,
@@ -1160,6 +1207,15 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         },
     };
 
+    // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
+    // ConsoleResize) via v1-framed Hello; older wardens ignore it or reply with their max.
+    if active_rec.runtime == JobRuntime::Rvisor
+        && spec.max_warden_protocol_version > spec.warden_protocol_version
+    {
+        spec.control
+            .send_hello_negotiate(spec.max_warden_protocol_version);
+    }
+
     monitor_warden_until_exit(
         shared,
         active_rec,
@@ -1273,6 +1329,7 @@ fn monitor_warden_until_exit(
             child_status = kill_supervised(&control, active.runtime, child.take());
             break;
         }
+        control.flush_pending_resize();
         let poll = if control.terminate_deadline().is_some() {
             MONITOR_TERMINATING_POLL
         } else {
@@ -1303,6 +1360,7 @@ fn monitor_warden_until_exit(
                 },
             )) => {
                 control.apply_negotiated_version(negotiated_protocol_version);
+                control.flush_pending_resize();
                 continue;
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
