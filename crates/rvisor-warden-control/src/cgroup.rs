@@ -187,12 +187,12 @@ impl NestedJobCgroupLayout {
     /// Discover the nested layout when the warden is running inside
     /// `.../<job_dir>/warden`, resolving the sibling `.../<job_dir>/guest` path.
     ///
-    /// Returns `None` if `cgroup_mount` contains `..`, if `self_rel_path` contains
+    /// Returns `None` if `cgroup_mount` is empty or contains `..`, if `self_rel_path` contains
     /// path traversal (`..`), `.` or empty segments, NUL/backslash characters,
     /// has fewer than two path segments (no parent `<job_dir>`), or does not end
     /// with the `warden` leaf directory name.
     pub fn discover_from_warden_cgroup(cgroup_mount: &Path, self_rel_path: &str) -> Option<Self> {
-        if has_parent_dir_component(cgroup_mount) {
+        if cgroup_mount.as_os_str().is_empty() || has_parent_dir_component(cgroup_mount) {
             return None;
         }
         let rel = self_rel_path.strip_prefix('/')?;
@@ -786,10 +786,15 @@ pub fn attach_pid_to_guest_cgroup(guest_dir: &Path, pid: u32) -> Result<(), Cgro
             }
         })?;
 
-    writeln!(file, "{pid}").map_err(|source| CgroupError::Io {
-        path: procs_path,
-        source,
-    })
+    // Linux cgroupfs (`kernfs`) parses each `write(2)` independently; emitting
+    // `{pid}\n` in a single `write_all` avoids a trailing `"\n"` write failing
+    // with `EINVAL`.
+    let payload = format!("{pid}\n");
+    file.write_all(payload.as_bytes())
+        .map_err(|source| CgroupError::Io {
+            path: procs_path,
+            source,
+        })
 }
 
 /// Read and parse newline-delimited PIDs from `dir/cgroup.procs`.

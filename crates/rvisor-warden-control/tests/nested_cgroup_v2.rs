@@ -190,6 +190,10 @@ fn discover_rejects_traversal_and_non_nested_paths() {
         )
         .is_none()
     );
+    assert!(
+        NestedJobCgroupLayout::discover_from_warden_cgroup(Path::new(""), "/rvisor/job-1/warden")
+            .is_none()
+    );
 
     // Flat non-nested job cgroup or wrong leaf name.
     assert!(
