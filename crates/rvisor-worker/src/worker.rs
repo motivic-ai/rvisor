@@ -640,7 +640,7 @@ impl WorkerShared {
         }
     }
 
-    fn console_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
+    fn inbound_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
         stream
             .peer_addr()
             .is_ok_and(|peer| peer_authorized(self.peer_key.as_ref(), peer.ip(), msg))
@@ -1293,7 +1293,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let bound_addr = listener.local_addr()?;
     if peer_key.is_none() && !bound_addr.ip().is_loopback() {
         eprintln!(
-            "rvisor-worker: no --peer-key-file: console requests on --listen {bound_addr} are served to loopback peers only"
+            "rvisor-worker: no --peer-key-file: requests on --listen {bound_addr} are served to loopback peers only"
         );
     }
     if let Some(ref addr_file) = config.addr_file {
@@ -1859,15 +1859,17 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
-        // An inbound `--listen` peer may deliver only what the API sends there: a direct
-        // `TerminateRequest` or `SnapshotRequest` (fenced by terms, not authenticated: issue #419)
-        // and the console requests (authenticated by `peer_auth`). Everything else arrives on the
-        // outbound control-plane session the worker opened itself.
+        // An inbound `--listen` peer may deliver only what the API sends there: direct
+        // terminate, snapshot, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
+        // `--peer-key-file` is set, loopback-only otherwise; issue #419). Everything else arrives
+        // on the outbound control-plane session the worker opened itself.
         if is_inbound_peer
             && !matches!(
                 msg,
                 WorkerMessage::TerminateRequest(_)
+                    | WorkerMessage::AuthenticatedTerminateRequest(_)
                     | WorkerMessage::SnapshotRequest(_)
+                    | WorkerMessage::AuthenticatedSnapshotRequest(_)
                     | WorkerMessage::ConsoleAttachRequest(_)
                     | WorkerMessage::ConsoleReadRequest(_)
             )
@@ -1890,6 +1892,17 @@ fn run_connection_loop(
                 }
             }
             WorkerMessage::TerminateRequest(req) => {
+                if is_inbound_peer
+                    && !shared
+                        .inbound_peer_authorized(&stream, &WorkerMessage::TerminateRequest(req))
+                {
+                    let resp = WorkerMessage::TerminateResponse(TerminateResponse {
+                        job_id: req.job_id,
+                        status: TerminateStatus::NotFound,
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
                 if let Err(err) = handle_terminate_request(
                     &shared,
                     &writer,
@@ -1899,6 +1912,33 @@ fn run_connection_loop(
                 ) {
                     eprintln!(
                         "rvisor-worker: journal persistence error during TerminateRequest: {err}"
+                    );
+                    return Err(err);
+                }
+            }
+            WorkerMessage::AuthenticatedTerminateRequest(auth_req) => {
+                if is_inbound_peer
+                    && !shared.inbound_peer_authorized(
+                        &stream,
+                        &WorkerMessage::AuthenticatedTerminateRequest(auth_req),
+                    )
+                {
+                    let resp = WorkerMessage::TerminateResponse(TerminateResponse {
+                        job_id: auth_req.req.job_id,
+                        status: TerminateStatus::NotFound,
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                if let Err(err) = handle_terminate_request(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    auth_req.req,
+                    is_inbound_peer,
+                ) {
+                    eprintln!(
+                        "rvisor-worker: journal persistence error during AuthenticatedTerminateRequest: {err}"
                     );
                     return Err(err);
                 }
@@ -1927,22 +1967,71 @@ fn run_connection_loop(
             }
             WorkerMessage::ConsoleAttachRequest(req) => {
                 let authorized = shared
-                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
+                    .inbound_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
                 handle_console_attach(&shared, hdr.correlation_id, req, authorized, stream);
                 return Ok(());
             }
             WorkerMessage::ConsoleReadRequest(req) => {
                 let authorized = shared
-                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
+                    .inbound_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
                 handle_console_read(&shared, hdr.correlation_id, req, authorized, &stream);
             }
-            WorkerMessage::SnapshotRequest(req) => {
-                if writer.protocol_version() >= 2
-                    && let Err(err) =
-                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req, peer)
+            WorkerMessage::SnapshotRequest(req) if writer.protocol_version() >= 2 => {
+                if is_inbound_peer
+                    && !shared
+                        .inbound_peer_authorized(&stream, &WorkerMessage::SnapshotRequest(req))
+                {
+                    let resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+                        job_id: req.job_id,
+                        epoch: req.epoch,
+                        status: SnapshotStatus::NotFound,
+                        captured_parts: SnapshotParts::NONE,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: String::new(),
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                if let Err(err) =
+                    handle_snapshot_request(&shared, &writer, hdr.correlation_id, req, peer)
                 {
                     eprintln!(
                         "rvisor-worker: journal persistence error during SnapshotRequest: {err}"
+                    );
+                    return Err(err);
+                }
+            }
+            WorkerMessage::AuthenticatedSnapshotRequest(auth_req)
+                if writer.protocol_version() >= 2 =>
+            {
+                if is_inbound_peer
+                    && !shared.inbound_peer_authorized(
+                        &stream,
+                        &WorkerMessage::AuthenticatedSnapshotRequest(auth_req),
+                    )
+                {
+                    let resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+                        job_id: auth_req.req.job_id,
+                        epoch: auth_req.req.epoch,
+                        status: SnapshotStatus::NotFound,
+                        captured_parts: SnapshotParts::NONE,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: String::new(),
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                if let Err(err) = handle_snapshot_request(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    auth_req.req,
+                    peer,
+                ) {
+                    eprintln!(
+                        "rvisor-worker: journal persistence error during AuthenticatedSnapshotRequest: {err}"
                     );
                     return Err(err);
                 }
@@ -2954,8 +3043,8 @@ fn try_acquire_snapshot_slot_below(
     None
 }
 
-/// A snapshot from an inbound peer is taken only when the peer is on this host (issue 419:
-/// the `--listen` port is not authenticated); any other peer is answered like an unknown job.
+/// A snapshot from an inbound peer is authorized by `inbound_peer_authorized` before dispatch
+/// (HMAC-SHA256 when `--peer-key-file` is set, loopback-only otherwise; issue #419).
 /// An inbound peer never raises the leader term, and a wrong lease term reads as an unknown job.
 fn handle_snapshot_request(
     shared: &Arc<WorkerShared>,
@@ -2974,12 +3063,12 @@ fn handle_snapshot_request(
     }
 
     let not_found = || Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into());
-    let lookup = if peer == Peer::Remote {
+    let lookup = if peer == Peer::Remote && shared.peer_key.is_none() {
         not_found()
     } else {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if peer == Peer::Loopback && req.lease_term != state.lease_term {
+        if peer != Peer::ControlPlane && req.lease_term != state.lease_term {
             not_found()
         } else if state.shutdown
             || state.self_fenced

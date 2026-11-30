@@ -1058,6 +1058,7 @@ dependencies = [
 name = "rvisor-infra-ami"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "sha2 0.11.2",
 ]
 
@@ -1069,6 +1070,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-membership",
+ "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-rpc",
  "socket2",
@@ -1165,9 +1167,12 @@ dependencies = [
 name = "rvisor-infra-registry"
 version = "0.1.0"
 dependencies = [
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-infra-data",
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-infra-volume",
  "rvisor-protocol",
 ]
@@ -1376,6 +1381,7 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-data",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
@@ -1390,6 +1396,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
+ "rvisor-warden-data",
  "rvisor-warden-gpu",
  "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
@@ -1508,9 +1515,11 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-ami",
  "rvisor-infra-api",
  "rvisor-infra-log",
  "rvisor-infra-registry",
+ "rvisor-infra-svid",
  "rvisor-kernel-arch",
  "rvisor-kernel-platform",
  "rvisor-protocol",

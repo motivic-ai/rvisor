@@ -36,6 +36,7 @@ rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
 rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
 rvisor-warden-control = { path = "crates/rvisor-warden-control" }
 rvisor-warden-gpuio = { path = "crates/rvisor-warden-gpuio" }
+rvisor-warden-data = { path = "crates/rvisor-warden-data" }
 
 # Worker tier
 rvisor-worker = { path = "crates/rvisor-worker" }
@@ -86,8 +87,10 @@ tappers = "0.4"
 # safe MSG_DONTWAIT recv and SO_REUSEPORT socket creation for the edge tunnel reactors, its `net`
 # module. Control swath: safe kill(2) and PR_SET_PDEATHSIG for the worker's bare runtime, its
 # `process` module. Devex swath: safe termios for `rvisor shell` raw mode and window size, its
-# `termios` module, and pseudo-terminals for the CLI's pty tests, its `pty` module.)
-rustix = { version = "1.1", default-features = false, features = ["std", "net", "process", "termios", "pty", "event"] }
+# `termios` module, and pseudo-terminals for the CLI's pty tests, its `pty` module. Kernel swath:
+# the same two for `rvisor-warden --tty` and its test, and `event` (poll) for its stdin and
+# stdout when they are inherited `O_NONBLOCK`.)
+rustix = { version = "1.1", default-features = false, features = ["std", "event", "net", "process", "termios", "pty"] }
 # External dependencies (network swath: safe UDP_SEGMENT / UDP_GRO socket options and their control
 # messages for the RVTN tunnel sockets, which rustix and socket2 do not expose; pulls in libc,
 # bitflags, cfg-if, memoffset and the cfg_aliases build script, 0 proc-macros)

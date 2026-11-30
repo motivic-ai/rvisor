@@ -9864,6 +9864,92 @@ Part 1 (spin_ns=50us, p50 us):
   whole life cycle:  A 674.6 / 558.1 / 533.2 | B 492.4 / 535.8 / 506.2 | C 598.2 / 528.1 / 565.2
 Part 2 (0/0 wall us/fork):
   0/0 wall:          A 861.8 / 776.9 / 717.0 | B 703.9 / 708.4 / 724.1 | C 899.7 / 730.6 / 734.8
+
+# x86-64 `SeccompTrapPlatform`: Pipelined Slot-0 vCPU Spawn (`fork_cost`)
+
+Eliminates both slot-0 MM RPCs (`CMD_MPROTECT` and `CMD_CLONE_VCPU`) and the synchronous `STATE_STUB_READY` wait from `StubProcess::spawn` (`af6ac169`, compared against `origin/main` `89a8f3f5`):
+
+1. **Child bootstrap guard page (step 8b):** protects slot 0's guard page (`stub_base + ALTSTACK_OFFSET`, `ALTSTACK_GUARD`, `PROT_NONE`) right after mapping the altstack array, before Thread 0 enters `__rvisor_stub_entry`.
+2. **Bootstrap slot-0 `clone` in `__rvisor_stub_mm_start`:** right after the MM seccomp filter is active, Thread 0 clones slot 0 directly, stores `slot0_tid` in `proc_shm.mm_ret`, and replies `0` on `STUB_REPLY_FD`; slot 0 sets up its own `sigaltstack` and waits in `rt_sigsuspend` for `BOOT_SIG`.
+3. **Non-blocking slot-0 adoption + `ensure_slot0_ready`:** `StubProcess::spawn` initializes slot 0's `VcpuShm` before spawning, writes `vcpu_bpf_*` / `ut_shm_base`, sends `BOOT_SIG`, and returns without waiting for `STATE_STUB_READY`. Slot 0 finishes installing its vCPU seccomp filter in parallel with initial `map` RPCs; `ensure_slot0_ready` (lock-free once ready) completes the wait before slot 0's first `run` or before `create_thread` spawns slot 1+.
+
+- **Command:** Built release `rvisor-warden` (`cargo build --release -p rvisor-warden --bin rvisor-warden`) and `fork_cost` (`cargo bench --no-run -p rvisor-kernel-platform --bench fork_cost`) at `89a8f3f5` (`base`) and `af6ac169` (`branch`), then ran 3 strictly interleaved pairs (`base`, `branch` × 3):
+  `FORK_COST_ROUNDS=3 RVISOR_WARDEN=<base|branch>/rvisor-warden <base|branch>/fork_cost --bench`
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile); `runsc version release-20261123.2` (`--rootless --network=none --platform=systrap do`).
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T, 78 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`), shared busy host (1-min load average `8.81–15.70` across the 3 interleaved pairs).
+- **Not measured here:** bare-metal Linux, idle host (shared machine), arm64 (cross-compiled with clippy only), shell subshell row (`FORK_COST_SHELL` unset).
+
+## Part 1: Interleaved Address-Space Life Cycle (`89a8f3f5` vs `af6ac169`, 3 pairs, `n = 200`, p50 µs)
+
+| Backend / Phase | Pair 1 (`base → branch`) | Pair 2 (`base → branch`) | Pair 3 (`base → branch`) | 3-pair range (`base` vs `branch`) |
+|---|---:|---:|---:|---:|
+| `SeccompTrap (50 us)` `new_address_space` | `418.3 → 386.5` (`-7.6%`) | `691.5 → 545.5` (`-21.1%`) | `418.1 → 404.5` (`-3.3%`) | `418.1–691.5` vs `386.5–545.5` |
+| `SeccompTrap (50 us)` `first run (to trap)` | `41.3 → 39.2` (`-5.1%`) | `60.2 → 50.9` (`-15.4%`) | `43.1 → 37.8` (`-12.3%`) | `41.3–60.2` vs `37.8–50.9` |
+| `SeccompTrap (50 us)` **whole life cycle** | **`769.2 → 701.3`** (`-8.8%`) | **`1,271.5 → 1,007.5`** (`-20.8%`) | **`776.1 → 728.7`** (`-6.1%`) | `769.2–1,271.5` vs `701.3–1,007.5` |
+| `SeccompTrap (spin=0)` `new_address_space` | `709.0 → 418.0` (`-41.0%`) | `701.0 → 494.7` (`-29.4%`) | `634.8 → 423.4` (`-33.3%`) | **`634.8–709.0` vs `418.0–494.7`** |
+| `SeccompTrap (spin=0)` `first run (to trap)` | `133.1 → 123.7` (`-7.1%`) | `130.8 → 131.7` (`+0.7%`) | `126.4 → 124.4` (`-1.6%`) | `126.4–133.1` vs `123.7–131.7` |
+| `SeccompTrap (spin=0)` **whole life cycle** | **`5,677.9 → 4,983.8`** (`-12.2%`) | **`5,471.7 → 5,361.4`** (`-2.0%`) | **`5,274.0 → 4,974.5`** (`-5.7%`) | `5,274.0–5,677.9` vs `4,974.5–5,361.4` |
+
+## Part 2: Interleaved End-to-End 300-Fork Loop (`rvisor-warden systrap`, `FORK_COST_ROUNDS=3`, µs/fork)
+
+| Workload | Metric | Pair 1 (`base → branch`) | Pair 2 (`base → branch`) | Pair 3 (`base → branch`) |
+|---|---|---:|---:|---:|
+| 0 dirty / 0 writes | wall µs/fork | `1,150.7 → 1,085.1` (`-5.7%`) | `1,120.1 → 1,059.0` (`-5.5%`) | `1,110.6 → 1,763.4` *(spike: native `123.4 → 182.6`)* |
+| 0 dirty / 0 writes | cpu µs/fork | `2,066.7 → 1,933.3` (`-6.5%`) | `2,100.0 → 1,866.7` (`-11.1%`) | `2,033.3 → 2,733.3` *(spike)* |
+| 64 dirty / 4 writes | wall µs/fork | `1,189.7 → 1,095.0` (`-8.0%`) | `1,276.6 → 1,824.8` *(spike: native `146.7 → 167.3`)* | `1,139.6 → 1,369.9` *(spike: native `137.8 → 156.6`)* |
+| 64 dirty / 4 writes | cpu µs/fork | `2,300.0 → 2,033.3` (`-11.6%`) | `2,500.0 → 3,066.7` *(spike)* | `2,200.0 → 2,600.0` *(spike)* |
+| 1024 dirty / 16 writes | wall µs/fork | `1,360.8 → 2,887.5` *(spike: runsc max `3,481.6`)* | `1,649.2 → 1,380.7` *(base spike: native `407.6 → 259.7`)* | `1,276.2 → 1,307.0` (`+2.4%`) |
+| 1024 dirty / 16 writes | cpu µs/fork | `2,600.0 → 4,000.0` *(spike)* | `3,066.7 → 2,533.3` *(base spike)* | `2,400.0 → 2,433.3` (`+1.4%`) |
+
+## Decision
+
+1. **Keep.** Part 1 improved in **all 3 of 3 interleaved pairs** on both `SeccompTrapPlatform` configs: `spin_ns = 0` `new_address_space` dropped `-29.4%` to `-41.0%` (`634.8–709.0 µs → 418.0–494.7 µs`, completely non-overlapping), and `spin_ns = 50 us` `whole life cycle` dropped `-6.1%` to `-20.8%` (`-47.4` to `-264.0 µs`), with zero `first run` regression (slot 0 completes its vCPU filter setup in parallel with `map x32`).
+2. **Part 2 caveat:** on the unspiked 0-dirty pairs (Pairs 1–2), `rvisor-warden systrap` dropped `-5.5%` to `-5.7%` wall (`1,120–1,151 → 1,059–1,085 µs/fork`) and `-6.5%` to `-11.1%` CPU (`2,067–2,100 → 1,867–1,933 µs/fork`), and on the unspiked 64-dirty pair (Pair 1) `-8.0%` wall / `-11.6%` CPU. Shared-host load spikes (`loadavg 8.81–15.70`) widened the Part 2 spreads on the other sub-runs (visible in `native Linux` and `runsc` as well), so Part 1 carries the decisive signal.
+
+<details><summary>Raw output (3 interleaved A/B pairs: 89a8f3f5 vs af6ac169)</summary>
+
+```text
+=== ROUND 1 base (89a8f3f5, load 11.26 -> 8.81) ===
+Part1 SeccompTrap (50us): new_space=418.3 map32=124.3 first_run=41.3 second_run=2.2 unmap32=91.4 destroy_space=70.5 whole=769.2
+Part1 SeccompTrap (0):    new_space=709.0 map32=2338.2 first_run=133.1 second_run=63.0 unmap32=2245.3 destroy_space=155.5 whole=5677.9
+Part2 (0/0):    native=129.7 (127.5-137.4) runsc=600.8 (578.1-651.5) systrap_wall=1150.7 (1120.1-1238.0) systrap_cpu=2066.7 (2000.0-2233.3)
+Part2 (64/4):   native=151.3 (150.9-179.9) runsc=786.2 (751.8-805.4) systrap_wall=1189.7 (1178.2-1206.7) systrap_cpu=2300.0 (2266.7-2300.0)
+Part2 (1024/16):native=255.4 (244.9-260.8) runsc=2178.3 (2143.9-2190.9) systrap_wall=1360.8 (1321.3-1393.4) systrap_cpu=2600.0 (2466.7-2666.7)
+
+=== ROUND 1 branch (af6ac169, load 8.81 -> 9.66) ===
+Part1 SeccompTrap (50us): new_space=386.5 map32=120.7 first_run=39.2 second_run=2.2 unmap32=85.2 destroy_space=68.5 whole=701.3
+Part1 SeccompTrap (0):    new_space=418.0 map32=2151.8 first_run=123.7 second_run=59.7 unmap32=2077.0 destroy_space=139.8 whole=4983.8
+Part2 (0/0):    native=125.5 (118.6-127.0) runsc=611.9 (604.4-623.0) systrap_wall=1085.1 (1022.3-1103.4) systrap_cpu=1933.3 (1800.0-1966.7)
+Part2 (64/4):   native=137.2 (133.9-151.1) runsc=750.1 (727.9-756.1) systrap_wall=1095.0 (1089.0-1110.1) systrap_cpu=2033.3 (2033.3-2133.3)
+Part2 (1024/16):native=256.8 (245.5-344.5) runsc=2164.3 (2125.7-3481.6) systrap_wall=2887.5 (1358.8-3385.0) systrap_cpu=4000.0 (2566.7-4733.3)
+
+=== ROUND 2 base (89a8f3f5, load 9.66 -> 15.70) ===
+Part1 SeccompTrap (50us): new_space=691.5 map32=233.1 first_run=60.2 second_run=3.1 unmap32=172.2 destroy_space=106.8 whole=1271.5
+Part1 SeccompTrap (0):    new_space=701.0 map32=2254.7 first_run=130.8 second_run=61.0 unmap32=2172.7 destroy_space=159.4 whole=5471.7
+Part2 (0/0):    native=125.1 (120.0-126.4) runsc=603.3 (581.6-632.6) systrap_wall=1120.1 (1087.4-1146.2) systrap_cpu=2100.0 (2000.0-2133.3)
+Part2 (64/4):   native=146.7 (139.0-147.2) runsc=815.1 (773.1-1172.9) systrap_wall=1276.6 (1269.7-4764.5) systrap_cpu=2500.0 (2400.0-4800.0)
+Part2 (1024/16):native=407.6 (404.1-534.3) runsc=3243.0 (2820.2-3854.1) systrap_wall=1649.2 (1511.2-1655.9) systrap_cpu=3066.7 (2800.0-3133.3)
+
+=== ROUND 2 branch (af6ac169, load 15.70 -> 14.46) ===
+Part1 SeccompTrap (50us): new_space=545.5 map32=170.2 first_run=50.9 second_run=2.8 unmap32=134.7 destroy_space=89.0 whole=1007.5
+Part1 SeccompTrap (0):    new_space=494.7 map32=2298.9 first_run=131.7 second_run=62.5 unmap32=2206.8 destroy_space=155.7 whole=5361.4
+Part2 (0/0):    native=124.4 (123.7-131.8) runsc=616.2 (613.3-618.9) systrap_wall=1059.0 (1043.5-1069.3) systrap_cpu=1866.7 (1833.3-1966.7)
+Part2 (64/4):   native=167.3 (145.7-202.9) runsc=893.0 (799.9-898.2) systrap_wall=1824.8 (1196.6-2325.1) systrap_cpu=3066.7 (2300.0-3200.0)
+Part2 (1024/16):native=259.7 (246.5-264.4) runsc=2064.3 (2028.9-2195.9) systrap_wall=1380.7 (1281.6-1392.1) systrap_cpu=2533.3 (2400.0-2633.3)
+
+=== ROUND 3 base (89a8f3f5, load 14.46 -> 11.30) ===
+Part1 SeccompTrap (50us): new_space=418.1 map32=132.5 first_run=43.1 second_run=2.2 unmap32=90.5 destroy_space=71.6 whole=776.1
+Part1 SeccompTrap (0):    new_space=634.8 map32=2180.1 first_run=126.4 second_run=61.1 unmap32=2112.1 destroy_space=145.0 whole=5274.0
+Part2 (0/0):    native=123.4 (122.4-137.9) runsc=570.8 (561.0-651.2) systrap_wall=1110.6 (1108.6-1227.5) systrap_cpu=2033.3 (1966.7-2266.7)
+Part2 (64/4):   native=137.8 (136.0-146.9) runsc=747.1 (716.3-749.2) systrap_wall=1139.6 (1119.7-1175.6) systrap_cpu=2200.0 (2133.3-2200.0)
+Part2 (1024/16):native=236.9 (235.5-246.5) runsc=1986.6 (1966.8-2071.5) systrap_wall=1276.2 (1242.3-1346.9) systrap_cpu=2400.0 (2333.3-2500.0)
+
+=== ROUND 3 branch (af6ac169, load 11.30 -> 10.00) ===
+Part1 SeccompTrap (50us): new_space=404.5 map32=126.7 first_run=37.8 second_run=2.2 unmap32=89.4 destroy_space=69.6 whole=728.7
+Part1 SeccompTrap (0):    new_space=423.4 map32=2147.0 first_run=124.4 second_run=58.5 unmap32=2074.0 destroy_space=141.9 whole=4974.5
+Part2 (0/0):    native=182.6 (118.8-204.8) runsc=734.7 (582.7-775.1) systrap_wall=1763.4 (1391.1-2175.5) systrap_cpu=2733.3 (2200.0-3133.3)
+Part2 (64/4):   native=156.6 (152.0-170.2) runsc=787.8 (780.5-907.3) systrap_wall=1369.9 (1165.6-1429.2) systrap_cpu=2600.0 (2200.0-2700.0)
+Part2 (1024/16):native=241.6 (237.3-255.0) runsc=2083.6 (2024.2-2085.0) systrap_wall=1307.0 (1301.9-1352.0) systrap_cpu=2433.3 (2400.0-2500.0)
 ```
 
 </details>
@@ -12078,6 +12164,2257 @@ cpus=11 burn  tight   | adapt 50us   | p50=     1.42 us | p99=     2.04 us | mea
 cpus=11 pack  tight   | adapt 50us   | p50=     4.83 us | p99=    34.67 us | mean=     8.38 us | cpu/trap=    4.19 us (warden    1.89 + stub    2.30) | traps/s=  2614082 | patched   0%
 
 cpus=11 done | loadavg 8.97 5.36 3.90
+```
+
+</details>
+
+---
+
+## Native arm64 (Neoverse-V1) post-M7 wave (#565/#578/#669/#696/#718/#297/#944) and first 3-column `runtime`/`workloads` scoreboards (issue #1048)
+
+Run by the orchestrator on request (issue #1048) at `3f9ceef4ccd4a332a8e4d3514122cd37e0f4d50f` (immediately after #297 guest vDSO wiring and #565 adaptive hand-off spin merged on top of the M7 wave #578/#669/#696/#718 and #944 `arm64_host_info()`). All 6 blocks (3 runs each) exited 0; verbatim outputs were posted across 6 comments on #1048 (hostnames and absolute checkout paths redacted below; Cargo `Compiling`/`Finished`/`Running` lines stripped from `runtime`/`workloads`).
+
+### Environment
+
+- **Machine:** rented arm64 virtual machine (AWS `c7g.xlarge` On-Demand), 4 vCPUs (Arm Neoverse-V1 r1p1, `CPU implementer 0x41 part 0xd40`, L1d 256 KiB × 4 / L1i 256 KiB × 4 / L2 4 MiB × 4 / L3 32 MiB, `CNTFRQ_EL0 = 1050000000 Hz`), 8 GiB RAM (`free -g`: 7 GiB), 4 KiB pages, THP `enabled = [madvise]` / `shmem_enabled = [never]`, `vm.mmap_min_addr = 32768`, no `/dev/kvm`. Bare VM (not in a container), `Seccomp: 0`, `Seccomp_filters: 0`, `NoNewPrivs: 0`, `unshare -Urm: ok`.
+- **OS / kernel:** Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws aarch64`.
+- **CPU features:** SVE (`sve`, `svei8mm`, `svebf16`) and PAC (`paca`, `pacg`) present; no SME (`sme=false`); LSE (`atomics`), CRC32, SHA-256, SHA-512, SHA-3 present.
+- **`runsc`:** `runsc version release-20261123.2` (`spec: 1.2.1`).
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` / `release` profile (optimised).
+- **Commit:** `3f9ceef4ccd4a332a8e4d3514122cd37e0f4d50f`.
+- **Not verified here:** bare-metal arm64, `/dev/kvm` arm64, 64-thread Linux scaling, and `workloads` row 7 (`bash to first prompt (pty)`, which awaits `rvisor-warden --tty` from #422).
+
+### Commands
+
+```sh
+cargo xtask fixtures --arch arm64
+cargo build --release -p rvisor-warden
+for i in 1 2 3; do timeout 900 cargo bench -p rvisor-kernel-platform --bench systrap_wait; done
+for i in 1 2 3; do timeout 900 cargo bench -p rvisor-kernel-platform --bench fork_cost; done
+for i in 1 2 3; do timeout 600 cargo bench -p rvisor-kernel-platform --bench trap_cost; done
+for i in 1 2 3; do timeout 900 cargo bench -p rvisor-kernel-platform --bench systrap_smp; done
+for i in 1 2 3; do timeout 300 cargo bench -p rvisor-kernel-platform --bench trap_split; done
+for i in 1 2 3; do timeout 600 cargo bench -p rvisor-kernel-platform --bench cpu_features; done
+for i in 1 2 3; do timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard; done
+for i in 1 2 3; do timeout 600 cargo bench -p rvisor-warden --bench vdso_clock; done
+for i in 1 2 3; do timeout 900 cargo xtask bench runtime --warden-bin "$PWD/target/release/rvisor-warden" --rvisor-platforms systrap; done
+for i in 1 2 3; do timeout 900 cargo xtask bench workloads --warden-bin "$PWD/target/release/rvisor-warden" --iters 5; done
+```
+
+### 1. First 3-column arm64 `runtime` scoreboard (`cargo xtask bench runtime`, 3 runs, median and min–max)
+
+`startup_iters=10`, `syscall_iters=200000`, `pagefault_pages=1024`, `runsc release-20261123.2 --platform=systrap`, `rvisor RVISOR_PLATFORM=systrap`:
+
+| Metric | native (host) | `runsc --platform=systrap` | rvisor (`SeccompTrapPlatform`) | rvisor vs `runsc` |
+|---|---:|---:|---:|---|
+| Start-up (p50) | 0.26 ms (0.25–0.26) | 26.84 ms (26.63–28.76) | **5.54 ms** (5.49–5.54) | **4.8–5.2× faster** |
+| Syscall (`getpid`) | 215.73 ns (215.44–216.13) | 3,522.25 ns (3,483.18–3,590.36) | **2,425.84 ns** (2,396.90–2,651.46) | **1.33–1.48× faster** |
+| Syscall (`getpid`, libc-shaped site) | 215.13 ns (215.07–216.74) | 3,572.74 ns (3,523.99–3,577.55) | **2,445.90 ns** (2,436.75–2,472.28) | **1.44–1.47× faster** |
+| Page fault (4 KiB anon) | 1.29 µs (1.29–1.31) | 1.96 µs (1.91–2.07) | **2.04 µs** (1.98–2.06) | parity (overlapping) |
+| Memory per sandbox (host PSS) | 20.00 KiB (1 proc) | 43,170 KiB (43,062–43,258; 8 procs) | **8,453 KiB** (8,452–8,453; 3 procs) | **5.1× smaller** |
+| Snapshot (1024 pages, 4 MiB) | — | 16.30 ms (15.81–17.30) | **8.22 ms** (8.10–8.22; stw 0.30–0.31 ms) | **1.9–2.1× faster** |
+| Restore | — | 28.94 ms (28.62–30.39, background) | **3.30 ms** (3.24–3.36, lazy) | **8.6–9.4× faster** |
+| Loopback TCP 64 B RTT (p50) | 6.93 µs (6.86–6.96) | 45.96 µs (42.55–46.41; p99 78–311 µs) | **27.44 µs** (27.25–27.45; p99 31.8–33.1 µs) | **1.55–1.69× faster** |
+| Loopback TCP bulk (16 MiB one way) | 31,077 Mbps (30,936–31,721) | 2,124 Mbps (2,099–2,143) | **4,228 Mbps** (4,015–4,253) | **1.9–2.0× faster** |
+
+### 2. First 3-column arm64 `workloads` scoreboard (`cargo xtask bench workloads --iters 5`, 3 runs, median of p50s and min–max)
+
+| Workload | native (host) | `runsc --platform=systrap` | rvisor (`SeccompTrapPlatform`) | Notes |
+|---|---:|---:|---:|---|
+| `busybox sh -c true` | 0.96 ms (0.92–1.01) | 27.93 ms (26.83–28.56) | **8.18 ms** (7.99–8.25) | **3.4× faster than `runsc`** |
+| `file tree (3000 files: create, tar, rm)` | 134.15 ms (133.97–134.39) | 331.86 ms (326.96–332.57) | **245.05 ms** (244.11–245.88) | **1.35× faster than `runsc`** |
+| `busybox sh -c true (Ubuntu root)` | 0.91 ms (0.89–0.97) | 27.60 ms (26.83–28.81) | 145.10 ms (142.04–146.22) | ~137 ms Ubuntu rootfs setup delta vs minimal root |
+| `glibc /usr/bin/true (dynamic)` | 1.08 ms (1.05–1.09) | 29.74 ms (28.70–29.83) | 150.62 ms (147.28–151.46) | same Ubuntu rootfs setup + dynamic loader |
+| `bash -lc true (Ubuntu root)` | 3.08 ms (3.07–3.10) | 43.79 ms (43.29–46.05) | 179.28 ms (178.16–181.77) | same Ubuntu rootfs setup + bash init |
+| `process churn (200 x /bin/true)` | 50.65 ms (50.07–50.75) | 336.54 ms (336.47–349.58) | 756.49 ms (752.84–759.32) | ~3.78 ms/iter (`fork+exec+wait`) |
+| `bash to first prompt (pty)` | 5.06 ms (4.90–5.09) | 44.42 ms (41.92–44.60) | *(unsupported: awaits `--tty` #422)* | exit status 2 (`unexpected argument --tty`) |
+
+### 3. `systrap_wait` (3 runs, 1 / 2 / 4 CPUs — settles adaptive hand-off spin #565 on native arm64)
+
+Per-policy medians across 3 runs (mean µs per event, median (min–max); CPU µs/trap median):
+
+| CPUs | Scenario | `spin 50us` | `futex` | **`adapt 50us` (default)** | `adapt 20us` | `adapt 10us` | `adapt 5us` | `runsc` |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `idle tight` | 108.04 (cpu 108.14) | 11.30 (cpu 11.37) | **10.44** (9.63–10.45; cpu 10.51) | 10.61 (cpu 10.68) | 11.01 (cpu 11.09) | 10.79 (cpu 10.87) | 16.46 (cpu 4.82) |
+| 1 | `idle compute` | 460.18 (cpu 460.35) | 403.49 (cpu 403.67) | **403.63** (403.12–404.03; cpu 403.79) | 404.03 (cpu 404.18) | 402.84 (cpu 403.01) | 403.62 (cpu 403.77) | — |
+| 1 | `idle burst` | 168.22 (cpu 168.34) | 73.08 (cpu 73.17) | **73.13** (72.75–73.20; cpu 73.22) | 73.08 (cpu 73.17) | 72.89 (cpu 72.98) | 73.57 (cpu 73.66) | — |
+| 1 | `idle wblock` | 108.80 (cpu 109.11) | 11.77 (cpu 11.99) | **10.66** (10.46–11.60; cpu 10.85) | 12.10 (cpu 12.31) | 11.59 (cpu 11.78) | 12.42 (cpu 12.63) | — |
+| 1 | `idle fault` | 233.72 (cpu 233.85) | 37.32 (cpu 37.41) | **36.29** (36.15–36.39; cpu 36.37) | 36.49 (cpu 36.58) | 37.46 (cpu 37.55) | 37.09 (cpu 37.18) | — |
+| 1 | `idle mm` | 110.44 (cpu 110.53) | 11.82 (cpu 11.90) | **11.23** (11.05–11.37; cpu 11.31) | 11.08 (cpu 11.16) | 11.36 (cpu 11.44) | 11.83 (cpu 11.90) | — |
+| 1 | `burn tight` | 291.64 (cpu 113.76) | 42.64 (cpu 14.86) | **41.45** (39.80–42.48; cpu 14.52) | 43.52 (cpu 15.14) | 42.04 (cpu 14.81) | 42.77 (cpu 15.01) | 69.75 (cpu 9.02) |
+| 1 | `pack tight` | 235.17 (cpu 117.62) | 37.84 (cpu 18.96) | **37.97** (37.96–37.98; cpu 19.03) | 37.92 (cpu 19.00) | 37.92 (cpu 19.00) | 38.00 (cpu 19.05) | 50.02 (cpu 8.54) |
+| 2 | `idle tight` | 2.38 (cpu 4.85) | 9.47 (cpu 10.69) | **2.32** (2.31–2.56; cpu 4.72) | 2.35 (cpu 4.78) | 2.34 (cpu 4.76) | 2.34 (cpu 4.76) | 3.75 (cpu 7.89) |
+| 2 | `idle compute` | 392.64 (cpu 445.59) | 396.24 (cpu 397.63) | **396.35** (396.31–396.35; cpu 397.94) | 396.30 (cpu 397.77) | 396.40 (cpu 397.83) | 396.34 (cpu 397.71) | — |
+| 2 | `idle wblock` | 2.45 (cpu 5.78) | 9.62 (cpu 10.94) | **2.42** (2.39–2.49; cpu 5.73) | 2.42 (cpu 5.26) | 2.44 (cpu 5.14) | 2.41 (cpu 4.98) | — |
+| 2 | `idle fault` (3 thr/2 CPUs) | 113.60 (cpu 218.59) | 19.93 (cpu 23.39) | **52.89** (52.23–52.91; cpu 88.26) | 30.83 (cpu 49.13) | 23.36 (cpu 36.20) | 14.99 (cpu 27.86) | — |
+| 2 | `burn tight` | 146.06 (cpu 87.77) | 28.12 (cpu 15.20) | **28.29** (26.60–59.33; cpu 15.35) | 27.95 (1946 outlier) | 60.01 (1961 outlier) | 1944.03 (2× 1990) | 77.50 (cpu 27.26) |
+| 2 | `pack tight` | 10.11 (cpu 5.14) | 32.69 (cpu 16.39) | **29.14** (18.64–29.97; cpu 14.61) | 29.94 (cpu 15.01) | 29.38 (cpu 14.73) | 33.60 (cpu 16.84) | 51.58 (cpu 22.44) |
+| 4 | `idle tight` | 2.38 (cpu 4.84) | 9.66 (cpu 10.90) | **2.34** (2.31–2.39; cpu 4.76) | 2.34 (cpu 4.75) | 2.35 (cpu 4.78) | 2.35 (cpu 4.78) | 3.67 (cpu 4.03) |
+| 4 | `idle compute` | 392.77 (cpu 445.83) | 396.55 (cpu 397.94) | **396.60** (396.60–396.64; cpu 398.19) | 396.54 (cpu 398.13) | 396.54 (cpu 397.98) | 396.56 (cpu 397.98) | — |
+| 4 | `idle burst` | 62.74 (cpu 65.99) | 69.94 (cpu 71.26) | **62.95** (62.91–62.95; cpu 66.16) | 62.89 (cpu 65.72) | 62.90 (cpu 65.56) | 62.93 (cpu 65.53) | — |
+| 4 | `idle wblock` | 2.41 (cpu 5.70) | 9.65 (cpu 11.01) | **2.49** (2.47–2.58; cpu 5.86) | 2.46 (cpu 5.33) | 2.49 (cpu 5.23) | 2.51 (cpu 5.15) | — |
+| 4 | `idle fault` | 6.03 (cpu 18.21) | 20.86 (cpu 24.23) | **6.02** (5.95–6.11; cpu 18.18) | 6.30 (cpu 18.23) | 6.44 (cpu 18.31) | 13.34 (cpu 22.76) | — |
+| 4 | `idle mm` | 1.78 (cpu 3.64) | 9.01 (cpu 11.05) | **1.78** (1.76–1.79; cpu 3.63) | 1.83 (cpu 3.73) | 1.79 (cpu 3.65) | 1.80 (cpu 3.65) | — |
+| 4 | `split tight` | 2.39 (cpu 4.85) | 9.74 (cpu 11.09) | **2.38** (2.34–2.41; cpu 4.84) | 2.42 (cpu 4.92) | 2.39 (cpu 4.86) | 2.38 (cpu 4.83) | — |
+| 4 | `burn tight` | 77.19 (cpu 29.06) | 80.88 (cpu 16.78) | **30.49** (28.42–35.32; cpu 15.01) | 36.89 (cpu 13.96) | 83.54 (cpu 16.31) | 32.54 (cpu 15.74) | 150.92 (cpu 27.23) |
+| 4 | `pack tight` | 183.88 (cpu 92.18) | 37.29 (cpu 18.68) | **26.54** (19.17–37.71; cpu 13.33) | 28.38 (cpu 14.23) | 32.00 (cpu 16.04) | 37.56 (cpu 18.82) | 54.45 (cpu 26.21) |
+
+### 4. `fork_cost` (3 runs, post-#578/#669/#696/#565)
+
+Part 1 — address-space life cycle (p50 µs, median and min–max of 3 runs):
+
+| Phase | `SeccompTrap` (`spin_ns=50us`) | `SeccompTrap` (`spin_ns=0`) | `PtracePlatform` |
+|---|---:|---:|---:|
+| `new_address_space` | **364.0** (363.7–368.1) | 391.3 (384.4–398.1) | 296.4 (294.6–302.1) |
+| `map x32` | **128.6** (127.8–129.3) | 364.9 (362.1–367.7) | 617.7 (616.5–618.2) |
+| `new_vcpu` | **1.4** (1.4–1.4) | 1.6 (1.5–1.6) | 1.9 (1.8–2.8) |
+| `first run (to trap)` | **24.9** (24.8–25.1) | 38.1 (37.6–39.0) | 165.7 (162.2–165.8) |
+| `second run` | **5.9** (5.9–6.0) | 13.0 (12.7–13.1) | 31.9 (31.6–32.4) |
+| `unmap x32` | **76.2** (76.2–76.4) | 315.4 (314.7–317.3) | 606.2 (605.3–608.7) |
+| `destroy_vcpu` | **0.5** (0.5–0.5) | 0.7 (0.7–0.8) | 0.4 (0.4–0.4) |
+| `destroy_address_space` | **51.5** (51.3–51.6) | 64.0 (63.0–65.1) | 78.9 (76.0–79.3) |
+| `whole life cycle` | **659.7** (659.3–664.5) | 1,200.3 (1,190.5–1,214.1) | 1,813.1 (1,799.7–1,822.9) |
+
+Part 2 — end-to-end 300-fork loop (`fork + child exit + wait`, µs/fork, median and min–max of 3 runs):
+
+| Dirty pages / child writes | Metric | native Linux | `runsc --platform=systrap` | `rvisor-warden systrap` | `rvisor-warden ptrace` |
+|---|---|---:|---:|---:|---:|
+| 0 / 0 | wall µs/fork | 57.3 (56.3–57.4) | 327.3 (327.0–329.6) | **1,463.6** (1,454.8–1,470.0) | 1,589.7 (1,586.9–1,595.8) |
+| 0 / 0 | cpu µs/fork | 66.7 (33.3–66.7) | 633.3 (600.0–633.3) | **2,033.3** (2,000.0–2,033.3) | 1,966.7 (1,966.7–1,966.7) |
+| 64 / 4 | wall µs/fork | 87.9 (87.8–88.5) | 677.8 (632.5–690.9) | **1,671.0** (1,669.7–1,671.8) | 2,178.7 (2,178.3–2,179.5) |
+| 64 / 4 | cpu µs/fork | 100.0 (66.7–100.0) | 1,366.7 (1,266.7–1,366.7) | **2,466.7** (2,466.7–2,500.0) | 2,733.3 (2,733.3–2,733.3) |
+| 1024 / 16 | wall µs/fork | 271.2 (270.7–271.8) | 1,606.2 (1,589.2–1,842.3) | **1,823.0** (1,818.7–1,825.4) | 3,709.1 (3,700.1–3,713.2) |
+| 1024 / 16 | cpu µs/fork | 266.7 (266.7–300.0) | 2,900.0 (2,866.7–3,866.7) | **2,700.0** (2,700.0–2,733.3) | 4,466.7 (4,433.3–4,466.7) |
+
+### 5. `trap_cost`, `systrap_smp`, `runsc_scoreboard`, `trap_split`, and `cpu_features` (3 runs, post-#718/#565/#571/#944)
+
+**`trap_cost` (3 runs, median and min–max):**
+- Syscall `SYS_getpid`: native `227.0 ns` (226.6–227.5); `PtracePlatform` p50 `26.08 µs` (25.59–26.24); `SeccompTrap (spin_ns=0)` p50 `9.76 µs` (9.59–9.92); **`SeccompTrap (default, adaptive 50us)` p50 `2.35 µs` (2.31–2.35; p99 `2.69 µs`)** — down from `2.54 µs` in #526 (`-7.5%`).
+- 4 KiB page-fault round trip: `PtracePlatform` p50 `56.35 µs` (46.93–65.81); `SeccompTrap (spin_ns=0)` p50 `20.23 µs` (20.01–20.40); **`SeccompTrap (default, adaptive 50us)` p50 `5.45 µs` (5.25–5.50; p99 `8.84 µs`)** — down from `5.73 µs` in #526 (`-4.9%`).
+- 4 KiB MM ops (`SeccompTrap default`): `map` **`1.97 µs`** (1.95–2.06), `protect` **`1.44 µs`** (1.38–1.45), `unmap` **`1.88 µs`** (1.82–1.93).
+- Host clock reads (`LinuxHost` vDSO #571 vs raw `SYS_clock_gettime`): `monotonic_nanos` **`32.2 ns`** vs `274.4 ns` (**8.5× faster**); `boottime_nanos` **`32.2 ns`** vs `272.5 ns`; `realtime_nanos` **`32.0 ns`** vs `268.7 ns`; `std::time::Instant::now()` `31.0 ns`.
+
+**`systrap_smp` (3 invocations × 5 rounds, 4 host vCPUs — adaptive spin #565 + hot-path cut #718):**
+
+| Config | vCPUs | Mode | ns/trap per vCPU (median, min–max) | Aggregate Mtraps/s (median, min–max) | vs pre-#565/#718 (#526, different VM session) |
+|---|---:|---|---:|---:|---|
+| `spin_ns=50us` (adaptive) | 1 | same space | **2,349** (2,344–2,396) | **0.426** (0.417–0.427) | 2,504 ns / 0.399 M/s |
+| `spin_ns=50us` (adaptive) | 1 | separate spaces | **2,371** (2,333–2,429) | **0.422** (0.412–0.429) | 2,485 ns / 0.402 M/s |
+| `spin_ns=50us` (adaptive) | 2 | same space | **2,464** (2,440–2,479) | **0.808** (0.798–0.810) | 2,754 ns / 0.720 M/s |
+| `spin_ns=50us` (adaptive) | 2 | separate spaces | **2,401** (2,380–2,465) | **0.820** (0.789–0.831) | 2,621 ns / 0.760 M/s |
+| `spin_ns=50us` (adaptive) | 4 | same space | **5,007** (4,974–7,633) | **0.647** (0.503–0.670) | 6,271 ns / 0.482 M/s |
+| `spin_ns=50us` (adaptive) | 4 | separate spaces | **4,905** (4,672–5,206) | **0.625** (0.587–0.629) | **50,628 ns / 0.077 M/s (~10× faster)** |
+| `spin_ns=50us` (adaptive) | 8 | same space | **11,682** (11,214–14,344) | **0.527** (0.435–0.536) | **60,295 ns / 0.076 M/s (~5× faster)** |
+| `spin_ns=50us` (adaptive) | 8 | separate spaces | **12,215** (11,805–12,290) | **0.491** (0.483–0.494) | **60,791 ns / 0.074 M/s (~5× faster)** |
+| `spin_ns=0` | 4 | separate spaces | 9,909 (9,546–12,658) | 0.373 (0.282–0.376) | — |
+| `spin_ns=0` | 8 | same / separate | 22,552 / 27,708 | 0.316 / 0.246 | adaptive beats `spin_ns=0` by **1.7–2.0×** even at 2× oversubscription |
+
+**`runsc_scoreboard` (3 runs, median and min–max):**
+
+| Row | `getpid` (ns) | 16 B `write` (ns) | 4 KiB page fault (µs) | Eager `mmap` (µs) |
+|---|---:|---:|---:|---:|
+| native Linux | 215.9 (215.8–217.2) | 261.8 (260.8–265.0) | 1.30 (1.29–1.30) | — |
+| `runsc --platform=systrap` | 3,830.5 (3,600.8–3,851.8) | 4,425.8 (4,340.2–5,384.7) | 2.09 (1.97–3.11) | — |
+| `runsc --platform=ptrace` | 19,760.5 (19,619.7–19,777.5) | 20,478.0 (20,371.1–20,480.8) | 1.95 (1.94–2.36) | — |
+| **rvisor `SeccompTrap` (`spin_ns=50us`)** | **2,322.7** (2,294.1–2,344.5) | **2,719.8** (2,659.4–2,734.1) | **7.01** (7.00–7.12) | **1.77** (1.75–1.86) |
+| rvisor `SeccompTrap` (`spin_ns=0`) | 9,594.7 (9,569.9–9,767.2) | 10,149.7 (9,793.6–10,357.5) | 22.26 (22.01–22.33) | 1.77 (1.75–1.79) |
+| rvisor `PtracePlatform` | 31,264.2 (27,085.3–34,949.6) | 27,954.5 (26,576.2–28,355.3) | 39.98 (39.39–56.09) | 1.77 (1.73–1.88) |
+
+**`trap_split` (3 runs, median and min–max):**
+- `K0` native `svc`: `217.5 ns` (217.4–217.8); `K2` vCPU filter: `308.8 ns`; `K3` `SIGSYS + rt_sigreturn`: `1,703.0 ns` (1,695.7–1,708.4; `K5` `rt_sigreturn`: `644.0 ns`); `K4` stub handler work: `1,725.7 ns`; `H1` hand-off: `285.6 ns` (284.9–383.2); `F1` whole `SeccompTrapPlatform`: **`2,326.0 ns` (2,315.0–2,333.9)** — down from `2,513.8 ns` in #526 (`-188 ns`), with `F1 - K4 - H1` unaccounted overhead cut from `~503 ns` to `217–317 ns`.
+- `K3s` (guest writes `z0-z31` SVE): `1,969.2 ns` (`+232–252 ns` live SVE effect); sigframe still carries only `fpsimd(528) + sve(16 header-only) = 544 bytes`.
+
+**`cpu_features` (3 runs × 5 trials = 15 samples per mode) and `#944` `arm64_host_info()` header:**
+- Header on Neoverse-V1: `cntfrq_hz=1050000000 page_size_bytes=4096 dczid_block_bytes=64 ctr_dminline_bytes=64 ctr_iminline_bytes=64 pac_keys_disabled=true ami_cpu_caps_mask=0x3f00000000` (bits 32..=37: `ATOMICS | CRC32 | AES | SHA2 | SHA3 | SVE`, `SVE2=0`).
+- Guest `AT_HWCAP=0xfbff7ff` (`atomics=1, crc32=1, sha2=1, sve=0`) vs host `0xcfffffff` (`sve=1`): guest matches native within 0.002 ns/B on `atomic_fetch_add` (`5.36 ns/op` vs `5.79` without LSE), `crc32c` (`0.048` vs `2.714 ns/B`, **56.5×**), `sha256` (`0.977` vs `7.680 ns/B`, **7.86×**), `memcpy` (`0.016` vs `0.014 ns/B`).
+
+**`vdso_clock` (3 runs × 5 trials; full raw output also recorded in `crates/rvisor-warden/BENCHMARKS.md`):**
+- `native Linux, musl vDSO`: `31.43 ns/call` (31.41–31.44); **`rvisor-warden default, musl vDSO`: `31.60 ns/call` (31.60–31.61; +0.17 ns vs native, 3 run-loop exits)**; `runsc systrap, musl vDSO`: `506.47 ns/call` (506.36–506.63; **16.0× slower than rvisor**); `rvisor-warden default, raw syscall`: `2,870.15 ns/call` (**90.8× slower than rvisor vDSO**); `runsc systrap, raw syscall`: `4,103.89 ns/call`.
+
+### Decisions Driven by These Measurements
+
+1. **Adaptive hand-off spin (`DEFAULT_SPIN_NS = 50_000`, #565) is confirmed as the default on native arm64.**
+   - Eliminates the fixed-spin oversubscription collapse completely: on `systrap_wait`, 1-CPU `tight` drops from `108.0 → 10.4 µs` (**10.4×**), `fault` from `233.7 → 36.3 µs` (**6.4×**), `burn tight` from `291.6 → 41.5 µs` (**7.0×**), `pack tight` from `235.2 → 38.0 µs` (**6.2×**); on 4-CPU `burn tight` (`30.5` vs `77.2 µs` fixed / `150.9 µs` `runsc`) and `pack tight` (`26.5` vs `183.9 µs` fixed / `54.5 µs` `runsc`), `adapt 50us` wins across the board. On `systrap_smp` (4 host vCPUs), 4-vCPU separate-spaces jumped **~10×** (`50.6 → 4.91 µs/trap`, `0.077 → 0.625 Mtraps/s`) and 8-vCPU jumped **~5×** (`60.3–60.8 → 11.7–12.2 µs/trap`, `0.491–0.527 Mtraps/s`), beating `spin_ns=0` by 1.7–2.0× even at 2× oversubscription.
+   - **No native `wblock` regression:** the Docker-only `wblock` wobble did not reproduce on native Neoverse-V1 (`2.49 µs` vs `2.41 µs` fixed spin on 4 CPUs; `2.42 µs` vs `2.45 µs` on 2 CPUs; `10.66 µs` vs `108.80 µs` on 1 CPU).
+   - **Keep `50 µs` cap over `5/10/20 µs`:** smaller caps (`adapt 5us`) regress 4-CPU `idle fault` by 2.2× (`13.34` vs `6.02 µs`) and exhibit 2 ms tail stalls under 2-CPU `burn tight` (`adapt 5/10/20us` hit 1,946–1,990 µs outliers whereas `adapt 50us` had zero). The only case where a smaller cap wins is 3-thread-on-2-CPU `idle fault` (`52.9` vs `15.0–30.8 µs`), where `adapt 50us` is still >2× faster than fixed spin (`113.6 µs`).
+2. **Arm64 `rvisor` leads `runsc --platform=systrap` across the runtime scoreboard and vDSO clocks.** On the first full 3-column arm64 `runtime` run, rvisor beats `runsc` on 8 of 9 rows (start-up 5×, `getpid` 1.45×, PSS 5.1×, snapshot 2×, restore 9×, TCP RTT 1.65×, TCP bulk 2×) and ties on 4 KiB page fault (`2.04` vs `1.96 µs`). Guest vDSO `clock_gettime` is `31.60 ns` — within `+0.17 ns` of native Linux and **16× faster** than `runsc` (`506.47 ns`).
+3. **M7 fork wave (#578/#669/#696) holds on native arm64; remaining fork/workload gaps are kernel/VFS-side.** `SeccompTrapPlatform::new_address_space` is `364.0 µs` and whole platform lifecycle is `659.7 µs`; at 1024 dirty pages, `rvisor-warden systrap` (`1,823 µs` wall, `2,700 µs` CPU) matches `runsc` wall time (`1,606–1,842 µs`) at lower CPU (`2,900–3,867 µs`). In `workloads`, minimal-root `busybox` (`8.18 ms` vs `27.93 ms`, 3.4× faster) and 3,000-file tree (`245 ms` vs `332 ms`, 1.35× faster) beat `runsc`, while Ubuntu-root tests pay a ~137 ms rootfs setup cost (`145 ms` vs `8.2 ms`) and `process churn` pays ~3.78 ms/iter (kernel fork/exec/VFS path).
+4. **No arm64 syscall-site patching.** `SeccompTrapPlatform` is now `1.65×` faster than `runsc --platform=systrap` on `getpid` (`2,323` vs `3,831 ns`) and `1.63×` faster on 16 B `write` (`2,720` vs `4,426 ns`), with SVE sigframe still header-only (`544 B`).
+
+<details><summary>Raw output: 3-column <code>runtime</code> and <code>workloads</code> scoreboards (3 runs each, Cargo lines stripped)</summary>
+
+```text
+=== 5. 3-column runtime scoreboard (3 runs) ===
+--- runtime run 1 ---
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| Start-up (p50) | 0.26 ms (min=0.24, max=0.32) | 28.76 ms (min=26.42, max=30.04) | 5.54 ms (min=5.30, max=6.09) |
+| Syscall (`getpid`) | 215.44 ns/call | 3522.25 ns/call | 2651.46 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 216.74 ns/call | 3577.55 ns/call | 2472.28 ns/call |
+| Page fault (4 KiB anon) | 1.29 us/4KiB (mmap+fault=1.29 us/4KiB) | 1.91 us/4KiB (mmap+fault=1.95 us/4KiB) | 2.06 us/4KiB (mmap+fault=2.08 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 43258.00 KiB (procs=8, anon=10760 KiB, rss=60716 KiB, guest_rss=1884 KiB) | 8453.00 KiB (procs=3, anon=3180 KiB, rss=9824 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 17.30 ms (min=16.74, max=17.79, pages=1024, ckpt=4152 KiB, unshare -Urm) | 8.10 ms (min=8.10, max=8.18, pages=1024, stw=0.31 ms, data=4108 KiB) |
+| Restore | (no meaning for native host process) | 28.94 ms (min=28.07, max=30.76, background=true, unshare -Urm) | 3.36 ms (min=3.28, max=3.36, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 6.86 us (p99=10.32 us, n=1000) | 46.41 us (p99=310.84 us, n=1000) | 27.44 us (p99=31.79 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 30936.42 Mbps (4.34 ms) | 2123.52 Mbps (63.21 ms) | 4228.26 Mbps (31.74 ms) |
+step=runtime-1 exit=0
+--- runtime run 2 ---
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.24, max=0.29) | 26.84 ms (min=25.83, max=27.73) | 5.54 ms (min=5.26, max=6.01) |
+| Syscall (`getpid`) | 216.13 ns/call | 3590.36 ns/call | 2425.84 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 215.07 ns/call | 3523.99 ns/call | 2445.90 ns/call |
+| Page fault (4 KiB anon) | 1.31 us/4KiB (mmap+fault=1.31 us/4KiB) | 1.96 us/4KiB (mmap+fault=2.00 us/4KiB) | 1.98 us/4KiB (mmap+fault=2.00 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 43062.00 KiB (procs=8, anon=10628 KiB, rss=60712 KiB, guest_rss=340 KiB) | 8453.00 KiB (procs=3, anon=3180 KiB, rss=9824 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 15.81 ms (min=15.44, max=17.09, pages=1024, ckpt=4152 KiB, unshare -Urm) | 8.22 ms (min=8.14, max=8.24, pages=1024, stw=0.31 ms, data=4108 KiB) |
+| Restore | (no meaning for native host process) | 28.62 ms (min=28.02, max=28.91, background=true, unshare -Urm) | 3.30 ms (min=3.13, max=3.36, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 6.96 us (p99=8.85 us, n=1000) | 42.55 us (p99=78.25 us, n=1000) | 27.45 us (p99=32.14 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 31077.11 Mbps (4.32 ms) | 2098.55 Mbps (63.96 ms) | 4253.43 Mbps (31.56 ms) |
+step=runtime-2 exit=0
+--- runtime run 3 ---
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| Start-up (p50) | 0.26 ms (min=0.22, max=0.28) | 26.63 ms (min=25.32, max=27.98) | 5.49 ms (min=5.41, max=6.12) |
+| Syscall (`getpid`) | 215.73 ns/call | 3483.18 ns/call | 2396.90 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 215.13 ns/call | 3572.74 ns/call | 2436.75 ns/call |
+| Page fault (4 KiB anon) | 1.29 us/4KiB (mmap+fault=1.29 us/4KiB) | 2.07 us/4KiB (mmap+fault=2.13 us/4KiB) | 2.04 us/4KiB (mmap+fault=2.05 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 43170.00 KiB (procs=8, anon=10848 KiB, rss=60348 KiB, guest_rss=1776 KiB) | 8452.00 KiB (procs=3, anon=3180 KiB, rss=9816 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 16.30 ms (min=16.16, max=17.65, pages=1024, ckpt=4152 KiB, unshare -Urm) | 8.22 ms (min=8.00, max=8.25, pages=1024, stw=0.30 ms, data=4108 KiB) |
+| Restore | (no meaning for native host process) | 30.39 ms (min=29.17, max=31.60, background=true, unshare -Urm) | 3.24 ms (min=3.13, max=3.35, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 6.93 us (p99=10.17 us, n=1000) | 45.96 us (p99=188.82 us, n=1000) | 27.25 us (p99=33.06 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 31721.10 Mbps (4.23 ms) | 2142.74 Mbps (62.64 ms) | 4014.89 Mbps (33.43 ms) |
+step=runtime-3 exit=0
+
+=== 6. 3-column real-workload scoreboard (3 runs) ===
+--- workloads run 1 ---
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | loadavg start 0.42 1.35 1.43 end 0.62 1.35 1.43 | 5 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 3.08 ms (3.00-3.29) | 43.29 ms (42.61-48.62) | 178.16 ms (171.06-179.46) |
+| busybox sh -c true | 0.92 ms (0.91-1.04) | 26.83 ms (26.37-29.21) | 7.99 ms (7.80-8.44) |
+| busybox sh -c true (Ubuntu root) | 0.89 ms (0.86-1.01) | 26.83 ms (26.52-29.04) | 142.04 ms (140.94-145.24) |
+| process churn (200 x /bin/true) | 50.07 ms (48.98-50.84) | 349.58 ms (334.48-381.55) | 759.32 ms (752.33-762.21) |
+| file tree (3000 files: create, tar, rm) | 134.39 ms (133.66-138.21) | 332.57 ms (320.28-344.72) | 245.05 ms (243.15-245.38) |
+| glibc /usr/bin/true (dynamic) | 1.09 ms (1.06-1.13) | 28.70 ms (28.54-33.88) | 147.28 ms (142.11-150.61) |
+| bash to first prompt (pty) | 4.90 ms (4.86-4.94) | 44.60 ms (43.42-57.54) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snap) |
+step=workloads-1 exit=0
+--- workloads run 2 ---
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | loadavg start 0.62 1.35 1.43 end 1.00 1.39 1.44 | 5 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 3.07 ms (3.02-3.16) | 43.79 ms (41.28-46.60) | 179.28 ms (175.76-184.64) |
+| busybox sh -c true | 0.96 ms (0.88-1.02) | 28.56 ms (27.73-29.09) | 8.25 ms (7.89-8.54) |
+| busybox sh -c true (Ubuntu root) | 0.91 ms (0.88-1.02) | 28.81 ms (26.99-29.97) | 145.10 ms (141.93-145.31) |
+| process churn (200 x /bin/true) | 50.75 ms (50.08-51.28) | 336.47 ms (330.80-375.78) | 752.84 ms (751.71-758.91) |
+| file tree (3000 files: create, tar, rm) | 133.97 ms (133.01-134.36) | 326.96 ms (323.67-338.60) | 245.88 ms (244.70-247.15) |
+| glibc /usr/bin/true (dynamic) | 1.08 ms (1.03-1.12) | 29.74 ms (28.85-31.66) | 150.62 ms (149.41-152.69) |
+| bash to first prompt (pty) | 5.06 ms (5.04-5.11) | 44.42 ms (43.04-45.67) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snap) |
+step=workloads-2 exit=0
+--- workloads run 3 ---
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/aarch64 (4 CPUs) | loadavg start 1.00 1.39 1.44 end 1.15 1.41 1.45 | 5 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 3.10 ms (3.05-3.16) | 46.05 ms (41.85-52.39) | 181.77 ms (178.55-185.20) |
+| busybox sh -c true | 1.01 ms (0.96-1.04) | 27.93 ms (27.44-29.02) | 8.18 ms (8.08-8.35) |
+| busybox sh -c true (Ubuntu root) | 0.97 ms (0.96-0.99) | 27.60 ms (27.12-28.99) | 146.22 ms (142.99-147.29) |
+| process churn (200 x /bin/true) | 50.65 ms (50.33-51.46) | 336.54 ms (332.47-341.17) | 756.49 ms (755.92-757.72) |
+| file tree (3000 files: create, tar, rm) | 134.15 ms (133.85-135.20) | 331.86 ms (328.99-334.10) | 244.11 ms (243.67-245.85) |
+| glibc /usr/bin/true (dynamic) | 1.05 ms (1.03-1.11) | 29.83 ms (28.45-30.36) | 151.46 ms (150.37-152.47) |
+| bash to first prompt (pty) | 5.09 ms (4.92-5.24) | 41.92 ms (40.84-46.86) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snap) |
+step=workloads-3 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: <code>systrap_wait</code> (3 runs, verbatim)</summary>
+
+```text
+--- systrap_wait run 1 ---
+=== SeccompTrapPlatform hand-off wait policies ===
+allowed CPUs: 4 | loadavg 1.08 1.47 0.69 | window 400 ms after 50 ms warm-up | burn = 2 busy threads per CPU | pack = 2 sandboxes per CPU
+runsc: runsc version release-20261123.2; spec: 1.2.1
+rvisor syscall path: SIGSYS trap only (arm64 does not patch syscall sites)
+
+--- 1 CPU(s); SMT siblings of the first: cpu0:[0] ---
+cpus=1  idle  tight   | spin 50us    | p50=   112.46 us | p99=   118.44 us | mean=   107.91 us | cpu/trap=  108.02 us (warden   54.00 + stub   54.02) | traps/s=     9260 | patched   0%
+cpus=1  idle  tight   | spin 10us    | p50=    23.61 us | p99=    35.41 us | mean=    27.03 us | cpu/trap=   27.11 us (warden   13.55 + stub   13.57) | traps/s=    36892 | patched   0%
+cpus=1  idle  tight   | spin 5us     | p50=    16.43 us | p99=    22.81 us | mean=    16.80 us | cpu/trap=   16.88 us (warden    8.21 + stub    8.67) | traps/s=    59255 | patched   0%
+cpus=1  idle  tight   | spin 2us     | p50=    13.93 us | p99=    19.11 us | mean=    13.79 us | cpu/trap=   13.86 us (warden    5.36 + stub    8.50) | traps/s=    72150 | patched   0%
+cpus=1  idle  tight   | futex        | p50=    11.00 us | p99=    16.01 us | mean=    11.14 us | cpu/trap=   11.21 us (warden    3.24 + stub    7.97) | traps/s=    89212 | patched   0%
+cpus=1  idle  tight   | adapt 50us   | p50=     9.20 us | p99=    14.05 us | mean=     9.63 us | cpu/trap=    9.70 us (warden    2.77 + stub    6.93) | traps/s=   103062 | patched   0%
+cpus=1  idle  tight   | adapt 20us   | p50=    10.39 us | p99=    15.30 us | mean=    10.61 us | cpu/trap=   10.68 us (warden    2.87 + stub    7.81) | traps/s=    93608 | patched   0%
+cpus=1  idle  tight   | adapt 10us   | p50=    10.75 us | p99=    15.88 us | mean=    11.01 us | cpu/trap=   11.09 us (warden    3.18 + stub    7.91) | traps/s=    90225 | patched   0%
+cpus=1  idle  tight   | adapt 5us    | p50=    11.98 us | p99=    17.01 us | mean=    11.74 us | cpu/trap=   11.81 us (warden    3.28 + stub    8.54) | traps/s=    84660 | patched   0%
+cpus=1  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=    16.91 us | cpu/trap=   17.40 us (children rusage minus a noop run)
+cpus=1  idle  compute | spin 50us    | p50=   456.31 us | p99=   506.02 us | mean=   460.18 us | cpu/trap=  460.35 us (warden   53.77 + stub  406.59) | traps/s=     2175 | patched   0%
+cpus=1  idle  compute | spin 10us    | p50=   411.65 us | p99=   436.98 us | mean=   415.81 us | cpu/trap=  415.89 us (warden   13.03 + stub  402.86) | traps/s=     2405 | patched   0%
+cpus=1  idle  compute | spin 5us     | p50=   412.31 us | p99=   435.66 us | mean=   414.40 us | cpu/trap=  414.56 us (warden    8.67 + stub  405.89) | traps/s=     2415 | patched   0%
+cpus=1  idle  compute | spin 2us     | p50=   408.26 us | p99=   434.64 us | mean=   411.05 us | cpu/trap=  411.16 us (warden    5.68 + stub  405.48) | traps/s=     2432 | patched   0%
+cpus=1  idle  compute | futex        | p50=   399.81 us | p99=   430.00 us | mean=   403.01 us | cpu/trap=  403.16 us (warden    3.32 + stub  399.84) | traps/s=     2482 | patched   0%
+cpus=1  idle  compute | adapt 50us   | p50=   400.24 us | p99=   430.50 us | mean=   404.03 us | cpu/trap=  404.14 us (warden    3.55 + stub  400.59) | traps/s=     2475 | patched   0%
+cpus=1  idle  compute | adapt 20us   | p50=   400.34 us | p99=   430.76 us | mean=   404.03 us | cpu/trap=  404.18 us (warden    3.47 + stub  400.71) | traps/s=     2475 | patched   0%
+cpus=1  idle  compute | adapt 10us   | p50=   399.33 us | p99=   428.58 us | mean=   402.84 us | cpu/trap=  403.01 us (warden    3.26 + stub  399.75) | traps/s=     2482 | patched   0%
+cpus=1  idle  compute | adapt 5us    | p50=   399.93 us | p99=   431.13 us | mean=   403.79 us | cpu/trap=  403.95 us (warden    3.45 + stub  400.50) | traps/s=     2478 | patched   0%
+cpus=1  idle  burst   | spin 50us    | p50=   112.33 us | p99=  3934.69 us | mean=   168.22 us | cpu/trap=  168.34 us (warden   54.10 + stub  114.24) | traps/s=     5942 | patched   0%
+cpus=1  idle  burst   | spin 10us    | p50=    30.30 us | p99=  3917.37 us | mean=    88.80 us | cpu/trap=   88.89 us (warden   13.83 + stub   75.06) | traps/s=    11282 | patched   0%
+cpus=1  idle  burst   | spin 5us     | p50=    16.92 us | p99=  3907.59 us | mean=    77.52 us | cpu/trap=   77.61 us (warden    8.32 + stub   69.29) | traps/s=    12888 | patched   0%
+cpus=1  idle  burst   | spin 2us     | p50=    14.22 us | p99=  3899.56 us | mean=    75.01 us | cpu/trap=   75.09 us (warden    5.43 + stub   69.67) | traps/s=    13440 | patched   0%
+cpus=1  idle  burst   | futex        | p50=    12.11 us | p99=  3894.53 us | mean=    72.66 us | cpu/trap=   72.75 us (warden    3.31 + stub   69.44) | traps/s=    13760 | patched   0%
+cpus=1  idle  burst   | adapt 50us   | p50=    12.37 us | p99=  3896.80 us | mean=    73.20 us | cpu/trap=   73.29 us (warden    3.45 + stub   69.84) | traps/s=    13760 | patched   0%
+cpus=1  idle  burst   | adapt 20us   | p50=    13.04 us | p99=  3898.94 us | mean=    73.84 us | cpu/trap=   73.92 us (warden    3.49 + stub   70.44) | traps/s=    13600 | patched   0%
+cpus=1  idle  burst   | adapt 10us   | p50=    12.00 us | p99=  3897.60 us | mean=    72.89 us | cpu/trap=   72.98 us (warden    3.33 + stub   69.65) | traps/s=    13760 | patched   0%
+cpus=1  idle  burst   | adapt 5us    | p50=    13.14 us | p99=  3898.78 us | mean=    73.73 us | cpu/trap=   73.81 us (warden    3.52 + stub   70.29) | traps/s=    13600 | patched   0%
+cpus=1  idle  wblock  | spin 50us    | p50=   112.21 us | p99=   118.37 us | mean=   108.56 us | cpu/trap=  108.86 us (warden   54.25 + stub   54.61) | traps/s=     7092 | patched   0%
+cpus=1  idle  wblock  | spin 10us    | p50=    30.38 us | p99=    36.92 us | mean=    27.61 us | cpu/trap=   27.84 us (warden   13.88 + stub   13.96) | traps/s=    16785 | patched   0%
+cpus=1  idle  wblock  | spin 5us     | p50=    16.88 us | p99=    26.07 us | mean=    17.03 us | cpu/trap=   17.30 us (warden    8.28 + stub    9.02) | traps/s=    20320 | patched   0%
+cpus=1  idle  wblock  | spin 2us     | p50=    14.38 us | p99=    22.13 us | mean=    14.26 us | cpu/trap=   14.50 us (warden    5.37 + stub    9.12) | traps/s=    21588 | patched   0%
+cpus=1  idle  wblock  | futex        | p50=    11.66 us | p99=    19.69 us | mean=    11.77 us | cpu/trap=   11.99 us (warden    3.56 + stub    8.43) | traps/s=    22720 | patched   0%
+cpus=1  idle  wblock  | adapt 50us   | p50=    10.29 us | p99=    17.29 us | mean=    10.46 us | cpu/trap=   10.64 us (warden    2.98 + stub    7.66) | traps/s=    23520 | patched   0%
+cpus=1  idle  wblock  | adapt 20us   | p50=    12.00 us | p99=    19.66 us | mean=    12.10 us | cpu/trap=   12.31 us (warden    3.29 + stub    9.01) | traps/s=    22560 | patched   0%
+cpus=1  idle  wblock  | adapt 10us   | p50=    13.01 us | p99=    21.52 us | mean=    13.09 us | cpu/trap=   13.29 us (warden    3.51 + stub    9.78) | traps/s=    22028 | patched   0%
+cpus=1  idle  wblock  | adapt 5us    | p50=    11.80 us | p99=    20.03 us | mean=    11.92 us | cpu/trap=   12.14 us (warden    3.50 + stub    8.64) | traps/s=    22720 | patched   0%
+cpus=1  idle  fault   | spin 50us    | p50=   233.48 us | p99=   263.63 us | mean=   234.36 us | cpu/trap=  234.49 us (warden  111.67 + stub  122.82) | traps/s=     4268 | patched   0%
+cpus=1  idle  fault   | spin 10us    | p50=    71.02 us | p99=    89.05 us | mean=    71.54 us | cpu/trap=   71.63 us (warden   29.19 + stub   42.44) | traps/s=    13965 | patched   0%
+cpus=1  idle  fault   | spin 5us     | p50=    50.63 us | p99=    71.64 us | mean=    50.76 us | cpu/trap=   50.85 us (warden   19.15 + stub   31.70) | traps/s=    19672 | patched   0%
+cpus=1  idle  fault   | spin 2us     | p50=    34.71 us | p99=    60.29 us | mean=    36.16 us | cpu/trap=   36.25 us (warden   12.84 + stub   23.41) | traps/s=    27592 | patched   0%
+cpus=1  idle  fault   | futex        | p50=    36.47 us | p99=    64.50 us | mean=    36.88 us | cpu/trap=   36.97 us (warden   11.59 + stub   25.38) | traps/s=    27058 | patched   0%
+cpus=1  idle  fault   | adapt 50us   | p50=    36.16 us | p99=    64.69 us | mean=    36.15 us | cpu/trap=   36.24 us (warden   11.63 + stub   24.60) | traps/s=    27602 | patched   0%
+cpus=1  idle  fault   | adapt 20us   | p50=    36.12 us | p99=    64.31 us | mean=    36.49 us | cpu/trap=   36.58 us (warden   11.63 + stub   24.95) | traps/s=    27345 | patched   0%
+cpus=1  idle  fault   | adapt 10us   | p50=    37.01 us | p99=    65.15 us | mean=    37.30 us | cpu/trap=   37.38 us (warden   11.91 + stub   25.48) | traps/s=    26755 | patched   0%
+cpus=1  idle  fault   | adapt 5us    | p50=    36.53 us | p99=    64.83 us | mean=    36.92 us | cpu/trap=   37.00 us (warden   11.75 + stub   25.25) | traps/s=    27030 | patched   0%
+cpus=1  idle  mm      | spin 50us    | p50=   113.15 us | p99=   121.40 us | mean=   110.44 us | cpu/trap=  110.53 us (warden   55.26 + stub   55.27) | traps/s=     9050 | patched   0%
+cpus=1  idle  mm      | spin 10us    | p50=    30.75 us | p99=    36.67 us | mean=    28.36 us | cpu/trap=   28.43 us (warden   14.21 + stub   14.22) | traps/s=    35182 | patched   0%
+cpus=1  idle  mm      | spin 5us     | p50=    16.57 us | p99=    25.09 us | mean=    17.69 us | cpu/trap=   17.77 us (warden    8.86 + stub    8.90) | traps/s=    56298 | patched   0%
+cpus=1  idle  mm      | spin 2us     | p50=    13.67 us | p99=    20.38 us | mean=    13.67 us | cpu/trap=   13.75 us (warden    6.07 + stub    7.68) | traps/s=    72760 | patched   0%
+cpus=1  idle  mm      | futex        | p50=    11.86 us | p99=    17.91 us | mean=    11.82 us | cpu/trap=   11.90 us (warden    3.99 + stub    7.91) | traps/s=    84052 | patched   0%
+cpus=1  idle  mm      | adapt 50us   | p50=    11.24 us | p99=    17.42 us | mean=    11.37 us | cpu/trap=   11.45 us (warden    3.89 + stub    7.55) | traps/s=    87382 | patched   0%
+cpus=1  idle  mm      | adapt 20us   | p50=    11.27 us | p99=    17.39 us | mean=    11.33 us | cpu/trap=   11.41 us (warden    3.84 + stub    7.57) | traps/s=    87660 | patched   0%
+cpus=1  idle  mm      | adapt 10us   | p50=    11.19 us | p99=    17.05 us | mean=    11.22 us | cpu/trap=   11.29 us (warden    3.76 + stub    7.54) | traps/s=    88580 | patched   0%
+cpus=1  idle  mm      | adapt 5us    | p50=    11.68 us | p99=    17.72 us | mean=    11.68 us | cpu/trap=   11.76 us (warden    3.97 + stub    7.79) | traps/s=    85072 | patched   0%
+cpus=1  burn  tight   | spin 50us    | p50=   114.85 us | p99=  3151.09 us | mean=   292.46 us | cpu/trap=  114.58 us (warden   55.33 + stub   59.25) | traps/s=     3460 | patched   0%
+cpus=1  burn  tight   | spin 10us    | p50=    34.23 us | p99=  2731.58 us | mean=    87.66 us | cpu/trap=   33.17 us (warden   14.74 + stub   18.43) | traps/s=    11398 | patched   0%
+cpus=1  burn  tight   | spin 5us     | p50=    23.79 us | p99=  2487.91 us | mean=    62.05 us | cpu/trap=   23.08 us (warden    9.44 + stub   13.64) | traps/s=    16098 | patched   0%
+cpus=1  burn  tight   | spin 2us     | p50=    19.69 us | p99=  2281.97 us | mean=    53.93 us | cpu/trap=   19.31 us (warden    7.03 + stub   12.28) | traps/s=    18645 | patched   0%
+cpus=1  burn  tight   | futex        | p50=    14.85 us | p99=    22.67 us | mean=    41.35 us | cpu/trap=   14.51 us (warden    4.61 + stub    9.90) | traps/s=    24140 | patched   0%
+cpus=1  burn  tight   | adapt 50us   | p50=    14.11 us | p99=   114.15 us | mean=    39.80 us | cpu/trap=   14.01 us (warden    4.67 + stub    9.34) | traps/s=    25080 | patched   0%
+cpus=1  burn  tight   | adapt 20us   | p50=    15.43 us | p99=  2160.41 us | mean=    44.00 us | cpu/trap=   15.32 us (warden    4.94 + stub   10.38) | traps/s=    22740 | patched   0%
+cpus=1  burn  tight   | adapt 10us   | p50=    15.13 us | p99=   396.80 us | mean=    41.99 us | cpu/trap=   14.81 us (warden    4.70 + stub   10.11) | traps/s=    23830 | patched   0%
+cpus=1  burn  tight   | adapt 5us    | p50=    15.03 us | p99=  2148.18 us | mean=    42.77 us | cpu/trap=   14.83 us (warden    4.85 + stub    9.98) | traps/s=    23620 | patched   0%
+cpus=1  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    66.30 us | cpu/trap=   21.68 us (children rusage minus a noop run)
+cpus=1  pack  tight   | spin 50us    | p50=   236.94 us | p99=   415.35 us | mean=   235.15 us | cpu/trap=  117.60 us (warden   56.07 + stub   61.53) | traps/s=     8505 | patched   0%
+cpus=1  pack  tight   | spin 10us    | p50=    77.00 us | p99=   106.90 us | mean=    76.34 us | cpu/trap=   38.22 us (warden   15.64 + stub   22.57) | traps/s=    26178 | patched   0%
+cpus=1  pack  tight   | spin 5us     | p50=    57.36 us | p99=    81.26 us | mean=    56.85 us | cpu/trap=   28.46 us (warden   10.75 + stub   17.72) | traps/s=    35135 | patched   0%
+cpus=1  pack  tight   | spin 2us     | p50=    45.87 us | p99=    66.76 us | mean=    45.49 us | cpu/trap=   22.79 us (warden    7.90 + stub   14.89) | traps/s=    43888 | patched   0%
+cpus=1  pack  tight   | futex        | p50=    37.73 us | p99=    55.63 us | mean=    37.78 us | cpu/trap=   18.94 us (warden    6.02 + stub   12.91) | traps/s=    52825 | patched   0%
+cpus=1  pack  tight   | adapt 50us   | p50=    37.74 us | p99=    57.16 us | mean=    37.97 us | cpu/trap=   19.03 us (warden    6.06 + stub   12.97) | traps/s=    52565 | patched   0%
+cpus=1  pack  tight   | adapt 20us   | p50=    37.72 us | p99=    57.35 us | mean=    37.87 us | cpu/trap=   18.98 us (warden    6.02 + stub   12.96) | traps/s=    52695 | patched   0%
+cpus=1  pack  tight   | adapt 10us   | p50=    37.77 us | p99=    56.41 us | mean=    37.92 us | cpu/trap=   19.00 us (warden    6.04 + stub   12.96) | traps/s=    52628 | patched   0%
+cpus=1  pack  tight   | adapt 5us    | p50=    37.77 us | p99=    56.36 us | mean=    37.89 us | cpu/trap=   18.99 us (warden    6.01 + stub   12.98) | traps/s=    52680 | patched   0%
+cpus=1  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    50.02 us | cpu/trap=    8.54 us (children rusage minus a noop run)
+cpus=1  done | loadavg 1.53 1.53 0.74
+
+--- 2 CPU(s); SMT siblings of the first: cpu0:[0] cpu1:[1] ---
+cpus=2  idle  tight   | spin 50us    | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411980 | patched   0%
+cpus=2  idle  tight   | spin 10us    | p50=     2.31 us | p99=     2.65 us | mean=     2.32 us | cpu/trap=    4.72 us (warden    2.36 + stub    2.36) | traps/s=   423438 | patched   0%
+cpus=2  idle  tight   | spin 5us     | p50=     2.29 us | p99=     2.64 us | mean=     2.31 us | cpu/trap=    4.71 us (warden    2.35 + stub    2.35) | traps/s=   424845 | patched   0%
+cpus=2  idle  tight   | spin 2us     | p50=     2.32 us | p99=     3.26 us | mean=     2.36 us | cpu/trap=    4.80 us (warden    2.40 + stub    2.40) | traps/s=   415772 | patched   0%
+cpus=2  idle  tight   | futex        | p50=     9.36 us | p99=    11.71 us | mean=     9.42 us | cpu/trap=   10.69 us (warden    4.35 + stub    6.33) | traps/s=   105675 | patched   0%
+cpus=2  idle  tight   | adapt 50us   | p50=     2.30 us | p99=     2.65 us | mean=     2.32 us | cpu/trap=    4.72 us (warden    2.36 + stub    2.36) | traps/s=   423670 | patched   0%
+cpus=2  idle  tight   | adapt 20us   | p50=     2.33 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   418288 | patched   0%
+cpus=2  idle  tight   | adapt 10us   | p50=     2.29 us | p99=     2.64 us | mean=     2.31 us | cpu/trap=    4.70 us (warden    2.35 + stub    2.35) | traps/s=   425785 | patched   0%
+cpus=2  idle  tight   | adapt 5us    | p50=     2.30 us | p99=     2.66 us | mean=     2.33 us | cpu/trap=    4.74 us (warden    2.37 + stub    2.37) | traps/s=   421152 | patched   0%
+cpus=2  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.71 us | cpu/trap=    7.89 us (children rusage minus a noop run)
+cpus=2  idle  compute | spin 50us    | p50=   390.89 us | p99=   397.90 us | mean=   392.51 us | cpu/trap=  445.51 us (warden   52.92 + stub  392.59) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 10us    | p50=   391.09 us | p99=   397.25 us | mean=   392.67 us | cpu/trap=  405.76 us (warden   13.05 + stub  392.72) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 5us     | p50=   391.13 us | p99=   397.79 us | mean=   392.69 us | cpu/trap=  400.75 us (warden    8.04 + stub  392.71) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 2us     | p50=   391.73 us | p99=   397.69 us | mean=   392.92 us | cpu/trap=  398.08 us (warden    5.26 + stub  392.82) | traps/s=     2545 | patched   0%
+cpus=2  idle  compute | futex        | p50=   394.76 us | p99=   400.88 us | mean=   396.24 us | cpu/trap=  397.63 us (warden    4.86 + stub  392.77) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 50us   | p50=   394.83 us | p99=   401.07 us | mean=   396.31 us | cpu/trap=  397.94 us (warden    5.06 + stub  392.88) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 20us   | p50=   394.76 us | p99=   401.08 us | mean=   396.30 us | cpu/trap=  397.75 us (warden    4.88 + stub  392.86) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 10us   | p50=   394.72 us | p99=   401.32 us | mean=   396.29 us | cpu/trap=  397.79 us (warden    4.86 + stub  392.92) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 5us    | p50=   394.80 us | p99=   401.41 us | mean=   396.38 us | cpu/trap=  397.81 us (warden    4.91 + stub  392.90) | traps/s=     2525 | patched   0%
+cpus=2  idle  burst   | spin 50us    | p50=     2.33 us | p99=  3866.35 us | mean=    62.73 us | cpu/trap=   65.99 us (warden    3.20 + stub   62.78) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 10us    | p50=     2.40 us | p99=  3866.51 us | mean=    62.84 us | cpu/trap=   65.54 us (warden    2.66 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 5us     | p50=     2.38 us | p99=  3866.48 us | mean=    62.79 us | cpu/trap=   65.38 us (warden    2.55 + stub   62.82) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 2us     | p50=     2.35 us | p99=  3866.76 us | mean=    62.86 us | cpu/trap=   65.41 us (warden    2.53 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | futex        | p50=     9.41 us | p99=  3870.44 us | mean=    69.82 us | cpu/trap=   71.13 us (warden    4.41 + stub   66.72) | traps/s=    14400 | patched   0%
+cpus=2  idle  burst   | adapt 50us   | p50=     2.31 us | p99=  3866.64 us | mean=    62.85 us | cpu/trap=   65.98 us (warden    3.25 + stub   62.72) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 20us   | p50=     2.27 us | p99=  3866.68 us | mean=    62.81 us | cpu/trap=   65.55 us (warden    2.75 + stub   62.80) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 10us   | p50=     2.37 us | p99=  3866.78 us | mean=    62.90 us | cpu/trap=   65.57 us (warden    2.69 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 5us    | p50=     2.31 us | p99=  3866.88 us | mean=    62.86 us | cpu/trap=   65.40 us (warden    2.56 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=2  idle  wblock  | spin 50us    | p50=     2.35 us | p99=     7.17 us | mean=     2.46 us | cpu/trap=    5.79 us (warden    2.55 + stub    3.25) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 10us    | p50=     2.40 us | p99=     7.05 us | mean=     2.49 us | cpu/trap=    5.24 us (warden    2.58 + stub    2.66) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 5us     | p50=     2.39 us | p99=     7.10 us | mean=     2.50 us | cpu/trap=    5.16 us (warden    2.58 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 2us     | p50=     2.31 us | p99=    11.06 us | mean=     2.51 us | cpu/trap=    5.06 us (warden    2.52 + stub    2.54) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | futex        | p50=     9.53 us | p99=    12.14 us | mean=     9.62 us | cpu/trap=   10.94 us (warden    4.50 + stub    6.44) | traps/s=    24000 | patched   0%
+cpus=2  idle  wblock  | adapt 50us   | p50=     2.32 us | p99=     7.12 us | mean=     2.42 us | cpu/trap=    5.73 us (warden    2.51 + stub    3.21) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 20us   | p50=     2.36 us | p99=     7.10 us | mean=     2.46 us | cpu/trap=    5.34 us (warden    2.55 + stub    2.78) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 10us   | p50=     2.39 us | p99=     7.05 us | mean=     2.49 us | cpu/trap=    5.23 us (warden    2.58 + stub    2.65) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 5us    | p50=     2.28 us | p99=     7.07 us | mean=     2.40 us | cpu/trap=    4.96 us (warden    2.48 + stub    2.48) | traps/s=    28960 | patched   0%
+cpus=2  idle  fault   | spin 50us    | p50=   114.03 us | p99=   137.91 us | mean=   113.60 us | cpu/trap=  218.01 us (warden  104.59 + stub  113.42) | traps/s=     8800 | patched   0%
+cpus=2  idle  fault   | spin 10us    | p50=    33.83 us | p99=    58.14 us | mean=    34.22 us | cpu/trap=   60.35 us (warden   26.51 + stub   33.84) | traps/s=    29182 | patched   0%
+cpus=2  idle  fault   | spin 5us     | p50=    22.28 us | p99=    48.32 us | mean=    23.18 us | cpu/trap=   40.15 us (warden   17.05 + stub   23.10) | traps/s=    43072 | patched   0%
+cpus=2  idle  fault   | spin 2us     | p50=    18.32 us | p99=    41.40 us | mean=    18.69 us | cpu/trap=   30.88 us (warden   12.19 + stub   18.68) | traps/s=    53395 | patched   0%
+cpus=2  idle  fault   | futex        | p50=    19.36 us | p99=    42.31 us | mean=    19.87 us | cpu/trap=   23.24 us (warden    9.13 + stub   14.12) | traps/s=    50225 | patched   0%
+cpus=2  idle  fault   | adapt 50us   | p50=    65.01 us | p99=   116.72 us | mean=    52.91 us | cpu/trap=   88.26 us (warden   38.77 + stub   49.50) | traps/s=    18888 | patched   0%
+cpus=2  idle  fault   | adapt 20us   | p50=    34.42 us | p99=    57.89 us | mean=    30.61 us | cpu/trap=   48.86 us (warden   21.40 + stub   27.46) | traps/s=    32632 | patched   0%
+cpus=2  idle  fault   | adapt 10us   | p50=    24.52 us | p99=    42.88 us | mean=    23.36 us | cpu/trap=   36.20 us (warden   16.07 + stub   20.13) | traps/s=    42728 | patched   0%
+cpus=2  idle  fault   | adapt 5us    | p50=    14.43 us | p99=    41.50 us | mean=    14.99 us | cpu/trap=   27.86 us (warden   14.69 + stub   13.16) | traps/s=    66528 | patched   0%
+cpus=2  idle  mm      | spin 50us    | p50=     1.85 us | p99=     2.97 us | mean=     1.80 us | cpu/trap=    3.69 us (warden    1.85 + stub    1.84) | traps/s=   542015 | patched   0%
+cpus=2  idle  mm      | spin 10us    | p50=     1.86 us | p99=     2.78 us | mean=     1.80 us | cpu/trap=    3.67 us (warden    1.83 + stub    1.84) | traps/s=   543352 | patched   0%
+cpus=2  idle  mm      | spin 5us     | p50=     1.85 us | p99=     2.81 us | mean=     1.78 us | cpu/trap=    3.62 us (warden    1.80 + stub    1.82) | traps/s=   550282 | patched   0%
+cpus=2  idle  mm      | spin 2us     | p50=     1.85 us | p99=     3.49 us | mean=     1.81 us | cpu/trap=    3.68 us (warden    1.83 + stub    1.85) | traps/s=   539670 | patched   0%
+cpus=2  idle  mm      | futex        | p50=     8.93 us | p99=    11.29 us | mean=     8.91 us | cpu/trap=   10.99 us (warden    4.84 + stub    6.15) | traps/s=   111652 | patched   0%
+cpus=2  idle  mm      | adapt 50us   | p50=     1.85 us | p99=     3.00 us | mean=     1.81 us | cpu/trap=    3.69 us (warden    1.84 + stub    1.84) | traps/s=   542142 | patched   0%
+cpus=2  idle  mm      | adapt 20us   | p50=     1.78 us | p99=     2.90 us | mean=     1.76 us | cpu/trap=    3.59 us (warden    1.79 + stub    1.80) | traps/s=   555598 | patched   0%
+cpus=2  idle  mm      | adapt 10us   | p50=     1.85 us | p99=     2.77 us | mean=     1.79 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   545688 | patched   0%
+cpus=2  idle  mm      | adapt 5us    | p50=     1.79 us | p99=     2.91 us | mean=     1.77 us | cpu/trap=    3.59 us (warden    1.79 + stub    1.80) | traps/s=   553892 | patched   0%
+cpus=2  split tight   | spin 50us    | p50=     2.38 us | p99=     2.72 us | mean=     2.40 us | cpu/trap=    4.87 us (warden    2.44 + stub    2.44) | traps/s=   410305 | patched   0%
+cpus=2  split tight   | spin 10us    | p50=     2.39 us | p99=     2.74 us | mean=     2.41 us | cpu/trap=    4.90 us (warden    2.45 + stub    2.45) | traps/s=   407908 | patched   0%
+cpus=2  split tight   | spin 5us     | p50=     2.32 us | p99=     2.67 us | mean=     2.34 us | cpu/trap=    4.76 us (warden    2.38 + stub    2.38) | traps/s=   420025 | patched   0%
+cpus=2  split tight   | spin 2us     | p50=     2.35 us | p99=     3.27 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411245 | patched   0%
+cpus=2  split tight   | futex        | p50=     9.44 us | p99=    11.77 us | mean=     9.50 us | cpu/trap=   10.92 us (warden    4.47 + stub    6.45) | traps/s=   104862 | patched   0%
+cpus=2  split tight   | adapt 50us   | p50=     2.38 us | p99=     2.72 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411172 | patched   0%
+cpus=2  split tight   | adapt 20us   | p50=     2.40 us | p99=     2.74 us | mean=     2.42 us | cpu/trap=    4.91 us (warden    2.46 + stub    2.46) | traps/s=   407235 | patched   0%
+cpus=2  split tight   | adapt 10us   | p50=     2.30 us | p99=     2.66 us | mean=     2.32 us | cpu/trap=    4.72 us (warden    2.36 + stub    2.36) | traps/s=   423982 | patched   0%
+cpus=2  split tight   | adapt 5us    | p50=     2.46 us | p99=     2.83 us | mean=     2.50 us | cpu/trap=    5.07 us (warden    2.53 + stub    2.53) | traps/s=   393398 | patched   0%
+cpus=2  split burst   | spin 50us    | p50=     2.33 us | p99=  3866.23 us | mean=    62.75 us | cpu/trap=   65.99 us (warden    3.20 + stub   62.80) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 10us    | p50=     2.45 us | p99=  3866.21 us | mean=    62.86 us | cpu/trap=   65.60 us (warden    2.70 + stub   62.90) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 5us     | p50=     2.32 us | p99=  3866.14 us | mean=    62.74 us | cpu/trap=   65.27 us (warden    2.49 + stub   62.78) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 2us     | p50=     2.34 us | p99=  3866.47 us | mean=    62.84 us | cpu/trap=   65.37 us (warden    2.52 + stub   62.86) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | futex        | p50=     9.42 us | p99=  3870.18 us | mean=    69.82 us | cpu/trap=   71.17 us (warden    4.48 + stub   66.69) | traps/s=    14400 | patched   0%
+cpus=2  split burst   | adapt 50us   | p50=     2.34 us | p99=  3866.63 us | mean=    62.87 us | cpu/trap=   66.07 us (warden    3.28 + stub   62.78) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 20us   | p50=     2.36 us | p99=  3866.75 us | mean=    62.89 us | cpu/trap=   65.71 us (warden    2.83 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 10us   | p50=     2.32 us | p99=  3866.76 us | mean=    62.86 us | cpu/trap=   65.47 us (warden    2.63 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 5us    | p50=     2.33 us | p99=  3866.57 us | mean=    62.86 us | cpu/trap=   65.40 us (warden    2.56 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=2  split mm      | spin 50us    | p50=     1.78 us | p99=     2.88 us | mean=     1.74 us | cpu/trap=    3.57 us (warden    1.78 + stub    1.78) | traps/s=   560645 | patched   0%
+cpus=2  split mm      | spin 10us    | p50=     1.86 us | p99=     2.90 us | mean=     1.81 us | cpu/trap=    3.68 us (warden    1.84 + stub    1.84) | traps/s=   542010 | patched   0%
+cpus=2  split mm      | spin 5us     | p50=     1.79 us | p99=     2.73 us | mean=     1.77 us | cpu/trap=    3.60 us (warden    1.80 + stub    1.81) | traps/s=   552608 | patched   0%
+cpus=2  split mm      | spin 2us     | p50=     1.78 us | p99=     3.48 us | mean=     1.79 us | cpu/trap=    3.63 us (warden    1.80 + stub    1.82) | traps/s=   548050 | patched   0%
+cpus=2  split mm      | futex        | p50=     8.91 us | p99=    11.07 us | mean=     8.86 us | cpu/trap=   10.97 us (warden    4.80 + stub    6.16) | traps/s=   112305 | patched   0%
+cpus=2  split mm      | adapt 50us   | p50=     1.91 us | p99=     3.02 us | mean=     1.87 us | cpu/trap=    3.83 us (warden    1.91 + stub    1.91) | traps/s=   522792 | patched   0%
+cpus=2  split mm      | adapt 20us   | p50=     1.80 us | p99=     2.79 us | mean=     1.78 us | cpu/trap=    3.64 us (warden    1.82 + stub    1.82) | traps/s=   548298 | patched   0%
+cpus=2  split mm      | adapt 10us   | p50=     1.90 us | p99=     3.10 us | mean=     1.87 us | cpu/trap=    3.81 us (warden    1.90 + stub    1.91) | traps/s=   523265 | patched   0%
+cpus=2  split mm      | adapt 5us    | p50=     1.81 us | p99=     2.87 us | mean=     1.79 us | cpu/trap=    3.64 us (warden    1.81 + stub    1.83) | traps/s=   545408 | patched   0%
+cpus=2  burn  tight   | spin 50us    | p50=    66.63 us | p99=  2872.81 us | mean=   147.18 us | cpu/trap=   88.26 us (warden   42.82 + stub   45.45) | traps/s=     6792 | patched   0%
+cpus=2  burn  tight   | spin 10us    | p50=    24.53 us | p99=    43.00 us | mean=    50.18 us | cpu/trap=   29.06 us (warden   11.71 + stub   17.35) | traps/s=    19898 | patched   0%
+cpus=2  burn  tight   | spin 5us     | p50=    23.49 us | p99=    32.42 us | mean=    38.26 us | cpu/trap=   22.06 us (warden    8.23 + stub   13.83) | traps/s=    26145 | patched   0%
+cpus=2  burn  tight   | spin 2us     | p50=    20.33 us | p99=    28.08 us | mean=    33.07 us | cpu/trap=   18.63 us (warden    6.83 + stub   11.80) | traps/s=    30320 | patched   0%
+cpus=2  burn  tight   | futex        | p50=    16.26 us | p99=    23.43 us | mean=    28.12 us | cpu/trap=   15.20 us (warden    5.23 + stub    9.97) | traps/s=    35645 | patched   0%
+cpus=2  burn  tight   | adapt 50us   | p50=    15.40 us | p99=    23.70 us | mean=    28.29 us | cpu/trap=   15.35 us (warden    5.03 + stub   10.32) | traps/s=    35268 | patched   0%
+cpus=2  burn  tight   | adapt 20us   | p50=    15.89 us | p99=    23.61 us | mean=    27.95 us | cpu/trap=   15.21 us (warden    5.10 + stub   10.11) | traps/s=    35688 | patched   0%
+cpus=2  burn  tight   | adapt 10us   | p50=    15.90 us | p99=    23.42 us | mean=    27.52 us | cpu/trap=   15.00 us (warden    5.09 + stub    9.91) | traps/s=    36242 | patched   0%
+cpus=2  burn  tight   | adapt 5us    | p50=    15.80 us | p99=    23.35 us | mean=    27.58 us | cpu/trap=   14.91 us (warden    5.14 + stub    9.77) | traps/s=    36338 | patched   0%
+cpus=2  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    52.08 us | cpu/trap=   27.58 us (children rusage minus a noop run)
+cpus=2  pack  tight   | spin 50us    | p50=     2.37 us | p99=     2.77 us | mean=     9.75 us | cpu/trap=    4.96 us (warden    2.48 + stub    2.48) | traps/s=   408780 | patched   0%
+cpus=2  pack  tight   | spin 10us    | p50=    78.08 us | p99=   108.23 us | mean=    77.37 us | cpu/trap=   38.73 us (warden   15.77 + stub   22.95) | traps/s=    51648 | patched   0%
+cpus=2  pack  tight   | spin 5us     | p50=    17.59 us | p99=   129.96 us | mean=    43.30 us | cpu/trap=   21.69 us (warden    9.20 + stub   12.50) | traps/s=    92225 | patched   0%
+cpus=2  pack  tight   | spin 2us     | p50=    16.14 us | p99=   106.73 us | mean=    37.41 us | cpu/trap=   18.75 us (warden    6.49 + stub   12.25) | traps/s=   106702 | patched   0%
+cpus=2  pack  tight   | futex        | p50=    14.52 us | p99=    90.39 us | mean=    32.69 us | cpu/trap=   16.39 us (warden    4.59 + stub   11.80) | traps/s=   122085 | patched   0%
+cpus=2  pack  tight   | adapt 50us   | p50=     2.36 us | p99=    66.49 us | mean=    18.64 us | cpu/trap=    9.44 us (warden    3.64 + stub    5.80) | traps/s=   214100 | patched   0%
+cpus=2  pack  tight   | adapt 20us   | p50=     2.45 us | p99=    44.65 us | mean=    13.95 us | cpu/trap=    7.14 us (warden    3.02 + stub    4.11) | traps/s=   282435 | patched   0%
+cpus=2  pack  tight   | adapt 10us   | p50=    39.50 us | p99=    58.62 us | mean=    39.35 us | cpu/trap=   19.72 us (warden    6.15 + stub   13.57) | traps/s=   101445 | patched   0%
+cpus=2  pack  tight   | adapt 5us    | p50=    15.15 us | p99=    91.38 us | mean=    33.90 us | cpu/trap=   16.99 us (warden    4.67 + stub   12.32) | traps/s=   117725 | patched   0%
+cpus=2  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    51.58 us | cpu/trap=   34.34 us (children rusage minus a noop run)
+cpus=2  done | loadavg 2.25 1.68 0.83
+
+--- 4 CPU(s); SMT siblings of the first: cpu0:[0] cpu1:[1] cpu2:[2] cpu3:[3] ---
+cpus=4  idle  tight   | spin 50us    | p50=     2.33 us | p99=     2.67 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   418825 | patched   0%
+cpus=4  idle  tight   | spin 10us    | p50=     2.33 us | p99=     2.67 us | mean=     2.34 us | cpu/trap=    4.77 us (warden    2.38 + stub    2.38) | traps/s=   419392 | patched   0%
+cpus=4  idle  tight   | spin 5us     | p50=     2.35 us | p99=     2.69 us | mean=     2.37 us | cpu/trap=    4.82 us (warden    2.41 + stub    2.41) | traps/s=   415115 | patched   0%
+cpus=4  idle  tight   | spin 2us     | p50=     2.35 us | p99=     3.25 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   410840 | patched   0%
+cpus=4  idle  tight   | futex        | p50=     9.45 us | p99=    11.82 us | mean=     9.52 us | cpu/trap=   10.79 us (warden    4.38 + stub    6.41) | traps/s=   104545 | patched   0%
+cpus=4  idle  tight   | adapt 50us   | p50=     2.29 us | p99=     2.64 us | mean=     2.31 us | cpu/trap=    4.70 us (warden    2.35 + stub    2.35) | traps/s=   425198 | patched   0%
+cpus=4  idle  tight   | adapt 20us   | p50=     2.32 us | p99=     2.66 us | mean=     2.34 us | cpu/trap=    4.75 us (warden    2.38 + stub    2.38) | traps/s=   420565 | patched   0%
+cpus=4  idle  tight   | adapt 10us   | p50=     2.38 us | p99=     2.73 us | mean=     2.40 us | cpu/trap=    4.89 us (warden    2.45 + stub    2.44) | traps/s=   408972 | patched   0%
+cpus=4  idle  tight   | adapt 5us    | p50=     2.38 us | p99=     2.73 us | mean=     2.41 us | cpu/trap=    4.90 us (warden    2.45 + stub    2.45) | traps/s=   407635 | patched   0%
+cpus=4  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.67 us | cpu/trap=    4.03 us (children rusage minus a noop run)
+cpus=4  idle  compute | spin 50us    | p50=   391.11 us | p99=   398.44 us | mean=   392.77 us | cpu/trap=  445.83 us (warden   52.98 + stub  392.85) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 10us    | p50=   391.11 us | p99=   397.88 us | mean=   392.69 us | cpu/trap=  405.77 us (warden   13.03 + stub  392.74) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 5us     | p50=   391.24 us | p99=   397.75 us | mean=   392.82 us | cpu/trap=  401.01 us (warden    8.16 + stub  392.85) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 2us     | p50=   391.67 us | p99=   398.19 us | mean=   392.89 us | cpu/trap=  398.13 us (warden    5.28 + stub  392.85) | traps/s=     2545 | patched   0%
+cpus=4  idle  compute | futex        | p50=   394.75 us | p99=   401.70 us | mean=   396.37 us | cpu/trap=  397.74 us (warden    4.85 + stub  392.89) | traps/s=     2525 | patched   0%
+cpus=4  idle  compute | adapt 50us   | p50=   395.10 us | p99=   401.57 us | mean=   396.60 us | cpu/trap=  398.19 us (warden    5.23 + stub  392.96) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 20us   | p50=   395.04 us | p99=   401.95 us | mean=   396.54 us | cpu/trap=  398.13 us (warden    5.17 + stub  392.97) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 10us   | p50=   395.18 us | p99=   401.46 us | mean=   396.70 us | cpu/trap=  398.12 us (warden    5.10 + stub  393.03) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 5us    | p50=   395.12 us | p99=   401.68 us | mean=   396.56 us | cpu/trap=  397.98 us (warden    5.03 + stub  392.95) | traps/s=     2522 | patched   0%
+cpus=4  idle  burst   | spin 50us    | p50=     2.32 us | p99=  3866.47 us | mean=    62.74 us | cpu/trap=   65.99 us (warden    3.20 + stub   62.79) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 10us    | p50=     2.31 us | p99=  3866.29 us | mean=    62.72 us | cpu/trap=   65.32 us (warden    2.56 + stub   62.76) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 5us     | p50=     2.32 us | p99=  3866.10 us | mean=    62.72 us | cpu/trap=   65.25 us (warden    2.49 + stub   62.76) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 2us     | p50=     2.31 us | p99=  3866.55 us | mean=    62.82 us | cpu/trap=   65.32 us (warden    2.49 + stub   62.83) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | futex        | p50=     9.51 us | p99=  3870.04 us | mean=    69.94 us | cpu/trap=   71.20 us (warden    4.47 + stub   66.72) | traps/s=    14400 | patched   0%
+cpus=4  idle  burst   | adapt 50us   | p50=     2.36 us | p99=  3867.08 us | mean=    62.91 us | cpu/trap=   66.16 us (warden    3.31 + stub   62.86) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 20us   | p50=     2.34 us | p99=  3866.71 us | mean=    62.88 us | cpu/trap=   65.68 us (warden    2.81 + stub   62.87) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 10us   | p50=     2.35 us | p99=  3866.89 us | mean=    62.90 us | cpu/trap=   65.56 us (warden    2.67 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 5us    | p50=     2.37 us | p99=  3866.74 us | mean=    62.93 us | cpu/trap=   65.53 us (warden    2.62 + stub   62.91) | traps/s=    16000 | patched   0%
+cpus=4  idle  wblock  | spin 50us    | p50=     2.30 us | p99=     7.23 us | mean=     2.40 us | cpu/trap=    5.69 us (warden    2.49 + stub    3.19) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 10us    | p50=     2.40 us | p99=     7.26 us | mean=     2.51 us | cpu/trap=    5.27 us (warden    2.60 + stub    2.67) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 5us     | p50=     2.39 us | p99=     7.19 us | mean=     2.50 us | cpu/trap=    5.16 us (warden    2.58 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 2us     | p50=     2.40 us | p99=    11.09 us | mean=     2.60 us | cpu/trap=    5.25 us (warden    2.61 + stub    2.63) | traps/s=    28800 | patched   0%
+cpus=4  idle  wblock  | futex        | p50=     9.51 us | p99=    12.09 us | mean=     9.59 us | cpu/trap=   10.94 us (warden    4.49 + stub    6.45) | traps/s=    24000 | patched   0%
+cpus=4  idle  wblock  | adapt 50us   | p50=     2.38 us | p99=     7.30 us | mean=     2.49 us | cpu/trap=    5.86 us (warden    2.58 + stub    3.28) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 20us   | p50=     2.38 us | p99=     7.17 us | mean=     2.48 us | cpu/trap=    5.38 us (warden    2.57 + stub    2.80) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 10us   | p50=     2.43 us | p99=     7.34 us | mean=     2.54 us | cpu/trap=    5.32 us (warden    2.62 + stub    2.70) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 5us    | p50=     2.45 us | p99=     7.26 us | mean=     2.56 us | cpu/trap=    5.29 us (warden    2.65 + stub    2.64) | traps/s=    28960 | patched   0%
+cpus=4  idle  fault   | spin 50us    | p50=     5.54 us | p99=    33.97 us | mean=     6.03 us | cpu/trap=   18.21 us (warden    6.07 + stub   12.13) | traps/s=   164642 | patched   0%
+cpus=4  idle  fault   | spin 10us    | p50=     5.58 us | p99=    38.64 us | mean=     6.21 us | cpu/trap=   18.01 us (warden    5.95 + stub   12.06) | traps/s=   160112 | patched   0%
+cpus=4  idle  fault   | spin 5us     | p50=    12.26 us | p99=    44.91 us | mean=    11.00 us | cpu/trap=   28.21 us (warden   10.56 + stub   17.65) | traps/s=    90582 | patched   0%
+cpus=4  idle  fault   | spin 2us     | p50=    20.62 us | p99=    49.89 us | mean=    21.14 us | cpu/trap=   32.94 us (warden   13.75 + stub   19.19) | traps/s=    47205 | patched   0%
+cpus=4  idle  fault   | futex        | p50=    20.28 us | p99=    49.85 us | mean=    20.86 us | cpu/trap=   24.23 us (warden    9.34 + stub   14.89) | traps/s=    47835 | patched   0%
+cpus=4  idle  fault   | adapt 50us   | p50=     5.53 us | p99=    33.91 us | mean=     6.02 us | cpu/trap=   18.18 us (warden    6.06 + stub   12.12) | traps/s=   164972 | patched   0%
+cpus=4  idle  fault   | adapt 20us   | p50=     5.59 us | p99=    38.27 us | mean=     6.39 us | cpu/trap=   18.49 us (warden    6.19 + stub   12.30) | traps/s=   155530 | patched   0%
+cpus=4  idle  fault   | adapt 10us   | p50=     5.65 us | p99=    38.44 us | mean=     6.44 us | cpu/trap=   18.31 us (warden    6.08 + stub   12.23) | traps/s=   154348 | patched   0%
+cpus=4  idle  fault   | adapt 5us    | p50=    12.49 us | p99=    46.17 us | mean=    13.34 us | cpu/trap=   22.76 us (warden   12.62 + stub   10.14) | traps/s=    74715 | patched   0%
+cpus=4  idle  mm      | spin 50us    | p50=     1.80 us | p99=     2.89 us | mean=     1.77 us | cpu/trap=    3.61 us (warden    1.81 + stub    1.80) | traps/s=   553335 | patched   0%
+cpus=4  idle  mm      | spin 10us    | p50=     1.82 us | p99=     2.91 us | mean=     1.80 us | cpu/trap=    3.68 us (warden    1.83 + stub    1.84) | traps/s=   542485 | patched   0%
+cpus=4  idle  mm      | spin 5us     | p50=     1.82 us | p99=     2.75 us | mean=     1.77 us | cpu/trap=    3.61 us (warden    1.80 + stub    1.81) | traps/s=   552192 | patched   0%
+cpus=4  idle  mm      | spin 2us     | p50=     1.87 us | p99=     3.57 us | mean=     1.84 us | cpu/trap=    3.74 us (warden    1.86 + stub    1.88) | traps/s=   532430 | patched   0%
+cpus=4  idle  mm      | futex        | p50=     9.06 us | p99=    11.25 us | mean=     9.02 us | cpu/trap=   11.06 us (warden    4.83 + stub    6.22) | traps/s=   110412 | patched   0%
+cpus=4  idle  mm      | adapt 50us   | p50=     1.80 us | p99=     2.80 us | mean=     1.76 us | cpu/trap=    3.60 us (warden    1.80 + stub    1.80) | traps/s=   555038 | patched   0%
+cpus=4  idle  mm      | adapt 20us   | p50=     1.90 us | p99=     3.01 us | mean=     1.86 us | cpu/trap=    3.80 us (warden    1.90 + stub    1.90) | traps/s=   525838 | patched   0%
+cpus=4  idle  mm      | adapt 10us   | p50=     1.93 us | p99=     2.90 us | mean=     1.88 us | cpu/trap=    3.82 us (warden    1.91 + stub    1.92) | traps/s=   521375 | patched   0%
+cpus=4  idle  mm      | adapt 5us    | p50=     1.81 us | p99=     2.77 us | mean=     1.80 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   544725 | patched   0%
+cpus=4  split tight   | spin 50us    | p50=     2.40 us | p99=     2.75 us | mean=     2.42 us | cpu/trap=    4.93 us (warden    2.46 + stub    2.46) | traps/s=   405768 | patched   0%
+cpus=4  split tight   | spin 10us    | p50=     2.31 us | p99=     2.66 us | mean=     2.33 us | cpu/trap=    4.74 us (warden    2.37 + stub    2.37) | traps/s=   421610 | patched   0%
+cpus=4  split tight   | spin 5us     | p50=     2.40 us | p99=     2.75 us | mean=     2.42 us | cpu/trap=    4.92 us (warden    2.46 + stub    2.46) | traps/s=   406138 | patched   0%
+cpus=4  split tight   | spin 2us     | p50=     2.32 us | p99=     3.27 us | mean=     2.36 us | cpu/trap=    4.79 us (warden    2.39 + stub    2.40) | traps/s=   416808 | patched   0%
+cpus=4  split tight   | futex        | p50=     9.68 us | p99=    12.11 us | mean=     9.74 us | cpu/trap=   11.09 us (warden    4.62 + stub    6.47) | traps/s=   102260 | patched   0%
+cpus=4  split tight   | adapt 50us   | p50=     2.33 us | p99=     2.67 us | mean=     2.34 us | cpu/trap=    4.77 us (warden    2.38 + stub    2.38) | traps/s=   419385 | patched   0%
+cpus=4  split tight   | adapt 20us   | p50=     2.40 us | p99=     2.75 us | mean=     2.42 us | cpu/trap=    4.92 us (warden    2.46 + stub    2.46) | traps/s=   406162 | patched   0%
+cpus=4  split tight   | adapt 10us   | p50=     2.37 us | p99=     2.72 us | mean=     2.39 us | cpu/trap=    4.87 us (warden    2.43 + stub    2.43) | traps/s=   411045 | patched   0%
+cpus=4  split tight   | adapt 5us    | p50=     2.33 us | p99=     2.71 us | mean=     2.37 us | cpu/trap=    4.81 us (warden    2.41 + stub    2.40) | traps/s=   415280 | patched   0%
+cpus=4  split burst   | spin 50us    | p50=     2.35 us | p99=  3866.15 us | mean=    62.75 us | cpu/trap=   65.93 us (warden    3.21 + stub   62.72) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 10us    | p50=     2.36 us | p99=  3866.28 us | mean=    62.76 us | cpu/trap=   65.41 us (warden    2.61 + stub   62.80) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 5us     | p50=     2.38 us | p99=  3866.30 us | mean=    62.79 us | cpu/trap=   65.38 us (warden    2.55 + stub   62.83) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 2us     | p50=     2.40 us | p99=  3866.75 us | mean=    62.97 us | cpu/trap=   65.58 us (warden    2.62 + stub   62.96) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | futex        | p50=     9.75 us | p99=  3870.51 us | mean=    70.00 us | cpu/trap=   71.32 us (warden    4.55 + stub   66.77) | traps/s=    14278 | patched   0%
+cpus=4  split burst   | adapt 50us   | p50=     2.42 us | p99=  3866.81 us | mean=    62.95 us | cpu/trap=   66.18 us (warden    3.36 + stub   62.82) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 20us   | p50=     2.34 us | p99=  3866.81 us | mean=    62.89 us | cpu/trap=   65.69 us (warden    2.82 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 10us   | p50=     2.39 us | p99=  3866.73 us | mean=    62.92 us | cpu/trap=   65.61 us (warden    2.70 + stub   62.91) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 5us    | p50=     2.39 us | p99=  3866.72 us | mean=    62.93 us | cpu/trap=   65.55 us (warden    2.64 + stub   62.91) | traps/s=    16000 | patched   0%
+cpus=4  split mm      | spin 50us    | p50=     1.78 us | p99=     2.88 us | mean=     1.75 us | cpu/trap=    3.58 us (warden    1.79 + stub    1.79) | traps/s=   558680 | patched   0%
+cpus=4  split mm      | spin 10us    | p50=     1.95 us | p99=     2.88 us | mean=     1.87 us | cpu/trap=    3.80 us (warden    1.90 + stub    1.91) | traps/s=   524312 | patched   0%
+cpus=4  split mm      | spin 5us     | p50=     1.78 us | p99=     2.76 us | mean=     1.76 us | cpu/trap=    3.58 us (warden    1.78 + stub    1.80) | traps/s=   556630 | patched   0%
+cpus=4  split mm      | spin 2us     | p50=     1.85 us | p99=     3.45 us | mean=     1.84 us | cpu/trap=    3.74 us (warden    1.86 + stub    1.88) | traps/s=   531200 | patched   0%
+cpus=4  split mm      | futex        | p50=     9.09 us | p99=    11.30 us | mean=     9.04 us | cpu/trap=   11.14 us (warden    4.96 + stub    6.18) | traps/s=   110080 | patched   0%
+cpus=4  split mm      | adapt 50us   | p50=     1.81 us | p99=     2.74 us | mean=     1.78 us | cpu/trap=    3.64 us (warden    1.82 + stub    1.82) | traps/s=   549092 | patched   0%
+cpus=4  split mm      | adapt 20us   | p50=     1.88 us | p99=     2.93 us | mean=     1.84 us | cpu/trap=    3.75 us (warden    1.87 + stub    1.88) | traps/s=   532550 | patched   0%
+cpus=4  split mm      | adapt 10us   | p50=     1.94 us | p99=     2.83 us | mean=     1.89 us | cpu/trap=    3.84 us (warden    1.91 + stub    1.92) | traps/s=   519252 | patched   0%
+cpus=4  split mm      | adapt 5us    | p50=     1.86 us | p99=     3.02 us | mean=     1.84 us | cpu/trap=    3.74 us (warden    1.86 + stub    1.88) | traps/s=   531488 | patched   0%
+cpus=4  burn  tight   | spin 50us    | p50=   111.94 us | p99=  2803.39 us | mean=   160.60 us | cpu/trap=   90.07 us (warden   42.34 + stub   47.73) | traps/s=     6225 | patched   0%
+cpus=4  burn  tight   | spin 10us    | p50=    21.51 us | p99=    38.96 us | mean=    43.25 us | cpu/trap=   25.02 us (warden   11.00 + stub   14.02) | traps/s=    23080 | patched   0%
+cpus=4  burn  tight   | spin 5us     | p50=    16.69 us | p99=    25.28 us | mean=    18.40 us | cpu/trap=   17.10 us (warden    8.03 + stub    9.07) | traps/s=    54120 | patched   0%
+cpus=4  burn  tight   | spin 2us     | p50=    14.00 us | p99=    20.22 us | mean=    14.16 us | cpu/trap=   13.92 us (warden    5.26 + stub    8.65) | traps/s=    70278 | patched   0%
+cpus=4  burn  tight   | futex        | p50=    16.00 us | p99=  2000.05 us | mean=    80.88 us | cpu/trap=   15.93 us (warden    5.41 + stub   10.51) | traps/s=    12352 | patched   0%
+cpus=4  burn  tight   | adapt 50us   | p50=    15.67 us | p99=    24.89 us | mean=    35.32 us | cpu/trap=   15.01 us (warden    5.18 + stub    9.83) | traps/s=    28258 | patched   0%
+cpus=4  burn  tight   | adapt 20us   | p50=    14.22 us | p99=    22.34 us | mean=    29.34 us | cpu/trap=   13.96 us (warden    4.89 + stub    9.07) | traps/s=    34005 | patched   0%
+cpus=4  burn  tight   | adapt 10us   | p50=    17.43 us | p99=  2000.11 us | mean=    83.54 us | cpu/trap=   16.31 us (warden    5.40 + stub   10.91) | traps/s=    11960 | patched   0%
+cpus=4  burn  tight   | adapt 5us    | p50=    16.98 us | p99=    24.25 us | mean=    34.09 us | cpu/trap=   15.76 us (warden    5.29 + stub   10.47) | traps/s=    29478 | patched   0%
+cpus=4  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=   150.92 us | cpu/trap=   27.10 us (children rusage minus a noop run)
+cpus=4  pack  tight   | spin 50us    | p50=   237.28 us | p99=   598.59 us | mean=   233.29 us | cpu/trap=  116.70 us (warden   55.99 + stub   60.72) | traps/s=    34298 | patched   0%
+cpus=4  pack  tight   | spin 10us    | p50=     2.47 us | p99=   143.48 us | mean=    36.65 us | cpu/trap=   18.39 us (warden    8.15 + stub   10.24) | traps/s=   217558 | patched   0%
+cpus=4  pack  tight   | spin 5us     | p50=    16.52 us | p99=   127.14 us | mean=    34.48 us | cpu/trap=   17.23 us (warden    7.19 + stub   10.04) | traps/s=   231605 | patched   0%
+cpus=4  pack  tight   | spin 2us     | p50=    46.57 us | p99=    97.64 us | mean=    43.14 us | cpu/trap=   21.61 us (warden    7.44 + stub   14.17) | traps/s=   185128 | patched   0%
+cpus=4  pack  tight   | futex        | p50=    38.67 us | p99=    81.96 us | mean=    36.84 us | cpu/trap=   18.46 us (warden    5.60 + stub   12.86) | traps/s=   216722 | patched   0%
+cpus=4  pack  tight   | adapt 50us   | p50=    38.79 us | p99=    72.46 us | mean=    37.71 us | cpu/trap=   18.89 us (warden    5.87 + stub   13.02) | traps/s=   211700 | patched   0%
+cpus=4  pack  tight   | adapt 20us   | p50=    13.21 us | p99=    86.16 us | mean=    28.38 us | cpu/trap=   14.23 us (warden    4.49 + stub    9.74) | traps/s=   281005 | patched   0%
+cpus=4  pack  tight   | adapt 10us   | p50=    31.43 us | p99=    82.02 us | mean=    32.00 us | cpu/trap=   16.04 us (warden    4.93 + stub   11.11) | traps/s=   249485 | patched   0%
+cpus=4  pack  tight   | adapt 5us    | p50=    38.71 us | p99=    86.57 us | mean=    35.72 us | cpu/trap=   17.90 us (warden    5.30 + stub   12.60) | traps/s=   223512 | patched   0%
+cpus=4  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    42.62 us | cpu/trap=   21.34 us (children rusage minus a noop run)
+cpus=4  done | loadavg 3.83 2.09 1.01
+step=systrap_wait-1 exit=0
+
+--- systrap_wait run 2 ---
+=== SeccompTrapPlatform hand-off wait policies ===
+allowed CPUs: 4 | loadavg 3.83 2.09 1.01 | window 400 ms after 50 ms warm-up | burn = 2 busy threads per CPU | pack = 2 sandboxes per CPU
+runsc: runsc version release-20261123.2; spec: 1.2.1
+rvisor syscall path: SIGSYS trap only (arm64 does not patch syscall sites)
+
+--- 1 CPU(s); SMT siblings of the first: cpu0:[0] ---
+cpus=1  idle  tight   | spin 50us    | p50=   112.21 us | p99=   117.87 us | mean=   108.19 us | cpu/trap=  108.30 us (warden   54.14 + stub   54.15) | traps/s=     9238 | patched   0%
+cpus=1  idle  tight   | spin 10us    | p50=    30.57 us | p99=    35.18 us | mean=    27.68 us | cpu/trap=   27.76 us (warden   13.87 + stub   13.88) | traps/s=    36032 | patched   0%
+cpus=1  idle  tight   | spin 5us     | p50=    16.19 us | p99=    22.54 us | mean=    16.78 us | cpu/trap=   16.85 us (warden    8.26 + stub    8.59) | traps/s=    59370 | patched   0%
+cpus=1  idle  tight   | spin 2us     | p50=    12.35 us | p99=    17.87 us | mean=    12.72 us | cpu/trap=   12.79 us (warden    5.33 + stub    7.46) | traps/s=    78182 | patched   0%
+cpus=1  idle  tight   | futex        | p50=    11.72 us | p99=    16.06 us | mean=    11.30 us | cpu/trap=   11.37 us (warden    3.40 + stub    7.97) | traps/s=    87960 | patched   0%
+cpus=1  idle  tight   | adapt 50us   | p50=    10.18 us | p99=    15.22 us | mean=    10.44 us | cpu/trap=   10.51 us (warden    2.84 + stub    7.67) | traps/s=    95142 | patched   0%
+cpus=1  idle  tight   | adapt 20us   | p50=     9.53 us | p99=    14.52 us | mean=     9.76 us | cpu/trap=    9.83 us (warden    3.02 + stub    6.82) | traps/s=   101720 | patched   0%
+cpus=1  idle  tight   | adapt 10us   | p50=     9.88 us | p99=    14.73 us | mean=     9.90 us | cpu/trap=    9.97 us (warden    3.23 + stub    6.74) | traps/s=   100298 | patched   0%
+cpus=1  idle  tight   | adapt 5us    | p50=    10.53 us | p99=    15.64 us | mean=    10.79 us | cpu/trap=   10.87 us (warden    3.35 + stub    7.52) | traps/s=    92032 | patched   0%
+cpus=1  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=    16.46 us | cpu/trap=    4.82 us (children rusage minus a noop run)
+cpus=1  idle  compute | spin 50us    | p50=   454.12 us | p99=   507.65 us | mean=   459.35 us | cpu/trap=  459.45 us (warden   53.40 + stub  406.05) | traps/s=     2178 | patched   0%
+cpus=1  idle  compute | spin 10us    | p50=   412.36 us | p99=   439.53 us | mean=   416.34 us | cpu/trap=  416.46 us (warden   13.24 + stub  403.22) | traps/s=     2402 | patched   0%
+cpus=1  idle  compute | spin 5us     | p50=   408.78 us | p99=   433.74 us | mean=   413.30 us | cpu/trap=  413.39 us (warden    8.57 + stub  404.82) | traps/s=     2420 | patched   0%
+cpus=1  idle  compute | spin 2us     | p50=   406.67 us | p99=   433.58 us | mean=   410.58 us | cpu/trap=  410.74 us (warden    5.57 + stub  405.17) | traps/s=     2438 | patched   0%
+cpus=1  idle  compute | futex        | p50=   399.92 us | p99=   428.65 us | mean=   403.49 us | cpu/trap=  403.67 us (warden    3.28 + stub  400.38) | traps/s=     2480 | patched   0%
+cpus=1  idle  compute | adapt 50us   | p50=   400.17 us | p99=   432.09 us | mean=   403.63 us | cpu/trap=  403.79 us (warden    3.60 + stub  400.19) | traps/s=     2478 | patched   0%
+cpus=1  idle  compute | adapt 20us   | p50=   400.39 us | p99=   428.52 us | mean=   404.04 us | cpu/trap=  404.22 us (warden    3.49 + stub  400.72) | traps/s=     2475 | patched   0%
+cpus=1  idle  compute | adapt 10us   | p50=   399.76 us | p99=   432.08 us | mean=   403.85 us | cpu/trap=  403.97 us (warden    3.42 + stub  400.55) | traps/s=     2478 | patched   0%
+cpus=1  idle  compute | adapt 5us    | p50=   399.81 us | p99=   427.34 us | mean=   403.48 us | cpu/trap=  403.63 us (warden    3.39 + stub  400.25) | traps/s=     2480 | patched   0%
+cpus=1  idle  burst   | spin 50us    | p50=   111.45 us | p99=  3949.19 us | mean=   167.78 us | cpu/trap=  167.87 us (warden   53.94 + stub  113.94) | traps/s=     5958 | patched   0%
+cpus=1  idle  burst   | spin 10us    | p50=    30.25 us | p99=  3919.66 us | mean=    88.82 us | cpu/trap=   88.91 us (warden   13.84 + stub   75.07) | traps/s=    11285 | patched   0%
+cpus=1  idle  burst   | spin 5us     | p50=    16.86 us | p99=  3904.03 us | mean=    77.74 us | cpu/trap=   77.83 us (warden    8.19 + stub   69.64) | traps/s=    12960 | patched   0%
+cpus=1  idle  burst   | spin 2us     | p50=    14.21 us | p99=  3902.45 us | mean=    74.90 us | cpu/trap=   74.99 us (warden    5.44 + stub   69.55) | traps/s=    13440 | patched   0%
+cpus=1  idle  burst   | futex        | p50=    12.48 us | p99=  3898.77 us | mean=    73.19 us | cpu/trap=   73.28 us (warden    3.47 + stub   69.81) | traps/s=    13745 | patched   0%
+cpus=1  idle  burst   | adapt 50us   | p50=    12.36 us | p99=  3895.88 us | mean=    72.75 us | cpu/trap=   72.83 us (warden    3.45 + stub   69.39) | traps/s=    13760 | patched   0%
+cpus=1  idle  burst   | adapt 20us   | p50=    12.76 us | p99=  3897.28 us | mean=    73.08 us | cpu/trap=   73.17 us (warden    3.44 + stub   69.72) | traps/s=    13670 | patched   0%
+cpus=1  idle  burst   | adapt 10us   | p50=    12.23 us | p99=  3897.51 us | mean=    72.14 us | cpu/trap=   72.23 us (warden    3.43 + stub   68.80) | traps/s=    13848 | patched   0%
+cpus=1  idle  burst   | adapt 5us    | p50=    12.67 us | p99=  3899.63 us | mean=    73.57 us | cpu/trap=   73.66 us (warden    3.51 + stub   70.15) | traps/s=    13600 | patched   0%
+cpus=1  idle  wblock  | spin 50us    | p50=   112.40 us | p99=   118.66 us | mean=   108.80 us | cpu/trap=  109.11 us (warden   54.34 + stub   54.77) | traps/s=     7088 | patched   0%
+cpus=1  idle  wblock  | spin 10us    | p50=    30.35 us | p99=    37.17 us | mean=    27.53 us | cpu/trap=   27.76 us (warden   13.83 + stub   13.93) | traps/s=    16758 | patched   0%
+cpus=1  idle  wblock  | spin 5us     | p50=    16.78 us | p99=    25.84 us | mean=    17.01 us | cpu/trap=   17.28 us (warden    8.31 + stub    8.97) | traps/s=    20290 | patched   0%
+cpus=1  idle  wblock  | spin 2us     | p50=    14.35 us | p99=    23.14 us | mean=    14.36 us | cpu/trap=   14.59 us (warden    5.41 + stub    9.18) | traps/s=    21505 | patched   0%
+cpus=1  idle  wblock  | futex        | p50=    12.07 us | p99=    19.68 us | mean=    12.05 us | cpu/trap=   12.25 us (warden    3.34 + stub    8.91) | traps/s=    22648 | patched   0%
+cpus=1  idle  wblock  | adapt 50us   | p50=    10.34 us | p99=    17.90 us | mean=    10.66 us | cpu/trap=   10.85 us (warden    3.14 + stub    7.71) | traps/s=    23360 | patched   0%
+cpus=1  idle  wblock  | adapt 20us   | p50=    10.74 us | p99=    18.78 us | mean=    11.26 us | cpu/trap=   11.45 us (warden    3.03 + stub    8.42) | traps/s=    23040 | patched   0%
+cpus=1  idle  wblock  | adapt 10us   | p50=    10.86 us | p99=    19.03 us | mean=    11.30 us | cpu/trap=   11.50 us (warden    3.25 + stub    8.25) | traps/s=    23040 | patched   0%
+cpus=1  idle  wblock  | adapt 5us    | p50=    12.32 us | p99=    20.44 us | mean=    12.44 us | cpu/trap=   12.64 us (warden    3.31 + stub    9.33) | traps/s=    22400 | patched   0%
+cpus=1  idle  fault   | spin 50us    | p50=   232.99 us | p99=   259.79 us | mean=   233.56 us | cpu/trap=  233.70 us (warden  111.49 + stub  122.21) | traps/s=     4280 | patched   0%
+cpus=1  idle  fault   | spin 10us    | p50=    72.09 us | p99=    89.21 us | mean=    72.39 us | cpu/trap=   72.48 us (warden   29.90 + stub   42.59) | traps/s=    13800 | patched   0%
+cpus=1  idle  fault   | spin 5us     | p50=    51.17 us | p99=    72.67 us | mean=    51.18 us | cpu/trap=   51.26 us (warden   19.23 + stub   32.03) | traps/s=    19512 | patched   0%
+cpus=1  idle  fault   | spin 2us     | p50=    34.81 us | p99=    60.29 us | mean=    36.17 us | cpu/trap=   36.26 us (warden   12.85 + stub   23.41) | traps/s=    27588 | patched   0%
+cpus=1  idle  fault   | futex        | p50=    37.62 us | p99=    65.81 us | mean=    37.94 us | cpu/trap=   38.02 us (warden   11.99 + stub   26.03) | traps/s=    26305 | patched   0%
+cpus=1  idle  fault   | adapt 50us   | p50=    36.13 us | p99=    64.26 us | mean=    36.39 us | cpu/trap=   36.48 us (warden   11.65 + stub   24.82) | traps/s=    27422 | patched   0%
+cpus=1  idle  fault   | adapt 20us   | p50=    35.71 us | p99=    63.86 us | mean=    36.14 us | cpu/trap=   36.22 us (warden   11.50 + stub   24.72) | traps/s=    27615 | patched   0%
+cpus=1  idle  fault   | adapt 10us   | p50=    36.99 us | p99=    65.13 us | mean=    37.46 us | cpu/trap=   37.55 us (warden   11.92 + stub   25.63) | traps/s=    26640 | patched   0%
+cpus=1  idle  fault   | adapt 5us    | p50=    36.80 us | p99=    64.43 us | mean=    37.09 us | cpu/trap=   37.18 us (warden   11.80 + stub   25.38) | traps/s=    26905 | patched   0%
+cpus=1  idle  mm      | spin 50us    | p50=   112.62 us | p99=   120.38 us | mean=   109.84 us | cpu/trap=  109.93 us (warden   54.96 + stub   54.97) | traps/s=     9100 | patched   0%
+cpus=1  idle  mm      | spin 10us    | p50=    31.09 us | p99=    37.20 us | mean=    28.56 us | cpu/trap=   28.63 us (warden   14.30 + stub   14.33) | traps/s=    34935 | patched   0%
+cpus=1  idle  mm      | spin 5us     | p50=    16.76 us | p99=    26.77 us | mean=    17.89 us | cpu/trap=   17.96 us (warden    8.96 + stub    9.00) | traps/s=    55690 | patched   0%
+cpus=1  idle  mm      | spin 2us     | p50=    13.78 us | p99=    20.49 us | mean=    13.76 us | cpu/trap=   13.84 us (warden    6.11 + stub    7.73) | traps/s=    72272 | patched   0%
+cpus=1  idle  mm      | futex        | p50=    11.79 us | p99=    17.72 us | mean=    11.80 us | cpu/trap=   11.87 us (warden    3.98 + stub    7.89) | traps/s=    84242 | patched   0%
+cpus=1  idle  mm      | adapt 50us   | p50=    11.08 us | p99=    17.19 us | mean=    11.23 us | cpu/trap=   11.31 us (warden    3.83 + stub    7.48) | traps/s=    88440 | patched   0%
+cpus=1  idle  mm      | adapt 20us   | p50=    10.86 us | p99=    17.01 us | mean=    10.94 us | cpu/trap=   11.02 us (warden    3.68 + stub    7.34) | traps/s=    90765 | patched   0%
+cpus=1  idle  mm      | adapt 10us   | p50=    11.29 us | p99=    17.53 us | mean=    11.36 us | cpu/trap=   11.44 us (warden    3.85 + stub    7.58) | traps/s=    87455 | patched   0%
+cpus=1  idle  mm      | adapt 5us    | p50=    11.88 us | p99=    18.07 us | mean=    11.84 us | cpu/trap=   11.92 us (warden    3.99 + stub    7.93) | traps/s=    83910 | patched   0%
+cpus=1  burn  tight   | spin 50us    | p50=   114.67 us | p99=  3178.11 us | mean=   287.69 us | cpu/trap=  113.09 us (warden   55.05 + stub   58.04) | traps/s=     3500 | patched   0%
+cpus=1  burn  tight   | spin 10us    | p50=    32.20 us | p99=  2655.39 us | mean=    82.08 us | cpu/trap=   31.37 us (warden   14.43 + stub   16.93) | traps/s=    12172 | patched   0%
+cpus=1  burn  tight   | spin 5us     | p50=    23.39 us | p99=  2430.79 us | mean=    61.29 us | cpu/trap=   22.70 us (warden    9.28 + stub   13.41) | traps/s=    16295 | patched   0%
+cpus=1  burn  tight   | spin 2us     | p50=    19.18 us | p99=  2276.17 us | mean=    52.50 us | cpu/trap=   18.84 us (warden    7.02 + stub   11.83) | traps/s=    19020 | patched   0%
+cpus=1  burn  tight   | futex        | p50=    15.58 us | p99=    23.79 us | mean=    43.22 us | cpu/trap=   15.13 us (warden    5.13 + stub   10.00) | traps/s=    23205 | patched   0%
+cpus=1  burn  tight   | adapt 50us   | p50=    15.10 us | p99=   116.99 us | mean=    42.48 us | cpu/trap=   14.90 us (warden    5.11 + stub    9.80) | traps/s=    23502 | patched   0%
+cpus=1  burn  tight   | adapt 20us   | p50=    15.56 us | p99=   105.25 us | mean=    43.52 us | cpu/trap=   15.26 us (warden    5.15 + stub   10.11) | traps/s=    22940 | patched   0%
+cpus=1  burn  tight   | adapt 10us   | p50=    15.87 us | p99=    37.08 us | mean=    45.00 us | cpu/trap=   15.69 us (warden    5.27 + stub   10.42) | traps/s=    22505 | patched   0%
+cpus=1  burn  tight   | adapt 5us    | p50=    15.22 us | p99=    26.49 us | mean=    42.49 us | cpu/trap=   15.01 us (warden    5.10 + stub    9.91) | traps/s=    23492 | patched   0%
+cpus=1  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    69.75 us | cpu/trap=    8.15 us (children rusage minus a noop run)
+cpus=1  pack  tight   | spin 50us    | p50=   236.88 us | p99=   410.13 us | mean=   235.34 us | cpu/trap=  117.74 us (warden   56.07 + stub   61.66) | traps/s=     8498 | patched   0%
+cpus=1  pack  tight   | spin 10us    | p50=    76.77 us | p99=   106.53 us | mean=    75.97 us | cpu/trap=   38.03 us (warden   15.57 + stub   22.45) | traps/s=    26300 | patched   0%
+cpus=1  pack  tight   | spin 5us     | p50=    57.28 us | p99=    81.06 us | mean=    56.95 us | cpu/trap=   28.52 us (warden   10.75 + stub   17.77) | traps/s=    35072 | patched   0%
+cpus=1  pack  tight   | spin 2us     | p50=    45.78 us | p99=    67.24 us | mean=    45.42 us | cpu/trap=   22.76 us (warden    7.88 + stub   14.88) | traps/s=    43958 | patched   0%
+cpus=1  pack  tight   | futex        | p50=    37.77 us | p99=    56.74 us | mean=    37.85 us | cpu/trap=   18.97 us (warden    6.06 + stub   12.91) | traps/s=    52722 | patched   0%
+cpus=1  pack  tight   | adapt 50us   | p50=    37.73 us | p99=    57.12 us | mean=    37.96 us | cpu/trap=   19.02 us (warden    6.06 + stub   12.96) | traps/s=    52578 | patched   0%
+cpus=1  pack  tight   | adapt 20us   | p50=    37.90 us | p99=    57.25 us | mean=    38.02 us | cpu/trap=   19.05 us (warden    6.07 + stub   12.98) | traps/s=    52502 | patched   0%
+cpus=1  pack  tight   | adapt 10us   | p50=    37.73 us | p99=    56.39 us | mean=    37.79 us | cpu/trap=   18.94 us (warden    6.03 + stub   12.91) | traps/s=    52815 | patched   0%
+cpus=1  pack  tight   | adapt 5us    | p50=    38.00 us | p99=    56.78 us | mean=    38.02 us | cpu/trap=   19.05 us (warden    6.05 + stub   13.00) | traps/s=    52495 | patched   0%
+cpus=1  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    50.15 us | cpu/trap=    8.58 us (children rusage minus a noop run)
+cpus=1  done | loadavg 3.10 2.09 1.05
+
+--- 2 CPU(s); SMT siblings of the first: cpu0:[0] cpu1:[1] ---
+cpus=2  idle  tight   | spin 50us    | p50=     2.32 us | p99=     2.67 us | mean=     2.34 us | cpu/trap=    4.76 us (warden    2.38 + stub    2.38) | traps/s=   420092 | patched   0%
+cpus=2  idle  tight   | spin 10us    | p50=     2.52 us | p99=     2.87 us | mean=     2.53 us | cpu/trap=    5.15 us (warden    2.58 + stub    2.57) | traps/s=   388225 | patched   0%
+cpus=2  idle  tight   | spin 5us     | p50=     2.37 us | p99=     2.72 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411290 | patched   0%
+cpus=2  idle  tight   | spin 2us     | p50=     2.38 us | p99=     3.30 us | mean=     2.42 us | cpu/trap=    4.91 us (warden    2.45 + stub    2.46) | traps/s=   406935 | patched   0%
+cpus=2  idle  tight   | futex        | p50=     9.48 us | p99=    11.83 us | mean=     9.54 us | cpu/trap=   10.83 us (warden    4.40 + stub    6.43) | traps/s=   104375 | patched   0%
+cpus=2  idle  tight   | adapt 50us   | p50=     2.54 us | p99=     2.90 us | mean=     2.56 us | cpu/trap=    5.20 us (warden    2.60 + stub    2.60) | traps/s=   384500 | patched   0%
+cpus=2  idle  tight   | adapt 20us   | p50=     2.33 us | p99=     2.67 us | mean=     2.35 us | cpu/trap=    4.77 us (warden    2.39 + stub    2.38) | traps/s=   419265 | patched   0%
+cpus=2  idle  tight   | adapt 10us   | p50=     2.32 us | p99=     2.67 us | mean=     2.34 us | cpu/trap=    4.76 us (warden    2.38 + stub    2.38) | traps/s=   419580 | patched   0%
+cpus=2  idle  tight   | adapt 5us    | p50=     2.31 us | p99=     2.66 us | mean=     2.34 us | cpu/trap=    4.76 us (warden    2.38 + stub    2.38) | traps/s=   419408 | patched   0%
+cpus=2  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.75 us | cpu/trap=    7.91 us (children rusage minus a noop run)
+cpus=2  idle  compute | spin 50us    | p50=   391.23 us | p99=   398.25 us | mean=   392.78 us | cpu/trap=  445.79 us (warden   52.92 + stub  392.86) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 10us    | p50=   391.02 us | p99=   398.05 us | mean=   392.64 us | cpu/trap=  405.63 us (warden   12.96 + stub  392.67) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 5us     | p50=   391.00 us | p99=   397.80 us | mean=   392.53 us | cpu/trap=  400.52 us (warden    7.96 + stub  392.57) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 2us     | p50=   391.60 us | p99=   398.08 us | mean=   392.85 us | cpu/trap=  398.07 us (warden    5.24 + stub  392.83) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | futex        | p50=   394.74 us | p99=   401.43 us | mean=   396.28 us | cpu/trap=  397.66 us (warden    4.83 + stub  392.83) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 50us   | p50=   394.80 us | p99=   401.01 us | mean=   396.35 us | cpu/trap=  397.93 us (warden    5.02 + stub  392.92) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 20us   | p50=   394.77 us | p99=   400.93 us | mean=   396.27 us | cpu/trap=  397.77 us (warden    4.96 + stub  392.81) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 10us   | p50=   394.86 us | p99=   401.17 us | mean=   396.40 us | cpu/trap=  397.83 us (warden    4.94 + stub  392.89) | traps/s=     2522 | patched   0%
+cpus=2  idle  compute | adapt 5us    | p50=   394.80 us | p99=   401.36 us | mean=   396.34 us | cpu/trap=  397.70 us (warden    4.88 + stub  392.83) | traps/s=     2525 | patched   0%
+cpus=2  idle  burst   | spin 50us    | p50=     2.33 us | p99=  3866.37 us | mean=    62.76 us | cpu/trap=   65.87 us (warden    3.21 + stub   62.66) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 10us    | p50=     2.30 us | p99=  3866.13 us | mean=    62.71 us | cpu/trap=   65.31 us (warden    2.56 + stub   62.75) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 5us     | p50=     2.31 us | p99=  3866.18 us | mean=    62.73 us | cpu/trap=   65.25 us (warden    2.48 + stub   62.77) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 2us     | p50=     2.33 us | p99=  3866.41 us | mean=    62.83 us | cpu/trap=   65.37 us (warden    2.52 + stub   62.85) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | futex        | p50=     9.62 us | p99=  3870.69 us | mean=    70.02 us | cpu/trap=   71.36 us (warden    4.54 + stub   66.82) | traps/s=    14400 | patched   0%
+cpus=2  idle  burst   | adapt 50us   | p50=     2.33 us | p99=  3866.94 us | mean=    62.86 us | cpu/trap=   66.04 us (warden    3.27 + stub   62.77) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 20us   | p50=     2.36 us | p99=  3867.21 us | mean=    62.91 us | cpu/trap=   65.74 us (warden    2.84 + stub   62.90) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 10us   | p50=     2.38 us | p99=  3867.03 us | mean=    62.93 us | cpu/trap=   65.63 us (warden    2.70 + stub   62.92) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 5us    | p50=     2.38 us | p99=  3867.10 us | mean=    62.93 us | cpu/trap=   65.54 us (warden    2.63 + stub   62.91) | traps/s=    16000 | patched   0%
+cpus=2  idle  wblock  | spin 50us    | p50=     2.35 us | p99=     7.12 us | mean=     2.45 us | cpu/trap=    5.78 us (warden    2.54 + stub    3.24) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 10us    | p50=     2.32 us | p99=     7.06 us | mean=     2.41 us | cpu/trap=    5.08 us (warden    2.50 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 5us     | p50=     2.35 us | p99=     7.08 us | mean=     2.46 us | cpu/trap=    5.08 us (warden    2.54 + stub    2.54) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 2us     | p50=     2.33 us | p99=    11.03 us | mean=     2.52 us | cpu/trap=    5.10 us (warden    2.54 + stub    2.56) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | futex        | p50=     9.64 us | p99=    12.51 us | mean=     9.74 us | cpu/trap=   11.06 us (warden    4.57 + stub    6.48) | traps/s=    24000 | patched   0%
+cpus=2  idle  wblock  | adapt 50us   | p50=     2.28 us | p99=     7.01 us | mean=     2.39 us | cpu/trap=    5.65 us (warden    2.47 + stub    3.17) | traps/s=    29012 | patched   0%
+cpus=2  idle  wblock  | adapt 20us   | p50=     2.31 us | p99=     7.05 us | mean=     2.41 us | cpu/trap=    5.23 us (warden    2.50 + stub    2.73) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 10us   | p50=     2.34 us | p99=     6.99 us | mean=     2.44 us | cpu/trap=    5.14 us (warden    2.53 + stub    2.61) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 5us    | p50=     2.35 us | p99=     7.08 us | mean=     2.46 us | cpu/trap=    5.09 us (warden    2.54 + stub    2.54) | traps/s=    28960 | patched   0%
+cpus=2  idle  fault   | spin 50us    | p50=   113.85 us | p99=   137.76 us | mean=   113.14 us | cpu/trap=  218.59 us (warden  105.56 + stub  113.03) | traps/s=     8838 | patched   0%
+cpus=2  idle  fault   | spin 10us    | p50=    33.72 us | p99=    58.63 us | mean=    34.75 us | cpu/trap=   59.07 us (warden   25.27 + stub   33.79) | traps/s=    28735 | patched   0%
+cpus=2  idle  fault   | spin 5us     | p50=    22.39 us | p99=    48.47 us | mean=    23.35 us | cpu/trap=   40.27 us (warden   17.02 + stub   23.25) | traps/s=    42742 | patched   0%
+cpus=2  idle  fault   | spin 2us     | p50=    18.17 us | p99=    41.21 us | mean=    18.74 us | cpu/trap=   30.95 us (warden   12.24 + stub   18.71) | traps/s=    53235 | patched   0%
+cpus=2  idle  fault   | futex        | p50=    19.48 us | p99=    42.56 us | mean=    19.99 us | cpu/trap=   23.39 us (warden    9.15 + stub   14.24) | traps/s=    49928 | patched   0%
+cpus=2  idle  fault   | adapt 50us   | p50=    64.91 us | p99=   116.73 us | mean=    52.89 us | cpu/trap=   88.43 us (warden   38.89 + stub   49.54) | traps/s=    18892 | patched   0%
+cpus=2  idle  fault   | adapt 20us   | p50=    34.82 us | p99=    58.51 us | mean=    31.12 us | cpu/trap=   49.46 us (warden   21.69 + stub   27.77) | traps/s=    32088 | patched   0%
+cpus=2  idle  fault   | adapt 10us   | p50=    24.51 us | p99=    42.85 us | mean=    22.63 us | cpu/trap=   34.24 us (warden   14.97 + stub   19.27) | traps/s=    44102 | patched   0%
+cpus=2  idle  fault   | adapt 5us    | p50=    14.46 us | p99=    41.49 us | mean=    15.07 us | cpu/trap=   28.01 us (warden   14.75 + stub   13.26) | traps/s=    66190 | patched   0%
+cpus=2  idle  mm      | spin 50us    | p50=     1.86 us | p99=     2.97 us | mean=     1.82 us | cpu/trap=    3.72 us (warden    1.86 + stub    1.86) | traps/s=   536838 | patched   0%
+cpus=2  idle  mm      | spin 10us    | p50=     1.88 us | p99=     2.98 us | mean=     1.83 us | cpu/trap=    3.73 us (warden    1.86 + stub    1.87) | traps/s=   535265 | patched   0%
+cpus=2  idle  mm      | spin 5us     | p50=     1.86 us | p99=     2.89 us | mean=     1.81 us | cpu/trap=    3.67 us (warden    1.83 + stub    1.84) | traps/s=   541978 | patched   0%
+cpus=2  idle  mm      | spin 2us     | p50=     1.88 us | p99=     3.50 us | mean=     1.82 us | cpu/trap=    3.70 us (warden    1.84 + stub    1.86) | traps/s=   537380 | patched   0%
+cpus=2  idle  mm      | futex        | p50=     8.92 us | p99=    11.02 us | mean=     8.88 us | cpu/trap=   10.97 us (warden    4.83 + stub    6.14) | traps/s=   112060 | patched   0%
+cpus=2  idle  mm      | adapt 50us   | p50=     1.79 us | p99=     2.88 us | mean=     1.77 us | cpu/trap=    3.61 us (warden    1.81 + stub    1.81) | traps/s=   553705 | patched   0%
+cpus=2  idle  mm      | adapt 20us   | p50=     1.85 us | p99=     2.96 us | mean=     1.81 us | cpu/trap=    3.69 us (warden    1.84 + stub    1.85) | traps/s=   540662 | patched   0%
+cpus=2  idle  mm      | adapt 10us   | p50=     1.79 us | p99=     3.01 us | mean=     1.77 us | cpu/trap=    3.61 us (warden    1.80 + stub    1.81) | traps/s=   551620 | patched   0%
+cpus=2  idle  mm      | adapt 5us    | p50=     1.88 us | p99=     2.85 us | mean=     1.85 us | cpu/trap=    3.75 us (warden    1.87 + stub    1.88) | traps/s=   529528 | patched   0%
+cpus=2  split tight   | spin 50us    | p50=     2.34 us | p99=     2.69 us | mean=     2.36 us | cpu/trap=    4.80 us (warden    2.40 + stub    2.40) | traps/s=   416620 | patched   0%
+cpus=2  split tight   | spin 10us    | p50=     2.44 us | p99=     2.79 us | mean=     2.45 us | cpu/trap=    4.99 us (warden    2.50 + stub    2.49) | traps/s=   400820 | patched   0%
+cpus=2  split tight   | spin 5us     | p50=     2.33 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.79 us (warden    2.39 + stub    2.39) | traps/s=   417912 | patched   0%
+cpus=2  split tight   | spin 2us     | p50=     2.37 us | p99=     3.28 us | mean=     2.41 us | cpu/trap=    4.90 us (warden    2.45 + stub    2.45) | traps/s=   408075 | patched   0%
+cpus=2  split tight   | futex        | p50=     9.40 us | p99=    11.71 us | mean=     9.46 us | cpu/trap=   10.73 us (warden    4.39 + stub    6.34) | traps/s=   105260 | patched   0%
+cpus=2  split tight   | adapt 50us   | p50=     2.40 us | p99=     2.75 us | mean=     2.43 us | cpu/trap=    4.93 us (warden    2.47 + stub    2.46) | traps/s=   405605 | patched   0%
+cpus=2  split tight   | adapt 20us   | p50=     2.33 us | p99=     2.67 us | mean=     2.35 us | cpu/trap=    4.77 us (warden    2.38 + stub    2.38) | traps/s=   419440 | patched   0%
+cpus=2  split tight   | adapt 10us   | p50=     2.38 us | p99=     2.73 us | mean=     2.40 us | cpu/trap=    4.89 us (warden    2.44 + stub    2.44) | traps/s=   409282 | patched   0%
+cpus=2  split tight   | adapt 5us    | p50=     2.37 us | p99=     2.73 us | mean=     2.41 us | cpu/trap=    4.89 us (warden    2.44 + stub    2.44) | traps/s=   408448 | patched   0%
+cpus=2  split burst   | spin 50us    | p50=     2.37 us | p99=  3866.59 us | mean=    62.82 us | cpu/trap=   66.14 us (warden    3.27 + stub   62.87) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 10us    | p50=     2.38 us | p99=  3866.52 us | mean=    62.79 us | cpu/trap=   65.45 us (warden    2.62 + stub   62.83) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 5us     | p50=     2.31 us | p99=  3866.23 us | mean=    62.72 us | cpu/trap=   65.24 us (warden    2.48 + stub   62.76) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 2us     | p50=     2.44 us | p99=  3866.50 us | mean=    62.90 us | cpu/trap=   65.52 us (warden    2.59 + stub   62.93) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | futex        | p50=     9.45 us | p99=  3870.12 us | mean=    69.86 us | cpu/trap=   71.16 us (warden    4.44 + stub   66.72) | traps/s=    14400 | patched   0%
+cpus=2  split burst   | adapt 50us   | p50=     2.32 us | p99=  3866.72 us | mean=    62.85 us | cpu/trap=   65.99 us (warden    3.26 + stub   62.73) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 20us   | p50=     2.37 us | p99=  3866.62 us | mean=    62.91 us | cpu/trap=   65.73 us (warden    2.84 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 10us   | p50=     2.33 us | p99=  3866.61 us | mean=    62.86 us | cpu/trap=   65.50 us (warden    2.65 + stub   62.85) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 5us    | p50=     2.33 us | p99=  3866.67 us | mean=    62.90 us | cpu/trap=   65.46 us (warden    2.58 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=2  split mm      | spin 50us    | p50=     1.81 us | p99=     2.76 us | mean=     1.79 us | cpu/trap=    3.66 us (warden    1.83 + stub    1.83) | traps/s=   547715 | patched   0%
+cpus=2  split mm      | spin 10us    | p50=     1.81 us | p99=     2.74 us | mean=     1.78 us | cpu/trap=    3.63 us (warden    1.81 + stub    1.82) | traps/s=   548968 | patched   0%
+cpus=2  split mm      | spin 5us     | p50=     1.80 us | p99=     2.76 us | mean=     1.78 us | cpu/trap=    3.63 us (warden    1.81 + stub    1.82) | traps/s=   549295 | patched   0%
+cpus=2  split mm      | spin 2us     | p50=     1.88 us | p99=     3.48 us | mean=     1.82 us | cpu/trap=    3.70 us (warden    1.84 + stub    1.86) | traps/s=   537810 | patched   0%
+cpus=2  split mm      | futex        | p50=     8.86 us | p99=    10.98 us | mean=     8.81 us | cpu/trap=   10.79 us (warden    4.75 + stub    6.03) | traps/s=   113005 | patched   0%
+cpus=2  split mm      | adapt 50us   | p50=     1.79 us | p99=     2.98 us | mean=     1.76 us | cpu/trap=    3.60 us (warden    1.80 + stub    1.80) | traps/s=   555852 | patched   0%
+cpus=2  split mm      | adapt 20us   | p50=     1.87 us | p99=     2.77 us | mean=     1.80 us | cpu/trap=    3.67 us (warden    1.83 + stub    1.84) | traps/s=   543082 | patched   0%
+cpus=2  split mm      | adapt 10us   | p50=     1.80 us | p99=     2.90 us | mean=     1.78 us | cpu/trap=    3.63 us (warden    1.81 + stub    1.82) | traps/s=   549792 | patched   0%
+cpus=2  split mm      | adapt 5us    | p50=     1.81 us | p99=     2.79 us | mean=     1.79 us | cpu/trap=    3.64 us (warden    1.81 + stub    1.83) | traps/s=   545928 | patched   0%
+cpus=2  burn  tight   | spin 50us    | p50=    66.41 us | p99=  2764.73 us | mean=   146.06 us | cpu/trap=   87.77 us (warden   42.36 + stub   45.41) | traps/s=     6875 | patched   0%
+cpus=2  burn  tight   | spin 10us    | p50=    22.70 us | p99=    42.66 us | mean=    46.53 us | cpu/trap=   26.62 us (warden   11.71 + stub   14.91) | traps/s=    21500 | patched   0%
+cpus=2  burn  tight   | spin 5us     | p50=    19.06 us | p99=    32.18 us | mean=    37.67 us | cpu/trap=   21.45 us (warden    8.35 + stub   13.10) | traps/s=    26552 | patched   0%
+cpus=2  burn  tight   | spin 2us     | p50=    16.49 us | p99=    28.29 us | mean=    32.55 us | cpu/trap=   17.89 us (warden    6.60 + stub   11.30) | traps/s=    30655 | patched   0%
+cpus=2  burn  tight   | futex        | p50=    16.58 us | p99=    23.71 us | mean=    28.75 us | cpu/trap=   15.43 us (warden    5.29 + stub   10.14) | traps/s=    34952 | patched   0%
+cpus=2  burn  tight   | adapt 50us   | p50=    17.28 us | p99=  2451.87 us | mean=    59.33 us | cpu/trap=   17.43 us (warden    5.82 + stub   11.61) | traps/s=    16835 | patched   0%
+cpus=2  burn  tight   | adapt 20us   | p50=  1999.94 us | p99=  2000.44 us | mean=  1946.17 us | cpu/trap=   18.78 us (warden    5.09 + stub   13.69) | traps/s=      515 | patched   0%
+cpus=2  burn  tight   | adapt 10us   | p50=  1999.95 us | p99=  2000.39 us | mean=  1960.55 us | cpu/trap=   17.78 us (warden    4.95 + stub   12.84) | traps/s=      512 | patched   0%
+cpus=2  burn  tight   | adapt 5us    | p50=  1999.93 us | p99=  2001.25 us | mean=  1944.03 us | cpu/trap=   18.02 us (warden    4.88 + stub   13.14) | traps/s=      515 | patched   0%
+cpus=2  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    77.51 us | cpu/trap=   26.32 us (children rusage minus a noop run)
+cpus=2  pack  tight   | spin 50us    | p50=     2.36 us | p99=     2.83 us | mean=    10.11 us | cpu/trap=    5.14 us (warden    2.55 + stub    2.59) | traps/s=   394360 | patched   0%
+cpus=2  pack  tight   | spin 10us    | p50=     2.49 us | p99=   119.64 us | mean=    25.65 us | cpu/trap=   12.85 us (warden    5.81 + stub    7.04) | traps/s=   155745 | patched   0%
+cpus=2  pack  tight   | spin 5us     | p50=    17.68 us | p99=   129.82 us | mean=    43.08 us | cpu/trap=   21.58 us (warden    9.20 + stub   12.38) | traps/s=    92712 | patched   0%
+cpus=2  pack  tight   | spin 2us     | p50=    15.29 us | p99=   107.10 us | mean=    35.57 us | cpu/trap=   17.83 us (warden    6.34 + stub   11.49) | traps/s=   112218 | patched   0%
+cpus=2  pack  tight   | futex        | p50=    13.38 us | p99=    90.19 us | mean=    31.05 us | cpu/trap=   15.57 us (warden    4.47 + stub   11.10) | traps/s=   128510 | patched   0%
+cpus=2  pack  tight   | adapt 50us   | p50=    11.94 us | p99=    91.30 us | mean=    29.14 us | cpu/trap=   14.61 us (warden    4.14 + stub   10.48) | traps/s=   136915 | patched   0%
+cpus=2  pack  tight   | adapt 20us   | p50=    12.16 us | p99=    90.37 us | mean=    29.94 us | cpu/trap=   15.01 us (warden    4.11 + stub   10.90) | traps/s=   133290 | patched   0%
+cpus=2  pack  tight   | adapt 10us   | p50=    12.54 us | p99=    91.00 us | mean=    29.38 us | cpu/trap=   14.73 us (warden    4.32 + stub   10.41) | traps/s=   135795 | patched   0%
+cpus=2  pack  tight   | adapt 5us    | p50=    14.78 us | p99=    91.28 us | mean=    33.60 us | cpu/trap=   16.84 us (warden    4.66 + stub   12.18) | traps/s=   118785 | patched   0%
+cpus=2  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    56.63 us | cpu/trap=   20.89 us (children rusage minus a noop run)
+cpus=2  done | loadavg 3.31 2.24 1.15
+
+--- 4 CPU(s); SMT siblings of the first: cpu0:[0] cpu1:[1] cpu2:[2] cpu3:[3] ---
+cpus=4  idle  tight   | spin 50us    | p50=     2.36 us | p99=     2.71 us | mean=     2.38 us | cpu/trap=    4.84 us (warden    2.42 + stub    2.42) | traps/s=   413565 | patched   0%
+cpus=4  idle  tight   | spin 10us    | p50=     2.33 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   418640 | patched   0%
+cpus=4  idle  tight   | spin 5us     | p50=     2.35 us | p99=     2.70 us | mean=     2.37 us | cpu/trap=    4.82 us (warden    2.41 + stub    2.41) | traps/s=   414530 | patched   0%
+cpus=4  idle  tight   | spin 2us     | p50=     2.38 us | p99=     3.27 us | mean=     2.42 us | cpu/trap=    4.91 us (warden    2.45 + stub    2.46) | traps/s=   406458 | patched   0%
+cpus=4  idle  tight   | futex        | p50=     9.60 us | p99=    11.97 us | mean=     9.66 us | cpu/trap=   10.90 us (warden    4.45 + stub    6.44) | traps/s=   103080 | patched   0%
+cpus=4  idle  tight   | adapt 50us   | p50=     2.32 us | p99=     2.67 us | mean=     2.34 us | cpu/trap=    4.76 us (warden    2.38 + stub    2.38) | traps/s=   420218 | patched   0%
+cpus=4  idle  tight   | adapt 20us   | p50=     2.33 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   418065 | patched   0%
+cpus=4  idle  tight   | adapt 10us   | p50=     2.33 us | p99=     2.67 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   418030 | patched   0%
+cpus=4  idle  tight   | adapt 5us    | p50=     2.31 us | p99=     2.66 us | mean=     2.34 us | cpu/trap=    4.75 us (warden    2.37 + stub    2.37) | traps/s=   420755 | patched   0%
+cpus=4  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.96 us | cpu/trap=    3.88 us (children rusage minus a noop run)
+cpus=4  idle  compute | spin 50us    | p50=   391.20 us | p99=   398.58 us | mean=   392.90 us | cpu/trap=  445.97 us (warden   53.02 + stub  392.95) | traps/s=     2545 | patched   0%
+cpus=4  idle  compute | spin 10us    | p50=   391.12 us | p99=   398.06 us | mean=   392.70 us | cpu/trap=  405.82 us (warden   13.07 + stub  392.75) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 5us     | p50=   391.13 us | p99=   398.87 us | mean=   392.77 us | cpu/trap=  400.83 us (warden    8.07 + stub  392.76) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 2us     | p50=   391.69 us | p99=   398.52 us | mean=   393.27 us | cpu/trap=  398.50 us (warden    5.34 + stub  393.16) | traps/s=     2542 | patched   0%
+cpus=4  idle  compute | futex        | p50=   395.05 us | p99=   402.04 us | mean=   396.66 us | cpu/trap=  397.96 us (warden    4.85 + stub  393.11) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 50us   | p50=   395.09 us | p99=   401.65 us | mean=   396.60 us | cpu/trap=  398.18 us (warden    5.20 + stub  392.98) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 20us   | p50=   395.22 us | p99=   402.11 us | mean=   396.74 us | cpu/trap=  398.32 us (warden    5.18 + stub  393.15) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 10us   | p50=   394.87 us | p99=   401.04 us | mean=   396.35 us | cpu/trap=  397.79 us (warden    4.93 + stub  392.86) | traps/s=     2525 | patched   0%
+cpus=4  idle  compute | adapt 5us    | p50=   395.23 us | p99=   401.44 us | mean=   396.80 us | cpu/trap=  398.22 us (warden    5.02 + stub  393.20) | traps/s=     2520 | patched   0%
+cpus=4  idle  burst   | spin 50us    | p50=     2.33 us | p99=  3866.31 us | mean=    62.74 us | cpu/trap=   65.99 us (warden    3.21 + stub   62.78) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 10us    | p50=     2.37 us | p99=  3866.13 us | mean=    62.79 us | cpu/trap=   65.46 us (warden    2.62 + stub   62.83) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 5us     | p50=     2.40 us | p99=  3866.54 us | mean=    62.83 us | cpu/trap=   65.44 us (warden    2.58 + stub   62.86) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 2us     | p50=     2.33 us | p99=  3866.86 us | mean=    62.88 us | cpu/trap=   65.41 us (warden    2.53 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | futex        | p50=     9.84 us | p99=  3870.77 us | mean=    70.27 us | cpu/trap=   71.59 us (warden    4.56 + stub   67.03) | traps/s=    14240 | patched   0%
+cpus=4  idle  burst   | adapt 50us   | p50=     2.39 us | p99=  3867.13 us | mean=    62.95 us | cpu/trap=   66.18 us (warden    3.34 + stub   62.85) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 20us   | p50=     2.35 us | p99=  3866.71 us | mean=    62.89 us | cpu/trap=   65.72 us (warden    2.84 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 10us   | p50=     2.37 us | p99=  3867.02 us | mean=    62.91 us | cpu/trap=   65.59 us (warden    2.69 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 5us    | p50=     2.31 us | p99=  3866.95 us | mean=    62.86 us | cpu/trap=   65.40 us (warden    2.56 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=4  idle  wblock  | spin 50us    | p50=     2.33 us | p99=     7.10 us | mean=     2.43 us | cpu/trap=    5.74 us (warden    2.52 + stub    3.22) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 10us    | p50=     2.38 us | p99=     7.37 us | mean=     2.49 us | cpu/trap=    5.23 us (warden    2.58 + stub    2.65) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 5us     | p50=     2.40 us | p99=     7.31 us | mean=     2.51 us | cpu/trap=    5.18 us (warden    2.59 + stub    2.59) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 2us     | p50=     2.35 us | p99=    11.36 us | mean=     2.54 us | cpu/trap=    5.13 us (warden    2.56 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | futex        | p50=     9.56 us | p99=    12.24 us | mean=     9.65 us | cpu/trap=   11.01 us (warden    4.49 + stub    6.52) | traps/s=    24000 | patched   0%
+cpus=4  idle  wblock  | adapt 50us   | p50=     2.36 us | p99=     7.31 us | mean=     2.47 us | cpu/trap=    5.82 us (warden    2.56 + stub    3.26) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 20us   | p50=     2.34 us | p99=     7.15 us | mean=     2.45 us | cpu/trap=    5.31 us (warden    2.54 + stub    2.77) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 10us   | p50=     2.39 us | p99=     7.18 us | mean=     2.49 us | cpu/trap=    5.23 us (warden    2.58 + stub    2.65) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 5us    | p50=     2.37 us | p99=     7.07 us | mean=     2.51 us | cpu/trap=    5.15 us (warden    2.57 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=4  idle  fault   | spin 50us    | p50=     5.50 us | p99=    33.73 us | mean=     5.99 us | cpu/trap=   18.08 us (warden    6.03 + stub   12.05) | traps/s=   165808 | patched   0%
+cpus=4  idle  fault   | spin 10us    | p50=     5.53 us | p99=    38.44 us | mean=     6.15 us | cpu/trap=   17.96 us (warden    5.86 + stub   12.10) | traps/s=   161585 | patched   0%
+cpus=4  idle  fault   | spin 5us     | p50=    12.25 us | p99=    45.12 us | mean=    11.64 us | cpu/trap=   29.65 us (warden   11.20 + stub   18.44) | traps/s=    85600 | patched   0%
+cpus=4  idle  fault   | spin 2us     | p50=    20.30 us | p99=    49.41 us | mean=    20.85 us | cpu/trap=   32.73 us (warden   13.78 + stub   18.95) | traps/s=    47870 | patched   0%
+cpus=4  idle  fault   | futex        | p50=    19.87 us | p99=    48.94 us | mean=    20.50 us | cpu/trap=   23.80 us (warden    9.20 + stub   14.60) | traps/s=    48690 | patched   0%
+cpus=4  idle  fault   | adapt 50us   | p50=     5.46 us | p99=    33.69 us | mean=     5.95 us | cpu/trap=   17.96 us (warden    5.99 + stub   11.97) | traps/s=   166912 | patched   0%
+cpus=4  idle  fault   | adapt 20us   | p50=     5.50 us | p99=    38.42 us | mean=     6.30 us | cpu/trap=   18.23 us (warden    6.10 + stub   12.12) | traps/s=   157760 | patched   0%
+cpus=4  idle  fault   | adapt 10us   | p50=     5.59 us | p99=    38.74 us | mean=     6.39 us | cpu/trap=   18.16 us (warden    6.03 + stub   12.13) | traps/s=   155462 | patched   0%
+cpus=4  idle  fault   | adapt 5us    | p50=    12.27 us | p99=    45.34 us | mean=    13.09 us | cpu/trap=   22.40 us (warden   12.41 + stub    9.99) | traps/s=    76148 | patched   0%
+cpus=4  idle  mm      | spin 50us    | p50=     1.81 us | p99=     3.04 us | mean=     1.79 us | cpu/trap=    3.66 us (warden    1.83 + stub    1.83) | traps/s=   546418 | patched   0%
+cpus=4  idle  mm      | spin 10us    | p50=     1.81 us | p99=     2.73 us | mean=     1.78 us | cpu/trap=    3.64 us (warden    1.81 + stub    1.82) | traps/s=   548192 | patched   0%
+cpus=4  idle  mm      | spin 5us     | p50=     1.84 us | p99=     2.78 us | mean=     1.81 us | cpu/trap=    3.68 us (warden    1.83 + stub    1.85) | traps/s=   541818 | patched   0%
+cpus=4  idle  mm      | spin 2us     | p50=     1.80 us | p99=     3.46 us | mean=     1.79 us | cpu/trap=    3.64 us (warden    1.81 + stub    1.83) | traps/s=   546232 | patched   0%
+cpus=4  idle  mm      | futex        | p50=     9.02 us | p99=    11.27 us | mean=     8.99 us | cpu/trap=   10.98 us (warden    4.82 + stub    6.16) | traps/s=   110685 | patched   0%
+cpus=4  idle  mm      | adapt 50us   | p50=     1.81 us | p99=     2.73 us | mean=     1.78 us | cpu/trap=    3.63 us (warden    1.82 + stub    1.81) | traps/s=   550878 | patched   0%
+cpus=4  idle  mm      | adapt 20us   | p50=     1.90 us | p99=     2.84 us | mean=     1.83 us | cpu/trap=    3.73 us (warden    1.86 + stub    1.87) | traps/s=   534832 | patched   0%
+cpus=4  idle  mm      | adapt 10us   | p50=     1.80 us | p99=     2.86 us | mean=     1.77 us | cpu/trap=    3.61 us (warden    1.80 + stub    1.81) | traps/s=   551842 | patched   0%
+cpus=4  idle  mm      | adapt 5us    | p50=     1.77 us | p99=     2.79 us | mean=     1.77 us | cpu/trap=    3.60 us (warden    1.79 + stub    1.80) | traps/s=   552750 | patched   0%
+cpus=4  split tight   | spin 50us    | p50=     2.29 us | p99=     2.63 us | mean=     2.31 us | cpu/trap=    4.70 us (warden    2.35 + stub    2.35) | traps/s=   425368 | patched   0%
+cpus=4  split tight   | spin 10us    | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411668 | patched   0%
+cpus=4  split tight   | spin 5us     | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.85 us (warden    2.43 + stub    2.43) | traps/s=   412092 | patched   0%
+cpus=4  split tight   | spin 2us     | p50=     2.31 us | p99=     3.26 us | mean=     2.35 us | cpu/trap=    4.77 us (warden    2.38 + stub    2.39) | traps/s=   418958 | patched   0%
+cpus=4  split tight   | futex        | p50=     9.65 us | p99=    12.11 us | mean=     9.71 us | cpu/trap=   11.00 us (warden    4.53 + stub    6.47) | traps/s=   102538 | patched   0%
+cpus=4  split tight   | adapt 50us   | p50=     2.39 us | p99=     2.73 us | mean=     2.41 us | cpu/trap=    4.90 us (warden    2.45 + stub    2.45) | traps/s=   408092 | patched   0%
+cpus=4  split tight   | adapt 20us   | p50=     2.42 us | p99=     2.77 us | mean=     2.44 us | cpu/trap=    4.97 us (warden    2.48 + stub    2.48) | traps/s=   402768 | patched   0%
+cpus=4  split tight   | adapt 10us   | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411878 | patched   0%
+cpus=4  split tight   | adapt 5us    | p50=     2.35 us | p99=     2.70 us | mean=     2.38 us | cpu/trap=    4.83 us (warden    2.41 + stub    2.41) | traps/s=   413588 | patched   0%
+cpus=4  split burst   | spin 50us    | p50=     2.37 us | p99=  3866.36 us | mean=    62.79 us | cpu/trap=   65.97 us (warden    3.24 + stub   62.72) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 10us    | p50=     2.56 us | p99=  3866.36 us | mean=    62.96 us | cpu/trap=   65.80 us (warden    2.80 + stub   63.00) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 5us     | p50=     2.38 us | p99=  3866.30 us | mean=    62.80 us | cpu/trap=   65.39 us (warden    2.55 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 2us     | p50=     2.44 us | p99=  3866.67 us | mean=    63.05 us | cpu/trap=   65.78 us (warden    2.72 + stub   63.07) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | futex        | p50=     9.64 us | p99=  3870.40 us | mean=    70.06 us | cpu/trap=   71.37 us (warden    4.56 + stub   66.81) | traps/s=    14400 | patched   0%
+cpus=4  split burst   | adapt 50us   | p50=     2.37 us | p99=  3866.94 us | mean=    62.91 us | cpu/trap=   66.11 us (warden    3.32 + stub   62.79) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 20us   | p50=     2.38 us | p99=  3866.76 us | mean=    62.92 us | cpu/trap=   65.76 us (warden    2.85 + stub   62.90) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 10us   | p50=     2.35 us | p99=  3866.80 us | mean=    62.90 us | cpu/trap=   65.56 us (warden    2.67 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 5us    | p50=     2.43 us | p99=  3866.97 us | mean=    62.98 us | cpu/trap=   65.64 us (warden    2.68 + stub   62.96) | traps/s=    16000 | patched   0%
+cpus=4  split mm      | spin 50us    | p50=     1.79 us | p99=     2.78 us | mean=     1.76 us | cpu/trap=    3.60 us (warden    1.80 + stub    1.80) | traps/s=   555445 | patched   0%
+cpus=4  split mm      | spin 10us    | p50=     1.82 us | p99=     2.94 us | mean=     1.79 us | cpu/trap=    3.64 us (warden    1.82 + stub    1.83) | traps/s=   547418 | patched   0%
+cpus=4  split mm      | spin 5us     | p50=     1.85 us | p99=     2.78 us | mean=     1.80 us | cpu/trap=    3.66 us (warden    1.82 + stub    1.83) | traps/s=   545075 | patched   0%
+cpus=4  split mm      | spin 2us     | p50=     1.87 us | p99=     5.48 us | mean=     1.87 us | cpu/trap=    3.79 us (warden    1.88 + stub    1.91) | traps/s=   522732 | patched   0%
+cpus=4  split mm      | futex        | p50=     9.18 us | p99=    11.47 us | mean=     9.13 us | cpu/trap=   11.28 us (warden    4.99 + stub    6.29) | traps/s=   109000 | patched   0%
+cpus=4  split mm      | adapt 50us   | p50=     1.83 us | p99=     2.92 us | mean=     1.80 us | cpu/trap=    3.69 us (warden    1.84 + stub    1.84) | traps/s=   542250 | patched   0%
+cpus=4  split mm      | adapt 20us   | p50=     1.81 us | p99=     2.94 us | mean=     1.79 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   547090 | patched   0%
+cpus=4  split mm      | adapt 10us   | p50=     1.88 us | p99=     2.82 us | mean=     1.83 us | cpu/trap=    3.73 us (warden    1.86 + stub    1.87) | traps/s=   533828 | patched   0%
+cpus=4  split mm      | adapt 5us    | p50=     1.83 us | p99=     2.80 us | mean=     1.82 us | cpu/trap=    3.70 us (warden    1.84 + stub    1.86) | traps/s=   537730 | patched   0%
+cpus=4  burn  tight   | spin 50us    | p50=     2.37 us | p99=  2000.04 us | mean=    77.19 us | cpu/trap=   29.06 us (warden   14.31 + stub   14.75) | traps/s=    12948 | patched   0%
+cpus=4  burn  tight   | spin 10us    | p50=    34.51 us | p99=  2315.92 us | mean=    62.48 us | cpu/trap=   30.65 us (warden   12.74 + stub   17.90) | traps/s=    16015 | patched   0%
+cpus=4  burn  tight   | spin 5us     | p50=    23.90 us | p99=    33.49 us | mean=    42.87 us | cpu/trap=   22.34 us (warden    8.59 + stub   13.75) | traps/s=    23288 | patched   0%
+cpus=4  burn  tight   | spin 2us     | p50=    20.68 us | p99=    27.62 us | mean=    33.26 us | cpu/trap=   18.74 us (warden    6.86 + stub   11.88) | traps/s=    30070 | patched   0%
+cpus=4  burn  tight   | futex        | p50=    18.26 us | p99=  1999.97 us | mean=    46.92 us | cpu/trap=   17.14 us (warden    5.85 + stub   11.28) | traps/s=    21380 | patched   0%
+cpus=4  burn  tight   | adapt 50us   | p50=    15.80 us | p99=    23.66 us | mean=    28.42 us | cpu/trap=   15.27 us (warden    5.14 + stub   10.13) | traps/s=    35262 | patched   0%
+cpus=4  burn  tight   | adapt 20us   | p50=    14.76 us | p99=  1999.64 us | mean=    36.89 us | cpu/trap=   13.52 us (warden    4.96 + stub    8.57) | traps/s=    27262 | patched   0%
+cpus=4  burn  tight   | adapt 10us   | p50=    18.41 us | p99=  2328.28 us | mean=    87.60 us | cpu/trap=   18.37 us (warden    6.21 + stub   12.16) | traps/s=    11460 | patched   0%
+cpus=4  burn  tight   | adapt 5us    | p50=    16.63 us | p99=    25.00 us | mean=    32.54 us | cpu/trap=   15.74 us (warden    5.56 + stub   10.18) | traps/s=    30668 | patched   0%
+cpus=4  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    97.84 us | cpu/trap=   27.23 us (children rusage minus a noop run)
+cpus=4  pack  tight   | spin 50us    | p50=   237.15 us | p99=   420.84 us | mean=   183.88 us | cpu/trap=   92.18 us (warden   43.89 + stub   48.28) | traps/s=    43502 | patched   0%
+cpus=4  pack  tight   | spin 10us    | p50=    23.27 us | p99=   135.83 us | mean=    43.89 us | cpu/trap=   21.98 us (warden    9.50 + stub   12.48) | traps/s=   182050 | patched   0%
+cpus=4  pack  tight   | spin 5us     | p50=    50.58 us | p99=   115.58 us | mean=    45.40 us | cpu/trap=   22.75 us (warden    8.88 + stub   13.87) | traps/s=   175932 | patched   0%
+cpus=4  pack  tight   | spin 2us     | p50=    47.10 us | p99=    93.96 us | mean=    44.75 us | cpu/trap=   22.41 us (warden    7.72 + stub   14.69) | traps/s=   178468 | patched   0%
+cpus=4  pack  tight   | futex        | p50=    39.11 us | p99=    57.93 us | mean=    39.07 us | cpu/trap=   19.52 us (warden    6.11 + stub   13.41) | traps/s=   204320 | patched   0%
+cpus=4  pack  tight   | adapt 50us   | p50=     2.41 us | p99=    62.72 us | mean=    19.17 us | cpu/trap=    9.72 us (warden    3.69 + stub    6.03) | traps/s=   415880 | patched   0%
+cpus=4  pack  tight   | adapt 20us   | p50=    39.01 us | p99=    79.08 us | mean=    36.93 us | cpu/trap=   18.51 us (warden    5.67 + stub   12.84) | traps/s=   216172 | patched   0%
+cpus=4  pack  tight   | adapt 10us   | p50=    31.51 us | p99=    78.27 us | mean=    30.84 us | cpu/trap=   15.48 us (warden    4.82 + stub   10.66) | traps/s=   258478 | patched   0%
+cpus=4  pack  tight   | adapt 5us    | p50=    38.99 us | p99=    89.06 us | mean=    37.56 us | cpu/trap=   18.82 us (warden    5.64 + stub   13.18) | traps/s=   212578 | patched   0%
+cpus=4  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    55.76 us | cpu/trap=   26.54 us (children rusage minus a noop run)
+cpus=4  done | loadavg 4.11 2.52 1.30
+step=systrap_wait-2 exit=0
+
+--- systrap_wait run 3 ---
+=== SeccompTrapPlatform hand-off wait policies ===
+allowed CPUs: 4 | loadavg 4.11 2.52 1.30 | window 400 ms after 50 ms warm-up | burn = 2 busy threads per CPU | pack = 2 sandboxes per CPU
+runsc: runsc version release-20261123.2; spec: 1.2.1
+rvisor syscall path: SIGSYS trap only (arm64 does not patch syscall sites)
+
+--- 1 CPU(s); SMT siblings of the first: cpu0:[0] ---
+cpus=1  idle  tight   | spin 50us    | p50=   111.70 us | p99=   118.77 us | mean=   108.04 us | cpu/trap=  108.14 us (warden   54.07 + stub   54.07) | traps/s=     9250 | patched   0%
+cpus=1  idle  tight   | spin 10us    | p50=    30.37 us | p99=    35.59 us | mean=    27.54 us | cpu/trap=   27.62 us (warden   13.79 + stub   13.82) | traps/s=    36215 | patched   0%
+cpus=1  idle  tight   | spin 5us     | p50=    15.84 us | p99=    22.85 us | mean=    17.14 us | cpu/trap=   17.22 us (warden    8.53 + stub    8.68) | traps/s=    58095 | patched   0%
+cpus=1  idle  tight   | spin 2us     | p50=    12.30 us | p99=    17.42 us | mean=    12.46 us | cpu/trap=   12.54 us (warden    5.28 + stub    7.26) | traps/s=    79752 | patched   0%
+cpus=1  idle  tight   | futex        | p50=    11.22 us | p99=    16.25 us | mean=    11.36 us | cpu/trap=   11.43 us (warden    3.31 + stub    8.12) | traps/s=    87488 | patched   0%
+cpus=1  idle  tight   | adapt 50us   | p50=    10.32 us | p99=    15.23 us | mean=    10.45 us | cpu/trap=   10.52 us (warden    2.82 + stub    7.71) | traps/s=    95060 | patched   0%
+cpus=1  idle  tight   | adapt 20us   | p50=    11.46 us | p99=    16.73 us | mean=    11.57 us | cpu/trap=   11.65 us (warden    2.93 + stub    8.72) | traps/s=    85858 | patched   0%
+cpus=1  idle  tight   | adapt 10us   | p50=    11.52 us | p99=    16.55 us | mean=    11.55 us | cpu/trap=   11.63 us (warden    3.10 + stub    8.52) | traps/s=    86010 | patched   0%
+cpus=1  idle  tight   | adapt 5us    | p50=    10.11 us | p99=    15.04 us | mean=    10.16 us | cpu/trap=   10.24 us (warden    3.12 + stub    7.12) | traps/s=    97720 | patched   0%
+cpus=1  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=    16.12 us | cpu/trap=    4.74 us (children rusage minus a noop run)
+cpus=1  idle  compute | spin 50us    | p50=   457.59 us | p99=   505.79 us | mean=   460.41 us | cpu/trap=  460.60 us (warden   53.61 + stub  406.99) | traps/s=     2172 | patched   0%
+cpus=1  idle  compute | spin 10us    | p50=   413.08 us | p99=   441.67 us | mean=   417.82 us | cpu/trap=  417.95 us (warden   13.27 + stub  404.69) | traps/s=     2395 | patched   0%
+cpus=1  idle  compute | spin 5us     | p50=   408.68 us | p99=   433.69 us | mean=   413.04 us | cpu/trap=  413.20 us (warden    8.65 + stub  404.55) | traps/s=     2422 | patched   0%
+cpus=1  idle  compute | spin 2us     | p50=   408.69 us | p99=   434.66 us | mean=   410.45 us | cpu/trap=  410.59 us (warden    5.43 + stub  405.15) | traps/s=     2438 | patched   0%
+cpus=1  idle  compute | futex        | p50=   400.55 us | p99=   429.57 us | mean=   404.30 us | cpu/trap=  404.47 us (warden    3.52 + stub  400.95) | traps/s=     2475 | patched   0%
+cpus=1  idle  compute | adapt 50us   | p50=   399.21 us | p99=   431.09 us | mean=   403.12 us | cpu/trap=  403.27 us (warden    3.52 + stub  399.75) | traps/s=     2482 | patched   0%
+cpus=1  idle  compute | adapt 20us   | p50=   399.46 us | p99=   429.29 us | mean=   402.78 us | cpu/trap=  402.94 us (warden    3.39 + stub  399.56) | traps/s=     2482 | patched   0%
+cpus=1  idle  compute | adapt 10us   | p50=   399.18 us | p99=   432.01 us | mean=   402.64 us | cpu/trap=  402.80 us (warden    3.30 + stub  399.50) | traps/s=     2485 | patched   0%
+cpus=1  idle  compute | adapt 5us    | p50=   399.61 us | p99=   428.27 us | mean=   403.62 us | cpu/trap=  403.77 us (warden    3.37 + stub  400.40) | traps/s=     2478 | patched   0%
+cpus=1  idle  burst   | spin 50us    | p50=   112.67 us | p99=  3954.87 us | mean=   169.01 us | cpu/trap=  169.13 us (warden   54.33 + stub  114.79) | traps/s=     5915 | patched   0%
+cpus=1  idle  burst   | spin 10us    | p50=    30.02 us | p99=  3917.02 us | mean=    88.73 us | cpu/trap=   88.82 us (warden   13.80 + stub   75.02) | traps/s=    11282 | patched   0%
+cpus=1  idle  burst   | spin 5us     | p50=    16.42 us | p99=  3903.07 us | mean=    77.57 us | cpu/trap=   77.66 us (warden    8.26 + stub   69.40) | traps/s=    12960 | patched   0%
+cpus=1  idle  burst   | spin 2us     | p50=    14.72 us | p99=  3901.70 us | mean=    75.43 us | cpu/trap=   75.52 us (warden    5.56 + stub   69.96) | traps/s=    13280 | patched   0%
+cpus=1  idle  burst   | futex        | p50=    11.91 us | p99=  3895.88 us | mean=    73.08 us | cpu/trap=   73.17 us (warden    3.32 + stub   69.85) | traps/s=    13670 | patched   0%
+cpus=1  idle  burst   | adapt 50us   | p50=    12.36 us | p99=  3897.86 us | mean=    73.13 us | cpu/trap=   73.22 us (warden    3.35 + stub   69.87) | traps/s=    13760 | patched   0%
+cpus=1  idle  burst   | adapt 20us   | p50=    11.85 us | p99=  3897.19 us | mean=    71.83 us | cpu/trap=   71.92 us (warden    3.29 + stub   68.63) | traps/s=    13908 | patched   0%
+cpus=1  idle  burst   | adapt 10us   | p50=    12.72 us | p99=  3898.11 us | mean=    73.49 us | cpu/trap=   73.58 us (warden    3.43 + stub   70.15) | traps/s=    13600 | patched   0%
+cpus=1  idle  burst   | adapt 5us    | p50=    12.13 us | p99=  3898.69 us | mean=    73.04 us | cpu/trap=   73.13 us (warden    3.48 + stub   69.65) | traps/s=    13760 | patched   0%
+cpus=1  idle  wblock  | spin 50us    | p50=   112.68 us | p99=   119.64 us | mean=   109.02 us | cpu/trap=  109.26 us (warden   54.44 + stub   54.83) | traps/s=     7088 | patched   0%
+cpus=1  idle  wblock  | spin 10us    | p50=    30.54 us | p99=    37.35 us | mean=    27.86 us | cpu/trap=   28.09 us (warden   14.00 + stub   14.09) | traps/s=    16645 | patched   0%
+cpus=1  idle  wblock  | spin 5us     | p50=    16.51 us | p99=    25.77 us | mean=    17.00 us | cpu/trap=   17.27 us (warden    8.40 + stub    8.87) | traps/s=    20320 | patched   0%
+cpus=1  idle  wblock  | spin 2us     | p50=    14.16 us | p99=    22.93 us | mean=    14.08 us | cpu/trap=   14.32 us (warden    5.47 + stub    8.86) | traps/s=    21600 | patched   0%
+cpus=1  idle  wblock  | futex        | p50=    11.43 us | p99=    19.44 us | mean=    11.57 us | cpu/trap=   11.78 us (warden    3.48 + stub    8.29) | traps/s=    22880 | patched   0%
+cpus=1  idle  wblock  | adapt 50us   | p50=    11.21 us | p99=    19.53 us | mean=    11.60 us | cpu/trap=   11.80 us (warden    3.39 + stub    8.41) | traps/s=    22852 | patched   0%
+cpus=1  idle  wblock  | adapt 20us   | p50=    11.87 us | p99=    20.29 us | mean=    12.15 us | cpu/trap=   12.35 us (warden    3.25 + stub    9.10) | traps/s=    22460 | patched   0%
+cpus=1  idle  wblock  | adapt 10us   | p50=    11.31 us | p99=    19.48 us | mean=    11.59 us | cpu/trap=   11.78 us (warden    3.27 + stub    8.50) | traps/s=    22880 | patched   0%
+cpus=1  idle  wblock  | adapt 5us    | p50=    12.38 us | p99=    20.81 us | mean=    12.42 us | cpu/trap=   12.63 us (warden    3.39 + stub    9.24) | traps/s=    22400 | patched   0%
+cpus=1  idle  fault   | spin 50us    | p50=   233.06 us | p99=   261.11 us | mean=   233.72 us | cpu/trap=  233.85 us (warden  111.48 + stub  122.37) | traps/s=     4278 | patched   0%
+cpus=1  idle  fault   | spin 10us    | p50=    72.71 us | p99=    89.68 us | mean=    72.95 us | cpu/trap=   73.04 us (warden   29.83 + stub   43.21) | traps/s=    13695 | patched   0%
+cpus=1  idle  fault   | spin 5us     | p50=    53.78 us | p99=    75.31 us | mean=    53.69 us | cpu/trap=   53.77 us (warden   20.29 + stub   33.48) | traps/s=    18602 | patched   0%
+cpus=1  idle  fault   | spin 2us     | p50=    34.60 us | p99=    59.99 us | mean=    36.13 us | cpu/trap=   36.22 us (warden   12.84 + stub   23.38) | traps/s=    27618 | patched   0%
+cpus=1  idle  fault   | futex        | p50=    36.88 us | p99=    64.69 us | mean=    37.32 us | cpu/trap=   37.41 us (warden   11.83 + stub   25.57) | traps/s=    26740 | patched   0%
+cpus=1  idle  fault   | adapt 50us   | p50=    35.80 us | p99=    64.41 us | mean=    36.29 us | cpu/trap=   36.37 us (warden   11.54 + stub   24.83) | traps/s=    27498 | patched   0%
+cpus=1  idle  fault   | adapt 20us   | p50=    36.38 us | p99=    65.17 us | mean=    36.60 us | cpu/trap=   36.68 us (warden   11.67 + stub   25.01) | traps/s=    27270 | patched   0%
+cpus=1  idle  fault   | adapt 10us   | p50=    37.31 us | p99=    65.40 us | mean=    37.75 us | cpu/trap=   37.83 us (warden   11.92 + stub   25.91) | traps/s=    26438 | patched   0%
+cpus=1  idle  fault   | adapt 5us    | p50=    36.83 us | p99=    64.80 us | mean=    37.14 us | cpu/trap=   37.21 us (warden   11.83 + stub   25.39) | traps/s=    26875 | patched   0%
+cpus=1  idle  mm      | spin 50us    | p50=   113.40 us | p99=   120.80 us | mean=   110.55 us | cpu/trap=  110.63 us (warden   55.31 + stub   55.32) | traps/s=     9042 | patched   0%
+cpus=1  idle  mm      | spin 10us    | p50=    30.89 us | p99=    37.76 us | mean=    28.48 us | cpu/trap=   28.55 us (warden   14.27 + stub   14.29) | traps/s=    35030 | patched   0%
+cpus=1  idle  mm      | spin 5us     | p50=    17.09 us | p99=    26.53 us | mean=    18.26 us | cpu/trap=   18.33 us (warden    9.14 + stub    9.18) | traps/s=    54570 | patched   0%
+cpus=1  idle  mm      | spin 2us     | p50=    13.82 us | p99=    20.48 us | mean=    13.81 us | cpu/trap=   13.89 us (warden    6.13 + stub    7.76) | traps/s=    72010 | patched   0%
+cpus=1  idle  mm      | futex        | p50=    11.98 us | p99=    17.45 us | mean=    11.89 us | cpu/trap=   11.97 us (warden    3.99 + stub    7.98) | traps/s=    83560 | patched   0%
+cpus=1  idle  mm      | adapt 50us   | p50=    10.93 us | p99=    16.93 us | mean=    11.05 us | cpu/trap=   11.13 us (warden    3.81 + stub    7.32) | traps/s=    89875 | patched   0%
+cpus=1  idle  mm      | adapt 20us   | p50=    11.01 us | p99=    17.01 us | mean=    11.08 us | cpu/trap=   11.16 us (warden    3.81 + stub    7.35) | traps/s=    89638 | patched   0%
+cpus=1  idle  mm      | adapt 10us   | p50=    11.36 us | p99=    17.48 us | mean=    11.40 us | cpu/trap=   11.48 us (warden    3.85 + stub    7.63) | traps/s=    87120 | patched   0%
+cpus=1  idle  mm      | adapt 5us    | p50=    11.88 us | p99=    17.93 us | mean=    11.83 us | cpu/trap=   11.90 us (warden    4.01 + stub    7.90) | traps/s=    84025 | patched   0%
+cpus=1  burn  tight   | spin 50us    | p50=   114.82 us | p99=  3061.44 us | mean=   291.64 us | cpu/trap=  113.76 us (warden   55.29 + stub   58.47) | traps/s=     3435 | patched   0%
+cpus=1  burn  tight   | spin 10us    | p50=    32.83 us | p99=  2607.09 us | mean=    85.70 us | cpu/trap=   32.51 us (warden   14.62 + stub   17.89) | traps/s=    11712 | patched   0%
+cpus=1  burn  tight   | spin 5us     | p50=    23.99 us | p99=  2341.54 us | mean=    63.46 us | cpu/trap=   23.25 us (warden    9.43 + stub   13.82) | traps/s=    15850 | patched   0%
+cpus=1  burn  tight   | spin 2us     | p50=    20.05 us | p99=  2361.26 us | mean=    54.08 us | cpu/trap=   19.54 us (warden    7.12 + stub   12.42) | traps/s=    18552 | patched   0%
+cpus=1  burn  tight   | futex        | p50=    15.28 us | p99=    22.97 us | mean=    42.64 us | cpu/trap=   14.86 us (warden    4.94 + stub    9.92) | traps/s=    23520 | patched   0%
+cpus=1  burn  tight   | adapt 50us   | p50=    14.80 us | p99=   117.03 us | mean=    41.45 us | cpu/trap=   14.52 us (warden    4.92 + stub    9.60) | traps/s=    24085 | patched   0%
+cpus=1  burn  tight   | adapt 20us   | p50=    15.22 us | p99=  1386.46 us | mean=    42.30 us | cpu/trap=   14.87 us (warden    4.97 + stub    9.90) | traps/s=    23712 | patched   0%
+cpus=1  burn  tight   | adapt 10us   | p50=    15.25 us | p99=    35.68 us | mean=    42.04 us | cpu/trap=   14.78 us (warden    4.83 + stub    9.95) | traps/s=    23745 | patched   0%
+cpus=1  burn  tight   | adapt 5us    | p50=    15.14 us | p99=    26.12 us | mean=    42.78 us | cpu/trap=   15.02 us (warden    4.98 + stub   10.04) | traps/s=    23338 | patched   0%
+cpus=1  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    79.13 us | cpu/trap=    9.02 us (children rusage minus a noop run)
+cpus=1  pack  tight   | spin 50us    | p50=   237.10 us | p99=   411.24 us | mean=   235.17 us | cpu/trap=  117.62 us (warden   56.05 + stub   61.57) | traps/s=     8502 | patched   0%
+cpus=1  pack  tight   | spin 10us    | p50=    76.93 us | p99=   103.92 us | mean=    76.36 us | cpu/trap=   38.23 us (warden   15.59 + stub   22.64) | traps/s=    26168 | patched   0%
+cpus=1  pack  tight   | spin 5us     | p50=    57.67 us | p99=    81.99 us | mean=    57.33 us | cpu/trap=   28.71 us (warden   10.82 + stub   17.88) | traps/s=    34840 | patched   0%
+cpus=1  pack  tight   | spin 2us     | p50=    45.99 us | p99=    67.89 us | mean=    45.64 us | cpu/trap=   22.86 us (warden    7.91 + stub   14.95) | traps/s=    43748 | patched   0%
+cpus=1  pack  tight   | futex        | p50=    37.75 us | p99=    56.32 us | mean=    37.84 us | cpu/trap=   18.96 us (warden    6.05 + stub   12.92) | traps/s=    52748 | patched   0%
+cpus=1  pack  tight   | adapt 50us   | p50=    37.76 us | p99=    57.35 us | mean=    37.98 us | cpu/trap=   19.03 us (warden    6.05 + stub   12.98) | traps/s=    52548 | patched   0%
+cpus=1  pack  tight   | adapt 20us   | p50=    37.81 us | p99=    56.84 us | mean=    37.92 us | cpu/trap=   19.00 us (warden    6.04 + stub   12.97) | traps/s=    52630 | patched   0%
+cpus=1  pack  tight   | adapt 10us   | p50=    37.79 us | p99=    56.57 us | mean=    37.94 us | cpu/trap=   19.01 us (warden    6.02 + stub   12.99) | traps/s=    52612 | patched   0%
+cpus=1  pack  tight   | adapt 5us    | p50=    37.91 us | p99=    56.33 us | mean=    38.00 us | cpu/trap=   19.05 us (warden    6.04 + stub   13.01) | traps/s=    52520 | patched   0%
+cpus=1  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    49.64 us | cpu/trap=    8.27 us (children rusage minus a noop run)
+cpus=1  done | loadavg 3.35 2.50 1.34
+
+--- 2 CPU(s); SMT siblings of the first: cpu0:[0] cpu1:[1] ---
+cpus=2  idle  tight   | spin 50us    | p50=     2.37 us | p99=     2.71 us | mean=     2.38 us | cpu/trap=    4.85 us (warden    2.42 + stub    2.42) | traps/s=   412550 | patched   0%
+cpus=2  idle  tight   | spin 10us    | p50=     2.39 us | p99=     2.74 us | mean=     2.41 us | cpu/trap=    4.90 us (warden    2.45 + stub    2.45) | traps/s=   408052 | patched   0%
+cpus=2  idle  tight   | spin 5us     | p50=     2.34 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.79 us (warden    2.39 + stub    2.39) | traps/s=   417705 | patched   0%
+cpus=2  idle  tight   | spin 2us     | p50=     2.32 us | p99=     3.24 us | mean=     2.36 us | cpu/trap=    4.80 us (warden    2.40 + stub    2.40) | traps/s=   415920 | patched   0%
+cpus=2  idle  tight   | futex        | p50=     9.42 us | p99=    11.74 us | mean=     9.47 us | cpu/trap=   10.69 us (warden    4.33 + stub    6.36) | traps/s=   105132 | patched   0%
+cpus=2  idle  tight   | adapt 50us   | p50=     2.29 us | p99=     2.63 us | mean=     2.31 us | cpu/trap=    4.70 us (warden    2.35 + stub    2.35) | traps/s=   425245 | patched   0%
+cpus=2  idle  tight   | adapt 20us   | p50=     2.43 us | p99=     2.77 us | mean=     2.44 us | cpu/trap=    4.95 us (warden    2.48 + stub    2.47) | traps/s=   403932 | patched   0%
+cpus=2  idle  tight   | adapt 10us   | p50=     2.35 us | p99=     2.70 us | mean=     2.37 us | cpu/trap=    4.82 us (warden    2.41 + stub    2.41) | traps/s=   414530 | patched   0%
+cpus=2  idle  tight   | adapt 5us    | p50=     2.38 us | p99=     2.73 us | mean=     2.41 us | cpu/trap=    4.89 us (warden    2.44 + stub    2.44) | traps/s=   408678 | patched   0%
+cpus=2  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.76 us | cpu/trap=    7.71 us (children rusage minus a noop run)
+cpus=2  idle  compute | spin 50us    | p50=   391.02 us | p99=   397.97 us | mean=   392.64 us | cpu/trap=  445.59 us (warden   52.91 + stub  392.68) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 10us    | p50=   390.98 us | p99=   397.92 us | mean=   392.58 us | cpu/trap=  405.58 us (warden   12.97 + stub  392.61) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 5us     | p50=   391.07 us | p99=   397.96 us | mean=   392.66 us | cpu/trap=  400.73 us (warden    8.06 + stub  392.67) | traps/s=     2548 | patched   0%
+cpus=2  idle  compute | spin 2us     | p50=   391.62 us | p99=   398.53 us | mean=   392.89 us | cpu/trap=  398.08 us (warden    5.21 + stub  392.87) | traps/s=     2545 | patched   0%
+cpus=2  idle  compute | futex        | p50=   394.67 us | p99=   400.89 us | mean=   396.18 us | cpu/trap=  397.53 us (warden    4.73 + stub  392.80) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 50us   | p50=   394.81 us | p99=   401.70 us | mean=   396.35 us | cpu/trap=  397.95 us (warden    5.09 + stub  392.86) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 20us   | p50=   394.76 us | p99=   401.78 us | mean=   396.37 us | cpu/trap=  397.84 us (warden    4.92 + stub  392.92) | traps/s=     2525 | patched   0%
+cpus=2  idle  compute | adapt 10us   | p50=   394.82 us | p99=   402.08 us | mean=   396.52 us | cpu/trap=  397.93 us (warden    4.85 + stub  393.08) | traps/s=     2522 | patched   0%
+cpus=2  idle  compute | adapt 5us    | p50=   394.75 us | p99=   400.73 us | mean=   396.25 us | cpu/trap=  397.71 us (warden    4.92 + stub  392.79) | traps/s=     2525 | patched   0%
+cpus=2  idle  burst   | spin 50us    | p50=     2.36 us | p99=  3866.21 us | mean=    62.76 us | cpu/trap=   66.01 us (warden    3.22 + stub   62.79) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 10us    | p50=     2.33 us | p99=  3866.05 us | mean=    62.73 us | cpu/trap=   65.35 us (warden    2.58 + stub   62.77) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 5us     | p50=     2.33 us | p99=  3866.24 us | mean=    62.74 us | cpu/trap=   65.29 us (warden    2.50 + stub   62.78) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | spin 2us     | p50=     2.35 us | p99=  3866.27 us | mean=    62.82 us | cpu/trap=   65.36 us (warden    2.52 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | futex        | p50=     9.56 us | p99=  3870.50 us | mean=    69.98 us | cpu/trap=   71.29 us (warden    4.51 + stub   66.78) | traps/s=    14400 | patched   0%
+cpus=2  idle  burst   | adapt 50us   | p50=     2.38 us | p99=  3867.03 us | mean=    62.93 us | cpu/trap=   66.14 us (warden    3.33 + stub   62.82) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 20us   | p50=     2.31 us | p99=  3866.98 us | mean=    62.85 us | cpu/trap=   65.63 us (warden    2.79 + stub   62.84) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 10us   | p50=     2.39 us | p99=  3867.05 us | mean=    62.94 us | cpu/trap=   65.64 us (warden    2.71 + stub   62.92) | traps/s=    16000 | patched   0%
+cpus=2  idle  burst   | adapt 5us    | p50=     2.38 us | p99=  3866.95 us | mean=    62.93 us | cpu/trap=   65.54 us (warden    2.62 + stub   62.91) | traps/s=    16000 | patched   0%
+cpus=2  idle  wblock  | spin 50us    | p50=     2.35 us | p99=     7.03 us | mean=     2.44 us | cpu/trap=    5.75 us (warden    2.52 + stub    3.23) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 10us    | p50=     2.32 us | p99=     7.05 us | mean=     2.42 us | cpu/trap=    5.09 us (warden    2.51 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 5us     | p50=     2.30 us | p99=     6.94 us | mean=     2.40 us | cpu/trap=    4.98 us (warden    2.49 + stub    2.49) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | spin 2us     | p50=     2.31 us | p99=    10.87 us | mean=     2.49 us | cpu/trap=    5.05 us (warden    2.51 + stub    2.53) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | futex        | p50=     9.50 us | p99=    12.14 us | mean=     9.59 us | cpu/trap=   10.93 us (warden    4.44 + stub    6.49) | traps/s=    24000 | patched   0%
+cpus=2  idle  wblock  | adapt 50us   | p50=     2.37 us | p99=     7.05 us | mean=     2.49 us | cpu/trap=    5.84 us (warden    2.57 + stub    3.27) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 20us   | p50=     2.32 us | p99=     7.03 us | mean=     2.42 us | cpu/trap=    5.26 us (warden    2.51 + stub    2.74) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 10us   | p50=     2.32 us | p99=     7.02 us | mean=     2.42 us | cpu/trap=    5.10 us (warden    2.51 + stub    2.59) | traps/s=    28960 | patched   0%
+cpus=2  idle  wblock  | adapt 5us    | p50=     2.29 us | p99=     6.95 us | mean=     2.41 us | cpu/trap=    4.98 us (warden    2.49 + stub    2.49) | traps/s=    28960 | patched   0%
+cpus=2  idle  fault   | spin 50us    | p50=   114.28 us | p99=   137.82 us | mean=   113.95 us | cpu/trap=  218.90 us (warden  105.08 + stub  113.81) | traps/s=     8772 | patched   0%
+cpus=2  idle  fault   | spin 10us    | p50=    34.06 us | p99=    58.48 us | mean=    35.26 us | cpu/trap=   58.98 us (warden   24.94 + stub   34.03) | traps/s=    28320 | patched   0%
+cpus=2  idle  fault   | spin 5us     | p50=    22.29 us | p99=    48.34 us | mean=    23.61 us | cpu/trap=   40.01 us (warden   16.82 + stub   23.19) | traps/s=    42280 | patched   0%
+cpus=2  idle  fault   | spin 2us     | p50=    18.25 us | p99=    41.17 us | mean=    18.82 us | cpu/trap=   31.02 us (warden   12.23 + stub   18.79) | traps/s=    53025 | patched   0%
+cpus=2  idle  fault   | futex        | p50=    19.42 us | p99=    42.63 us | mean=    19.93 us | cpu/trap=   23.39 us (warden    9.24 + stub   14.14) | traps/s=    50075 | patched   0%
+cpus=2  idle  fault   | adapt 50us   | p50=    64.83 us | p99=   116.48 us | mean=    52.23 us | cpu/trap=   86.72 us (warden   37.72 + stub   49.00) | traps/s=    19132 | patched   0%
+cpus=2  idle  fault   | adapt 20us   | p50=    34.60 us | p99=    58.33 us | mean=    30.83 us | cpu/trap=   49.13 us (warden   21.50 + stub   27.63) | traps/s=    32398 | patched   0%
+cpus=2  idle  fault   | adapt 10us   | p50=    24.54 us | p99=    42.49 us | mean=    23.50 us | cpu/trap=   36.36 us (warden   16.05 + stub   20.31) | traps/s=    42478 | patched   0%
+cpus=2  idle  fault   | adapt 5us    | p50=    14.27 us | p99=    41.40 us | mean=    14.64 us | cpu/trap=   26.91 us (warden   14.34 + stub   12.57) | traps/s=    68125 | patched   0%
+cpus=2  idle  mm      | spin 50us    | p50=     1.80 us | p99=     2.74 us | mean=     1.76 us | cpu/trap=    3.60 us (warden    1.80 + stub    1.80) | traps/s=   554685 | patched   0%
+cpus=2  idle  mm      | spin 10us    | p50=     1.82 us | p99=     2.76 us | mean=     1.79 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   546748 | patched   0%
+cpus=2  idle  mm      | spin 5us     | p50=     1.89 us | p99=     2.94 us | mean=     1.81 us | cpu/trap=    3.69 us (warden    1.84 + stub    1.85) | traps/s=   539650 | patched   0%
+cpus=2  idle  mm      | spin 2us     | p50=     1.83 us | p99=     3.45 us | mean=     1.81 us | cpu/trap=    3.68 us (warden    1.83 + stub    1.85) | traps/s=   540505 | patched   0%
+cpus=2  idle  mm      | futex        | p50=     8.91 us | p99=    11.14 us | mean=     8.89 us | cpu/trap=   10.94 us (warden    4.75 + stub    6.18) | traps/s=   111998 | patched   0%
+cpus=2  idle  mm      | adapt 50us   | p50=     1.91 us | p99=     2.82 us | mean=     1.85 us | cpu/trap=    3.78 us (warden    1.89 + stub    1.89) | traps/s=   529082 | patched   0%
+cpus=2  idle  mm      | adapt 20us   | p50=     1.81 us | p99=     2.77 us | mean=     1.78 us | cpu/trap=    3.62 us (warden    1.81 + stub    1.81) | traps/s=   550785 | patched   0%
+cpus=2  idle  mm      | adapt 10us   | p50=     1.89 us | p99=     2.83 us | mean=     1.86 us | cpu/trap=    3.78 us (warden    1.89 + stub    1.89) | traps/s=   527375 | patched   0%
+cpus=2  idle  mm      | adapt 5us    | p50=     1.80 us | p99=     2.94 us | mean=     1.78 us | cpu/trap=    3.62 us (warden    1.80 + stub    1.82) | traps/s=   549708 | patched   0%
+cpus=2  split tight   | spin 50us    | p50=     2.33 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.79 us (warden    2.39 + stub    2.39) | traps/s=   417832 | patched   0%
+cpus=2  split tight   | spin 10us    | p50=     2.36 us | p99=     2.70 us | mean=     2.38 us | cpu/trap=    4.83 us (warden    2.42 + stub    2.42) | traps/s=   413882 | patched   0%
+cpus=2  split tight   | spin 5us     | p50=     2.33 us | p99=     2.67 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   418370 | patched   0%
+cpus=2  split tight   | spin 2us     | p50=     2.36 us | p99=     3.26 us | mean=     2.40 us | cpu/trap=    4.87 us (warden    2.43 + stub    2.44) | traps/s=   410530 | patched   0%
+cpus=2  split tight   | futex        | p50=     9.42 us | p99=    11.79 us | mean=     9.48 us | cpu/trap=   10.75 us (warden    4.42 + stub    6.33) | traps/s=   105062 | patched   0%
+cpus=2  split tight   | adapt 50us   | p50=     2.48 us | p99=     2.82 us | mean=     2.50 us | cpu/trap=    5.08 us (warden    2.54 + stub    2.54) | traps/s=   393895 | patched   0%
+cpus=2  split tight   | adapt 20us   | p50=     2.38 us | p99=     2.72 us | mean=     2.39 us | cpu/trap=    4.87 us (warden    2.43 + stub    2.43) | traps/s=   410860 | patched   0%
+cpus=2  split tight   | adapt 10us   | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411928 | patched   0%
+cpus=2  split tight   | adapt 5us    | p50=     2.33 us | p99=     2.68 us | mean=     2.36 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   417495 | patched   0%
+cpus=2  split burst   | spin 50us    | p50=     2.34 us | p99=  3866.37 us | mean=    62.75 us | cpu/trap=   65.95 us (warden    3.21 + stub   62.74) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 10us    | p50=     2.40 us | p99=  3866.37 us | mean=    62.81 us | cpu/trap=   65.50 us (warden    2.64 + stub   62.85) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 5us     | p50=     2.33 us | p99=  3866.20 us | mean=    62.73 us | cpu/trap=   65.26 us (warden    2.49 + stub   62.77) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | spin 2us     | p50=     2.34 us | p99=  3866.37 us | mean=    62.80 us | cpu/trap=   65.32 us (warden    2.49 + stub   62.83) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | futex        | p50=     9.27 us | p99=  3870.07 us | mean=    69.66 us | cpu/trap=   70.97 us (warden    4.37 + stub   66.61) | traps/s=    14400 | patched   0%
+cpus=2  split burst   | adapt 50us   | p50=     2.33 us | p99=  3866.66 us | mean=    62.88 us | cpu/trap=   66.09 us (warden    3.27 + stub   62.82) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 20us   | p50=     2.29 us | p99=  3866.90 us | mean=    62.83 us | cpu/trap=   65.58 us (warden    2.76 + stub   62.82) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 10us   | p50=     2.33 us | p99=  3866.80 us | mean=    62.86 us | cpu/trap=   65.48 us (warden    2.63 + stub   62.85) | traps/s=    16000 | patched   0%
+cpus=2  split burst   | adapt 5us    | p50=     2.33 us | p99=  3866.82 us | mean=    62.87 us | cpu/trap=   65.42 us (warden    2.57 + stub   62.85) | traps/s=    16000 | patched   0%
+cpus=2  split mm      | spin 50us    | p50=     1.85 us | p99=     2.78 us | mean=     1.80 us | cpu/trap=    3.67 us (warden    1.84 + stub    1.84) | traps/s=   544870 | patched   0%
+cpus=2  split mm      | spin 10us    | p50=     1.80 us | p99=     2.93 us | mean=     1.79 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   546080 | patched   0%
+cpus=2  split mm      | spin 5us     | p50=     1.80 us | p99=     2.93 us | mean=     1.76 us | cpu/trap=    3.59 us (warden    1.79 + stub    1.80) | traps/s=   555302 | patched   0%
+cpus=2  split mm      | spin 2us     | p50=     1.89 us | p99=     3.56 us | mean=     1.86 us | cpu/trap=    3.77 us (warden    1.88 + stub    1.90) | traps/s=   527250 | patched   0%
+cpus=2  split mm      | futex        | p50=     8.75 us | p99=    11.05 us | mean=     8.72 us | cpu/trap=   10.78 us (warden    4.73 + stub    6.05) | traps/s=   114142 | patched   0%
+cpus=2  split mm      | adapt 50us   | p50=     1.81 us | p99=     2.76 us | mean=     1.77 us | cpu/trap=    3.63 us (warden    1.81 + stub    1.81) | traps/s=   551378 | patched   0%
+cpus=2  split mm      | adapt 20us   | p50=     1.81 us | p99=     2.92 us | mean=     1.80 us | cpu/trap=    3.67 us (warden    1.83 + stub    1.84) | traps/s=   544368 | patched   0%
+cpus=2  split mm      | adapt 10us   | p50=     1.78 us | p99=     2.73 us | mean=     1.76 us | cpu/trap=    3.58 us (warden    1.79 + stub    1.80) | traps/s=   556255 | patched   0%
+cpus=2  split mm      | adapt 5us    | p50=     1.86 us | p99=     3.01 us | mean=     1.83 us | cpu/trap=    3.72 us (warden    1.85 + stub    1.87) | traps/s=   534538 | patched   0%
+cpus=2  burn  tight   | spin 50us    | p50=    65.53 us | p99=  2780.75 us | mean=   145.98 us | cpu/trap=   86.79 us (warden   42.53 + stub   44.26) | traps/s=     6848 | patched   0%
+cpus=2  burn  tight   | spin 10us    | p50=    22.85 us | p99=    40.24 us | mean=    45.70 us | cpu/trap=   26.53 us (warden   11.02 + stub   15.51) | traps/s=    21845 | patched   0%
+cpus=2  burn  tight   | spin 5us     | p50=    17.55 us | p99=    29.77 us | mean=    33.95 us | cpu/trap=   19.31 us (warden    7.40 + stub   11.91) | traps/s=    29458 | patched   0%
+cpus=2  burn  tight   | spin 2us     | p50=    15.98 us | p99=    27.20 us | mean=    30.82 us | cpu/trap=   17.06 us (warden    6.27 + stub   10.79) | traps/s=    32525 | patched   0%
+cpus=2  burn  tight   | futex        | p50=    15.49 us | p99=    22.13 us | mean=    26.60 us | cpu/trap=   14.32 us (warden    4.84 + stub    9.49) | traps/s=    37492 | patched   0%
+cpus=2  burn  tight   | adapt 50us   | p50=    14.36 us | p99=    22.51 us | mean=    26.60 us | cpu/trap=   14.31 us (warden    4.90 + stub    9.41) | traps/s=    37495 | patched   0%
+cpus=2  burn  tight   | adapt 20us   | p50=    15.49 us | p99=    23.00 us | mean=    27.27 us | cpu/trap=   14.68 us (warden    4.97 + stub    9.71) | traps/s=    36750 | patched   0%
+cpus=2  burn  tight   | adapt 10us   | p50=    17.94 us | p99=  2475.63 us | mean=    60.01 us | cpu/trap=   18.12 us (warden    6.10 + stub   12.02) | traps/s=    16722 | patched   0%
+cpus=2  burn  tight   | adapt 5us    | p50=  1999.95 us | p99=  2003.26 us | mean=  1989.66 us | cpu/trap=   17.76 us (warden    4.81 + stub   12.95) | traps/s=      505 | patched   0%
+cpus=2  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    77.50 us | cpu/trap=   27.26 us (children rusage minus a noop run)
+cpus=2  pack  tight   | spin 50us    | p50=     2.39 us | p99=   114.51 us | mean=    12.47 us | cpu/trap=    6.40 us (warden    3.18 + stub    3.22) | traps/s=   319032 | patched   0%
+cpus=2  pack  tight   | spin 10us    | p50=     2.38 us | p99=    99.32 us | mean=    33.20 us | cpu/trap=   16.67 us (warden    7.11 + stub    9.56) | traps/s=   120298 | patched   0%
+cpus=2  pack  tight   | spin 5us     | p50=    58.46 us | p99=    82.13 us | mean=    58.01 us | cpu/trap=   29.06 us (warden   10.96 + stub   18.11) | traps/s=    68860 | patched   0%
+cpus=2  pack  tight   | spin 2us     | p50=    16.22 us | p99=   107.16 us | mean=    37.36 us | cpu/trap=   18.72 us (warden    6.50 + stub   12.23) | traps/s=   106850 | patched   0%
+cpus=2  pack  tight   | futex        | p50=    39.07 us | p99=    57.27 us | mean=    38.94 us | cpu/trap=   19.52 us (warden    6.12 + stub   13.40) | traps/s=   102510 | patched   0%
+cpus=2  pack  tight   | adapt 50us   | p50=    12.30 us | p99=    90.61 us | mean=    29.97 us | cpu/trap=   15.02 us (warden    4.12 + stub   10.90) | traps/s=   133172 | patched   0%
+cpus=2  pack  tight   | adapt 20us   | p50=    39.03 us | p99=    58.68 us | mean=    38.95 us | cpu/trap=   19.52 us (warden    6.12 + stub   13.40) | traps/s=   102478 | patched   0%
+cpus=2  pack  tight   | adapt 10us   | p50=    24.63 us | p99=    61.01 us | mean=    27.11 us | cpu/trap=   13.63 us (warden    4.60 + stub    9.03) | traps/s=   147180 | patched   0%
+cpus=2  pack  tight   | adapt 5us    | p50=    14.10 us | p99=    90.66 us | mean=    32.10 us | cpu/trap=   16.09 us (warden    4.44 + stub   11.65) | traps/s=   124340 | patched   0%
+cpus=2  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    49.27 us | cpu/trap=   22.44 us (children rusage minus a noop run)
+cpus=2  done | loadavg 3.21 2.54 1.41
+
+--- 4 CPU(s); SMT siblings of the first: cpu0:[0] cpu1:[1] cpu2:[2] cpu3:[3] ---
+cpus=4  idle  tight   | spin 50us    | p50=     2.40 us | p99=     2.75 us | mean=     2.42 us | cpu/trap=    4.92 us (warden    2.46 + stub    2.46) | traps/s=   406535 | patched   0%
+cpus=4  idle  tight   | spin 10us    | p50=     2.35 us | p99=     2.70 us | mean=     2.37 us | cpu/trap=    4.82 us (warden    2.41 + stub    2.41) | traps/s=   414510 | patched   0%
+cpus=4  idle  tight   | spin 5us     | p50=     2.30 us | p99=     2.65 us | mean=     2.32 us | cpu/trap=    4.73 us (warden    2.36 + stub    2.36) | traps/s=   423148 | patched   0%
+cpus=4  idle  tight   | spin 2us     | p50=     2.36 us | p99=     3.24 us | mean=     2.40 us | cpu/trap=    4.87 us (warden    2.43 + stub    2.44) | traps/s=   410212 | patched   0%
+cpus=4  idle  tight   | futex        | p50=     9.87 us | p99=    12.26 us | mean=     9.93 us | cpu/trap=   11.22 us (warden    4.64 + stub    6.58) | traps/s=   100315 | patched   0%
+cpus=4  idle  tight   | adapt 50us   | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.85 us (warden    2.43 + stub    2.43) | traps/s=   412152 | patched   0%
+cpus=4  idle  tight   | adapt 20us   | p50=     2.30 us | p99=     2.65 us | mean=     2.32 us | cpu/trap=    4.72 us (warden    2.36 + stub    2.36) | traps/s=   423242 | patched   0%
+cpus=4  idle  tight   | adapt 10us   | p50=     2.30 us | p99=     2.64 us | mean=     2.32 us | cpu/trap=    4.72 us (warden    2.36 + stub    2.36) | traps/s=   423492 | patched   0%
+cpus=4  idle  tight   | adapt 5us    | p50=     2.33 us | p99=     2.68 us | mean=     2.35 us | cpu/trap=    4.78 us (warden    2.39 + stub    2.39) | traps/s=   417842 | patched   0%
+cpus=4  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.62 us | cpu/trap=    7.57 us (children rusage minus a noop run)
+cpus=4  idle  compute | spin 50us    | p50=   391.02 us | p99=   398.40 us | mean=   392.66 us | cpu/trap=  445.68 us (warden   52.96 + stub  392.72) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 10us    | p50=   390.95 us | p99=   397.19 us | mean=   392.55 us | cpu/trap=  405.49 us (warden   12.95 + stub  392.54) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | spin 5us     | p50=   391.28 us | p99=   398.59 us | mean=   392.95 us | cpu/trap=  401.06 us (warden    8.11 + stub  392.95) | traps/s=     2545 | patched   0%
+cpus=4  idle  compute | spin 2us     | p50=   391.53 us | p99=   397.32 us | mean=   392.79 us | cpu/trap=  397.99 us (warden    5.20 + stub  392.80) | traps/s=     2548 | patched   0%
+cpus=4  idle  compute | futex        | p50=   395.03 us | p99=   401.54 us | mean=   396.55 us | cpu/trap=  397.94 us (warden    4.94 + stub  393.00) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 50us   | p50=   395.23 us | p99=   401.69 us | mean=   396.64 us | cpu/trap=  398.21 us (warden    5.32 + stub  392.89) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 20us   | p50=   395.04 us | p99=   401.31 us | mean=   396.53 us | cpu/trap=  397.99 us (warden    5.00 + stub  392.99) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 10us   | p50=   395.15 us | p99=   401.65 us | mean=   396.54 us | cpu/trap=  397.98 us (warden    5.09 + stub  392.90) | traps/s=     2522 | patched   0%
+cpus=4  idle  compute | adapt 5us    | p50=   394.93 us | p99=   401.02 us | mean=   396.51 us | cpu/trap=  397.94 us (warden    5.00 + stub  392.94) | traps/s=     2522 | patched   0%
+cpus=4  idle  burst   | spin 50us    | p50=     2.37 us | p99=  3866.28 us | mean=    62.76 us | cpu/trap=   66.03 us (warden    3.23 + stub   62.81) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 10us    | p50=     2.36 us | p99=  3866.44 us | mean=    62.78 us | cpu/trap=   65.43 us (warden    2.61 + stub   62.82) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 5us     | p50=     2.33 us | p99=  3866.53 us | mean=    62.75 us | cpu/trap=   65.29 us (warden    2.51 + stub   62.78) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | spin 2us     | p50=     2.42 us | p99=  3866.88 us | mean=    63.01 us | cpu/trap=   65.67 us (warden    2.66 + stub   63.01) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | futex        | p50=     9.50 us | p99=  3870.31 us | mean=    69.93 us | cpu/trap=   71.26 us (warden    4.47 + stub   66.79) | traps/s=    14400 | patched   0%
+cpus=4  idle  burst   | adapt 50us   | p50=     2.40 us | p99=  3867.20 us | mean=    62.95 us | cpu/trap=   66.15 us (warden    3.34 + stub   62.81) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 20us   | p50=     2.36 us | p99=  3867.04 us | mean=    62.90 us | cpu/trap=   65.73 us (warden    2.84 + stub   62.89) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 10us   | p50=     2.35 us | p99=  3867.14 us | mean=    62.89 us | cpu/trap=   65.54 us (warden    2.67 + stub   62.87) | traps/s=    16000 | patched   0%
+cpus=4  idle  burst   | adapt 5us    | p50=     2.38 us | p99=  3866.93 us | mean=    62.94 us | cpu/trap=   65.55 us (warden    2.63 + stub   62.92) | traps/s=    16000 | patched   0%
+cpus=4  idle  wblock  | spin 50us    | p50=     2.31 us | p99=     7.05 us | mean=     2.41 us | cpu/trap=    5.70 us (warden    2.50 + stub    3.20) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 10us    | p50=     2.37 us | p99=     7.10 us | mean=     2.47 us | cpu/trap=    5.19 us (warden    2.56 + stub    2.63) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 5us     | p50=     2.33 us | p99=     7.21 us | mean=     2.43 us | cpu/trap=    5.03 us (warden    2.52 + stub    2.52) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | spin 2us     | p50=     2.35 us | p99=    11.13 us | mean=     2.54 us | cpu/trap=    5.14 us (warden    2.56 + stub    2.58) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | futex        | p50=     9.73 us | p99=    12.49 us | mean=     9.82 us | cpu/trap=   11.13 us (warden    4.56 + stub    6.57) | traps/s=    23840 | patched   0%
+cpus=4  idle  wblock  | adapt 50us   | p50=     2.48 us | p99=     7.15 us | mean=     2.58 us | cpu/trap=    6.04 us (warden    2.67 + stub    3.37) | traps/s=    28822 | patched   0%
+cpus=4  idle  wblock  | adapt 20us   | p50=     2.35 us | p99=     7.24 us | mean=     2.46 us | cpu/trap=    5.33 us (warden    2.55 + stub    2.78) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 10us   | p50=     2.38 us | p99=     7.27 us | mean=     2.49 us | cpu/trap=    5.23 us (warden    2.58 + stub    2.65) | traps/s=    28960 | patched   0%
+cpus=4  idle  wblock  | adapt 5us    | p50=     2.36 us | p99=     7.23 us | mean=     2.48 us | cpu/trap=    5.11 us (warden    2.56 + stub    2.55) | traps/s=    28960 | patched   0%
+cpus=4  idle  fault   | spin 50us    | p50=     5.55 us | p99=    34.09 us | mean=     6.04 us | cpu/trap=   18.23 us (warden    6.08 + stub   12.15) | traps/s=   164385 | patched   0%
+cpus=4  idle  fault   | spin 10us    | p50=     5.54 us | p99=    38.59 us | mean=     6.16 us | cpu/trap=   17.83 us (warden    5.85 + stub   11.98) | traps/s=   161258 | patched   0%
+cpus=4  idle  fault   | spin 5us     | p50=    12.35 us | p99=    45.56 us | mean=    11.35 us | cpu/trap=   28.84 us (warden   10.90 + stub   17.94) | traps/s=    87828 | patched   0%
+cpus=4  idle  fault   | spin 2us     | p50=    19.96 us | p99=    49.10 us | mean=    20.47 us | cpu/trap=   32.32 us (warden   13.51 + stub   18.81) | traps/s=    48755 | patched   0%
+cpus=4  idle  fault   | futex        | p50=    20.39 us | p99=    49.92 us | mean=    21.01 us | cpu/trap=   24.32 us (warden    9.43 + stub   14.89) | traps/s=    47512 | patched   0%
+cpus=4  idle  fault   | adapt 50us   | p50=     5.61 us | p99=    34.03 us | mean=     6.11 us | cpu/trap=   18.41 us (warden    6.14 + stub   12.27) | traps/s=   162740 | patched   0%
+cpus=4  idle  fault   | adapt 20us   | p50=     5.50 us | p99=    38.26 us | mean=     6.29 us | cpu/trap=   18.20 us (warden    6.09 + stub   12.11) | traps/s=   157970 | patched   0%
+cpus=4  idle  fault   | adapt 10us   | p50=     5.69 us | p99=    38.57 us | mean=     6.49 us | cpu/trap=   18.46 us (warden    6.13 + stub   12.33) | traps/s=   153230 | patched   0%
+cpus=4  idle  fault   | adapt 5us    | p50=    12.58 us | p99=    45.85 us | mean=    13.43 us | cpu/trap=   22.85 us (warden   12.72 + stub   10.13) | traps/s=    74255 | patched   0%
+cpus=4  idle  mm      | spin 50us    | p50=     1.81 us | p99=     2.74 us | mean=     1.78 us | cpu/trap=    3.64 us (warden    1.82 + stub    1.82) | traps/s=   549150 | patched   0%
+cpus=4  idle  mm      | spin 10us    | p50=     1.84 us | p99=     2.90 us | mean=     1.78 us | cpu/trap=    3.64 us (warden    1.81 + stub    1.82) | traps/s=   548145 | patched   0%
+cpus=4  idle  mm      | spin 5us     | p50=     1.82 us | p99=     2.99 us | mean=     1.80 us | cpu/trap=    3.67 us (warden    1.83 + stub    1.84) | traps/s=   542850 | patched   0%
+cpus=4  idle  mm      | spin 2us     | p50=     1.89 us | p99=     3.59 us | mean=     1.87 us | cpu/trap=    3.79 us (warden    1.89 + stub    1.90) | traps/s=   524862 | patched   0%
+cpus=4  idle  mm      | futex        | p50=     9.05 us | p99=    11.44 us | mean=     9.01 us | cpu/trap=   11.05 us (warden    4.82 + stub    6.23) | traps/s=   110428 | patched   0%
+cpus=4  idle  mm      | adapt 50us   | p50=     1.82 us | p99=     2.91 us | mean=     1.79 us | cpu/trap=    3.66 us (warden    1.83 + stub    1.83) | traps/s=   546155 | patched   0%
+cpus=4  idle  mm      | adapt 20us   | p50=     1.78 us | p99=     2.73 us | mean=     1.75 us | cpu/trap=    3.57 us (warden    1.78 + stub    1.79) | traps/s=   558960 | patched   0%
+cpus=4  idle  mm      | adapt 10us   | p50=     1.80 us | p99=     2.96 us | mean=     1.79 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   545760 | patched   0%
+cpus=4  idle  mm      | adapt 5us    | p50=     1.84 us | p99=     2.97 us | mean=     1.82 us | cpu/trap=    3.69 us (warden    1.84 + stub    1.85) | traps/s=   538745 | patched   0%
+cpus=4  split tight   | spin 50us    | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.85 us (warden    2.43 + stub    2.43) | traps/s=   411935 | patched   0%
+cpus=4  split tight   | spin 10us    | p50=     2.35 us | p99=     2.70 us | mean=     2.37 us | cpu/trap=    4.83 us (warden    2.41 + stub    2.41) | traps/s=   414395 | patched   0%
+cpus=4  split tight   | spin 5us     | p50=     2.37 us | p99=     2.71 us | mean=     2.39 us | cpu/trap=    4.86 us (warden    2.43 + stub    2.43) | traps/s=   411788 | patched   0%
+cpus=4  split tight   | spin 2us     | p50=     2.35 us | p99=     3.27 us | mean=     2.39 us | cpu/trap=    4.84 us (warden    2.42 + stub    2.42) | traps/s=   412455 | patched   0%
+cpus=4  split tight   | futex        | p50=     9.79 us | p99=    12.22 us | mean=     9.85 us | cpu/trap=   11.10 us (warden    4.59 + stub    6.51) | traps/s=   101068 | patched   0%
+cpus=4  split tight   | adapt 50us   | p50=     2.36 us | p99=     2.70 us | mean=     2.38 us | cpu/trap=    4.84 us (warden    2.42 + stub    2.42) | traps/s=   413595 | patched   0%
+cpus=4  split tight   | adapt 20us   | p50=     2.31 us | p99=     2.66 us | mean=     2.34 us | cpu/trap=    4.76 us (warden    2.38 + stub    2.38) | traps/s=   419815 | patched   0%
+cpus=4  split tight   | adapt 10us   | p50=     2.36 us | p99=     2.70 us | mean=     2.37 us | cpu/trap=    4.83 us (warden    2.41 + stub    2.41) | traps/s=   414280 | patched   0%
+cpus=4  split tight   | adapt 5us    | p50=     2.37 us | p99=     2.72 us | mean=     2.40 us | cpu/trap=    4.87 us (warden    2.44 + stub    2.44) | traps/s=   410090 | patched   0%
+cpus=4  split burst   | spin 50us    | p50=     2.39 us | p99=  3866.55 us | mean=    62.81 us | cpu/trap=   66.12 us (warden    3.26 + stub   62.86) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 10us    | p50=     2.41 us | p99=  3866.35 us | mean=    62.82 us | cpu/trap=   65.52 us (warden    2.66 + stub   62.86) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 5us     | p50=     2.42 us | p99=  3866.30 us | mean=    62.83 us | cpu/trap=   65.46 us (warden    2.59 + stub   62.87) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | spin 2us     | p50=     2.33 us | p99=  3866.63 us | mean=    62.85 us | cpu/trap=   65.38 us (warden    2.52 + stub   62.86) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | futex        | p50=     9.66 us | p99=  3870.52 us | mean=    69.43 us | cpu/trap=   70.76 us (warden    4.60 + stub   66.17) | traps/s=    14395 | patched   0%
+cpus=4  split burst   | adapt 50us   | p50=     2.38 us | p99=  3866.85 us | mean=    62.92 us | cpu/trap=   66.23 us (warden    3.32 + stub   62.91) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 20us   | p50=     2.39 us | p99=  3866.84 us | mean=    62.94 us | cpu/trap=   65.79 us (warden    2.87 + stub   62.92) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 10us   | p50=     2.35 us | p99=  3866.76 us | mean=    62.90 us | cpu/trap=   65.56 us (warden    2.67 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=4  split burst   | adapt 5us    | p50=     2.35 us | p99=  3866.86 us | mean=    62.90 us | cpu/trap=   65.47 us (warden    2.59 + stub   62.88) | traps/s=    16000 | patched   0%
+cpus=4  split mm      | spin 50us    | p50=     1.84 us | p99=     2.94 us | mean=     1.80 us | cpu/trap=    3.68 us (warden    1.84 + stub    1.84) | traps/s=   543050 | patched   0%
+cpus=4  split mm      | spin 10us    | p50=     1.80 us | p99=     2.89 us | mean=     1.76 us | cpu/trap=    3.59 us (warden    1.79 + stub    1.80) | traps/s=   555252 | patched   0%
+cpus=4  split mm      | spin 5us     | p50=     1.89 us | p99=     2.90 us | mean=     1.85 us | cpu/trap=    3.76 us (warden    1.87 + stub    1.89) | traps/s=   530018 | patched   0%
+cpus=4  split mm      | spin 2us     | p50=     1.79 us | p99=     3.44 us | mean=     1.78 us | cpu/trap=    3.62 us (warden    1.80 + stub    1.82) | traps/s=   549375 | patched   0%
+cpus=4  split mm      | futex        | p50=     9.04 us | p99=    11.33 us | mean=     9.02 us | cpu/trap=   11.08 us (warden    4.92 + stub    6.15) | traps/s=   110408 | patched   0%
+cpus=4  split mm      | adapt 50us   | p50=     1.82 us | p99=     2.98 us | mean=     1.77 us | cpu/trap=    3.62 us (warden    1.81 + stub    1.81) | traps/s=   552852 | patched   0%
+cpus=4  split mm      | adapt 20us   | p50=     1.87 us | p99=     2.82 us | mean=     1.84 us | cpu/trap=    3.75 us (warden    1.87 + stub    1.88) | traps/s=   532915 | patched   0%
+cpus=4  split mm      | adapt 10us   | p50=     1.89 us | p99=     3.00 us | mean=     1.85 us | cpu/trap=    3.78 us (warden    1.88 + stub    1.89) | traps/s=   527875 | patched   0%
+cpus=4  split mm      | adapt 5us    | p50=     1.81 us | p99=     2.98 us | mean=     1.80 us | cpu/trap=    3.65 us (warden    1.82 + stub    1.83) | traps/s=   545065 | patched   0%
+cpus=4  burn  tight   | spin 50us    | p50=     2.38 us | p99=  1999.98 us | mean=    52.00 us | cpu/trap=   20.17 us (warden    9.78 + stub   10.40) | traps/s=    19212 | patched   0%
+cpus=4  burn  tight   | spin 10us    | p50=    22.77 us | p99=    39.74 us | mean=    45.37 us | cpu/trap=   26.04 us (warden   11.27 + stub   14.76) | traps/s=    22042 | patched   0%
+cpus=4  burn  tight   | spin 5us     | p50=    17.46 us | p99=    29.75 us | mean=    34.15 us | cpu/trap=   19.50 us (warden    7.70 + stub   11.80) | traps/s=    29222 | patched   0%
+cpus=4  burn  tight   | spin 2us     | p50=    14.71 us | p99=    24.37 us | mean=    23.88 us | cpu/trap=   15.60 us (warden    5.96 + stub    9.64) | traps/s=    41812 | patched   0%
+cpus=4  burn  tight   | futex        | p50=    17.39 us | p99=  2000.33 us | mean=   133.04 us | cpu/trap=   16.78 us (warden    5.70 + stub   11.09) | traps/s=     7512 | patched   0%
+cpus=4  burn  tight   | adapt 50us   | p50=    14.62 us | p99=    22.22 us | mean=    30.49 us | cpu/trap=   14.12 us (warden    4.87 + stub    9.25) | traps/s=    32830 | patched   0%
+cpus=4  burn  tight   | adapt 20us   | p50=    16.17 us | p99=  2000.09 us | mean=   127.88 us | cpu/trap=   14.89 us (warden    5.11 + stub    9.77) | traps/s=     7852 | patched   0%
+cpus=4  burn  tight   | adapt 10us   | p50=    15.33 us | p99=    23.87 us | mean=    32.50 us | cpu/trap=   14.87 us (warden    5.26 + stub    9.60) | traps/s=    30842 | patched   0%
+cpus=4  burn  tight   | adapt 5us    | p50=    15.70 us | p99=    23.50 us | mean=    31.37 us | cpu/trap=   14.85 us (warden    4.95 + stub    9.90) | traps/s=    31952 | patched   0%
+cpus=4  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=   233.48 us | cpu/trap=   51.20 us (children rusage minus a noop run)
+cpus=4  pack  tight   | spin 50us    | p50=   181.28 us | p99=   477.54 us | mean=   152.78 us | cpu/trap=   76.76 us (warden   36.79 + stub   39.98) | traps/s=    52360 | patched   0%
+cpus=4  pack  tight   | spin 10us    | p50=     2.41 us | p99=   133.43 us | mean=    33.88 us | cpu/trap=   17.09 us (warden    7.55 + stub    9.54) | traps/s=   234302 | patched   0%
+cpus=4  pack  tight   | spin 5us     | p50=    57.72 us | p99=   119.44 us | mean=    49.00 us | cpu/trap=   24.56 us (warden    9.58 + stub   14.98) | traps/s=   163030 | patched   0%
+cpus=4  pack  tight   | spin 2us     | p50=    46.73 us | p99=   102.50 us | mean=    42.83 us | cpu/trap=   21.46 us (warden    7.44 + stub   14.01) | traps/s=   186475 | patched   0%
+cpus=4  pack  tight   | futex        | p50=    38.90 us | p99=    76.30 us | mean=    37.29 us | cpu/trap=   18.68 us (warden    5.70 + stub   12.98) | traps/s=   214122 | patched   0%
+cpus=4  pack  tight   | adapt 50us   | p50=    17.05 us | p99=    61.38 us | mean=    26.54 us | cpu/trap=   13.33 us (warden    4.65 + stub    8.68) | traps/s=   300242 | patched   0%
+cpus=4  pack  tight   | adapt 20us   | p50=    12.66 us | p99=    74.11 us | mean=    25.39 us | cpu/trap=   12.87 us (warden    4.35 + stub    8.52) | traps/s=   314002 | patched   0%
+cpus=4  pack  tight   | adapt 10us   | p50=    36.46 us | p99=    85.71 us | mean=    32.95 us | cpu/trap=   16.53 us (warden    4.96 + stub   11.57) | traps/s=   242280 | patched   0%
+cpus=4  pack  tight   | adapt 5us    | p50=    38.72 us | p99=    70.63 us | mean=    37.58 us | cpu/trap=   18.84 us (warden    5.71 + stub   13.12) | traps/s=   212442 | patched   0%
+cpus=4  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    54.45 us | cpu/trap=   26.21 us (children rusage minus a noop run)
+cpus=4  done | loadavg 4.05 2.77 1.55
+step=systrap_wait-3 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: <code>fork_cost</code> (3 runs, verbatim)</summary>
+
+```text
+=== 2. fork_cost (3 runs) ===
+--- fork_cost run 1 ---
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 4.05 2.77 1.55
+--- SeccompTrapPlatform (spin_ns=50us) (n=200, warmup=10) ---
+new_address_space        | p50=    364.0 us | p10=    345.4 | p90=    399.4 | min=    333.4 | max=    496.8
+map x32                  | p50=    129.3 us | p10=    123.0 | p90=    148.7 | min=    119.1 | max=    213.5
+new_vcpu                 | p50=      1.4 us | p10=      0.5 | p90=      1.6 | min=      0.3 | max=      2.9
+first run (to trap)      | p50=     24.9 us | p10=     22.0 | p90=     26.7 | min=     19.2 | max=    115.7
+second run               | p50=      5.9 us | p10=      3.9 | p90=      6.1 | min=      3.3 | max=     25.1
+unmap x32                | p50=     76.2 us | p10=     73.9 | p90=     87.1 | min=     72.8 | max=    151.4
+destroy_vcpu             | p50=      0.5 us | p10=      0.4 | p90=      1.6 | min=      0.3 | max=      2.5
+destroy_address_space    | p50=     51.6 us | p10=     47.4 | p90=     61.9 | min=     12.8 | max=    147.0
+whole life cycle         | p50=    659.3 us | p10=    632.2 | p90=    712.3 | min=    612.0 | max=    798.1
+--- SeccompTrapPlatform (spin_ns=0) (n=200, warmup=10) ---
+new_address_space        | p50=    391.3 us | p10=    362.1 | p90=    426.2 | min=    341.0 | max=    457.1
+map x32                  | p50=    364.9 us | p10=    350.6 | p90=    398.0 | min=    341.9 | max=    445.2
+new_vcpu                 | p50=      1.6 us | p10=      1.3 | p90=      2.1 | min=      0.3 | max=     15.7
+first run (to trap)      | p50=     38.1 us | p10=     34.3 | p90=     44.0 | min=     32.3 | max=     84.7
+second run               | p50=     12.7 us | p10=     11.4 | p90=     17.6 | min=     10.8 | max=     52.8
+unmap x32                | p50=    314.7 us | p10=    306.6 | p90=    345.5 | min=    302.5 | max=    372.4
+destroy_vcpu             | p50=      0.7 us | p10=      0.5 | p90=      0.9 | min=      0.4 | max=      1.9
+destroy_address_space    | p50=     64.0 us | p10=     24.5 | p90=     81.6 | min=     21.5 | max=    115.0
+whole life cycle         | p50=   1200.3 us | p10=   1150.1 | p90=   1261.1 | min=   1111.1 | max=   1326.7
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    294.6 us | p10=    283.6 | p90=    310.0 | min=    277.3 | max=    344.7
+map x32                  | p50=    616.5 us | p10=    597.6 | p90=    647.4 | min=    569.9 | max=    692.2
+new_vcpu                 | p50=      2.8 us | p10=      2.5 | p90=      3.2 | min=      2.2 | max=      9.3
+first run (to trap)      | p50=    162.2 us | p10=    150.1 | p90=    182.6 | min=    142.6 | max=    209.9
+second run               | p50=     31.6 us | p10=     27.9 | p90=     33.5 | min=     26.2 | max=     61.4
+unmap x32                | p50=    605.3 us | p10=    588.5 | p90=    647.5 | min=    577.1 | max=    693.9
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      0.6 | min=      0.2 | max=      0.9
+destroy_address_space    | p50=     76.0 us | p10=     70.0 | p90=     83.5 | min=     66.6 | max=    110.9
+whole life cycle         | p50=   1799.7 us | p10=   1756.6 | p90=   1854.4 | min=   1701.3 | max=   1936.8
+load average at end: 4.05 2.77 1.55
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 4.05 2.77 1.55
+runsc: runsc version release-20261123.2, --rootless --network=none do
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     56.3 | min=     55.8 | max=     57.1 | n=5
+runsc --platform=systrap   | wall us/fork | median=    327.0 | min=    318.6 | max=    338.8 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1463.6 | min=   1449.8 | max=   1466.7 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1595.8 | min=   1576.1 | max=   1603.6 | n=5
+native Linux               | cpu us/fork  | median=     66.7 | min=     66.7 | max=     66.7 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=    600.0 | min=    366.7 | max=    633.3 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2000.0 | min=   1933.3 | max=   2066.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1966.7 | min=   1900.0 | max=   2000.0 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     87.8 | min=     86.8 | max=     88.7 | n=5
+runsc --platform=systrap   | wall us/fork | median=    677.8 | min=    619.0 | max=    714.0 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1671.0 | min=   1649.5 | max=   1676.3 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   2179.5 | min=   2167.4 | max=   2218.2 | n=5
+native Linux               | cpu us/fork  | median=    100.0 | min=     66.7 | max=    100.0 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=   1366.7 | min=   1333.3 | max=   1466.7 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2466.7 | min=   2400.0 | max=   2500.0 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2733.3 | min=   2700.0 | max=   2766.7 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    270.7 | min=    267.4 | max=    272.8 | n=5
+runsc --platform=systrap   | wall us/fork | median=   1606.2 | min=   1600.1 | max=   1966.2 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1823.0 | min=   1815.8 | max=   1838.9 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   3700.1 | min=   3676.0 | max=   3724.9 | n=5
+native Linux               | cpu us/fork  | median=    266.7 | min=    233.3 | max=    300.0 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=   2900.0 | min=   2833.3 | max=   4233.3 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2733.3 | min=   2700.0 | max=   2766.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4433.3 | min=   4400.0 | max=   4466.7 | n=5
+load average at end: 3.42 2.72 1.56
+step=fork_cost-1 exit=0
+--- fork_cost run 2 ---
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 3.42 2.72 1.56
+--- SeccompTrapPlatform (spin_ns=50us) (n=200, warmup=10) ---
+new_address_space        | p50=    368.1 us | p10=    352.6 | p90=    419.4 | min=    331.9 | max=    478.7
+map x32                  | p50=    127.8 us | p10=    122.3 | p90=    141.4 | min=    117.4 | max=    238.3
+new_vcpu                 | p50=      1.4 us | p10=      0.5 | p90=      1.7 | min=      0.2 | max=      3.6
+first run (to trap)      | p50=     24.8 us | p10=     22.2 | p90=     26.6 | min=     20.2 | max=     64.8
+second run               | p50=      5.9 us | p10=      4.0 | p90=      6.2 | min=      3.3 | max=      6.7
+unmap x32                | p50=     76.4 us | p10=     74.5 | p90=     84.0 | min=     72.8 | max=    138.7
+destroy_vcpu             | p50=      0.5 us | p10=      0.4 | p90=      1.5 | min=      0.3 | max=      8.2
+destroy_address_space    | p50=     51.5 us | p10=     48.2 | p90=     57.5 | min=     14.6 | max=    100.2
+whole life cycle         | p50=    664.5 us | p10=    639.5 | p90=    725.7 | min=    622.0 | max=    888.6
+--- SeccompTrapPlatform (spin_ns=0) (n=200, warmup=10) ---
+new_address_space        | p50=    384.4 us | p10=    362.0 | p90=    426.0 | min=    346.7 | max=    532.0
+map x32                  | p50=    362.1 us | p10=    352.2 | p90=    398.9 | min=    346.1 | max=    441.1
+new_vcpu                 | p50=      1.5 us | p10=      0.6 | p90=      2.0 | min=      0.2 | max=      3.2
+first run (to trap)      | p50=     37.6 us | p10=     34.6 | p90=     44.9 | min=     31.2 | max=     95.8
+second run               | p50=     13.1 us | p10=     11.4 | p90=     17.3 | min=      8.7 | max=     49.4
+unmap x32                | p50=    315.4 us | p10=    307.9 | p90=    348.4 | min=    301.4 | max=    387.1
+destroy_vcpu             | p50=      0.7 us | p10=      0.4 | p90=      1.9 | min=      0.3 | max=      3.9
+destroy_address_space    | p50=     63.0 us | p10=     56.5 | p90=     79.0 | min=     22.1 | max=    129.1
+whole life cycle         | p50=   1190.5 us | p10=   1158.2 | p90=   1254.7 | min=   1130.2 | max=   1357.2
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    302.1 us | p10=    288.8 | p90=    318.7 | min=    279.2 | max=    356.6
+map x32                  | p50=    618.2 us | p10=    600.5 | p90=    650.3 | min=    575.0 | max=    702.2
+new_vcpu                 | p50=      1.9 us | p10=      1.6 | p90=      2.1 | min=      1.3 | max=      6.8
+first run (to trap)      | p50=    165.7 us | p10=    154.0 | p90=    187.8 | min=    143.5 | max=    226.0
+second run               | p50=     31.9 us | p10=     28.7 | p90=     33.7 | min=     26.7 | max=     66.5
+unmap x32                | p50=    608.7 us | p10=    590.9 | p90=    647.6 | min=    577.1 | max=    739.3
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      0.5 | min=      0.2 | max=      0.8
+destroy_address_space    | p50=     79.3 us | p10=     72.6 | p90=     86.2 | min=     68.1 | max=    124.4
+whole life cycle         | p50=   1822.9 us | p10=   1775.8 | p90=   1873.9 | min=   1733.5 | max=   1945.0
+load average at end: 3.42 2.72 1.56
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 3.42 2.72 1.56
+runsc: runsc version release-20261123.2, --rootless --network=none do
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     57.3 | min=     56.8 | max=     57.7 | n=5
+runsc --platform=systrap   | wall us/fork | median=    329.6 | min=    320.3 | max=    341.6 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1470.0 | min=   1454.2 | max=   1514.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1586.9 | min=   1571.3 | max=   1629.3 | n=5
+native Linux               | cpu us/fork  | median=     33.3 | min=      0.0 | max=     66.7 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=    633.3 | min=    600.0 | max=    666.7 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2033.3 | min=   1966.7 | max=   2066.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1966.7 | min=   1933.3 | max=   2000.0 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     87.9 | min=     87.4 | max=     89.3 | n=5
+runsc --platform=systrap   | wall us/fork | median=    690.9 | min=    631.5 | max=    736.6 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1671.8 | min=   1657.4 | max=   1683.8 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   2178.7 | min=   2172.8 | max=   2193.7 | n=5
+native Linux               | cpu us/fork  | median=    100.0 | min=     66.7 | max=    133.3 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=   1366.7 | min=   1300.0 | max=   1433.3 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2466.7 | min=   2433.3 | max=   2500.0 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2733.3 | min=   2733.3 | max=   2766.7 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    271.2 | min=    268.6 | max=    272.2 | n=5
+runsc --platform=systrap   | wall us/fork | median=   1842.3 | min=   1569.0 | max=   1951.2 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1825.4 | min=   1812.8 | max=   1847.9 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   3709.1 | min=   3661.0 | max=   3735.8 | n=5
+native Linux               | cpu us/fork  | median=    300.0 | min=    266.7 | max=    333.3 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=   3866.7 | min=   2800.0 | max=   4266.7 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2700.0 | min=   2666.7 | max=   2733.3 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4466.7 | min=   4400.0 | max=   4533.3 | n=5
+load average at end: 3.02 2.68 1.58
+step=fork_cost-2 exit=0
+--- fork_cost run 3 ---
+=== Part 1: address-space life cycle per backend, one phase per row ===
+load average at start: 3.02 2.68 1.58
+--- SeccompTrapPlatform (spin_ns=50us) (n=200, warmup=10) ---
+new_address_space        | p50=    363.7 us | p10=    344.2 | p90=    413.4 | min=    329.2 | max=    484.6
+map x32                  | p50=    128.6 us | p10=    121.7 | p90=    142.1 | min=    117.6 | max=    210.0
+new_vcpu                 | p50=      1.4 us | p10=      0.6 | p90=      1.6 | min=      0.2 | max=      6.8
+first run (to trap)      | p50=     25.1 us | p10=     22.5 | p90=     27.0 | min=     18.2 | max=     68.3
+second run               | p50=      6.0 us | p10=      4.0 | p90=      6.1 | min=      3.3 | max=     78.1
+unmap x32                | p50=     76.2 us | p10=     74.2 | p90=     85.2 | min=     71.2 | max=    184.9
+destroy_vcpu             | p50=      0.5 us | p10=      0.4 | p90=      1.4 | min=      0.3 | max=      2.1
+destroy_address_space    | p50=     51.3 us | p10=     46.8 | p90=     56.5 | min=     12.1 | max=    117.1
+whole life cycle         | p50=    659.7 us | p10=    629.4 | p90=    720.0 | min=    603.2 | max=    767.1
+--- SeccompTrapPlatform (spin_ns=0) (n=200, warmup=10) ---
+new_address_space        | p50=    398.1 us | p10=    365.9 | p90=    441.0 | min=    342.3 | max=    494.1
+map x32                  | p50=    367.7 us | p10=    354.5 | p90=    409.5 | min=    345.8 | max=    476.1
+new_vcpu                 | p50=      1.6 us | p10=      0.7 | p90=      2.0 | min=      0.3 | max=      5.1
+first run (to trap)      | p50=     39.0 us | p10=     35.2 | p90=     45.8 | min=     32.9 | max=     87.8
+second run               | p50=     13.0 us | p10=     11.4 | p90=     17.7 | min=     11.0 | max=     73.5
+unmap x32                | p50=    317.3 us | p10=    307.3 | p90=    345.6 | min=    302.2 | max=    385.7
+destroy_vcpu             | p50=      0.8 us | p10=      0.5 | p90=      2.0 | min=      0.4 | max=      6.6
+destroy_address_space    | p50=     65.1 us | p10=     21.3 | p90=     84.1 | min=     19.7 | max=    119.9
+whole life cycle         | p50=   1214.1 us | p10=   1167.3 | p90=   1269.7 | min=   1112.4 | max=   1351.1
+--- PtracePlatform (n=200, warmup=10) ---
+new_address_space        | p50=    296.4 us | p10=    286.3 | p90=    315.9 | min=    279.1 | max=    341.5
+map x32                  | p50=    617.7 us | p10=    597.9 | p90=    651.0 | min=    571.7 | max=    698.5
+new_vcpu                 | p50=      1.8 us | p10=      1.6 | p90=      2.2 | min=      1.4 | max=     15.5
+first run (to trap)      | p50=    165.8 us | p10=    155.7 | p90=    187.4 | min=    149.1 | max=    220.2
+second run               | p50=     32.4 us | p10=     28.9 | p90=     35.0 | min=     26.6 | max=     65.2
+unmap x32                | p50=    606.2 us | p10=    590.8 | p90=    648.3 | min=    581.8 | max=    696.2
+destroy_vcpu             | p50=      0.4 us | p10=      0.2 | p90=      0.5 | min=      0.2 | max=      0.9
+destroy_address_space    | p50=     78.9 us | p10=     72.2 | p90=     85.3 | min=     68.5 | max=    110.5
+whole life cycle         | p50=   1813.1 us | p10=   1775.4 | p90=   1870.6 | min=   1739.0 | max=   1942.7
+load average at end: 3.02 2.68 1.58
+
+=== Part 2: fork + child exit + wait, end to end (us per fork, 300 forks per run, 5 rounds) ===
+load average at start: 3.02 2.68 1.58
+runsc: runsc version release-20261123.2, --rootless --network=none do
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | wall us/fork | median=     57.4 | min=     57.0 | max=     58.1 | n=5
+runsc --platform=systrap   | wall us/fork | median=    327.3 | min=    318.0 | max=    340.3 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1454.8 | min=   1419.9 | max=   1473.0 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   1589.7 | min=   1573.8 | max=   1605.2 | n=5
+native Linux               | cpu us/fork  | median=     66.7 | min=     33.3 | max=     66.7 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=    633.3 | min=    333.3 | max=    733.3 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2033.3 | min=   1933.3 | max=   2066.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   1966.7 | min=   1900.0 | max=   2000.0 | n=5
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | wall us/fork | median=     88.5 | min=     87.3 | max=     89.5 | n=5
+runsc --platform=systrap   | wall us/fork | median=    632.5 | min=    618.5 | max=    704.9 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1669.7 | min=   1661.9 | max=   1679.9 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   2178.3 | min=   2169.8 | max=   2185.4 | n=5
+native Linux               | cpu us/fork  | median=     66.7 | min=     33.3 | max=    133.3 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=   1266.7 | min=    900.0 | max=   1433.3 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2500.0 | min=   2433.3 | max=   2500.0 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   2733.3 | min=   2666.7 | max=   2766.7 | n=5
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | wall us/fork | median=    271.8 | min=    268.5 | max=    275.4 | n=5
+runsc --platform=systrap   | wall us/fork | median=   1589.2 | min=   1568.2 | max=   2027.3 | n=5
+rvisor-warden systrap      | wall us/fork | median=   1818.7 | min=   1815.7 | max=   1828.1 | n=5
+rvisor-warden ptrace       | wall us/fork | median=   3713.2 | min=   3706.5 | max=   3715.4 | n=5
+native Linux               | cpu us/fork  | median=    266.7 | min=    266.7 | max=    300.0 | n=5
+runsc --platform=systrap   | cpu us/fork  | median=   2866.7 | min=   2800.0 | max=   4366.7 | n=5
+rvisor-warden systrap      | cpu us/fork  | median=   2700.0 | min=   2633.3 | max=   2766.7 | n=5
+rvisor-warden ptrace       | cpu us/fork  | median=   4466.7 | min=   4400.0 | max=   4500.0 | n=5
+load average at end: 3.02 2.71 1.62
+step=fork_cost-3 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: <code>trap_cost</code>, <code>systrap_smp</code>, and <code>trap_split</code> (3 runs each, verbatim)</summary>
+
+```text
+--- trap_cost run 1 ---
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.227 us (227.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.25 us | p50=   26.08 us | p95=   26.77 us | p99=   30.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.65 us | p50=    9.59 us | p95=    9.88 us | p99=   12.07 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.33 us | p50=    2.31 us | p95=    2.34 us | p99=    2.66 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   66.16 us | p50=   65.81 us | p95=   72.06 us | p99=   76.44 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.42 us | p50=   20.23 us | p95=   20.80 us | p99=   25.15 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    5.34 us | p50=    5.25 us | p95=    5.54 us | p99=    8.19 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.51 us (mean   18.67) | protect p50=  17.81 us (mean   17.98) | unmap p50=  18.28 us (mean   18.47)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.41 us (mean    9.54) | protect p50=   8.74 us (mean    8.82) | unmap p50=   9.26 us (mean    9.40)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.95 us (mean    2.08) | protect p50=   1.38 us (mean    1.44) | unmap p50=   1.82 us (mean    1.83)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    32.3 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   272.9 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    32.2 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   272.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    32.1 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   261.2 ns/call
+std::time::Instant::now() (ref)      | mean=    30.9 ns/call
+step=trap_cost-1 exit=0
+--- trap_cost run 2 ---
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.227 us (226.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   26.41 us | p50=   26.24 us | p95=   26.99 us | p99=   30.90 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.99 us | p50=    9.92 us | p95=   10.26 us | p99=   12.38 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.37 us | p50=    2.35 us | p95=    2.37 us | p99=    2.69 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   58.48 us | p50=   56.35 us | p95=   65.20 us | p99=   70.70 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.19 us | p50=   20.01 us | p95=   20.68 us | p99=   24.92 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    5.60 us | p50=    5.50 us | p95=    5.79 us | p99=    8.84 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.27 us (mean   18.44) | protect p50=  17.59 us (mean   17.72) | unmap p50=  18.04 us (mean   18.20)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.21 us (mean    9.32) | protect p50=   8.56 us (mean    8.68) | unmap p50=   9.05 us (mean    9.13)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   2.06 us (mean    2.11) | protect p50=   1.45 us (mean    1.49) | unmap p50=   1.93 us (mean    2.01)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    32.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   274.4 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    32.1 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   272.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    31.8 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   268.7 ns/call
+std::time::Instant::now() (ref)      | mean=    31.1 ns/call
+step=trap_cost-2 exit=0
+--- trap_cost run 3 ---
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   25.76 us | p50=   25.59 us | p95=   26.25 us | p99=   30.15 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    9.83 us | p50=    9.76 us | p95=   10.11 us | p99=   12.20 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.37 us | p50=    2.35 us | p95=    2.37 us | p99=    2.70 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   47.78 us | p50=   46.93 us | p95=   52.61 us | p99=   55.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.59 us | p50=   20.40 us | p95=   21.11 us | p99=   25.64 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    5.54 us | p50=    5.45 us | p95=    5.74 us | p99=    9.05 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.07 us (mean   18.19) | protect p50=  17.41 us (mean   17.54) | unmap p50=  17.86 us (mean   18.01)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   9.47 us (mean    9.66) | protect p50=   8.76 us (mean    8.81) | unmap p50=   9.38 us (mean    9.49)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.97 us (mean    1.98) | protect p50=   1.44 us (mean    1.49) | unmap p50=   1.88 us (mean    2.00)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    32.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   274.5 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    32.5 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   272.4 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    32.0 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   269.5 ns/call
+std::time::Instant::now() (ref)      | mean=    31.0 ns/call
+step=trap_cost-3 exit=0
+
+--- systrap_smp run 1 ---
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2362.5 aggregate_mtraps_s=0.423
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2401.0 aggregate_mtraps_s=0.416
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2463.8 aggregate_mtraps_s=0.808
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2399.9 aggregate_mtraps_s=0.826
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4973.5 aggregate_mtraps_s=0.647
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5691.8 aggregate_mtraps_s=0.593
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=25747.9 aggregate_mtraps_s=0.301
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=13698.8 aggregate_mtraps_s=0.459
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9592.6 aggregate_mtraps_s=0.104
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9860.2 aggregate_mtraps_s=0.101
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9829.3 aggregate_mtraps_s=0.201
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9706.8 aggregate_mtraps_s=0.204
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9497.3 aggregate_mtraps_s=0.378
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=10543.0 aggregate_mtraps_s=0.355
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=21896.6 aggregate_mtraps_s=0.321
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=24157.4 aggregate_mtraps_s=0.256
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2351.1 aggregate_mtraps_s=0.425
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2414.8 aggregate_mtraps_s=0.414
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2459.3 aggregate_mtraps_s=0.813
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2414.1 aggregate_mtraps_s=0.822
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5424.2 aggregate_mtraps_s=0.557
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4376.1 aggregate_mtraps_s=0.683
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=11214.2 aggregate_mtraps_s=0.535
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11274.7 aggregate_mtraps_s=0.564
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9586.9 aggregate_mtraps_s=0.104
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9511.8 aggregate_mtraps_s=0.105
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9736.8 aggregate_mtraps_s=0.204
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9712.8 aggregate_mtraps_s=0.202
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10308.8 aggregate_mtraps_s=0.343
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=13133.9 aggregate_mtraps_s=0.282
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=21721.6 aggregate_mtraps_s=0.330
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=33438.5 aggregate_mtraps_s=0.218
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2349.3 aggregate_mtraps_s=0.426
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2440.4 aggregate_mtraps_s=0.410
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2470.5 aggregate_mtraps_s=0.805
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2407.2 aggregate_mtraps_s=0.816
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4646.8 aggregate_mtraps_s=0.649
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4904.6 aggregate_mtraps_s=0.696
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=11751.9 aggregate_mtraps_s=0.544
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=13904.4 aggregate_mtraps_s=0.435
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9691.9 aggregate_mtraps_s=0.103
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9540.1 aggregate_mtraps_s=0.105
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9756.2 aggregate_mtraps_s=0.202
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9617.9 aggregate_mtraps_s=0.204
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=14703.7 aggregate_mtraps_s=0.234
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=11325.1 aggregate_mtraps_s=0.317
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=26514.5 aggregate_mtraps_s=0.275
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=28692.1 aggregate_mtraps_s=0.238
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2339.3 aggregate_mtraps_s=0.427
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2429.5 aggregate_mtraps_s=0.412
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2454.3 aggregate_mtraps_s=0.814
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2395.0 aggregate_mtraps_s=0.820
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=3899.7 aggregate_mtraps_s=0.746
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4553.8 aggregate_mtraps_s=0.593
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=11165.7 aggregate_mtraps_s=0.536
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11032.5 aggregate_mtraps_s=0.538
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9805.5 aggregate_mtraps_s=0.102
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9587.9 aggregate_mtraps_s=0.104
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9781.6 aggregate_mtraps_s=0.202
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9617.3 aggregate_mtraps_s=0.204
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=15799.0 aggregate_mtraps_s=0.235
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=18379.6 aggregate_mtraps_s=0.214
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22391.0 aggregate_mtraps_s=0.301
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=39407.5 aggregate_mtraps_s=0.192
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2347.6 aggregate_mtraps_s=0.426
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2548.9 aggregate_mtraps_s=0.392
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2476.3 aggregate_mtraps_s=0.802
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2401.5 aggregate_mtraps_s=0.820
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5401.0 aggregate_mtraps_s=0.624
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4954.6 aggregate_mtraps_s=0.625
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=11079.8 aggregate_mtraps_s=0.566
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=12290.4 aggregate_mtraps_s=0.494
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9753.8 aggregate_mtraps_s=0.103
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9677.6 aggregate_mtraps_s=0.103
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9815.5 aggregate_mtraps_s=0.203
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9627.8 aggregate_mtraps_s=0.207
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9510.7 aggregate_mtraps_s=0.378
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=12658.2 aggregate_mtraps_s=0.268
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=20260.3 aggregate_mtraps_s=0.308
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=31895.8 aggregate_mtraps_s=0.225
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2349 (2339-2363) | 0.426 (0.423-0.427) |
+| spin_ns=50us | 1 | separate spaces | 2429 (2401-2549) | 0.412 (0.392-0.416) |
+| spin_ns=50us | 2 | same space | 2464 (2454-2476) | 0.808 (0.802-0.814) |
+| spin_ns=50us | 2 | separate spaces | 2401 (2395-2414) | 0.820 (0.816-0.826) |
+| spin_ns=50us | 4 | same space | 4974 (3900-5424) | 0.647 (0.557-0.746) |
+| spin_ns=50us | 4 | separate spaces | 4905 (4376-5692) | 0.625 (0.593-0.696) |
+| spin_ns=50us | 8 | same space | 11214 (11080-25748) | 0.536 (0.301-0.566) |
+| spin_ns=50us | 8 | separate spaces | 12290 (11032-13904) | 0.494 (0.435-0.564) |
+| spin_ns=0 | 1 | same space | 9692 (9587-9805) | 0.103 (0.102-0.104) |
+| spin_ns=0 | 1 | separate spaces | 9588 (9512-9860) | 0.104 (0.101-0.105) |
+| spin_ns=0 | 2 | same space | 9782 (9737-9829) | 0.202 (0.201-0.204) |
+| spin_ns=0 | 2 | separate spaces | 9628 (9617-9713) | 0.204 (0.202-0.207) |
+| spin_ns=0 | 4 | same space | 10309 (9497-15799) | 0.343 (0.234-0.378) |
+| spin_ns=0 | 4 | separate spaces | 12658 (10543-18380) | 0.282 (0.214-0.355) |
+| spin_ns=0 | 8 | same space | 21897 (20260-26514) | 0.308 (0.275-0.330) |
+| spin_ns=0 | 8 | separate spaces | 31896 (24157-39408) | 0.225 (0.192-0.256) |
+step=systrap_smp-1 exit=0
+--- systrap_smp run 2 ---
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2351.7 aggregate_mtraps_s=0.425
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2393.4 aggregate_mtraps_s=0.418
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2450.6 aggregate_mtraps_s=0.812
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2374.9 aggregate_mtraps_s=0.836
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4382.0 aggregate_mtraps_s=0.672
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4913.7 aggregate_mtraps_s=0.600
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=10627.9 aggregate_mtraps_s=0.585
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11679.1 aggregate_mtraps_s=0.536
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9626.9 aggregate_mtraps_s=0.104
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9742.6 aggregate_mtraps_s=0.103
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9749.3 aggregate_mtraps_s=0.202
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9740.1 aggregate_mtraps_s=0.201
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=8707.1 aggregate_mtraps_s=0.404
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9920.6 aggregate_mtraps_s=0.376
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=21795.1 aggregate_mtraps_s=0.319
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=26044.4 aggregate_mtraps_s=0.251
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2374.7 aggregate_mtraps_s=0.421
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2367.4 aggregate_mtraps_s=0.422
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2437.0 aggregate_mtraps_s=0.810
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2381.3 aggregate_mtraps_s=0.830
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=7522.0 aggregate_mtraps_s=0.483
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5257.6 aggregate_mtraps_s=0.656
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=14344.2 aggregate_mtraps_s=0.431
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11804.7 aggregate_mtraps_s=0.483
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9742.8 aggregate_mtraps_s=0.103
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9756.8 aggregate_mtraps_s=0.102
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9782.0 aggregate_mtraps_s=0.201
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9704.4 aggregate_mtraps_s=0.204
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=13294.3 aggregate_mtraps_s=0.249
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=19276.9 aggregate_mtraps_s=0.206
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23003.4 aggregate_mtraps_s=0.306
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=29216.1 aggregate_mtraps_s=0.241
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2335.5 aggregate_mtraps_s=0.428
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2360.3 aggregate_mtraps_s=0.424
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2446.8 aggregate_mtraps_s=0.813
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2380.4 aggregate_mtraps_s=0.831
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5007.2 aggregate_mtraps_s=0.774
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5622.8 aggregate_mtraps_s=0.602
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=16728.8 aggregate_mtraps_s=0.405
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=13049.4 aggregate_mtraps_s=0.453
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9730.1 aggregate_mtraps_s=0.103
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9725.7 aggregate_mtraps_s=0.103
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9792.7 aggregate_mtraps_s=0.203
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9664.4 aggregate_mtraps_s=0.204
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9818.2 aggregate_mtraps_s=0.365
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9909.0 aggregate_mtraps_s=0.370
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22182.9 aggregate_mtraps_s=0.323
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=27707.8 aggregate_mtraps_s=0.253
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2343.5 aggregate_mtraps_s=0.427
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2370.5 aggregate_mtraps_s=0.422
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2439.5 aggregate_mtraps_s=0.807
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2385.0 aggregate_mtraps_s=0.824
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5411.4 aggregate_mtraps_s=0.670
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5206.2 aggregate_mtraps_s=0.629
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=12870.7 aggregate_mtraps_s=0.476
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=13989.1 aggregate_mtraps_s=0.442
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9890.4 aggregate_mtraps_s=0.101
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9703.7 aggregate_mtraps_s=0.103
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9758.5 aggregate_mtraps_s=0.203
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9704.2 aggregate_mtraps_s=0.202
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9353.0 aggregate_mtraps_s=0.387
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9836.7 aggregate_mtraps_s=0.380
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22670.1 aggregate_mtraps_s=0.323
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=24292.9 aggregate_mtraps_s=0.264
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2279.4 aggregate_mtraps_s=0.439
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2405.0 aggregate_mtraps_s=0.416
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2427.5 aggregate_mtraps_s=0.808
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2370.1 aggregate_mtraps_s=0.837
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4934.2 aggregate_mtraps_s=0.632
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4281.2 aggregate_mtraps_s=0.673
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=14996.0 aggregate_mtraps_s=0.435
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11169.1 aggregate_mtraps_s=0.543
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9519.5 aggregate_mtraps_s=0.105
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9797.4 aggregate_mtraps_s=0.102
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9694.4 aggregate_mtraps_s=0.205
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9694.7 aggregate_mtraps_s=0.204
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=10193.8 aggregate_mtraps_s=0.347
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9068.0 aggregate_mtraps_s=0.413
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=23273.4 aggregate_mtraps_s=0.331
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=29946.6 aggregate_mtraps_s=0.240
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2344 (2279-2375) | 0.427 (0.421-0.439) |
+| spin_ns=50us | 1 | separate spaces | 2371 (2360-2405) | 0.422 (0.416-0.424) |
+| spin_ns=50us | 2 | same space | 2440 (2427-2451) | 0.810 (0.807-0.813) |
+| spin_ns=50us | 2 | separate spaces | 2380 (2370-2385) | 0.831 (0.824-0.837) |
+| spin_ns=50us | 4 | same space | 5007 (4382-7522) | 0.670 (0.483-0.774) |
+| spin_ns=50us | 4 | separate spaces | 5206 (4281-5623) | 0.629 (0.600-0.673) |
+| spin_ns=50us | 8 | same space | 14344 (10628-16729) | 0.435 (0.405-0.585) |
+| spin_ns=50us | 8 | separate spaces | 11805 (11169-13989) | 0.483 (0.442-0.543) |
+| spin_ns=0 | 1 | same space | 9730 (9519-9890) | 0.103 (0.101-0.105) |
+| spin_ns=0 | 1 | separate spaces | 9743 (9704-9797) | 0.103 (0.102-0.103) |
+| spin_ns=0 | 2 | same space | 9759 (9694-9793) | 0.203 (0.201-0.205) |
+| spin_ns=0 | 2 | separate spaces | 9704 (9664-9740) | 0.204 (0.201-0.204) |
+| spin_ns=0 | 4 | same space | 9818 (8707-13294) | 0.365 (0.249-0.404) |
+| spin_ns=0 | 4 | separate spaces | 9909 (9068-19277) | 0.376 (0.206-0.413) |
+| spin_ns=0 | 8 | same space | 22670 (21795-23273) | 0.323 (0.306-0.331) |
+| spin_ns=0 | 8 | separate spaces | 27708 (24293-29947) | 0.251 (0.240-0.264) |
+step=systrap_smp-2 exit=0
+--- systrap_smp run 3 ---
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 4 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2375.7 aggregate_mtraps_s=0.421
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2312.6 aggregate_mtraps_s=0.432
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2558.2 aggregate_mtraps_s=0.757
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2468.0 aggregate_mtraps_s=0.775
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4614.9 aggregate_mtraps_s=0.746
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=5617.6 aggregate_mtraps_s=0.609
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=11135.7 aggregate_mtraps_s=0.535
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=13264.4 aggregate_mtraps_s=0.462
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9789.1 aggregate_mtraps_s=0.102
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9477.0 aggregate_mtraps_s=0.106
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9755.9 aggregate_mtraps_s=0.200
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9656.0 aggregate_mtraps_s=0.205
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=8035.6 aggregate_mtraps_s=0.471
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9546.0 aggregate_mtraps_s=0.384
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22204.6 aggregate_mtraps_s=0.317
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=24430.1 aggregate_mtraps_s=0.265
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2423.5 aggregate_mtraps_s=0.413
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2332.8 aggregate_mtraps_s=0.429
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2497.1 aggregate_mtraps_s=0.798
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2464.7 aggregate_mtraps_s=0.789
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=7633.1 aggregate_mtraps_s=0.503
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4566.5 aggregate_mtraps_s=0.587
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=12679.2 aggregate_mtraps_s=0.480
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=12961.9 aggregate_mtraps_s=0.491
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9811.1 aggregate_mtraps_s=0.102
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9658.5 aggregate_mtraps_s=0.104
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9760.8 aggregate_mtraps_s=0.201
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9627.6 aggregate_mtraps_s=0.206
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=13833.2 aggregate_mtraps_s=0.250
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9430.7 aggregate_mtraps_s=0.366
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22551.9 aggregate_mtraps_s=0.316
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=27836.0 aggregate_mtraps_s=0.253
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2414.1 aggregate_mtraps_s=0.414
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2337.4 aggregate_mtraps_s=0.428
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2474.6 aggregate_mtraps_s=0.796
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=3172.1 aggregate_mtraps_s=0.502
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=5315.1 aggregate_mtraps_s=0.556
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4672.4 aggregate_mtraps_s=0.584
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=14559.9 aggregate_mtraps_s=0.435
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11644.3 aggregate_mtraps_s=0.497
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9618.2 aggregate_mtraps_s=0.104
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9705.4 aggregate_mtraps_s=0.103
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9861.8 aggregate_mtraps_s=0.203
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9683.0 aggregate_mtraps_s=0.205
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=9637.2 aggregate_mtraps_s=0.403
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9946.2 aggregate_mtraps_s=0.373
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22856.8 aggregate_mtraps_s=0.312
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=33438.4 aggregate_mtraps_s=0.223
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2390.9 aggregate_mtraps_s=0.418
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2340.4 aggregate_mtraps_s=0.427
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2479.3 aggregate_mtraps_s=0.805
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2363.5 aggregate_mtraps_s=0.845
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=7743.6 aggregate_mtraps_s=0.487
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=4302.8 aggregate_mtraps_s=0.783
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=11682.3 aggregate_mtraps_s=0.527
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=12214.9 aggregate_mtraps_s=0.483
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9530.7 aggregate_mtraps_s=0.105
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9739.7 aggregate_mtraps_s=0.103
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9762.0 aggregate_mtraps_s=0.200
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9669.0 aggregate_mtraps_s=0.206
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=14107.6 aggregate_mtraps_s=0.274
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9625.2 aggregate_mtraps_s=0.374
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=21154.3 aggregate_mtraps_s=0.323
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=27236.5 aggregate_mtraps_s=0.244
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=2396.0 aggregate_mtraps_s=0.417
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=2315.6 aggregate_mtraps_s=0.432
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=2466.8 aggregate_mtraps_s=0.800
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=2365.7 aggregate_mtraps_s=0.840
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=8341.5 aggregate_mtraps_s=0.459
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=7857.7 aggregate_mtraps_s=0.487
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=10441.9 aggregate_mtraps_s=0.645
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=11581.1 aggregate_mtraps_s=0.503
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=9660.5 aggregate_mtraps_s=0.104
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=9695.4 aggregate_mtraps_s=0.103
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=9772.0 aggregate_mtraps_s=0.202
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=9693.1 aggregate_mtraps_s=0.203
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=11219.0 aggregate_mtraps_s=0.322
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=9537.3 aggregate_mtraps_s=0.365
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=22686.8 aggregate_mtraps_s=0.306
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=26432.1 aggregate_mtraps_s=0.246
+
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 2396 (2376-2423) | 0.417 (0.413-0.421) |
+| spin_ns=50us | 1 | separate spaces | 2333 (2313-2340) | 0.429 (0.427-0.432) |
+| spin_ns=50us | 2 | same space | 2479 (2467-2558) | 0.798 (0.757-0.805) |
+| spin_ns=50us | 2 | separate spaces | 2465 (2364-3172) | 0.789 (0.502-0.845) |
+| spin_ns=50us | 4 | same space | 7633 (4615-8341) | 0.503 (0.459-0.746) |
+| spin_ns=50us | 4 | separate spaces | 4672 (4303-7858) | 0.587 (0.487-0.783) |
+| spin_ns=50us | 8 | same space | 11682 (10442-14560) | 0.527 (0.435-0.645) |
+| spin_ns=50us | 8 | separate spaces | 12215 (11581-13264) | 0.491 (0.462-0.503) |
+| spin_ns=0 | 1 | same space | 9660 (9531-9811) | 0.104 (0.102-0.105) |
+| spin_ns=0 | 1 | separate spaces | 9695 (9477-9740) | 0.103 (0.103-0.106) |
+| spin_ns=0 | 2 | same space | 9762 (9756-9862) | 0.201 (0.200-0.203) |
+| spin_ns=0 | 2 | separate spaces | 9669 (9628-9693) | 0.205 (0.203-0.206) |
+| spin_ns=0 | 4 | same space | 11219 (8036-14108) | 0.322 (0.250-0.471) |
+| spin_ns=0 | 4 | separate spaces | 9546 (9431-9946) | 0.373 (0.365-0.384) |
+| spin_ns=0 | 8 | same space | 22552 (21154-22857) | 0.316 (0.306-0.323) |
+| spin_ns=0 | 8 | separate spaces | 27237 (24430-33438) | 0.246 (0.223-0.265) |
+step=systrap_smp-3 exit=0
+
+--- trap_split run 1 ---
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     217.8 ns | min     217.1 | max     218.7 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.4 ns | min     247.2 | max     249.2 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     308.8 ns | min     308.6 | max     309.4 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     354.8 ns | min     354.3 | max     355.6 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1695.7 ns | min    1692.2 | max    1701.3 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1731.3 ns | min    1725.2 | max    1738.3 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     644.0 ns | min     643.2 | max     648.0 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.1 ns | min     226.3 | max     228.9 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1701.5 ns | min    1697.7 | max    1705.1 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     239.6 ns | min     239.3 | max     240.1 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1969.2 ns | min    1965.3 | max    1991.4 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     285.6 ns | min     285.1 | max     286.7 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7630.7 ns | min    6932.1 | max    7837.3 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     376.6 ns | min     375.9 | max     377.3 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7722.1 ns | min    7314.8 | max    7742.8 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2333.9 ns | min    2326.3 | max    2353.4 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9527.6 ns | min    9511.4 | max    9567.6 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   91.1
+second vCPU-shaped filter (K2x2 - K2)                          45.9
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1695.7
+  beyond a filtered native svc (K3 - K2)                     1386.9
+  rt_sigreturn half (K5)                                      644.0
+  trap + SIGSYS delivery half (K3 - K5)                      1051.8
+  live NEON state effect ((K3n - K0n) - (K3 - K0))             -4.5
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             251.6
+stub handler register work (K4 - K3)                           35.6
+hand-off, spin (H1)                                           285.6
+parts, spin (K4 + H1)                                        2016.9
+whole, spin (F1)                                             2333.9
+unaccounted, spin (F1 - K4 - H1)                              317.0
+parts, futex (K4 + H2)                                       9362.0
+whole, futex (F2)                                            9527.6
+unaccounted, futex (F2 - K4 - H2)                             165.6
+patched prototype, spin (P1)                                  376.6
+ceiling saving at the platform layer, spin (F1 - P1)         1957.3
+step=trap_split-1 exit=0
+--- trap_split run 2 ---
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     217.4 ns | min     216.7 | max     219.6 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.7 ns | min     247.3 | max     248.6 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     311.7 ns | min     310.5 | max     315.0 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     360.8 ns | min     360.5 | max     361.4 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1703.0 ns | min    1698.5 | max    1714.2 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1725.5 ns | min    1721.9 | max    1731.5 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     648.0 ns | min     647.5 | max     660.1 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.7 ns | min     227.4 | max     232.5 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1729.9 ns | min    1725.6 | max    1737.4 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     239.7 ns | min     239.3 | max     240.3 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1977.8 ns | min    1975.6 | max    1979.3 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     383.2 ns | min     379.9 | max     384.8 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7512.4 ns | min    7239.3 | max    7607.8 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     432.8 ns | min     425.7 | max     435.1 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7589.4 ns | min    6765.3 | max    7789.9 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2326.0 ns | min    2320.4 | max    2346.3 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9793.8 ns | min    9781.9 | max    9862.0 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   94.3
+second vCPU-shaped filter (K2x2 - K2)                          49.1
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1703.0
+  beyond a filtered native svc (K3 - K2)                     1391.4
+  rt_sigreturn half (K5)                                      648.0
+  trap + SIGSYS delivery half (K3 - K5)                      1055.0
+  live NEON state effect ((K3n - K0n) - (K3 - K0))             15.6
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             252.4
+stub handler register work (K4 - K3)                           22.4
+hand-off, spin (H1)                                           383.2
+parts, spin (K4 + H1)                                        2108.6
+whole, spin (F1)                                             2326.0
+unaccounted, spin (F1 - K4 - H1)                              217.4
+parts, futex (K4 + H2)                                       9237.9
+whole, futex (F2)                                            9793.8
+unaccounted, futex (F2 - K4 - H2)                             555.9
+patched prototype, spin (P1)                                  432.8
+ceiling saving at the platform layer, spin (F1 - P1)         1893.2
+step=trap_split-2 exit=0
+--- trap_split run 3 ---
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 7.0.0-1018-aws | CPU implementer 0x41 part 0xd40 | 4 CPUs online | CNTFRQ_EL0 1050000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=true sme=false lse=true | this process Seccomp=0 Seccomp_filters=0 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     217.5 ns | min     216.5 | max     218.4 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     247.6 ns | min     247.4 | max     248.3 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     304.0 ns | min     303.6 | max     307.5 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     364.0 ns | min     360.7 | max     364.4 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median    1708.4 ns | min    1706.0 | max    1717.1 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median    1725.7 ns | min    1719.8 | max    1747.9 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     642.5 ns | min     641.7 | max     643.2 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0n native svc, guest writes v0-v31                        | median     228.9 ns | min     227.3 | max     231.1 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median    1724.2 ns | min    1716.1 | max    1730.2 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+K0s native svc, guest writes z0-z31                        | median     239.8 ns | min     239.1 | max     240.1 | 15 x 20000
+K3s SIGSYS empty handler, guest writes z0-z31              | median    1962.5 ns | min    1958.4 | max    1970.9 | 15 x 20000
+sigframe records, K3s: fpsimd(0x46508001)=528 sve(0x53564501)=16 end(0x00000000)=0 | sum 544 bytes
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     284.9 ns | min     281.2 | max     296.1 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median    7368.9 ns | min    2973.0 | max    7524.9 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     368.2 ns | min     364.9 | max     369.7 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median    7468.9 ns | min    7333.6 | max    7495.0 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median    2315.0 ns | min    2310.0 | max    2338.7 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median    9667.3 ns | min    9648.0 | max    9840.0 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   86.5
+second vCPU-shaped filter (K2x2 - K2)                          59.9
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)        1708.4
+  beyond a filtered native svc (K3 - K2)                     1404.4
+  rt_sigreturn half (K5)                                      642.5
+  trap + SIGSYS delivery half (K3 - K5)                      1065.9
+  live NEON state effect ((K3n - K0n) - (K3 - K0))              4.5
+  live SVE state effect ((K3s - K0s) - (K3 - K0))             231.8
+stub handler register work (K4 - K3)                           17.3
+hand-off, spin (H1)                                           284.9
+parts, spin (K4 + H1)                                        2010.6
+whole, spin (F1)                                             2315.0
+unaccounted, spin (F1 - K4 - H1)                              304.4
+parts, futex (K4 + H2)                                       9094.6
+whole, futex (F2)                                            9667.3
+unaccounted, futex (F2 - K4 - H2)                             572.8
+patched prototype, spin (P1)                                  368.2
+ceiling saving at the platform layer, spin (F1 - P1)         1946.9
+step=trap_split-3 exit=0
+```
+
+</details>
+
+<details><summary>Raw output: <code>cpu_features</code> and <code>runsc_scoreboard</code> (3 runs each, verbatim)</summary>
+
+```text
+--- cpu_features run 1 ---
+host: cntfrq_hz=1050000000 page_size_bytes=4096 dczid_block_bytes=64 ctr_dminline_bytes=64 ctr_iminline_bytes=64 pac_keys_disabled=true ami_cpu_caps_mask=0x3f00000000
+=== run 1: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.708 ns/B   same
+sha256 64KiB      sha256h      0.976 ns/B     7.683 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 1: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.718 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.682 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.688 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 2: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.37 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.673 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.676 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 3: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.31 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.689 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.37 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.976 ns/B     7.661 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 4: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.668 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.678 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 5: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.713 ns/B   same
+sha256 64KiB      sha256h      0.978 ns/B     7.669 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+step=cpu_features-1 exit=0
+--- cpu_features run 2 ---
+host: cntfrq_hz=1050000000 page_size_bytes=4096 dczid_block_bytes=64 ctr_dminline_bytes=64 ctr_iminline_bytes=64 pac_keys_disabled=true ami_cpu_caps_mask=0x3f00000000
+=== run 1: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.669 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 1: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.716 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.692 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.708 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.685 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 2: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.37 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.666 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.667 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 3: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.712 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.663 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.979 ns/B     7.668 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 4: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.680 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.708 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.674 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 5: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.686 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+step=cpu_features-2 exit=0
+--- cpu_features run 3 ---
+host: cntfrq_hz=1050000000 page_size_bytes=4096 dczid_block_bytes=64 ctr_dminline_bytes=64 ctr_iminline_bytes=64 pac_keys_disabled=true ami_cpu_caps_mask=0x3f00000000
+=== run 1: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.670 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 1: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.713 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.664 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 2: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.976 ns/B     7.659 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 2: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.715 ns/B   same
+sha256 64KiB      sha256h      0.978 ns/B     7.674 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 3: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.34 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.709 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.684 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 3: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.35 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.684 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 4: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.37 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.710 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.674 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 4: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.713 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+=== run 5: native ===
+auxv AT_HWCAP=0xcfffffff (atomics 1, crc32 1, sha2 1, sve 1); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.36 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.048 ns/B     2.708 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.681 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+
+=== run 5: <repo>/target/release/rvisor-warden --run ===
+auxv AT_HWCAP=0xfbff7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           5.37 ns/op     5.79 ns/op
+crc32c 64KiB      crc32cx      0.049 ns/B     2.714 ns/B   same
+sha256 64KiB      sha256h      0.977 ns/B     7.683 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+
+step=cpu_features-3 exit=0
+
+--- runsc_scoreboard run 1 ---
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   217.24 ns ( 0.217 us) | writeio=   260.83 ns | page_fault=  1.299 us (mmap+fault=  1.301 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3830.51 ns ( 3.831 us) | writeio=  4425.84 ns | page_fault=  1.967 us (mmap+fault=  2.021 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 19619.67 ns (19.620 us) | writeio= 20480.80 ns | page_fault=  1.950 us (mmap+fault=  2.041 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2322.66 ns ( 2.323 us) | writeio=  2719.75 ns | lazy_pf=  7.125 us (mmap+pf=  7.138 us, faults=1024) | eager_mmap= 1.751 us (mmap+pf= 1.776 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9767.23 ns ( 9.767 us) | writeio= 10149.74 ns | lazy_pf= 22.331 us (mmap+pf= 22.361 us, faults=1024) | eager_mmap= 1.766 us (mmap+pf= 1.857 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 34949.58 ns (34.950 us) | writeio= 27954.52 ns | lazy_pf= 39.981 us (mmap+pf= 40.047 us, faults=1024) | eager_mmap= 1.730 us (mmap+pf= 1.822 us, faults=0)
+step=runsc_scoreboard-1 exit=0
+--- runsc_scoreboard run 2 ---
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   215.91 ns ( 0.216 us) | writeio=   264.98 ns | page_fault=  1.288 us (mmap+fault=  1.292 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3851.84 ns ( 3.852 us) | writeio=  4340.24 ns | page_fault=  3.114 us (mmap+fault=  3.179 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 19777.50 ns (19.777 us) | writeio= 20478.01 ns | page_fault=  1.943 us (mmap+fault=  2.023 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2344.47 ns ( 2.344 us) | writeio=  2659.37 ns | lazy_pf=  7.012 us (mmap+pf=  7.028 us, faults=1024) | eager_mmap= 1.863 us (mmap+pf= 1.887 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9569.91 ns ( 9.570 us) | writeio=  9793.59 ns | lazy_pf= 22.013 us (mmap+pf= 22.048 us, faults=1024) | eager_mmap= 1.749 us (mmap+pf= 1.838 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 27085.34 ns (27.085 us) | writeio= 28355.34 ns | lazy_pf= 39.388 us (mmap+pf= 39.474 us, faults=1024) | eager_mmap= 1.879 us (mmap+pf= 1.982 us, faults=0)
+step=runsc_scoreboard-2 exit=0
+--- runsc_scoreboard run 3 ---
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 7.0.0-1018-aws | 4 CPUs | page 4096 B | THP enabled always [madvise] never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 3992 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   215.84 ns ( 0.216 us) | writeio=   261.77 ns | page_fault=  1.304 us (mmap+fault=  1.307 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  3600.81 ns ( 3.601 us) | writeio=  5384.70 ns | page_fault=  2.088 us (mmap+fault=  2.133 us)
+runsc --platform=kvm (nesting unknown (no arm64 check)) | unavailable (syscall=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"), writeio=Err("exit status 128"), pagefault=Err("exit status 128: creating container: cannot create sandbox: cannot create sandbox process: opening device file for platform \"kvm\": error opening /dev/kvm: no such file or directory"))
+runsc --platform=ptrace              | syscall= 19760.52 ns (19.761 us) | writeio= 20371.12 ns | page_fault=  2.358 us (mmap+fault=  2.425 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  2294.07 ns ( 2.294 us) | writeio=  2734.09 ns | lazy_pf=  7.000 us (mmap+pf=  7.015 us, faults=1024) | eager_mmap= 1.766 us (mmap+pf= 1.791 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  9594.67 ns ( 9.595 us) | writeio= 10357.54 ns | lazy_pf= 22.256 us (mmap+pf= 22.289 us, faults=1024) | eager_mmap= 1.793 us (mmap+pf= 1.844 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 31264.16 ns (31.264 us) | writeio= 26576.23 ns | lazy_pf= 56.093 us (mmap+pf= 56.167 us, faults=1024) | eager_mmap= 1.774 us (mmap+pf= 1.885 us, faults=0)
+step=runsc_scoreboard-3 exit=0
 ```
 
 </details>

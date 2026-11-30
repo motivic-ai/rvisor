@@ -511,9 +511,13 @@ where
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    // Seam: `ColdBootSpec::tty` (PR 409) goes here; the terminal is pumped to the
+    // warden's stdin/stdout, 24x80 until resized.
+    let tty = false;
     let fs = SandboxFsConfig {
         nic: nic.clone(),
-        ..SandboxFsConfig::for_job(req.job_id)
+        data_socket: args.data_socket.clone(),
+        ..SandboxFsConfig::for_job(req.job_id).with_tty(tty)
     };
     launcher(boot, fs)
 }

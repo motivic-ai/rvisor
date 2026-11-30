@@ -194,6 +194,7 @@ fn create(
         job_id: JobId::ZERO,
         runtime: rvisor_protocol::JobRuntime::Rvisor,
         batch_start_deadline_unix_ms: start_deadline_unix_ms,
+        expected_incarnation: 0,
     };
     log.append_create(None, req, now).expect("create").job_id
 }

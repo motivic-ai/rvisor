@@ -3391,6 +3391,80 @@ The count of 4096 holds a 4 MiB send window (`max_sndbuf`) at the smallest MSS t
 | 64 B round trip p99, us | 2.81 [1.69-3.57] |
 ```
 
+
+---
+
+# Phase 2 Step 8 Wave 2: gVisor `net-sockets` Conformance (`rvisor-kernel-net`)
+
+## Environment & Command
+
+- **Base commit:** `5aa454cc` (`origin/main`, post-`#470` `capget`/`capset`, `#903` `--preset net-sockets`, `#979` Wave 1)
+- **Toolchain & build:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden 0.1.0`, `rvisor-conformance`)
+- **Host:** Linux `x86_64`, kernel `6.18.58.1-microsoft-standard-WSL2`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM
+- **`runsc` comparator:** `runsc version release-20261123.2` (`--platform=systrap`)
+- **gVisor test binaries:** 17 static `tier3` (`net-sockets`) binaries built from gVisor `bed29d1`
+- **Command (Wave 2 3-column run):**
+
+```bash
+target/release/rvisor-conformance run \
+  --bins-dir target/conformance-bins/x86_64 \
+  --compare-runners all \
+  --runsc-platform systrap \
+  --warden-bin target/release/rvisor-warden \
+  --preset net-sockets \
+  --jobs 8 \
+  --timeout 25
+```
+
+## 3-Column Summary (`native` | `runsc` | `rvisor`)
+
+| Metric | `native` (host) | `runsc` (`systrap`, `release-20261123.2`) | `rvisor` baseline (`5aa454cc`, `systrap`) | `rvisor` Wave 2 (`systrap`) |
+|---|---:|---:|---:|---:|
+| Binaries passed | 14 / 17 (82.4%) | 8 / 17 (47.1%) | 3 / 17 (17.6%) | **5 / 17 (29.4%)** (+2) |
+| Binaries failed / crashed / timed out | 0 / 0 / 3 | 4 / 0 / 5 | 3 / 0 / 11 | **2 / 0 / 10** |
+| Subtests passed | 3,628 / 4,323 (83.9%) | 2,797 / 4,323 (64.7%) | 1,057 / 4,323 (24.5%) | **1,963 / 4,323 (45.4%)** (**+906**) |
+| Subtests failed / skipped / crashed | 0 / 258 / 3 | 81 / 81 / 5 | 297 / 28 / 11 | **230 / 114 / 10** |
+| Subtests not run | 434 | 1,359 | 2,930 | **2,006** |
+| Pass rate on native-passing subtests | 3,628 / 3,628 (100.0%) | 2,758 / 3,628 (76.0%) | — | **1,933 / 3,628 (53.3%)** |
+| Wall time | 37.24s | 39.27s | 50.06s | 50.05s |
+
+## Per-Binary Before / After (`--preset net-sockets`, 17 Binaries)
+
+| Binary | `native` | `runsc` (`systrap`) | `rvisor` Baseline (`5aa454cc`) | `rvisor` Wave 2 | Delta (`rvisor`) |
+|---|---|---|---|---|---:|
+| `socket_blocking_local_test` | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) | 0 |
+| `socket_capability_test` | `passed` (1/2, 1 skip) | `passed` (2/2) | `failed` (0/2, 2 fail) | `failed` (0/2, 2 fail) | 0 |
+| `socket_domain_test` | `passed` (612/636, 24 skip) | `failed` (588/636, 24 fail) | `timed_out` (180/636, 72 fail) | `timed_out` (180/636, 73 fail) | 0 |
+| `socket_ip_tcp_loopback_test` | `passed` (306/318, 12 skip) | `failed` (294/318, 12 fail) | `timed_out` (72/318, 54 fail) | `timed_out` (72/318, 55 fail) | 0 |
+| `socket_ip_udp_loopback_test` | `passed` (536/552, 16 skip) | `failed` (524/552, 12 fail) | `timed_out` (70/552, 56 fail) | `timed_out` (90/552, 37 fail) | **+20** |
+| `socket_ipv4_udp_unbound_loopback_test` | `timed_out` (48/92) | `timed_out` (48/92) | `timed_out` (5/92, 44 fail) | `timed_out` (24/92, 2 fail) | **+19** |
+| `socket_ipv6_udp_unbound_loopback_test` | `passed` (4/4) | `passed` (4/4) | `failed` (0/4, 4 fail) | **`passed` (4/4)** | **+4 (PASS)** |
+| `socket_netlink_route_test` | `passed` (44/120, 76 skip) | `timed_out` (68/120, 3 fail) | `timed_out` (8/120, 8 fail) | `timed_out` (13/120, 4 fail) | **+5** |
+| `socket_netlink_uevent_test` | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) | 0 |
+| `socket_non_stream_blocking_local_test` | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) | 0 |
+| `socket_test` | `passed` (10/10) | `passed` (10/10) | `timed_out` (5/10, 1 fail) | `timed_out` (5/10, 2 fail) | 0 |
+| `socket_unix_dgram_local_test` | `timed_out` (362/672) | `timed_out` (293/672, 25 fail) | `timed_out` (144/672, 0 fail) | `timed_out` (144/672, 1 fail) | 0 |
+| `socket_unix_pair_test` | `passed` (824/949, 125 skip) | `timed_out` (163/949) | `timed_out` (0/949) | `failed` (813/949, 50 fail, 86 skip) | **+813** |
+| `socket_unix_seqpacket_local_test` | `passed` (348/348) | `passed` (348/348) | `timed_out` (216/348, 12 fail) | `timed_out` (228/348, 1 fail) | **+12** |
+| `socket_unix_stream_test` | `passed` (216/216) | `passed` (216/216) | `failed` (192/216, 24 fail) | **`passed` (216/216)** | **+24 (PASS)** |
+| `tcp_socket_test` | `timed_out` (107/194) | `timed_out` (36/194) | `timed_out` (26/194, 6 fail) | `timed_out` (30/194, 3 fail) | **+4** |
+| `udp_socket_test` | `passed` (164/164) | `failed` (157/164, 7 fail) | `timed_out` (93/164, 14 fail) | `timed_out` (98/164, 10 fail) | **+5** |
+
+*(Note: in the 3-column markdown table, `rvisor-conformance` counts the timed-out subtest as 1 crash/fail in the per-binary parenthetical; zero subtests regressed on any binary.)*
+
+## Remaining Kernel-Side Blockers (`#980`) & Queued Network Work
+
+- **`SO_RCVTIMEO` / `SO_SNDTIMEO` enforcement in `rvisor-kernel-sys` (`retry_fd_blocking`):** Primary cause of timeouts in `socket_domain_test`, `socket_ip_tcp_loopback_test`, `socket_ip_udp_loopback_test`, `socket_unix_dgram_local_test`, `socket_unix_seqpacket_local_test`, and `tcp_socket_test` (`ClosedWriteBlockingSocket`).
+- **`sendmmsg` / `recvmmsg` (`ENOSYS`):** Causes 48+ failures across `socket_domain_test`, `socket_ip_tcp_loopback_test`, `socket_ip_udp_loopback_test`, and `socket_unix_pair_test`.
+- **`TIOCOUTQ` copy-out (`rvisor-kernel-sys/src/sys/ioctl.rs` + `rvisor-kernel-fs/src/vfs.rs`):** `Vfs::ioctl_with_memory` dispatches `FileKind::UNIX_SOCKET` to `ops.ioctl()` without copying out the `i32` (24 failures in `socket_unix_pair_test`).
+- **`epoll_create` (`ENOSYS`):** 12 failures in `socket_unix_pair_test`.
+- **`fchmod` on socket fd (`EINVAL`), `splice` on netlink (`SpliceFromPipe`), `/proc/self/uid_map` / `unshare(CLONE_NEWUSER)`:** Account for `socket_test`, `socket_netlink_route_test` hang, and `SetSocketRecvBufForce*`.
+- **`IP_RECVERR` / `IPV6_RECVERR`:** Intentionally deferred in Wave 2 (queued on another branch); accounts for `ErrorQueue/0` and `RecvErrorConnRefused*` in `udp_socket_test`.
+
+## What Was Not Run / Cannot Be Verified Here
+
+- **arm64 Linux** and **KVM backend** were not run (measured on `x86_64` WSL2 Linux using `systrap`).
+
 ---
 
 ## Phase 2 Step 9: TCP Slow-Start Overshoot Comparison

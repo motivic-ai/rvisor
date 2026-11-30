@@ -25,6 +25,7 @@ use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_image_boot, res
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
+use crate::tty::HostTerminal;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
 const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,17 +46,20 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         Some(dir) => RootSource::HostDir(dir.clone()),
         None => RootSource::Empty,
     };
+    let host_tty = args.tty.and_then(|_| HostTerminal::enter());
     let fs = SandboxFsConfig {
         stderr_passthrough: true,
         root,
+        tty: host_tty.as_ref().and_then(HostTerminal::size).or(args.tty),
         gpus: args.gpus.clone(),
         nic: args.net.nic_socket.clone().map(NicSource::Connect),
+        data_socket: args.data_socket.clone(),
         ..args
             .net
             .job_id
             .map_or_else(SandboxFsConfig::default, SandboxFsConfig::for_job)
     };
-    run_direct_with_launcher(args, |boot| {
+    run_direct_inner(args, host_tty.as_ref(), |boot| {
         RunningSandbox::launch_with_fs(args.platform, boot, fs.clone())
     })
 }
@@ -282,11 +286,22 @@ pub fn run_direct_with_launcher<F>(args: &DirectRunArgs, launcher: F) -> Result<
 where
     F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
 {
+    run_direct_inner(args, None, launcher)
+}
+
+fn run_direct_inner<F>(
+    args: &DirectRunArgs,
+    host_tty: Option<&HostTerminal>,
+    launcher: F,
+) -> Result<i32, WardenError>
+where
+    F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
+{
     let boot = match &args.rootfs {
         Some(_) => resolve_rootfs_elf(&args.elf_path, &args.guest_args),
         None => resolve_direct_elf(&args.elf_path, &args.guest_args)?,
     };
-    run_boot_with_launcher(boot, launcher)
+    run_boot_with_launcher(boot, host_tty, launcher)
 }
 
 /// Boot the entry program of `args.image` with the image mounted as the guest's `/`.
@@ -302,12 +317,20 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| WardenError::Cli("`--image` guest argv must be valid UTF-8".into()))?;
     let boot = resolve_image_boot(&store, &args.image, argv, &[])?;
-    run_boot_with_launcher(boot, |boot| {
-        RunningSandbox::launch_with_fs(args.platform, boot, SandboxFsConfig::default())
+    run_boot_with_launcher(boot, None, |boot| {
+        let fs = SandboxFsConfig {
+            data_socket: args.data_socket.clone(),
+            ..SandboxFsConfig::default()
+        };
+        RunningSandbox::launch_with_fs(args.platform, boot, fs)
     })
 }
 
-fn run_boot_with_launcher<F>(boot: ResolvedColdBoot, mut launcher: F) -> Result<i32, WardenError>
+fn run_boot_with_launcher<F>(
+    boot: ResolvedColdBoot,
+    host_tty: Option<&HostTerminal>,
+    mut launcher: F,
+) -> Result<i32, WardenError>
 where
     F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
 {
@@ -334,6 +357,9 @@ where
                 let _ = sandbox.send_sigkill();
             }
         }
+        if let Some(size) = host_tty.and_then(HostTerminal::take_resize) {
+            sandbox.resize_tty(size);
+        }
 
         if let Some(comp) = sandbox.recv_completion_timeout(SIGNAL_POLL_SLICE) {
             break comp;
@@ -341,6 +367,12 @@ where
     };
 
     let _ = io::stdout().flush();
+    if completion.live_frames_after_teardown != 0 {
+        eprintln!(
+            "rvisor-warden: {} guest frames still live after teardown",
+            completion.live_frames_after_teardown
+        );
+    }
     let _ = io::stderr().flush();
 
     match completion.result {

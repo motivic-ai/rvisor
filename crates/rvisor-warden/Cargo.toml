@@ -23,6 +23,7 @@ rvisor-kernel-net = { workspace = true }
 rvisor-kernel-sys = { workspace = true }
 rvisor-kernel-platform = { workspace = true }
 rvisor-warden-control = { workspace = true }
+rvisor-warden-data = { workspace = true }
 rvisor-warden-gpu = { workspace = true }
 rvisor-warden-guestfs = { workspace = true }
 rvisor-warden-snapshot = { workspace = true }
@@ -32,7 +33,12 @@ rvisor-ring = { workspace = true }
 rustix = { workspace = true }
 signal-hook = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
+rvisor-infra-data = { workspace = true }
+rvisor-kernel-arch = { workspace = true }
 rvisor-worker = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 rustix = { workspace = true }
@@ -58,6 +64,10 @@ harness = false
 
 [[bench]]
 name = "signal_cost"
+harness = false
+
+[[bench]]
+name = "cputime_accounting"
 harness = false
 
 [[bench]]

@@ -10,7 +10,8 @@
 //!    blobs read through the worker pager:
 //!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [-- <argv...>]`
 //!
-//! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`).
+//! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`);
+//! `--run` also takes `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use rvisor_protocol::{
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::runtime::PlatformBackend;
+use crate::tty::TtySize;
 
 /// Arguments for control-socket supervision mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +38,10 @@ pub struct ControlSocketArgs {
     /// `--nic-socket`: Unix socket the warden listens on; the worker connects and sends
     /// the switch's shared-memory NIC (`eth0`) before its start message.
     pub nic_socket: Option<PathBuf>,
+    /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
+    /// socket. Absent by default; untrusted multi-tenant jobs must pass a per-sandbox scoped
+    /// endpoint.
+    pub data_socket: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
 }
@@ -48,10 +54,17 @@ pub struct DirectRunArgs {
     /// `--rootfs <dir>`: host directory copied into the sandbox's in-memory root.
     pub rootfs: Option<PathBuf>,
     pub platform: PlatformBackend,
+    /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
+    /// socket. Absent by default.
+    pub data_socket: Option<PathBuf>,
     /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
     pub snapshot_roundtrip_dir: Option<PathBuf>,
+    /// `--tty`: the guest console is a terminal pumped to the warden's stdin and
+    /// stdout. The size is `--tty-size` (default 24x80) unless the warden's stdin is
+    /// itself a terminal, whose size is then used and followed.
+    pub tty: Option<TtySize>,
     pub gpus: Option<SandboxGpus>,
     pub guest_args: Vec<OsString>,
     pub net: DirectNetArgs,
@@ -81,6 +94,9 @@ pub struct DirectImageArgs {
     pub image: BlobId,
     pub blobs: BlobSource,
     pub platform: PlatformBackend,
+    /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
+    /// socket. Absent by default.
+    pub data_socket: Option<PathBuf>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -116,7 +132,10 @@ where
     let mut run_elf: Option<PathBuf> = None;
     let mut rootfs: Option<PathBuf> = None;
     let mut platform: Option<PathBuf> = None;
+    let mut data_socket: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
+    let mut tty = false;
+    let mut tty_size: Option<PathBuf> = None;
     let mut gpu_flags = GpuFlags::default();
     let mut image: Option<PathBuf> = None;
     let mut pager_socket: Option<PathBuf> = None;
@@ -167,9 +186,23 @@ where
                     set_once(&mut platform, "--platform", val)?;
                     continue;
                 }
+                "--data-socket" => {
+                    let val = take_path_value("--data-socket", iter.next())?;
+                    set_once(&mut data_socket, "--data-socket", val)?;
+                    continue;
+                }
                 "--snapshot-roundtrip" => {
                     let val = take_path_value("--snapshot-roundtrip", iter.next())?;
                     set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
+                    continue;
+                }
+                "--tty" => {
+                    tty = true;
+                    continue;
+                }
+                "--tty-size" => {
+                    let val = take_path_value("--tty-size", iter.next())?;
+                    set_once(&mut tty_size, "--tty-size", val)?;
                     continue;
                 }
                 "--image" => {
@@ -215,8 +248,12 @@ where
             set_once(&mut rootfs, "--rootfs", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--platform=") {
             set_once(&mut platform, "--platform", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--data-socket=") {
+            set_once(&mut data_socket, "--data-socket", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--tty-size=") {
+            set_once(&mut tty_size, "--tty-size", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--image=") {
             set_once(&mut image, "--image", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--pager-socket=") {
@@ -244,6 +281,14 @@ where
         Some(name) => PlatformBackend::parse(&name.to_string_lossy())
             .map_err(|e| format!("`--platform`: {e}"))?,
     };
+    let tty = match (tty, tty_size) {
+        (false, Some(_)) => return Err("`--tty-size` is only valid with `--tty`".into()),
+        (false, None) => None,
+        (true, None) => Some(TtySize::default()),
+        (true, Some(size)) => Some(
+            TtySize::parse(&size.to_string_lossy()).map_err(|e| format!("`--tty-size`: {e}"))?,
+        ),
+    };
 
     if let Some(image) = image {
         if run_elf.is_some()
@@ -251,9 +296,10 @@ where
             || exit_journal.is_some()
             || rootfs.is_some()
             || snapshot_roundtrip_dir.is_some()
+            || tty.is_some()
         {
             return Err(
-                "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, or `--snapshot-roundtrip`"
+                "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
                     .into(),
             );
         }
@@ -287,6 +333,7 @@ where
             image,
             blobs,
             platform,
+            data_socket,
             guest_args,
         }));
     }
@@ -300,6 +347,9 @@ where
         }
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
+        }
+        if tty.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("`--tty` cannot be combined with `--snapshot-roundtrip`".into());
         }
         if gpus.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("snapshots of sandboxes with GPUs are not supported yet".into());
@@ -324,7 +374,9 @@ where
             elf_path,
             rootfs,
             platform,
+            data_socket,
             snapshot_roundtrip_dir,
+            tty,
             gpus,
             guest_args,
             net: DirectNetArgs { job_id, nic_socket },
@@ -340,6 +392,10 @@ where
 
     if rootfs.is_some() {
         return Err("`--rootfs <dir>` is only valid with `--run <elf-path>`".into());
+    }
+
+    if tty.is_some() {
+        return Err("`--tty` is only valid with `--run <elf-path>`".into());
     }
 
     if snapshot_roundtrip_dir.is_some() {
@@ -381,6 +437,7 @@ where
         pager_socket,
         platform,
         nic_socket,
+        data_socket,
         gpus,
     }))
 }
@@ -452,11 +509,13 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
-     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
+     --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
+     --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
      with --run the warden connects to it\n\n\
      GPUs (either mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
@@ -499,6 +558,7 @@ mod tests {
                 pager_socket: None,
                 platform: PlatformBackend::Auto,
                 nic_socket: None,
+                data_socket: None,
                 gpus: None,
             })
         );
@@ -523,7 +583,9 @@ mod tests {
                 elf_path: PathBuf::from("/bin/guest"),
                 rootfs: None,
                 platform: PlatformBackend::Auto,
+                data_socket: None,
                 snapshot_roundtrip_dir: None,
+                tty: None,
                 gpus: None,
                 guest_args: vec![],
                 net: DirectNetArgs::default(),
@@ -532,6 +594,7 @@ mod tests {
 
         let with_args = parse_args([
             "--run=/bin/guest",
+            "--data-socket=/tmp/data.sock",
             "--snapshot-roundtrip=/tmp/snap-blobs",
             "--",
             "--gtest_filter=Read.*",
@@ -545,7 +608,9 @@ mod tests {
                 elf_path: PathBuf::from("/bin/guest"),
                 rootfs: None,
                 platform: PlatformBackend::Auto,
+                data_socket: Some(PathBuf::from("/tmp/data.sock")),
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
+                tty: None,
                 gpus: None,
                 guest_args: vec![
                     OsString::from("--gtest_filter=Read.*"),
@@ -571,6 +636,8 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
+                data_socket: None,
+                tty: None,
                 gpus: None,
                 guest_args: vec![],
                 net: DirectNetArgs {
@@ -652,6 +719,38 @@ mod tests {
         assert!(parse_args(["--run", "/bin/a", "--platform", "bogus"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--platform"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--platform=ptrace", "--platform=ptrace"]).is_err());
+    }
+
+    #[test]
+    fn parses_tty_for_run_only() {
+        let run = |extra: &[&str]| {
+            let args = [&["--run", "/bin/sh"], extra].concat();
+            match parse_args(args)? {
+                WardenCommand::DirectRun(a) => Ok(a.tty),
+                other => panic!("expected DirectRun, got {other:?}"),
+            }
+        };
+        let size = |rows, cols| Ok::<_, String>(Some(TtySize { rows, cols }));
+        assert_eq!(run(&[]), Ok(None));
+        assert_eq!(run(&["--tty"]), size(24, 80));
+        assert_eq!(run(&["--tty", "--tty-size", "50x132"]), size(50, 132));
+        assert_eq!(run(&["--tty-size=40x100", "--tty"]), size(40, 100));
+        // After `--`, `--tty` belongs to the guest.
+        assert_eq!(run(&["--", "--tty"]), Ok(None));
+        assert!(run(&["--tty-size", "50x132"]).is_err());
+        assert!(run(&["--tty", "--tty-size", "50"]).is_err());
+        assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
+        assert!(run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]).is_err());
+        let control = [
+            "--tty",
+            "--control-socket",
+            "/tmp/w.sock",
+            "--blob-dir",
+            "/tmp/b",
+            "--exit-journal",
+            "/tmp/j",
+        ];
+        assert!(parse_args(control).is_err());
     }
 
     #[test]
@@ -771,8 +870,38 @@ mod tests {
                 image: BlobId::from_bytes(wire),
                 blobs: BlobSource::Dir(PathBuf::from("/b")),
                 platform: PlatformBackend::Auto,
+                data_socket: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
+        );
+        let with_data = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--data-socket",
+            "/tmp/d.sock",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_data,
+            WardenCommand::DirectImage(DirectImageArgs {
+                image: BlobId::from_bytes(wire),
+                blobs: BlobSource::Dir(PathBuf::from("/b")),
+                platform: PlatformBackend::Auto,
+                data_socket: Some(PathBuf::from("/tmp/d.sock")),
+                guest_args: vec![],
+            })
+        );
+        assert!(parse_args(["--run", "/bin/a", "--data-socket"]).is_err());
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/a",
+                "--data-socket=/tmp/1",
+                "--data-socket=/tmp/2"
+            ])
+            .is_err()
         );
         assert!(parse_args(["--image", &hex]).is_err());
         assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
@@ -800,6 +929,7 @@ mod tests {
                     job_id: JobId::new(3, 42),
                 },
                 platform: PlatformBackend::Auto,
+                data_socket: None,
                 guest_args: vec![],
             })
         );

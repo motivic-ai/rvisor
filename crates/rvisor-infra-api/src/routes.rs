@@ -16,11 +16,13 @@ use rvisor_infra_log::{
     ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
     MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
+use rvisor_infra_svid::{AttachTicketClaims, AttachTicketIssuer, AttachTicketKind};
 use rvisor_protocol::{
-    AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
-    ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
-    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, SnapshotMode,
-    SnapshotParts, SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
+    AffinityHint, Attempt, BINARY_VERSION, BINARY_VERSION_TAG, BlobClass, BlobId, BlobTag,
+    CreateFlags, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm, HostArch,
+    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -103,6 +105,12 @@ pub(crate) struct ApiState {
     pub(crate) attaches: console::AttachSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
+    /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
+    pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
+    /// TTL (in ms) for issued attach tickets.
+    pub(crate) attach_ticket_ttl_ms: u64,
+    /// Optional edge address advertised in issued attach tickets.
+    pub(crate) attach_ticket_edge_addr: Option<String>,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
@@ -124,9 +132,45 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return if wants_json {
             let mut obj = JsonObject::new();
             obj.insert("status".into(), JsonValue::from("ok"));
+            obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
+            obj.insert(
+                "binary_version_tag".into(),
+                JsonValue::from(BINARY_VERSION_TAG),
+            );
             HttpResponse::json(200, "OK", &JsonValue::Object(obj))
         } else {
             HttpResponse::text(200, "OK", "ok\n".to_owned())
+        };
+    }
+
+    if req.path == "/v1/version" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET /v1/version",
+            );
+        }
+        return if wants_json {
+            let mut obj = JsonObject::new();
+            obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
+            obj.insert(
+                "binary_version_tag".into(),
+                JsonValue::from(BINARY_VERSION_TAG),
+            );
+            obj.insert(
+                "protocol_version".into(),
+                JsonValue::from(u64::from(PROTOCOL_VERSION)),
+            );
+            obj.insert(
+                "record_version".into(),
+                JsonValue::from(u64::from(RECORD_VERSION)),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        } else {
+            HttpResponse::text(200, "OK", format!("{BINARY_VERSION_TAG}\n"))
         };
     }
 
@@ -226,6 +270,22 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         };
     }
 
+    if let Some(rest) = req.path.strip_prefix("/v1/snapshots/") {
+        if rest.is_empty() || rest.contains('/') {
+            return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        }
+        if req.method != "DELETE" {
+            return HttpResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use DELETE",
+            );
+        }
+        return handle_delete_snapshot(rest, req, auth, state, wants_json);
+    }
+
     if let Some(rest) = req.path.strip_prefix("/v1/sandboxes/") {
         if rest.is_empty() {
             return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
@@ -268,6 +328,18 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                     } else {
                         console::handle_output(id_str, req, auth, state, wants_json)
                     }
+                }
+                "attach-ticket" => {
+                    if req.method != "POST" {
+                        return HttpResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_attach_ticket(id_str, req, auth, state, wants_json)
                 }
                 "snapshot" => {
                     if req.method != "POST" {
@@ -1110,19 +1182,24 @@ fn handle_create_sandbox(
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
         batch_start_deadline_unix_ms,
+        expected_incarnation: 0,
     };
     if let Some(t) = resumed {
         if let Err(msg) = t.resumable() {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
         }
-        if t.stopped && parsed.manifest_digest == [0u8; 32] {
-            return HttpResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_request",
-                "manifest_digest is required to resume a stopped sandbox",
-            );
+        if t.stopped && job_req.manifest_digest == [0u8; 32] {
+            if let Some(last_snap) = t.last_snapshot {
+                job_req.manifest_digest = last_snap;
+            } else {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "manifest_digest is required to resume a stopped sandbox",
+                );
+            }
         }
         job_req = t.apply(job_req);
     }
@@ -1406,6 +1483,297 @@ fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> Htt
     )
 }
 
+fn handle_attach_ticket(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let job_id = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+    let Some(ref issuer) = state.attach_ticket_issuer else {
+        return HttpResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "attach_tickets_disabled",
+            "direct attach ticket issuance is not configured on this API server",
+        );
+    };
+
+    let body = match std::str::from_utf8(&req.body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "request body must be valid UTF-8",
+            );
+        }
+    };
+    let mut kind = AttachTicketKind::Pty;
+    if !body.is_empty() {
+        let val = match parse_json(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &format!("invalid JSON: {e}"),
+                );
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "attach-ticket body must be a JSON object",
+            );
+        };
+        if let Some(v) = get_non_null(obj, "kind") {
+            let Some(k) = v.as_str() else {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`kind` must be a string (`pty` or `exec`)",
+                );
+            };
+            kind = match k {
+                "pty" => AttachTicketKind::Pty,
+                "exec" => AttachTicketKind::Exec,
+                other => {
+                    return HttpResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &format!("invalid attach ticket kind `{other}`: expected `pty` or `exec`"),
+                    );
+                }
+            };
+        }
+        if let Some(v) = get_non_null(obj, "offset")
+            && v.as_u64().is_none()
+        {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "`offset` must be a non-negative integer",
+            );
+        }
+        if let Some(v) = get_non_null(obj, "kill_on_close")
+            && v.as_bool().is_none()
+        {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "`kill_on_close` must be a boolean",
+            );
+        }
+    }
+
+    let status = match state.backend.query_job(job_id) {
+        Ok(st) => st,
+        Err(err) => return backend_unavailable_response(&err, wants_json),
+    };
+    let owned = status.create_request.is_some_and(|r| match auth {
+        AuthIdentity::Tenant(tid) => r.tenant_id == tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => true,
+    });
+    if !status.found || !owned {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        );
+    }
+
+    let Some(placement) = (status.state == JobState::Placed)
+        .then_some(status.placement)
+        .flatten()
+    else {
+        return HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "not_running",
+            &format!(
+                "sandbox {} is {}",
+                format_job_id(job_id),
+                sandbox_state_str(status.state, status.exit.map(|e| e.reason))
+            ),
+        );
+    };
+
+    let (target_addr, target_kind) = if let Some(ref edge_addr) = state.attach_ticket_edge_addr {
+        (edge_addr.clone(), "edge")
+    } else {
+        let worker = match resolve_worker(job_id, &placement, state) {
+            Ok(w) => w,
+            Err(WorkerLookupError::Backend(err)) => {
+                return backend_unavailable_response(&err, wants_json);
+            }
+            Err(WorkerLookupError::NotFound(msg)) => {
+                return HttpResponse::error(
+                    wants_json,
+                    503,
+                    "Service Unavailable",
+                    "worker_not_found",
+                    &msg,
+                );
+            }
+        };
+        (worker.listen_addr, "worker")
+    };
+
+    let mut session_bytes = [0u8; 16];
+    if let Err(msg) = fill_random_bytes(&mut session_bytes) {
+        return HttpResponse::error(
+            wants_json,
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &msg,
+        );
+    }
+    let session_id = u128::from_be_bytes(session_bytes);
+    let session_id_hex = format!("{session_id:032x}");
+    let tenant_id = status
+        .create_request
+        .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+    let now_ms = now_unix_ms();
+    let exp_unix_ms = now_ms.saturating_add(state.attach_ticket_ttl_ms);
+
+    let claims = AttachTicketClaims {
+        job_id,
+        tenant_id,
+        epoch: placement.epoch,
+        kind,
+        session_id,
+        target_addr: target_addr.clone(),
+        issued_at_unix_ms: now_ms,
+        exp_unix_ms,
+    };
+    let ticket = match issuer.issue(&claims) {
+        Ok(t) => t,
+        Err(err) => {
+            return HttpResponse::error(
+                wants_json,
+                500,
+                "Internal Server Error",
+                "ticket_issue_failed",
+                &err.to_string(),
+            );
+        }
+    };
+
+    let fallback_attach_url = format!("/v1/sandboxes/{}/attach", format_job_id(job_id));
+    let mut obj = JsonObject::new();
+    obj.insert("ticket".into(), JsonValue::from(ticket));
+    obj.insert("target_addr".into(), JsonValue::from(target_addr));
+    obj.insert("target_kind".into(), JsonValue::from(target_kind));
+    obj.insert("session_id".into(), JsonValue::from(session_id_hex));
+    obj.insert("expires_at_unix_ms".into(), JsonValue::from(exp_unix_ms));
+    obj.insert(
+        "fallback_attach_url".into(),
+        JsonValue::from(fallback_attach_url),
+    );
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_delete_snapshot(
+    manifest_hex: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let digest = match parse_digest(manifest_hex, "manifest_digest") {
+        Ok(d) if d != [0u8; 32] => d,
+        Ok(_) => {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_manifest_digest",
+                "manifest_digest must be non-zero",
+            );
+        }
+        Err(msg) => {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_manifest_digest",
+                &msg,
+            );
+        }
+    };
+
+    let tenant_id = match auth {
+        AuthIdentity::Tenant(tid) => tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => match req.query_param("tenant_id") {
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(tid) => tid,
+                Err(_) => {
+                    return HttpResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "query parameter `tenant_id` must be an unsigned integer",
+                    );
+                }
+            },
+            None => DEFAULT_TENANT_ID,
+        },
+    };
+
+    match state.backend.remove_manifest_owner(tenant_id, digest) {
+        Ok(Ok(true)) => {
+            let hex = hex_string(&digest);
+            if wants_json {
+                let mut obj = JsonObject::new();
+                obj.insert("deleted".into(), JsonValue::from(true));
+                obj.insert("manifest_digest".into(), JsonValue::from(hex));
+                HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+            } else {
+                HttpResponse::text(200, "OK", format!("deleted {hex}\n"))
+            }
+        }
+        Ok(Ok(false)) => HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "snapshot_not_found",
+            &manifest_not_found(&digest),
+        ),
+        Ok(Err(msg)) => {
+            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
+        }
+        Err(err) => backend_unavailable_response(&err, wants_json),
+    }
+}
+
 fn handle_snapshot(
     id_str: &str,
     req: &HttpRequest,
@@ -1597,6 +1965,26 @@ pub(crate) fn execute_snapshot(
     if !q.found || !owned {
         return Err(SnapshotOpError::NotFound);
     }
+    if mode == SnapshotMode::Stop
+        && q.state == JobState::Exited
+        && q.exit.is_some_and(|e| e.reason == ExitReason::Moved)
+        && let Some(digest) = q.last_snapshot
+    {
+        let tenant_id = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+        let manifest_ok = state
+            .backend
+            .manifest_owned(tenant_id, digest)
+            .map_err(SnapshotOpError::BackendUnavailable)?;
+        if manifest_ok {
+            return Ok(SnapshotOk {
+                manifest: BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                    digest,
+                ),
+                captured_parts: SnapshotParts::FS_AND_MEMORY,
+            });
+        }
+    }
     let Some(placement) = q.placement else {
         return Err(SnapshotOpError::NotRunning(sandbox_state_str(
             q.state,
@@ -1639,8 +2027,13 @@ pub(crate) fn execute_snapshot(
         mode,
         parts: SnapshotParts::FS_AND_MEMORY,
     };
-    let resp = send_snapshot_request(&worker.listen_addr, req, SNAPSHOT_RPC_TIMEOUT)
-        .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
+    let resp = send_snapshot_request(
+        &worker.listen_addr,
+        req,
+        SNAPSHOT_RPC_TIMEOUT,
+        state.peer_key.as_ref(),
+    )
+    .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
         return Err(SnapshotOpError::Refused(resp.status, resp.message));
     }
@@ -1834,6 +2227,8 @@ fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
         )
     } else if msg.starts_with("job ") && msg.ends_with(" not found") {
         HttpResponse::error(wants_json, 404, "Not Found", "not_found", msg)
+    } else if msg.starts_with("resume precondition failed") {
+        HttpResponse::error(wants_json, 409, "Conflict", "resume_conflict", msg)
     } else if (msg.starts_with("job ") && msg.ends_with(" is already live"))
         || msg.starts_with("request_id conflict:")
     {
@@ -2521,7 +2916,12 @@ fn deliver_terminate_to_worker(
         grace_ms,
     };
 
-    match send_terminate_request(&worker.listen_addr, term_req, rpc_timeout) {
+    match send_terminate_request(
+        &worker.listen_addr,
+        term_req,
+        rpc_timeout,
+        state.peer_key.as_ref(),
+    ) {
         Ok(reply) => match reply.status {
             TerminateStatus::Delivered => TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
                 status: TerminateStatus::Delivered,
@@ -2616,8 +3016,13 @@ const RESUME_FLAG: CreateFlags = CreateFlags::new(
 pub(crate) struct ResumeTarget {
     prev: JobCreateRequest,
     remembered_worker: WorkerId,
+    /// Incarnation observed in the log when this resume was prepared (`0` if an older log did not
+    /// report it).
+    incarnation: u64,
     /// Its last exit is a stop: only a snapshot manifest brings its state back.
     pub(crate) stopped: bool,
+    /// Most recently recorded snapshot manifest digest for this job, if any.
+    pub(crate) last_snapshot: Option<Digest>,
 }
 
 impl ResumeTarget {
@@ -2633,6 +3038,8 @@ impl ResumeTarget {
     /// worker it last ran on first (then that worker's AZ, then its region).
     pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
         let prev = self.prev;
+        let flags = CreateFlags(prev.flags.raw() | RESUME_FLAG.raw())
+            .with_resume_require_stopped(self.stopped && self.incarnation > 0);
         JobCreateRequest {
             kind: prev.kind,
             shape_class: prev.shape_class,
@@ -2644,13 +3051,14 @@ impl ResumeTarget {
             },
             cpu_millis: prev.cpu_millis,
             memory_mib: prev.memory_mib,
-            flags: CreateFlags(prev.flags.raw() | RESUME_FLAG.raw()),
+            flags,
             policy_id: prev.policy_id,
             affinity_hint: AffinityHint {
                 worker_id: self.remembered_worker,
                 ..prev.affinity_hint
             },
             batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
+            expected_incarnation: self.incarnation,
             ..req
         }
     }
@@ -2677,8 +3085,10 @@ pub(crate) fn resume_target(
             .map(|p| p.worker_id)
             .or(q.exit.map(|e| e.worker_id))
             .unwrap_or(0),
+        incarnation: q.incarnation,
         stopped: q.state == JobState::Exited
             && q.exit.is_some_and(|e| e.reason == ExitReason::Moved),
+        last_snapshot: q.last_snapshot,
     }))
 }
 
@@ -2748,6 +3158,7 @@ pub(crate) struct SandboxView {
     preemption_outcome: Option<PreemptionOutcome>,
     /// All zero: the job has no spec.
     spec_digest: Digest,
+    last_snapshot: Option<Digest>,
     exit: Option<ExitRecord>,
     exit_count: u64,
     batch_start_deadline_unix_ms: u64,
@@ -2781,6 +3192,7 @@ impl SandboxView {
             tier: Some(tier),
             preemption_outcome: Some(preemption_outcome),
             spec_digest: [0u8; 32],
+            last_snapshot: None,
             exit: None,
             exit_count: 0,
             batch_start_deadline_unix_ms: 0,
@@ -2807,6 +3219,7 @@ impl SandboxView {
             tier,
             preemption_outcome,
             spec_digest: [0u8; 32],
+            last_snapshot: None,
             exit: st.exit,
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: 0,
@@ -2833,6 +3246,7 @@ impl SandboxView {
             tier,
             preemption_outcome,
             spec_digest: st.create_request.map_or([0u8; 32], |r| r.spec_digest),
+            last_snapshot: st.last_snapshot,
             exit: st.exit,
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: st
@@ -2883,6 +3297,9 @@ impl SandboxView {
                 "spec_digest".into(),
                 JsonValue::from(encode_hex(&self.spec_digest)),
             );
+        }
+        if let Some(snap) = self.last_snapshot {
+            obj.insert("last_snapshot".into(), JsonValue::from(encode_hex(&snap)));
         }
         if let Some(exit) = self.exit {
             let mut exit_obj = JsonObject::new();
@@ -2939,6 +3356,9 @@ impl SandboxView {
         }
         if self.spec_digest != [0u8; 32] {
             let _ = writeln!(out, "spec_digest={}", encode_hex(&self.spec_digest));
+        }
+        if let Some(snap) = self.last_snapshot {
+            let _ = writeln!(out, "last_snapshot={}", encode_hex(&snap));
         }
         if let Some(exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
