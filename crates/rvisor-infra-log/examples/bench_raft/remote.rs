@@ -42,6 +42,7 @@ const ERR_NOT_LEADER: u8 = 1;
 const ERR_STOPPED: u8 = 2;
 const ERR_TIMEOUT: u8 = 3;
 const ERR_OTHER: u8 = 4;
+const ERR_OUTCOME_UNKNOWN: u8 = 5;
 
 const MAX_FRAME: usize = 64 << 20;
 const CONNECT_WAIT: Duration = Duration::from_secs(1200);
@@ -208,6 +209,7 @@ impl Node {
                 Err(RaftError::NotLeader { .. }) => (ERR_NOT_LEADER, Vec::new()),
                 Err(RaftError::NodeStopped) => (ERR_STOPPED, Vec::new()),
                 Err(RaftError::Timeout) => (ERR_TIMEOUT, Vec::new()),
+                Err(RaftError::OutcomeUnknown { .. }) => (ERR_OUTCOME_UNKNOWN, Vec::new()),
                 Err(e) => (ERR_OTHER, e.to_string().into_bytes()),
             };
             if write_frame(&mut s, status, &[&reply]).is_err() {
@@ -409,6 +411,10 @@ impl Conn {
             }),
             ERR_STOPPED => Err(RaftError::NodeStopped),
             ERR_TIMEOUT => Err(RaftError::Timeout),
+            ERR_OUTCOME_UNKNOWN => Err(RaftError::OutcomeUnknown {
+                leader_hint: None,
+                current_term: LeaderTerm(0),
+            }),
             _ => Err(RaftError::Wire(String::from_utf8_lossy(body).into_owned())),
         }
     }

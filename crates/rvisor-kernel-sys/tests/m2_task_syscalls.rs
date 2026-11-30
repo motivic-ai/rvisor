@@ -2127,3 +2127,162 @@ fn fixed_root_identity() {
         env.teardown();
     }
 }
+
+/// gVisor `MMapTest.{MapLocked,NoReserve,MprotectHugeLength}`, `MMapNoFixtureTest.Map32Bit`;
+/// Linux `do_mmap` flag rules.
+#[test]
+fn mmap_flags_follow_linux_do_mmap() {
+    const MAP_SHARED: u64 = 0x01;
+    const MAP_SHARED_VALIDATE: u64 = 0x03;
+    const MAP_32BIT: u64 = 0x40;
+    const MAP_GROWSDOWN: u64 = 0x100;
+    const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+    let private = u64::from(MAP_PRIVATE | MAP_ANONYMOUS);
+    let rw = u64::from(PROT_READ | PROT_WRITE);
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let mmap = |env: &mut Env, addr: u64, len: u64, flags: u64, off: u64| {
+            call(env, "mmap", a(&[addr, len, rw, flags, u64::MAX, off]))
+        };
+        for (flags, what) in [
+            (0x2000, "MAP_LOCKED"),
+            (0x4000, "MAP_NORESERVE"),
+            (0x8000, "MAP_POPULATE"),
+            (0x1_0000, "MAP_NONBLOCK"),
+            (0x0800 | 0x1000, "MAP_DENYWRITE | MAP_EXECUTABLE"),
+            (0x80, "an unknown flag"),
+            (MAP_GROWSDOWN, "MAP_GROWSDOWN"),
+        ] {
+            let SyscallOutcome::Return(va) = mmap(&mut env, 0, PAGE_U64, private | flags, 0) else {
+                panic!("{arch:?} {what} refused");
+            };
+            assert_eq!(
+                call(&mut env, "munmap", a(&[va, PAGE_U64])),
+                SyscallOutcome::Return(0)
+            );
+        }
+        let anon = u64::from(MAP_ANONYMOUS);
+        let SyscallOutcome::Return(va) = mmap(&mut env, 0, PAGE_U64, MAP_SHARED | anon, 0) else {
+            panic!("{arch:?} shared anonymous mapping refused");
+        };
+        assert_eq!(
+            mmap(&mut env, va, PAGE_U64, private | MAP_FIXED_NOREPLACE, 0),
+            err(Errno::EEXIST)
+        );
+        assert_eq!(
+            call(&mut env, "munmap", a(&[va, PAGE_U64])),
+            SyscallOutcome::Return(0)
+        );
+        // gVisor `MMapTest.PrivateAndShared`: `MAP_SHARED_VALIDATE` is no anonymous map type.
+        for flags in [
+            MAP_SHARED_VALIDATE | anon,
+            MAP_SHARED_VALIDATE | anon | 0x2000,
+            anon,
+            MAP_SHARED | anon | MAP_GROWSDOWN,
+        ] {
+            assert_eq!(
+                mmap(&mut env, 0, PAGE_U64, flags, 0),
+                err(Errno::EINVAL),
+                "{arch:?} flags {flags:#x}"
+            );
+        }
+
+        let SyscallOutcome::Return(va) = mmap(&mut env, 0, PAGE_U64, private | MAP_32BIT, 0) else {
+            panic!("{arch:?} MAP_32BIT refused");
+        };
+        if arch == ArchKind::X86_64 {
+            assert!(
+                va + PAGE_U64 <= 1 << 31,
+                "MAP_32BIT maps below 2 GiB: {va:#x}"
+            );
+        }
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[va, u64::MAX, u64::from(PROT_READ)])
+            ),
+            err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            call(&mut env, "munmap", a(&[va, PAGE_U64])),
+            SyscallOutcome::Return(0)
+        );
+        env.teardown();
+    }
+}
+
+/// gVisor `MMapTest.{NoExceedLimitData,ExceedLimitData,ExceedLimitDataPrlimit}`; Linux
+/// `check_data_rlimit` (brk) and `may_expand_vm` (private writable mappings).
+#[test]
+fn rlimit_data_limits_brk_and_private_writable_mmap() {
+    const RLIMIT_DATA: u64 = 2;
+    const MAP_SHARED: u64 = 0x01;
+    const MAP_STACK: u64 = 0x2_0000;
+    let private = u64::from(MAP_PRIVATE | MAP_ANONYMOUS);
+    let (r, rw) = (u64::from(PROT_READ), u64::from(PROT_READ | PROT_WRITE));
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let buf = map_rw(&env, PAGE_U64);
+        let set_limit = |env: &mut Env, cur: u64| {
+            write(
+                env,
+                buf,
+                &[cur.to_le_bytes(), u64::MAX.to_le_bytes()].concat(),
+            );
+            assert_eq!(
+                call(env, "prlimit64", a(&[0, RLIMIT_DATA, buf, 0])),
+                SyscallOutcome::Return(0)
+            );
+        };
+        let mmap = |env: &mut Env, prot: u64, flags: u64| {
+            call(env, "mmap", a(&[0, PAGE_U64, prot, flags, u64::MAX, 0]))
+        };
+        let start = 0x1000_0000;
+        env.mm.init_brk(env.as_handle, start).unwrap();
+        assert_eq!(
+            ret_of(call(&mut env, "brk", a(&[start + 8192]))),
+            start + 8192
+        );
+
+        set_limit(&mut env, 0);
+        assert_eq!(
+            ret_of(call(&mut env, "brk", a(&[start + 16384]))),
+            start + 8192,
+            "brk past RLIMIT_DATA leaves the break"
+        );
+        assert_eq!(mmap(&mut env, rw, private), err(Errno::ENOMEM));
+        for (prot, flags) in [
+            (r, private),
+            (rw, MAP_SHARED | u64::from(MAP_ANONYMOUS)),
+            (rw, private | MAP_STACK),
+        ] {
+            assert!(
+                matches!(mmap(&mut env, prot, flags), SyscallOutcome::Return(_)),
+                "{arch:?} prot {prot:#x} flags {flags:#x} is not data"
+            );
+        }
+
+        let data = env.mm.data_vm(env.as_handle).unwrap();
+        set_limit(&mut env, data + PAGE_U64);
+        assert!(matches!(
+            mmap(&mut env, rw, private),
+            SyscallOutcome::Return(_)
+        ));
+        assert_eq!(mmap(&mut env, rw, private), err(Errno::ENOMEM));
+
+        set_limit(&mut env, u64::MAX);
+        assert!(matches!(
+            mmap(&mut env, rw, private),
+            SyscallOutcome::Return(_)
+        ));
+        env.teardown();
+    }
+}
+
+fn ret_of(o: SyscallOutcome) -> u64 {
+    match o {
+        SyscallOutcome::Return(v) => v,
+        other => panic!("expected a return value, got {other:?}"),
+    }
+}
