@@ -92,16 +92,24 @@ impl DepartureReason {
 pub enum WorkerStatus {
     /// Worker is live, holds an active monotonic lease, and accepts new placements.
     Active,
-    /// Worker is cordoned ("draining until T") and refuses new placements while
+    /// Worker is draining ("draining until T") and refuses new placements while
     /// evacuating existing jobs within `drain_until_ms` monotonic milliseconds.
     Draining { drain_until_ms: u64 },
     /// Worker has departed; switches and schedulers must evict it immediately.
     Departed { reason: DepartureReason },
+    /// Worker is ops-cordoned: new placements stop, existing jobs continue running
+    /// undisturbed, and the autoscaler does not drain or terminate the host.
+    /// Can be uncordoned back to [`Self::Active`] or transitioned forward to [`Self::Draining`].
+    Cordoned,
 }
 
 impl WorkerStatus {
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Active)
+    }
+
+    pub const fn is_cordoned(self) -> bool {
+        matches!(self, Self::Cordoned)
     }
 
     pub const fn is_draining(self) -> bool {
@@ -432,6 +440,17 @@ pub enum MembershipEvent {
     },
     /// A region's health / blackout status was registered or transitioned.
     RegionStatusChanged(RegionStatusEvent),
+    /// A worker entered ops-only cordoned state (new placements stop, running jobs
+    /// continue undisturbed, and no drain or termination is triggered).
+    WorkerCordoned {
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    },
+    /// A cordoned worker was uncordoned back to [`WorkerStatus::Active`].
+    WorkerUncordoned {
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    },
 }
 
 /// Configuration for a [`crate::MembershipNode`].

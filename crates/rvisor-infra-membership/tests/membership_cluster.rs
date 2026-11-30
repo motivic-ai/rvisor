@@ -1511,7 +1511,9 @@ fn subscribe_initial_snapshot_handoff_no_out_of_order_or_duplicate_draining() {
                         "out-of-order WorkerDeparted({lease_term:?}) arrived after newer Join({prev:?})!"
                     );
                 }
-                MembershipEvent::GroupReplicasUpdated { .. }
+                MembershipEvent::WorkerCordoned { .. }
+                | MembershipEvent::WorkerUncordoned { .. }
+                | MembershipEvent::GroupReplicasUpdated { .. }
                 | MembershipEvent::RegionStatusChanged(_) => {}
             }
         }
