@@ -12,6 +12,7 @@
 //! - Attribute-file framework (`show`, `store`, `TransactionAttr`, `EventCounterAttr` / `notify`)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Barrier, Mutex, OnceLock, RwLock};
 use std::thread;
@@ -33,6 +34,13 @@ use rvisor_kernel_table::{GlobalLock, Handle, QuiescenceDomain, TableConfig};
 // ---------------------------------------------------------------------------
 // 100% safe `#![forbid(unsafe_code)]` Rule-H1 TestHost with poison-byte fill
 // ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Net bytes allocated minus released by the current thread. The Host is process-global and
+    /// `cargo test` runs the tests of this binary concurrently, so a test that asserts chunk
+    /// release reads this per-thread counter instead of the shared `live_bytes` total.
+    static THREAD_LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
+}
 
 #[repr(C, align(4096))]
 #[derive(Clone)]
@@ -59,8 +67,9 @@ impl SafeTestHost {
         }
     }
 
-    fn live_bytes(&self) -> usize {
-        self.live_bytes.load(Ordering::Acquire)
+    /// Net Host bytes allocated by the calling thread (see `THREAD_LIVE_BYTES`).
+    fn thread_live_bytes(&self) -> isize {
+        THREAD_LIVE_BYTES.with(Cell::get)
     }
 }
 
@@ -82,6 +91,7 @@ impl Host for SafeTestHost {
         self.regions.lock().unwrap().insert(id, backing);
         self.alloc_count.fetch_add(1, Ordering::AcqRel);
         self.live_bytes.fetch_add(actual_len, Ordering::AcqRel);
+        THREAD_LIVE_BYTES.with(|c| c.set(c.get() + actual_len as isize));
         Ok(HostRegion {
             id,
             base,
@@ -112,6 +122,7 @@ impl Host for SafeTestHost {
         let len = removed.len() * 4096;
         self.release_count.fetch_add(1, Ordering::AcqRel);
         self.live_bytes.fetch_sub(len, Ordering::AcqRel);
+        THREAD_LIVE_BYTES.with(|c| c.set(c.get() - len as isize));
         Ok(())
     }
 
@@ -1063,7 +1074,7 @@ fn dentry_evictor_and_table_memory_budget_hazard_a_f5_3() {
     }
 
     let stats_peak = fs.memory_stats();
-    let host_bytes_peak = host.live_bytes();
+    let host_bytes_peak = host.thread_live_bytes();
     assert_eq!(stats_peak.dentry_live_rows, 641); // root + 640 files
     assert!(fs.is_over_budget());
     assert!(tracker.is_over_budget());
@@ -1080,7 +1091,7 @@ fn dentry_evictor_and_table_memory_budget_hazard_a_f5_3() {
     // Run budget-driven clock-sweep evictor + quiescence chunk reclamation.
     let report = fs.evict_to_budget(&mut thread);
     let stats_after = fs.memory_stats();
-    let host_bytes_after = host.live_bytes();
+    let host_bytes_after = host.thread_live_bytes();
 
     assert!(report.evicted_dentries >= 600, "report = {report:?}");
     assert!(
