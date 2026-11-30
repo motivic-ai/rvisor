@@ -28,8 +28,9 @@ use rvisor_kernel_core::kind::{Dentry, FileDescription, FsContext, Inode, Mount}
 use rvisor_kernel_table::{Handle, RegisteredThread, held_lock_count};
 
 use crate::abi::{
-    FD_CLOEXEC, MountFlags, NAME_MAX, OpenFlags, PATH_MAX, S_ALLPERMS, S_IFMT, is_chr, is_dir,
-    is_fifo, is_reg, is_symlink,
+    FD_CLOEXEC, MountFlags, NAME_MAX, OpenFlags, PATH_MAX, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR,
+    S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, file_type, is_chr, is_dir, is_fifo, is_reg,
+    is_symlink,
 };
 use crate::devfs::{
     CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_RANDOM, CHAR_DEV_URANDOM, CHAR_DEV_ZERO,
@@ -42,7 +43,9 @@ use crate::fs::{CreateInodeSpec, Filesystem};
 use crate::memfs::MemFs;
 use crate::mount::PathHandle;
 use crate::ops::FileKind;
-use crate::pipe::{MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY, PIPE_END_READ, PIPE_END_WRITE};
+use crate::pipe::{
+    MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY, PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE,
+};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::vfs::Vfs;
 use crate::walk::LookupFlags;
@@ -328,11 +331,11 @@ impl VfsSnapshot {
         }
         let mut mount_headers: Vec<MountHeader> = Vec::with_capacity(live_mounts.len());
 
-        for (idx, info) in live_mounts.iter().enumerate() {
-            let idx_u32 = idx as u32;
+        for info in &live_mounts {
             let Some(fs) = vfs.mounts().get_fs_for_thread(thread, info.mount) else {
                 continue;
             };
+            let idx_u32 = mount_filesystems.len() as u32;
             let fs_kind = if info.fs_type == "tmpfs" {
                 MountFsKind::TmpFs
             } else {
@@ -787,6 +790,152 @@ struct RestoredMount {
     ino_map: HashMap<u64, (Handle<Dentry>, Handle<Inode>)>,
 }
 
+struct PendingUnlink {
+    fs: Arc<Filesystem>,
+    name: Vec<u8>,
+    is_dir: bool,
+}
+
+/// RAII rollback guard for `MemFileStore` buffers (and any promoted F3 `FileContent`
+/// frames) allocated while building a single mount in `restore_mount_fs`.
+struct BufferRollbackGuard<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    backend_ids: Vec<u64>,
+    armed: bool,
+}
+
+impl<'a> BufferRollbackGuard<'a> {
+    fn new(vfs: &'a Vfs, thread: &'a RegisteredThread) -> Self {
+        Self {
+            vfs,
+            thread,
+            backend_ids: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn disarm_into_ids(mut self) -> Vec<u64> {
+        self.armed = false;
+        core::mem::take(&mut self.backend_ids)
+    }
+}
+
+impl Drop for BufferRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for backend_id in self.backend_ids.drain(..) {
+            let _ = self.vfs.mem_store().remove_buffer(self.thread, backend_id);
+        }
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "BufferRollbackGuard drop must leave zero kernel locks held"
+        );
+    }
+}
+
+/// RAII rollback guard for `VfsSnapshot::restore`: on any mid-restore error, releases
+/// all partially-restored `FsContext`s, `FdTable`s, `OpenFileDescription`s (dropping
+/// builder pins), pipes, `EventFd`s, `Epoll`s, temporary root context, child mounts,
+/// and `MemFileStore` / F3 `FileContent` buffers with zero leaked frames or locks.
+struct RestoreRollbackGuard<'a> {
+    vfs: &'a Arc<Vfs>,
+    thread: &'a RegisteredThread,
+    restored_mounts: Vec<RestoredMount>,
+    mount_by_path: HashMap<String, Handle<Mount>>,
+    allocated_buffers: Vec<u64>,
+    temp_root_ctx: Option<Handle<FsContext>>,
+    restored_pipe_ids: Vec<u64>,
+    restored_efd_ids: Vec<u64>,
+    restored_epoll_ids: Vec<u64>,
+    restored_ofds: Vec<Handle<FileDescription>>,
+    fd_tables: HashMap<u32, Arc<FdTable>>,
+    fs_contexts: HashMap<u32, Handle<FsContext>>,
+    armed: bool,
+}
+
+impl<'a> RestoreRollbackGuard<'a> {
+    fn new(vfs: &'a Arc<Vfs>, thread: &'a RegisteredThread, snap: &VfsSnapshot) -> Self {
+        Self {
+            vfs,
+            thread,
+            restored_mounts: Vec::with_capacity(snap.mounts.len()),
+            mount_by_path: HashMap::with_capacity(snap.mounts.len()),
+            allocated_buffers: Vec::new(),
+            temp_root_ctx: None,
+            restored_pipe_ids: Vec::with_capacity(snap.pipes.len()),
+            restored_efd_ids: Vec::with_capacity(snap.eventfds.len()),
+            restored_epoll_ids: Vec::with_capacity(snap.epolls.len()),
+            restored_ofds: Vec::with_capacity(snap.open_files.len()),
+            fd_tables: HashMap::with_capacity(snap.fd_tables.len()),
+            fs_contexts: HashMap::with_capacity(snap.fs_contexts.len()),
+            armed: true,
+        }
+    }
+
+    fn finish(mut self) -> RestoredVfsState {
+        if let Some(ctx) = self.temp_root_ctx.take() {
+            self.vfs.unpin_fs_context(self.thread, ctx);
+        }
+        self.armed = false;
+        RestoredVfsState {
+            fs_contexts: core::mem::take(&mut self.fs_contexts),
+            fd_tables: core::mem::take(&mut self.fd_tables),
+            mounts: core::mem::take(&mut self.mount_by_path),
+        }
+    }
+}
+
+impl Drop for RestoreRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for (_, ctx_h) in self.fs_contexts.drain() {
+            self.vfs.unpin_fs_context(self.thread, ctx_h);
+        }
+        for (_, tbl) in self.fd_tables.drain() {
+            self.vfs.close_all_fds(self.thread, &tbl);
+        }
+        for fh in self.restored_ofds.drain(..) {
+            self.vfs.file_table().unpin_and_release(
+                self.thread,
+                self.vfs.mounts(),
+                self.vfs.ops_registry(),
+                fh,
+            );
+        }
+        for ep_id in self.restored_epoll_ids.drain(..) {
+            self.vfs
+                .epoll_registry()
+                .release_instance(ep_id, self.thread);
+        }
+        for efd_id in self.restored_efd_ids.drain(..) {
+            self.vfs.eventfd_store().destroy(efd_id, self.thread);
+        }
+        for pipe_id in self.restored_pipe_ids.drain(..) {
+            self.vfs.pipe_store().destroy_pipe(pipe_id, self.thread);
+        }
+        if let Some(ctx) = self.temp_root_ctx.take() {
+            self.vfs.unpin_fs_context(self.thread, ctx);
+        }
+        for rm in self.restored_mounts.drain(..).rev() {
+            let _ = self.vfs.mounts().umount(self.thread, rm.mount);
+        }
+        for backend_id in self.allocated_buffers.drain(..) {
+            let _ = self.vfs.mem_store().remove_buffer(self.thread, backend_id);
+        }
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "RestoreRollbackGuard drop must leave zero kernel locks held"
+        );
+    }
+}
+
 impl VfsSnapshot {
     /// Restore this snapshot into `vfs`.
     ///
@@ -808,31 +957,27 @@ impl VfsSnapshot {
         );
         self.validate()?;
 
-        // 1. Restore mounts & inode graphs (holding unlinked-but-open temp names until OFDs pin them).
-        let mut restored_mounts: Vec<RestoredMount> = Vec::with_capacity(self.mounts.len());
-        let mut mount_by_path: HashMap<String, Handle<Mount>> =
-            HashMap::with_capacity(self.mounts.len());
-        let mut pending_unlinks: Vec<(Arc<Filesystem>, Vec<u8>)> = Vec::new();
-        let mut temp_root_ctx: Option<Handle<FsContext>> = None;
+        let mut guard = RestoreRollbackGuard::new(vfs, thread, self);
+        let mut pending_unlinks: Vec<PendingUnlink> = Vec::new();
 
+        // 1. Restore mounts & inode graphs (holding unlinked-but-open temp names until OFDs pin them).
         for mount_snap in &self.mounts {
-            let (fs, ino_map, mut unlinks) = restore_mount_fs(vfs, thread, mount_snap)?;
+            let (fs, ino_map, mut unlinks, backend_ids) =
+                restore_mount_fs(vfs, thread, mount_snap)?;
+            guard.allocated_buffers.extend(backend_ids);
             pending_unlinks.append(&mut unlinks);
 
             let mount_h = if mount_snap.mountpoint == "/" {
                 if vfs.mounts().root_mount().is_valid() {
-                    if let Some(ctx) = temp_root_ctx {
-                        vfs.unpin_fs_context(thread, ctx);
-                    }
                     return Err(VfsSnapshotError::Errno(Errno::EBUSY));
                 }
                 vfs.mount_root(thread, Arc::clone(&fs), MountFlags(mount_snap.mount_flags))?
             } else {
-                let root_ctx = match temp_root_ctx {
+                let root_ctx = match guard.temp_root_ctx {
                     Some(c) => c,
                     None => {
                         let c = vfs.create_root_fs_context(thread, 0)?;
-                        temp_root_ctx = Some(c);
+                        guard.temp_root_ctx = Some(c);
                         c
                     }
                 };
@@ -846,8 +991,10 @@ impl VfsSnapshot {
                 )?
             };
 
-            mount_by_path.insert(mount_snap.mountpoint.clone(), mount_h);
-            restored_mounts.push(RestoredMount {
+            guard
+                .mount_by_path
+                .insert(mount_snap.mountpoint.clone(), mount_h);
+            guard.restored_mounts.push(RestoredMount {
                 mount: mount_h,
                 fs,
                 ino_map,
@@ -855,39 +1002,22 @@ impl VfsSnapshot {
         }
 
         // Ensure we have a temporary root FsContext if needed for path lookups.
-        let root_ctx = match temp_root_ctx {
-            Some(c) => Some(c),
-            None if vfs.mounts().root_mount().is_valid() => {
-                Some(vfs.create_root_fs_context(thread, 0)?)
-            }
-            None => None,
-        };
-
-        let result = self.restore_objects(
-            vfs,
-            thread,
-            root_ctx,
-            &restored_mounts,
-            mount_by_path,
-            pending_unlinks,
-        );
-
-        if let Some(ctx) = root_ctx {
-            vfs.unpin_fs_context(thread, ctx);
+        if guard.temp_root_ctx.is_none() && vfs.mounts().root_mount().is_valid() {
+            guard.temp_root_ctx = Some(vfs.create_root_fs_context(thread, 0)?);
         }
 
-        result
+        self.restore_objects(&mut guard, pending_unlinks)?;
+        Ok(guard.finish())
     }
 
     fn restore_objects(
         &self,
-        vfs: &Arc<Vfs>,
-        thread: &RegisteredThread,
-        root_ctx: Option<Handle<FsContext>>,
-        restored_mounts: &[RestoredMount],
-        mount_by_path: HashMap<String, Handle<Mount>>,
-        pending_unlinks: Vec<(Arc<Filesystem>, Vec<u8>)>,
-    ) -> Result<RestoredVfsState, VfsSnapshotError> {
+        guard: &mut RestoreRollbackGuard<'_>,
+        pending_unlinks: Vec<PendingUnlink>,
+    ) -> Result<(), VfsSnapshotError> {
+        let vfs = guard.vfs;
+        let thread = guard.thread;
+
         // 2. Restore Pipes with exact open reader/writer end counts derived from open_files.
         let mut pipe_counts: Vec<(u32, u32)> = vec![(0, 0); self.pipes.len()];
         for ofd in &self.open_files {
@@ -908,7 +1038,6 @@ impl VfsSnapshot {
             }
         }
 
-        let mut restored_pipe_ids: Vec<u64> = Vec::with_capacity(self.pipes.len());
         for (i, psnap) in self.pipes.iter().enumerate() {
             let (readers, writers) = pipe_counts[i];
             if readers == 0 && writers == 0 {
@@ -919,7 +1048,7 @@ impl VfsSnapshot {
             let fifo_key = match psnap.fifo_target {
                 None => None,
                 Some((m_idx, orig_ino)) => {
-                    let rm = &restored_mounts[m_idx as usize];
+                    let rm = &guard.restored_mounts[m_idx as usize];
                     let &(_, inode_h) = rm.ino_map.get(&orig_ino).ok_or_else(|| {
                         VfsSnapshotError::Corrupt(format!(
                             "missing FIFO inode {orig_ino} on mount {m_idx}"
@@ -939,42 +1068,39 @@ impl VfsSnapshot {
                 psnap.r_counter,
                 psnap.w_counter,
             )?;
-            restored_pipe_ids.push(new_id);
+            guard.restored_pipe_ids.push(new_id);
         }
 
         // 3. Restore EventFds.
-        let mut restored_efd_ids: Vec<u64> = Vec::with_capacity(self.eventfds.len());
         for esnap in &self.eventfds {
             let id = vfs
                 .eventfd_store()
                 .restore(thread, esnap.counter, esnap.semaphore)?;
-            restored_efd_ids.push(id);
+            guard.restored_efd_ids.push(id);
         }
 
         // 4. Create empty Epoll instances (interests are wired after OFDs exist).
-        let mut restored_epoll_ids: Vec<u64> = Vec::with_capacity(self.epolls.len());
         for _ in &self.epolls {
             let id = vfs.epoll_registry().create(thread)?;
-            restored_epoll_ids.push(id);
+            guard.restored_epoll_ids.push(id);
         }
 
         // 5. Restore deduplicated OpenFileDescriptions (each starts with external_pins = 1).
-        let mut restored_ofds: Vec<Handle<FileDescription>> =
-            Vec::with_capacity(self.open_files.len());
         for ofd in &self.open_files {
             let flags = OpenFlags::from_bits(ofd.status_flags);
-            let spec = match &ofd.target {
+            let (spec, pinned_path) = match &ofd.target {
                 OpenFileTarget::MountInode {
                     mount_idx,
                     ino,
                     file_kind,
                 } => {
-                    let rm = &restored_mounts[*mount_idx as usize];
+                    let rm = &guard.restored_mounts[*mount_idx as usize];
                     let &(dentry_h, inode_h) = rm.ino_map.get(ino).ok_or_else(|| {
                         VfsSnapshotError::Corrupt(format!(
                             "missing inode {ino} on mount {mount_idx}"
                         ))
                     })?;
+                    let ino_meta = rm.fs.read_inode_meta(inode_h)?;
                     let pinned = vfs
                         .mounts()
                         .pin_path(
@@ -986,8 +1112,7 @@ impl VfsSnapshot {
                             },
                         )
                         .ok_or(VfsSnapshotError::Errno(Errno::ENOENT))?;
-                    let ino_meta = rm.fs.read_inode_meta(inode_h)?;
-                    FileDescSpec {
+                    let spec = FileDescSpec {
                         kind: FileKind::from_raw(*file_kind),
                         flags,
                         mount: pinned.mount,
@@ -995,14 +1120,16 @@ impl VfsSnapshot {
                         inode: pinned.inode,
                         backend_id: ino_meta.backend_id,
                         backend_aux: 0,
-                    }
+                    };
+                    (spec, Some(pinned))
                 }
                 OpenFileTarget::CharDev { path, char_dev_tag } => {
                     let mut mount = Handle::INVALID;
                     let mut dentry = Handle::INVALID;
                     let mut inode = Handle::INVALID;
+                    let mut pinned_opt = None;
                     if !path.is_empty()
-                        && let Some(ctx) = root_ctx
+                        && let Some(ctx) = guard.temp_root_ctx
                         && let Ok(pinned) = vfs.lookup_path(
                             thread,
                             ctx,
@@ -1019,11 +1146,12 @@ impl VfsSnapshot {
                             mount = pinned.mount;
                             dentry = pinned.dentry;
                             inode = pinned.inode;
+                            pinned_opt = Some(pinned);
                         } else {
                             vfs.unpin_path(thread, pinned);
                         }
                     }
-                    FileDescSpec {
+                    let spec = FileDescSpec {
                         kind: FileKind::CHAR_DEV,
                         flags,
                         mount,
@@ -1031,16 +1159,17 @@ impl VfsSnapshot {
                         inode,
                         backend_id: *char_dev_tag,
                         backend_aux: 0,
-                    }
+                    };
+                    (spec, pinned_opt)
                 }
                 OpenFileTarget::Pipe {
                     pipe_idx,
                     backend_aux,
                     fifo_mount_inode,
                 } => {
-                    let (mount, dentry, inode) = match fifo_mount_inode {
+                    let (mount, dentry, inode, pinned_opt) = match fifo_mount_inode {
                         Some((m_idx, ino)) => {
-                            let rm = &restored_mounts[*m_idx as usize];
+                            let rm = &guard.restored_mounts[*m_idx as usize];
                             let &(dentry_h, inode_h) = rm.ino_map.get(ino).ok_or_else(|| {
                                 VfsSnapshotError::Corrupt(format!(
                                     "missing FIFO inode {ino} on mount {m_idx}"
@@ -1057,60 +1186,79 @@ impl VfsSnapshot {
                                     },
                                 )
                                 .ok_or(VfsSnapshotError::Errno(Errno::ENOENT))?;
-                            (pinned.mount, pinned.dentry, pinned.inode)
+                            (pinned.mount, pinned.dentry, pinned.inode, Some(pinned))
                         }
-                        None => (Handle::INVALID, Handle::INVALID, Handle::INVALID),
+                        None => (Handle::INVALID, Handle::INVALID, Handle::INVALID, None),
                     };
-                    FileDescSpec {
+                    let spec = FileDescSpec {
                         kind: FileKind::PIPE,
                         flags,
                         mount,
                         dentry,
                         inode,
-                        backend_id: restored_pipe_ids[*pipe_idx as usize],
+                        backend_id: guard.restored_pipe_ids[*pipe_idx as usize],
                         backend_aux: *backend_aux,
-                    }
+                    };
+                    (spec, pinned_opt)
                 }
-                OpenFileTarget::EventFd { eventfd_idx } => FileDescSpec {
-                    kind: FileKind::EVENTFD,
-                    flags,
-                    mount: Handle::INVALID,
-                    dentry: Handle::INVALID,
-                    inode: Handle::INVALID,
-                    backend_id: restored_efd_ids[*eventfd_idx as usize],
-                    backend_aux: 0,
-                },
-                OpenFileTarget::Epoll { epoll_idx } => FileDescSpec {
-                    kind: FileKind::EPOLL,
-                    flags,
-                    mount: Handle::INVALID,
-                    dentry: Handle::INVALID,
-                    inode: Handle::INVALID,
-                    backend_id: restored_epoll_ids[*epoll_idx as usize],
-                    backend_aux: 0,
-                },
+                OpenFileTarget::EventFd { eventfd_idx } => (
+                    FileDescSpec {
+                        kind: FileKind::EVENTFD,
+                        flags,
+                        mount: Handle::INVALID,
+                        dentry: Handle::INVALID,
+                        inode: Handle::INVALID,
+                        backend_id: guard.restored_efd_ids[*eventfd_idx as usize],
+                        backend_aux: 0,
+                    },
+                    None,
+                ),
+                OpenFileTarget::Epoll { epoll_idx } => (
+                    FileDescSpec {
+                        kind: FileKind::EPOLL,
+                        flags,
+                        mount: Handle::INVALID,
+                        dentry: Handle::INVALID,
+                        inode: Handle::INVALID,
+                        backend_id: guard.restored_epoll_ids[*epoll_idx as usize],
+                        backend_aux: 0,
+                    },
+                    None,
+                ),
             };
 
-            let fh = vfs.file_table().alloc(thread, spec)?;
+            let fh = match vfs.file_table().alloc(thread, spec) {
+                Ok(fh) => fh,
+                Err(e) => {
+                    if let Some(p) = pinned_path {
+                        vfs.unpin_path(thread, p);
+                    }
+                    return Err(e.into());
+                }
+            };
             {
                 let pin = thread.pin();
                 if let Some(off) = vfs.file_table().offset_atomic(&pin, fh) {
                     off.store(ofd.offset, Ordering::Release);
                 }
             }
-            restored_ofds.push(fh);
+            guard.restored_ofds.push(fh);
         }
 
-        // 6. Unlink temporary names for unlinked-but-open inodes (now pinned by their OFDs so nlink == 0).
-        for (fs, temp_name) in pending_unlinks {
-            let _ = fs.unlink(thread, fs.root_dentry(), &temp_name);
+        // 6. Remove temporary names for unlinked-but-open inodes (now pinned by their OFDs so nlink == 0).
+        for u in pending_unlinks {
+            if u.is_dir {
+                u.fs.rmdir(thread, u.fs.root_dentry(), &u.name)?;
+            } else {
+                u.fs.unlink(thread, u.fs.root_dentry(), &u.name)?;
+            }
         }
 
         // 7. Re-register all Epoll interests now that all target OFDs are live.
         for (ep_idx, ep_snap) in self.epolls.iter().enumerate() {
-            let ep_id = restored_epoll_ids[ep_idx];
+            let ep_id = guard.restored_epoll_ids[ep_idx];
             for entry in &ep_snap.interests {
-                let target_fh = restored_ofds[entry.target_ofd_id as usize];
+                let target_fh = guard.restored_ofds[entry.target_ofd_id as usize];
                 vfs.epoll_registry().restore_interest(
                     vfs,
                     thread,
@@ -1127,12 +1275,14 @@ impl VfsSnapshot {
         }
 
         // 8. Rebuild FdTables, taking +1 external pin per installed FD slot.
-        let mut fd_tables: HashMap<u32, Arc<FdTable>> =
-            HashMap::with_capacity(self.fd_tables.len());
         for tbl_snap in &self.fd_tables {
             let fd_table = FdTable::new(tbl_snap.nofile_limit);
+            // Insert before populating so rollback closes any partially-installed FDs on error.
+            guard
+                .fd_tables
+                .insert(tbl_snap.table_id, Arc::clone(&fd_table));
             for entry in &tbl_snap.entries {
-                let fh = restored_ofds[entry.ofd_id as usize];
+                let fh = guard.restored_ofds[entry.ofd_id as usize];
                 {
                     let pin = thread.pin();
                     if !vfs.file_table().try_pin_external(&pin, fh) {
@@ -1150,20 +1300,19 @@ impl VfsSnapshot {
                     return Err(e.into());
                 }
             }
-            fd_tables.insert(tbl_snap.table_id, fd_table);
         }
 
         // 9. Drop the temporary +1 builder pin on every restored OFD so pin counts equal exact FD refs.
-        for fh in restored_ofds {
+        for fh in guard.restored_ofds.drain(..) {
             vfs.file_table()
                 .unpin_and_release(thread, vfs.mounts(), vfs.ops_registry(), fh);
         }
 
         // 10. Restore FsContexts.
-        let mut fs_contexts: HashMap<u32, Handle<FsContext>> =
-            HashMap::with_capacity(self.fs_contexts.len());
         if !self.fs_contexts.is_empty() {
-            let rctx = root_ctx.ok_or(VfsSnapshotError::Errno(Errno::ENOENT))?;
+            let rctx = guard
+                .temp_root_ctx
+                .ok_or(VfsSnapshotError::Errno(Errno::ENOENT))?;
             for ctx_snap in &self.fs_contexts {
                 let root_p = vfs.lookup_path(
                     thread,
@@ -1195,15 +1344,11 @@ impl VfsSnapshot {
                         .fs_contexts()
                         .set_controlling_tty(ctx_h, Some(ctx_snap.ctty_pty_id));
                 }
-                fs_contexts.insert(ctx_snap.context_id, ctx_h);
+                guard.fs_contexts.insert(ctx_snap.context_id, ctx_h);
             }
         }
 
-        Ok(RestoredVfsState {
-            fs_contexts,
-            fd_tables,
-            mounts: mount_by_path,
-        })
+        Ok(())
     }
 }
 
@@ -1243,7 +1388,8 @@ fn restore_mount_fs(
     (
         Arc<Filesystem>,
         HashMap<u64, (Handle<Dentry>, Handle<Inode>)>,
-        Vec<(Arc<Filesystem>, Vec<u8>)>,
+        Vec<PendingUnlink>,
+        Vec<u64>,
     ),
     VfsSnapshotError,
 > {
@@ -1252,6 +1398,8 @@ fn restore_mount_fs(
     let root_snap = by_ino.get(&mount_snap.root_ino).ok_or_else(|| {
         VfsSnapshotError::Corrupt(format!("missing root inode {}", mount_snap.root_ino))
     })?;
+
+    let mut buf_guard = BufferRollbackGuard::new(vfs, thread);
 
     let fs = match mount_snap.fs_kind {
         MountFsKind::TmpFs => {
@@ -1305,8 +1453,15 @@ fn restore_mount_fs(
                 continue;
             }
             let child_snap = by_ino[&child.ino];
-            let (child_d, child_i) =
-                create_restored_inode(vfs, thread, &fs, parent_dentry, &child.name, child_snap)?;
+            let (child_d, child_i) = create_restored_inode(
+                vfs,
+                thread,
+                &fs,
+                parent_dentry,
+                &child.name,
+                child_snap,
+                &mut buf_guard.backend_ids,
+            )?;
             ino_map.insert(child.ino, (child_d, child_i));
             if matches!(child_snap.payload, InodePayload::Directory { .. }) {
                 queue.push_back(child.ino);
@@ -1314,8 +1469,8 @@ fn restore_mount_fs(
         }
     }
 
-    // Restore unlinked-but-open inodes at unique temporary root entries; unlinked after OFDs pin them.
-    let mut pending_unlinks: Vec<(Arc<Filesystem>, Vec<u8>)> = Vec::new();
+    // Restore unlinked-but-open inodes at unique temporary root entries; removed after OFDs pin them.
+    let mut pending_unlinks: Vec<PendingUnlink> = Vec::new();
     let mut orphan_seq: u64 = 0;
     for inode_snap in &mount_snap.inodes {
         if ino_map.contains_key(&inode_snap.ino) {
@@ -1328,10 +1483,21 @@ fn restore_mount_fs(
                 break cand;
             }
         };
-        let (d, i) =
-            create_restored_inode(vfs, thread, &fs, fs.root_dentry(), &temp_name, inode_snap)?;
+        let (d, i) = create_restored_inode(
+            vfs,
+            thread,
+            &fs,
+            fs.root_dentry(),
+            &temp_name,
+            inode_snap,
+            &mut buf_guard.backend_ids,
+        )?;
         ino_map.insert(inode_snap.ino, (d, i));
-        pending_unlinks.push((Arc::clone(&fs), temp_name));
+        pending_unlinks.push(PendingUnlink {
+            fs: Arc::clone(&fs),
+            name: temp_name,
+            is_dir: matches!(inode_snap.payload, InodePayload::Directory { .. }),
+        });
     }
 
     // Restore exact mode/uid/gid/timestamps on every inode AFTER all child mutations.
@@ -1348,7 +1514,8 @@ fn restore_mount_fs(
         }
     }
 
-    Ok((fs, ino_map, pending_unlinks))
+    let backend_ids = buf_guard.disarm_into_ids();
+    Ok((fs, ino_map, pending_unlinks, backend_ids))
 }
 
 fn create_restored_inode(
@@ -1358,6 +1525,7 @@ fn create_restored_inode(
     parent: Handle<Dentry>,
     name: &[u8],
     snap: &InodeSnapshot,
+    allocated_buffers: &mut Vec<u64>,
 ) -> Result<(Handle<Dentry>, Handle<Inode>), VfsSnapshotError> {
     let perms = snap.mode & S_ALLPERMS;
     match &snap.payload {
@@ -1378,11 +1546,12 @@ fn create_restored_inode(
             let (d, i) = match res {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let removed = vfs.mem_store().remove_buffer(thread, backend_id);
-                    let _ = fs.adjust_bytes(-(removed as i64));
+                    let _ = vfs.mem_store().remove_buffer(thread, backend_id);
+                    let _ = fs.adjust_bytes(-len_i64);
                     return Err(e.into());
                 }
             };
+            allocated_buffers.push(backend_id);
             if *paged && vfs.mem_store().has_content_host() {
                 let _ = vfs.mem_store().file_content(thread, backend_id, fs, i)?;
             }
@@ -1409,12 +1578,14 @@ impl VfsSnapshot {
             return Err(VfsSnapshotError::Corrupt("too many mounts".to_owned()));
         }
         let mut seen_mountpoints = HashSet::new();
-        let mut mount_ino_sets: Vec<HashSet<u64>> = Vec::with_capacity(self.mounts.len());
+        let mut mount_ino_maps: Vec<HashMap<u64, &InodeSnapshot>> =
+            Vec::with_capacity(self.mounts.len());
 
         for (m_idx, m) in self.mounts.iter().enumerate() {
             if m.mountpoint.is_empty()
                 || !m.mountpoint.starts_with('/')
                 || m.mountpoint.len() > MAX_PATH_LEN
+                || m.mountpoint.as_bytes().contains(&0)
             {
                 return Err(VfsSnapshotError::Corrupt(format!(
                     "invalid mountpoint {:?}",
@@ -1432,12 +1603,27 @@ impl VfsSnapshot {
                     "mount {m_idx} exceeds inode limit"
                 )));
             }
-            let mut ino_set = HashSet::with_capacity(m.inodes.len().min(1024));
+            let mut ino_map: HashMap<u64, &InodeSnapshot> =
+                HashMap::with_capacity(m.inodes.len().min(1024));
             let mut root_is_dir = false;
             for inode in &m.inodes {
-                if !ino_set.insert(inode.ino) {
+                if ino_map.insert(inode.ino, inode).is_some() {
                     return Err(VfsSnapshotError::Corrupt(format!(
                         "duplicate inode {} in mount {m_idx}",
+                        inode.ino
+                    )));
+                }
+                let ftype = file_type(inode.mode);
+                let mode_matches = match &inode.payload {
+                    InodePayload::Directory { .. } => ftype == S_IFDIR,
+                    InodePayload::Regular { .. } => ftype == S_IFREG,
+                    InodePayload::Symlink { .. } => ftype == S_IFLNK,
+                    InodePayload::Fifo => ftype == S_IFIFO,
+                    InodePayload::Special => matches!(ftype, S_IFCHR | S_IFBLK | S_IFSOCK),
+                };
+                if !mode_matches {
+                    return Err(VfsSnapshotError::Corrupt(format!(
+                        "inode {} in mount {m_idx} has mode type {ftype:#o} mismatched with payload",
                         inode.ino
                     )));
                 }
@@ -1454,10 +1640,10 @@ impl VfsSnapshot {
                     ));
                 }
                 if let InodePayload::Symlink { target } = &inode.payload
-                    && (target.is_empty() || target.len() > MAX_PATH_LEN)
+                    && (target.is_empty() || target.len() > MAX_PATH_LEN || target.contains(&0))
                 {
                     return Err(VfsSnapshotError::Corrupt(
-                        "invalid symlink target length".to_owned(),
+                        "invalid symlink target".to_owned(),
                     ));
                 }
             }
@@ -1467,6 +1653,9 @@ impl VfsSnapshot {
                     m.root_ino
                 )));
             }
+
+            // Validate directory entries, reject root-as-child and hard-linked directories.
+            let mut dir_parents: HashMap<u64, u64> = HashMap::new();
             for inode in &m.inodes {
                 if let InodePayload::Directory { children } = &inode.payload {
                     if children.len() > MAX_DIRENTS_PER_DIR {
@@ -1479,6 +1668,7 @@ impl VfsSnapshot {
                         if c.name.is_empty()
                             || c.name.len() > MAX_NAME_LEN
                             || c.name.contains(&b'/')
+                            || c.name.contains(&0)
                             || c.name == b"."
                             || c.name == b".."
                         {
@@ -1491,16 +1681,114 @@ impl VfsSnapshot {
                                 "duplicate directory entry name".to_owned(),
                             ));
                         }
-                        if !ino_set.contains(&c.ino) {
+                        let Some(target) = ino_map.get(&c.ino) else {
                             return Err(VfsSnapshotError::Corrupt(format!(
                                 "dangling dirent target inode {} in mount {m_idx}",
                                 c.ino
                             )));
+                        };
+                        if matches!(target.payload, InodePayload::Directory { .. }) {
+                            if c.ino == m.root_ino {
+                                return Err(VfsSnapshotError::Corrupt(format!(
+                                    "directory entry targets root_ino {} in mount {m_idx}",
+                                    m.root_ino
+                                )));
+                            }
+                            if dir_parents.insert(c.ino, inode.ino).is_some() {
+                                return Err(VfsSnapshotError::Corrupt(format!(
+                                    "hard-linked directory inode {} in mount {m_idx}",
+                                    c.ino
+                                )));
+                            }
                         }
                     }
                 }
             }
-            mount_ino_sets.push(ino_set);
+
+            // Iterative 3-color DFS over all directory inodes to reject any directory cycle
+            // (including self-loops and disconnected cycles unreachable from root_ino).
+            let mut color: HashMap<u64, u8> = HashMap::new();
+            let mut dfs_stack: Vec<(u64, usize)> = Vec::new();
+            for inode in &m.inodes {
+                if !matches!(inode.payload, InodePayload::Directory { .. })
+                    || color.contains_key(&inode.ino)
+                {
+                    continue;
+                }
+                color.insert(inode.ino, 1);
+                dfs_stack.push((inode.ino, 0));
+                while let Some(&(cur_ino, _)) = dfs_stack.last() {
+                    let InodePayload::Directory { children } = &ino_map[&cur_ino].payload else {
+                        unreachable!();
+                    };
+                    let mut next_push: Option<u64> = None;
+                    let idx_ref = &mut dfs_stack.last_mut().unwrap().1;
+                    while *idx_ref < children.len() {
+                        let child_ino = children[*idx_ref].ino;
+                        *idx_ref += 1;
+                        if !matches!(ino_map[&child_ino].payload, InodePayload::Directory { .. }) {
+                            continue;
+                        }
+                        match color.get(&child_ino).copied() {
+                            Some(1) => {
+                                return Err(VfsSnapshotError::Corrupt(format!(
+                                    "directory cycle involving inode {child_ino} in mount {m_idx}"
+                                )));
+                            }
+                            Some(2) => {}
+                            _ => {
+                                next_push = Some(child_ino);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(child_ino) = next_push {
+                        color.insert(child_ino, 1);
+                        dfs_stack.push((child_ino, 0));
+                    } else {
+                        color.insert(cur_ino, 2);
+                        dfs_stack.pop();
+                    }
+                }
+            }
+
+            // Verify every directory unreachable from root_ino (an unlinked-but-open directory)
+            // has no children and no parent directory entry.
+            let mut reachable_dirs: HashSet<u64> = HashSet::new();
+            let mut bfs: VecDeque<u64> = VecDeque::new();
+            reachable_dirs.insert(m.root_ino);
+            bfs.push_back(m.root_ino);
+            while let Some(dir_ino) = bfs.pop_front() {
+                if let InodePayload::Directory { children } = &ino_map[&dir_ino].payload {
+                    for c in children {
+                        if matches!(ino_map[&c.ino].payload, InodePayload::Directory { .. })
+                            && reachable_dirs.insert(c.ino)
+                        {
+                            bfs.push_back(c.ino);
+                        }
+                    }
+                }
+            }
+            for inode in &m.inodes {
+                if let InodePayload::Directory { children } = &inode.payload
+                    && !reachable_dirs.contains(&inode.ino)
+                {
+                    if !children.is_empty() {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "unlinked directory inode {} in mount {m_idx} is not empty",
+                            inode.ino
+                        )));
+                    }
+                    if dir_parents.contains_key(&inode.ino) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "unreachable directory inode {} in mount {m_idx} has a parent entry",
+                            inode.ino
+                        )));
+                    }
+                }
+            }
+
+            mount_ino_maps.push(ino_map);
         }
 
         if self.fs_contexts.len() > MAX_FS_CONTEXTS {
@@ -1528,6 +1816,7 @@ impl VfsSnapshot {
         if self.pipes.len() > MAX_PIPES {
             return Err(VfsSnapshotError::Corrupt("too many pipes".to_owned()));
         }
+        let mut seen_fifo_targets: HashSet<(u32, u64)> = HashSet::new();
         for (i, p) in self.pipes.iter().enumerate() {
             let cap = p.capacity as usize;
             if !(MIN_PIPE_CAPACITY..=MAX_PIPE_CAPACITY).contains(&cap) {
@@ -1542,12 +1831,20 @@ impl VfsSnapshot {
                 )));
             }
             if let Some((m_idx, ino)) = p.fifo_target {
-                let set = mount_ino_sets.get(m_idx as usize).ok_or_else(|| {
+                let map = mount_ino_maps.get(m_idx as usize).ok_or_else(|| {
                     VfsSnapshotError::Corrupt(format!("pipe {i} invalid fifo mount_idx {m_idx}"))
                 })?;
-                if !set.contains(&ino) {
+                let target_inode = map.get(&ino).ok_or_else(|| {
+                    VfsSnapshotError::Corrupt(format!("pipe {i} invalid fifo ino {ino}"))
+                })?;
+                if !matches!(target_inode.payload, InodePayload::Fifo) {
                     return Err(VfsSnapshotError::Corrupt(format!(
-                        "pipe {i} invalid fifo ino {ino}"
+                        "pipe {i} fifo_target ({m_idx}, {ino}) is not a FIFO inode"
+                    )));
+                }
+                if !seen_fifo_targets.insert((m_idx, ino)) {
+                    return Err(VfsSnapshotError::Corrupt(format!(
+                        "duplicate pipe fifo_target ({m_idx}, {ino})"
                     )));
                 }
             }
@@ -1569,18 +1866,37 @@ impl VfsSnapshot {
         }
         for (i, ofd) in self.open_files.iter().enumerate() {
             match &ofd.target {
-                OpenFileTarget::MountInode { mount_idx, ino, .. } => {
-                    let set = mount_ino_sets.get(*mount_idx as usize).ok_or_else(|| {
+                OpenFileTarget::MountInode {
+                    mount_idx,
+                    ino,
+                    file_kind,
+                } => {
+                    let map = mount_ino_maps.get(*mount_idx as usize).ok_or_else(|| {
                         VfsSnapshotError::Corrupt(format!("ofd {i} invalid mount_idx {mount_idx}"))
                     })?;
-                    if !set.contains(ino) {
+                    let target_inode = map.get(ino).ok_or_else(|| {
+                        VfsSnapshotError::Corrupt(format!("ofd {i} invalid inode {ino}"))
+                    })?;
+                    let kind = FileKind::from_raw(*file_kind);
+                    let kind_matches = matches!(
+                        (&target_inode.payload, kind),
+                        (InodePayload::Regular { .. }, FileKind::REGULAR)
+                            | (InodePayload::Directory { .. }, FileKind::DIRECTORY)
+                            | (InodePayload::Symlink { .. }, FileKind::SYMLINK)
+                    );
+                    if !kind_matches {
                         return Err(VfsSnapshotError::Corrupt(format!(
-                            "ofd {i} invalid inode {ino}"
+                            "ofd {i} file_kind {} does not match target inode {ino} payload",
+                            kind.raw()
                         )));
                     }
                 }
                 OpenFileTarget::CharDev { path, char_dev_tag } => {
-                    if path.len() > MAX_PATH_LEN || !is_supported_char_dev(*char_dev_tag) {
+                    if path.len() > MAX_PATH_LEN
+                        || path.as_bytes().contains(&0)
+                        || (!path.is_empty() && !path.starts_with('/'))
+                        || !is_supported_char_dev(*char_dev_tag)
+                    {
                         return Err(VfsSnapshotError::Corrupt(format!(
                             "ofd {i} invalid char dev"
                         )));
@@ -1588,23 +1904,32 @@ impl VfsSnapshot {
                 }
                 OpenFileTarget::Pipe {
                     pipe_idx,
+                    backend_aux,
                     fifo_mount_inode,
-                    ..
                 } => {
                     if (*pipe_idx as usize) >= self.pipes.len() {
                         return Err(VfsSnapshotError::Corrupt(format!(
                             "ofd {i} invalid pipe_idx {pipe_idx}"
                         )));
                     }
+                    if (*backend_aux & 3) > PIPE_END_BOTH {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid pipe end tag {}",
+                            *backend_aux & 3
+                        )));
+                    }
                     if let Some((m_idx, ino)) = fifo_mount_inode {
-                        let set = mount_ino_sets.get(*m_idx as usize).ok_or_else(|| {
+                        let map = mount_ino_maps.get(*m_idx as usize).ok_or_else(|| {
                             VfsSnapshotError::Corrupt(format!(
                                 "ofd {i} invalid fifo mount_idx {m_idx}"
                             ))
                         })?;
-                        if !set.contains(ino) {
+                        let target_inode = map.get(ino).ok_or_else(|| {
+                            VfsSnapshotError::Corrupt(format!("ofd {i} invalid fifo inode {ino}"))
+                        })?;
+                        if !matches!(target_inode.payload, InodePayload::Fifo) {
                             return Err(VfsSnapshotError::Corrupt(format!(
-                                "ofd {i} invalid fifo inode {ino}"
+                                "ofd {i} fifo_mount_inode ({m_idx}, {ino}) is not a FIFO inode"
                             )));
                         }
                     }

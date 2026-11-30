@@ -997,6 +997,12 @@ impl PipeStore {
         let Some(pipe) = self.pipes.write().unwrap().remove(&pipe_id) else {
             return;
         };
+        if let Some(key) = pipe.fifo {
+            let mut fifos = self.fifos.lock().unwrap();
+            if fifos.get(&key).copied() == Some(pipe_id) {
+                fifos.remove(&key);
+            }
+        }
         self.tasks.wait_table().destroy_queue(pipe.read_wq, thread);
         self.tasks.wait_table().destroy_queue(pipe.write_wq, thread);
     }
