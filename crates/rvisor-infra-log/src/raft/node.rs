@@ -206,6 +206,11 @@ enum NodeCmd<S: StateMachine> {
     GetMembership {
         reply: mpsc::SyncSender<ClusterConfig>,
     },
+    TransferLeadership {
+        target: Option<NodeId>,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Result<NodeId, RaftError>>,
+    },
     Shutdown,
     Kill,
 }
@@ -369,6 +374,7 @@ impl<S: StateMachine> RaftNode<S> {
             read_waiters: HashMap::new(),
             compact_waiters: Vec::new(),
             deferred_compacts: Vec::new(),
+            pending_transfer: None,
             fatal_error: None,
             role_bits: Arc::clone(&role_bits),
             leader_id: Arc::clone(&leader_id),
@@ -619,6 +625,42 @@ impl<S: StateMachine> RaftNode<S> {
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::NodeStopped),
         }
     }
+
+    /// Perform a Raft §3.10 planned leadership transfer (issue #426).
+    ///
+    /// Stops accepting new client proposals on this leader, revokes any active local leader lease
+    /// before sending `TimeoutNow`, catches `target` (or the most caught-up voter when `None`) up
+    /// to `last_log_index`, and sends `TimeoutNow` so the target campaigns immediately without
+    /// waiting for an election timeout (skipping PreVote and voters' leader-lease check).
+    ///
+    /// Returns `Ok(new_leader_id)` once this node observes another leader, or `Err(RaftError::Timeout)`
+    /// if `timeout` elapses first (aborting the transfer and resuming proposals if still leader).
+    pub fn transfer_leadership(
+        &self,
+        target: Option<NodeId>,
+        timeout: Duration,
+    ) -> Result<NodeId, RaftError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(RaftError::NodeStopped);
+        }
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.event_tx
+            .send(ActorEvent::Cmd(NodeCmd::TransferLeadership {
+                target,
+                deadline,
+                reply: reply_tx,
+            }))
+            .map_err(|_| RaftError::NodeStopped)?;
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_add(Duration::from_millis(50));
+        match reply_rx.recv_timeout(wait) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::NodeStopped),
+        }
+    }
 }
 
 impl<S: StateMachine> ReplicatedLog for RaftNode<S> {
@@ -788,6 +830,11 @@ struct QueuedPropose {
     reply: mpsc::SyncSender<Result<Vec<CommitReceipt>, RaftError>>,
 }
 
+struct PendingTransfer {
+    deadline: Instant,
+    reply: mpsc::SyncSender<Result<NodeId, RaftError>>,
+}
+
 struct RaftActor<S: StateMachine> {
     core: RaftCore,
     sm: S,
@@ -802,6 +849,7 @@ struct RaftActor<S: StateMachine> {
     read_waiters: HashMap<u64, mpsc::SyncSender<Result<u64, RaftError>>>,
     compact_waiters: Vec<CompactWaiter>,
     deferred_compacts: Vec<DeferredCompact>,
+    pending_transfer: Option<PendingTransfer>,
     fatal_error: Option<RaftError>,
 
     role_bits: Arc<AtomicU64>,
@@ -862,7 +910,10 @@ impl<S: StateMachine> RaftActor<S> {
         while !shutdown && !hard_kill && self.fatal_error.is_none() {
             let now = self.now_ms();
             let deadline = self.core.next_deadline_ms();
-            let wait = Duration::from_millis(deadline.saturating_sub(now));
+            let mut wait = Duration::from_millis(deadline.saturating_sub(now));
+            if let Some(ref transfer) = self.pending_transfer {
+                wait = wait.min(transfer.deadline.saturating_duration_since(Instant::now()));
+            }
 
             let first = match self.event_rx.recv_timeout(wait) {
                 Ok(ev) => Some(ev),
@@ -966,6 +1017,7 @@ impl<S: StateMachine> RaftActor<S> {
             let now_tick = self.now_ms();
             self.core.tick(now_tick, &mut effects);
             self.drain_effects(now_tick, &mut effects);
+            self.check_pending_transfer();
             self.publish_status();
         }
 
@@ -1003,9 +1055,12 @@ impl<S: StateMachine> RaftActor<S> {
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
     ) {
-        if !self.core.is_leader() {
+        if !self.core.is_leader() || self.core.is_transferring_leadership() {
             let err = RaftError::NotLeader {
-                leader_hint: self.core.leader_id(),
+                leader_hint: self
+                    .core
+                    .lead_transferee()
+                    .or_else(|| self.core.leader_id()),
                 current_term: self.core.current_term(),
             };
             for p in proposals {
@@ -1150,6 +1205,28 @@ impl<S: StateMachine> RaftActor<S> {
             }
             NodeCmd::GetMembership { reply } => {
                 let _ = reply.send(self.core.config().clone());
+            }
+            NodeCmd::TransferLeadership {
+                target,
+                deadline,
+                reply,
+            } => {
+                if self.pending_transfer.is_some() {
+                    let _ = reply.send(Err(RaftError::InvalidConfig(
+                        "leadership transfer already in progress".to_owned(),
+                    )));
+                    return;
+                }
+                match self.core.start_transfer_leadership(target, now_ms, effects) {
+                    Ok(_) => {
+                        // Revoke local leader lease BEFORE `drain_effects` transmits `TimeoutNow`.
+                        self.lease_until_ms.store(0, Ordering::Release);
+                        self.pending_transfer = Some(PendingTransfer { deadline, reply });
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
             }
             NodeCmd::ProposeBatch { .. } | NodeCmd::Shutdown | NodeCmd::Kill => {}
         }
@@ -1546,10 +1623,36 @@ impl<S: StateMachine> RaftActor<S> {
         }
     }
 
+    fn check_pending_transfer(&mut self) {
+        let Some(ref pending) = self.pending_transfer else {
+            return;
+        };
+        if self.core.role() != Role::Leader
+            && let Some(new_leader) = self.core.leader_id()
+            && new_leader != self.core.id()
+        {
+            self.publish_status();
+            if let Some(p) = self.pending_transfer.take() {
+                let _ = p.reply.send(Ok(new_leader));
+            }
+            return;
+        }
+        if Instant::now() >= pending.deadline {
+            self.core.abort_transfer_leadership();
+            self.publish_status();
+            if let Some(p) = self.pending_transfer.take() {
+                let _ = p.reply.send(Err(RaftError::Timeout));
+            }
+        }
+    }
+
     fn fail_all_waiters(&mut self, err: RaftError) {
         self.fail_proposal_waiters(err.clone());
         for (_, tx) in self.read_waiters.drain() {
             let _ = tx.send(Err(err.clone()));
+        }
+        if let Some(p) = self.pending_transfer.take() {
+            let _ = p.reply.send(Err(err.clone()));
         }
         self.fail_all_compact_waiters(err);
     }
@@ -1574,6 +1677,9 @@ fn fail_unprocessed_cmd<S: StateMachine>(cmd: NodeCmd<S>, err: RaftError) {
         }
         NodeCmd::CheckLearnerCaughtUp { reply, .. } => {
             let _ = reply.send(false);
+        }
+        NodeCmd::TransferLeadership { reply, .. } => {
+            let _ = reply.send(Err(err));
         }
         NodeCmd::QueryState { .. }
         | NodeCmd::GetMembership { .. }
