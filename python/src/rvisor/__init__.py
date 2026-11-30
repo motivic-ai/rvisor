@@ -94,9 +94,12 @@ from .errors import (
 )
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -127,6 +130,7 @@ from .types import (
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -214,6 +218,10 @@ __all__ = [
     "IssuedServiceToken",
     "ServiceTokenList",
     "RevokedServiceToken",
+    "AcmeChallenge",
+    "StoreCertificateRequest",
+    "CertificateMetadata",
+    "CertificateList",
     # Data primitives & client
     "Ring",
     "Queue",
