@@ -33,10 +33,10 @@ All three implement `rvisor_kernel_core::Platform` and enforce the same `X86_64_
 
 ## Known limits
 
-- `KvmPlatform` guests have no AVX (an x86-64-v3 binary gets `SIGILL`), and every KVM number we have is from nested virtualisation.
+- `KvmPlatform` guests have no AVX on `main` yet (an x86-64-v3 binary gets `SIGILL`; pass-through implemented on `platform-x86-kvm-avx` awaiting PR #466), and every KVM number we have is from nested virtualisation.
 - Guest `CPUID` cannot be masked on systrap and ptrace on this host (`ARCH_SET_CPUID` is unavailable), so a snapshot taken on one CPU model is only safe to restore on a host with at least the same features. The CPU-feature baseline for moves between hosts is future work (roadmap).
-- A guest `fork` is slow on systrap (about 10 ms against about 0.3 ms under `runsc`, one informal run); being measured and cut.
-- Device mappings (`MapSource::Device`) are ptrace-only until [issue 365](https://github.com/motivic-ai/rvisor/issues/365) lands on systrap.
+- On `main` before PR #576 lands, a guest `fork` is slow on systrap; PR #576 cuts it to `1.81–1.93×` of `runsc` at 0 dirty pages and `1.51–1.58×` faster than `runsc` at 1024 dirty pages (`fork_cost`).
+- Device mappings (`MapSource::Device`) are ptrace-only on `main` until PR #503 (enqueued in merge queue, issue 365) lands on systrap.
 
 ## Numbers
 
