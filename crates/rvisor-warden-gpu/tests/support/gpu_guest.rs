@@ -1,6 +1,6 @@
 // Static musl x86-64 guest for `gpu_chardev` and `bench_gpu_chardev`, built on demand
-// with `rustc`. `argv[1]` is `nvidia`, `dxg`, `bench`, `pollwait`, `brokerdeath`, or
-// `pollbench`; nonzero exit codes pinpoint the failing step.
+// with `rustc`. `argv[1]` is `nvidia`, `fds`, `mmap`, `dxg`, `bench`, `pollwait`,
+// `brokerdeath`, or `pollbench`; nonzero exit codes pinpoint the failing step.
 #![no_main]
 
 use std::ffi::{c_int, c_void};
@@ -611,6 +611,206 @@ fn bench_steps(iters: usize, rounds: usize) -> Result<(), c_int> {
     Ok(())
 }
 
+// `mmap` mode: device mappings of NVIDIA files. Must match `gpu_mmap_and_pin.rs`.
+#[allow(dead_code)]
+#[repr(C)]
+struct Nvos02 {
+    h_root: u32,
+    h_object_parent: u32,
+    h_object_new: u32,
+    h_class: u32,
+    flags: u32,
+    p_memory: u64,
+    limit: u64,
+    status: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct Nvos02WithFd {
+    params: Nvos02,
+    fd: i32,
+}
+
+unsafe extern "C" {
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    fn dup(fd: c_int) -> c_int;
+}
+
+const NV_ESC_RM_ALLOC_MEMORY: u32 = iowr(NV_MAGIC, 0x27, size_of::<Nvos02WithFd>() as u32);
+const NV01_MEMORY_SYSTEM: u32 = 0x3E;
+const EACCES: c_int = 13;
+const PROT_READ: c_int = 1;
+const PROT_EXEC: c_int = 4;
+const MAP_SHARED: c_int = 0x01;
+const PAGE: usize = 4096;
+pub const MMAP_CLIENT: u32 = 0xC1D0_0001;
+pub const MMAP_DEVICE: u32 = 0xC1D0_0002;
+pub const SYS_VA: usize = 0x3000_0000;
+pub const VID_VA: usize = 0x3100_0000;
+pub const UVM_VA: usize = 0x3200_0000;
+pub const DUP_VA: usize = 0x3300_0000;
+pub const SYS_PAGES: usize = 2;
+pub const VID_PAGES: usize = 3;
+pub const UVM_PAGES: usize = 2;
+/// Word the guest writes at the start of page `page` of the mapping at `va`.
+pub const fn mmap_word(va: usize, page: usize) -> u64 {
+    0x5EED_0000_0000_0000 | (va as u64) | page as u64
+}
+
+fn map_dev(addr: usize, len: usize, prot: c_int, flags: c_int, fd: c_int, off: usize) -> isize {
+    unsafe { mmap(addr as *mut c_void, len, prot, flags, fd, off as i64) as isize }
+}
+
+/// `Ok` when an `mmap` of `fd` failed with `want`.
+fn map_refused(len: usize, prot: c_int, flags: c_int, fd: c_int, off: usize, want: c_int) -> Result<(), ()> {
+    let ret = map_dev(0, len, prot, flags, fd, off);
+    if ret == -1 && errno() == want { Ok(()) } else { Err(()) }
+}
+
+fn write_words(va: usize, pages: usize) {
+    for page in 0..pages {
+        let p = (va + page * PAGE) as *mut u64;
+        unsafe { p.write_volatile(mmap_word(va, page)) };
+    }
+}
+
+fn words_match(va: usize, pages: impl IntoIterator<Item = usize>) -> bool {
+    pages.into_iter().all(|page| {
+        let p = (va + page * PAGE) as *const u64;
+        (unsafe { p.read_volatile() }) == mmap_word(va, page)
+    })
+}
+
+fn mmap_steps() -> Result<(), c_int> {
+    let ctl = open_dev(b"/dev/nvidiactl\0");
+    let sys = open_dev(b"/dev/nvidia0\0");
+    let vid = open_dev(b"/dev/nvidia0\0");
+    let other = open_dev(b"/dev/nvidia0\0");
+    let uvm = open_dev(b"/dev/nvidia-uvm\0");
+    if [ctl, sys, vid, other, uvm].iter().any(|&fd| fd < 0) {
+        return Err(200);
+    }
+    let fixed = MAP_SHARED | MAP_FIXED;
+    // No file may be mapped before an RM call gave it an mmap context.
+    map_refused(PAGE, PROT_RW, MAP_SHARED, sys, 0, EINVAL).map_err(|()| 201)?;
+
+    // System memory: NV_ESC_RM_ALLOC_MEMORY names `sys` as the mapping file.
+    let mut alloc = [0u8; size_of::<Nvos02WithFd>()];
+    put_u32(&mut alloc, offset_of!(Nvos02, h_root), MMAP_CLIENT);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_object_parent), MMAP_DEVICE);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_object_new), 0x51);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_class), NV01_MEMORY_SYSTEM);
+    let limit = offset_of!(Nvos02, limit);
+    alloc[limit..limit + 8].copy_from_slice(&((SYS_PAGES * PAGE - 1) as u64).to_le_bytes());
+    put_u32(&mut alloc, offset_of!(Nvos02WithFd, fd), sys as u32);
+    if ioctl_ptr(ctl, NV_ESC_RM_ALLOC_MEMORY, alloc.as_mut_ptr()) != 0
+        || u32_at(&alloc, offset_of!(Nvos02, status)) != 0
+    {
+        return Err(202);
+    }
+    if map_dev(SYS_VA, SYS_PAGES * PAGE, PROT_RW, fixed, sys, 0) != SYS_VA as isize {
+        return Err(203);
+    }
+    write_words(SYS_VA, SYS_PAGES);
+    if !words_match(SYS_VA, 0..SYS_PAGES) {
+        return Err(204);
+    }
+    // A duplicated descriptor is the same open file: same mmap context, same memory.
+    let sys_dup = unsafe { dup(sys) };
+    if map_dev(DUP_VA, SYS_PAGES * PAGE, PROT_RW, fixed, sys_dup, 0) != DUP_VA as isize {
+        return Err(230);
+    }
+    let first = unsafe { (DUP_VA as *const u64).read_volatile() };
+    if first != mmap_word(SYS_VA, 0) {
+        return Err(231);
+    }
+    if unsafe { munmap(DUP_VA as *mut c_void, SYS_PAGES * PAGE) } != 0 || unsafe { close(sys_dup) } != 0 {
+        return Err(232);
+    }
+
+    // Video memory: NV_ESC_RM_MAP_MEMORY on the control file names `vid`.
+    let mut map = [0u8; size_of::<Nvos33WithFd>()];
+    put_u32(&mut map, offset_of!(Nvos33WithFd, h_client), MMAP_CLIENT);
+    put_u32(&mut map, offset_of!(Nvos33WithFd, h_device), MMAP_DEVICE);
+    put_u32(&mut map, offset_of!(Nvos33WithFd, h_memory), 0x52);
+    let length = offset_of!(Nvos33WithFd, length);
+    map[length..length + 8].copy_from_slice(&((VID_PAGES * PAGE) as u64).to_le_bytes());
+    put_u32(&mut map, offset_of!(Nvos33WithFd, fd), vid as u32);
+    let sent = map;
+    if ioctl_ptr(ctl, NV_ESC_RM_MAP_MEMORY, map.as_mut_ptr()) != 0
+        || u32_at(&map, offset_of!(Nvos33WithFd, status)) != 0
+    {
+        return Err(205);
+    }
+    // A file holds one mmap context (gVisor `rmMapMemory`).
+    refused(ctl, NV_ESC_RM_MAP_MEMORY, &sent, offset_of!(Nvos33WithFd, fd), vid)
+        .map_err(|()| 206)?;
+
+    // Only the length and offset that call set up, on that file, shared, never executable.
+    let len = VID_PAGES * PAGE;
+    map_refused(len - PAGE, PROT_RW, MAP_SHARED, vid, 0, EINVAL).map_err(|()| 207)?;
+    map_refused(len, PROT_RW, MAP_SHARED, vid, PAGE, EINVAL).map_err(|()| 208)?;
+    map_refused(len, PROT_RW, MAP_SHARED, other, 0, EINVAL).map_err(|()| 209)?;
+    map_refused(len, PROT_RW, MAP_SHARED, ctl, 0, EINVAL).map_err(|()| 210)?;
+    map_refused(len, PROT_RW, MAP_PRIVATE, vid, 0, EINVAL).map_err(|()| 211)?;
+    map_refused(len, PROT_READ | PROT_EXEC, MAP_SHARED, vid, 0, EACCES).map_err(|()| 212)?;
+    if map_dev(VID_VA, len, PROT_RW, fixed, vid, 0) != VID_VA as isize {
+        return Err(213);
+    }
+    write_words(VID_VA, VID_PAGES);
+    let exec = unsafe { mprotect(VID_VA as *mut c_void, PAGE, PROT_READ | PROT_EXEC) };
+    expect_errno(exec, EACCES).map_err(|()| 214)?;
+    // The mapping outlives its descriptor, as on Linux.
+    if unsafe { close(vid) } != 0 {
+        return Err(215);
+    }
+    if !words_match(VID_VA, 0..VID_PAGES) {
+        return Err(216);
+    }
+    if unsafe { munmap((VID_VA + PAGE) as *mut c_void, PAGE) } != 0 {
+        return Err(217);
+    }
+    if !words_match(VID_VA, [0, 2]) {
+        return Err(218);
+    }
+    if unsafe { munmap(VID_VA as *mut c_void, len) } != 0 {
+        return Err(219);
+    }
+
+    // UVM: mapped only at address == offset (`uvm_mmap`).
+    let len = UVM_PAGES * PAGE;
+    if map_dev(UVM_VA, len, PROT_RW, fixed, uvm, UVM_VA) != UVM_VA as isize {
+        return Err(220);
+    }
+    write_words(UVM_VA, UVM_PAGES);
+    if !words_match(UVM_VA, 0..UVM_PAGES) {
+        return Err(221);
+    }
+    let elsewhere = map_dev(UVM_VA + 0x10_0000, len, PROT_RW, fixed, uvm, UVM_VA);
+    expect_errno(elsewhere as c_int, EINVAL).map_err(|()| 222)?;
+    map_refused(len, PROT_RW, MAP_SHARED, uvm, UVM_VA, EINVAL).map_err(|()| 223)?;
+
+    // Anonymous memory MAP_FIXED over a live device page replaces only that page.
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    if map_dev(SYS_VA, PAGE, PROT_RW, anon, -1, 0) != SYS_VA as isize {
+        return Err(225);
+    }
+    if unsafe { (SYS_VA as *const u64).read_volatile() } != 0 || !words_match(SYS_VA, [1]) {
+        return Err(226);
+    }
+
+    // `sys` stays mapped and open, UVM mapped and closed: the sandbox's teardown releases both.
+    for fd in [uvm, other, ctl] {
+        if unsafe { close(fd) } != 0 {
+            return Err(224);
+        }
+    }
+    say("MMAP DONE\n");
+    Ok(())
+}
+
 /// A blocking wait must have slept at least this long (the host raises after 200 ms).
 const MIN_BLOCK_NS: u64 = 50_000_000;
 const EARLY_SLEEP_MS: c_int = 300;
@@ -784,6 +984,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
     };
     let result = match arg(1) {
         b"fds" => fd_steps(),
+        b"mmap" => mmap_steps(),
         b"nvidia" => nvidia_steps(),
         b"dxg" => dxg_steps(),
         b"bench" => bench_steps(parse(2, 2000), parse(3, 3)),

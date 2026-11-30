@@ -39,6 +39,26 @@ pub struct LocalRingInfo {
     pub capacity: u32,
 }
 
+/// Captured per-reader cursor for [`LocalRingSnapshot`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LocalRingCursorSnapshot {
+    pub scope_id: u64,
+    pub reader_id: u64,
+    pub next_seq: u64,
+}
+
+/// Complete portable snapshot of a [`LocalRing`] (metadata, retained entries, and reader cursors)
+/// for side-by-side worker daemon state handover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalRingSnapshot {
+    pub capacity: u32,
+    pub max_readers: usize,
+    pub earliest_seq: u64,
+    pub tail_seq: u64,
+    pub entries: Vec<RingEntry>,
+    pub cursors: Vec<LocalRingCursorSnapshot>,
+}
+
 struct RingState {
     capacity: usize,
     max_readers: usize,
@@ -497,5 +517,113 @@ impl LocalRing {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .capacity
+    }
+
+    /// Capture a deterministic snapshot of this ring's metadata, retained entries, and reader
+    /// cursors for side-by-side daemon upgrade handover.
+    pub fn export_snapshot(&self) -> LocalRingSnapshot {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cap_u64 = guard.capacity as u64;
+        let len = (guard.tail_seq - guard.earliest_seq) as usize;
+        let mut entries = Vec::with_capacity(len);
+        for seq in guard.earliest_seq..guard.tail_seq {
+            let payload = guard.slots[(seq % cap_u64) as usize].clone();
+            entries.push(RingEntry { seq, payload });
+        }
+        let mut cursors: Vec<LocalRingCursorSnapshot> = guard
+            .readers
+            .iter()
+            .map(
+                |(&(scope_id, reader_id), &next_seq)| LocalRingCursorSnapshot {
+                    scope_id,
+                    reader_id,
+                    next_seq,
+                },
+            )
+            .collect();
+        cursors.sort_by_key(|c| (c.scope_id, c.reader_id));
+        LocalRingSnapshot {
+            capacity: guard.capacity as u32,
+            max_readers: guard.max_readers,
+            earliest_seq: guard.earliest_seq,
+            tail_seq: guard.tail_seq,
+            entries,
+            cursors,
+        }
+    }
+
+    /// Reconstruct a [`LocalRing`] from a previously exported [`LocalRingSnapshot`], preserving
+    /// sequence numbers, retained entries, and per-reader cursors verbatim.
+    pub fn from_snapshot(snap: LocalRingSnapshot) -> Result<Self, WorkerDataError> {
+        if snap.capacity == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "ring snapshot capacity must be >= 1".into(),
+            ));
+        }
+        if snap.max_readers == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "ring snapshot max_readers must be >= 1".into(),
+            ));
+        }
+        if snap.earliest_seq > snap.tail_seq {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "ring snapshot earliest_seq {} > tail_seq {}",
+                snap.earliest_seq, snap.tail_seq
+            )));
+        }
+        let cap_usize = snap.capacity as usize;
+        let cap_u64 = u64::from(snap.capacity);
+        let retained = snap.tail_seq - snap.earliest_seq;
+        if retained > cap_u64 {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "ring snapshot retained count {retained} exceeds capacity {}",
+                snap.capacity
+            )));
+        }
+        if snap.entries.len() as u64 != retained {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "ring snapshot entries len {} does not match tail_seq - earliest_seq ({retained})",
+                snap.entries.len()
+            )));
+        }
+        if snap.cursors.len() > snap.max_readers {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "ring snapshot cursor count {} exceeds max_readers {}",
+                snap.cursors.len(),
+                snap.max_readers
+            )));
+        }
+
+        // Materialize circular slots up to `min(tail_seq, capacity)` so `push_one`'s lazy-growth
+        // invariant (`idx == slots.len()` when not yet wrapped) holds identically.
+        let slot_count = snap.tail_seq.min(cap_u64) as usize;
+        let mut slots = vec![Vec::new(); slot_count];
+        for (idx, entry) in snap.entries.into_iter().enumerate() {
+            let expected_seq = snap.earliest_seq + idx as u64;
+            if entry.seq != expected_seq {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "ring snapshot entry {idx} has seq {}, expected {expected_seq}",
+                    entry.seq
+                )));
+            }
+            let slot_idx = (entry.seq % cap_u64) as usize;
+            slots[slot_idx] = entry.payload;
+        }
+
+        let mut readers = HashMap::with_capacity(snap.cursors.len());
+        for c in snap.cursors {
+            readers.insert((c.scope_id, c.reader_id), c.next_seq);
+        }
+
+        Ok(Self {
+            state: Mutex::new(RingState {
+                capacity: cap_usize,
+                max_readers: snap.max_readers,
+                slots,
+                earliest_seq: snap.earliest_seq,
+                tail_seq: snap.tail_seq,
+                readers,
+            }),
+        })
     }
 }

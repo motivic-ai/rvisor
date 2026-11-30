@@ -2,7 +2,9 @@
 //!
 //! File mappings are true `MAP_PRIVATE` / `MAP_SHARED` mappings of the file's F3
 //! `FileContent` (ExtentFs, and TmpFs / MemFs when the VFS's content host is the
-//! sandbox `MmManager`); a regular file without one is `ENODEV`.
+//! sandbox `MmManager`); a regular file without one is `ENODEV`. Custom file kinds
+//! (devices) answer through `FileOps::mmap` with a host descriptor the platform maps
+//! `MAP_SHARED` at the guest address.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
@@ -10,7 +12,7 @@ use rvisor_kernel_abi::mm::{
 };
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_arch::arm64::syscall::SYS_MMAP;
-use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind};
+use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind, MmapRequest};
 
 use crate::sys::_fs::{file_info, tri};
 use crate::sys::_sock::require_vfs;
@@ -165,6 +167,31 @@ fn mmap_fd(
                     len,
                     prot,
                     flags | MAP_ANONYMOUS,
+                )
+                .map_err(|e| e.to_errno())
+                .into();
+        }
+        kind if kind.raw() >= FileKind::CUSTOM_BASE => {
+            let req = MmapRequest {
+                addr,
+                len,
+                prot,
+                flags,
+                offset,
+                page_size: ctx.mm.layout().page_size,
+            };
+            let map = tri!(vfs.mmap_device(ctx.thread, fd_table, fd, &req));
+            return ctx
+                .mm
+                .mmap_device_abi(
+                    ctx.thread,
+                    ctx.address_space,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    info.flags.is_writable(),
+                    map,
                 )
                 .map_err(|e| e.to_errno())
                 .into();
