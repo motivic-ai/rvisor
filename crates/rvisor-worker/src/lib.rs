@@ -30,6 +30,7 @@ pub mod journal;
 pub mod live_upgrade;
 pub mod mtls;
 pub mod net;
+pub mod pager_hook;
 pub mod peer_auth;
 pub mod pool;
 pub mod probe;
@@ -74,15 +75,21 @@ pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
 };
+#[cfg(unix)]
+pub use live_upgrade::{
+    CommittedWorkerHandover, ReceivedWorkerHandover, StandbyHandoverSession, recv_handover,
+    recv_handover_ack, recv_worker_handover, send_handover, send_handover_ack,
+    send_handover_request,
+};
 pub use live_upgrade::{
     HANDOVER_ACK_MAGIC, HANDOVER_ENVELOPE_MAGIC, HANDOVER_FORMAT_VERSION, HandoverAck,
     HandoverEnvelope, HandoverJobRecord, JobRunLayout, MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS,
-    MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver, WorkerUpgradeCoordinator,
-    WorkerUpgradeState, format_job_dir_name, parse_job_dir_name, scan_job_run_dirs,
+    MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver, WorkerNetHandoverOutcome,
+    WorkerUpgradeCoordinator, WorkerUpgradeState, format_job_dir_name, parse_job_dir_name,
+    scan_job_run_dirs,
 };
-#[cfg(unix)]
-pub use live_upgrade::{recv_handover, send_handover, send_handover_ack};
-pub use net::{EgressUplinkMode, NetConfig};
+pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
+pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{

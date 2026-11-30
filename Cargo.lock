@@ -1060,6 +1060,7 @@ name = "rvisor-infra-ami"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rvisor-protocol",
  "sha2 0.11.2",
 ]
 
@@ -1524,6 +1525,7 @@ dependencies = [
  "rvisor-infra-registry",
  "rvisor-infra-svid",
  "rvisor-kernel-arch",
+ "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-ring",

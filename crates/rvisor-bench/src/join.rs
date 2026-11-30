@@ -95,6 +95,7 @@ pub struct JoinPhase {
 /// Complete join scoreboard report.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinReport {
+    pub binary_version: String,
     pub target: JoinTarget,
     pub host_os: &'static str,
     pub host_arch: &'static str,
@@ -120,6 +121,7 @@ impl JoinReport {
             .unwrap_or(1);
 
         Self {
+            binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
             target,
             host_os: std::env::consts::OS,
             host_arch: std::env::consts::ARCH,
@@ -182,11 +184,12 @@ impl JoinReport {
         let mut out = String::new();
         out.push_str("=== rvisor join scoreboard ===\n");
         out.push_str(&format!(
-            "target: {} | host: {}/{} ({} CPUs)\n",
+            "target: {} | host: {}/{} ({} CPUs) | binary_version: {}\n",
             self.target.label(),
             self.host_os,
             self.host_arch,
-            self.host_cpus
+            self.host_cpus,
+            self.binary_version
         ));
         out.push_str("\nHeadline metrics:\n");
         out.push_str(&format!(
@@ -230,7 +233,8 @@ impl JoinReport {
             })
             .collect();
         format!(
-            "{{\"scoreboard\":\"join\",\"target\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"target_shell_to_first_accept_ms\":{},\"metrics\":{{\"download\":{},\"shell_to_first_accept\":{},\"shell_to_first_interactive\":{}}},\"phases\":[{}]}}",
+            "{{\"scoreboard\":\"join\",\"binary_version\":\"{}\",\"target\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"target_shell_to_first_accept_ms\":{},\"metrics\":{{\"download\":{},\"shell_to_first_accept\":{},\"shell_to_first_interactive\":{}}},\"phases\":[{}]}}",
+            escape_json(&self.binary_version),
             escape_json(&self.target.label()),
             self.host_os,
             self.host_arch,
@@ -389,6 +393,7 @@ impl JoinReport {
             .unwrap_or(1);
 
         Ok(Self {
+            binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
             target: JoinTarget::Local,
             host_os: std::env::consts::OS,
             host_arch: std::env::consts::ARCH,

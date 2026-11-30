@@ -1142,17 +1142,6 @@ impl GuestVfsEnv {
         }
     }
 
-    /// Simulate guest `fsync(2)` on an open file descriptor via `VolumeFs::sync_file`
-    /// (pending `FileOps::fsync` in `rvisor-kernel-sys`, tracked in #884).
-    fn sync_vfs_ino(&self, vfs_ino: u64) {
-        if let Some(MountedTarget::Volume { handle, .. }) = self.target.as_ref() {
-            let vol_ino = handle
-                .resolve_vol_ino(vfs_ino)
-                .expect("resolve volume inode for fsync");
-            handle.sync_file(vol_ino).expect("VolumeFs::sync_file");
-        }
-    }
-
     fn assert_no_volume_errors(&self) {
         if let Some(MountedTarget::Volume { handle, .. }) = self.target.as_ref() {
             let err = handle.take_last_error();
@@ -1323,11 +1312,9 @@ fn run_sqlite_rollback_journal(env: &GuestVfsEnv, tx_count: usize) -> SqliteTria
         journal_buf[16..24].copy_from_slice(&(page_idx as u64).to_le_bytes());
         journal_buf[JOURNAL_HDR_LEN..].copy_from_slice(&orig_page);
         env.write_all(j_fd, &journal_buf);
-        let j_st = env
-            .vfs
-            .fstat(&env.thread, &env.fds, j_fd)
-            .expect("fstat app.db-journal");
-        env.sync_vfs_ino(j_st.ino);
+        env.vfs
+            .fsync(&env.thread, &env.fds, j_fd as i32, false)
+            .expect("fsync app.db-journal");
         env.vfs
             .close(&env.thread, &env.fds, j_fd)
             .expect("close app.db-journal");
@@ -1342,7 +1329,9 @@ fn run_sqlite_rollback_journal(env: &GuestVfsEnv, tx_count: usize) -> SqliteTria
             .fstat(&env.thread, &env.fds, db_fd)
             .expect("fstat app.db");
         assert_eq!(st.size, DB_SIZE);
-        env.sync_vfs_ino(st.ino);
+        env.vfs
+            .fsync(&env.thread, &env.fds, db_fd as i32, false)
+            .expect("fsync app.db");
         env.vfs
             .close(&env.thread, &env.fds, db_fd)
             .expect("close app.db");

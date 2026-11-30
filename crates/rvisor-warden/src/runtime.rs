@@ -40,6 +40,7 @@ use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost};
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
+    format_blob_id_hex,
 };
 use crate::image::ResolvedColdBoot;
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
@@ -241,8 +242,15 @@ impl LiveSnapshotter {
 }
 
 enum RestoreGuestfsEvent {
-    Resume,
-    Clone { job_id: JobId, epoch: u64 },
+    Resume {
+        job_id: JobId,
+        manifest_hex: String,
+    },
+    Clone {
+        job_id: JobId,
+        epoch: u64,
+        manifest_hex: String,
+    },
 }
 
 /// Default idle wakeup cap for [`LeaseGuardian::spawn_watchdog`] (the watchdog sleeps on a
@@ -938,13 +946,18 @@ impl RunningSandbox {
                 return Err(err);
             }
         };
+        let manifest_hex = format_blob_id_hex(&restored.manifest_id);
         let restore_event = if is_clone {
             RestoreGuestfsEvent::Clone {
                 job_id: restored.effective_job_id,
                 epoch: restored.sandbox_epoch,
+                manifest_hex,
             }
         } else {
-            RestoreGuestfsEvent::Resume
+            RestoreGuestfsEvent::Resume {
+                job_id: restored.effective_job_id,
+                manifest_hex,
+            }
         };
 
         let task_state = match restored.manifest.live_tasks.as_slice() {
@@ -1040,6 +1053,33 @@ impl RunningSandbox {
         let nofile = nofile
             .cur
             .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+
+        // Restore `/run/rvisor/*` open FDs, signal registrations, active holds, and
+        // pending transaction state BEFORE applying a potentially lowered `RLIMIT_NOFILE`
+        // and BEFORE `spawn_runner` fires `record_resume` / `on_clone_restore` (Issue #659).
+        if let Some(guestfs_bytes) = restored.manifest.guestfs_state.as_deref() {
+            let _ = fs
+                .fd_table()
+                .set_nofile_limit(rvisor_kernel_fs::MAX_FD_LIMIT);
+            if let Err(err) =
+                fs.restore_guestfs_state(&setup_thread, thread_group, tgid, guestfs_bytes)
+            {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &restored.lazy_backing_files,
+                    &restored.restored_files,
+                    &setup_thread,
+                );
+                fs.teardown(&setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(err));
+            }
+        }
         let _ = fs.fd_table().set_nofile_limit(nofile);
 
         let info = LiveRestoreInfo {
@@ -1177,15 +1217,35 @@ impl RunningSandbox {
             Arc::clone(&vcpus),
         )));
         // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
-        // (and before spawning the vCPU runner thread). Note: persisting `/run/rvisor/signal`
-        // registrations across snapshot/restore is tracked in #659.
+        // and restoring `GuestFsSnapshotState` (and before spawning the vCPU runner
+        // thread), so restored pending transactions resolve with `resumed`/`cloned`
+        // and guest-registered `/run/rvisor/signal` signals are queued automatically.
         if let Some(ev) = restore_event {
             match ev {
-                RestoreGuestfsEvent::Resume => {
+                RestoreGuestfsEvent::Resume {
+                    job_id,
+                    manifest_hex,
+                } => {
+                    let _ = guestfs.resolve_pending_for_resume(
+                        job_id,
+                        Some(manifest_hex.clone()),
+                        Some(manifest_hex),
+                    );
                     let _ = guestfs.record_resume();
                 }
-                RestoreGuestfsEvent::Clone { job_id, epoch } => {
-                    let _ = guestfs.on_clone_restore(job_id, epoch, None, None);
+                RestoreGuestfsEvent::Clone {
+                    job_id,
+                    epoch,
+                    manifest_hex,
+                } => {
+                    guestfs.apply_clone_identity(job_id, None, None);
+                    let _ = guestfs.resolve_pending_transactions_for_clone(
+                        job_id,
+                        epoch,
+                        Some(manifest_hex.clone()),
+                        Some(manifest_hex),
+                    );
+                    let _ = guestfs.record_clone();
                 }
             }
         }
@@ -1655,6 +1715,7 @@ impl RunningSandbox {
             fork_handler,
         )?;
         self.guestfs.set_tx_backend(Arc::clone(&backend) as _);
+        backend.dispatch_pending(&self.guestfs);
         self.guest_tx = Some(handle);
         Ok(backend)
     }
