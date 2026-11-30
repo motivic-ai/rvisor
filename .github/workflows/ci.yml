@@ -26,8 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Stays on GitHub-hosted: the Blacksmith x86_64 VM kernel predates
+          # Linux 6.7, so it has no PAGEMAP_SCAN ioctl, which rvisor-kernel-table's persistence_s2 asserts.
           - arch: x86_64
-            runner: blacksmith-4vcpu-ubuntu-2404
+            runner: ubuntu-24.04
           - arch: arm64
             runner: blacksmith-4vcpu-ubuntu-2404-arm
 
