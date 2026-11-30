@@ -779,6 +779,7 @@ pub enum VolumeResponse {
     AllGcRoots {
         roots: Vec<BlobId>,
         has_more: bool,
+        root_set_epoch: u64,
     },
     Recalls {
         notices: Vec<RecallNotice>,
@@ -2487,13 +2488,18 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             w.put_bool(*allowed);
             w.put_opt_u64(*holder_epoch);
         }
-        VolumeResponse::AllGcRoots { roots, has_more } => {
+        VolumeResponse::AllGcRoots {
+            roots,
+            has_more,
+            root_set_epoch,
+        } => {
             w.put_u16(22);
             w.put_len(roots.len())?;
             for id in roots {
                 w.put_blob_id(id);
             }
             w.put_bool(*has_more);
+            w.put_u64(*root_set_epoch);
         }
     }
     Ok(())
@@ -2660,7 +2666,12 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
                 roots.push(r.get_blob_id()?);
             }
             let has_more = r.get_bool()?;
-            Ok(VolumeResponse::AllGcRoots { roots, has_more })
+            let root_set_epoch = r.get_u64()?;
+            Ok(VolumeResponse::AllGcRoots {
+                roots,
+                has_more,
+                root_set_epoch,
+            })
         }
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",
@@ -2750,6 +2761,7 @@ mod tests {
             VolumeMessage::Response(Ok(VolumeResponse::AllGcRoots {
                 roots: vec![blob_id],
                 has_more: true,
+                root_set_epoch: 7,
             })),
             VolumeMessage::Response(Err(WireVolumeError {
                 code: 11,

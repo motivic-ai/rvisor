@@ -23,6 +23,7 @@ pub mod error;
 mod http;
 pub mod ingress_certs;
 pub mod json;
+pub mod registry;
 mod rpc;
 pub mod types;
 
@@ -38,17 +39,18 @@ pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
 };
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
+pub use registry::RegistryClient;
 pub use rpc::is_rpc_url;
 pub use rvisor_protocol::{
-    Attempt, CreateMode, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome,
-    RequestId, ShapeClassId, WorkerId,
+    Attempt, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome, RequestId,
+    ShapeClassId, WorkerId,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{
-    AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
-    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY,
-    ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT,
-    ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
+    AliasBinding, AliasListResponse, ApiKeyMetadata, CreateMode, CreateSandboxRequest,
+    CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse,
+    ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL,
+    ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
     FrontendQuotasResponse, FrontendSandboxItem, FrontendSandboxResponse,
     FrontendSandboxesResponse, FrontendSandboxesSummary, FrontendWorkersResponse,
     FrontendWorkersSummary, HealthResponse, IngressLookupResponse, IngressRouteRecord,

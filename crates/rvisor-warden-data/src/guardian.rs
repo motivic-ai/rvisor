@@ -34,6 +34,10 @@ use rvisor_lease::FencingToken;
 
 use super::error::WardenDataError;
 
+/// Default safety lead time before a lease's monotonic server-expiry deadline at which
+/// [`LeaseGuardian`] triggers the guest freeze/stop (`now + safety_margin >= monotonic_deadline`).
+pub const DEFAULT_SAFETY_MARGIN: Duration = Duration::from_secs(1);
+
 /// Distributed lock/lease primitive kind tracked by [`LeaseGuardian`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -562,6 +566,159 @@ impl LeaseGuardian {
         Ok(())
     }
 
+    /// Update an existing held lease's deadline from an authoritative server `LockRenew` reply,
+    /// permitting a shorter renewed TTL so local expiry enforcement remains strictly conservative.
+    pub(crate) fn apply_server_renew(
+        &self,
+        object_id: u64,
+        resource: &str,
+        fencing_token: FencingToken,
+        new_monotonic_deadline: Instant,
+        new_wall_deadline_ms: u64,
+    ) -> Result<(), WardenDataError> {
+        {
+            let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
+            let Some(bucket) = table.by_object.get_mut(&object_id) else {
+                return Err(WardenDataError::LeaseNotFound {
+                    object_id,
+                    resource: resource.to_owned(),
+                });
+            };
+            let Some(rec) = bucket.get_mut(resource) else {
+                return Err(WardenDataError::LeaseNotFound {
+                    object_id,
+                    resource: resource.to_owned(),
+                });
+            };
+            if fencing_token != rec.fencing_token {
+                return Err(WardenDataError::StaleFencingToken {
+                    object_id,
+                    resource: resource.to_owned(),
+                    expected: rec.fencing_token,
+                    got: fencing_token,
+                });
+            }
+            rec.monotonic_deadline = new_monotonic_deadline;
+            rec.wall_deadline_ms = new_wall_deadline_ms;
+            rec.needs_verification = false;
+            rec.breach_fired = false;
+            table.recompute_earliest();
+        }
+        self.inner.notify_watchdog();
+        Ok(())
+    }
+
+    /// Authoritatively apply a server-confirmed `LockAcquire` reply.
+    ///
+    /// Unlike [`Self::register_lease`], this accepts same-holder equal-token re-entry for any
+    /// server-reentrant lock mode (including `RWLock` `Shared` re-entry and pre-authorized
+    /// `RLock` objects acquired with `LockMode::Exclusive`, which the server coerces to
+    /// `Reentrant`), updating `reentrant_depth` and the conservative send-anchored deadline from
+    /// the server reply.
+    pub(crate) fn apply_server_acquire(
+        &self,
+        record: HeldLeaseRecord,
+    ) -> Result<(), WardenDataError> {
+        if record.safety_margin.is_zero() {
+            return Err(WardenDataError::InvalidRequest(
+                "safety_margin must be non-zero".into(),
+            ));
+        }
+        let frozen = self.is_frozen();
+        {
+            let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(bucket) = table.by_object.get_mut(&record.object_id) {
+                if let Some(existing) = bucket.get_mut(&record.resource) {
+                    if record.fencing_token < existing.fencing_token {
+                        return Err(WardenDataError::StaleFencingToken {
+                            object_id: record.object_id,
+                            resource: record.resource,
+                            expected: existing.fencing_token,
+                            got: record.fencing_token,
+                        });
+                    }
+                    if record.fencing_token == existing.fencing_token {
+                        if record.kind == LeaseKind::RLock {
+                            existing.kind = LeaseKind::RLock;
+                        }
+                        existing.reentrant_depth = record.reentrant_depth.max(1);
+                        existing.monotonic_deadline = record.monotonic_deadline;
+                        existing.wall_deadline_ms = record.wall_deadline_ms;
+                        existing.safety_margin = existing.safety_margin.max(record.safety_margin);
+                        existing.needs_verification |= record.needs_verification;
+                        if !frozen {
+                            existing.breach_fired = false;
+                        }
+                    } else {
+                        bucket.insert(record);
+                    }
+                } else {
+                    bucket.insert(record);
+                }
+            } else {
+                table
+                    .by_object
+                    .insert(record.object_id, ObjectLeases::Single(record));
+            }
+            table.recompute_earliest();
+        }
+        self.inner.notify_watchdog();
+        Ok(())
+    }
+
+    /// Authoritatively apply a server-confirmed `LockRelease` reply using the server's reported
+    /// `remaining_depth`.
+    ///
+    /// Keeps the lease tracked whenever `remaining_depth > 0` (regardless of `LeaseKind`, covering
+    /// `RLock`, pre-authorized `RLock`, and reentrant `RWLock` `Shared` holds) and removes it only
+    /// once `remaining_depth == 0`.
+    pub(crate) fn apply_server_release(
+        &self,
+        object_id: u64,
+        resource: &str,
+        fencing_token: FencingToken,
+        remaining_depth: u32,
+    ) -> Result<bool, WardenDataError> {
+        let removed_completely = {
+            let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
+            let Some(bucket) = table.by_object.get_mut(&object_id) else {
+                return Err(WardenDataError::LeaseNotFound {
+                    object_id,
+                    resource: resource.to_owned(),
+                });
+            };
+            let Some(rec) = bucket.get_mut(resource) else {
+                return Err(WardenDataError::LeaseNotFound {
+                    object_id,
+                    resource: resource.to_owned(),
+                });
+            };
+            if fencing_token != rec.fencing_token {
+                return Err(WardenDataError::StaleFencingToken {
+                    object_id,
+                    resource: resource.to_owned(),
+                    expected: rec.fencing_token,
+                    got: fencing_token,
+                });
+            }
+            if remaining_depth > 0 {
+                rec.reentrant_depth = remaining_depth;
+                false
+            } else {
+                let (_, empty) = bucket.remove(resource);
+                if empty {
+                    table.by_object.remove(&object_id);
+                }
+                table.recompute_earliest();
+                true
+            }
+        };
+        if removed_completely {
+            self.inner.notify_watchdog();
+        }
+        Ok(removed_completely)
+    }
+
     /// Mark a resume-restored lease as verified by the server with a fresh monotonic deadline.
     pub fn mark_verified(
         &self,
@@ -579,6 +736,53 @@ impl LeaseGuardian {
             fresh_wall_deadline_ms,
             None,
         )
+    }
+
+    /// Reject a resumed/handed-over lease that failed server-side verification (e.g., expired or
+    /// taken by another holder during handover).
+    ///
+    /// Atomically drops the lease so it can never be resurrected, latches [`Self::is_frozen`] to
+    /// `true`, and invokes the registered breach callback outside all internal locks.
+    pub fn reject_unverified_lease(
+        &self,
+        object_id: u64,
+        resource: &str,
+        now: Instant,
+    ) -> Option<DeadlineBreachEvent> {
+        let rec = self.drop_lease(object_id, resource)?;
+        let ev = DeadlineBreachEvent {
+            object_id: rec.object_id,
+            resource: rec.resource,
+            kind: rec.kind,
+            fencing_token: rec.fencing_token,
+            monotonic_deadline: rec.monotonic_deadline,
+            wall_deadline_ms: rec.wall_deadline_ms,
+            safety_margin: rec.safety_margin,
+            detected_at: now,
+        };
+        self.record_handover_expiry(std::slice::from_ref(&ev));
+        Some(ev)
+    }
+
+    /// Latch [`Self::is_frozen`] and deliver breach events for leases that expired during a
+    /// warden handover window (invoked outside all table locks).
+    pub(crate) fn record_handover_expiry(&self, events: &[DeadlineBreachEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        self.inner.frozen.store(true, Ordering::Release);
+        let cb = self
+            .inner
+            .on_breach
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = cb {
+            for ev in events {
+                callback(ev);
+            }
+        }
+        self.inner.notify_watchdog();
     }
 
     /// Release one acquisition of `(object_id, resource)`.

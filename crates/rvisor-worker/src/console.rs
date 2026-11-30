@@ -97,6 +97,11 @@ impl Console {
         self.lock().ring.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_for_test(&self, bytes: &[u8]) {
+        self.push(bytes);
+    }
+
     /// Last valid non-zero window size a client sent.
     pub fn winsize(&self) -> Option<(u16, u16)> {
         self.lock().winsize

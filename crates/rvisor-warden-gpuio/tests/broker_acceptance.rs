@@ -786,7 +786,7 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
     drain_eventfd(&efd);
     assert_eq!(warden_a.take_poll_latch(bfd).unwrap().events, 0);
 
-    // An `N - 1` peer falls back to no notifications.
+    // An `N - 1` peer (protocol 4) also receives poll notifications.
     let old_standby = BrokerClient::connect_with_versions(
         broker.socket_path(),
         AttachRole::Standby,
@@ -794,8 +794,17 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
         MIN_SUPPORTED_PROTOCOL_VERSION,
     )
     .unwrap();
-    assert!(matches!(old_standby.poll_notifier(), Ok(None)));
+    let old_pipe = old_standby
+        .poll_notifier()
+        .unwrap()
+        .expect("N - 1 (v4) peer gets a poll notifier pipe");
+    assert_eq!(notified_within(&old_pipe, 50), None);
     old_standby.detach().unwrap();
+    assert_eq!(
+        notified_within(&old_pipe, 2000),
+        Some(0),
+        "EOF after detach"
+    );
 
     // A standby is not woken; the active warden still is.
     let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
@@ -845,15 +854,19 @@ fn raw_call(
 }
 
 #[test]
-fn poll_notifier_refused_on_n_minus_1_connection_and_when_taken_twice() {
-    use rvisor_warden_gpuio::{BrokerErrorCode, Request, Response};
+fn poll_notifier_refused_when_taken_twice_and_scatter_refused_on_n_minus_1() {
+    use rvisor_warden_gpuio::{
+        BrokerErrorCode, BrokerFd, MAP_TRANSIENT_SCATTER_MIN_VERSION, Request, Response,
+        TransientScatterRun,
+    };
 
-    let dir = TempDir::new("poll-notifier-refused");
+    let dir = TempDir::new("poll-notifier-scatter-n1");
     let arena_base = next_test_arena_base();
     let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
 
-    // A hand-rolled `N - 1` warden asking anyway gets a protocol error and no fd.
+    // A hand-rolled `N - 1` (v4) warden asking for v5 `MapTransientScatter` gets a protocol error.
     let n1 = MIN_SUPPORTED_PROTOCOL_VERSION;
+    assert!(n1 < MAP_TRANSIENT_SCATTER_MIN_VERSION);
     let raw = std::os::unix::net::UnixStream::connect(broker.socket_path()).unwrap();
     let attach = Request::Attach {
         role: AttachRole::Active,
@@ -862,7 +875,32 @@ fn poll_notifier_refused_on_n_minus_1_connection_and_when_taken_twice() {
     };
     let (resp, _fds) = raw_call(&raw, &attach, n1, 1);
     assert!(matches!(resp, Response::Attach(a) if a.negotiated_version == n1));
-    let (resp, fds) = raw_call(&raw, &Request::PollNotifier, n1, 2);
+
+    // Attach standby BEFORE sending the protocol-violating frame so the broker stays up
+    // even if it closes the offending `raw` connection.
+    let standby = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+
+    // Construct a raw v4 frame with msg_type = MAP_TRANSIENT_SCATTER (16).
+    let scatter_req = Request::MapTransientScatter {
+        prot: libc::PROT_READ as u32,
+        runs: vec![TransientScatterRun {
+            fd: BrokerFd(1),
+            offset: 0,
+            len: 4096,
+        }],
+    };
+    let (mut hdr, payload) = scatter_req.encode(PROTOCOL_VERSION, 2).unwrap();
+    hdr.version = n1;
+    write_all_fd(raw.as_raw_fd(), &hdr.encode());
+    write_all_fd(raw.as_raw_fd(), &payload);
+    let (buf, fds) = raw_recv_frame_with_fds(raw.as_raw_fd());
+    let rhdr = rvisor_warden_gpuio::FrameHeader::decode(
+        &buf[..rvisor_warden_gpuio::FrameHeader::WIRE_LEN]
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
+    let resp = Response::decode(&rhdr, &buf[rvisor_warden_gpuio::FrameHeader::WIRE_LEN..]).unwrap();
     assert!(
         matches!(
             resp,
@@ -876,7 +914,6 @@ fn poll_notifier_refused_on_n_minus_1_connection_and_when_taken_twice() {
     assert!(fds.is_empty());
 
     // An `N` connection gets one pipe; a second request is refused, the first stays live.
-    let standby = BrokerClient::attach_standby(broker.socket_path()).unwrap();
     let pipe = standby
         .poll_notifier()
         .unwrap()
@@ -2110,4 +2147,195 @@ fn pre_patches_client_is_refused_at_attach() {
     let client = BrokerClient::connect(broker.socket_path()).unwrap();
     client.detach().unwrap();
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
+    use rvisor_warden_gpuio::{
+        BrokerConfig, BrokerFd, BrokerServer, IoctlExecutor, TransientScatterRun,
+    };
+
+    const REQ_VERIFY_SCATTER: u64 = 0x9901;
+
+    struct ScatterVerifier;
+    impl IoctlExecutor for ScatterVerifier {
+        unsafe fn execute(
+            &self,
+            _raw_fd: RawFd,
+            request: u64,
+            arg: *mut libc::c_void,
+            _arena_len: u32,
+        ) -> rvisor_warden_gpuio::Result<i32> {
+            if request != REQ_VERIFY_SCATTER {
+                return Err(BrokerError::Os {
+                    detail: "scatter_verify: invalid request".into(),
+                    errno: libc::EINVAL,
+                });
+            }
+            let p = arg.cast::<u8>();
+            // Arena block layout: [va: u64, page_size: u64]
+            // SAFETY: caller stages a 64-byte arena lease holding `(va, page)` where `va`
+            // is a 4-page contiguous `MapTransientScatter` mapping owned by the broker.
+            let (va, page) = unsafe {
+                let va = p.cast::<u64>().read_unaligned();
+                let page = p.add(8).cast::<u64>().read_unaligned() as usize;
+                (va as *mut u8, page)
+            };
+            // Verify contiguous read across 3 runs: [page of fd1@page, 2*page of fd2@0, page of fd1@0].
+            // SAFETY: `[va, va + 4*page)` was mapped RW by `MapTransientScatter`.
+            let slice = unsafe { std::slice::from_raw_parts_mut(va, page * 4) };
+            if slice[0] != 0xA1
+                || slice[page - 1] != 0xA1
+                || slice[page] != 0xB2
+                || slice[3 * page - 1] != 0xB2
+                || slice[3 * page] != 0xC3
+                || slice[4 * page - 1] != 0xC3
+            {
+                return Err(BrokerError::Os {
+                    detail: "scatter_verify: byte mismatch".into(),
+                    errno: libc::EIO,
+                });
+            }
+            // Write distinct markers into each run through the contiguous scatter VA.
+            slice[16] = 0x51;
+            slice[page + 16] = 0x52;
+            slice[3 * page + 16] = 0x53;
+            Ok(0)
+        }
+    }
+
+    let dir = TempDir::new("scatter-mmap");
+    let sock = dir.path.join("broker.sock");
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 2;
+    cfg.allowed_prefixes = vec!["/dev/null".into()];
+    let server = BrokerServer::bind_with_executor(cfg, Arc::new(ScatterVerifier)).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+
+    let client = BrokerClient::connect(&sock).unwrap();
+    let dev = client.open_device("/dev/null", libc::O_RDWR).unwrap();
+
+    // Two distinct backing files: f1 has 2 pages ([0xC3..., 0xA1...]), f2 has 2 pages ([0xB2..., 0xB2...]).
+    let p1 = dir.path.join("extent1.bin");
+    let p2 = dir.path.join("extent2.bin");
+    let mut b1 = vec![0xC3u8; page];
+    b1.extend(std::iter::repeat_n(0xA1u8, page));
+    std::fs::write(&p1, &b1).unwrap();
+    std::fs::write(&p2, vec![0xB2u8; 2 * page]).unwrap();
+
+    let f1 = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&p1)
+        .unwrap();
+    let f2 = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&p2)
+        .unwrap();
+    let bfd1 = client.import_fd(f1.as_fd()).unwrap();
+    let bfd2 = client.import_fd(f2.as_fd()).unwrap();
+
+    let runs = [
+        TransientScatterRun {
+            fd: bfd1,
+            offset: page as u64,
+            len: page as u64,
+        },
+        TransientScatterRun {
+            fd: bfd2,
+            offset: 0,
+            len: (2 * page) as u64,
+        },
+        TransientScatterRun {
+            fd: bfd1,
+            offset: 0,
+            len: page as u64,
+        },
+    ];
+    let info = client
+        .map_transient_scatter(&runs, (libc::PROT_READ | libc::PROT_WRITE) as u32)
+        .unwrap();
+    assert_eq!(info.len, (4 * page) as u64);
+    assert_eq!(client.get_state().unwrap().transient_mapping_count, 1);
+
+    let mut lease = client.arena().alloc(64).unwrap();
+    lease.write_u64(0, info.broker_va).unwrap();
+    lease.write_u64(8, page as u64).unwrap();
+    let res = client
+        .ioctl_with_lease(dev, REQ_VERIFY_SCATTER, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+
+    // Mutations through the contiguous scatter mapping landed in the exact backing pages.
+    let after1 = std::fs::read(&p1).unwrap();
+    let after2 = std::fs::read(&p2).unwrap();
+    assert_eq!(after1[page + 16], 0x51);
+    assert_eq!(after2[16], 0x52);
+    assert_eq!(after1[16], 0x53);
+
+    // Error cases leave no leaked mappings: PROT_EXEC, unknown second fd, unaligned offset, empty.
+    assert!(
+        client
+            .map_transient_scatter(&runs, (libc::PROT_READ | libc::PROT_EXEC) as u32)
+            .is_err()
+    );
+    assert!(
+        client
+            .map_transient_scatter(
+                &[
+                    runs[0],
+                    TransientScatterRun {
+                        fd: BrokerFd(9999),
+                        offset: 0,
+                        len: page as u64,
+                    },
+                ],
+                libc::PROT_READ as u32,
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .map_transient_scatter(
+                &[TransientScatterRun {
+                    fd: bfd1,
+                    offset: 123,
+                    len: page as u64,
+                }],
+                libc::PROT_READ as u32,
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .map_transient_scatter(&[], libc::PROT_READ as u32)
+            .is_err()
+    );
+    assert_eq!(client.get_state().unwrap().transient_mapping_count, 1);
+
+    // N - 1 client (v4) is refused locally by BrokerClient::map_transient_scatter.
+    let n1_client = BrokerClient::connect_with_versions(
+        &sock,
+        AttachRole::Standby,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+    )
+    .unwrap();
+    assert!(matches!(
+        n1_client.map_transient_scatter(&runs, libc::PROT_READ as u32),
+        Err(BrokerError::Protocol(_))
+    ));
+    n1_client.detach().unwrap();
+
+    client.unmap_transient(info.mapping_id).unwrap();
+    assert_eq!(client.get_state().unwrap().transient_mapping_count, 0);
+
+    drop(lease);
+    client.detach().unwrap();
+    server_thread.join().unwrap();
 }
