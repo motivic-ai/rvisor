@@ -60,6 +60,10 @@ pub enum RegistryError {
     InvalidInput(String),
     /// Requested registry item does not exist.
     NotFound(String),
+    /// A signed warden build failed signature or trust-store authorization checks.
+    UnauthorizedBuild(String),
+    /// A warden build manifest blob was missing, tampered, mismatched, or regressed.
+    BuildVerificationFailed(String),
     /// A registration named a blob that is in no store global mark reads roots from.
     BlobNotUploaded(BlobId),
     /// A registration found the snapshot's lease lapsed, so GC may have swept what it references.
@@ -91,6 +95,10 @@ impl fmt::Display for RegistryError {
             Self::InvalidGcConfig(msg) => write!(f, "invalid GC configuration: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid registry input: {msg}"),
             Self::NotFound(msg) => write!(f, "registry entry not found: {msg}"),
+            Self::UnauthorizedBuild(msg) => write!(f, "unauthorized warden build: {msg}"),
+            Self::BuildVerificationFailed(msg) => {
+                write!(f, "warden build verification failed: {msg}")
+            }
             Self::BlobNotUploaded(id) => write!(
                 f,
                 "blob {} is not in the store; upload it before registering it",

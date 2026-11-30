@@ -38,9 +38,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use rvisor_blob::split::WardenBuildTrustStore;
 use rvisor_blob::{
-    BlobClass, BlobId, EvacuationConfig, EvacuationReport, FamilyId, format_key, hex_decode_32,
-    parse_key,
+    BlobClass, BlobId, BlobStore, EvacuationConfig, EvacuationReport, FamilyId, format_key,
+    hex_decode_32, parse_key,
 };
 
 use crate::error::RegistryError;
@@ -155,6 +156,17 @@ impl RegistryHttpHandler {
     /// `/v1/regions/<id>/state`, and `/v1/regions/<id>/evacuate`.
     pub fn with_replication(mut self, replication: Arc<RegionReplicationController>) -> Self {
         self.replication = Some(replication);
+        self
+    }
+
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] on the underlying registry so
+    /// `POST /v1/builds/<version>` cryptographically verifies signed `RVWB` build manifests.
+    pub fn with_build_trust_store(
+        self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.registry.set_build_trust_store(trust_store, blob_store);
         self
     }
 
@@ -1487,6 +1499,17 @@ impl RegistryHttpServer {
         self
     }
 
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] on the underlying registry so
+    /// `POST /v1/builds/<version>` cryptographically verifies signed `RVWB` build manifests.
+    pub fn with_build_trust_store(
+        mut self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.handler = self.handler.with_build_trust_store(trust_store, blob_store);
+        self
+    }
+
     /// Return the bound local socket address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
@@ -1994,9 +2017,12 @@ fn parse_decimal_u64(raw: &str) -> Option<u64> {
 
 fn map_registry_error(err: RegistryError) -> HttpResponse {
     match err {
-        RegistryError::InvalidInput(msg) | RegistryError::InvalidGcConfig(msg) => {
+        RegistryError::InvalidInput(msg)
+        | RegistryError::InvalidGcConfig(msg)
+        | RegistryError::BuildVerificationFailed(msg) => {
             HttpResponse::json_error(400, "Bad Request", &msg)
         }
+        RegistryError::UnauthorizedBuild(msg) => HttpResponse::json_error(403, "Forbidden", &msg),
         RegistryError::NotFound(msg) => HttpResponse::json_error(404, "Not Found", &msg),
         RegistryError::MarkAborted { .. }
         | RegistryError::BlobNotUploaded(_)
