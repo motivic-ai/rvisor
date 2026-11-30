@@ -4,6 +4,7 @@
 //! cloud drivers (`StaticDriver`, `AwsDriver`), spot reclaim/rebalance/drain orchestration,
 //! spot-aware rollout controller, and service/function replica-pool scaling (`rvisor-infra-autoscaler`).
 
+pub mod azure_spot;
 pub mod bursting;
 pub mod cloud;
 pub mod des;
@@ -25,6 +26,16 @@ pub mod shadow;
 pub mod signals;
 pub mod state_machine;
 
+pub use azure_spot::{
+    AzureAuthConfig, AzureEvictionPolicy, AzureHttpRequest, AzureHttpResponse, AzureHttpTransport,
+    AzureSpotConfig, AzureSpotDriver, DEFAULT_AZURE_API_ENDPOINT, DEFAULT_AZURE_API_VERSION,
+    DEFAULT_AZURE_IMDS_API_VERSION, DEFAULT_AZURE_IMDS_ENDPOINT, DEFAULT_AZURE_MAX_PRICE_USD,
+    DEFAULT_AZURE_REQUEST_TIMEOUT, DEFAULT_AZURE_RESOURCE, DEFAULT_AZURE_TOKEN_SAFETY_MARGIN_MS,
+    DEFAULT_AZURE_VMSS_PREFIX, StdHttpAzureTransport, build_compute_usages_url,
+    build_delete_instance_url, build_imds_token_url, build_list_vms_url, build_vmss_create_body,
+    build_vmss_create_url, classify_azure_error, derive_vmss_name, parse_compute_usages_response,
+    parse_imds_token_response, parse_list_vms_page, parse_vmss_launch_response,
+};
 pub use bursting::{
     BurstTierConfig, BurstTierKind, BurstingCloudRouter, BurstingPolicy, BurstingStats,
     DEFAULT_FAILURE_COOLDOWN_MS, DEFAULT_MAX_COST_MULTIPLIER_BPS, TierStats,

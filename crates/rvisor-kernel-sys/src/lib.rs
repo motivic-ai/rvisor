@@ -188,6 +188,7 @@ pub mod sys {
     pub(crate) mod _itimer;
     pub(crate) mod _sock;
     pub(crate) mod _task;
+    pub(crate) mod _tty;
 
     include!(concat!(env!("OUT_DIR"), "/sys_generated.rs"));
 }
