@@ -873,11 +873,17 @@ fn sandbox_fs_wires_mappable_gpus_and_nvidia_driver_layer_for_empty_and_rvim_ima
             .unwrap();
         assert_eq!(smi_st.mode & 0o777, 0o555, "{label}: nvidia-smi mode");
 
-        drop(fs);
+        let weak_gpus = Arc::downgrade(fs.installed_gpus().expect("installed_gpus present"));
+        assert!(weak_gpus.upgrade().is_some());
+        fs.teardown(&thread);
+        assert!(
+            weak_gpus.upgrade().is_none(),
+            "{label}: SandboxFs::teardown must synchronously drop installed_gpus handle"
+        );
         drop(thread);
         assert!(
             broker.wait_exit().success(),
-            "{label}: broker must exit after SandboxFs drops"
+            "{label}: broker must exit after SandboxFs teardown"
         );
     }
 

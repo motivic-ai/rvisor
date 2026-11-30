@@ -105,6 +105,9 @@ pub(crate) fn put_worker_status(out: &mut Vec<u8>, status: WorkerStatus) {
             out.push(2);
             out.push(reason as u8);
         }
+        WorkerStatus::Cordoned => {
+            out.push(3);
+        }
     }
 }
 
@@ -226,6 +229,22 @@ pub(crate) fn put_membership_event(
         MembershipEvent::RegionStatusChanged(ev) => {
             out.push(5);
             put_region_status_event(out, ev)?;
+        }
+        MembershipEvent::WorkerCordoned {
+            worker_id,
+            lease_term,
+        } => {
+            out.push(6);
+            put_u64(out, *worker_id);
+            put_u64(out, lease_term.0);
+        }
+        MembershipEvent::WorkerUncordoned {
+            worker_id,
+            lease_term,
+        } => {
+            out.push(7);
+            put_u64(out, *worker_id);
+            put_u64(out, lease_term.0);
         }
     }
     Ok(())
@@ -416,6 +435,7 @@ impl<'a> Cursor<'a> {
             2 => Ok(WorkerStatus::Departed {
                 reason: DepartureReason::from_u8(self.get_u8()?)?,
             }),
+            3 => Ok(WorkerStatus::Cordoned),
             v => Err(WireError::InvalidDiscriminant {
                 field: "worker_record.status",
                 value: u64::from(v),
@@ -533,6 +553,14 @@ impl<'a> Cursor<'a> {
             5 => Ok(MembershipEvent::RegionStatusChanged(
                 self.get_region_status_event()?,
             )),
+            6 => Ok(MembershipEvent::WorkerCordoned {
+                worker_id: self.get_u64()?,
+                lease_term: LeaseTerm(self.get_u64()?),
+            }),
+            7 => Ok(MembershipEvent::WorkerUncordoned {
+                worker_id: self.get_u64()?,
+                lease_term: LeaseTerm(self.get_u64()?),
+            }),
             v => Err(WireError::InvalidDiscriminant {
                 field: "membership.event",
                 value: u64::from(v),

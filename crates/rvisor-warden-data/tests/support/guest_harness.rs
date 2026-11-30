@@ -30,7 +30,7 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
-use rvisor_warden_data::{DATA_FILE_DIR, DataFile};
+use rvisor_warden_data::{DATA_FILE_DIR, DataFile, WorkerRelayDataFile};
 
 pub const GUEST_SRC: &str = include_str!("../../guest/data_guest.rs");
 pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -334,6 +334,29 @@ impl<P: Platform> Drop for Teardown<'_, P> {
     }
 }
 
+enum GuestDataMount<'a> {
+    Direct(&'a Path),
+    WorkerRelay {
+        sock: &'a Path,
+        sandbox_id: u64,
+        namespace: Option<String>,
+    },
+}
+
+enum InstalledDataFile {
+    Direct(Arc<DataFile>),
+    WorkerRelay(Arc<WorkerRelayDataFile>),
+}
+
+impl InstalledDataFile {
+    fn open_count(&self) -> usize {
+        match self {
+            Self::Direct(f) => f.open_count(),
+            Self::WorkerRelay(f) => f.open_count(),
+        }
+    }
+}
+
 /// Run `elf` on `platform` with `/run/rvisor/data` forwarding to the data server at `sock`
 /// returning the guest's stdout once it exits 0.
 pub fn run_rvisor<P: Platform + 'static>(
@@ -341,6 +364,40 @@ pub fn run_rvisor<P: Platform + 'static>(
     elf: &[u8],
     argv: &[&str],
     sock: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    run_rvisor_mounted(platform, elf, argv, GuestDataMount::Direct(sock), timeout)
+}
+
+/// Run `elf` on `platform` with `/run/rvisor/data` backed by `WorkerRelayDataFile` connected
+/// over `rvisor-ring` shared memory to the `WorkerDataDaemon` at `relay_sock`.
+pub fn run_rvisor_worker_relay<P: Platform + 'static>(
+    platform: Arc<P>,
+    elf: &[u8],
+    argv: &[&str],
+    relay_sock: &Path,
+    sandbox_id: u64,
+    namespace: Option<String>,
+    timeout: Duration,
+) -> Result<String, String> {
+    run_rvisor_mounted(
+        platform,
+        elf,
+        argv,
+        GuestDataMount::WorkerRelay {
+            sock: relay_sock,
+            sandbox_id,
+            namespace,
+        },
+        timeout,
+    )
+}
+
+fn run_rvisor_mounted<P: Platform + 'static>(
+    platform: Arc<P>,
+    elf: &[u8],
+    argv: &[&str],
+    mount: GuestDataMount<'_>,
     timeout: Duration,
 ) -> Result<String, String> {
     let _console = console_lock();
@@ -390,8 +447,28 @@ pub fn run_rvisor<P: Platform + 'static>(
         vfs.create_anon_fd(&td.thread, &fds, stdio_kind, OpenFlags::RDWR, 0, 0)
             .map_err(|e| err("install stdio fd", &e))?;
     }
-    let data_file = DataFile::install(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, sock)
-        .map_err(|e| err("DataFile::install", &e))?;
+    let data_file = match mount {
+        GuestDataMount::Direct(sock) => InstalledDataFile::Direct(
+            DataFile::install(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, sock)
+                .map_err(|e| err("DataFile::install", &e))?,
+        ),
+        GuestDataMount::WorkerRelay {
+            sock,
+            sandbox_id,
+            namespace,
+        } => InstalledDataFile::WorkerRelay(
+            WorkerRelayDataFile::install(
+                &vfs,
+                &td.thread,
+                fs_ctx,
+                DATA_FILE_DIR,
+                sock,
+                sandbox_id,
+                namespace,
+            )
+            .map_err(|e| err("WorkerRelayDataFile::install", &e))?,
+        ),
+    };
 
     let as_handle = mm
         .create_address_space(&td.thread)
