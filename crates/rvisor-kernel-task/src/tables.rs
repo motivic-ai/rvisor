@@ -105,6 +105,10 @@ define_atomic_row! {
         pub state_flags: AtomicU32,
         /// Recorded task exit code.
         pub exit_code: AtomicI32,
+        /// Lock-free mirror of `TaskPrivateState::robust_list_head` (`get_robust_list(2)`).
+        pub robust_list_head: AtomicU64,
+        /// Lock-free mirror of `TaskPrivateState::robust_list_len` (`get_robust_list(2)`).
+        pub robust_list_len: AtomicU64,
     }
 }
 
@@ -1160,6 +1164,8 @@ impl TaskTables {
             a.sigwait_mask.store(0, Ordering::Relaxed);
             a.state_flags.store(TASK_FLAG_ALIVE, Ordering::Relaxed);
             a.exit_code.store(0, Ordering::Relaxed);
+            a.robust_list_head.store(0, Ordering::Relaxed);
+            a.robust_list_len.store(0, Ordering::Relaxed);
         });
         self.task_general_regs
             .init(draft, TaskGeneralRegs::zeroed());
