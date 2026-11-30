@@ -1001,6 +1001,7 @@ fn legacy_manifest_anonymous_map_shared_without_file_object_id_restores_cleanly(
         transient_secrets: None,
         live_tasks: Vec::new(),
         guest_cpu: None,
+        guestfs_state: None,
     };
     let (manifest_id, _) = manifest.commit(store.as_ref()).unwrap();
 
@@ -1169,6 +1170,7 @@ fn commit_manifest_with_memory(
         transient_secrets: None,
         live_tasks: Vec::new(),
         guest_cpu: None,
+        guestfs_state: None,
     };
     manifest.commit(store.as_ref()).unwrap().0
 }
