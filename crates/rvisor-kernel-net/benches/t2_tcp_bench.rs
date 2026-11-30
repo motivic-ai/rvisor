@@ -1333,20 +1333,20 @@ fn run_slowstart_section() {
         let mut g = goodput[idx].clone();
         g.sort_by(f64::total_cmp);
         let g_med = g[g.len() / 2];
-        let d_min = *drops[idx].iter().min().unwrap();
-        let d_max = *drops[idx].iter().max().unwrap();
-        let r_min = *retrans[idx].iter().min().unwrap();
-        let r_max = *retrans[idx].iter().max().unwrap();
+        let mut d = drops[idx].clone();
+        d.sort_unstable();
+        let mut r = retrans[idx].clone();
+        r.sort_unstable();
         println!(
             "| {} | {:.0} | {} [{}–{}] | {} [{}–{}] | {:.2} [{:.2}–{:.2}] |",
             v.name,
             g_med,
-            drops[idx][drops[idx].len() / 2],
-            d_min,
-            d_max,
-            retrans[idx][retrans[idx].len() / 2],
-            r_min,
-            r_max,
+            d[d.len() / 2],
+            d[0],
+            d[d.len() - 1],
+            r[r.len() / 2],
+            r[0],
+            r[r.len() - 1],
             w_med,
             w[0],
             w[w.len() - 1],

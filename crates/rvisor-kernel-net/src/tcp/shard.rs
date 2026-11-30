@@ -1789,6 +1789,11 @@ impl TcpShard {
                             now_us,
                             in_css,
                         );
+                    } else if data_acked > 0 && self.aux[idx].hystart.is_some() {
+                        // Drop any queued HyStart++ probes while rwnd-limited so a later
+                        // window expansion cannot feed a pause duration as a synthetic RTT
+                        // or retain `Box<HyStartState>` across wraparound.
+                        self.aux[idx].hystart = None;
                     }
                 }
 
@@ -4006,6 +4011,7 @@ impl TcpShard {
             && !is_retransmit
             && payload_len > 0
             && hot.cwnd < hot.ssthresh
+            && hot.cwnd < meta.max_snd_wnd
             && (hot.flags & HOT_FLAG_IN_RECOVERY) == 0
         {
             let hs = self.aux[idx]
