@@ -448,6 +448,7 @@ mod linux_x86_64 {
             envp: Vec::new(),
             execfn: format!("/{name}").into_bytes(),
             rootfs: None,
+            tty: false,
         }
     }
 

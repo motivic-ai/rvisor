@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -14,6 +15,8 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
+#[cfg(target_os = "linux")]
+use rvisor_kernel_core::RegionId;
 use rvisor_kernel_core::kind::{
     FileContent, FileDescription, FsContext, Mount, ThreadGroup, WaitQueue,
 };
@@ -25,6 +28,8 @@ use rvisor_kernel_fs::{
     ProcProcessRegistry, S_IFCHR, Stat, SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
+#[cfg(target_os = "linux")]
+use rvisor_kernel_platform::{BackingRegistry, RegionKind};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
@@ -32,7 +37,8 @@ use rvisor_warden_data::{
     DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile, DataScope, LeaseGuardian,
     WorkerRelayDataFile,
 };
-use rvisor_warden_gpu::sandbox::SandboxGpus;
+use rvisor_warden_gpu::chardev::DeviceRegistry;
+use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::{
     CustomNodeSpec, GuestFs, GuestFsConfig, GuestFsOpenFd, GuestFsSnapshotState,
 };
@@ -305,6 +311,7 @@ pub struct SandboxFs {
     tty: Option<TtyConsole>,
     guestfs_mount: Handle<Mount>,
     data_file: Option<WardenDataFile>,
+    installed_gpus: Option<Arc<InstalledSandboxGpus>>,
     live: bool,
 }
 
@@ -378,11 +385,15 @@ impl SandboxFs {
             tty: None,
             guestfs_mount: Handle::INVALID,
             data_file: None,
+            installed_gpus: None,
             live: true,
         };
 
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
+        }
+        if let Some(ref gpus) = config.gpus {
+            sandbox.install_nvidia_driver_layer(thread, gpus)?;
         }
         sandbox.mount_standard(
             thread,
@@ -496,7 +507,26 @@ impl SandboxFs {
         )
         .map_err(fs_err("create /dev/shm"))?;
         if let Some(gpus) = gpus {
-            gpus.install(vfs, thread, &dev).map_err(WardenError::Gpu)?;
+            #[cfg(target_os = "linux")]
+            let registry = BackingRegistry::global();
+            let device_registry = Arc::new(BackingDeviceRegistry {
+                #[cfg(target_os = "linux")]
+                registry: Arc::clone(&registry),
+            });
+            let installed = gpus
+                .install_mappable(vfs, thread, &dev, device_registry)
+                .map_err(WardenError::Gpu)?;
+            #[cfg(target_os = "linux")]
+            if let Some(proxy) = installed.nvidia_proxy() {
+                let resolver_registry = Arc::clone(&registry);
+                proxy
+                    .passthrough()
+                    .broker()
+                    .set_region_resolver(Arc::new(move |region| {
+                        resolve_backing_region(&resolver_registry, region)
+                    }));
+            }
+            self.installed_gpus = Some(Arc::new(installed));
         }
         vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
@@ -553,6 +583,59 @@ impl SandboxFs {
             )
             .map_err(fs_err("mount /run/rvisor"))?;
         self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
+        Ok(())
+    }
+
+    fn install_nvidia_driver_layer(
+        &self,
+        thread: &RegisteredThread,
+        gpus: &SandboxGpus,
+    ) -> Result<(), WardenError> {
+        let Some(manifest) = gpus.validate_driver_layer().map_err(WardenError::Gpu)? else {
+            return Ok(());
+        };
+        for entry in &manifest.entries {
+            let guest_path = os_bytes(entry.guest_path.as_os_str());
+            if let Some(slash) = guest_path.iter().rposition(|&b| b == b'/')
+                && slash > 0
+            {
+                self.mkdir_p_checked(thread, &guest_path[..slash])?;
+            }
+            match self.vfs.unlink(thread, self.fs_ctx, &guest_path) {
+                Ok(()) | Err(Errno::ENOENT) => {}
+                Err(errno) => {
+                    return Err(fs_error(format!("unlink {}", show(&guest_path)), errno));
+                }
+            }
+            let data = fs::read(&entry.host_path).map_err(|source| WardenError::Io {
+                context: "failed to read --nvidia-driver-layer file",
+                source,
+            })?;
+            let mode = if entry.executable { 0o555 } else { 0o444 };
+            self.write_file(thread, &guest_path, mode | 0o200, &data)
+                .map_err(|e| fs_error(format!("write {}", show(&guest_path)), e))?;
+            self.vfs
+                .chmod(thread, self.fs_ctx, &guest_path, mode)
+                .map_err(|e| fs_error(format!("chmod {}", show(&guest_path)), e))?;
+
+            for sym in &entry.symlinks {
+                let sym_path = os_bytes(sym.guest_path.as_os_str());
+                if let Some(slash) = sym_path.iter().rposition(|&b| b == b'/')
+                    && slash > 0
+                {
+                    self.mkdir_p_checked(thread, &sym_path[..slash])?;
+                }
+                match self.vfs.unlink(thread, self.fs_ctx, &sym_path) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(errno) => {
+                        return Err(fs_error(format!("unlink {}", show(&sym_path)), errno));
+                    }
+                }
+                self.vfs
+                    .symlink(thread, self.fs_ctx, sym.target.as_bytes(), &sym_path)
+                    .map_err(|e| fs_error(format!("symlink {}", show(&sym_path)), e))?;
+            }
+        }
         Ok(())
     }
 
@@ -751,6 +834,23 @@ impl SandboxFs {
             }
         }
         let _ = self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755);
+    }
+
+    fn mkdir_p_checked(&self, thread: &RegisteredThread, dir: &[u8]) -> Result<(), WardenError> {
+        for (i, &b) in dir.iter().enumerate().skip(1) {
+            if b == b'/' {
+                match self.vfs.mkdir(thread, self.fs_ctx, &dir[..i], 0o755) {
+                    Ok(()) | Err(Errno::EEXIST) => {}
+                    Err(errno) => {
+                        return Err(fs_error(format!("mkdir {}", show(&dir[..i])), errno));
+                    }
+                }
+            }
+        }
+        match self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755) {
+            Ok(()) | Err(Errno::EEXIST) => Ok(()),
+            Err(errno) => Err(fs_error(format!("mkdir {}", show(dir)), errno)),
+        }
     }
 
     /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd,auxv}`.
@@ -1016,6 +1116,18 @@ impl SandboxFs {
         Ok(())
     }
 
+    /// Live installed GPU proxy handle, if this sandbox attached GPUs.
+    pub fn installed_gpus(&self) -> Option<&Arc<InstalledSandboxGpus>> {
+        self.installed_gpus.as_ref()
+    }
+
+    /// Tracked GPU bytes (device VRAM + UVM) across attached GPUs, or `0` when none.
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        self.installed_gpus
+            .as_ref()
+            .map_or(0, |g| g.tracked_gpu_bytes())
+    }
+
     /// Guest-visible `/run/rvisor/data` backend, if configured.
     pub fn data_file(&self) -> Option<&WardenDataFile> {
         self.data_file.as_ref()
@@ -1045,6 +1157,7 @@ impl SandboxFs {
         if !std::mem::take(&mut self.live) {
             return;
         }
+        self.installed_gpus = None;
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
@@ -1068,6 +1181,68 @@ impl Drop for SandboxFs {
             self.release(&thread);
         }
     }
+}
+
+/// Bridges `rvisor-warden-gpu`'s [`DeviceRegistry`] to `BackingRegistry`'s
+/// host character-device table for guest `mmap()` of GPU device nodes.
+struct BackingDeviceRegistry {
+    #[cfg(target_os = "linux")]
+    registry: Arc<BackingRegistry>,
+}
+
+impl DeviceRegistry for BackingDeviceRegistry {
+    #[cfg(target_os = "linux")]
+    fn register(&self, fd: OwnedFd) -> Result<u32, Errno> {
+        self.registry.register_device(fd).map_err(|err| {
+            err.raw_os_error()
+                .filter(|&raw| raw > 0)
+                .map_or(Errno::EINVAL, Errno)
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn register(&self, _fd: OwnedFd) -> Result<u32, Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unregister(&self, device_id: u32) {
+        let _ = self.registry.unregister_device(device_id);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn unregister(&self, _device_id: u32) {}
+}
+
+/// Resolve a kernel [`RegionId`] in `registry` to a fresh [`OwnedFd`] and base
+/// byte offset for `GpuioBrokerTransport::set_region_resolver` (`pin_backing` /
+/// `MapTransient`). Private anonymous regions fail closed (`None`).
+///
+/// Safety / lifetime invariant: the caller (`NvidiaProxy` OS-descriptor allocation)
+/// holds a `GuestPin` from `pin_backing` on the guest range backed by `region`
+/// throughout this lookup, preventing concurrent release of `region`'s underlying
+/// host fd while `/proc/self/fd/<fd>` is opened (`rvisor-warden` forbids `unsafe`,
+/// so raw-fd `dup` via `BorrowedFd` is unavailable here; a lock-held
+/// `BackingRegistry::dup_backing_fd` helper in `rvisor-kernel-platform` will replace
+/// the `/proc/self/fd` bridge in a follow-up).
+#[cfg(target_os = "linux")]
+fn resolve_backing_region(registry: &BackingRegistry, region: RegionId) -> Option<(OwnedFd, u64)> {
+    let entry = registry.get(region)?;
+    if entry.fd < 0 {
+        return None;
+    }
+    let open_rw = match entry.kind {
+        RegionKind::SharedMemfd => true,
+        RegionKind::PrivateFile => false,
+        RegionKind::PrivateAnon => return None,
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    if open_rw {
+        opts.write(true);
+    }
+    let file = opts.open(format!("/proc/self/fd/{}", entry.fd)).ok()?;
+    Some((OwnedFd::from(file), entry.fd_offset))
 }
 
 /// Snapshots capture memory and registers, not the VFS, and a restore boots an
@@ -2064,5 +2239,87 @@ mod tests {
             fs.fd_table().list_open_fds().into_iter().collect();
         assert_eq!(after.get(&0).copied(), Some(orig_fd0));
         assert!(!after.contains_key(&10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_backing_region_handles_shared_memfd_private_file_and_fails_closed_on_anon() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        use rvisor_kernel_core::Host;
+        use rvisor_kernel_platform::{BackingEntry, LinuxHost};
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+
+        // 1. SharedMemfd from LinuxHost::alloc_backing resolves RW with offset 0.
+        let backing = host.alloc_backing(4096).expect("alloc_backing");
+        let (owned_fd, offset) =
+            resolve_backing_region(&registry, backing.id).expect("resolve SharedMemfd");
+        assert_eq!(offset, 0);
+        let mut memfd_file = fs::File::from(owned_fd);
+        memfd_file.write_all(b"gpu-pin-ok").expect("write memfd");
+        memfd_file.seek(SeekFrom::Start(0)).expect("seek memfd");
+        let mut buf = [0u8; 10];
+        memfd_file.read_exact(&mut buf).expect("read memfd");
+        assert_eq!(&buf, b"gpu-pin-ok");
+        host.release_region(backing.id).expect("release backing");
+
+        // 2. PrivateFile resolves RO with its exact fd_offset.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rvisor-resolve-backing-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _dir_guard = DirGuard(tmp_dir.clone());
+        let tmp_path = tmp_dir.join("backing.bin");
+        fs::write(&tmp_path, b"0123456789abcdef").expect("write temp file");
+        let ro_file = fs::File::open(&tmp_path).expect("open temp file");
+        let file_region = RegionId(BackingRegistry::next_id());
+        registry.register(
+            file_region,
+            BackingEntry {
+                fd: ro_file.as_raw_fd(),
+                fd_offset: 6,
+                base: 0,
+                len: 10,
+                kind: RegionKind::PrivateFile,
+            },
+        );
+        let (resolved_fd, file_offset) =
+            resolve_backing_region(&registry, file_region).expect("resolve PrivateFile");
+        assert_eq!(file_offset, 6);
+        let mut ro_check = fs::File::from(resolved_fd);
+        ro_check.seek(SeekFrom::Start(file_offset)).expect("seek");
+        let mut tail = [0u8; 4];
+        ro_check.read_exact(&mut tail).expect("read PrivateFile");
+        assert_eq!(&tail, b"6789");
+        registry.unregister(file_region);
+        drop(ro_file);
+
+        // 3. PrivateAnon and unknown regions fail closed (None).
+        let anon_region = RegionId(BackingRegistry::next_id());
+        registry.register(
+            anon_region,
+            BackingEntry {
+                fd: -1,
+                fd_offset: 0,
+                base: 0x1000,
+                len: 4096,
+                kind: RegionKind::PrivateAnon,
+            },
+        );
+        assert!(resolve_backing_region(&registry, anon_region).is_none());
+        registry.unregister(anon_region);
+        assert!(resolve_backing_region(&registry, RegionId(u64::MAX)).is_none());
     }
 }

@@ -458,38 +458,46 @@ impl FutureObject {
         total
     }
 
+    /// Capture a point-in-time frozen snapshot with O(1) `Arc::clone` on any resolved payload so
+    /// serialization can run off the Raft actor thread.
+    pub fn capture_snapshot(&self) -> FrozenFuture {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut estimated_bytes = 45usize;
+        let resolution = g.resolution.as_ref().map(|res| {
+            estimated_bytes = estimated_bytes
+                .saturating_add(18)
+                .saturating_add(res.payload.byte_len());
+            FrozenResolution {
+                resolved_at_ms: res.resolved_at_ms,
+                is_error: res.is_error,
+                error_code: res.error_code,
+                payload: res.payload.clone(),
+            }
+        });
+        let mut subscribers = Vec::with_capacity(g.subscribers.len());
+        for (sub_id, st) in &g.subscribers {
+            estimated_bytes = estimated_bytes
+                .saturating_add(13)
+                .saturating_add(sub_id.len());
+            subscribers.push((sub_id.clone(), st.delivery_id, st.acked));
+        }
+        FrozenFuture {
+            read_token: g.read_token,
+            write_token: g.write_token,
+            next_delivery_id: g.next_delivery_id,
+            resolution,
+            subscribers,
+            estimated_bytes,
+        }
+    }
+
     /// Encode canonical self-contained binary state for Raft snapshotting.
     pub fn encode_snapshot(
         &self,
         spiller: &BlobSpiller,
         w: &mut BinWriter,
     ) -> Result<(), DataError> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        w.write_u128(g.read_token);
-        w.write_u128(g.write_token);
-        w.write_u64(g.next_delivery_id);
-        match &g.resolution {
-            Some(res) => {
-                w.write_u8(1);
-                w.write_u64(res.resolved_at_ms);
-                w.write_u8(u8::from(res.is_error));
-                w.write_u32(res.error_code);
-                spiller.encode_wal_value(&res.payload, true, w)?;
-            }
-            None => {
-                w.write_u8(0);
-            }
-        }
-        let mut subs: Vec<(&str, &SubscriberState)> =
-            g.subscribers.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        subs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        w.write_u32(subs.len() as u32);
-        for (sub_id, st) in subs {
-            w.write_str(sub_id);
-            w.write_u64(st.delivery_id);
-            w.write_u8(u8::from(st.acked));
-        }
-        Ok(())
+        self.capture_snapshot().encode(spiller, w)
     }
 
     /// Restore future state from a snapshot produced by [`Self::encode_snapshot`].
@@ -537,6 +545,59 @@ impl FutureObject {
         g.delivery_to_sub = delivery_to_sub;
         if g.resolution.is_some() && g.waiters > 0 {
             self.cv.notify_all();
+        }
+        Ok(())
+    }
+}
+
+struct FrozenResolution {
+    resolved_at_ms: u64,
+    is_error: bool,
+    error_code: u32,
+    payload: StoredValue,
+}
+
+/// Point-in-time frozen snapshot of a [`FutureObject`] captured with O(1) `Arc::clone` on any
+/// resolved payload so serialization can execute off the Raft actor thread.
+pub struct FrozenFuture {
+    read_token: u128,
+    write_token: u128,
+    next_delivery_id: u64,
+    resolution: Option<FrozenResolution>,
+    subscribers: Vec<(String, u64, bool)>,
+    estimated_bytes: usize,
+}
+
+impl FrozenFuture {
+    /// Estimated serialized byte length of this frozen future snapshot.
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
+    /// Encode this frozen future into the canonical `RVDS` v2 future body format.
+    pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
+        w.write_u128(self.read_token);
+        w.write_u128(self.write_token);
+        w.write_u64(self.next_delivery_id);
+        match &self.resolution {
+            Some(res) => {
+                w.write_u8(1);
+                w.write_u64(res.resolved_at_ms);
+                w.write_u8(u8::from(res.is_error));
+                w.write_u32(res.error_code);
+                spiller.encode_wal_value(&res.payload, true, w)?;
+            }
+            None => {
+                w.write_u8(0);
+            }
+        }
+        self.subscribers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        w.write_u32(self.subscribers.len() as u32);
+        for (sub_id, delivery_id, acked) in &self.subscribers {
+            w.write_str(sub_id);
+            w.write_u64(*delivery_id);
+            w.write_u8(u8::from(*acked));
         }
         Ok(())
     }

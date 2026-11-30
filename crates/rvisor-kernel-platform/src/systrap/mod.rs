@@ -23,7 +23,11 @@ pub use arm64::{
 pub mod x86_64;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use x86_64::SeccompTrapPlatform;
+pub use x86_64::{
+    LIVE_STUB_ARCH_X86_64, LIVE_STUB_EXPORT_MAGIC, LIVE_STUB_EXPORT_VERSION, LIVE_STUB_FD_COUNT,
+    LIVE_STUB_LIFELINE_SOCKET_PEEK, LiveStubExportV1, LiveStubSlotV1, LiveStubUtMapV1,
+    SeccompTrapPlatform, StagedLiveSpace, stub_abi_digest,
+};
 
 /// Configuration knobs for `SeccompTrapPlatform`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

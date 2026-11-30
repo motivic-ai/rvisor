@@ -1862,7 +1862,7 @@ fn compute_connected_readiness(ep: &UnixEndpoint, peer: Option<&UnixEndpoint>) -
         mask |= Readiness::HUP;
     }
 
-    if !ep.shut_wr || ep.sock_type == UnixSockType::Dgram {
+    if !ep.shut_wr || ep.sock_type != UnixSockType::Stream {
         let writable = match peer {
             Some(p) => {
                 if p.shut_rd {

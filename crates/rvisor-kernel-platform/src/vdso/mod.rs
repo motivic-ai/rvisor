@@ -487,6 +487,16 @@ struct Tracking {
 /// stopping early once a bracket is at most [`SAMPLE_GOOD_NS`] wide (in counter time at
 /// `freq_hz`), and returning the narrowest bracket `(midpoint, mono_ns, real_ns)` if its
 /// width is at most [`SAMPLE_MAX_NS`], or `None` when every try exceeded [`SAMPLE_MAX_NS`].
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )),
+    allow(dead_code)
+)]
 fn sample_clocks_bracketed(
     freq_hz: u64,
     mut read_counter: impl FnMut() -> u64,
@@ -1110,6 +1120,16 @@ impl VvarUpdater {
     /// Bracket `clocks` with `read_counter` (up to [`SAMPLE_TRIES`] tries, skipping the
     /// update when even the narrowest bracket exceeds [`SAMPLE_MAX_NS`]) and recalibrate
     /// through [`Self::recalibrate_tracking`].
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )),
+        allow(dead_code)
+    )]
     fn calibrate_with_counter(
         &mut self,
         freq_hz: u64,

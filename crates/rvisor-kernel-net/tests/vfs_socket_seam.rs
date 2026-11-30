@@ -1001,6 +1001,7 @@ fn unix_socketpair_named_abstract_scm_rights_pin_accounting_and_credentials() {
             &SendMsgControl {
                 rights_fds: vec![secret_fd as i32],
                 creds: Some(sender_creds),
+                ..Default::default()
             },
             MsgFlags::EMPTY,
             sender_creds,
@@ -1123,6 +1124,7 @@ fn unix_socketpair_named_abstract_scm_rights_pin_accounting_and_credentials() {
             &SendMsgControl {
                 rights_fds: vec![temp_fd as i32],
                 creds: None,
+                ..Default::default()
             },
             MsgFlags::EMPTY,
             PeerCredentials::default(),
@@ -1183,6 +1185,7 @@ fn unix_socketpair_named_abstract_scm_rights_pin_accounting_and_credentials() {
             &SendMsgControl {
                 rights_fds: vec![inner_b as i32, trunc_fd as i32],
                 creds: None,
+                ..Default::default()
             },
             MsgFlags::EMPTY,
             PeerCredentials::default(),
@@ -2894,6 +2897,7 @@ fn wave1_udp_shutdown_reuseaddr_and_netlink_uevent_sockopts() {
             src_port,
             dst_port: bound_addr.port,
             ttl: 64,
+            dscp_ecn: 0,
             checksum: 0,
             payload: b"ping",
         };
@@ -3416,6 +3420,7 @@ fn wave2_unix_stream_sndbuf_seqpacket_sendto_shutdown_and_creds() {
     let bad_ctrl = SendMsgControl {
         rights_fds: Vec::new(),
         creds: Some(PeerCredentials::new(-1, 0, 0)),
+        ..Default::default()
     };
     assert_eq!(
         sb.net.sendmsg(
@@ -3441,13 +3446,30 @@ fn wave2_unix_stream_sndbuf_seqpacket_sendto_shutdown_and_creds() {
 fn wave2_udp_dual_stack_unspec_shutdown_and_tcp_recvfrom() {
     let sb = TestSandbox::new(9202);
 
-    // 1. UDP bind(AF_UNSPEC) on AF_INET maps to 0.0.0.0:0 and assigns an ephemeral port.
+    // 1. UDP bind(AF_UNSPEC) on AF_INET succeeds without locking an ephemeral port
+    //    (Linux compat quirk tested by gVisor DisconnectAfterBindToUnspecAndConnect),
+    //    and explicit bind(0.0.0.0:0) assigns an ephemeral port.
     let u4 = sb
         .net
         .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
         .unwrap();
     sb.net
         .bind(&sb.vfs, &sb.thread, &sb.fds, u4, &LinuxSockAddr::Unspec)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .getsockname(&sb.vfs, &sb.thread, &sb.fds, u4)
+            .unwrap(),
+        LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0)
+    );
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            u4,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
         .unwrap();
     let LinuxSockAddr::Inet(u4_ip, u4_port) = sb
         .net
@@ -3900,6 +3922,984 @@ fn wave2_udp_ipv6_cmsgs_multicast_broadcast_and_netlink_route() {
     );
 
     for fd in [rx6, tx6, mrx, mtx, nl, ds_rx, v4_tx] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+#[test]
+fn wave3_udp_multicast_loopback_no_loop_and_drop_membership_all() {
+    let sb = TestSandbox::new(820);
+    let one = 1i32.to_le_bytes();
+    let zero = 0i32.to_le_bytes();
+
+    // 1. IP_MULTICAST_LOOP=0 on loopback interface (127.0.0.1) still loops back.
+    let s1 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let mut mreq_if = [0u8; 8];
+    mreq_if[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, s1, 0, 32, &mreq_if) // IP_MULTICAST_IF
+        .unwrap();
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, s1, 0, 34, &zero) // IP_MULTICAST_LOOP = 0
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s1,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .unwrap();
+    let port1 = match sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, s1)
+        .unwrap()
+    {
+        LinuxSockAddr::Inet(_, p) => p,
+        other => panic!("expected Inet, got {other:?}"),
+    };
+    let group_ip = Ipv4Addr::new(224, 0, 2, 1);
+    let mut mreq = [0u8; 8];
+    mreq[0..4].copy_from_slice(&group_ip.octets());
+    mreq[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, s1, 0, 35, &mreq) // IP_ADD_MEMBERSHIP
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s1,
+            b"lo-mcast",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(group_ip, port1)),
+        )
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let (n, _, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s1,
+            &mut buf,
+            MsgFlags::DONTWAIT,
+        )
+        .unwrap();
+    assert_eq!(&buf[..n], b"lo-mcast");
+    sb.vfs.close(&sb.thread, &sb.fds, s1).unwrap();
+
+    // 2. IP_MULTICAST_ALL default: two sockets on same port, drop membership on
+    //    first -> both still receive until second also drops membership.
+    let rx1 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let rx2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let tx = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, tx, 0, 32, &mreq_if)
+        .unwrap();
+    for &rx in &[rx1, rx2] {
+        sb.net
+            .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx, 1, 15, &one) // SO_REUSEPORT
+            .unwrap();
+        sb.net
+            .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx, 0, 35, &mreq) // IP_ADD_MEMBERSHIP
+            .unwrap();
+    }
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx1,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .unwrap();
+    let mport = match sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, rx1)
+        .unwrap()
+    {
+        LinuxSockAddr::Inet(_, p) => p,
+        other => panic!("expected Inet, got {other:?}"),
+    };
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx2,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, mport),
+        )
+        .unwrap();
+
+    // Drop rx1 membership: both rx1 and rx2 still receive while rx2 is joined.
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx1, 0, 36, &mreq) // IP_DROP_MEMBERSHIP
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tx,
+            b"still-one",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(group_ip, mport)),
+        )
+        .unwrap();
+    for &rx in &[rx1, rx2] {
+        let (n, _, _) = sb
+            .net
+            .recvfrom(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                rx,
+                &mut buf,
+                MsgFlags::DONTWAIT,
+            )
+            .unwrap();
+        assert_eq!(&buf[..n], b"still-one");
+    }
+
+    // Drop rx2 membership: neither receives.
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx2, 0, 36, &mreq) // IP_DROP_MEMBERSHIP
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tx,
+            b"nobody",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(group_ip, mport)),
+        )
+        .unwrap();
+    for &rx in &[rx1, rx2] {
+        assert_eq!(
+            sb.net.recvfrom(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                rx,
+                &mut buf,
+                MsgFlags::DONTWAIT,
+            ),
+            Err(Errno::EAGAIN)
+        );
+    }
+
+    for fd in [rx1, rx2, tx] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+#[test]
+fn wave3_udp_connect_zero_port_and_bind_unspec_disconnect() {
+    let sb = TestSandbox::new(821);
+
+    // 1. connect(0.0.0.0:0) succeeds and leaves getpeername() -> ENOTCONN.
+    let s = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            s,
+            &LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .unwrap();
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, s),
+        Err(net_errno::ENOTCONN)
+    );
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, s, &LinuxSockAddr::Unspec)
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, s).unwrap();
+
+    // 2. bind(AF_UNSPEC) on AF_INET UDP + connect + disconnect resets getsockname to 0.0.0.0:0.
+    let peer = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            peer,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let peer_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, peer)
+        .unwrap();
+
+    let c = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, c, &LinuxSockAddr::Unspec)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, c, &peer_addr)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, c, &LinuxSockAddr::Unspec)
+        .unwrap();
+    assert_eq!(
+        sb.net.getsockname(&sb.vfs, &sb.thread, &sb.fds, c).unwrap(),
+        LinuxSockAddr::Inet(Ipv4Addr::UNSPECIFIED, 0)
+    );
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, c),
+        Err(net_errno::ENOTCONN)
+    );
+
+    sb.vfs.close(&sb.thread, &sb.fds, c).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, peer).unwrap();
+}
+
+#[test]
+fn wave3_tcp_loopback_16kb_full_delivery_and_timewait_shutdown_enotconn() {
+    let sb = TestSandbox::new(822);
+
+    let srv = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv,
+            &LinuxSockAddr::Inet6(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        )
+        .unwrap();
+    sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, srv, 4).unwrap();
+    let srv_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv)
+        .unwrap();
+
+    let cli = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &srv_addr)
+        .unwrap();
+    let (acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv, 0)
+        .unwrap();
+
+    // 1. Single 10 KiB and 16 KiB sends must arrive intact without Nagle+delack stall.
+    for size in [10 * 1024usize, 16 * 1024usize] {
+        let payload: Vec<u8> = (0..size).map(|i| (i & 0xff) as u8).collect();
+        let sent = sb
+            .net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                cli,
+                &payload,
+                MsgFlags::EMPTY,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sent, size);
+
+        let mut recv_buf = vec![0u8; size];
+        let (got, _, _) = sb
+            .net
+            .recvfrom(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                acc,
+                &mut recv_buf,
+                MsgFlags::DONTWAIT,
+            )
+            .unwrap();
+        assert_eq!(got, size);
+        assert_eq!(recv_buf, payload);
+    }
+
+    // 2. shutdown(SHUT_WR) after entering TIME_WAIT returns ENOTCONN.
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, acc, ShutdownHow::Write)
+        .unwrap();
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, cli, ShutdownHow::Both)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .shutdown(&sb.vfs, &sb.thread, &sb.fds, acc, ShutdownHow::Write),
+        Err(net_errno::ENOTCONN)
+    );
+
+    for fd in [acc, cli, srv] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+#[test]
+fn wave4_unix_seqpacket_full_shutdown_pollout_and_neg_timeout() {
+    let sb = TestSandbox::new(823);
+
+    // 1. AF_UNIX SOCK_SEQPACKET: shutdown(SHUT_RDWR) must report POLLIN | POLLOUT | POLLHUP | POLLRDHUP.
+    let (a, b) = sb
+        .net
+        .socketpair(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, a, ShutdownHow::Both)
+        .unwrap();
+    let revents = sb.vfs.poll_readiness(&sb.thread, &sb.fds, a).unwrap();
+    assert!(
+        revents.contains(PollEvents::IN | PollEvents::OUT | PollEvents::HUP | PollEvents::RDHUP),
+        "expected IN|OUT|HUP|RDHUP on SEQPACKET SHUT_RDWR, got {revents:?}"
+    );
+
+    // 2. SO_RCVTIMEO / SO_SNDTIMEO with negative tv_sec stores 1 us (immediate expiry), not (0, 0).
+    let mut neg_tv = [0u8; 16];
+    neg_tv[..8].copy_from_slice(&(-1i64).to_ne_bytes());
+    neg_tv[8..16].copy_from_slice(&0i64.to_ne_bytes());
+    for opt in [20, 21] {
+        sb.net
+            .setsockopt(&sb.vfs, &sb.thread, &sb.fds, a, SOL_SOCKET, opt, &neg_tv)
+            .unwrap();
+        let mut out = [0u8; 16];
+        let n = sb
+            .net
+            .getsockopt(&sb.vfs, &sb.thread, &sb.fds, a, SOL_SOCKET, opt, &mut out)
+            .unwrap();
+        assert_eq!(n, 16);
+        let tv_sec = i64::from_ne_bytes(out[..8].try_into().unwrap());
+        let tv_usec = i64::from_ne_bytes(out[8..16].try_into().unwrap());
+        assert_eq!((tv_sec, tv_usec), (0, 1));
+    }
+
+    // 3. SO_RCVLOWAT (18): default 1, positive preserved, 0 -> 1, negative -> i32::MAX.
+    let mut out4 = [0u8; 4];
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, a, SOL_SOCKET, 18, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 1);
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            a,
+            SOL_SOCKET,
+            18,
+            &100i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, a, SOL_SOCKET, 18, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 100);
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            a,
+            SOL_SOCKET,
+            18,
+            &0i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, a, SOL_SOCKET, 18, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 1);
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            a,
+            SOL_SOCKET,
+            18,
+            &(-5i32).to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, a, SOL_SOCKET, 18, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), i32::MAX);
+
+    sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+}
+
+#[test]
+fn wave4_tcp_connected_opts_msg_trunc_inq_congestion_and_unspec_connect() {
+    let sb = TestSandbox::new(824);
+    let mut out4 = [0u8; 4];
+
+    // 1. Unconnected TCP send returns EPIPE (not ENOTCONN).
+    let raw_tcp = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    assert_eq!(
+        sb.net.sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            b"hi",
+            MsgFlags::EMPTY,
+            None,
+        ),
+        Err(Errno::EPIPE)
+    );
+
+    // 2. TCP_SYNCNT (7), TCP_DEFER_ACCEPT (9), TCP_WINDOW_CLAMP (10), TCP_CONGESTION (13).
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 7, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 6);
+    assert_eq!(
+        sb.net.setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            7,
+            &0i32.to_ne_bytes(),
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        sb.net.setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            7,
+            &256i32.to_ne_bytes(),
+        ),
+        Err(Errno::EINVAL)
+    );
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            7,
+            &12i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 7, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 12);
+
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            9,
+            &(-5i32).to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 9, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 0);
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            9,
+            &3i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 9, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 3);
+
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            10,
+            &0i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 10, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 0);
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            raw_tcp,
+            6,
+            10,
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 10, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 1152);
+
+    let mut cc_buf = [0xffu8; 32];
+    let cc_len = sb
+        .net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, raw_tcp, 6, 13, &mut cc_buf)
+        .unwrap();
+    assert_eq!(cc_len, 16);
+    assert!(cc_buf[..16].contains(&0));
+
+    // 3. SO_SNDBUF / SO_RCVBUF unsigned clamp: 0xffffffff (-1i32) clamps to MAX_SO_BUF, not MIN.
+    let neg_one = (-1i32).to_ne_bytes();
+    sb.net
+        .setsockopt(
+            &sb.vfs, &sb.thread, &sb.fds, raw_tcp, SOL_SOCKET, 7, &neg_one,
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(
+            &sb.vfs, &sb.thread, &sb.fds, raw_tcp, SOL_SOCKET, 7, &mut out4,
+        )
+        .unwrap();
+    assert!(i32::from_ne_bytes(out4) >= 1_048_576);
+
+    // 4. Connected TCP: persist SO_RCVTIMEO/SO_SNDTIMEO, MSG_TRUNC, TCP_INQ, SO_ACCEPTCONN after shutdown.
+    let srv = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, srv, 4).unwrap();
+    let srv_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv)
+        .unwrap();
+
+    let cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &srv_addr)
+        .unwrap();
+    let (acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv, 0)
+        .unwrap();
+
+    // SO_RCVTIMEO persists on promoted/accepted TCP connections.
+    let mut tv = [0u8; 16];
+    tv[..8].copy_from_slice(&2i64.to_ne_bytes());
+    tv[8..16].copy_from_slice(&500_000i64.to_ne_bytes());
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, acc, SOL_SOCKET, 20, &tv)
+        .unwrap();
+    let mut tv_out = [0u8; 16];
+    sb.net
+        .getsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            acc,
+            SOL_SOCKET,
+            20,
+            &mut tv_out,
+        )
+        .unwrap();
+    assert_eq!(tv_out, tv);
+
+    // TCP_DEFER_ACCEPT (9) and TCP_SYNCNT (7) round-trip on promoted client TCP sockets.
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 9, &7i32.to_ne_bytes())
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 9, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 7);
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 7, &9i32.to_ne_bytes())
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 7, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 9);
+
+    // MSG_TRUNC | MSG_PEEK and MSG_TRUNC leave buffer untouched.
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli,
+            b"abcdefgh",
+            MsgFlags::EMPTY,
+            None,
+        )
+        .unwrap();
+    let mut zeros = [0u8; 4];
+    let (n_peek, _, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            acc,
+            &mut zeros,
+            MsgFlags::TRUNC | MsgFlags::PEEK,
+        )
+        .unwrap();
+    assert_eq!(n_peek, 4);
+    assert_eq!(zeros, [0u8; 4]);
+
+    // Enable TCP_INQ (36) and read 4 bytes: TCP_CM_INQ cmsg must report 4 remaining bytes.
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            acc,
+            6,
+            36,
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+    let mut part = [0u8; 4];
+    let out = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            acc,
+            &mut part,
+            MsgFlags::EMPTY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(&part[..out.bytes], b"abcd");
+    assert!(out.extra_cmsgs.iter().any(|c| matches!(
+        c,
+        LinuxCmsg::Raw {
+            level: 6,
+            cmsg_type: 36,
+            data,
+        } if i32::from_ne_bytes(data[..4].try_into().unwrap()) == 4
+    )));
+
+    let (n_trunc, _, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            acc,
+            &mut zeros,
+            MsgFlags::TRUNC,
+        )
+        .unwrap();
+    assert_eq!(n_trunc, 4);
+    assert_eq!(zeros, [0u8; 4]);
+
+    // SO_ACCEPTCONN returns 0 after shutdown(SHUT_RD) on listener.
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, srv, ShutdownHow::Read)
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, srv, SOL_SOCKET, 30, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 0);
+
+    for fd in [raw_tcp, srv, cli, acc] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+#[test]
+fn wave4_udp_tos_tclass_ttl_hoplimit_pktinfo_pmtud_rcvbuf_and_timestamp() {
+    let sb = TestSandbox::new(825);
+    let one = 1i32.to_ne_bytes();
+    let mut out4 = [0u8; 4];
+
+    let rx4 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let tx4 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+
+    // 1. IP_MTU_DISCOVER (10): default WANT (1), valid 0..=5, invalid 99 -> EINVAL.
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, rx4, 0, 10, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 1);
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx4,
+            0,
+            10,
+            &2i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, rx4, 0, 10, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 2);
+    assert_eq!(
+        sb.net.setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx4,
+            0,
+            10,
+            &99i32.to_ne_bytes()
+        ),
+        Err(Errno::EINVAL)
+    );
+
+    // 2. AF_INET rejects IPV6_RECVTCLASS with EOPNOTSUPP.
+    assert_eq!(
+        sb.net
+            .getsockopt(&sb.vfs, &sb.thread, &sb.fds, rx4, 41, 66, &mut out4),
+        Err(net_errno::EOPNOTSUPP)
+    );
+
+    // 3. IP_PKTINFO + IP_RECVTTL + IP_RECVTOS + SO_TIMESTAMP cmsgs on IPv4 UDP.
+    for opt in [8, 12, 13] {
+        sb.net
+            .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx4, 0, opt, &one)
+            .unwrap();
+    }
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, rx4, SOL_SOCKET, 29, &one) // SO_TIMESTAMP
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx4,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let dst4 = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, rx4)
+        .unwrap();
+
+    // Send with per-packet IP_TOS=0x10 and IP_TTL=21 via sendmsg control.
+    let ctrl = SendMsgControl::from_cmsgs(&[
+        LinuxCmsg::Raw {
+            level: 0,
+            cmsg_type: 1,
+            data: vec![0x10],
+        },
+        LinuxCmsg::Raw {
+            level: 0,
+            cmsg_type: 2,
+            data: 21i32.to_ne_bytes().to_vec(),
+        },
+    ])
+    .unwrap();
+    sb.net
+        .sendmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tx4,
+            b"cmsg-v4",
+            Some(&dst4),
+            &ctrl,
+            MsgFlags::EMPTY,
+            PeerCredentials::default(),
+        )
+        .unwrap();
+
+    let mut rbuf = [0u8; 32];
+    let out = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rx4,
+            &mut rbuf,
+            MsgFlags::DONTWAIT,
+            0,
+        )
+        .unwrap();
+    assert_eq!(&rbuf[..out.bytes], b"cmsg-v4");
+    assert!(out.extra_cmsgs.iter().any(|c| matches!(
+        c,
+        LinuxCmsg::Raw { level: 1, cmsg_type: 29, data } if data.len() == 16
+    )));
+    assert!(out.extra_cmsgs.iter().any(|c| matches!(
+        c,
+        LinuxCmsg::Raw { level: 0, cmsg_type: 8, data } if data.len() == 12
+    )));
+    assert!(out.extra_cmsgs.iter().any(|c| matches!(
+        c,
+        LinuxCmsg::Raw { level: 0, cmsg_type: 2, data } if i32::from_ne_bytes(data[..4].try_into().unwrap()) == 21
+    )));
+    assert!(out.extra_cmsgs.iter().any(|c| matches!(
+        c,
+        LinuxCmsg::Raw { level: 0, cmsg_type: 1, data } if data.as_slice() == [0x10]
+    )));
+
+    // 4. UDP SO_RCVBUF limits: small rcvbuf accepts first packet, drops excess packets.
+    let rlim = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rlim,
+            SOL_SOCKET,
+            8,
+            &0i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, rlim, SOL_SOCKET, 8, &mut out4)
+        .unwrap();
+    let min_buf = i32::from_ne_bytes(out4) as usize;
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rlim,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let rlim_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, rlim)
+        .unwrap();
+    let pkt = vec![0x55u8; min_buf];
+    for _ in 0..5 {
+        sb.net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                tx4,
+                &pkt,
+                MsgFlags::EMPTY,
+                Some(&rlim_addr),
+            )
+            .unwrap();
+    }
+    let mut recvd = 0;
+    let mut big_buf = vec![0u8; min_buf];
+    while sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            rlim,
+            &mut big_buf,
+            MsgFlags::DONTWAIT,
+        )
+        .is_ok()
+    {
+        recvd += 1;
+    }
+    assert!(
+        (1..5).contains(&recvd),
+        "expected partial drop, got {recvd}"
+    );
+
+    for fd in [rx4, tx4, rlim] {
         sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
     }
 }
