@@ -1524,6 +1524,7 @@ dependencies = [
  "rvisor-infra-registry",
  "rvisor-infra-svid",
  "rvisor-kernel-arch",
+ "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-ring",
