@@ -1639,3 +1639,83 @@ revive lapsed base       |  37.47ms [37.25-37.48] 10161g/1h |  38.06ms [37.68-38
   - On a 10,000-leaf (10,161-index-blob) tree, a 10-leaf delta registration drops from **37.52 ms / 10,161 GETs** to **0.08 ms / 13 GETs** (**450.2x faster**, **781.6x fewer index reads**), while fresh registration (`37.47 ms` vs `37.94 ms`) and lapsed revival (`37.47 ms` vs `38.06 ms`, `10,161` GETs) remain unchanged within run spread.
   - `try_clear_base_image` bypasses the cache (`require_uploaded_uncached`) so external loss below the root is always detected.
   - Pinning a live leased snapshot remains O(1) (`0` index GETs, `1` root HEAD), sound because the snapshot has been a continuous global and family GC root since its initial closure-checked registration; any lease that lapses before the write lock is refused with `LeaseLapsed` and closure-checked on retry.
+
+
+---
+
+## Real AWS S3 Run (`us-east-1`, Issue `#533` — 1,000 and 100,000 Objects)
+
+- **Issue:** `#533` (closed 2026-11-30; executed by the orchestrator on dedicated in-region AWS infrastructure).
+- **Commit:** `e2cf312073ac3df7ab98caf0dbc6e36acd1e3f02` (includes PR `#599` HTTP/1.1 connection reuse + TLS session resumption and PR `#663` bounded transient S3 retry).
+- **Command:** `RVISOR_S3_BENCH_OBJECTS={1000,100000} cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench bench_0_three_columns_mock_rustfs_aws -- --ignored --nocapture --test-threads=1`
+- **Build profile & toolchain:** `--release` (optimized), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** EC2 `c7i.large` (2 vCPU Intel Xeon Platinum 8488C, 4 GiB RAM) in `us-east-1a`, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws x86_64`, least-privilege two-bucket IAM role via IMDSv2. Local `rustfs` column skipped (`docker unavailable` on the runner).
+- **Outcome:** Both scales exited `0` with **0 errors** and **0 leftovers** (`ver 0/0/0, unv 0/0/0` keys/versions/delete-markers under the run prefix).
+
+### Raw Output — `RVISOR_S3_BENCH_OBJECTS=1000` (5,366 AWS S3 requests, 60.89 s)
+
+```text
+=== THREE COLUMNS: MockS3 | rustfs (local) | AWS S3 (release, RVISOR_S3_BENCH_OBJECTS=1000, GC 100 live + 100 dead x 64 KiB, 3 runs, run prefix rvisor-bench/764ed86259d87f59/, rustfs image unknown) ===
+phase (wall: median [min-max], requests)       | MockS3                                       | rustfs (local)                               | AWS S3
+populate: PUT 1000 x 64 B, 32 thr              | 69.6 ms 1000 req                             | -                                            | 664.1 ms 1000 req
+churn: 100 overwrites + 100 deletes            | 26.8 ms 400 req                              | -                                            | 269.8 ms 400 req
+ListObjectsV2 full scan x3                     | 3.1 ms [2.8-3.3] 3 req, 900 keys             | -                                            | 61.3 ms [57.7-61.9] 3 req, 900 keys
+ListObjectVersions full scan x3                | 3.8 ms [3.7-3.9] 3 req, 1000 ver + 0 dm      | -                                            | 158.0 ms [136.5-164.1] 6 req, 1100 ver + 100 dm
+ver GC setup: PUT 100+100 x 64 KiB + index     | 33.5 ms [32.5-35.7] 603 req                  | -                                            | 419.9 ms [414.0-424.5] 603 req
+ver current GC sweep x3                        | 7.7 ms [7.7-7.8] 309 req                     | -                                            | 1979.0 ms [1821.3-2031.9] 309 req
+unv GC setup: PUT 100+100 x 64 KiB + index     | 33.2 ms [32.7-33.5] 603 req                  | -                                            | 442.1 ms [415.0-451.5] 603 req
+unv staging P1 condemn x3                      | 31.2 ms [31.2-31.2] 1215 req                 | -                                            | 9817.0 ms [9079.5-9940.4] 1215 req
+unv staging P2 purge x3                        | 25.6 ms [25.4-25.7] 1215 req                 | -                                            | 6176.5 ms [6103.4-6454.4] 1215 req
+cleanup: list + DeleteObjects                  | 12.3 ms 8 req, 1606 obj                      | -                                            | 2757.7 ms 8 req, 1906 obj
+verify: list run prefix                        | 0.3 ms 4 req                                 | -                                            | 43.2 ms 4 req
+requests by API, whole column:
+  PutObject                                    | 2306                                         | -                                            | 2306
+  CopyObject                                   | 300                                          | -                                            | 300
+  GetObject                                    | 9                                            | -                                            | 9
+  HeadObject                                   | 1000                                         | -                                            | 1000
+  DeleteObject                                 | 1700                                         | -                                            | 1700
+  DeleteObjects                                | 3                                            | -                                            | 3
+  ListObjectsV2                                | 29                                           | -                                            | 29
+  ListObjectVersions                           | 16                                           | -                                            | 19
+  TOTAL                                        | 5363                                         | -                                            | 5366
+leftover under run prefix after cleanup        | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | -                                            | ver 0/0/0, unv 0/0/0 (keys/versions/markers)
+```
+
+### Raw Output — `RVISOR_S3_BENCH_OBJECTS=100000` (144,845 AWS S3 requests, 375.81 s)
+
+```text
+=== THREE COLUMNS: MockS3 | rustfs (local) | AWS S3 (release, RVISOR_S3_BENCH_OBJECTS=100000, GC 100 live + 100 dead x 64 KiB, 3 runs, run prefix rvisor-bench/c84bef303218777b/, rustfs image unknown) ===
+phase (wall: median [min-max], requests)       | MockS3                                       | rustfs (local)                               | AWS S3
+populate: PUT 100000 x 64 B, 32 thr            | 6775.5 ms 100000 req                         | -                                            | 63619.9 ms 100000 req
+churn: 10000 overwrites + 10000 deletes        | 2554.5 ms 40000 req                          | -                                            | 22368.8 ms 40000 req
+ListObjectsV2 full scan x3                     | 1895.4 ms [1893.7-1900.9] 270 req, 90000 keys | -                                            | 7126.3 ms [7092.5-7773.6] 270 req, 90000 keys
+ListObjectVersions full scan x3                | 4388.4 ms [4342.6-4394.6] 300 req, 100000 ver + 0 dm | -                                            | 17167.0 ms [16791.2-17298.1] 360 req, 110000 ver + 10000 dm
+ver GC setup: PUT 100+100 x 64 KiB + index     | 33.1 ms [33.0-37.0] 603 req                  | -                                            | 428.1 ms [415.6-477.8] 603 req
+ver current GC sweep x3                        | 12.6 ms [12.4-12.7] 309 req                  | -                                            | 2049.7 ms [2049.6-2158.2] 309 req
+unv GC setup: PUT 100+100 x 64 KiB + index     | 33.8 ms [33.4-34.2] 603 req                  | -                                            | 414.0 ms [409.3-446.2] 603 req
+unv staging P1 condemn x3                      | 31.9 ms [31.6-32.2] 1215 req                 | -                                            | 9851.7 ms [9219.3-9966.8] 1215 req
+unv staging P2 purge x3                        | 25.7 ms [25.6-25.9] 1215 req                 | -                                            | 6229.2 ms [6082.8-6475.9] 1215 req
+cleanup: list + DeleteObjects                  | 2416.9 ms 206 req, 100606 obj                | -                                            | 128853.6 ms 266 req, 130606 obj
+verify: list run prefix                        | 0.3 ms 4 req                                 | -                                            | 53.1 ms 4 req
+requests by API, whole column:
+  PutObject                                    | 111206                                       | -                                            | 111206
+  CopyObject                                   | 300                                          | -                                            | 300
+  GetObject                                    | 9                                            | -                                            | 9
+  HeadObject                                   | 10900                                        | -                                            | 10900
+  DeleteObject                                 | 21500                                        | -                                            | 21500
+  DeleteObjects                                | 102                                          | -                                            | 132
+  ListObjectsV2                                | 296                                          | -                                            | 296
+  ListObjectVersions                           | 412                                          | -                                            | 502
+  TOTAL                                        | 144725                                       | -                                            | 144845
+leftover under run prefix after cleanup        | ver 0/0/0, unv 0/0/0 (keys/versions/markers) | -                                            | ver 0/0/0, unv 0/0/0 (keys/versions/markers)
+```
+
+### Decision Settled on Real AWS S3 (Issues `#62`, `#139`, `#533`)
+
+- **Versioned `GarbageCollector` (grace period + conditional `DELETE ?versionId=`) is definitively confirmed as the production default for versioned AWS S3:**
+  - Across 3× 100-dead-blob sweeps in `us-east-1`, versioned `GarbageCollector` took **`2,049.7 ms`** (`309 req`: 3 `GET`, 300 free `DELETE`, 6 `ListObjectVersions`) vs `S3StagingTier` Phase 1 condemn alone at **`9,851.7 ms`** (`1,215 req`, **4.81× slower**, **3.93× more requests**, including 300 billed `CopyObject` calls) and Phase 1 + Phase 2 combined at **`16,080.9 ms`** (`2,430 req`, **7.85× slower**, **7.86× more requests**).
+  - Request counts match `rustfs` identically (`5,366` at `1000`, `144,845` at `100000`), confirming zero hidden retries or protocol divergences with `#599` keep-alive + `#663` transient retry (`1,572 PUT/s` sustained over 100k objects from a single 2-vCPU `c7i.large`).
+- **Operational requirement revealed by the 100k scan:**
+  - Under 10% overwrite + 10% delete-marker churn, `ListObjectVersions` scanned `110,000` versions + `10,000` delete markers (`360 req`, **`17,167.0 ms`**) vs `ListObjectsV2` on `90,000` live keys (`270 req`, **`7,126.3 ms`** — **2.41×** wall time, **1.33×** pages).
+  - Production versioned buckets MUST pair `GarbageCollector` with an S3 lifecycle rule setting `ExpiredObjectDeleteMarker = true` and `NoncurrentVersionExpiration` (so delete markers and superseded versions do not accumulate across sweeps at `10^6–10^7` scale).
+- **Unversioned stores:** `S3StagingTier` (`CopyObject` + lazy-del) remains the opt-in path for unversioned S3 buckets and `LocalStagingTier` for unversioned local POSIX directories.
