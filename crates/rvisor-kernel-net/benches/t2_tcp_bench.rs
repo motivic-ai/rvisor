@@ -19,6 +19,10 @@
 //! 7. One flow between two `NetStack`s over an emulated link (one-way delay, 10 Gbps bottleneck)
 //!    in virtual time, so goodput is set by the windows and not by this host's load.
 //!    `-- bdp` runs only this section; `-- bulk` runs only section 1.
+//! 8. One flow allowed a 4 MiB window (`SO_SNDBUF`) through a 2 Gbps bottleneck behind a
+//!    512 KiB drop-tail queue (the warden-switch NIC ring), against an unbounded queue, in
+//!    virtual time: slow start overshoots the queue, and recovery must not need an RTO.
+//!    `-- burst` runs only this section.
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -31,7 +35,7 @@ use std::time::Instant;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{AF_INET, DeferredActions, SandboxEpoch};
 use rvisor_kernel_net::nat::{EgressPortBlock, NatOutcome, NatTable};
-use rvisor_kernel_net::stack::{NetStack, PeerConnState, TestNet, TwoNodeLink};
+use rvisor_kernel_net::stack::{NetStack, PathSpec, PeerConnState, TestNet, TwoNodeLink};
 use rvisor_kernel_net::tcp::{
     ShardSnapshot, SocketAddr, TABLE_BYTES_PER_CONN_V1, TcpConfig, TcpEngine, TcpShard,
 };
@@ -1024,10 +1028,87 @@ fn run_bdp_section() {
     println!();
 }
 
+// ============================================================================
+// 8. Slow-Start Overshoot of a Bounded Queue (virtual time)
+// ============================================================================
+
+fn run_burst_section() {
+    const RATE_MBPS: u64 = 2_000;
+    const RING_BYTES: u64 = 512 * 1024;
+    const TOTAL: usize = 32 << 20;
+    println!(
+        "## 8. One Flow Through a 512 KiB Drop-Tail Queue ({RATE_MBPS} Mbps, SO_SNDBUF 4 MiB, 32 MiB, virtual time)"
+    );
+    println!(
+        "| RTT | Queue | Goodput (Mbps) | Time (ms) | Frames dropped | Retransmits | Fast recoveries | RTOs | Undos |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let mut traces = Vec::new();
+    for rtt_us in [50u64, 200, 1_000, 5_000, 10_000] {
+        for queue_bytes in [0, RING_BYTES] {
+            let link = TwoNodeLink::new(TcpConfig {
+                checksum: ChecksumMode::Offloaded,
+                ..TcpConfig::default()
+            });
+            let path = |queue_bytes| PathSpec {
+                delay_us: rtt_us / 2,
+                rate_mbps: RATE_MBPS,
+                queue_bytes,
+                outage_us: None,
+            };
+            let run = link.bulk_over_path(path(queue_bytes), path(0), Some(2 << 20), TOTAL);
+            let r = run.recovery;
+            println!(
+                "| {rtt_us} us | {} | {:.0} | {:.1} | {} | {} | {} | {} | {} |",
+                if queue_bytes == 0 {
+                    "unbounded".to_string()
+                } else {
+                    format!("{} KiB", queue_bytes / 1024)
+                },
+                run.goodput_mbps(),
+                run.elapsed_us as f64 / 1e3,
+                run.dropped,
+                run.retransmits,
+                r.fast_recoveries,
+                r.rtos,
+                r.undos,
+            );
+            if queue_bytes > 0 {
+                traces.push((rtt_us, run.events));
+            }
+        }
+    }
+    println!();
+    println!(
+        "Loss events with the 512 KiB queue (time from the start, cwnd/ssthresh/flight in KiB):"
+    );
+    println!("```text");
+    for (rtt_us, events) in traces {
+        for e in events {
+            println!(
+                "rtt {rtt_us:>5} us  {:>9.3} ms  {:<12} cwnd {:>5} ssthresh {:>5} flight {:>5} sacked {:>5} retransmits {}",
+                (e.at_us - 1_000_000) as f64 / 1e3,
+                format!("{:?}", e.kind),
+                e.cwnd / 1024,
+                e.ssthresh / 1024,
+                e.flight / 1024,
+                e.sacked / 1024,
+                e.retransmits,
+            );
+        }
+    }
+    println!("```");
+    println!();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "bdp") {
         run_bdp_section();
+        return;
+    }
+    if args.iter().any(|a| a == "burst") {
+        run_burst_section();
         return;
     }
     if args.len() == 3 && args[1] == "--snapshot-child" {
@@ -1155,4 +1236,5 @@ fn main() {
 
     run_netstack_section();
     run_bdp_section();
+    run_burst_section();
 }
