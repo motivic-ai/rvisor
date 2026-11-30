@@ -36,11 +36,24 @@ pub const MAX_PROPOSAL_BYTES: usize = (MAX_RAFT_FRAME_PAYLOAD as usize) / 2;
 /// single entry still replicates cleanly without exceeding [`MAX_RAFT_FRAME_PAYLOAD`].
 pub const MAX_APPEND_ENTRIES_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum permitted state-machine snapshot payload length (31.75 MiB).
+/// Maximum permitted payload length for a single `InstallSnapshot` chunk frame (31.75 MiB).
 ///
 /// Reserves 256 KiB below [`MAX_RAFT_FRAME_PAYLOAD`] for the `InstallSnapshot`
-/// RPC header and serialized [`ClusterConfig`].
+/// RPC header and serialized [`ClusterConfig`]. Multi-chunk snapshots up to
+/// [`MAX_TOTAL_SNAPSHOT_BYTES`] are streamed across multiple frames using
+/// [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] chunks.
 pub const MAX_SNAPSHOT_BYTES: usize = (MAX_RAFT_FRAME_PAYLOAD as usize) - 256 * 1024;
+
+/// Default payload byte size for each chunk of a streamed `InstallSnapshot` RPC (4 MiB).
+///
+/// Keeps each frame well below [`MAX_RAFT_FRAME_PAYLOAD`] so heartbeats and
+/// replication traffic interleave cleanly between snapshot chunks.
+pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted total byte length for a reassembled state-machine snapshot (~4 GiB).
+///
+/// Bounded by `u32::MAX` to match the `data_len` field of the v2 `raft.snap` on-disk format.
+pub const MAX_TOTAL_SNAPSHOT_BYTES: usize = u32::MAX as usize;
 
 /// Fixed 12-byte Raft frame header length:
 /// `magic[4] + version[2] + msg_type[2] + payload_len[4]`.
@@ -498,6 +511,10 @@ pub enum RaftRpc {
         last_included_index: u64,
         last_included_term: LeaderTerm,
         config: ClusterConfig,
+        /// Byte offset of `data` within the full snapshot payload (Raft §7).
+        offset: u64,
+        /// `true` on the final chunk of the snapshot.
+        done: bool,
         data: Vec<u8>,
     },
     InstallSnapshotResp {
@@ -505,6 +522,9 @@ pub enum RaftRpc {
         from: NodeId,
         success: bool,
         match_index: u64,
+        /// Next byte offset the follower expects for the in-progress chunked transfer
+        /// (`0` for legacy single-chunk responses or reset-to-start).
+        next_offset: u64,
     },
 }
 
@@ -518,6 +538,8 @@ const MSG_INSTALL_SNAPSHOT: u16 = 7;
 const MSG_INSTALL_SNAPSHOT_RESP: u16 = 8;
 const MSG_TIMEOUT_NOW: u16 = 9;
 const MSG_FORCE_REQUEST_VOTE: u16 = 10;
+const MSG_INSTALL_SNAPSHOT_CHUNK: u16 = 11;
+const MSG_INSTALL_SNAPSHOT_CHUNK_RESP: u16 = 12;
 
 /// Minimum wire size of one encoded [`LogEntry`]: `index(8) + term(8) + kind(1) + len(4) = 21`.
 const MIN_LOG_ENTRY_WIRE_LEN: usize = 21;
@@ -725,12 +747,19 @@ impl RaftRpc {
                 last_included_index,
                 last_included_term,
                 config,
+                offset,
+                done,
                 data,
             } => {
                 out.extend_from_slice(&term.0.to_le_bytes());
                 out.extend_from_slice(&leader_id.to_le_bytes());
                 out.extend_from_slice(&last_included_index.to_le_bytes());
                 out.extend_from_slice(&last_included_term.0.to_le_bytes());
+                let is_legacy_single = *offset == 0 && *done;
+                if !is_legacy_single {
+                    out.extend_from_slice(&offset.to_le_bytes());
+                    out.push(u8::from(*done));
+                }
                 let cfg_bytes = config.encode();
                 let cfg_len =
                     u32::try_from(cfg_bytes.len()).map_err(|_| RaftWireError::FrameTooLarge {
@@ -746,19 +775,29 @@ impl RaftRpc {
                     })?;
                 out.extend_from_slice(&data_len.to_le_bytes());
                 out.extend_from_slice(data);
-                MSG_INSTALL_SNAPSHOT
+                if is_legacy_single {
+                    MSG_INSTALL_SNAPSHOT
+                } else {
+                    MSG_INSTALL_SNAPSHOT_CHUNK
+                }
             }
             Self::InstallSnapshotResp {
                 term,
                 from,
                 success,
                 match_index,
+                next_offset,
             } => {
                 out.extend_from_slice(&term.0.to_le_bytes());
                 out.extend_from_slice(&from.to_le_bytes());
                 out.push(u8::from(*success));
                 out.extend_from_slice(&match_index.to_le_bytes());
-                MSG_INSTALL_SNAPSHOT_RESP
+                if *next_offset == 0 {
+                    MSG_INSTALL_SNAPSHOT_RESP
+                } else {
+                    out.extend_from_slice(&next_offset.to_le_bytes());
+                    MSG_INSTALL_SNAPSHOT_CHUNK_RESP
+                }
             }
         };
 
@@ -859,11 +898,18 @@ impl RaftRpc {
                 conflict_index: cur.read_u64()?,
                 read_ctx: cur.read_u64()?,
             },
-            MSG_INSTALL_SNAPSHOT => {
+            MSG_INSTALL_SNAPSHOT | MSG_INSTALL_SNAPSHOT_CHUNK => {
                 let term = LeaderTerm(cur.read_u64()?);
                 let leader_id = cur.read_u64()?;
                 let last_included_index = cur.read_u64()?;
                 let last_included_term = LeaderTerm(cur.read_u64()?);
+                let (offset, done) = if msg_type == MSG_INSTALL_SNAPSHOT_CHUNK {
+                    let offset = cur.read_u64()?;
+                    let done = cur.read_bool("install_snapshot.done")?;
+                    (offset, done)
+                } else {
+                    (0, true)
+                };
                 let cfg_len = cur.read_u32()? as usize;
                 let cfg_slice = cur.read_slice(cfg_len)?;
                 let config = ClusterConfig::decode(cfg_slice)?;
@@ -875,15 +921,29 @@ impl RaftRpc {
                     last_included_index,
                     last_included_term,
                     config,
+                    offset,
+                    done,
                     data,
                 }
             }
-            MSG_INSTALL_SNAPSHOT_RESP => Self::InstallSnapshotResp {
-                term: LeaderTerm(cur.read_u64()?),
-                from: cur.read_u64()?,
-                success: cur.read_bool("install_snapshot_resp.success")?,
-                match_index: cur.read_u64()?,
-            },
+            MSG_INSTALL_SNAPSHOT_RESP | MSG_INSTALL_SNAPSHOT_CHUNK_RESP => {
+                let term = LeaderTerm(cur.read_u64()?);
+                let from = cur.read_u64()?;
+                let success = cur.read_bool("install_snapshot_resp.success")?;
+                let match_index = cur.read_u64()?;
+                let next_offset = if msg_type == MSG_INSTALL_SNAPSHOT_CHUNK_RESP {
+                    cur.read_u64()?
+                } else {
+                    0
+                };
+                Self::InstallSnapshotResp {
+                    term,
+                    from,
+                    success,
+                    match_index,
+                    next_offset,
+                }
+            }
             other => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "raft.msg_type",
@@ -1094,14 +1154,44 @@ mod tests {
                 leader_id: 3,
                 last_included_index: 50,
                 last_included_term: LeaderTerm(5),
-                config: cfg,
+                config: cfg.clone(),
+                offset: 0,
+                done: true,
                 data: vec![0xAA; 128],
+            },
+            RaftRpc::InstallSnapshot {
+                term: LeaderTerm(6),
+                leader_id: 3,
+                last_included_index: 50,
+                last_included_term: LeaderTerm(5),
+                config: cfg.clone(),
+                offset: 0,
+                done: false,
+                data: vec![0xBB; 64],
+            },
+            RaftRpc::InstallSnapshot {
+                term: LeaderTerm(6),
+                leader_id: 3,
+                last_included_index: 50,
+                last_included_term: LeaderTerm(5),
+                config: cfg,
+                offset: 64,
+                done: true,
+                data: vec![0xCC; 64],
             },
             RaftRpc::InstallSnapshotResp {
                 term: LeaderTerm(6),
                 from: 4,
                 success: true,
                 match_index: 50,
+                next_offset: 0,
+            },
+            RaftRpc::InstallSnapshotResp {
+                term: LeaderTerm(6),
+                from: 4,
+                success: true,
+                match_index: 0,
+                next_offset: 4096,
             },
         ];
 

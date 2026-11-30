@@ -1794,3 +1794,229 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
     healthy.close();
     handle.shutdown();
 }
+
+// ===========================================================================
+// P2.7: Daemon Upgrade/Restart Continuity, Inode-Safe Unlink & State Handover
+// ===========================================================================
+
+#[test]
+fn daemon_restart_inode_safe_unlink_and_zero_session_leak() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempTestDir::new("p27-inode-unlink");
+    let sock_path = tmp.path().join("worker-data.sock");
+
+    // Part A: Rebind at the same path while v1 is still running; shutting down v1 must NOT
+    // unlink v2's freshly bound socket inode, and all v1 sessions must exit promptly.
+    let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let h1 = v1.start_unix(&sock_path).unwrap();
+
+    let mut c1a = WardenDataClient::connect_unix(&sock_path, 101).unwrap();
+    let mut c1b = WardenDataClient::connect_unix(&sock_path, 102).unwrap();
+    c1a.ping().unwrap();
+    c1b.ping().unwrap();
+    assert_eq!(h1.stats().active_sessions, 2);
+
+    // v2 binds a fresh socket inode at the same path.
+    let v2 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let h2 = v2.start_unix(&sock_path).unwrap();
+
+    // Shut down v1 with a bounded timeout -> all session threads exit promptly and v2's socket
+    // remains intact on disk.
+    assert!(
+        h1.shutdown_with_timeout(Duration::from_secs(2)),
+        "v1 should drain and join all threads within 2s"
+    );
+    assert_eq!(h1.stats().active_sessions, 0);
+    assert!(
+        sock_path.exists(),
+        "v1 shutdown must NOT unlink v2's freshly bound socket inode"
+    );
+
+    // Connected v1 clients immediately observe peer close (never hanging waiting for replies).
+    assert!(c1a.is_closed());
+    assert!(matches!(c1a.ping(), Err(WardenDataError::Closed)));
+    assert!(matches!(c1b.ping(), Err(WardenDataError::Closed)));
+    drop(c1a);
+    drop(c1b);
+
+    // New clients connect cleanly to v2 on the same socket path.
+    let mut c2 = WardenDataClient::connect_unix(&sock_path, 201).unwrap();
+    c2.ping().unwrap();
+    assert_eq!(h2.stats().active_sessions, 1);
+
+    // Part B: Side-by-side listener handover via `handover()` + `bind_with_listener()`.
+    let (handed_listener, handed_path) = h2.handover().unwrap();
+    assert_eq!(handed_path.as_deref(), Some(sock_path.as_path()));
+    let h3 = WorkerDataDaemon::bind_with_listener(
+        handed_listener,
+        handed_path,
+        WorkerDataConfig::default(),
+    )
+    .unwrap();
+
+    // Shutting down v2 after handover must NOT unlink the handed-over socket!
+    assert!(h2.shutdown_with_timeout(Duration::from_secs(2)));
+    assert_eq!(h2.stats().active_sessions, 0);
+    assert!(
+        sock_path.exists(),
+        "v2 shutdown after handover must NOT unlink v3's adopted socket"
+    );
+    assert!(matches!(c2.ping(), Err(WardenDataError::Closed)));
+    drop(c2);
+
+    // New clients connect cleanly to v3 via the adopted listener FD.
+    let mut c3 = WardenDataClient::connect_unix(&sock_path, 301).unwrap();
+    c3.ping().unwrap();
+    assert_eq!(h3.stats().active_sessions, 1);
+
+    // Verify `serve_until` stops cleanly and unlinks the owned socket when v3 shuts down.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_trigger = Arc::clone(&stop);
+    let waiter = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        stop_trigger.store(true, Ordering::Release);
+    });
+    h3.serve_until(&stop);
+    waiter.join().unwrap();
+    assert_eq!(h3.stats().active_sessions, 0);
+    assert!(
+        !sock_path.exists(),
+        "final owner v3 should unlink its own socket on clean shutdown"
+    );
+    assert!(matches!(c3.ping(), Err(WardenDataError::Closed)));
+}
+
+#[test]
+fn daemon_side_by_side_upgrade_preserves_ring_and_queue_state() {
+    let tmp = TempTestDir::new("p27-state-handover");
+    let sock_path = tmp.path().join("upgrade.sock");
+
+    let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let h1 = v1.start_unix(&sock_path).unwrap();
+
+    let mut c1 = WardenDataClient::connect_unix(&sock_path, 42).unwrap();
+
+    // 1. Populate a bounded LocalRing with capacity 4 and wrap around (6 appends -> retained [2..6)).
+    let ring = c1.ring_create_or_open("events", 4).unwrap();
+    let append_ack = c1
+        .ring_append_batch(
+            ring.ring_id,
+            &[b"e0".as_slice(), b"e1", b"e2", b"e3", b"e4", b"e5"],
+        )
+        .unwrap();
+    assert_eq!(append_ack.first_seq, 0);
+    assert_eq!(append_ack.last_seq, 5);
+    assert_eq!(append_ack.tail_seq, 6);
+
+    // Advance reader 1 to seq=4 (reads e2, e3); reader 2 reads nothing yet (cursor at earliest=2).
+    let r1_pre = c1.ring_fetch(ring.ring_id, 1, 2, 0).unwrap();
+    assert_eq!(r1_pre.start_seq, 2);
+    assert_eq!(r1_pre.next_seq, 4);
+    assert_eq!(r1_pre.items.len(), 2);
+    assert_eq!(r1_pre.items[0].payload, b"e2");
+    assert_eq!(r1_pre.items[1].payload, b"e3");
+
+    // Explicitly register reader 2 at earliest (seq=2).
+    let r2_seek = c1
+        .ring_seek(ring.ring_id, 2, WardenSeekTarget::Earliest)
+        .unwrap();
+    assert_eq!(r2_seek.cursor, 2);
+
+    // 2. Populate a LocalMultiReaderQueue with 4 items, claiming 1 (1 in-flight + 3 ready).
+    let queue = c1
+        .queue_create_or_open("jobs", 16, Duration::from_secs(30))
+        .unwrap();
+    let put_ack = c1
+        .queue_put_batch(queue.queue_id, &[b"j0".as_slice(), b"j1", b"j2", b"j3"])
+        .unwrap();
+    assert_eq!(put_ack.count, 4);
+    let claimed_v1 = c1
+        .queue_get(queue.queue_id, 7, 1, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(claimed_v1.len(), 1);
+    assert_eq!(claimed_v1[0].payload, b"j0");
+    let inflight_delivery_id = claimed_v1[0].delivery_id;
+
+    // 3. Export snapshot, hand over listener, start v2 with imported state, and shut down v1.
+    let snap = h1.export_state();
+    let (listener, path) = h1.handover().unwrap();
+    let h2 =
+        WorkerDataDaemon::bind_with_listener(listener, path, WorkerDataConfig::default()).unwrap();
+    h2.import_state(snap).unwrap();
+    assert!(h1.shutdown_with_timeout(Duration::from_secs(2)));
+    assert_eq!(h1.stats().active_sessions, 0);
+    drop(c1);
+
+    // 4. Connect a new client with the same sandbox_id=42 to v2 and verify ZERO data loss!
+    let mut c2 = WardenDataClient::connect_unix(&sock_path, 42).unwrap();
+
+    let ring2 = c2.ring_create_or_open("events", 4).unwrap();
+    assert_eq!(ring2.ring_id, ring.ring_id);
+    assert_eq!(ring2.earliest_seq, 2);
+    assert_eq!(ring2.tail_seq, 6);
+    assert_eq!(ring2.capacity, 4);
+
+    // Reader 1 resumes right at seq=4!
+    let r1_post = c2.ring_fetch(ring2.ring_id, 1, 10, 0).unwrap();
+    assert_eq!(r1_post.start_seq, 4);
+    assert_eq!(r1_post.next_seq, 6);
+    assert_eq!(r1_post.items.len(), 2);
+    assert_eq!(r1_post.items[0].seq, 4);
+    assert_eq!(r1_post.items[0].payload, b"e4");
+    assert_eq!(r1_post.items[1].seq, 5);
+    assert_eq!(r1_post.items[1].payload, b"e5");
+
+    // Reader 2 sees all 4 retained entries [2..6)!
+    let r2_post = c2.ring_fetch(ring2.ring_id, 2, 10, 0).unwrap();
+    assert_eq!(r2_post.start_seq, 2);
+    assert_eq!(r2_post.next_seq, 6);
+    let r2_payloads: Vec<&[u8]> = r2_post.items.iter().map(|e| e.payload.as_slice()).collect();
+    assert_eq!(r2_payloads, vec![b"e2".as_slice(), b"e3", b"e4", b"e5"]);
+
+    // Appending after wraparound handover continues monotonically at seq=6!
+    let post_append = c2.ring_append(ring2.ring_id, b"e6").unwrap();
+    assert_eq!(post_append.first_seq, 6);
+    assert_eq!(post_append.tail_seq, 7);
+    let r1_next = c2.ring_fetch(ring2.ring_id, 1, 10, 0).unwrap();
+    assert_eq!(r1_next.items.len(), 1);
+    assert_eq!(r1_next.items[0].seq, 6);
+    assert_eq!(r1_next.items[0].payload, b"e6");
+
+    // Queue state: in-flight delivery from v1 can be acked on v2, and all 3 ready items remain!
+    let queue2 = c2
+        .queue_create_or_open("jobs", 16, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(queue2.queue_id, queue.queue_id);
+    assert_eq!(queue2.depth, 4);
+
+    assert_eq!(
+        c2.queue_ack(queue2.queue_id, &[inflight_delivery_id])
+            .unwrap(),
+        1
+    );
+
+    let ready_post = c2
+        .queue_get(queue2.queue_id, 8, 10, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(ready_post.len(), 3);
+    assert_eq!(ready_post[0].payload, b"j1");
+    assert_eq!(ready_post[1].payload, b"j2");
+    assert_eq!(ready_post[2].payload, b"j3");
+    assert!(ready_post[0].delivery_id > inflight_delivery_id);
+    assert_eq!(
+        c2.queue_ack(
+            queue2.queue_id,
+            &ready_post.iter().map(|d| d.delivery_id).collect::<Vec<_>>()
+        )
+        .unwrap(),
+        3
+    );
+
+    // Enqueueing a new item on v2 continues seq monotonically at 4.
+    let post_put = c2.queue_put(queue2.queue_id, b"j4").unwrap();
+    assert_eq!(post_put.first_seq, 4);
+
+    c2.close();
+    assert!(h2.shutdown_with_timeout(Duration::from_secs(2)));
+}

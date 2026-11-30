@@ -52,10 +52,11 @@ The outcome column says what a response with that status means for a mutating re
 | `14` | `BoundViolated` | `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str` | not applied | |
 | `15` | `TxConflict` | `msg: str` | not applied | re-read and retry the transaction |
 | `16` | `Timeout` | `msg: str` | **unknown** | read the object back before resending; never resend a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) blindly |
-| `17` | `Cancelled` | `msg: str` | not applied | |
+| `17` | `Cancelled` | `msg: str` | not applied | also a waiting `LockAcquire` whose lock was deleted, reaped or replaced meanwhile |
 | `18` | `NotLeader` | `leader_addr: str, msg: str` | not applied | resend to `leader_addr` (section 6) |
 | `19` | `InternalError` | `msg: str` | not applied | a server whose WAL failed refuses every write until it is restarted; resend after that |
-| `20` | `Draining` | `msg: str` | not applied | resend to another member, or after the restart |
+| `20` | `Draining` | `msg: str` | not applied | resend to another member, or after the restart (section 8) |
+| `21` | `FencingTokenStale` | `msg: str` | not applied | placement epoch or session was superseded by a higher epoch; do not retry with stale credentials |
 
 A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
 
@@ -104,6 +105,10 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x000A` `BlobRoots` (section 9):
   - Req: `after: blob_id` (33 bytes: `tag: u8, digest: [u8; 32]`; all zero = from the start), `limit: u32` (`0` or more than `65536` = `65536`)
   - Resp: `done: u8, count: u32` + `count * blob_id`, ascending, every one greater than `after`; `done = 1` when nothing above the last one remains
+- `0x000B` `SessionOpenFenced`:
+  - Req: `ttl_ms: u64, job_shard: u32, job_seq: u64, placement_epoch: u64`
+  - Resp: `session_id: u64, expires_at_ms: u64` (or `FencingTokenStale` when `placement_epoch < highest_placement_epoch[job_id]`)
+  - Atomically advances `highest_placement_epoch[job_id]` via WAL/Raft, revokes all active sessions owned by `job_id` at lower epochs (deleting their ephemeral objects and releasing their `"session:<id>"`-bound locks), and opens a new session bound to `(job_id, placement_epoch)`.
 
 ### Ring (`0x01xx`)
 - `0x0101` `RingAppend`:
@@ -192,7 +197,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 ### Lock / RLock / RWLock (`0x05xx`)
 - `0x0501` `LockAcquire`:
   - Req: `object_id: u64, holder_id: str, mode: u8, ttl_ms: u64` (`0` = object default), `wait_ms: u32`
-  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`)
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`; `Cancelled` if the lock goes away during the wait)
 - `0x0502` `LockRelease`:
   - Req: `object_id: u64, holder_id: str, fencing_token: u64`
   - Resp: `remaining_depth: u32` (or `LockExpired` / `LockTaken` / `LockNotHeld`)
@@ -230,7 +235,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 
 Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF` peer protocol on a separate listener (`--raft-listen`); none of it is carried in `RVDT`. A server started with `--node-id` is one member of a Raft group:
 
-- Mutating opcodes (`OpenSession`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
+- Mutating opcodes (`OpenSession`, `SessionOpenFenced`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
 - Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
 - Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
 - A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.
@@ -254,6 +259,24 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged. The mapping is one-to-one for every status but `InvalidFrame`, so the outcomes of section 3 hold over `RVRP` too: `DeadlineExceeded` is unknown.
 - Single frame only: a unary call opened without `FLAG_HALF_CLOSE` (request body in later `DATA` frames) is rejected with `InvalidArgument`. `RvrpServer` would run it on its own thread, outside the connection's order and `CancelStream` scope.
 - Ordering: a connection executes its calls in order. Burst-eligible writes with `FLAG_DURABLE` on the wire wait on the connection thread and commit together at the end of their read chunk, before any later call on the connection runs; a burst shares one `fdatasync` at best, and takes more when it reaches 64 writes or 4 MiB, when the chunk is cut (`PING`, reply-buffer cap), or when it holds writes the burst path runs one by one. Those one-by-one writes, including a durable write to a remote `Global` object, run on the connection thread, as in `RVDT`. Other calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it. Replies may arrive in any order; clients match them by stream id.
+
+## 8. Shutdown
+
+SIGTERM or SIGINT to the `rvisor-infra-data` binary starts a drain bounded by `--shutdown-timeout-ms` (default 3000). The handlers are installed before the address is published (`--addr-file`, stdout), so a signal sent as soon as the address is known is a drain too.
+
+- `Draining` means one thing: this server is shutting down, and the request it answers was not applied. A client may send the request again to another member, non-idempotent requests included. A client told `Draining`, or whose connect to a member is refused, should leave that member's `NotLeader` hints alone for about a second: until the election ends, the other members keep naming it. The only other source is a member whose Raft node has stopped on its own, which is as good as gone too. A `LockAcquire` whose lock goes away while it waits answers `Cancelled`, not `Draining`.
+- From the signal on, a request that has not started executing is answered `Draining`, `Ping` and `Hello` included: a liveness probe during the drain learns that this member is going away. A request already executing is completed and answered as usual.
+- Waits are woken: a parked `RingFetch`, `QueueGet` or `FutureAwait` answers as if its wait had run out (no items, not resolved), and a waiting `LockAcquire` answers `Draining`.
+- Once the last request a connection executes is answered, the server sends a frame with status `Draining`, opcode `Ping` and stream id `0`, unsolicited. A client that has a request outstanding on that connection takes it as the answer: that request did not run. The frames that follow on that connection are stale, so the client closes it (the Rust `DataClient` does, and refuses later calls on it with `Draining` without sending them). Frames the client still sends are answered `Draining` on their own stream ids until it has been quiet for 50 ms (at most 1 s), then the connection is closed. At the start of the drain the server takes every connection already in its listen backlog (each gets the stream-0 frame and the same refusals) and closes the listener, so a connect after that is refused (`ECONNREFUSED`) before anything is sent.
+- A client can still see its connection reset, with unread data on the server side, in these cases. In each the stream-0 frame was sent before the reset, so nothing the client sent after the last answer it read was applied:
+  - it is still sending when the 1 s refusal limit is reached;
+  - it had sent only part of a frame header when the connection noticed the stop.
+- One reset comes without the stream-0 frame: a connect that the kernel completes in the instant between the server's last `accept` and the listener's close at the start of the drain is reset by the kernel. The server never saw that connection, so nothing it sent was applied, but the client cannot tell this from a crash.
+- A connection still open at the timeout is reset when the process exits. Typically it belongs to a client that does not read its answers, which can lose the answer to a request that did run. On a forced exit (below) every open connection is reset, and a request executing then ends with an unknown outcome.
+- In Raft mode (section 6) a member stops its Raft node once no connection is dispatching a request and the session reaper has stopped, so no proposal is cut off by the stop. A connection blocked writing to a client that does not read, or waiting for a request, does not hold the stop. A line on stderr says how far into the drain the Raft node was stopped. If requests are still dispatching at the timeout, the node is stopped anyway, those requests may end with an unknown outcome, and one more line on stderr says how many there were, their opcodes and how long the stop waited. A leader does not hand leadership over: the other members elect a successor after their election timeout, and until then they answer `NotLeader` naming the stopping leader, which refuses the connect, or answers `Draining` on a connection that is still open. Sessions are not tied to connections, so a member's restart does not close a session or delete its ephemeral objects; a client heartbeats them through another member.
+- The WAL is synced (`fdatasync`) before the process exits. In `buffered` mode each record is written to the WAL file before the write is acknowledged, so no process exit loses an acknowledged write, a SIGKILL included. Only a host crash before the kernel writes the page cache back loses one, at any moment, and the final sync of a clean stop rules that out for every write before it. With `fdatasync` an acknowledgement already waits for the disk. The exit status is `0` when every connection has closed in time.
+- When connections are still open at the timeout (a client that does not read, for example), the server syncs the WAL anyway and exits `1`; a request still executing then may end with an unknown outcome. One second after the timeout, or on a second signal, the process exits `1` at once (a forced exit), without the final sync.
+- A supervisor's grace between SIGTERM and SIGKILL must therefore exceed `--shutdown-timeout-ms` plus one second for the final sync to be certain.
 
 ## 9. Blob GC roots (`BlobRoots`)
 

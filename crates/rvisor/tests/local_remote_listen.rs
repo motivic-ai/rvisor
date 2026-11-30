@@ -243,6 +243,12 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .expect("RVISOR_API_URL in env file");
     let addr: SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
     assert_eq!(addr.ip().to_string(), "127.0.0.2", "{url}");
+    let rpc_url = env_text
+        .lines()
+        .find_map(|l| l.strip_prefix("RVISOR_RPC_URL="))
+        .expect("RVISOR_RPC_URL in env file");
+    let rpc_addr: SocketAddr = rpc_url.strip_prefix("rvrp://").unwrap().parse().unwrap();
+    assert_eq!(rpc_addr.ip().to_string(), "127.0.0.2", "{rpc_url}");
     let client_mode =
         std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&client_env).unwrap().permissions());
     assert_eq!(
@@ -252,7 +258,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     );
     assert_eq!(
         fs::read_to_string(&client_env).unwrap(),
-        format!("RVISOR_API_URL={url}\nRVISOR_API_KEY={key}\n")
+        format!("RVISOR_API_URL={url}\nRVISOR_RPC_URL={rpc_url}\nRVISOR_API_KEY={key}\n")
     );
     let sched = fs::read_to_string(state_dir.join("sched.addr")).unwrap();
     assert!(
@@ -262,9 +268,11 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
 
     for pid in descendants(rvisor_pid) {
         let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&argv);
+        assert!(!cmdline.contains(key), "key in argv of pid {pid}");
         assert!(
-            !String::from_utf8_lossy(&argv).contains(key),
-            "key in argv of pid {pid}"
+            !cmdline.contains("--lease-duration-ms"),
+            "unexpected --lease-duration-ms stand-in in argv of pid {pid}: {cmdline}"
         );
     }
 
@@ -274,6 +282,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
 
     let created = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .env_remove("RVISOR_API_KEY")
+        .env_remove("RVISOR_RPC_URL")
         .env("RVISOR_API_URL", url)
         .env("RVISOR_API_KEY_FILE", &key_path)
         .args(["--json", "create"])
@@ -287,11 +296,53 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     let denied = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .env_remove("RVISOR_API_KEY")
         .env_remove("RVISOR_API_KEY_FILE")
+        .env_remove("RVISOR_RPC_URL")
         .env("RVISOR_API_URL", url)
         .args(["--json", "create"])
         .output()
         .expect("run rvisor create");
     assert!(!denied.status.success(), "create without a key succeeded");
+
+    // RVRP endpoint on the same non-127.0.0.1 bind address enforces the same API key.
+    let rpc_denied_no_key = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .env_remove("RVISOR_API_KEY")
+        .env_remove("RVISOR_API_KEY_FILE")
+        .env_remove("RVISOR_API_URL")
+        .env_remove("RVISOR_RPC_URL")
+        .args(["--url", rpc_url, "--json", "ls"])
+        .output()
+        .expect("run rvisor ls over RVRP without key");
+    assert!(
+        !rpc_denied_no_key.status.success(),
+        "RVRP ls without a key succeeded: {}",
+        String::from_utf8_lossy(&rpc_denied_no_key.stdout)
+    );
+    let rpc_denied_wrong_key = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .env_remove("RVISOR_API_KEY")
+        .env_remove("RVISOR_API_KEY_FILE")
+        .env_remove("RVISOR_API_URL")
+        .env_remove("RVISOR_RPC_URL")
+        .args(["--url", rpc_url, "--api-key", "wrong-key", "--json", "ls"])
+        .output()
+        .expect("run rvisor ls over RVRP with wrong key");
+    assert!(
+        !rpc_denied_wrong_key.status.success(),
+        "RVRP ls with wrong key succeeded: {}",
+        String::from_utf8_lossy(&rpc_denied_wrong_key.stdout)
+    );
+    let rpc_allowed = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .env_remove("RVISOR_API_KEY")
+        .env_remove("RVISOR_API_KEY_FILE")
+        .env_remove("RVISOR_API_URL")
+        .env_remove("RVISOR_RPC_URL")
+        .args(["--url", rpc_url, "--api-key", key, "--json", "ls"])
+        .output()
+        .expect("run rvisor ls over RVRP with valid key");
+    assert!(
+        rpc_allowed.status.success(),
+        "RVRP ls with valid key failed: {}",
+        String::from_utf8_lossy(&rpc_allowed.stderr)
+    );
 
     drop(guard.child().stdin.take());
     let exit = guard

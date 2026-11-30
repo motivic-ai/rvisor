@@ -983,6 +983,11 @@ pub struct WorkerInfo {
     pub arch: Option<String>,
     pub reclaimable: Option<bool>,
     pub draining: Option<bool>,
+    pub region_id: Option<String>,
+    pub az_id: Option<String>,
+    pub vpc_id: Option<String>,
+    pub cpus: Option<u32>,
+    pub mem_mb: Option<u64>,
     pub cpu_millis_total: Option<u32>,
     pub cpu_millis_available: Option<u32>,
     pub memory_mib_total: Option<u32>,
@@ -1009,6 +1014,21 @@ impl WorkerInfo {
         }
         if let Some(v) = self.draining {
             obj.insert("draining".into(), JsonValue::from(v));
+        }
+        if let Some(ref v) = self.region_id {
+            obj.insert("region_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(ref v) = self.az_id {
+            obj.insert("az_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(ref v) = self.vpc_id {
+            obj.insert("vpc_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(v) = self.cpus {
+            obj.insert("cpus".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.mem_mb {
+            obj.insert("mem_mb".into(), JsonValue::from(v));
         }
         if let Some(v) = self.cpu_millis_total {
             obj.insert("cpu_millis_total".into(), JsonValue::from(v));
@@ -1063,6 +1083,26 @@ impl WorkerInfo {
             .map(ToOwned::to_owned);
         let reclaimable = obj.get("reclaimable").and_then(JsonValue::as_bool);
         let draining = obj.get("draining").and_then(JsonValue::as_bool);
+        let region_id = obj
+            .get("region_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let az_id = obj
+            .get("az_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let vpc_id = obj
+            .get("vpc_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cpus = obj
+            .get("cpus")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let mem_mb = obj.get("mem_mb").and_then(JsonValue::as_u64);
         let cpu_millis_total = obj
             .get("cpu_millis_total")
             .or_else(|| obj.get("cpu_millis"))
@@ -1103,6 +1143,11 @@ impl WorkerInfo {
             arch,
             reclaimable,
             draining,
+            region_id,
+            az_id,
+            vpc_id,
+            cpus,
+            mem_mb,
             cpu_millis_total,
             cpu_millis_available,
             memory_mib_total,

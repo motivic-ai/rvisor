@@ -1,5 +1,137 @@
 # Benchmarks (`rvisor-warden`)
 
+## Sandbox VFS Start-Up Cost (`vfs_startup`)
+
+Measures creating and tearing down a fresh sandbox VFS (`SandboxFs::build` with standard mounts `/`, `/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`, `/run/rvisor`, plus console FDs 0/1/2) on real `LinuxHost` (`mmap` + `madvise(MADV_NOHUGEPAGE)` + `alloc_region_zero_filled() == true`), comparing:
+- **BEFORE (`15a0f1fe`):** One `Host::alloc_region` per table header and per column (200 regions/sandbox), `alloc_draft` zero-writes every column even on never-used slots of fresh zero-filled chunks, and `ChainedHashTable::new` eagerly writes `AtomicHandle::invalid()` across all bucket pages.
+- **AFTER (`98e087ba`):**
+  1. `Table::allocate_chunk` packs the header chunk and all currently registered column chunks into **one** page-aligned `Host::alloc_region` slab (`ChunkBacking::Shared`), preserving 4 KiB per-column page isolation, CoW granularity, and the `RVTB0001` snapshot format (`query_region_dirty_pages` passes each column's `page_offset` to `Host::dirty_pages`).
+  2. `Table::alloc_draft` skips redundant zero-writes on never-used (`cur_even == 0`) slots of fresh zero-filled direct chunks for zero-fill-certified columns (`abort_draft_slot` re-zeros on draft abort).
+  3. `ChainedHashTable::new` and `AtomicCellMap::alloc_block` skip eager zero-writes when `Host::alloc_region_zero_filled()` is `true`.
+
+- **Command:** `cargo bench -p rvisor-warden --bench vfs_startup` (`[[bench]] harness = false`, `bench` profile), compiled at `15a0f1fe` (BEFORE) and `98e087ba` (AFTER) and executed in 3 interleaved back-to-back pairs (`BEFORE 1`, `AFTER 1`, `BEFORE 2`, `AFTER 2`, `BEFORE 3`, `AFTER 3`) in one session.
+- **Commits:** BEFORE `15a0f1fe`, AFTER `98e087ba`.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`--release` optimizations).
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL 3.0.5, **Linux `6.18.58.1-microsoft-standard-WSL2`**.
+- **Host load:** 1-minute load average `15.97` at start, `17.73` at end (32 hardware threads).
+- **Exit status:** `0` across all 6 runs (`leaked=0` in every run).
+- **Not verified here:** Bare-metal Linux and native `arm64` timings (WSL2 virtualizes `mmap`/`munmap` and page faults).
+
+### Headline A/B Summary (3 interleaved runs × 5 rounds × 20 live sandboxes)
+
+| Metric | BEFORE (`15a0f1fe`) — 3-run medians (all-rounds min..max) | AFTER (`98e087ba`) — 3-run medians (all-rounds min..max) | Delta |
+|---|---|---|---|
+| `Host::alloc_region` calls / sandbox | `200` (exact, `leaked=0`) | `43` (exact, `leaked=0`) | **4.65× fewer** (`-78.5%`) |
+| `SandboxFs::build` (us/sandbox) | `1515.7` / `1653.3` / `1647.8` (`1457.1..1775.8`) | `959.9` / `1042.0` / `973.5` (`800.0..1276.6`) | **1.58×–1.69× faster** (`-556` to `-674 us`, zero overlap) |
+| `SandboxFs::drop` (us/sandbox) | `1193.6` / `1236.9` / `1507.9` (`931.6..1925.6`) | `542.4` / `642.1` / `554.2` (`390.5..731.2`) | **1.93×–2.72× faster** (`-595` to `-954 us`, zero overlap) |
+| `build + drop` (us/sandbox) | `2709.3` / `2939.0` / `3211.5` (`2447.5..3536.0`) | `1510.7` / `1741.1` / `1552.0` (`1291.0..1845.1`) | **1.69×–2.07× faster** (`-1.20` to `-1.66 ms`, zero overlap) |
+| `smaps_rollup` `Pss` (KiB/sandbox) | `900.0` / `900.0` / `900.0` | `744.1` / `744.0` / `744.0` | **-156 KiB/sandbox (-17.3%)** |
+| `smaps_rollup` `Pss_Anon` / `RssAnon` | `900.0` / `900.0` / `900.0` | `744.0` / `744.0` / `744.0` | **-156 KiB/sandbox (-17.3%)** |
+| Allocated virtual bytes / sandbox | `1532 KiB` (`1.50 MiB`) | `1532 KiB` (`1.50 MiB`) | unchanged |
+
+### Raw Output (3 interleaved BEFORE / AFTER runs)
+
+```text
+================ BEFORE (15a0f1fe) RUN 1 ================
+## Part 1: Full SandboxFs::build + drop (20 live sandboxes/round, 5 rounds)
+| metric | median | min..max |
+|---|---|---|
+| build time (us/sandbox) | 1515.7 | 1463.3..1700.1 |
+| drop time (us/sandbox) | 1193.6 | 931.6..1331.9 |
+| build + drop (us/sandbox) | 2709.3 | 2447.5..3032.0 |
+| Host::alloc_region calls / sandbox | 200 | exact (leaked=0) |
+| allocated virtual bytes / sandbox | 1532 KiB (1.50 MiB) | exact |
+| smaps_rollup Pss (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+| smaps_rollup Pss_Anon (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+| status RssAnon (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+
+## Part 2: Per-component Host::alloc_region breakdown (1 sandbox)
+| step | alloc_region calls | virtual KiB |
+|---|---|---|
+| TaskTables::new + stdin wait queue | 6 | 60 |
+| Vfs::with_content_host (core tables + IPC) | 1 | 4 |
+| / (TmpFs root + mount_root + fs_ctx + 6 mountpoints) | 29 | 236 |
+| /dev (DevFs + shm dir + mount_at) | 20 | 132 |
+| /dev/pts (DevPtsFs + mount_at) | 20 | 132 |
+| /dev/shm (mount_tmpfs) | 20 | 160 |
+| /proc (mount_procfs + sys/net dirs) | 20 | 132 |
+| /sys (mount_sysfs) | 20 | 132 |
+| /sys/fs/cgroup (mount_cgroupfs) | 20 | 132 |
+| /tmp (mount_tmpfs) | 20 | 160 |
+| /run/rvisor (GuestFs + mount_at) | 20 | 132 |
+| console FDs 0/1/2 (create_anon_fd x3) | 4 | 120 |
+| **TOTAL** | **200** | **1532** |
+
+================ AFTER (98e087ba) RUN 1 ================
+## Part 1: Full SandboxFs::build + drop (20 live sandboxes/round, 5 rounds)
+| metric | median | min..max |
+|---|---|---|
+| build time (us/sandbox) | 959.9 | 800.0..1180.0 |
+| drop time (us/sandbox) | 542.4 | 390.5..665.1 |
+| build + drop (us/sandbox) | 1510.7 | 1291.0..1845.1 |
+| Host::alloc_region calls / sandbox | 43 | exact (leaked=0) |
+| allocated virtual bytes / sandbox | 1532 KiB (1.50 MiB) | exact |
+| smaps_rollup Pss (KiB/sandbox) | 744.1 | 744.0..1185.2 |
+| smaps_rollup Pss_Anon (KiB/sandbox) | 744.0 | 744.0..1185.2 |
+| status RssAnon (KiB/sandbox) | 744.0 | 744.0..1185.2 |
+
+## Part 2: Per-component Host::alloc_region breakdown (1 sandbox)
+| step | alloc_region calls | virtual KiB |
+|---|---|---|
+| TaskTables::new + stdin wait queue | 2 | 60 |
+| Vfs::with_content_host (core tables + IPC) | 1 | 4 |
+| / (TmpFs root + mount_root + fs_ctx + 6 mountpoints) | 6 | 236 |
+| /dev (DevFs + shm dir + mount_at) | 4 | 132 |
+| /dev/pts (DevPtsFs + mount_at) | 4 | 132 |
+| /dev/shm (mount_tmpfs) | 4 | 160 |
+| /proc (mount_procfs + sys/net dirs) | 4 | 132 |
+| /sys (mount_sysfs) | 4 | 132 |
+| /sys/fs/cgroup (mount_cgroupfs) | 4 | 132 |
+| /tmp (mount_tmpfs) | 4 | 160 |
+| /run/rvisor (GuestFs + mount_at) | 4 | 132 |
+| console FDs 0/1/2 (create_anon_fd x3) | 2 | 120 |
+| **TOTAL** | **43** | **1532** |
+
+================ BEFORE (15a0f1fe) RUN 2 ================
+| build time (us/sandbox) | 1653.3 | 1457.5..1775.8 |
+| drop time (us/sandbox) | 1236.9 | 1225.9..1317.3 |
+| build + drop (us/sandbox) | 2939.0 | 2694.5..3073.9 |
+| Host::alloc_region calls / sandbox | 200 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 900.0 | 899.9..1347.3 |
+| smaps_rollup Pss_Anon / RssAnon | 900.0 | 900.0..1347.2 |
+
+================ AFTER (98e087ba) RUN 2 ================
+| build time (us/sandbox) | 1042.0 | 1015.5..1276.6 |
+| drop time (us/sandbox) | 642.1 | 563.6..731.2 |
+| build + drop (us/sandbox) | 1741.1 | 1591.9..1840.1 |
+| Host::alloc_region calls / sandbox | 43 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 744.0 | 744.0..1185.2 |
+| smaps_rollup Pss_Anon / RssAnon | 744.0 | 744.0..1185.2 |
+
+================ BEFORE (15a0f1fe) RUN 3 ================
+| build time (us/sandbox) | 1647.8 | 1457.1..1769.9 |
+| drop time (us/sandbox) | 1507.9 | 973.0..1925.6 |
+| build + drop (us/sandbox) | 3211.5 | 2620.8..3536.0 |
+| Host::alloc_region calls / sandbox | 200 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+| smaps_rollup Pss_Anon / RssAnon | 900.0 | 900.0..1347.2 |
+
+================ AFTER (98e087ba) RUN 3 ================
+| build time (us/sandbox) | 973.5 | 833.9..1074.0 |
+| drop time (us/sandbox) | 554.2 | 480.4..624.5 |
+| build + drop (us/sandbox) | 1552.0 | 1356.7..1698.5 |
+| Host::alloc_region calls / sandbox | 43 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 744.0 | 743.9..1185.3 |
+| smaps_rollup Pss_Anon / RssAnon | 744.0 | 744.0..1185.2 |
+```
+
+### Decision
+
+**Adopted (settled for region count, start-up/teardown latency, and resident memory):**
+- Packing a `Table`'s chunk headers + columns into one page-aligned `Host::alloc_region` slab (`ChunkBacking::Shared`), skipping redundant zero-writes on never-used slots of fresh zero-filled direct chunks, and skipping eager bucket zero-writes in `ChainedHashTable`/`AtomicCellMap` on zero-filled hosts cuts per-sandbox `Host::alloc_region` calls by **4.65×** (`200 -> 43`), `SandboxFs::build` latency by **~0.6 ms** (`1.52–1.65 ms -> 0.96–1.04 ms`), `SandboxFs::drop` latency by **~0.6–0.95 ms** (`1.19–1.51 ms -> 0.54–0.64 ms`), and steady-state `Pss`/`RssAnon` by **156 KiB/sandbox** (`900 -> 744 KiB`) with **zero overlap** across all 15 rounds of 3 interleaved runs and **zero change** to the `RVTB0001` snapshot format.
+
+---
+
 ## Platform Dispatch Strategy (`platform_dispatch`)
 
 Compares three strategies for how kernel crates hold and invoke `rvisor_kernel_core::Platform::run`:
@@ -219,6 +351,177 @@ Three more invocations at `304b718` did not finish. The host volume hit ENOSPC, 
 ### Decision
 
 Nothing is decided. Clone p50 is 55–71 ms and cold boot p50 is 62–83 ms; the spread between trials is wider than the gap, and p99 is dominated by host load. Both paths share the same fixed cost: spawning a warden process, the worker's connect backoff, and host init. The restore step does not stand out at this size. The comparison against `runsc` restore belongs in the e2e bench in `rvisor-bench`, on a quiet host.
+
+---
+
+## No-GPU start-up with and without the GPU wiring (`gpu_startup`)
+
+The question: what does linking `rvisor-warden-gpu` into the warden cost a sandbox without GPUs? Two cases are measured. `rvisor-warden --version` covers exec, dynamic loading and relocation, with no sandbox. `rvisor-warden --run <probe> -- none` is the smallest sandbox without GPUs: the default `SeccompTrapPlatform`, and a probe (`tests/guests/gpu_probe.rs`) that prints `start`, lists `/dev` and exits.
+
+Two binaries are compared:
+- **with-gpu-code:** the binary `cargo bench` builds;
+- **baseline:** the same tree with this change reverted.
+
+They alternate run by run within each round. Each run is timed bare, from spawn to exit, and then repeated under `perf stat -e instructions:u,page-faults:u,task-clock:u`. `perf_event_paranoid` is 2, so only user-space instructions are counted; page faults and task clock are counted in task context. perf follows children, so a sandbox run includes the platform's stub processes.
+
+- **Command:** `PERF=<perf> RVISOR_WARDEN_BASELINE=<baseline binary> cargo bench -p rvisor-warden --bench gpu_startup -- 300 100 3`, run twice back to back. The arguments are 300 `--version` runs and 100 sandbox runs per binary per round, 3 rounds.
+- **Baseline binary:** `cargo build --release -p rvisor-warden` of `main` at `f7ea4cb`, which is this branch's merge base, so the branch minus its own diff.
+- **Commit:** `0db346f` (the bench and the with-gpu-code binary).
+- **Toolchain and build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`; the `bench` profile (inherits `release`, no workspace overrides), `--release` for the baseline.
+- **perf:** `linux-tools-generic` 6.8.0-151 (`perf` 6.8 on kernel 6.18).
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18, a shared host. The 1-minute load average was 34 at the start and 28 at the end.
+- **Exit status:** `0` for both invocations.
+
+### Where the bytes are
+
+The binary grows by `+779,152` B (`9,028,224` to `9,807,376`). Section deltas, from `readelf -S`:
+
+| Section | Delta | Loaded? |
+|---|---|---|
+| `.text` | `+307,136` B | yes |
+| `.symtab` + `.strtab` | `+181,139` B | no |
+| `.data.rel.ro` | `+91,344` B | yes |
+| `.rela.dyn` | `+81,408` B | yes |
+| `.rodata` | `+60,544` B | yes |
+
+Both binaries are `BIND_NOW` PIEs. `R_X86_64_RELATIVE` relocations go from `8,832` to `12,220` (`+3,388`). `ld.so` applies them at every exec, before `main`, writing into the extra `.data.rel.ro`. No Rust code runs at load time: `.init_array` is the same 16 B in both.
+
+### Raw Output
+
+```text
+# invocation 1, load average: 33.89, 30.77, 43.62
+with-gpu-code: target/release/rvisor-warden (9807376 bytes)
+baseline: target/gpu-bench/rvisor-warden-baseline (9028224 bytes)
+perf: /usr/lib/linux-tools/6.8.0-151-generic/perf stat -e instructions:u,page-faults:u,task-clock:u
+== --version: 300 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=1288.2 p10=1011.8 p90=1680.4 min=919.5 max=3769.7
+round 1 with-gpu-code instructions: median=486597.0 p10=486223.0 p90=487002.0 min=483986.0 max=487550.0
+round 1 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 1 with-gpu-code task_clock_ms: median=0.9 p10=0.7 p90=1.2 min=0.6 max=2.2
+round 1 baseline wall_us: median=1075.5 p10=904.1 p90=1454.1 min=817.7 max=6252.6
+round 1 baseline instructions: median=439994.0 p10=439660.0 p90=440425.0 min=437712.0 max=440886.0
+round 1 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 1 baseline task_clock_ms: median=0.8 p10=0.6 p90=1.1 min=0.5 max=2.3
+round 2 with-gpu-code wall_us: median=1553.9 p10=1139.7 p90=1873.9 min=977.0 max=10562.0
+round 2 with-gpu-code instructions: median=486615.0 p10=486215.0 p90=487003.0 min=483897.0 max=487469.0
+round 2 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 2 with-gpu-code task_clock_ms: median=1.1 p10=0.7 p90=1.4 min=0.6 max=2.1
+round 2 baseline wall_us: median=1329.2 p10=1010.6 p90=1666.0 min=898.9 max=8419.7
+round 2 baseline instructions: median=440032.0 p10=439611.0 p90=440477.0 min=437057.0 max=441057.0
+round 2 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 2 baseline task_clock_ms: median=0.9 p10=0.6 p90=1.2 min=0.5 max=1.6
+round 3 with-gpu-code wall_us: median=1544.0 p10=1115.9 p90=2029.7 min=929.5 max=5034.3
+round 3 with-gpu-code instructions: median=486637.0 p10=486224.0 p90=487023.0 min=483910.0 max=487600.0
+round 3 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=146.0
+round 3 with-gpu-code task_clock_ms: median=1.1 p10=0.7 p90=1.4 min=0.6 max=2.1
+round 3 baseline wall_us: median=1349.1 p10=1002.4 p90=1669.7 min=854.4 max=5226.9
+round 3 baseline instructions: median=440005.0 p10=439652.0 p90=440442.0 min=439379.0 max=440934.0
+round 3 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=120.0
+round 3 baseline task_clock_ms: median=0.9 p10=0.7 p90=1.2 min=0.5 max=1.8
+== --run none: 100 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=15022.1 p10=12771.7 p90=20036.2 min=11501.5 max=27364.8
+round 1 with-gpu-code instructions: median=4154679.0 p10=4018656.0 p90=4255346.0 min=3910335.0 max=4758510.0
+round 1 with-gpu-code page_faults: median=2111.0 p10=2108.0 p90=2115.0 min=2106.0 max=2155.0
+round 1 with-gpu-code task_clock_ms: median=18.2 p10=15.4 p90=23.8 min=14.1 max=31.0
+round 1 baseline wall_us: median=13986.9 p10=11743.0 p90=18480.3 min=10959.0 max=22506.3
+round 1 baseline instructions: median=4098767.0 p10=3940928.0 p90=4168565.0 min=3846676.0 max=4297535.0
+round 1 baseline page_faults: median=2059.0 p10=2054.0 p90=2067.0 min=2042.0 max=2087.0
+round 1 baseline task_clock_ms: median=17.8 p10=15.0 p90=22.5 min=13.5 max=29.4
+round 2 with-gpu-code wall_us: median=13864.2 p10=12164.9 p90=17005.0 min=10747.5 max=24248.1
+round 2 with-gpu-code instructions: median=4126324.0 p10=3977222.0 p90=4219774.0 min=3896780.0 max=4607526.0
+round 2 with-gpu-code page_faults: median=2112.0 p10=2107.0 p90=2115.0 min=2095.0 max=2153.0
+round 2 with-gpu-code task_clock_ms: median=17.2 p10=14.3 p90=21.1 min=13.5 max=27.1
+round 2 baseline wall_us: median=13257.8 p10=11289.1 p90=15517.2 min=10819.2 max=20447.1
+round 2 baseline instructions: median=4013470.0 p10=3897011.0 p90=4143462.0 min=3841350.0 max=4193488.0
+round 2 baseline page_faults: median=2059.0 p10=2054.0 p90=2066.0 min=2049.0 max=2083.0
+round 2 baseline task_clock_ms: median=16.5 p10=13.9 p90=19.7 min=13.2 max=23.7
+round 3 with-gpu-code wall_us: median=12992.2 p10=11725.6 p90=17297.4 min=10429.9 max=28153.5
+round 3 with-gpu-code instructions: median=4085534.0 p10=3933553.0 p90=4213747.0 min=3876000.0 max=4561527.0
+round 3 with-gpu-code page_faults: median=2111.0 p10=2108.0 p90=2115.0 min=2097.0 max=2153.0
+round 3 with-gpu-code task_clock_ms: median=15.7 p10=13.8 p90=20.9 min=12.1 max=25.1
+round 3 baseline wall_us: median=12010.8 p10=10866.2 p90=16338.4 min=10031.2 max=33846.4
+round 3 baseline instructions: median=3993999.0 p10=3871351.0 p90=4139205.0 min=3821004.0 max=4500832.0
+round 3 baseline page_faults: median=2060.0 p10=2055.0 p90=2066.0 min=2041.0 max=2100.0
+round 3 baseline task_clock_ms: median=15.3 p10=13.4 p90=20.5 min=11.6 max=24.6
+# invocation 2, load average: 30.34, 30.36, 42.88
+with-gpu-code: target/release/rvisor-warden (9807376 bytes)
+baseline: target/gpu-bench/rvisor-warden-baseline (9028224 bytes)
+perf: /usr/lib/linux-tools/6.8.0-151-generic/perf stat -e instructions:u,page-faults:u,task-clock:u
+== --version: 300 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=1081.5 p10=964.7 p90=1286.8 min=900.1 max=2505.7
+round 1 with-gpu-code instructions: median=486615.0 p10=486234.0 p90=487014.0 min=485951.0 max=487464.0
+round 1 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 1 with-gpu-code task_clock_ms: median=0.7 p10=0.6 p90=0.9 min=0.6 max=1.6
+round 1 baseline wall_us: median=935.8 p10=851.7 p90=1121.4 min=781.3 max=1802.7
+round 1 baseline instructions: median=440037.0 p10=439617.0 p90=440429.0 min=439281.0 max=440932.0
+round 1 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 1 baseline task_clock_ms: median=0.6 p10=0.6 p90=0.8 min=0.5 max=1.1
+round 2 with-gpu-code wall_us: median=1025.9 p10=924.9 p90=1166.3 min=866.7 max=1545.5
+round 2 with-gpu-code instructions: median=486623.0 p10=486229.0 p90=487067.0 min=483731.0 max=487564.0
+round 2 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 2 with-gpu-code task_clock_ms: median=0.7 p10=0.6 p90=0.8 min=0.6 max=1.6
+round 2 baseline wall_us: median=891.1 p10=804.0 p90=1034.5 min=763.7 max=2256.2
+round 2 baseline instructions: median=440024.0 p10=439639.0 p90=440423.0 min=439326.0 max=440872.0
+round 2 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 2 baseline task_clock_ms: median=0.6 p10=0.5 p90=0.7 min=0.5 max=1.1
+round 3 with-gpu-code wall_us: median=1172.3 p10=987.7 p90=1654.6 min=894.1 max=6999.3
+round 3 with-gpu-code instructions: median=486618.0 p10=486194.0 p90=487100.0 min=484407.0 max=487518.0
+round 3 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 3 with-gpu-code task_clock_ms: median=0.8 p10=0.7 p90=1.2 min=0.6 max=1.6
+round 3 baseline wall_us: median=1006.7 p10=869.3 p90=1437.5 min=811.4 max=11687.3
+round 3 baseline instructions: median=440010.0 p10=439658.0 p90=440456.0 min=439348.0 max=440905.0
+round 3 baseline page_faults: median=115.0 p10=114.0 p90=116.0 min=112.0 max=119.0
+round 3 baseline task_clock_ms: median=0.7 p10=0.6 p90=1.0 min=0.5 max=1.4
+== --run none: 100 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=13492.6 p10=11643.0 p90=24216.9 min=11036.2 max=39386.2
+round 1 with-gpu-code instructions: median=4130965.0 p10=3980309.0 p90=4352804.0 min=3866747.0 max=4720394.0
+round 1 with-gpu-code page_faults: median=2111.0 p10=2105.0 p90=2116.0 min=2091.0 max=2140.0
+round 1 with-gpu-code task_clock_ms: median=16.4 p10=14.0 p90=23.8 min=12.9 max=28.8
+round 1 baseline wall_us: median=12772.0 p10=11142.5 p90=25389.9 min=10326.2 max=31071.8
+round 1 baseline instructions: median=4037974.0 p10=3890768.0 p90=4343857.0 min=3840897.0 max=4847863.0
+round 1 baseline page_faults: median=2060.0 p10=2054.0 p90=2078.0 min=2038.0 max=2098.0
+round 1 baseline task_clock_ms: median=16.2 p10=13.3 p90=23.4 min=12.3 max=28.9
+round 2 with-gpu-code wall_us: median=19507.8 p10=13600.1 p90=47543.2 min=11462.2 max=103991.5
+round 2 with-gpu-code instructions: median=4268186.0 p10=4076853.0 p90=4666642.0 min=3929578.0 max=5007129.0
+round 2 with-gpu-code page_faults: median=2109.0 p10=2092.0 p90=2123.0 min=2090.0 max=2154.0
+round 2 with-gpu-code task_clock_ms: median=22.8 p10=16.1 p90=28.0 min=13.3 max=32.4
+round 2 baseline wall_us: median=18289.9 p10=12745.7 p90=44999.6 min=10794.9 max=87447.1
+round 2 baseline instructions: median=4202190.0 p10=3999771.0 p90=4751783.0 min=3796703.0 max=5347906.0
+round 2 baseline page_faults: median=2058.0 p10=2044.0 p90=2080.0 min=2036.0 max=2123.0
+round 2 baseline task_clock_ms: median=22.7 p10=16.4 p90=27.9 min=13.5 max=32.4
+round 3 with-gpu-code wall_us: median=17226.5 p10=14546.9 p90=21742.6 min=12966.7 max=62470.4
+round 3 with-gpu-code instructions: median=4184852.0 p10=4110240.0 p90=4341061.0 min=3992486.0 max=5195685.0
+round 3 with-gpu-code page_faults: median=2111.0 p10=2106.0 p90=2116.0 min=2093.0 max=2153.0
+round 3 with-gpu-code task_clock_ms: median=21.3 p10=17.5 p90=24.2 min=15.9 max=32.6
+round 3 baseline wall_us: median=16243.8 p10=12882.5 p90=20080.4 min=12313.3 max=47428.9
+round 3 baseline instructions: median=4139511.0 p10=3990386.0 p90=4407847.0 min=3900871.0 max=5037252.0
+round 3 baseline page_faults: median=2059.0 p10=2052.0 p90=2070.0 min=2041.0 max=2123.0
+round 3 baseline task_clock_ms: median=19.9 p10=16.9 p90=23.6 min=13.8 max=31.2
+# end, load average: 27.69, 29.49, 41.91
+```
+
+### Decision
+
+**The no-GPU start does pay for the GPU code. The load-time cost is resolved; its wall-time size on a sandbox start is not pinned down.**
+
+`--version` (exec plus load and relocation):
+- **Instructions:** `+46.6k` user instructions per exec (`440.0k` to `486.6k`, `+10.6 %`). In every round, the p10 to p90 range of one binary lies entirely outside the other's.
+- **Page faults:** `+27` minor page faults per exec (`115` to `142`, no overlap).
+- **Wall time:** the median is `+135` to `+225 µs` (`+14` to `+20 %`) in each of the 6 rounds. The minimum is `+75` to `+119 µs` higher in each round. The direction holds in every round, and the gap is wider than the run-to-run noise of the minima.
+
+`--run none` (the smallest no-GPU sandbox, `~12` to `20 ms`):
+- **Page faults:** `+51` per start (`2,059` to `2,111`, no overlap). That is more than the `+27` of a bare exec. The sandbox's stub processes appear to take part of it; this was not investigated.
+- **Instructions:** the median is `+45k` to `+113k` per round, but the per-round ranges overlap.
+- **Wall time:** the median is `+0.6` to `+1.2 ms` higher in each of the 6 rounds. But round medians move by `6 ms` from one round to the next, and p10 to p90 spans `4` to `34 ms`. So the sign is consistent, but this host cannot pin the size.
+
+The earlier record at `8670215` measured wall time only, at load average 101 to 124. It said the extra data was "never touched" and that the spread spanned `15` to `41 ms`. Both were wrong: the extra data is relocated at every exec, and the smallest p10 to p90 range in that output was `11.9 ms`.
+
+Ways out for the kernel lead to weigh. None of them is built here.
+- **A cargo feature on `rvisor-warden`** (`gpu`, pulling in `rvisor-warden-gpu` and gating the hook in `fs_mount.rs` and the CLI arms). A warden built without it pays nothing. GPU hosts would run a warden built with it.
+- **A non-PIE warden** (`-C relocation-model=static` with static linking, or `-no-pie`). This removes every `R_X86_64_RELATIVE` relocation of the whole binary, the `8,832` that exist today and the `3,388` added here. It is a build-wide change, and it gives up ASLR of the warden image.
+- **Lazy binding does not help.** These are relative relocations, which `ld.so` always applies eagerly. `BIND_NOW` only governs symbol (PLT) relocations.
+
+To be re-run on a quiet host or bare metal, to put a number on the sandbox-start wall time.
 
 ---
 
@@ -1361,3 +1664,40 @@ trial 5: deadline-driven=11.31 ms (timer_switches=2) | 5ms-tick=11.19 ms (timer_
 - **Busy-path wakeups.** Over 5,000 active send+ACK rounds, the deadline-driven thread makes **2–3** voluntary context switches against **5** for the 5 ms tick; elapsed times overlap (`10.70–11.32 ms` vs `10.65–11.19 ms`), confirming no per-op wake storm.
 - **Memory.** The network attach (`NetSubsystem`, `/proc/net`, the timer thread) adds about **1.4 MiB** of `VmRSS` to an idle sandbox: p50 15,372 KiB `[15,288–15,408]` against 13,928 KiB `[13,764–14,020]` with no networking (series spreads 120 KiB and 256 KiB; ranges disjoint by 1,268 KiB). Against the 5 ms build (`15,464–15,704`, spread 240 KiB), this build (`15,248–15,412`, spread 164 KiB) is 180 KiB lower with non-overlapping ranges.
 - **Start-up.** Start to ready p50 is 10.59 ms with networking and 9.13 ms without, but the ranges overlap (`[9.44–17.10]` against `[8.24–19.73]`). Start-up cost is **not decided** at this resolution; a quiet host is needed to settle it.
+
+## Create to Ready through `rvisor-worker` with and without the NIC attach (`worker_net`, M6 demo 5)
+
+Two in-process `rvisor-worker`s, one started with `--net` and one without, drive real `rvisor-warden` processes on the default `SeccompTrapPlatform`. The test plays the control plane for both. Spawns alternate between the two workers: one without a NIC, then one with. Each spawn is timed from writing its `SpawnBatch` to reading its `SpawnReadyEvent(Ready)`; the guest then exits 0 and its exit is read outside the timed window. With `--net` the timed path also covers the worker's attach (connect to the warden's NIC socket, send the shared-memory NIC, `register_sandbox`) and the warden's receipt of the NIC and start of its pump. Each trial is 100 spawns per worker, and an invocation is 3 trials. With `RVISOR_STAGE_TRACE` set, the worker's `nic_attach` -> `nic_attached` stage is reported per job.
+
+- **Command:** `RVISOR_STAGE_TRACE=<fresh file> cargo test --release -p rvisor-warden --test worker_net -- --ignored --nocapture bench`
+- **Commit:** `f9e0c76`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. The host was shared, with a load average of 107–122 from other agents' builds and tests during both invocations.
+- **Exit status:** `0` for both invocations, which ran back to back.
+
+### Raw Output
+
+```text
+run 1
+trial 0 no NIC: create->Ready p50 89.32 ms p90 187.76 ms p99 1865.98 ms (n=100)
+trial 0 NIC   : create->Ready p50 83.56 ms p90 155.63 ms p99 1178.11 ms (n=100)
+trial 1 no NIC: create->Ready p50 60.21 ms p90 118.47 ms p99 249.52 ms (n=100)
+trial 1 NIC   : create->Ready p50 60.56 ms p90 110.74 ms p99 266.91 ms (n=100)
+trial 2 no NIC: create->Ready p50 60.72 ms p90 87.32 ms p99 921.15 ms (n=100)
+trial 2 NIC   : create->Ready p50 63.87 ms p90 104.26 ms p99 269.57 ms (n=100)
+worker NIC attach stage (connect, send NIC, register): p50 127 us p90 170 us p99 5120 us (n=300)
+run 2
+trial 0 no NIC: create->Ready p50 63.79 ms p90 94.53 ms p99 1744.44 ms (n=100)
+trial 0 NIC   : create->Ready p50 71.53 ms p90 103.02 ms p99 2875.46 ms (n=100)
+trial 1 no NIC: create->Ready p50 57.72 ms p90 77.07 ms p99 151.08 ms (n=100)
+trial 1 NIC   : create->Ready p50 59.79 ms p90 88.68 ms p99 111.29 ms (n=100)
+trial 2 no NIC: create->Ready p50 54.97 ms p90 74.85 ms p99 246.10 ms (n=100)
+trial 2 NIC   : create->Ready p50 52.50 ms p90 80.56 ms p99 180.46 ms (n=100)
+worker NIC attach stage (connect, send NIC, register): p50 119 us p90 158 us p99 5335 us (n=300)
+```
+
+### Decision
+
+The end-to-end comparison decides nothing. Create-to-Ready p50 is 55–89 ms without the NIC and 52–84 ms with it. Within a trial the gap is -6 to +8 ms either way, and the trial-to-trial spread (up to 34 ms) is wider than any gap. p99 is set by host load.
+
+The worker's own share of network setup, measured inside the same runs, is 119–127 us p50 and 158–170 us p90: about 0.2% of a 60 ms create. Its p99 of about 5 ms is scheduling delay on the loaded host. This run does not separate the warden's side (receiving the NIC, starting the pump thread); it sits inside the end-to-end numbers above. M6 demo 5 ("network setup adds nothing measurable to create time") holds at this resolution. A quiet host is needed to bound it tighter.

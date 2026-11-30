@@ -45,7 +45,10 @@ mod controls;
 mod os_desc;
 mod rm_alloc;
 mod staged;
+mod upgrade;
 mod uvm;
+
+pub use upgrade::{NvidiaUpgradeState, OsDescPinUpgradeEntry};
 
 // ---------------------------------------------------------------------------
 // NVIDIA ioctl command numbers & constants (public Linux open-gpu ABI values)
@@ -1177,6 +1180,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     uvm_initialized_with_sharing: AtomicBool,
     /// UVM fds whose sharing mode exists only because the proxy forced it.
     uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
+    /// Broker-side directory holding the host nodes (`/dev`).
+    dev_dir: String,
     /// Host device instance per virtual GPU index, as the driver last reported it.
     device_instances: Mutex<BTreeMap<u32, u32>>,
     denied: Mutex<BTreeMap<DeniedCall, u64>>,
@@ -1283,6 +1288,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
+            dev_dir: "/dev".into(),
             device_instances: Mutex::new(BTreeMap::new()),
             denied: Mutex::new(BTreeMap::new()),
             mmap_contexts: Mutex::new(BTreeMap::new()),
@@ -1290,6 +1296,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             pinned: Mutex::new(PinnedExtentTracker::new()),
             client_fds: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Open the host nodes under `dir` instead of `/dev` (paths as the broker sees them).
+    pub fn with_dev_dir(mut self, dir: impl Into<String>) -> Self {
+        self.dev_dir = dir.into();
+        self
     }
 
     /// Length of the mapping `NV_ESC_RM_MAP_MEMORY` (or a mapped `NV01_MEMORY_SYSTEM`
@@ -1508,7 +1520,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     pub fn open_ctl(&self, flags: u32) -> Result<PassthroughFd, PassthroughError> {
         let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
-            "/dev/nvidiactl",
+            &format!("{}/nvidiactl", self.dev_dir),
             VirtualDeviceKind::NvidiaCtl,
             255,
             self.capabilities,
@@ -1534,7 +1546,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 PassthroughError::DeviceNotAssigned(format!("/dev/nvidia{virtual_minor}"))
             })?;
         self.passthrough.open_device_node(
-            &assigned.host_device_path(),
+            &format!("{}/nvidia{}", self.dev_dir, assigned.host_minor),
             VirtualDeviceKind::NvidiaGpu { virtual_minor },
             virtual_minor,
             self.capabilities,
@@ -1547,7 +1559,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     pub fn open_uvm(&self, flags: u32) -> Result<PassthroughFd, PassthroughError> {
         let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
-            "/dev/nvidia-uvm",
+            &format!("{}/nvidia-uvm", self.dev_dir),
             VirtualDeviceKind::NvidiaUvm,
             0,
             self.capabilities,
@@ -1581,7 +1593,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 "/dev/nvidia-caps/nvidia-cap{cap_minor}"
             )));
         }
-        let host_path = format!("/dev/nvidia-caps/nvidia-cap{cap_minor}");
+        let host_path = format!("{}/nvidia-caps/nvidia-cap{cap_minor}", self.dev_dir);
         self.passthrough.open_device_node(
             &host_path,
             VirtualDeviceKind::NvidiaCaps { cap_minor },
@@ -1615,6 +1627,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
+        if self.passthrough.role() != crate::passthrough::BrokerRole::Active {
+            return Err(PassthroughError::StandbyRoleViolation("close_fd"));
+        }
+        let _in_flight = self.passthrough.in_flight_tracker().enter()?;
         let closed = self.passthrough.close_fd(guest_fd)?;
         // The driver freed the clients this descriptor owned, and all under them.
         let clients: Vec<u32> = {
@@ -1688,6 +1704,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         guest_mem: &M,
         fds: &dyn GuestFdTable,
     ) -> Result<i32, PassthroughError> {
+        if self.passthrough.role() != crate::passthrough::BrokerRole::Active {
+            return Err(PassthroughError::StandbyRoleViolation("ioctl"));
+        }
         let res = self.ioctl_inner(
             caller,
             guest_fd,
@@ -1768,6 +1787,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         let creates_state = is_state_creating_ioctl(request, device_kind);
         let _gate_guard = self.gate.enter_operation(helper_bypass, creates_state)?;
+        let _in_flight = self.passthrough.in_flight_tracker().enter()?;
 
         if caller == IoctlCaller::Guest
             && let Some(fd) = &entry

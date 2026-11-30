@@ -272,7 +272,42 @@ fn local_up_sim_and_full_cli_lifecycle() {
 
     let workers = run_cli(&url, Some("test-secret-key"), &["--json", "workers"]);
     assert!(workers.status.success());
-    assert!(String::from_utf8_lossy(&workers.stdout).contains("workers"));
+    let workers_json = parse_json(std::str::from_utf8(&workers.stdout).unwrap()).unwrap();
+    let first_worker = workers_json
+        .as_object()
+        .unwrap()
+        .get("workers")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        first_worker.get("region_id").and_then(JsonValue::as_str),
+        Some("local")
+    );
+    assert_eq!(
+        first_worker.get("az_id").and_then(JsonValue::as_str),
+        Some("local-a")
+    );
+    assert_eq!(
+        first_worker.get("vpc_id").and_then(JsonValue::as_str),
+        Some("vpc-local")
+    );
+    assert_eq!(
+        first_worker.get("cpus").and_then(JsonValue::as_u64),
+        Some(4)
+    );
+    assert_eq!(
+        first_worker.get("mem_mb").and_then(JsonValue::as_u64),
+        Some(4096)
+    );
+
+    let workers_human = run_cli(&url, Some("test-secret-key"), &["workers"]);
+    assert!(workers_human.status.success());
+    let workers_human_out = String::from_utf8_lossy(&workers_human.stdout);
+    assert!(workers_human_out.contains("REGION"));
+    assert!(workers_human_out.contains("AZ"));
+    assert!(workers_human_out.contains("local-a"));
 
     // Exec + snapshot + fork in sim mode.
     let ex = run_cli(
@@ -713,7 +748,40 @@ fn cli_and_sdk_frontend_readonly_surface() {
 
     let cli_workers = run_cli(&url, None, &["frontend", "workers"]);
     assert!(cli_workers.status.success());
-    assert!(String::from_utf8_lossy(&cli_workers.stdout).contains("frontend_readonly_v1"));
+    let cli_workers_out = String::from_utf8_lossy(&cli_workers.stdout);
+    assert!(cli_workers_out.contains("frontend_readonly_v1"));
+    assert!(cli_workers_out.contains("REGION"));
+    assert!(cli_workers_out.contains("AZ"));
+    assert!(cli_workers_out.contains("local-a"));
+
+    let cli_workers_json = run_cli(&url, None, &["--json", "frontend", "workers"]);
+    assert!(cli_workers_json.status.success());
+    let fe_workers_val =
+        parse_json(std::str::from_utf8(&cli_workers_json.stdout).unwrap()).unwrap();
+    let fe_first_worker = fe_workers_val
+        .as_object()
+        .unwrap()
+        .get("workers")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        fe_first_worker.get("region_id").and_then(JsonValue::as_str),
+        Some("local")
+    );
+    assert_eq!(
+        fe_first_worker.get("az_id").and_then(JsonValue::as_str),
+        Some("local-a")
+    );
+    assert_eq!(
+        fe_first_worker.get("cpus").and_then(JsonValue::as_u64),
+        Some(4)
+    );
+    assert_eq!(
+        fe_first_worker.get("mem_mb").and_then(JsonValue::as_u64),
+        Some(4096)
+    );
 
     let cli_quotas = run_cli(&url, None, &["--json", "quotas", "--tenant-id", "1"]);
     assert!(cli_quotas.status.success());
