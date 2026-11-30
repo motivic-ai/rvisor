@@ -23,6 +23,8 @@
 //!    512 KiB drop-tail queue (the warden-switch NIC ring), against an unbounded queue, in
 //!    virtual time: slow start overshoots the queue, and recovery must not need an RTO.
 //!    `-- burst` runs only this section.
+//! 9. Handshakes through a listener (connect, accept, reset) with other listeners bound, which
+//!    is the listener lookup unmatched SYNs take. `-- accept` runs only this section.
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -852,6 +854,56 @@ fn bench_netstack_rtt(rounds: usize) -> (f64, f64) {
     (percentile(&samples, 0.50), percentile(&samples, 0.99))
 }
 
+/// Microseconds per handshake: connect, accept and reset `rounds` connections to one listener
+/// while `others` listeners are bound on other ports.
+fn bench_accept(others: u16, rounds: usize) -> f64 {
+    let mut link = TwoNodeLink::new(TcpConfig {
+        checksum: ChecksumMode::Offloaded,
+        ..TcpConfig::default()
+    });
+    for port in 0..others {
+        let s = link.b.tcp_socket(AF_INET).unwrap();
+        link.b
+            .tcp_bind(s, SocketAddr::v4(0, 0, 0, 0, 8000 + port))
+            .unwrap();
+        link.b.tcp_listen(s, 8).unwrap();
+    }
+    let srv = link.b.tcp_socket(AF_INET).unwrap();
+    link.b
+        .tcp_bind(srv, SocketAddr::v4(0, 0, 0, 0, 7000))
+        .unwrap();
+    link.b.tcp_listen(srv, 64).unwrap();
+    let mut linger = [0u8; 8];
+    linger[..4].copy_from_slice(&1i32.to_ne_bytes());
+    let t = Instant::now();
+    for _ in 0..rounds {
+        let cli = link.a.tcp_socket(AF_INET).unwrap();
+        link.a
+            .tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7000), link.now_us)
+            .unwrap();
+        link.pump(8);
+        let (conn, _) = link.b.tcp_accept(srv).expect("accepted");
+        let _ = link.a.tcp_setsockopt(cli, 1, 13, &linger, link.now_us);
+        let _ = link.a.tcp_close(cli, link.now_us);
+        link.pump(8);
+        let _ = link.b.tcp_close(conn, link.now_us);
+    }
+    t.elapsed().as_secs_f64() * 1e6 / rounds as f64
+}
+
+fn run_accept_section() {
+    println!(
+        "## 8. Handshakes through a listener (connect, accept, reset; 20,000 per rep, 7 reps: median [min-max])"
+    );
+    println!("| Other listeners bound | us per handshake |");
+    println!("|---:|---:|");
+    for others in [0u16, 16, 256] {
+        let mut v: Vec<f64> = (0..7).map(|_| bench_accept(others, 20_000)).collect();
+        v.sort_by(f64::total_cmp);
+        println!("| {others} | {:.3} [{:.3}-{:.3}] |", v[3], v[0], v[6]);
+    }
+}
+
 fn run_netstack_section() {
     const REPS: usize = 7;
     println!(
@@ -1141,6 +1193,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "netstack") {
         run_netstack_section();
+        return;
+    }
+    if args.iter().any(|a| a == "accept") {
+        run_accept_section();
         return;
     }
 
