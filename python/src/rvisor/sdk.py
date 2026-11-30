@@ -130,11 +130,16 @@ from .types import (
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
+    IssuedServiceToken,
     JobRuntime,
     JobTier,
     PreemptionOutcome,
+    RevokedServiceToken,
     SandboxExit,
     SandboxInfo,
+    ServiceAuthMode,
+    ServiceTokenList,
+    ServiceTokenMetadata,
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
@@ -602,9 +607,12 @@ class Sandbox:
                 spec_digest=spec_digest,
                 image_digest=image_digest,
             )
+            create_mode = CreateMode.CLONE if isinstance(image, Snapshot) else CreateMode.CREATE
+            if isinstance(image, Snapshot):
+                img_name = None
             self._info = self._client.create_sandbox(
                 request_id=request_id,
-                mode=CreateMode.CREATE,
+                mode=create_mode,
                 manifest_digest=m_dig,
                 spec_digest=s_dig,
                 image_digest=i_dig,
@@ -681,25 +689,73 @@ class Sandbox:
         return cls(client=c, _info=info, _track=False)
 
     @classmethod
-    def resume(
+    def clone(
         cls,
-        job_id: str,
+        snapshot: Snapshot | str,
         *,
         request_id: str | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        name: str | None = None,
         wait_ready: bool | None = None,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Resume a previously stopped sandbox by job ID."""
+        """Clone a new sandbox from a `Snapshot` or 64-hex `manifest_digest`."""
+        m_dig = (
+            validate_digest(snapshot.manifest_digest, "manifest_digest")
+            if isinstance(snapshot, Snapshot)
+            else validate_digest(snapshot, "manifest_digest")
+        )
+        c = _get_default_client(client=client, app=app)
+        info = c.create_sandbox(
+            request_id=request_id,
+            mode=CreateMode.CLONE,
+            manifest_digest=m_dig,
+            tier=tier,
+            preemption_outcome=preemption_outcome,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+            name=name,
+            wait_ready=wait_ready,
+        )
+        return cls(app=app, client=c, _info=info, _track=True)
+
+    @classmethod
+    def resume(
+        cls,
+        job_id: str,
+        *,
+        manifest_digest: str | Snapshot | None = None,
+        request_id: str | None = None,
+        tier: str | JobTier = JobTier.ON_DEMAND,
+        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        name: str | None = None,
+        wait_ready: bool | None = None,
+        app: App | None = None,
+        client: Client | None = None,
+    ) -> Sandbox:
+        """Resume a previously stopped sandbox by job ID (and optional manifest digest / `Snapshot`)."""
+        m_dig: str | None = None
+        if isinstance(manifest_digest, Snapshot):
+            m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")
+        elif manifest_digest is not None:
+            m_dig = validate_digest(manifest_digest, "manifest_digest")
         c = _get_default_client(client=client, app=app)
         info = c.create_sandbox(
             request_id=request_id,
             mode=CreateMode.RESUME,
             job_id=validate_job_id(job_id),
+            manifest_digest=m_dig,
             tier=tier,
             preemption_outcome=preemption_outcome,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+            name=name,
             wait_ready=wait_ready,
         )
         return cls(app=app, client=c, _info=info, _track=True)
@@ -1299,6 +1355,7 @@ class _IngressNamespace:
         network_id: int | None = None,
         exposure_mode: str = "shared_proxy",
         tls_mode: str = "terminate",
+        auth_mode: str | ServiceAuthMode | None = None,
         cert_id: int | None = None,
         tenant_id: int | None = None,
         client: Client | None = None,
@@ -1310,6 +1367,7 @@ class _IngressNamespace:
             network_id=network_id,
             exposure_mode=exposure_mode,
             tls_mode=tls_mode,
+            auth_mode=auth_mode,
             cert_id=cert_id,
             tenant_id=tenant_id,
         )
@@ -1401,6 +1459,77 @@ class _IngressNamespace:
         return _get_default_client(client=client).get_cert(cert_id, tenant_id=tenant_id)
 
 
+class _TokensNamespace:
+    """Service and workspace bearer token management (`rvisor.tokens.*`)."""
+
+    @staticmethod
+    def issue_service_token(
+        service_id: str,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IssuedServiceToken:
+        return _get_default_client(client=client).issue_service_token(
+            service_id, label=label, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def list_service_tokens(
+        service_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> ServiceTokenList:
+        return _get_default_client(client=client).list_service_tokens(
+            service_id, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def revoke_service_token(
+        service_id: str,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> RevokedServiceToken:
+        return _get_default_client(client=client).revoke_service_token(
+            service_id, token_id, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def issue_workspace_service_token(
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IssuedServiceToken:
+        return _get_default_client(client=client).issue_workspace_service_token(
+            label=label, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def list_workspace_service_tokens(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> ServiceTokenList:
+        return _get_default_client(client=client).list_workspace_service_tokens(
+            tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def revoke_workspace_service_token(
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> RevokedServiceToken:
+        return _get_default_client(client=client).revoke_workspace_service_token(
+            token_id, tenant_id=tenant_id
+        )
+
+
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
 
@@ -1408,6 +1537,7 @@ class _RvisorNamespace:
     aliases = _AliasesNamespace()
     tenants = _TenantsNamespace()
     ingress = _IngressNamespace()
+    tokens = _TokensNamespace()
 
     App = App
     Sandbox = Sandbox
@@ -1448,6 +1578,11 @@ class _RvisorNamespace:
     DeleteIngressRouteResponse = DeleteIngressRouteResponse
     IngressLookupResponse = IngressLookupResponse
     CustomDomainRecord = CustomDomainRecord
+    ServiceAuthMode = ServiceAuthMode
+    ServiceTokenMetadata = ServiceTokenMetadata
+    IssuedServiceToken = IssuedServiceToken
+    ServiceTokenList = ServiceTokenList
+    RevokedServiceToken = RevokedServiceToken
     AcmeChallenge = AcmeChallenge
     StoreCertificateRequest = StoreCertificateRequest
     CertificateMetadata = CertificateMetadata

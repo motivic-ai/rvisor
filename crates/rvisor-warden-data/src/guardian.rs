@@ -581,6 +581,53 @@ impl LeaseGuardian {
         )
     }
 
+    /// Reject a resumed/handed-over lease that failed server-side verification (e.g., expired or
+    /// taken by another holder during handover).
+    ///
+    /// Atomically drops the lease so it can never be resurrected, latches [`Self::is_frozen`] to
+    /// `true`, and invokes the registered breach callback outside all internal locks.
+    pub fn reject_unverified_lease(
+        &self,
+        object_id: u64,
+        resource: &str,
+        now: Instant,
+    ) -> Option<DeadlineBreachEvent> {
+        let rec = self.drop_lease(object_id, resource)?;
+        let ev = DeadlineBreachEvent {
+            object_id: rec.object_id,
+            resource: rec.resource,
+            kind: rec.kind,
+            fencing_token: rec.fencing_token,
+            monotonic_deadline: rec.monotonic_deadline,
+            wall_deadline_ms: rec.wall_deadline_ms,
+            safety_margin: rec.safety_margin,
+            detected_at: now,
+        };
+        self.record_handover_expiry(std::slice::from_ref(&ev));
+        Some(ev)
+    }
+
+    /// Latch [`Self::is_frozen`] and deliver breach events for leases that expired during a
+    /// warden handover window (invoked outside all table locks).
+    pub(crate) fn record_handover_expiry(&self, events: &[DeadlineBreachEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        self.inner.frozen.store(true, Ordering::Release);
+        let cb = self
+            .inner
+            .on_breach
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = cb {
+            for ev in events {
+                callback(ev);
+            }
+        }
+        self.inner.notify_watchdog();
+    }
+
     /// Release one acquisition of `(object_id, resource)`.
     ///
     /// For reentrant `RLock` with `reentrant_depth > 1`, decrements the depth and keeps the lease

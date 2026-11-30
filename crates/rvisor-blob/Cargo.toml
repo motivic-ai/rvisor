@@ -9,6 +9,7 @@ readme.workspace = true
 
 [dependencies]
 lz4_flex = { workspace = true }
+ring = { workspace = true }
 rotary-sha256 = { workspace = true }
 rustls = { workspace = true }
 rvisor-protocol = { workspace = true }

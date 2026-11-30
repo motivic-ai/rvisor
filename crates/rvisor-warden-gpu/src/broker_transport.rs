@@ -522,24 +522,7 @@ impl BrokerTransport for GpuioBrokerTransport {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMapping, PassthroughError> {
-        if prot.exec() {
-            return Err(PassthroughError::InvalidArgument(
-                "map_transient forbids PROT_EXEC".into(),
-            ));
-        }
-        let mut linux_prot = 0u32;
-        if prot.read() {
-            linux_prot |= LINUX_PROT_READ;
-        }
-        if prot.write() {
-            linux_prot |= LINUX_PROT_WRITE;
-        }
-        if linux_prot == 0 {
-            return Err(PassthroughError::InvalidArgument(
-                "map_transient requires PROT_READ and/or PROT_WRITE".into(),
-            ));
-        }
-
+        let linux_prot = validate_transient_prot(prot)?;
         let bfd = self.resolve_region_fd(extent.region)?;
         let info = self
             .client
@@ -550,6 +533,42 @@ impl BrokerTransport for GpuioBrokerTransport {
             broker_va: info.broker_va,
             len: info.len,
         })
+    }
+
+    fn map_transient_runs(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        match extents {
+            [] => Err(PassthroughError::InvalidArgument(
+                "map_transient_runs requires at least one extent".into(),
+            )),
+            [single] => self.map_transient(*single, prot),
+            runs => {
+                let linux_prot = validate_transient_prot(prot)?;
+                let mut scatter = Vec::with_capacity(runs.len());
+                for run in runs {
+                    let bfd = self.resolve_region_fd(run.region)?;
+                    scatter.push(rvisor_warden_gpuio::TransientScatterRun {
+                        fd: BrokerFd(bfd.0),
+                        offset: run.offset,
+                        len: run.len,
+                    });
+                }
+                let info = self
+                    .client
+                    .map_transient_scatter(&scatter, linux_prot)
+                    .map_err(|e| {
+                        map_broker_error("map_transient_scatter", e, self.arena_capacity())
+                    })?;
+                Ok(TransientMapping {
+                    id: TransientMapId(info.mapping_id.0),
+                    broker_va: info.broker_va,
+                    len: info.len,
+                })
+            }
+        }
     }
 
     fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError> {
@@ -699,6 +718,27 @@ impl BrokerTransport for GpuioBrokerTransport {
         }
         Ok(res.ret)
     }
+}
+
+fn validate_transient_prot(prot: Prot) -> Result<u32, PassthroughError> {
+    if prot.exec() {
+        return Err(PassthroughError::InvalidArgument(
+            "map_transient forbids PROT_EXEC".into(),
+        ));
+    }
+    let mut linux_prot = 0u32;
+    if prot.read() {
+        linux_prot |= LINUX_PROT_READ;
+    }
+    if prot.write() {
+        linux_prot |= LINUX_PROT_WRITE;
+    }
+    if linux_prot == 0 {
+        return Err(PassthroughError::InvalidArgument(
+            "map_transient requires PROT_READ and/or PROT_WRITE".into(),
+        ));
+    }
+    Ok(linux_prot)
 }
 
 fn map_alloc_error(
