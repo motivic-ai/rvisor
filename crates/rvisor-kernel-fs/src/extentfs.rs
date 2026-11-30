@@ -1316,7 +1316,10 @@ impl ExtentFileHandle {
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
         if self.is_base_file && self.image.direct_reads() && !self.is_dirty() {
-            return self.read_base(offset, dst);
+            let n = self.read_base(offset, dst)?;
+            if !self.is_dirty() {
+                return Ok(n);
+            }
         }
         self.content_host.read_file(self.fc, offset, dst)
     }
@@ -1330,13 +1333,13 @@ impl ExtentFileHandle {
         let mut pos = offset;
         let first = self
             .units
-            .partition_point(|u| u.file_offset + u.len <= offset);
+            .partition_point(|u| u.file_offset.saturating_add(u.len) <= offset);
         for u in self.units[first..]
             .iter()
             .take_while(|u| u.file_offset < end)
         {
             let start = u.file_offset.max(pos);
-            let stop = (u.file_offset + u.len).min(end);
+            let stop = u.file_offset.saturating_add(u.len).min(end);
             dst[(pos - offset) as usize..(start - offset) as usize].fill(0);
             let out = &mut dst[(start - offset) as usize..(stop - offset) as usize];
             let blob_off = u.blob_offset + (start - u.file_offset);
