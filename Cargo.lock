@@ -1386,6 +1386,8 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rvisor-blob",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
