@@ -9,12 +9,20 @@
 //! sysfs/CPUID/PCI facts at `Hello` purely to verify against the registry. Owned by the `control`
 //! swath.
 
+pub mod catalog;
 pub mod hillclimb;
 pub mod manifest;
 pub mod probe;
 pub mod registry;
 pub mod verify;
 pub mod version;
+
+pub use catalog::{
+    AmiGateError, AmiRolloutDecision, AmiRolloutGate, AmiSignerKey, AmiTrustedKey,
+    CATALOG_SCHEMA_VERSION, CatalogError, KNOWN_ARM64_CPU_CAPS_MASK, KNOWN_X86_CPU_CAPS_MASK,
+    MAX_CATALOG_JSON_BYTES, MAX_CATALOG_PROFILES, MIN_MEMORY_MIB, MachineCatalogSnapshot,
+    SignedAmiBundle, validate_profile,
+};
 
 pub use hillclimb::{
     HillclimbError, HillclimbPolicy, HillclimbReport, HillclimbVerdict, StageDelta,

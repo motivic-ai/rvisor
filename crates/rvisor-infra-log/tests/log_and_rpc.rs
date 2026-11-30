@@ -78,6 +78,7 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
         },
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 
@@ -861,6 +862,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             exit: Some(exit),
             exit_count: 1,
             last_snapshot: Some([0x77; 32]),
+            incarnation: 2,
         },
         ControlMessage::QueryJobReply {
             found: false,
@@ -875,6 +877,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             exit: None,
             exit_count: 0,
             last_snapshot: None,
+            incarnation: 0,
         },
         ControlMessage::ListJobs,
         ControlMessage::ListJobsReply {
@@ -2728,6 +2731,7 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit: None,
         exit_count: 0,
         last_snapshot: None,
+        incarnation: 0,
     };
     let bytes_none = reply_none.encode_frame(1).unwrap();
     let (_, decoded_none) = ControlMessage::decode_frame(&bytes_none).unwrap();
@@ -2746,6 +2750,7 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit: None,
         exit_count: 1,
         last_snapshot: Some([0xEE; 32]),
+        incarnation: 0,
     };
     let bytes_some = reply_some.encode_frame(2).unwrap();
     // Adding Some(digest) appends exactly 1 presence byte + 32 digest bytes.

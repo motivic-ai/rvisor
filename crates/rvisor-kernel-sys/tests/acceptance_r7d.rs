@@ -12,9 +12,7 @@ use std::time::Duration;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use rvisor_kernel_abi::signal::{SIGUSR1, SigInfo};
-use rvisor_kernel_abi::time::{
-    CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, NANOS_PER_SEC, Timespec,
-};
+use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, CLOCK_REALTIME, NANOS_PER_SEC, Timespec};
 use rvisor_kernel_arch::arm64::syscall;
 use rvisor_kernel_core::host;
 use rvisor_kernel_sys::{
@@ -244,10 +242,11 @@ fn r7d_clock_gettime_reads_host_clocks_and_marks_guest_page_dirty() {
         "realtime {real_got} outside [{real_before}, {real_after}]"
     );
 
-    // Unsupported clock IDs return -EINVAL; unmapped pointer returns -EFAULT.
+    // Unknown clock IDs (`MAX_CLOCKS`, 99, a CPU-clock id with the fd-clock
+    // encoding) return -EINVAL; unmapped pointer returns -EFAULT.
     {
         let mut ctx = env.make_ctx();
-        for bad_clock in [CLOCK_PROCESS_CPUTIME_ID as u64, 99, u64::MAX] {
+        for bad_clock in [16, 99, u64::MAX] {
             assert_eq!(
                 dispatch_syscall_arm64(
                     syscall::SYS_CLOCK_GETTIME as usize,

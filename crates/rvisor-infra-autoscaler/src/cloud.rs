@@ -112,6 +112,8 @@ pub enum NoticeSource {
     ImdsV2,
     EventBridge,
     OnDemandPreemption,
+    GcpMetadata,
+    AzureScheduledEvents,
     Manual,
 }
 
