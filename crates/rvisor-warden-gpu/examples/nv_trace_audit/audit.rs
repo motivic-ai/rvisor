@@ -1172,6 +1172,8 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
             uuid: GpuUuid(uuids.get(i).copied().unwrap_or([i as u8 + 1; 16])),
             total_vram_bytes: 1 << 35,
             mig_slice: None,
+            guest_uuid: None,
+            guest_pci: None,
         })
         .collect();
     let mut a = Audit {

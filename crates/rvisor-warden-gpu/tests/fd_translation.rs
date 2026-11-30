@@ -26,7 +26,7 @@ use rvisor_warden_gpu::abi::structs::{
 };
 use rvisor_warden_gpu::abi::{NvHandle, NvP64, NvUuid};
 use rvisor_warden_gpu::nvidia::{
-    GpuUuid, HostGpuConfig, IoctlCaller, MigSliceAssignment, NvidiaProxy,
+    DeniedCall, GpuUuid, HostGpuConfig, IoctlCaller, MigSliceAssignment, NvidiaProxy,
     UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE, UVM_INITIALIZE, UvmInitializeParams,
 };
 use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -146,6 +146,8 @@ impl Rig {
                 mig_uuid: GpuUuid(MIG_UUID),
                 memory_bytes: 1 << 33,
             }),
+            guest_uuid: None,
+            guest_pci: None,
         };
         let proxy = NvidiaProxy::with_driver_version_str(
             FakeDriver::new(),
@@ -520,11 +522,8 @@ fn rm_control_relocates_nested_params_and_translates_os_unix_fd_controls() {
 
     let before = rig.dispatched();
     for (cmd, size, nested_fd) in [
-        // Enumeration controls need real-layout filters first.
-        (c::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, 128, 0),
-        // Topology leaks and unported Custom controls.
-        (c::NV2080_CTRL_CMD_GPU_GET_ID, 4, 0),
-        (c::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION, 40, 0),
+        // Topology leaks: refused with a status, as gVisor refuses a control.
+        (c::NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS, 4, 0),
         // Wrong paramsSize, unknown fd, wrong fd class.
         (
             c::NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
@@ -542,7 +541,14 @@ fn rm_control_relocates_nested_params_and_translates_os_unix_fd_controls() {
         put_i32(&mut nested, fd_in_nested, nested_fd);
         rig.put(B, &nested);
         rig.put(A, &ctl54(cmd, size).to_bytes());
-        assert!(rig.ioctl(&rig.ctl, req, 32).is_err(), "cmd 0x{cmd:x}");
+        let ret = rig.ioctl(&rig.ctl, req, 32);
+        let status = Nvos54Parameters::from_bytes(&rig.get(A, 32))
+            .unwrap()
+            .status;
+        assert!(
+            ret.is_err() || (ret == Ok(0) && status == c::NV_ERR_NOT_SUPPORTED),
+            "cmd 0x{cmd:x}: {ret:?} status 0x{status:x}"
+        );
     }
     assert_eq!(rig.dispatched(), before);
 }
@@ -607,7 +613,7 @@ fn rm_alloc_os_event_translates_nested_event_fd_and_other_real_classes_fail_clos
 
     let before = rig.dispatched();
     // pRightsRequested, a non-frontend event fd, and real-layout classes without a
-    // ported handler (here NV01_DEVICE_0 over NVOS64) never reach the driver.
+    // ported handler (here NV_MEMORY_MULTICAST_FABRIC over NVOS64) never reach the driver.
     let rights = Nvos64Parameters {
         h_root: NvHandle(CLIENT),
         h_object_parent: NvHandle(DEVICE),
@@ -636,15 +642,17 @@ fn rm_alloc_os_event_translates_nested_event_fd_and_other_real_classes_fail_clos
         rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC, 48), 48)
             .is_err()
     );
-    let device = Nvos64Parameters {
-        h_class: c::NV01_DEVICE_0.raw(),
+    let unported = Nvos64Parameters {
+        h_class: c::NV_MEMORY_MULTICAST_FABRIC.raw(),
         ..plain
     };
-    rig.put(A, &device.to_bytes());
-    assert!(matches!(
+    rig.put(A, &unported.to_bytes());
+    assert_eq!(
         rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC, 48), 48),
-        Err(PassthroughError::IoctlDenied { .. })
-    ));
+        Ok(0)
+    );
+    let out = Nvos64Parameters::from_bytes(&rig.get(A, 48)).unwrap();
+    assert_eq!(out.status, c::NV_ERR_INVALID_CLASS);
     assert_eq!(rig.dispatched(), before);
 }
 
@@ -770,19 +778,16 @@ fn uvm_register_family_translates_rm_ctrl_fd_and_uuid_and_restores_guest_bytes()
     map.per_gpu_attributes[0].gpu_uuid = NvUuid { uuid: MIG_UUID };
     let map = map.to_bytes();
 
-    // Guest VAs in the broker's va_space: denied until the native probe, even when valid.
+    // Forwarded as gVisor forwards them: the VAs are the guest's, in the UVM VA space.
     let before = rig.dispatched();
     for (cmd, bytes) in [
         (c::UVM_REGISTER_CHANNEL, channel),
         (c::UVM_MAP_EXTERNAL_ALLOCATION, map),
     ] {
         rig.put(A, &bytes);
-        assert!(matches!(
-            rig.ioctl(&rig.uvm, u64::from(cmd), bytes.len()),
-            Err(PassthroughError::IoctlDenied { .. })
-        ));
+        assert_eq!(rig.ioctl(&rig.uvm, u64::from(cmd), bytes.len()), Ok(0));
     }
-    assert_eq!(rig.dispatched(), before);
+    assert_eq!(rig.dispatched(), before + 2);
 
     for (cmd, bytes, fd_off) in [
         (
@@ -1106,12 +1111,19 @@ fn real_layout_rm_control_denies_host_instance_uuid_controls() {
             status: 0,
         };
         rig.put(A, &p.to_bytes());
-        assert!(matches!(
+        assert_eq!(
             rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_CONTROL, 32), 32),
-            Err(PassthroughError::IoctlDenied { .. })
-        ));
+            Ok(0)
+        );
+        let out = Nvos54Parameters::from_bytes(&rig.get(A, 32)).unwrap();
+        assert_eq!(out.status, c::NV_ERR_NOT_SUPPORTED);
     }
     assert_eq!(rig.dispatched(), before);
+    assert!(
+        rig.proxy
+            .denied_calls()
+            .contains(&(DeniedCall::Control(c::NVC638_CTRL_CMD_GET_UUID), 1))
+    );
 }
 
 #[test]

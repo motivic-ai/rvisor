@@ -1947,7 +1947,25 @@ impl TcpShard {
                     self.recompute_rcv_wnd(idx, &mut hot, &mut meta);
 
                     // Delayed ACK vs immediate ACK logic:
-                    opts.unacked_data_segs = opts.unacked_data_segs.saturating_add(1);
+                    // A GSO/GRO super-packet (or coalesced OOO delivery) carries multiple
+                    // wire segments; count receive-MSS-sized segments so it ACKs immediately
+                    // rather than stalling for the 40ms delayed-ACK timer.
+                    let rcv_mss = {
+                        let base = if tuple.local_mss > 0 {
+                            tuple.local_mss as u32
+                        } else {
+                            self.calc_local_mss(tuple.ip_version, opts.maxseg_override) as u32
+                        };
+                        let opt_overhead: u32 = if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
+                            12
+                        } else {
+                            0
+                        };
+                        base.saturating_sub(opt_overhead).max(64) as usize
+                    };
+                    let segs_delivered =
+                        delivered_bytes.div_ceil(rcv_mss).min(u8::MAX as usize) as u8;
+                    opts.unacked_data_segs = opts.unacked_data_segs.saturating_add(segs_delivered);
                     let quickack = (opts.opt_flags & OPT_FLAG_QUICKACK) != 0;
                     if !self.config.enable_delayed_ack || quickack || opts.unacked_data_segs >= 2 {
                         send_immediate_ack = true;
