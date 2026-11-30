@@ -1169,6 +1169,12 @@ dependencies = [
 [[package]]
 name = "rvisor-infra-svid"
 version = "0.1.0"
+dependencies = [
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "rvisor-protocol",
+]
 
 [[package]]
 name = "rvisor-infra-volume"
