@@ -37,6 +37,8 @@ const CMD_EXPIRE_LEASES: u8 = 5;
 const CMD_SET_GROUP_REPLICAS: u8 = 6;
 const CMD_MARK_DRAIN_COMPLETED: u8 = 7;
 const CMD_UPDATE_REGION_STATUS: u8 = 8;
+const CMD_MARK_CORDONED: u8 = 9;
+const CMD_UNCORDON_WORKER: u8 = 10;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR_WORKER_NOT_FOUND: u8 = 1;
@@ -116,6 +118,18 @@ pub enum MembershipCommand {
         expected_epoch: Option<u64>,
         updated_at_unix_ms: u64,
         reason: String,
+    },
+    /// Ops-cordon a worker (`Active -> Cordoned`, idempotent if already `Cordoned`).
+    /// Rejects `Departed` and `Draining` workers and fences on exact `lease_term`.
+    MarkCordoned {
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    },
+    /// Uncordon an ops-cordoned worker (`Cordoned -> Active`, idempotent if already `Active`).
+    /// Rejects `Departed` and `Draining` workers and fences on exact `lease_term`.
+    UncordonWorker {
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
     },
 }
 
@@ -214,6 +228,22 @@ impl MembershipCommand {
                 put_u64(&mut out, *updated_at_unix_ms);
                 put_str(&mut out, reason, "cmd_update_region_status.reason")?;
             }
+            Self::MarkCordoned {
+                worker_id,
+                lease_term,
+            } => {
+                out.push(CMD_MARK_CORDONED);
+                put_u64(&mut out, *worker_id);
+                put_u64(&mut out, lease_term.0);
+            }
+            Self::UncordonWorker {
+                worker_id,
+                lease_term,
+            } => {
+                out.push(CMD_UNCORDON_WORKER);
+                put_u64(&mut out, *worker_id);
+                put_u64(&mut out, lease_term.0);
+            }
         }
         Ok(out)
     }
@@ -283,6 +313,14 @@ impl MembershipCommand {
                 expected_epoch: cur.get_opt_u64("cmd_update_region_status.expected_epoch")?,
                 updated_at_unix_ms: cur.get_u64()?,
                 reason: cur.get_str("cmd_update_region_status.reason")?,
+            },
+            CMD_MARK_CORDONED => Self::MarkCordoned {
+                worker_id: cur.get_u64()?,
+                lease_term: LeaseTerm(cur.get_u64()?),
+            },
+            CMD_UNCORDON_WORKER => Self::UncordonWorker {
+                worker_id: cur.get_u64()?,
+                lease_term: LeaseTerm(cur.get_u64()?),
             },
             other => {
                 return Err(WireError::InvalidDiscriminant {
@@ -821,6 +859,76 @@ impl MembershipStateMachine {
                 let mut out = Vec::with_capacity(128);
                 out.push(REPLY_OK);
                 if let Err(e) = put_region_status_record(&mut out, &record) {
+                    return encode_invalid_reply(&e.to_string());
+                }
+                out
+            }
+
+            MembershipCommand::MarkCordoned {
+                worker_id,
+                lease_term,
+            } => {
+                let Some(rec) = self.workers.get_mut(&worker_id) else {
+                    return encode_not_found_reply(worker_id);
+                };
+                if rec.lease_term != lease_term {
+                    return encode_stale_lease_reply(worker_id, rec.lease_term, lease_term);
+                }
+                match rec.status {
+                    WorkerStatus::Departed { reason } => {
+                        return encode_departed_reply(worker_id, rec.lease_term, reason);
+                    }
+                    WorkerStatus::Draining { .. } => {
+                        return encode_invalid_reply("cannot cordon a draining worker");
+                    }
+                    WorkerStatus::Cordoned => {}
+                    WorkerStatus::Active => {
+                        rec.status = WorkerStatus::Cordoned;
+                        self.publish_event(MembershipEvent::WorkerCordoned {
+                            worker_id,
+                            lease_term,
+                        });
+                    }
+                }
+                let cloned = self.workers[&worker_id].clone();
+                let mut out = Vec::with_capacity(256);
+                out.push(REPLY_OK);
+                if let Err(e) = put_worker_record(&mut out, &cloned) {
+                    return encode_invalid_reply(&e.to_string());
+                }
+                out
+            }
+
+            MembershipCommand::UncordonWorker {
+                worker_id,
+                lease_term,
+            } => {
+                let Some(rec) = self.workers.get_mut(&worker_id) else {
+                    return encode_not_found_reply(worker_id);
+                };
+                if rec.lease_term != lease_term {
+                    return encode_stale_lease_reply(worker_id, rec.lease_term, lease_term);
+                }
+                match rec.status {
+                    WorkerStatus::Departed { reason } => {
+                        return encode_departed_reply(worker_id, rec.lease_term, reason);
+                    }
+                    WorkerStatus::Draining { .. } => {
+                        return encode_invalid_reply("cannot uncordon a draining worker");
+                    }
+                    WorkerStatus::Active => {}
+                    WorkerStatus::Cordoned => {
+                        rec.status = WorkerStatus::Active;
+                        self.publish_event(MembershipEvent::WorkerUncordoned {
+                            worker_id,
+                            lease_term,
+                        });
+                    }
+                }
+                let cloned = self.workers[&worker_id].clone();
+                let mut out = Vec::with_capacity(256);
+                out.push(REPLY_OK);
+                if let Err(e) = put_worker_record(&mut out, &cloned) {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out

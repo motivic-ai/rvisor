@@ -33,7 +33,10 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FsContext, Mount, ThreadGroup};
-use rvisor_kernel_fs::{AttrFileStore, AttrNotifier, AttrTree, Filesystem, MountFlags, Vfs};
+use rvisor_kernel_fs::{
+    AttrFileStore, AttrNotifier, AttrTree, CreateInodeSpec, FileKind, FileOps, Filesystem,
+    MountFlags, Vfs,
+};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
@@ -94,6 +97,18 @@ impl GuestFsConfig {
         self.sandbox_epoch = sandbox_epoch;
         self
     }
+}
+
+/// Specification of a custom character-device node added under `/run/rvisor` via
+/// [`GuestFs::add_custom_node`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CustomNodeSpec {
+    /// Permission bits (`0o777` mask).
+    pub mode: u32,
+    /// Character device number (`makedev(major, minor)`).
+    pub rdev: u64,
+    /// [`FileOps`] dispatch slot; must be at or above [`FileKind::CUSTOM_BASE`].
+    pub kind: FileKind,
 }
 
 /// Warden-side coordinator and synthetic filesystem backing `/run/rvisor`.
@@ -272,6 +287,33 @@ impl GuestFs {
     #[inline]
     pub fn filesystem(&self) -> Arc<Filesystem> {
         self.tree.filesystem()
+    }
+
+    /// Add a custom character-device node under `/run/rvisor/<name>` and register its
+    /// [`FileOps`] on `vfs`.
+    ///
+    /// `spec.kind` must be at or above [`FileKind::CUSTOM_BASE`], and `name` must be a single
+    /// non-empty path component without `/` (nor `.` or `..`). The directory entry is created
+    /// before registering `ops` on `vfs`, so a collision (`EEXIST`) leaves `vfs` untouched.
+    pub fn add_custom_node(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        name: &[u8],
+        spec: CustomNodeSpec,
+        ops: Arc<dyn FileOps>,
+    ) -> Result<(), Errno> {
+        if spec.kind.0 < FileKind::CUSTOM_BASE {
+            return Err(Errno::EINVAL);
+        }
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            return Err(Errno::EINVAL);
+        }
+        let fs = self.tree.filesystem();
+        let inode_spec = CreateInodeSpec::char_dev(spec.mode & 0o777, spec.rdev, spec.kind, 0);
+        fs.create_entry(thread, fs.root_dentry(), name, &inode_spec, false)?;
+        vfs.register_file_ops(spec.kind, ops);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
