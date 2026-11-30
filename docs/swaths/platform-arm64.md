@@ -13,11 +13,11 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | Role | the arm64 warden's default | fallback, `RVISOR_PLATFORM=ptrace` |
 | How a guest syscall is caught | `SECCOMP_RET_TRAP` in a stub process, hand-off over shared memory | `PTRACE_SYSEMU` |
 | `caps().precise_fault_access` | `true` (read, write or execute from `ESR_EL1`) | `false` (`Access::UNKNOWN`; the memory manager infers) |
-| `caps().device_mapping` | `true` (descriptor passed with each map, never cached in the stub) | `true` (the gpu swath's #364) |
+| `caps().device_mapping` | `false` | `true` (the gpu swath's #364) |
 | `caps().cpu_feature_masking`, `native_dirty_tracking` | `false`, `false` | `false`, `false` |
 | `caps().vcpu_thread_movable` | `true` | `true` |
 | FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |
-| Several vCPUs of one address space at once | yes, one stub vCPU process each (#322) | yes |
+| Several vCPUs of one address space at once | **no, until #322**: they share one stub thread, so a guest thread that spins without trapping starves its siblings (issue #298) | yes |
 | Needs | `seccomp`, `pidfd_open`, memfd sealing; works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
 
 Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap one also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose one knob is how long both sides spin before sleeping on a futex (default 50 µs; `SeccompTrapConfig::pure_futex()` for none).
@@ -26,8 +26,8 @@ There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the proj
 
 Three limits a caller will meet:
 
-- **A guest is told nothing about the CPU.** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` in `rvisor-kernel-sys` defaults to 0 and the warden does not set them). glibc and libgcc then take baseline code: no LSE atomics, no AES or SHA instructions. Correct, slower, and a cost any benchmark of a real workload carries. The policy is being defined (roadmap, step 5; issue #407).
-- **SVE state is not carried.** Only the FPSIMD image is saved and restored. What happens to `z`, `p` and `FFR` state on a host that has SVE is not verified; a guest that obeys its auxv does not use SVE today because of the point above.
+- **A guest is still told nothing about the CPU.** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 until the kernel swath sets them (#457): glibc and libgcc take baseline code, no LSE atomics, no CRC, AES or SHA instructions (CRC32C 56x and SHA-256 7.9x slower on Neoverse V1). The policy is decided and its platform half is on `main` (`docs/designs/arm64-cpu-baseline.md`): the guest is to be shown `CpuFeatures::guest_view()` of `host_cpu_features()`, the bits whose instructions keep no state beyond the general registers, NZCV and FPSIMD (`hwcap::GUEST`, `hwcap2::GUEST`), and never SVE, SME, PAC, BTI, MTE or `HWCAP_CPUID`. `mrs` of the ID registers still returns the host's values.
+- **SVE state is not carried, and pointer-authentication keys are off.** Only the FPSIMD image is saved and restored. A guest that runs SVE anyway keeps `z` and `p` (and, by the same mechanism, `FFR`) on `SeccompTrapPlatform` until the next FP reload (signal delivery, `rt_sigreturn`, stop-the-world, a vCPU move) and loses them at every resume on `PtracePlatform` (`tests/arm64_cpu_state.rs`, run at 128 and 256 bits); one that obeys its auxv never runs SVE. Every stub turns the guest's PAC address keys off, so signed pointers survive a restore into another process; the cost per trap is about one 41.7 ns tick on the M3 Pro and has not been measured cleanly on native hardware, and on a PAC host with a kernel before 5.13 it cannot be done (`guest_pac_keys_disabled()` returns false).
 - **The host needs a 48-bit user address space.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. The constructors check only the page size, so a 39-bit host fails later, when the first address space is created. Read from the layout; not run on such a host.
 
 ### Host (`LinuxHost`, `PortableHost`, `BackingRegistry`)

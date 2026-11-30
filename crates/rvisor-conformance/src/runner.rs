@@ -89,6 +89,8 @@ pub enum RunnerKind {
         /// `RVISOR_PLATFORM` passed to the warden (`systrap`, `kvm`, `ptrace`, `auto`);
         /// `None` inherits the caller's environment.
         platform: Option<String>,
+        /// Static `busybox` staged as `/bin/{sh,true,...}` in the direct-mode guest root.
+        busybox: Option<PathBuf>,
     },
     /// Run static binaries via gVisor's `runsc` runtime if installed.
     Runsc {
@@ -150,6 +152,67 @@ pub fn resolve_rvisor_platform(explicit: Option<&str>) -> Result<&'static str, S
         )),
         _ => Ok("ptrace"),
     }
+}
+
+/// Parse a comma-separated `--rvisor-platforms` list (`systrap|kvm|ptrace|auto`),
+/// deduplicating while preserving user order. Rejects empty lists, empty segments,
+/// and unknown or architecture-unsupported platform names.
+pub fn parse_rvisor_platforms(spec: &str) -> Result<Vec<String>, String> {
+    if spec.trim().is_empty() {
+        return Err(
+            "`--rvisor-platforms` requires at least one platform (expected comma-separated `systrap`, `kvm`, `ptrace`, or `auto`)"
+                .into(),
+        );
+    }
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Err("empty platform segment in `--rvisor-platforms`".into());
+        }
+        match norm.as_str() {
+            "systrap" | "kvm" | "ptrace" | "auto" => {
+                resolve_rvisor_platform(Some(&norm))?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown rvisor platform `{other}` in `--rvisor-platforms` (expected `systrap`, `kvm`, `ptrace`, or `auto`)"
+                ));
+            }
+        }
+        if !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Check host prerequisites for a resolved rvisor platform backend before running tests.
+pub fn check_rvisor_platform_prereqs(resolved_platform: &str) -> Result<(), String> {
+    if resolved_platform == "kvm" {
+        check_dev_kvm(Path::new("/dev/kvm"))?;
+    }
+    Ok(())
+}
+
+fn check_dev_kvm(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!(
+            "rvisor kvm platform unavailable: {} does not exist",
+            path.display()
+        ));
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(drop)
+        .map_err(|e| {
+            format!(
+                "rvisor kvm platform unavailable: cannot open {} read-write: {e}",
+                path.display()
+            )
+        })
 }
 
 /// Configuration for executing a suite of static test binaries.
@@ -686,15 +749,25 @@ pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
         RunnerKind::Rvisor {
             warden_bin,
             platform,
-            ..
+            mode,
+            busybox,
         } => {
-            resolve_rvisor_platform(platform.as_deref())?;
+            let resolved = resolve_rvisor_platform(platform.as_deref())?;
             if !warden_bin.is_file() {
                 return Err(format!(
                     "rvisor runner: warden binary not found at {}",
                     warden_bin.display()
                 ));
             }
+            if *mode == WardenMode::Direct && !busybox.as_deref().is_some_and(Path::is_file) {
+                return Err(format!(
+                    "rvisor runner: no static busybox for the guest's /bin at {} (run `cargo xtask fixtures` or pass `--busybox <path>`)",
+                    busybox
+                        .as_deref()
+                        .map_or("<none>".into(), |p| p.display().to_string())
+                ));
+            }
+            check_rvisor_platform_prereqs(resolved)?;
             Ok(())
         }
         RunnerKind::Runsc { runsc_bin, .. } => {
@@ -852,24 +925,35 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
             warden_bin,
             mode: WardenMode::Direct,
             platform,
+            busybox,
         } => {
             let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
-            run_rvisor_direct(
-                &abs_warden,
-                platform.as_deref(),
-                &abs_binary,
-                &args,
-                &test_tmpdir,
-                &abs_bins_dir,
-                &stdout_path,
-                &stderr_path,
-                cfg.timeout,
+            let root = tmp.path().join("root");
+            let helpers = bin
+                .categories
+                .contains(&Category::NeedsHelpers)
+                .then(|| abs_bins_dir.join("helpers"));
+            stage_guest_root(&root, &abs_binary, helpers.as_deref(), busybox.as_deref()).and_then(
+                |guest_binary| {
+                    run_rvisor_direct(
+                        &abs_warden,
+                        platform.as_deref(),
+                        &root,
+                        &guest_binary,
+                        &args,
+                        &test_tmpdir,
+                        &stdout_path,
+                        &stderr_path,
+                        cfg.timeout,
+                    )
+                },
             )
         }
         RunnerKind::Rvisor {
             warden_bin,
             mode: WardenMode::ControlSocket,
             platform,
+            ..
         } => {
             let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
             run_rvisor_control_socket(
@@ -1090,8 +1174,57 @@ fn run_runsc(
     }
 }
 
+/// Guest directory holding the staged test binary and `helpers/`.
+const GUEST_BINS: &str = "/conformance";
+const BUSYBOX_APPLETS: [&str; 8] = ["sh", "true", "false", "sleep", "echo", "cat", "env", "ls"];
+
+/// Lays out the direct-mode guest root under `root`: the test binary in
+/// [`GUEST_BINS`], `helpers` (only for binaries that need them: the warden copies the
+/// root into memory at every start) in its `helpers/`, and `busybox` as `/bin/busybox`
+/// with the applets linked to it, and a one-line `/etc/passwd` (`lseek_test` reads
+/// it). `/tmp` needs nothing: the warden mounts a tmpfs there. Returns the test
+/// binary's guest path.
+fn stage_guest_root(
+    root: &Path,
+    binary: &Path,
+    helpers_dir: Option<&Path>,
+    busybox: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let guest_bins = Path::new(GUEST_BINS);
+    let bins = root.join(guest_bins.strip_prefix("/").unwrap_or(guest_bins));
+    let helpers = bins.join("helpers");
+    fs::create_dir_all(&helpers).map_err(|e| format!("create guest root: {e}"))?;
+    let name = binary.file_name().ok_or("test binary has no file name")?;
+    link_or_copy(binary, &bins.join(name))?;
+    if let Some(entries) = helpers_dir.and_then(|dir| fs::read_dir(dir).ok()) {
+        for entry in entries.flatten() {
+            link_or_copy(&entry.path(), &helpers.join(entry.file_name()))?;
+        }
+    }
+    fs::create_dir_all(root.join("etc")).map_err(|e| format!("create guest /etc: {e}"))?;
+    fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+        .map_err(|e| format!("write guest /etc/passwd: {e}"))?;
+    if let Some(busybox) = busybox {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).map_err(|e| format!("create guest /bin: {e}"))?;
+        link_or_copy(busybox, &bin.join("busybox"))?;
+        for applet in BUSYBOX_APPLETS {
+            std::os::unix::fs::symlink("busybox", bin.join(applet))
+                .map_err(|e| format!("link guest /bin/{applet}: {e}"))?;
+        }
+    }
+    Ok(guest_bins.join(name))
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::hard_link(src, dst)
+        .or_else(|_| fs::copy(src, dst).map(drop))
+        .map_err(|e| format!("stage {} into guest root: {e}", src.display()))
+}
+
 /// Direct standalone execution mode agreed on Issue #6:
-/// `rvisor-warden --run <elf-path> [-- <guest-args...>]`.
+/// `rvisor-warden --rootfs <root> --run <guest-path> [-- <guest-args...>]`, with
+/// the root from [`stage_guest_root`] and the temporary directory at the guest's `/tmp`.
 ///
 /// The warden exits with the guest exit code, or `128 + signo` if killed by an
 /// uncaught signal.
@@ -1099,10 +1232,10 @@ fn run_runsc(
 fn run_rvisor_direct(
     warden_bin: &Path,
     platform: Option<&str>,
-    binary: &Path,
+    root: &Path,
+    guest_binary: &Path,
     args: &[String],
-    test_tmpdir: &Path,
-    bins_dir: &Path,
+    host_dir: &Path,
     stdout_path: &Path,
     stderr_path: &Path,
     timeout: Duration,
@@ -1114,15 +1247,15 @@ fn run_rvisor_direct(
     if let Some(p) = platform {
         cmd.env("RVISOR_PLATFORM", p);
     }
-    cmd.arg("--run").arg(binary);
+    cmd.arg("--rootfs").arg(root).arg("--run").arg(guest_binary);
     if !args.is_empty() {
         cmd.arg("--").args(args);
     }
-    cmd.current_dir(test_tmpdir)
-        .env("TEST_TMPDIR", test_tmpdir)
-        .env("TMPDIR", test_tmpdir)
-        .env("RVISOR_RUNFILES_DIR", bins_dir)
-        .env("TEST_SRCDIR", bins_dir)
+    cmd.current_dir(host_dir)
+        .env("TEST_TMPDIR", "/tmp")
+        .env("TMPDIR", "/tmp")
+        .env("RVISOR_RUNFILES_DIR", GUEST_BINS)
+        .env("TEST_SRCDIR", GUEST_BINS)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));

@@ -103,7 +103,7 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | kernel | `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, `rvisor-warden`, `rvisor-warden-control`, `-guestfs`, `-snapshot` |
 | platform | `rvisor-kernel-arch`, `rvisor-kernel-platform` (one lead per architecture) |
 | storage | `rvisor-blob`, `rvisor-ring`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-image`, `rvisor-warden-volume`, `rvisor-infra-volume` |
-| control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `rvisor-worker` |
+| control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `-svid`, `-ami`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |
 | gpu | `rvisor-warden-gpu`, `rvisor-warden-gpuio` |
 | devex | `rvisor` (CLI), `rvisor-rpc`, `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
@@ -114,11 +114,11 @@ How swaths work together:
 - A lead owns its crates. Changes inside them need nobody else's approval.
 - The shared contracts are `rvisor-protocol`, `rvisor-rpc`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
   `rvisor-kernel-core`, plus the root files. Anyone may propose a change to them in a pull request whose
-  title starts with `[contract]`; say at the top of the body who is affected. The orchestrator merges
+  title starts with `[contract]`; say at the top of the body who is affected. The orchestrator queues
   those.
 - Adding an external dependency is not a contract change. Add the line to `[workspace.dependencies]` in
   the swath pull request that first uses it, and say in the body what the crate is for and what it
-  pulls in. A lead may merge that itself.
+  pulls in. A lead may queue that itself.
 - A request or question for another swath is a GitHub issue titled `[to:<swath>] ...`. An issue titled
   `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
   addressed to its swath and to all when it starts a stretch of work and before it ends one, and
@@ -142,19 +142,29 @@ How swaths work together:
   an agent, the orchestrator included, tells it what to call itself. An unsigned review does not
   count as the review a merge needs; whoever wrote an unsigned post edits the line in.
 - Every change lands through a pull request whose title starts with its swath, for example
-  `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.
-  A lead may merge pull requests that touch only its own swath. Main stays green.
-- CI runs what a change can have broken. On a pull request, `.github/scripts/ci-plan.py` takes the
-  changed crates and the workspace crates that depend on them, and the test step runs for those; an
-  end-to-end step runs when a crate it builds or starts is among them. The script's lists are kept
-  by hand: whoever writes a test that starts another crate's binary adds it there, and whoever adds
-  a workflow step gives it an `if:` on the plan's outputs and adds the crates it builds or starts.
-  `cargo xtask check` always covers the whole workspace. A pull request that touches only Markdown
-  or `docs/` starts no run and merges on review alone. A new push to a pull request cancels the run
-  of the one before, so push when you want the checks, not after every commit. Pushes to `main` run
-  everything, one run at a time with only the newest waiting, so a red `main` may cover more than
-  one merge. Whoever merges looks at the run on `main` that covers the merge. When it is red, the
-  lead whose crate the failing test is in finds which merge did it; for an end-to-end step, the
-  devex lead does.
+  `[storage] ...`. It is queued when CI is green and an agent other than its author has reviewed it.
+  `main` uses **Trunk Merge Queue**: it batches queued pull requests onto `trunk-merge/**` branches
+  on top of `main`, runs `Linux (x86_64)` and `Linux (arm64)` once per batch (bisecting on failure),
+  and squash-merges them when green. Queue a ready, reviewed, green pull request by commenting
+  `/trunk merge` on it (do not merge directly with `gh pr merge` or GitHub `merge-async`). A pull
+  request that fails or conflicts in the queue is evicted; fix it, push, wait for green CI, and
+  comment `/trunk merge` again. A lead may queue pull requests that touch only its own swath;
+  `[contract]` pull requests are queued by the orchestrator. Main stays green.
+- CI runs what a change can have broken. On a pull request, and on a merge queue entry,
+  `.github/scripts/ci-plan.py` takes the changed crates (for a queue entry, everything it adds to
+  `main`, batched pull requests together) and the workspace crates that depend on them, and the
+  test step runs for those; an end-to-end step runs when a crate it builds or starts is among them.
+  The script's lists are kept by hand: whoever writes a test that starts another crate's binary
+  adds it there, and whoever adds a workflow step gives it an `if:` on the plan's outputs and adds
+  the crates it builds or starts. `cargo xtask check` covers the whole workspace whenever anything
+  but Markdown or `docs/` changes. Both jobs run on every pull request: one that touches only
+  Markdown or `docs/` builds nothing, passes in seconds, and is queued like any other. Never put
+  `[skip ci]`, or any other spelling that GitHub's "Skipping workflow runs" page lists, in a commit
+  message: a squash carries every commit message, and the marker stops the run. A new push to a pull request cancels the run of the one before, so push when you want the
+  checks, not after every commit. Pushes to `main` run everything, one run at a time with only the
+  newest waiting, so a red `main` may cover more than one merge; a push that changes only Markdown
+  or `docs/` starts no run there. Whoever queues a pull request looks at the run on `main` that
+  covers its merge. When it is red, the lead whose crate the
+  failing test is in finds which merge did it; for an end-to-end step, the devex lead does.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.

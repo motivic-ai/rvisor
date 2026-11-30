@@ -8,7 +8,7 @@ on:
     branches: [main]
     paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+  merge_group:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -27,13 +27,13 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: useblacksmith/checkout@v1 # v4.4.0
         with:
           fetch-depth: 2
 
@@ -48,28 +48,33 @@ jobs:
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rustfmt, clippy
           targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
 
-      - name: Restore compiled dependencies (saved by runs on main)
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Decide what this run has to do from the files it changes
         id: plan
         run: |
           set -o pipefail
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            python3 .github/scripts/ci-plan.py HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
-          else
-            python3 .github/scripts/ci-plan.py --all | tee -a "$GITHUB_OUTPUT"
-          fi
+          python3 .github/scripts/ci-plan.py --event | tee -a "$GITHUB_OUTPUT"
+
+      - name: Restore compiled dependencies (saved by runs on main)
+        if: steps.plan.outputs.check != 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        if: steps.plan.outputs.tests != 'none'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       - name: Run repository checks (policies, fmt, check, clippy)
+        if: steps.plan.outputs.check != 'false'
         run: cargo xtask check
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
@@ -89,7 +94,7 @@ jobs:
 
       - name: Restore the pinned Ubuntu base tarball
         if: steps.plan.outputs.warden != 'false'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/*-linux-gnu/ubuntu-base.tar.gz
           key: ubuntu-base-${{ matrix.arch }}-${{ hashFiles('crates/xtask/src/main.rs') }}
@@ -111,26 +116,43 @@ jobs:
 
       - name: Run default workspace tests (main stays green)
         if: steps.plan.outputs.tests != 'none'
-        timeout-minutes: 10
-        run: cargo test ${{ steps.plan.outputs.tests }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ steps.plan.outputs.stack }}" != "false" ] || [ "${{ steps.plan.outputs.warden }}" != "false" ]; then
+            extra=(-E 'not binary(real_worker_lease)')
+          fi
+          cargo nextest run --no-tests=pass --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
 
-      - name: Run join scoreboard
-        if: steps.plan.outputs.stack != 'false'
+      - name: Run doc tests (main pushes only)
+        if: github.ref == 'refs/heads/main' && steps.plan.outputs.tests != 'none'
+        timeout-minutes: 10
+        run: cargo test --doc ${{ steps.plan.outputs.tests }}
+
+      - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
+        if: github.ref == 'refs/heads/main' && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
+
+      - name: Build local stack binaries once (debug profile)
+        if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
+        run: cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
 
       - name: Run Python SDK unit tests and e2e self-test
         if: steps.plan.outputs.stack != 'false'
-        run: cargo xtask e2e
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+          cargo xtask e2e
 
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         if: steps.plan.outputs.stack != 'false'
         run: |
-          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
           cargo test -p rvisor --test cli_and_local_stack -- cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp local_smoke_real_reports_rvrp_endpoint
           cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
+          cargo test -p rvisor --test local_remote_listen
           cargo test -p rvisor-sdk --test rpc_client
           PYTHONDONTWRITEBYTECODE=1 timeout 900 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15
 
@@ -140,18 +162,18 @@ jobs:
         run: |
           set -euo pipefail
           cargo xtask fixtures --arch ${{ matrix.arch }}
-          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
-          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1
+          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
+          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
 
-      - name: Run 3-column runtime scoreboard with live rvisor-warden
-        if: steps.plan.outputs.warden != 'false'
+      - name: Run 3-column runtime scoreboard with live rvisor-warden (main pushes only; avoids --release rebuild on PRs/queue)
+        if: github.ref == 'refs/heads/main' && steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail

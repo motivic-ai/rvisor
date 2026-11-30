@@ -27,29 +27,44 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `str`: `len: u32` + UTF-8 `[u8; len]`
 - `opt_bytes`: `tag: u8` (`0` = None, `1` = Some followed by `bytes`)
 - `opt_i64`: `tag: u8` (`0` = None, `1` = Some followed by `i64`)
+- `opt_u64`: `tag: u8` (`0` = None, `1` = Some followed by `u64`)
 
 ## 3. Status Codes (`u16`)
-- `0` `Ok`
-- `1` `InvalidFrame` (payload: `msg: str`)
-- `2` `InvalidArgument` (payload: `msg: str`)
-- `3` `NotFound` (payload: `msg: str`)
-- `4` `KindMismatch` (payload: `msg: str`)
-- `5` `AlreadyExists` (payload: `msg: str`)
-- `6` `RingLagged` (payload: `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str`)
-- `7` `LockContended` (payload: `current_token: u64, expires_at_ms: u64, msg: str`)
-- `8` `LockExpired` (payload: `expired_at_ms: u64, last_token: u64, msg: str`)
-- `9` `LockTaken` (payload: `current_token: u64, current_holder: str, msg: str`)
-- `10` `LockNotHeld` (payload: `msg: str`)
-- `11` `FutureAlreadyResolved` (payload: `msg: str`)
-- `12` `Unauthorized` (payload: `msg: str`)
-- `13` `CasMismatch` (payload: `msg: str`)
-- `14` `BoundViolated` (payload: `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str`)
-- `15` `TxConflict` (payload: `msg: str`)
-- `16` `Timeout` (payload: `msg: str`)
-- `17` `Cancelled` (payload: `msg: str`)
-- `18` `NotLeader` (payload: `leader_addr: str, msg: str`); see section 6
-- `19` `InternalError` (payload: `msg: str`)
-- `20` `Draining` (payload: `msg: str`)
+
+The outcome column says what a response with that status means for a mutating request: the request was **applied**, **not applied**, or its outcome is **unknown** (it may have been applied, now or after the server restarts). A read changes nothing whatever its status.
+
+| code | status | payload | outcome | what a client may do |
+|---:|---|---|---|---|
+| `0` | `Ok` | the opcode's response | applied | |
+| `1` | `InvalidFrame` | `msg: str` | not applied | fix the request |
+| `2` | `InvalidArgument` | `msg: str` | not applied | fix the request |
+| `3` | `NotFound` | `msg: str` | not applied | |
+| `4` | `KindMismatch` | `msg: str` | not applied | |
+| `5` | `AlreadyExists` | `msg: str` | not applied | |
+| `6` | `RingLagged` | `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str` | not applied (a read) | seek forward and fetch again |
+| `7` | `LockContended` | `current_token: u64, expires_at_ms: u64, msg: str` | not applied | acquire again later |
+| `8` | `LockExpired` | `expired_at_ms: u64, last_token: u64, msg: str` | not applied | |
+| `9` | `LockTaken` | `current_token: u64, current_holder: str, msg: str` | not applied | |
+| `10` | `LockNotHeld` | `msg: str` | not applied | |
+| `11` | `FutureAlreadyResolved` | `msg: str` | not applied | |
+| `12` | `Unauthorized` | `msg: str` | not applied | |
+| `13` | `CasMismatch` | `msg: str` | not applied | |
+| `14` | `BoundViolated` | `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str` | not applied | |
+| `15` | `TxConflict` | `msg: str` | not applied | re-read and retry the transaction |
+| `16` | `Timeout` | `msg: str` | **unknown** | read the object back before resending; never resend a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) blindly |
+| `17` | `Cancelled` | `msg: str` | not applied | |
+| `18` | `NotLeader` | `leader_addr: str, msg: str` | not applied | resend to `leader_addr` (section 6) |
+| `19` | `InternalError` | `msg: str` | not applied | a server whose WAL failed refuses every write until it is restarted; resend after that |
+| `20` | `Draining` | `msg: str` | not applied | resend to another member, or after the restart |
+
+A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
+
+`Timeout` is unknown in every case so that one rule is enough, although some of its causes are definite: a `LockAcquire` whose `wait_ms` ran out granted nothing, and a server that timed out reading a request never ran it. The unknown causes:
+
+- **Raft mode:** a proposal that failed after it reached Raft (section 6).
+- **Local WAL (`--durability fdatasync`):** a write or `fdatasync` of the WAL failed and the batch could not be removed from the file. The server first truncates the file back to the length of its last successful sync and syncs that; when both succeed, the batch can never be replayed and its writers get `InternalError` (not applied). Only when that repair fails too do they get `Timeout`: their records may still be in the file, and a restart replays whatever of them is there. A page Linux failed to write back may be marked clean and stay readable from the page cache without being on disk, so a restart within the same boot can replay a batch that a power loss would then drop. Treat a state directory that produced this `Timeout` as suspect until its device has been checked.
+
+Requests refused after the WAL has failed (anything written once the server has poisoned its log) get `InternalError` and were never written. With `--durability buffered` there is no sync: `Ok` holds across a process restart, not across a machine crash, and a write that failed part-way through a multi-record batch is not removed from the file (open gap).
 
 ## 4. Shared Enums (`u8`)
 - `ObjectKind`: `1 = Ring`, `2 = Queue`, `3 = Dict`, `4 = Counter`, `5 = Lock`, `6 = RLock`, `7 = RWLock`, `8 = Future`
@@ -86,6 +101,9 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0009` `CancelStream`:
   - Req: `target_stream_id: u64`
   - Resp: `cancelled: u8`
+- `0x000A` `BlobRoots` (section 9):
+  - Req: `after: blob_id` (33 bytes: `tag: u8, digest: [u8; 32]`; all zero = from the start), `limit: u32` (`0` or more than `65536` = `65536`)
+  - Resp: `done: u8, count: u32` + `count * blob_id`, ascending, every one greater than `after`; `done = 1` when nothing above the last one remains
 
 ### Ring (`0x01xx`)
 - `0x0101` `RingAppend`:
@@ -118,6 +136,18 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0205` `QueueStats`:
   - Req: `object_id: u64`
   - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8`
+  - Kept, with this layout, for clients built before `QueueStatsV2`. Clients parse responses to the last byte, so a field is never appended to an existing response; a response that grows gets a new opcode.
+- `0x0206` `QueueStatsV2`:
+  - Req: `object_id: u64`
+  - Resp: the `QueueStats` response, then `oldest_queued_age_ms: opt_u64`
+  - `oldest_queued_age_ms` is how long the oldest queued message has been waiting. It is the signal the autoscaler sizes a function's pool from.
+    - **Absent** when `queued == 0`: the queue is empty, or every message is in flight.
+    - **A message's wait** starts when its `QueuePut` is applied on the answering node (the node reads its clock under the queue's lock, so put times follow queue order) and does not start again on redelivery: a message returned by `QueueNack` or by its visibility timeout has waited since it was first put, its time in flight included.
+    - **Never-delivered messages** are delivered in put order, so the oldest of them is the first. With `single_reader` or `auto_ack` a message leaves the queue when it is delivered, so these are the only kind.
+    - **Redelivered messages** return to the head in the order they came back, which need not be put order. The age reported is the longest wait among all of them and the first never-delivered message. Finding it costs one step per redelivered message waiting.
+    - **Clock:** the server's millisecond clock, the one visibility deadlines use. Each message keeps the low 32 bits of its put time in memory on the node that applied it. The time is in no WAL record, snapshot or Raft entry, so nothing replicated depends on it.
+    - **Under-reporting:** the age is measured from when the answering node built the message, so it starts again from zero for every message the node rebuilds from the log: at start-up (WAL replay), when a Raft member takes over as leader (section 6), and on a follower answering under `FLAG_STALE_OK`, each time it finds newly committed entries. A follower rebuilds every queue from the state snapshot at each of those reads, so while puts keep arriving the age it reports with `FLAG_STALE_OK` is about zero whatever the real wait. An autoscaler must read the age from the leader, without `FLAG_STALE_OK`. It is `0` when the clock has stepped back past the put time, and for a message that has waited more than 2^31 ms (24.8 days) on one node it is less than the wait.
+    - **Over-reporting:** only when the clock steps forward, which adds the step to every age just as it brings every visibility deadline closer.
 
 ### Dict (`0x03xx`)
 - `0x0301` `DictGet`:
@@ -204,11 +234,12 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
 - Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
 - A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.
+- A message's put time, which `QueueStatsV2` measures `oldest_queued_age_ms` from, is like delivery state: it stays on the node. A leader stamps a message when the put commits. A member that takes over builds its queues from the committed log and stamps every message with its own clock at that moment, so after a failover the age starts again from zero and under-reports until the messages queued before it are gone. A follower serving `QueueStatsV2` under `FLAG_STALE_OK` restamps every message whenever it resyncs, so its age is about zero under a steady put stream: read the age from the leader without `FLAG_STALE_OK`.
 - Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Snapshots (`RVDS` v2) and local WAL files (`RVDW` v2) are read by this build at v1 or v2. A v1 WAL is upgraded in place when opened, and older builds then reject it with "unsupported WAL version".
-- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
+- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
 - Some mutating requests are answered without proposing anything, because the answer comes from local state. Examples: a `DictCas` or `CounterCas` mismatch, `LockContended`, a counter bound rejection, opening an existing object, an unknown session. Such an answer is sent only after a `ReadIndex` round confirms leadership. If that round fails, the client gets `NotLeader` or `Timeout` instead.
 - A follower answers those mutating opcodes, and those reads without `FLAG_STALE_OK`, with `NotLeader`; other opcodes are not leader-checked. `leader_addr` is the leader's client address as configured through `--raft-peer <id>=<raft>,<client>`, empty while no leader is known, or `node-<id>` when the leader's client address was not configured. The request was not applied, so a client may resend it to `leader_addr`.
-- A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly.
+- A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly (section 3).
 - Lock fencing tokens are part of the replicated state, so a grant after a leader change is fenced strictly above every grant before it. A lease that was live at failover stays held until it expires.
 - Known gap:
   - **CRDT sync deltas.** `SyncDictDelta` and `SyncCounterDelta` are proposed to Raft only for `durable_default` objects. For any other object a merged delta stays on the leader and is lost at failover. Both are max-merge CRDTs, so the next sync from the remote region repairs the loss.
@@ -219,7 +250,23 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 
 - Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
 - Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).
-- Flags: `FLAG_DURABLE` → `RVRP` `0x08`, `FLAG_STALE_OK` → `RVRP` `0x10`. `FLAG_CANCEL` has no equivalent, and an `RVRP` `CANCEL` frame only stops a parked call that has not started yet. `CancelStream` (`target_stream_id` = the `RVRP` stream id) always runs inline and wakes the target once it is waiting; a cancel that overtakes a still-queued call is lost (open gap).
-- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged.
+- Flags: `FLAG_DURABLE` → `RVRP` `0x08`, `FLAG_STALE_OK` → `RVRP` `0x10`. `FLAG_CANCEL` has no equivalent, and an `RVRP` `CANCEL` frame only stops a parked call that has not started yet. `CancelStream` (`target_stream_id` = the `RVRP` stream id) always runs inline and wakes the target once it is waiting; a cancel that overtakes a still-queued call is lost (open gap), and so is one aimed at a durable write held for a burst in the same read chunk: that write commits. An `RVRP` `CANCEL` of a held burst write does stop it.
+- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged. The mapping is one-to-one for every status but `InvalidFrame`, so the outcomes of section 3 hold over `RVRP` too: `DeadlineExceeded` is unknown.
 - Single frame only: a unary call opened without `FLAG_HALF_CLOSE` (request body in later `DATA` frames) is rejected with `InvalidArgument`. `RvrpServer` would run it on its own thread, outside the connection's order and `CancelStream` scope.
-- Ordering: a connection executes its calls in order. Calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it, so replies also arrive in order.
+- Ordering: a connection executes its calls in order. Burst-eligible writes with `FLAG_DURABLE` on the wire wait on the connection thread and commit together at the end of their read chunk, before any later call on the connection runs; a burst shares one `fdatasync` at best, and takes more when it reaches 64 writes or 4 MiB, when the chunk is cut (`PING`, reply-buffer cap), or when it holds writes the burst path runs one by one. Those one-by-one writes, including a durable write to a remote `Global` object, run on the connection thread, as in `RVDT`. Other calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it. Replies may arrive in any order; clients match them by stream id.
+
+## 9. Blob GC roots (`BlobRoots`)
+
+A value larger than `--blob-spill-threshold` is written to the blob store (`--blob-dir`) and the state keeps its id. A collector that sweeps that store, such as the registry's `GarbageCollector`, must treat those ids as roots. `BlobRoots` lists them: the ids that Dict values, Ring and Queue entries (queued and in flight) and Future results reference in this server's state at the moment the page is built.
+
+- **Not safe on a shared directory yet.** Until issue 484 is fixed, a `LocalDirStore` directory is unsafe whenever more than one `LocalDirStore` instance writes or deletes in it: a conditional delete through one instance is not atomic against a rename of the same id through another, so a sweep can delete a blob that a put has just written again and the state references. `BlobRoots` alone does not make such a layout safe. Safe today only when the collector and every data-service writer use one store instance, in one process.
+- **Paging:** the collector starts from `after` = all zero, then sends the last id of each page until `done = 1`. Pages are built independently. An id that stays referenced the whole time appears exactly once; an id that is dropped or first referenced during the walk may or may not appear. The client rejects a page that is not strictly ascending above `after` or longer than the limit, and a walk longer than the caller's cap (`blob_roots(max_total)`, default `DEFAULT_MAX_BLOB_ROOTS_TOTAL` = 2^24 ids), with `InvalidFrame`.
+- **Cost:** each page walks every object's state and builds the whole root set, then keeps the 65536 smallest ids above `after`. A walk over N roots costs `ceil(N / 65536)` such passes, about `N^2 / 65536` id visits, and allocates about 33 bytes per root per page. It runs inline on the connection.
+- **New blobs:** a value is written to the store before the state references it (and, for durable writes, before the WAL record naming it is committed), so a walk may miss a blob that is in the store. The collector must spare blobs younger than its grace period, as the registry's `GcConfig::grace_period_g_ms` does. A put of an existing id rewrites the blob and refreshes its timestamp, so a value that reuses an old blob is younger than the grace period once the put returns. A conditional delete that read the old version before that put fails with `VersionMismatch` only if the store makes the delete atomic against the put; `LocalDirStore` does so within one instance only (issue 484).
+- **Failure:** a collector that cannot finish the walk on every member must not delete anything.
+- **Raft:** `BlobRoots` is not leader-checked. Every member answers from its own applied state, so the collector asks every member that writes to the store and takes the union. A member that is behind lists the blobs its state still references, which its `FLAG_STALE_OK` reads need. Raft entries and snapshots carry spilled values inline, and a member writes each value to the store again when it applies one, so anything it references after catching up or restarting is fresh. Every member is a writer, so on a `LocalDirStore` directory the group is safe today only if all members and the collector share one store instance in one process (see the first bullet); members in separate processes on one directory are not, until issue 484 is fixed.
+- **Operator requirements:**
+  - The collector's member list is static: it must name every data-service process that writes to the store, including learners and members added later. A writer missing from the list is not protected, and fail-closed does not cover it.
+  - The grace period must exceed the longest time from a blob write to the reference being applied (the WAL commit, or the Raft proposal and apply). Nothing enforces that bound: a write that stalls longer is not rewritten.
+  - The collector's cap on one walk must exceed the live spilled values of every member. A member that references more blobs than the cap makes every mark fail closed, so nothing in the store is collected until the cap is raised.
+- **Access:** RVDT has no authentication today, and `BlobRoots` answers anyone who can connect (over `RVRP` too, method `0x100A`). It reveals the content hash of every spilled value, including Future results that otherwise need a `read_token`, so it confirms a guessed value of more than the spill threshold, and anyone who can also read the blob store by id gets the bytes. Only the collector may call it, and the data service's listener must not be reachable by tenants. The network path between the collector and the members must be trusted too: the client cannot detect an omission, so a member or anyone on the path who answers `done = 1` with a subset gets live blobs deleted.

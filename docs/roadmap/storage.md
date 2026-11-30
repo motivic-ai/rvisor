@@ -1,6 +1,6 @@
 # Storage Swath Handover Roadmap
 
-Base commit on `main`: `12ef452` (`origin/main`, 2026-11-29). Swath crates: `rvisor-blob`, `rvisor-ring`, `rvisor-image`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-infra-volume`, `rvisor-warden-volume`.
+Base commit on `main`: `9726fcb3` (2026-11-30, fourth storage lead). Swath crates: `rvisor-blob`, `rvisor-ring`, `rvisor-image`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-infra-volume`, `rvisor-warden-volume`.
 
 ---
 
@@ -12,14 +12,14 @@ Base commit on `main`: `12ef452` (`origin/main`, 2026-11-29). Swath crates: `rvi
 - **`rvisor-ring` (P3, M6 T5 NIC seam, PR `#43`):** `unsafe`-allowlisted (`#![deny(unsafe_op_in_unsafe_fn)]`), 100% safe public API; SPSC/MPSC shared-memory rings, Dekker-ordered `eventfd` + adaptive spin, `SCM_RIGHTS` + `SO_PEERCRED`, `MemfdRegion::read_at_private`, standby attach/`drain_unconsumed_from`/`NicFrameMeta`.
   - Verify: `cargo test -p rvisor-ring` -> exit 0, all `lib` and `integration` tests pass (`bench` ignored by default).
   - Bench: `cargo test --release -p rvisor-ring --test bench -- --ignored --nocapture --test-threads=1` -> exit 0, prints spin vs `eventfd` RTT, SPSC throughput, and `SCM_RIGHTS` latency (`crates/rvisor-ring/BENCHMARKS.md`).
-- **`rvisor-image` (F4, `#99`, `#107`, `#190`, `#202`):** `#![forbid(unsafe_code)]`; `RVIM` image-local format (`ImageInodeId(1..=N)`), `ImageReader`, `ingest_*`, `Dockerfile` + `.dockerignore` parser, hardened HTTPS OCI Distribution v1.1 pull (`OciRegistryClient`), `ingest_build_context`, `BuildPlan`, `StepCacheKey`, `BuildIndex` (`RVBI`), canonical `ImageBuildSpec` (`RVBS` inside `IndexKind::Spec`), and 3-column (`native | runsc | rvisor`) VFS storage comparator (`tests/storage_runsc_bench.rs`).
-  - Verify: `cargo test -p rvisor-image` -> exit 0, all tests in `lib`, `image_ingest`, `vfs_and_coldboot_seam`, `dockerfile_corpus`, `oci_registry`, `build_plan`, `image_build_spec` pass (`storage_runsc_bench` ignored by default).
-  - Bench: `cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1` -> exit 0, prints `native` and `runsc` columns (`rvisor` column requires `RVISOR_WARDEN_BIN` + guest VFS syscalls; `crates/rvisor-image/BENCHMARKS.md`).
+- **`rvisor-image` (F4, `#99`, `#107`, `#190`, `#202`):** `#![forbid(unsafe_code)]`; `RVIM` image-local format (`ImageInodeId(1..=N)`), `ImageReader`, `ingest_*`, `Dockerfile` + `.dockerignore` parser, hardened HTTPS OCI Distribution v1.1 pull (`OciRegistryClient`), `ingest_build_context`, `BuildPlan`, `StepCacheKey`, `BuildIndex` (`RVBI`), canonical `ImageBuildSpec` (`RVBS` inside `IndexKind::Spec`), 3-column (`native | runsc | rvisor`) VFS storage comparator (`tests/storage_runsc_bench.rs`), `ingest_rootfs_tar`, and the `rvisor-image` binary (`pull`, `import`, `spec`, `inspect`, `ls`; PR `#392`): `rvisor-image pull ubuntu:24.04 --blob-dir <dir> -- /bin/bash` stores the image and a `ColdBootSpec` and prints the `spec_digest` a create request names. Checked by hand, one run: the pull took 6.7 s (29.8 MB downloaded, 3,441 inodes, 169 data blobs), and the listing equals the layer tar inside `docker save ubuntu:24.04` on all 3,443 entries (mode, uid, gid, size, link count, SHA-256, link targets; mtime not compared; `RVIM` holds no extended attributes).
+  - Verify: `cargo test -p rvisor-image` -> exit 0, all tests in `lib`, `cli`, `image_ingest`, `vfs_and_coldboot_seam`, `dockerfile_corpus`, `oci_registry`, `build_plan`, `image_build_spec`, `overlay_and_executor` pass (`storage_runsc_bench` ignored by default).
+  - Bench: `cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1` -> exit 0, prints `native`, `runsc` and, with `RVISOR_WARDEN_BIN` set to a warden with `--image` (`main` since `#273`), `rvisor` columns (`crates/rvisor-image/BENCHMARKS.md`).
 - **`rvisor-worker-pager` (P2, P5, P6, V8 relay, `#100`, `#177`):** `#![forbid(unsafe_code)]`; `RVPG` ring IPC (`PagerDaemon`, `PagerClient`, `PagerAdminClient`, `run_pager_main`), `0o600` admin socket, `SocketVolumeRelayBackend`, CRC-32 `.pres` sparse cache, `VerifyMode::{Eager, Lazy, SkipTrusted}`, `PutMemfd`, `ExternalCache`, `PeerRegistry`, tenant-isolated `BlobProfile` (`RVBP`) + `HotSetHintIndex` (`RVHS`), `PagerClientBlobStore` (open-FD `(dev, ino)`-checked fetch-unit span cache + `put_memfd` + `prefetch_blob_profile`), `PagerCacheBlobStore`.
-  - Verify: `cargo test -p rvisor-worker-pager` -> exit 0, all tests in `lib`, `pager_integration`, `process_cli_seam`, `pager_blobstore_seam` pass (`bench` and `delta_profile_bench` ignored by default).
+  - Verify: `cargo test -p rvisor-worker-pager` -> exit 0, all tests in `lib`, `pager_integration`, `process_cli_seam`, `pager_blobstore_seam`, `demo4_pager_kill`, `profile_recording_preload` pass (`bench` and `delta_profile_bench` ignored by default).
   - Bench: `cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1` and `--test delta_profile_bench -- --ignored --nocapture --test-threads=1` -> exit 0 (`crates/rvisor-worker-pager/BENCHMARKS.md`).
-- **`rvisor-infra-registry` (C7, U8, `#62`/`#74`/`#125`/`#189`, `#100`):** `#![forbid(unsafe_code)]`; durable checksummed `ManifestRegistry`, U8 `schema_epoch` upgrade map, `ShardLogLiveRootSource`, `LogClientLiveRootSource`, stripe-serialized reservation + fail-closed `GarbageCollector` (versioned S3 default), `StagingGarbageCollector` (`LocalStagingTier`, `StoreStagingTier`, `S3StagingTier` server-side `CopyObject` + `?lifecycle`), `FamilyRegistry` (in-memory on `main`; persistence is in PR `#234`), `FamilyCollector`, and 5-dimension real `rustfs` vs `MockS3Server` comparator (`tests/real_s3_gc_bench.rs`).
-  - Verify: `cargo test -p rvisor-infra-registry` -> exit 0, all tests in `lib`, `registry_gc`, `log_roots_seam`, `staging_gc` pass (`gc_bench`, `fork_tree_gc_bench`, `real_s3_gc_bench` ignored by default).
+- **`rvisor-infra-registry` (C7, U8, `#62`/`#74`/`#125`/`#189`, `#100`):** `#![forbid(unsafe_code)]`; durable checksummed `ManifestRegistry`, U8 `schema_epoch` upgrade map, `ShardLogLiveRootSource`, `LogClientLiveRootSource`, stripe-serialized reservation + fail-closed `GarbageCollector` (versioned S3 default), `StagingGarbageCollector` (`LocalStagingTier`, `StoreStagingTier`, `S3StagingTier` server-side `CopyObject` + `?lifecycle`), durable `FamilyRegistry` with family/profile HTTP routes incl. `DELETE` (PR `#234`; live family snapshots are global GC roots, a registration naming a missing blob is refused, leases capped at 30 days), `FamilyCollector`, and 5-dimension real `rustfs` vs `MockS3Server` comparator (`tests/real_s3_gc_bench.rs`).
+  - Verify: `cargo test -p rvisor-infra-registry` -> exit 0, all tests in `lib`, `registry_gc`, `log_roots_seam`, `staging_gc`, `family_http_persistence` pass (`gc_bench`, `fork_tree_gc_bench`, `real_s3_gc_bench` ignored by default).
   - Bench: `cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1`, `--test fork_tree_gc_bench`, and `--test real_s3_gc_bench` (`real_s3_gc_bench` requires `RUSTFS_ENDPOINT` or Docker; `crates/rvisor-infra-registry/BENCHMARKS.md`).
 - **`rvisor-infra-volume` (V1–V6, C1 `RaftVolumeLog`, `#110`/`#178`):** `#![forbid(unsafe_code)]`; `VolumeLog` + `LocalWalVolumeLog` + `RaftVolumeLog`, `RVVM` server/client/CLI, 2-level CoW `VolumeTreeNode`, file/dir leases with recall-only `BinaryHeap` expiry (`#178`), POSIX/OFD byte-range locks + handover, snapshots, lazy bucket import/export, quotas, `OwnershipMap`.
   - Verify: `cargo test -p rvisor-infra-volume` -> exit 0, 26 passed (`lib` + `volume_service` + `process_and_relay_seam`; `lease_eval_bench` ignored by default).
@@ -28,133 +28,103 @@ Base commit on `main`: `12ef452` (`origin/main`, 2026-11-29). Swath crates: `rvi
   - Verify: `cargo test -p rvisor-warden-volume` -> exit 0, all `lib` and `warden_volume_client` tests pass (`bench` ignored by default).
   - Bench: `cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1` -> exit 0 (`crates/rvisor-warden-volume/BENCHMARKS.md`).
 - **Live x86-64/arm64 warden snapshot & lazy pager restore (cross-swath with `kernel`, PR `#187` merged):** `RunningSandbox::snapshot_live` (`Full`/`Delta` via `ExtentTree` + `SnapshotManifest`), `restore_native` / `restore_on_backend` / `restore_with_platform` over `PagerClientBlobStore`, 2 MiB `ExtentPool` slabs, 64-page `WarmPageCache` batching, and 3-column `snapshot_runsc_bench.rs`.
-  - Verify: `cargo test -p rvisor-warden --test live_snapshot_restore` -> exit 0, 3 passed on x86-64 Linux (intermittent CI race tracked in Issue `#227` and fixed in open PR `#236`).
-  - Bench: `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` -> exit 0 (`runsc` checkpoint/restore cells filled in open PR `#233`).
+  - Verify: `cargo test -p rvisor-warden --test live_snapshot_restore` -> exit 0, 5 passed on x86-64 Linux (the file is `cfg(target_arch = "x86_64")`; arm64 runs `live_snapshot_restore_arm64.rs`). The intermittent teardown count failure (Issue `#227`) was fixed by kernel PR `#283`.
+  - Bench: `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` -> exit 0 on `main` when recorded (`runsc` checkpoint/restore cells from PR `#233`); it failed with `live Delta snapshot: SandboxExited` 3 of 3 at `#273`'s `0cf2e13` and 2 of 2 at `kernel-warden-vfs` `946cbfb` on a loaded host, not diagnosed; issue `#483` tracks an intermittent failure of it on `main`.
+- **`rvisor-warden --run <elf> --snapshot-roundtrip <blob-dir>` (PR `#236`, merged at `61f006a`):** CLI hook used by `rvisor-bench`'s snapshot rows. It also raised the `live_snapshot_restore.rs` guest sleeps.
 - **`rvisor-bench` `runsc` unprivileged checkpoint/restore + `--snapshot-roundtrip` hook (cross-swath with `devex`, PR `#230` merged at `4bb8089`):** Unprivileged `unshare -Urm` OCI `runsc checkpoint`/`restore --background=true --detach` on 4 MiB non-zero guest pages (3-run median: `15.99 ms` snapshot / `45.61 ms` restore), plus `rvisor-warden --snapshot-roundtrip` client wiring (`crates/rvisor-bench/BENCHMARKS.md`).
-  - Verify: `cargo test -p rvisor-bench` -> exit 0; live run: `cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024` -> exit 0, prints `Snapshot` and `Restore` rows for `runsc` (`rvisor` row awaits PR `#236` + `--warden-bin`).
+  - Verify: `cargo test -p rvisor-bench` -> exit 0; live run: `cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024` -> exit 0, prints `Snapshot` and `Restore` rows for `runsc` (`rvisor` row needs `--warden-bin`).
 
 ---
 
 ## In flight
 
-1. **PR `#233` (`origin/storage-runsc-ckpt-bench`, HEAD `0c1b696`, `[storage][kernel]`):**
-   - What: Fills real unprivileged `runsc release-20261123.2 --platform=systrap` (`unshare -Urm`) 16 MiB checkpoint/restore cells in `crates/rvisor-warden/tests/snapshot_runsc_bench.rs` and `crates/rvisor-warden/BENCHMARKS.md` (measured at `a3c0cf7`).
-   - Build/test status: Builds and passes; non-author `LGTM` posted; both `Linux (x86_64)` and `Linux (arm64)` CI green.
-   - Left: `kernel` lead review and merge (touches `rvisor-warden`; do not self-merge from storage).
-   - Unanswered review findings: None.
+Fourth storage lead, as of 2026-11-30 02:50Z. The target every swath is working to is issue `#356`: `rvisor shell`, an interactive shell in a stock Ubuntu image.
 
-2. **PR `#236` (`origin/storage-warden-snapshot-roundtrip-cli`, HEAD `75cdfa4`, `[storage][kernel]`):**
-   - What: Adds `rvisor-warden --run <elf> --snapshot-roundtrip <blob-dir>` (`crates/rvisor-warden/src/cli.rs`, `src/direct.rs`, paired with merged PR `#230`) and raises Phase 1 guest sleep in all 3 tests of `crates/rvisor-warden/tests/live_snapshot_restore.rs` (`400 -> 2_000`, `350 -> 1_200`, `300 -> 2_000` ms) against the debug-CI teardown race (Issue `#227`).
-   - Build/test status: Built and passed locally (`cargo test -p rvisor-warden`, `cargo xtask check`); non-author `LGTM` posted; GitHub CI `IN_PROGRESS` at handover (**not verified green on GitHub runners**).
-   - Left: Verify GitHub CI green, verify under 1-CPU load whether Issue `#227` has an additional teardown-order race beyond the Phase 1 sleep window, then `kernel` lead review and merge.
-   - Unanswered review findings: None.
+Merged since the last roadmap update: `#545` (`c9de49c1`, storage VFS bench re-run with `main`'s warden including `--image` and `fcntl` locks).
 
-3. **PR `#232` (`origin/storage-image-overlay-executor`, HEAD `b191f85`, `[storage]`, worktree `subagent-Image-Overlay---Build-Executor-Engineer-self-70a8ce48`):**
-   - What: Adds `InodeKind::d_type`, `ImageInode::mtime_ns`, zero-copy `ImageOverlay` / `apply_overlay_to_image` (`overlay.rs`), step-cached `ImageBuildExecutor` / `StepRunner` / `BaseImageResolver` (`executor.rs`), tests, and `--release` benchmark (`crates/rvisor-image/BENCHMARKS.md`, measured at `3a6fb16`).
-   - Build/test status: Builds and passes `rvisor-image` tests; `Linux (arm64)` CI green; `Linux (x86_64)` CI failed on unrelated Issue `#227` `live_snapshot_restore.rs` flake.
-   - Left: Fix all unanswered review findings below, re-run `--release` `overlay_executor_bench` and update `BENCHMARKS.md` commit SHA, get Round-2 non-author `LGTM`, confirm both CI arches green, merge.
-   - Unanswered review findings:
-     - **P0 (GC safety, `executor.rs:553, 599-620`):** When `step_store` / `FamilyArenaStore` is used, `BuildIndex` written to `shared_store` puts intermediate step snapshots (stored only in `step_store`) into `IndexEnvelope::refs`, causing `GarbageCollector::mark()` to abort with `MarkAborted`. Keep every `IndexEnvelope::refs` entry in `shared_store` transitively resident in `shared_store` (write full `step_build_index_id` in `step_store` and shared-safe `BuildIndex` in `shared_store`).
-     - **P1 (`overlay.rs:385-423, 617-654, 809-896`):** `whiteout(path)` + `patch_file_extents(path, ...)` clears the whiteout and splices onto deleted base extents/meta; repeated `patch_file_extents` or `write_file` + `patch_file_extents` overwrites earlier entries; `prepare_create_at` fails to clear `metadata_patches[norm]`; `mkdir_opaque` fails to clear queued child entries/hardlinks/metadata_patches.
-     - **P1 (`overlay.rs:1057-1062`, `executor.rs:738-750`):** External extent verification checks `store.head(blob_id)` presence without checking `u64::from(blob_offset) + u64::from(len) <= meta.size`; also verify `RunStepOutput::CommittedImage` `refs`.
-     - **P1 (`build.rs:1052-1073, 1141-1151`, `dockerfile.rs:1139`, `executor.rs:883-928`):** `COPY` cache key hardcodes `target_exists_as_dir = false` while execution checks `base_reader`; heredoc names allow `.`/`..` path traversal overwriting parent dirs; `dest_is_dir` misses `/`, `/.`, `/..`; empty directory `COPY` without trailing `/` skips creating dest.
-     - **P1 (`build.rs:364-370`, `executor.rs:693-703, 767, 812-823, 1137-1162`):** Inherited `base_config.working_dir` diverges between `BuildPlan`/`COPY` (`"/"`) and `RUN` (`base_config.working_dir`); `build_run_env` lets `ARG` override base `ENV` (must be `ARG < base ENV < step ENV`); `set_env_var` updates only first duplicate key; `WORKDIR /existing_file` silently replaces a file with a dir instead of erroring.
-     - **P2/P3:** `Patched`-on-`Patched` merge must clip by `prev_new_size` and reject duplicate normalized keys (`overlay.rs:853-878`); `ensure_parent_dir` clobbers existing files/symlinks (`overlay.rs:1271-1285`); empty symlink target (`overlay.rs:1347-1361`); chained hardlinks fail in lexicographic order (`overlay.rs:1009-1027`); hardlink break on `ExtentPatches` (`overlay.rs:899-910`); dead packed bytes from overlapping `Bytes` patches (`overlay.rs:1506-1527`); recursive `assign_inodes_dfs` stack depth (`overlay.rs:1402-1440`); `--chown=<user>` primary GID from `/etc/passwd`, reject `--chown=:`, support comma/`=`/`X`/`s`/`t` in `--chmod`, scope `DefaultBaseImageResolver` on multi-stage builds, 4 MiB caps on `Dockerfile`/`/etc/passwd`/`/etc/group` (`executor.rs`); fix `BENCHMARKS.md:174` typo (`17.8 MiB -> 17.0 MiB`).
+### Queued on `main`'s merge queue (reviewed `LGTM`, both arches green)
+1. **PR `#475` (`storage-image-ingest-hardening`, `[storage]`):** iterative ingest (no depth recursion), path/name limits at ingest (measured before split, whiteouts measured on target name), tree-shaped `ImageIndex::validate`, platform choice for OCI layouts.
+2. **PR `#555` (`storage-rootfs-test-race`, `[storage][kernel]`):** fixes flaky `live::guest_reads_file_from_rvim_root_and_exits_zero` snapshot-refusal race against guest exit (`#273`); reviewed and queued by the kernel lead (`#556`).
+3. **PR `#572` (`storage-localdir-atomic-delete`, `[storage]`, `Closes #484`):** cross-process atomic conditional delete in `LocalDirStore` via 256-stripe `flock-open` lock files (`std::fs::File::lock()` with `EINTR` retry, `#![forbid(unsafe_code)]`, 0 persistent FDs); shipping store within ~1-3 us/op of unsafe in-process mutex baseline (`55.4 us/put` 4 KiB 1T, `53.6 us/put` 8T, `19.0 us/del`; `crates/rvisor-blob/BENCHMARKS.md`).
 
-4. **PR `#234` (`origin/storage-compute-registry-profile`, HEAD `9f648af`, `[storage]`, worktree `subagent-Compute-Registry---Profile-Engineer-self-10411af1`):**
-   - What: Durable checksummed `FamilyRegistry` (`families.bin`), `CompositeLiveRootSource`, `GarbageCollector`/`StagingGarbageCollector::with_family_registry`, HTTP/daemon routes (`/v1/families`, `/v1/profiles`, `/v1/gc/families/run`) in `rvisor-infra-registry`, plus `ProfileRecordingBlobStore` in `rvisor-worker-pager`.
-   - Build/test status: Builds and passes `cargo test -p rvisor-infra-registry` (38 passed) and `cargo test -p rvisor-worker-pager` (25 passed) locally; `Linux (arm64)` CI green; `Linux (x86_64)` CI failed on unrelated `rvisor-infra-membership` timing flake (`fenced_cloud_termination_atomic_across_rejoins_and_leader_failover`).
-   - Left: Fix all unanswered review findings below, add regression tests for each, get Round-2 non-author `LGTM`, confirm both CI arches green, merge.
-   - Unanswered review findings:
-     - **Critical (`gc.rs:224-231, 252-303`, `staging.rs:1504-1585`, `main.rs:73-98`):** Global `GarbageCollector` / `StagingGarbageCollector` share `live_roots` with `FamilyCollector`. Any live job in `rvisor-infra-log` running from a family-scoped snapshot `S` (stored only in `families/<hex>/`) causes global `mark()` to hit `BlobError::NotFound` and abort global GC (`MarkAborted` / HTTP 409) until the job exits (same hazard if a profile/hot-set blob lives in a family arena). Fix: add optional `FamilyArenaStore` awareness (`with_family_registry_and_arena`) so global `mark()` resolves family-scoped index blobs in active family arenas to mark shared-store refs while still failing closed if missing from both global and active family arenas; add a regression test calling `POST /v1/gc/run` while the live job on `inv_snap_id` is active (and reference `base_tree` from `base_image` in `tests/family_http_persistence.rs:578-579`).
-     - **High (`family.rs:1334-1340`):** `FamilyCollector::collect_direct` Phase A swallows `fam_store.head()` errors via `.ok().flatten().is_some()` (fail-OPEN data loss on transient I/O errors). Propagate with `?`.
-     - **High (`main.rs:95-97`):** `FamilyCollector::with_shared_store(store)` is gated behind `if args.family_arena_dir.is_none()` (inverted — breaks `--family-arena-dir <separate>`). Attach unconditionally.
-     - **High (`http.rs:1462, 1589-1597, 766-782`, `family.rs:1120-1124`):** `parse_string` calls `std::str::from_utf8(&self.bytes[start..])` per char -> O(N^2) CPU DoS on 4 MiB JSON bodies; `workload_key` length uncapped. Make `JsonParser` O(N) over `&'a str` and cap `workload_key.len() <= u16::MAX` (or 4096).
-     - **Medium (`http.rs:933, 1258-1274, 1488`):** `/v1/profiles` HPP & parsing gaps: parse query params strictly in one pass (reject missing `=`, `%` in keys, duplicate/unknown keys); reject leading `+` in `tenant_id` (`all(is_ascii_digit)`); reject duplicate keys in `parse_json_object`.
-     - **Medium (`rvisor-worker-pager/src/store_adapter.rs:785-793, 897-916`):** `ProfileRecordingBlobStore::register_memory_tree` sorts+dedups per run (`O(N^2 log N)`). Batch push then sort+dedup each touched `blob_id` once.
-     - **Low (`http.rs:686, 845-867`, `family.rs:310-311, 416`, `gc.rs:224-226`, `staging.rs:1504-1506`, `store_adapter.rs:1060-1076`):** Reject `ttl_ms == 0` (400) and verify `BlobClass::Index` on profile/hot-set IDs; reject empty `workload_key` and inverted death timestamps in `FamilyRegistryState::decode`; add `global_roots_at(mark_start_ms)`; skip writing empty 0-byte `HotSetHintIndex` when no memory range fits `max_hot_set_bytes`.
-
-5. **Branch `origin/storage-rootfs-extentfs-seam` (HEAD `2f30a5e`, worktree `subagent-M2-Rootfs-ExtentFs-Seam-Engineer-self-646102c5`, no PR yet — WIP):**
-   - What: Merge-base branch stacking `origin/kernel-f2-w2-w5-fs` (PR `#215`), `origin/storage-image-overlay-executor` (PR `#232`), and `origin/main` (`d5581d0`) to implement Issue `#221` (`ExtentFs::export_overlay` + `RvimExtentImageSource` + `mount_image_rootfs`). Zero new implementation commits yet.
-   - Build/test status: **Not verified** (no implementation edits made before stop).
-   - Left: Implement Step 4 in "Next steps" below once PR `#215` and PR `#232` merge.
+### Reviewed (`LGTM`), ready for review, awaiting CI or cross-swath merge
+4. **PR `#574` (`storage-pager-open-hardening`, `[storage]`):** `O_NONBLOCK` cache opens, generation-checked lease-stall detachment under lock, quarantine unlink under lock, exact per-job charging on mid-resolve detach/quarantine, per-job failed-resolve rate limiter, and `(dev, ino)`-checked orphan cleanup.
+5. **PR `#599` (`storage-s3-keepalive`, `[storage]`, Step 11):** HTTP/1.1 keep-alive connection pooling (`ConnPool`: 8/host, 32 total, 30 s TTL) + `rustls` `Resumption::in_memory_sessions(256)` + safe single stale-idle retry in `RustlsHttpTransport`. Loopback TLS benchmark (3 trials, `crates/rvisor-blob/BENCHMARKS.md`): `HEAD` `548.75 -> 109.18 us/req` (**5.03x faster**, `+23.38 us/req` vs HTTP keep-alive); `GET 64 KiB` `556.72 -> 166.81 us/req` (**3.34x faster**, `+62.35 us/req` vs HTTP keep-alive), well below the `< 100 us/req` bar.
+6. **PR `#600` (`storage-overlay-patch-scaling`, `[storage]`, Step 13 `#232`):** zero-copy `&'a [u8]` `PatchSet<'a>` borrowing + single-pass O(N+M) `splice_extents` merge + default-suite scaling guard. 64 MiB + 1,000 sequential 4 KiB patches dropped from ~60 s to `82.1 ms` median (`crates/rvisor-image/BENCHMARKS.md`).
+7. **PR `#604` (`storage-registry-followups`, `[storage]`, Step 13a):** fail-closed `try_exists()?` across all `FamilyArenaStore` existence checks + family-arena-isolated (`ClosureScope` lattice) incremental `verified_index_cache` for registration closure checks. 10,000-leaf delta registration dropped from `37.52 ms` (10,161 GETs) to `0.08 ms` (13 GETs) — **450.2x faster** (`crates/rvisor-infra-registry/BENCHMARKS.md`).
+8. **PR `#614` (`storage-image-hardening-2`, `[storage]`, Step 13):** `WORKDIR` honors active `USER` (rejecting dangling symlinks), GC-closure-safe `step_build_index_id` for multi-stage builder `RUN` caching (with graceful `NotFound` fallback on purged step store), bounded streaming `ADD` archive extraction with symlink-traversal / hardlink-escape rejection and source-order collision preservation.
+9. **PR `#617` (`storage-pager-external-budget`, `[storage]`, Step 12):** `ExternalCache` global (`--max-ext-cache-bytes`) and per-tenant (`--max-ext-tenant-bytes`) budgets, lock-aware LRU eviction, exact per-key concurrent reservation accounting, and `O_NONBLOCK` lease-stall hardening.
+10. **PR `#621` (`storage-volume-roots-compactor`, `[storage]`, Step 14):** service-wide paginated `QueryAllGcRoots` RPC (`VolumeService::all_gc_roots_page` / `VolumeClient::query_all_gc_roots`) and iterative conditional `VolumeCompactor` (`CompactInode` swaps preserving CoW snapshots). Compacting 16 files x 64 random 4 KiB writes (1,024 -> 16 extents/blobs) cut sequential read latency from `5.76 ms` to `0.47 ms` — **12.15x faster** (`crates/rvisor-infra-volume/BENCHMARKS.md`).
+11. **PR `#586` (`storage-registry-data-roots`, `[storage]`, `Part of #463`, draft until `#572` lands):** `DataServiceLiveRootSource` over `RVDT BlobRoots` + repeatable `--data-addr` and `--max-data-roots` wired via `CompositeLiveRootSource` into both `GarbageCollector` and `FamilyCollector`. Non-author `LGTM` in; waits on `#572` (`#484`) before merging.
+12. **Cross-swath `[storage][kernel]` PRs (non-author storage `LGTM` in on current heads; handed to kernel lead in `#556` and `#619`):**
+    - **PR `#551` (`storage-image-read-path`, Step 6):** `BlobStore::get_range_into`, `LocalDirStore` fd cache (generation-guarded against concurrent delete), and `ExtentImageSource::direct_reads()` (`7.4-10.0 ms -> 1.0-1.7 ms` vs `runsc` `1.9-6.2 ms`); storage `LGTM` at `262f00aa` (`#551#issuecomment-7267426889`).
+    - **PR `#582` (`storage-image-via-pager`, Step 5):** `rvisor-warden --pager-socket --job-id` booting an `RVIM` image through `PagerClientBlobStore` with `RECORD`/`SAVE`/`PREFETCH` working-set prefetch. Both arches green; kernel-reviewer `APPROVE / MERGE` in; warm pager `27.5-40.6 ms` vs `runsc` `62.4-101.5 ms`; cold+profile `301.8-320.0 ms` vs cold demand `819.8-910.3 ms` (**2.72x-2.84x** speedup; confirms `DEFAULT_FETCH_UNIT = 256 KiB`; `crates/rvisor-worker-pager/BENCHMARKS.md`).
+    - **PR `#583` (`storage-overlay-export`, Step 4):** `ExtentFs::overlay_changes`, `rootfs.rs` delta export (skipping warden `/run` mount points and unlinking base entries replaced by sockets), and in-place `rvisor-image::commit_image_delta` reusing untouched extents (**2.8x-4.2x** faster than full replay across 5k-500k inodes; `crates/rvisor-image/BENCHMARKS.md`); kernel-reviewer `APPROVE / MERGE` in, `x86_64` green, `arm64` flake rerun queued.
 
 ---
 
 ## Next steps, in order
 
-Ordered to get real guest workloads running and measured against `runsc` soonest, then down `design-notes/milestones.md` (M2 -> M3 -> M4 -> M5/compute -> M8 -> M9 -> M10/M11).
+Ordered by what puts a real guest workload in a sandbox from a real image soonest (issue `#356`), then down the milestones.
 
-1. **Resolve Issue `#227` root cause and land PRs `#233` & `#236` for 3-column `rvisor-bench` snapshot/restore**
-   - Goal: Confirm under 1-CPU load whether `live_snapshot_restore.rs` has a teardown-order leak beyond Phase 1 sleep timing, land PR `#236` + PR `#233` via `kernel`, and record the 3rd (`rvisor`) column in `rvisor-bench`.
-   - Touches: `crates/rvisor-warden/tests/live_snapshot_restore.rs`, `crates/rvisor-warden/src/{cli,direct,runtime}.rs`, `crates/rvisor-bench/BENCHMARKS.md`.
-   - Done when: `for i in $(seq 1 20); do taskset -c 0 cargo test -p rvisor-warden --test live_snapshot_restore || break; done` exits 0 on all 20 iterations, PRs `#233` & `#236` merge on `main`, and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024` exits 0 printing non-empty `native`, `runsc`, and `rvisor` `Snapshot`/`Restore` rows.
-   - Depends on: `kernel` review/merge of PR `#233` & PR `#236` (and PR `#217` for full x86-64 CLI coverage).
-   - Size: `small`.
+1. **Done:** `#273` is on `main` (`7141248`): `cargo xtask fixtures && cargo test -p rvisor-warden --test rootfs_extentfs_seam` passes there.
 
-2. **Finish and merge PR `#232` (`rvisor-image` `ImageOverlay` + `ImageBuildExecutor`)**
-   - Goal: Fix the P0 GC-safety bug and all P1/P2/P3 review findings listed under PR `#232` in "In flight", re-run `--release` benchmarks on the final commit, and merge.
-   - Touches: `crates/rvisor-image/src/{overlay,executor,build,dockerfile}.rs`, `crates/rvisor-image/tests/overlay_and_executor.rs`, `crates/rvisor-image/BENCHMARKS.md`.
-   - Done when: `cargo test -p rvisor-image` exits 0 (including new regression tests for `verify_reachable_closure(shared, &[build_index_id])` after family purge, whiteout+patch, out-of-bounds external extent, `COPY` dir/heredoc traversal, and `WORKDIR`/env precedence), `cargo test --release -p rvisor-image --test overlay_executor_bench -- --ignored --nocapture --test-threads=1` exits 0 with SHA recorded in `BENCHMARKS.md`, `cargo xtask check` exits 0, and non-author review is `LGTM`.
-   - Depends on: None.
-   - Size: `medium`.
+2. **Ubuntu `bash` as the sandbox's init, from the pulled image.**
+   - Where it stands (measured by hand at `#273`'s `0cf2e13`, systrap, x86-64): Ubuntu 24.04's dynamic `bash`, coreutils, `dpkg`, `apt --version`, `perl`, `find /` and writes into the root all run from the image when a static busybox boots first and `exec`s them. Booting `/bin/bash` directly fails in the warden's boot path, which still calls the static loader (`execve` already uses `load_elf64`). Seen wrong from the guest: `ls -l` prints `Function not implemented` per entry (probably the xattr calls), `df /` shows zeros, `ps` names every process `rvisor`. All posted on `#356`. With `#430` merged into a scratch build of `main`, `/bin/bash` boots directly from the image and `ls -l` is clean.
+   - Storage's side is done (`rvisor-image pull ubuntu:24.04 --blob-dir <dir> -- /bin/bash` prints the spec digest a create request names). The boot path, the terminal and the byte stream are kernel's, control's and devex's.
+   - Done when: `rvisor-warden --image <ubuntu image id> --blob-dir <dir> -- /bin/bash -c 'cat /etc/os-release'` exits 0 on `main`, in a committed test that uses devex's pinned Ubuntu fixture.
+   - Depends on: kernel PR `#430` (the dynamic boot path); the fixture is `cargo xtask fixtures --ubuntu`. Size: `small` on storage's side (the test).
 
-3. **Finish and merge PR `#234` (durable `FamilyRegistry`, HTTP/daemon API, global GC arena awareness, `ProfileRecordingBlobStore`)**
-   - Goal: Fix the Critical live-job global-GC abort bug and all High/Medium/Low review findings listed under PR `#234` in "In flight" and merge.
-   - Touches: `crates/rvisor-infra-registry/src/{gc,staging,family,http,main}.rs`, `crates/rvisor-infra-registry/tests/family_http_persistence.rs`, `crates/rvisor-worker-pager/src/store_adapter.rs`.
-   - Done when: `cargo test -p rvisor-infra-registry && cargo test -p rvisor-worker-pager && cargo xtask check` exits 0 (including a regression test calling `POST /v1/gc/run` while a live job runs from a family-scoped snapshot, Phase A `head()` error propagation, `--family-arena-dir` + `--blob-dir` split test, O(N) `parse_string`, and HPP/duplicate JSON key rejection), and non-author review is `LGTM`.
-   - Depends on: None.
-   - Size: `medium`.
+3. **`rvisor` column of the file-system comparator against `runsc`** (`crates/rvisor-image/tests/storage_runsc_bench.rs`, `#107`/`#140`). First numbers are on `main` (PR `#491`, `crates/rvisor-image/BENCHMARKS.md`), interim because the warden was built from `#273`'s branch: in direction, at two host loads with separate ranges, rvisor's start-to-exit from an image is 3.3x-4.7x faster than `runsc do` and its in-guest first read of a 4 MiB file was 2x-4x slower (step 6 addresses that). Factors move with host load; only directions are decided.
+   - Goal: the bench's guest workloads (walk, random and sequential read, write under `/`, cold start from an image) under `rvisor-warden --image` beside `native` and `runsc`, one invocation, same image bytes.
+   - Done when: `RVISOR_WARDEN_BIN=target/release/rvisor-warden cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1` prints non-empty `native`, `runsc` and `rvisor` columns, recorded in `crates/rvisor-image/BENCHMARKS.md` with the spread of 3 runs.
+   - Left after `#491` and `#545` (merged at `c9de49c1`, with `main`'s warden and tmpfs lock cells labelled not like-for-like): like-for-like write and volume cells, which need a disk-backed overlay or a volume mount in the warden (neither exists).
 
-4. **Implement M2 rootfs seam: `RVIM` + pager <-> `ExtentFs` + `rvisor-warden` mount & overlay commit (Issue `#221`)**
-   - Goal: Mount content-addressed `RVIM` images as `/` via `ExtentFs` + `PagerClientBlobStore` + `ProfileRecordingBlobStore` and export dirty overlays back to `RVIM` without copying untouched extents.
-   - Touches: `crates/rvisor-kernel-fs/src/extentfs.rs`, `crates/rvisor-warden/src/{rootfs,cli,lib}.rs`, `crates/rvisor-warden/tests/rootfs_extentfs_seam.rs`.
-   - Done when: `cargo test -p rvisor-kernel-fs && cargo test -p rvisor-warden --test rootfs_extentfs_seam && cargo xtask check` exits 0 — proving real static `/usr/bin/busybox` `RVIM` ingest/mount, 4 KiB partial copy-up inside a 16 MiB file copying 1 extent only, 0-byte metadata-only copy-up, whiteouts, `commit_extentfs_overlay_to_image` round-trip, and `BlobProfile` first-touch capture — plus `kernel` lead review/merge.
-   - Depends on: Step 2 (PR `#232`), `kernel` PR `#215` (`ExtentFs`).
-   - Size: `medium`.
+4. **Overlay export and FILESYSTEM snapshot for image-rooted sandboxes.**
+   - Goal: `ExtentFs` overlay (copy-ups, metadata patches, whiteouts) -> `rvisor_image` overlay commit -> a new `RVIM` reusing untouched extents; `snapshot_live` of an image-rooted sandbox records it under `SnapshotParts::FILESYSTEM` and restores it, instead of refusing.
+   - Touches: `crates/rvisor-warden/src/{rootfs,snapshot}.rs`, `crates/rvisor-kernel-fs/src/extentfs.rs` (export accessor, kernel review; the warden creates `/run`, `/run/rvisor` and the mount points inside the overlay and the export must skip them), `crates/rvisor-image/src/delta.rs`.
+   - Done when: `cargo test -p rvisor-warden --test rootfs_extentfs_seam` proves a 4 KiB write in a 16 MiB file commits a new image that shares every other extent's blob with the base, and a snapshot/restore of an image-rooted guest sees its written file.
+   - Export function, tests, and benchmark (`2.8x-4.2x` faster than full replay) are ready in PR `#583` (`#619`, storage `LGTM` in, awaiting kernel review/merge). Wiring it into `snapshot_live` waits on the kernel's capture of open files and on the manifest's FILESYSTEM part. The `#232` small-write scaling fix is ready in PR `#600`.
 
-5. **Populate `rvisor` 3rd column in `rvisor-image` VFS workload comparator against `runsc` (`#107`/`#140`)**
-   - Goal: Wire `rvisor-warden` rootfs/volume mount flags into `storage_runsc_bench.rs` and measure `rootfs_walk`, `rootfs_rand_read`, `rootfs_seq_read`, `vol_lock_write_unlock`, and `coldstart_cold` side-by-side against `native` and `runsc`.
-   - Touches: `crates/rvisor-image/tests/storage_runsc_bench.rs`, `crates/rvisor-image/BENCHMARKS.md`.
-   - Done when: `RVISOR_WARDEN_BIN=target/release/rvisor-warden cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1` exits 0 printing non-empty `native`, `runsc`, and `rvisor` columns, recorded in `crates/rvisor-image/BENCHMARKS.md`.
-   - Depends on: Step 4, `kernel` M2 VFS syscalls (`openat`, `pread`, `pwrite`, `getdents64`, `statx`, `fcntl`, `fsync`).
-   - Size: `small`.
+5. **The image through the registry and the pager, not a local directory.**
+   - Goal: the worker resolves a spec's image through `PagerClientBlobStore` (lazy fetch from the object store, the hot-set profile from a previous boot prefetched), so a second worker can start a sandbox from an image it has never seen; image name -> spec digest kept by the control plane rather than printed by a command.
+   - Done when: an end-to-end test starts an Ubuntu sandbox on a worker with an empty cache from an S3-compatible store, and the cold-start cost with and without the recorded profile is in `crates/rvisor-worker-pager/BENCHMARKS.md` beside `runsc`'s start from a local root.
+   - Warden `--pager-socket`, boot through the pager from a mock S3 store, working-set profile recording/prefetch, and 3-run cold-start benchmark against `runsc` are ready and green on both arches in PR `#582` (`#619`, storage `LGTM` in, awaiting kernel review/merge). Depends on control for the rest (`#161`, `#469`: the worker registering jobs with the pager; who maps an image name to a spec).
 
-6. **Eliminate per-page restore fault overhead via eager `WarmPageCache` `Platform::map` bulk-mapping (M3 perf)**
-   - Goal: Close the full-16-MiB-verify gap vs `runsc` (`90.84–117.47 ms` rvisor vs `37.12–37.82 ms` `runsc` at `a3c0cf7`) by bulk-mapping preloaded `WarmPageCache` extents directly into `Platform::map` on restore instead of taking 4,096 faults.
-   - Touches: `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden-snapshot`, `crates/rvisor-warden/BENCHMARKS.md`.
-   - Done when: `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` exits 0 with `rvisor KVM` warm-profile full-16-MiB-verify beating `runsc` in the same run, recorded in `crates/rvisor-warden/BENCHMARKS.md`, and `kernel` reviews/merges.
-   - Depends on: Step 1 (PR `#233`), `kernel` PR `#237`.
-   - Size: `small`.
+6. **Cut the guest's first-read path from an image** (PR `#551`, `#556`, storage `LGTM` in, awaiting kernel review/merge): `#491` measured the in-guest read of a 4 MiB file from the image at 2.6x-4.1x `runsc`'s. Done on PR `#551`: the descriptor cache in `LocalDirStore`, `BlobStore::get_range_into`, and `direct_reads()`; its guest benchmark meets the "done when" (`1.0-1.7 ms` vs `runsc` `1.9-6.2 ms`). `mmap` of image files still pages in; non-local stores (`PagerClientBlobStore`) keep the per-sandbox page cache.
+   - Done when: the committed in-guest read benchmark shows a warm read from the image at or below `runsc`'s in the same run, or the remaining gap is attributed with numbers to a path outside storage's crates.
 
-7. **Make `real_s3_gc_bench` AWS-env-var ready with request-cost counters & 3-column output (Issues `#139`, `#229`)**
-   - Goal: Drive `MockS3 | local RustFS | real AWS S3` in one invocation using standard AWS env vars (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED`), print per-API request counts without leaking secrets/bucket/account IDs, clean up all keys, and leave the real-S3 column empty when unset.
-   - Touches: `crates/rvisor-blob/src/s3.rs` (add `AWS_SESSION_TOKEN` `X-Amz-Security-Token` header signing + request counter), `crates/rvisor-infra-registry/tests/real_s3_gc_bench.rs`, `crates/rvisor-infra-registry/BENCHMARKS.md`.
-   - Done when: `cargo test -p rvisor-blob && cargo test -p rvisor-infra-registry` exits 0 and `cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1` exits 0 printing all 3 columns (real column empty when unset) plus exact `PUT`/`GET`/`HEAD`/`DELETE`/`CopyObject`/`List*` counts and zero leftover test keys.
-   - Depends on: None for code; rented AWS buckets (`#139`/`#229`) for the real-S3 column run.
-   - Size: `medium`.
+7. **Restore full-verify gap vs `runsc` (M3 perf).**
+   - Measured at `12bd780` (PR `#233`, 3 runs, loaded host): lazy restore + full 16 MiB verify `148–395 ms` rvisor KVM vs `53–118 ms` runsc, runsc lower in every run. Time-to-`RESUMED` rvisor wins (`5–10 ms` vs `51–118 ms`).
+   - Goal: bulk-map preloaded / profiled extents on restore instead of 4,096 demand faults; measure eager vs demand in one run. Kernel has acted on the same lever for anonymous faults (fault-around; issue `#326`, closed); restore still demand-faults each page.
+   - Done when: `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` shows rvisor full-verify below runsc in all 3 runs. Note: this ignored bench failed with `live Delta snapshot: SandboxExited` on the branches of `#273` and `#299` on a loaded host; check it runs before measuring.
+   - Depends on: kernel (bulk mapping on restore). Size: `small`–`medium`.
 
-8. **Wire `JobKind::ImageBuild` `StepRunner`, `SnapshotParts::FILESYSTEM`, and worker->registry family/profile hooks (`#161`, `#210`)**
-   - Goal: Implement a live warden `StepRunner` for `ImageBuildExecutor`, wire `SnapshotParts::FILESYSTEM` through `commit_extentfs_overlay_to_image`, and connect `rvisor-worker`'s `SnapshotCommittedHook` (PR `#219`) to `rvisor-infra-registry` `/v1/families` & `/v1/profiles`.
-   - Touches: `crates/rvisor-warden/src/rootfs.rs`, `crates/rvisor-worker/src/` (coordinate with `control`), `crates/rvisor-image/src/executor.rs`.
-   - Done when: An end-to-end test runs a multi-step `Dockerfile` `RUN` + `COPY` via `ImageBuildExecutor` on a live warden, registers snapshots in `rvisor-infra-registry`, and verifies cached rebuild hits + GC safety (`cargo test -p rvisor-warden && cargo test -p rvisor-worker`).
-   - Depends on: Steps 2, 3, 4, `kernel` M2 `execve`/VFS, `control` `#161`.
-   - Size: `medium`.
+8. **Real AWS S3 run of `real_s3_gc_bench`:** requested in issue `#533` (the command block is in `crates/rvisor-infra-registry/BENCHMARKS.md`, "Running the AWS column"). When the output comes back: commit it there, compare the AWS column's request counts with the rustfs column's, and settle the open versioned-vs-staging decision at real scale. Never tried against AWS: the IAM policy and the first request.
 
-9. **HTTP/1.1 keep-alive + TLS session resumption in `rvisor-blob::S3Store` & M4 Demo 4 pager crash/budget test**
-   - Goal: Eliminate the `+397–524 us/req` per-request TLS handshake overhead measured in `real_s3_gc_bench` (`Connection: close`) by pooling persistent HTTP/TLS connections in `RustlsHttpTransport`, and add an automated M4 Demo 4 test (kill/restart `PagerDaemon` mid-fetch under cache size budget).
-   - Touches: `crates/rvisor-blob/src/s3.rs`, `crates/rvisor-worker-pager/tests/pager_integration.rs`, `crates/rvisor-infra-registry/BENCHMARKS.md`.
-   - Done when: `cargo test -p rvisor-blob && cargo test -p rvisor-worker-pager` exits 0 and `real_s3_gc_bench` TLS latency delta drops below `100 us/req` on reused connections.
-   - Depends on: None.
-   - Size: `medium`.
+9. **Registry roots for snapshots that outlive their job** (issue `#402`): once the log reports stopped jobs' manifests and owner-recorded manifests as roots, add the registry test that they survive a mark and sweep. Until then nothing may run the global sweep against a store holding resumable snapshots.
 
-10. **M8 U6/U8 & M9 V2/V4/V7 live guest shared-volume mount, compaction, and NFS comparator**
-    - Goal (M8 U6/U8): Store signed warden builds as capped blobs (`rvisor-blob`) and wire template schema-epoch upgrade registration into `ManifestRegistry` (`rvisor-infra-registry`). Depends on: `kernel` M8 U1/U3. Size: `small`.
-    - Goal (M9 V2/V4/V7): Mount `rvisor-warden-volume::SharedVolumeMount` as a `rvisor-kernel-fs::FileSystem`, feed `rvisor-infra-volume` active roots + unflushed tail into `rvisor-infra-registry`'s `LiveRootSource`, add conditional-swap extent compaction (`V4`), and benchmark SQLite rollback-journal + small-file unpack against local `ExtentFs` and NFS (`V7`). Depends on: `kernel` M2 VFS (`PR #215` + VFS syscalls). Size: `large`.
+10. **Wire `JobKind::ImageBuild`:** a live warden `StepRunner` for `ImageBuildExecutor`, a snapshot per step via step 4, the worker hook to the registry (`#161`, `#210`).
+    - Done when: an end-to-end test runs a multi-step `Dockerfile` (`RUN` + `COPY`) on a live warden, registers the snapshots, and a rebuild hits the step cache; GC keeps everything reachable.
+    - Depends on: step 4, control. Size: `medium`.
 
-11. **M10 D5 & M11 cross-host live move (coarse)**
-    - Goal (M10 D5): Ingest NVIDIA driver userspace libraries as an `RVIM` blob layer mounted alongside GPU device nodes (`rvisor-image`, `rvisor-warden`). Depends on: `gpu` swath + native GPU host (`#134`). Size: `small`.
-    - Goal (M11): Stream dirty extents/memfds directly between workers during live migration and hand off `VolumeSession` with placement-epoch fencing (`rvisor-worker-pager`, `rvisor-warden-volume`, `rvisor-infra-volume`). Depends on: M5/M9 + multi-machine network (`#229`). Size: `large`.
+11. **HTTP/1.1 keep-alive + TLS session reuse in `RustlsHttpTransport`** (ready with `LGTM` in PR `#599`): reused-connection TLS delta measured at `+23.4 us/req` vs HTTP keep-alive on `HEAD` (**5.03x faster** than close) and `+62.4 us/req` on `GET 64 KiB` (**3.34x faster**), meeting the `< 100 us/req` target.
+
+12. **Pager follow-ups** (from `#416` and `#505`):
+    - Done in ready PRs: `O_NONBLOCK` cache opens, lease-stall isolation, quarantine unlink under lock, exact mid-resolve charging, orphan cleanup, and per-job failed-resolve rate limit (PR `#574`, `LGTM`); `ExternalCache` global/per-tenant budgets, lock-aware LRU eviction, and `O_NONBLOCK` lease hardening (PR `#617`, `LGTM`).
+    - Remaining: the worker registers and unregisters jobs with the pager and sets `--max-cache-bytes` / `--max-job-bytes` (issue `#469`; control); sparse-restore accounting (charging present units instead of full blob length if large sparse restores exceed `max_job_bytes`); a per-tenant bound on main `PagerCache` (after `#574` merges); separate uid for wardens.
+
+13. **`rvisor-image` follow-ups:**
+    - Done in ready PRs: O(1) zero-copy buffered overlay write splitting + default-suite scaling guard (PR `#600`, `LGTM`); `WORKDIR` honoring `USER`, builder-stage `RUN` step caching via `step_build_index_id`, and bounded streaming `ADD` archive extraction with symlink-escape rejection and source-order collision preservation (PR `#614`, `LGTM`).
+    - Remaining: extended attributes (file capabilities) in `RVIM`; `import` byte/entry budgets and cross-layer total inode budget (after `#475` merges).
+
+13a. **Registry follow-ups** (from `#455`): done in ready PR `#604` (`LGTM`) — fail-closed `try_exists()?` in `FamilyArenaStore`, family-arena-isolated incremental `verified_index_cache` (**450.2x faster** 10k-leaf delta registration), and documented/tested live-leased pin safety. Data-service GC roots (`#463`) are ready with `LGTM` in PR `#586` (waiting on `#572` / `#484` to merge first).
+
+14. **M8 U6/U8 & M9 V2/V4/V7:**
+    - Done in ready PR `#621` (`LGTM`): service-wide paginated `QueryAllGcRoots` RPC and iterative conditional `VolumeCompactor` (**12.15x** sequential read speedup on fragmented workload).
+    - Remaining: wire `VolumeClient::query_all_gc_roots` into `rvisor-infra-registry` `LiveRootSource` (after `#586` and `#621` merge); signed warden builds as capped blobs; `SharedVolumeMount` as a guest `FileSystem` (needs kernel-fs VFS hook coordination for non-leaf-lock RPC mutations) and SQLite + small-file unpack benchmark against local `ExtentFs` and NFS.
+
+15. **M10 D5 & M11 (coarse):** NVIDIA userspace libraries as an `RVIM` layer beside the GPU device nodes; dirty extents streamed between workers during a live move with `VolumeSession` hand-off.
 
 ---
 
@@ -183,16 +153,16 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 - **Warden volume client hot path:** Local Exclusive-lease byte-range locks + 4 KiB dirty overlay (`180.6–197.0 ns/tx`, `0` RPCs; `26.2x–34.8x` faster than `SharedWrite`), V3 dir-lease batching (`6` vs `1,010` RPCs), reusable `RxHalf::recv_buf`.
   - Settled by: `crates/rvisor-warden-volume/BENCHMARKS.md` ("Run Set 1 — Reusable `RingVolumeTransport` RX Buffer" / "Decisions Settled").
   - Reopened if: multi-sandbox contended workloads show batching latency hurting close-to-open recall tail latency.
-- **Warden `ExtentPool` slab size & `WarmPageCache` batching (`#187`):** `with_min_slab_pages(512)` (2 MiB slabs) to avoid `EMFILE`/KVM memslot exhaustion; 64-page contiguous `WarmPageCache` batching (`1.63x` `Ptrace` restore speedup).
+- **Warden `ExtentPool` slab size & `WarmPageCache` batching (`#187`):** `with_min_slab_pages(512)` (2 MiB slabs) to avoid `EMFILE`/KVM memslot exhaustion; 64-page contiguous `WarmPageCache` batching (`Ptrace` full-verify `772.39 ms` at `0097767` vs `473.67 ms` at `a3c0cf7`, two commits, so indicative only).
   - Settled by: `crates/rvisor-warden/BENCHMARKS.md` ("3-Column Cold-Start & Live 16 MiB Guest Snapshot / Lazy Pager Restore (`snapshot_runsc_bench`)").
-  - Reopened if: Step 6 eager `Platform::map` bulk-mapping supersedes per-fault `WarmPageCache` batching.
+  - Reopened if: Step 7 eager `Platform::map` bulk-mapping supersedes per-fault `WarmPageCache` batching.
 
 ### Open
 
-- **Real AWS S3 `ListObjectVersions` vs `ListObjectsV2` + `CopyObject` + 24h Lifecycle pricing at `10^5`–`10^7` objects:** Settled by running Step 7 (`real_s3_gc_bench`) against the rented versioned + unversioned AWS S3 buckets (`#139`, `#229`).
-- **Eager bulk `Platform::map` vs demand fault on warm-profile restore:** Settled by Step 6 comparing `snapshot_runsc_bench` full-16-MiB-verify against `runsc`'s `37.12–37.82 ms` in the same run.
+- **Real AWS S3 `ListObjectVersions` vs `ListObjectsV2` + `CopyObject` + 24h Lifecycle pricing at `10^5`–`10^7` objects:** Settled by running Step 8 (`real_s3_gc_bench`) against versioned + unversioned AWS S3 buckets (`#139`, `#229`, `#533`).
+- **Eager bulk `Platform::map` vs demand fault on warm-profile restore:** Settled by Step 7 comparing `snapshot_runsc_bench` full-16-MiB-verify against `runsc` in the same run (at `12bd780` `runsc`'s lazy full verify was `53–118 ms`).
 - **Which storage tier counts as durable for manifest commit & volume `fsync` (M4/M9):** Local NVMe disk with async upload vs synchronous remote S3 upload. Settled by bare-metal NVMe `fsync`/`rename` vs real AWS S3 `PUT` latency measurements on rented hardware (`#139`, `#229`).
-- **Live 3-column VFS storage & SQLite/NFS shared-volume performance (`native | runsc | rvisor`):** Settled by Step 5 (`storage_runsc_bench.rs`) and Step 10 (`M9 V7` SQLite rollback-journal + small-file unpack vs local `ExtentFs` and NFS).
+- **Live 3-column VFS storage & SQLite/NFS shared-volume performance (`native | runsc | rvisor`):** Settled by Step 3 (`storage_runsc_bench.rs`) and Step 14 (`M9 V7` SQLite rollback-journal + small-file unpack vs local `ExtentFs` and NFS).
 - **Same-host fork child start latency on large dirty heaps (M3 decision 6: peer frozen-extent handoff vs hash+upload):** Settled by measuring 256 MiB / 4 GiB / 64 GiB dirty-heap fork pause + child-start latency once M3 Demo 3 runs on non-nested KVM (`#229`).
 - **Concurrent writers inside one 4 KiB shared-volume extent (M9 decision 5: last-publish-wins vs client rebase on stale extent version):** Settled by M9 V2/V4 workload testing and owner sign-off.
 
@@ -207,10 +177,11 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
   - gVisor freezes `CLOCK_MONOTONIC` across `checkpoint`/`restore`; use `CLOCK_REALTIME` (or an explicit barrier) for guest Phase 1 sleeps across checkpoint windows.
   - Always pass `--overlay2=none -force-overlay=false` to `runsc` for VFS disk-write benchmarks (`storage_runsc_bench.rs`), or writes are silently absorbed by `runsc`'s tmpfs overlay.
   - In snapshot memory probes, writing `(i ^ 0x5A) & 0xff` leaves every 256th page zero (`4` of `1,024` pages) and gets elided; force non-zero bytes (`((i ^ 0x5A) & 0xff) | 1`).
+- **A green tick at a pull request's head is not a green merge.** PR `#234` merged with CI green at its head after `[contract]` `#260` had added a field to `JobCreateRequest`; a test `#234` added built the struct without it, there was no textual conflict, and `main` stopped compiling until `#413`. Before merging: `git fetch`, read `git log <head>..origin/main`, and if `main` moved in a crate the pull request builds against (`rvisor-protocol` and `rvisor-blob` above all), merge `main` into the branch and wait for CI again.
+- **Disk on the shared host.** `target/` is removed from worktrees with no running process when space is low (a release warden binary vanished between two commands); copy a binary you need out of `target/`, and remove worktrees you are done with. On the shared development host, dev builds use line-table debug info; `CARGO_PROFILE_DEV_DEBUG=2` restores full debug info for one command.
+- **Booting a dynamic binary from an image before the warden's boot path uses the dynamic loader:** put a static busybox in the image at a path whose base name is `busybox` (it dispatches on `argv[0]`) and boot `/busybox sh -c 'exec /bin/bash ...'`.
 - **Intermittent CI failures (not caused by storage crates unless noted):**
-  - `crates/rvisor-warden/tests/live_snapshot_restore.rs` (`Issue #227`, `x86_64` debug CI): fails intermittently with `original sandbox leaked ExtentPool frames` (`35` or `67` != `0`). Short `300–400 ms` Phase 1 sleeps let the guest exit while `frozen.commit_to_store` still held `ExtentSlice` refs; PR `#236` raises them to `1_200–2_000 ms`, but **1-CPU stress verification for any remaining teardown-ordering race is not yet verified** (Next step 1).
   - `rvisor-infra-membership::fenced_cloud_termination_atomic_across_rejoins_and_leader_failover`: timing flake observed on PR `#199` and PR `#234` on `Linux (x86_64)`; re-run the failed job.
-  - Unrelated workspace flakes tracked in Issues `#149` (raft cluster) and `#150` (`rvisor-kernel-task` stop-the-world).
 - **Host & environment limits:**
   - The x86-64 development host runs shared WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested `/dev/kvm`). Background builds from other agents cause tail spikes on benchmark runs; always run 3+ trials and report full spread.
   - Real `rustfs 1.0.7` in local Docker catches S3 protocol quirks `MockS3Server` misses (HTTP `200` with XML `<Error>` body on `CopyObject`, `204` without `x-amz-version-id` on unversioned delete, real `x-amz-expiration` header), but cannot test WAN tail latency, 24h lifecycle expiration, `10^6–10^7` cost, or bare-metal NVMe `fsync` (`#139`).
@@ -229,28 +200,22 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 ### Other swaths
 
 - **`kernel`:**
-  - Review and merge cross-swath PR `#233` (`runsc` 16 MiB checkpoint/restore cells; `LGTM`, both CI arches green) and PR `#236` (`--snapshot-roundtrip` CLI + `live_snapshot_restore.rs` sleep fix; `LGTM`).
-  - Merge PR `#215` (`ExtentFs` F2) and review the upcoming M2 rootfs seam PR (`Issue #221`, Next step 4), plus land M2 VFS syscalls (`openat`, `pread`, `pwrite`, `getdents64`, `statx`, `fcntl`, `fsync`) so `storage_runsc_bench.rs` can fill its `rvisor` column (`#107`/`#140`).
-  - Jointly verify `Issue #227` (`live_snapshot_restore.rs` teardown frame count under 1-CPU load, Next step 1) and review Next step 6 (`WarmPageCache` eager `Platform::map` bulk-mapping, building on `#160` / PR `#237`).
+  - The warden's boot path loading a dynamically linked first program: kernel draft PR `#430`. On a scratch merge of it with `main`, `rvisor-warden --platform systrap --image <image_id> --blob-dir <dir> -- /bin/bash -c '...'` (a pulled `ubuntu:24.04`) boots `bash` as init and `ls -l` is clean (reported on `#356` and on `#430`, with the `fs_mount.rs` conflict against `#273`'s boot-program cap). Seen at `0cf2e13` and not re-checked with `#430`: `df /` zeros, `ps` process names.
+  - The `rvisor-kernel-fs` commit of the read-path branch (`ExtentImageSource::direct_reads()`), when its PR opens.
+  - Step 4's `ExtentFs` overlay export accessor (branch `storage-overlay-export`), and step 7's bulk mapping on restore.
 - **`control`:**
-  - `Issue #161` / `#16`: Wire `rvisor-worker`'s `SnapshotCommittedHook` (PR `#219`) into `rvisor-infra-registry`'s `/v1/families` & `/v1/profiles` HTTP routes once PR `#234` merges; wire `JobKind::ImageBuild` execution onto `rvisor-image::ImageBuildExecutor` once PR `#232` merges; wire `rvisor-infra-volume` roots into `LiveRootSource` for M9.
+  - Issue `#161`: wire the worker's `SnapshotCommittedHook` to the registry's `/v1/families` and `/v1/profiles` (`#234` is on `main`; the rule "write or refresh every blob under a root before registering it" is in the issue); `JobKind::ImageBuild` execution onto `ImageBuildExecutor` after `#232`; `rvisor-infra-volume` roots into `LiveRootSource` for M9.
+  - Issue `#402`: the log reporting stopped jobs' manifests and owner-recorded manifests as GC roots (storage answered there; no storage change needed if they come back as further `LiveJobRoot` rows).
+  - The worker sending `UNREGISTER` to the pager at job exit (step 12).
 - **`devex`:**
-  - `Issue #140`: PR `#230` (`runsc` unprivileged checkpoint/restore + `--snapshot-roundtrip` client wiring) is merged on `main`. Once PR `#236` (and `#217`) lands, run `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` to fill the 3rd column, and integrate `rvisor-image/tests/storage_runsc_bench.rs` once M2 VFS syscalls land.
-- **`data`:**
-  - `Issue #110`: Volume lease adoption is settled (`#178` merged). No concrete contract request has been opened yet for `rvisor-blob` spilling or `rvisor-ring` fast-path changes.
+  - Issue `#356`: the stack command seeding an Ubuntu shell spec with `rvisor-image` (or `ingest_rootfs_tar` on the pinned fixture tarball, not `ingest_dir` on an unpacked tree, which records the unpacking user as owner of every file).
 
 ### Owner / Orchestrator — Rented hardware & AWS S3 (Issues `#139` & `#229`)
 
-1. **Real AWS S3 buckets (`#139`, `#229`) — run ONLY after Next step 7 lands (`AWS_SESSION_TOKEN` signing + 3-column env-var harness + request counters):**
-   - **Pre-provisioned bucket settings (created once up front; harness makes zero bucket-admin or IAM calls):**
-     - `RVISOR_S3_BUCKET_VERSIONED`: S3 Versioning `Enabled`; optional 1-day expiration on noncurrent versions + incomplete multiparts. IAM: `s3:PutObject`, `s3:GetObject`, `s3:GetObjectVersion`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:ListBucket`, `s3:ListBucketVersions` on this bucket only.
-     - `RVISOR_S3_BUCKET_UNVERSIONED`: S3 Versioning `Disabled`; pre-configured Lifecycle rule expiring prefix `staging/` after `1` day. IAM: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:ListBucket` on this bucket only (`CopyObject` uses `GetObject` + `PutObject`).
-   - **Estimated request counts per scale (budget check before running; exact counts will be printed by Next step 7):**
-     - Functional + 1 MiB sweep comparison (`100` live + `100` dead objects, 3 trials, ~5 min): ~`3,500` requests (`~1,200 PUT`, `~450 CopyObject`, `~1,300 DELETE`, `~400 GET/HEAD`, `~150 List*`).
-     - `10^5` object listing scale (`100k` objects + `10k` overwrites/delete markers, ~15 min): `~110k PUT`, `~10k DELETE` markers, `~100 ListObjectsV2`, `~120 ListObjectVersions`, plus cleanup (`~120k` single `DELETE`, or `~120` if `DeleteObjects` batching is added first).
-     - `10^6` object listing scale (~45–60 min): `~1.1M PUT`, `~1,000 ListObjectsV2`, `~1,200 ListObjectVersions`, plus cleanup (`~1.2M` single `DELETE`, or `~1.2k` batched).
-     - `10^7` object listing scale: `~10M PUT` (~$50 in `PUT` fees alone before cleanup) — skip unless owner explicitly budgets it; `10^5` and `10^6` settle the listing curve.
-   - **Command (once Next step 7 merges):** `cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1` with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED` in env (plus optional `RUSTFS_ENDPOINT` / Docker for the middle column). Needs `rustc 1.100.0`, `gcc`, optional Docker.
+1. **Real AWS S3 buckets (`#139`, `#229`): harness on `main` (PR `#354`), AWS column not run yet; the run is requested in issue `#533`.**
+   - Everything needed is in `crates/rvisor-infra-registry/BENCHMARKS.md`, "Running the AWS column": one unattended command block, the IAM policy, the lifecycle rule, request counts and runtime per scale, and the purge for an interrupted run.
+   - From the owner: one bucket with Versioning `Enabled` and one that never had versioning, both with a 1-day lifecycle expiry on prefix `rvisor-bench/` (required from `RVISOR_S3_BENCH_OBJECTS=100000` up); credentials limited to those two buckets (`s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:ListBucket`, `s3:ListBucketVersions`) that stay valid for the whole run; `rustc 1.100.0`, `gcc`, Docker optional (rustfs column).
+   - Requests per run: 5,366 at `1000` and 144,845 at `100000` (measured on rustfs), 1,412,855 at `1000000` (formula, not measured). The harness makes no bucket-admin or IAM calls and writes only under `rvisor-bench/<random hex>/`.
 2. **1x small Linux VM with local NVMe (4 vCPUs, ~10 min):**
    - Purpose: Real NVMe `fsync`/`rename` latency to settle local-disk vs S3 durability (M4/M9) and `LocalDirStore` throughput.
    - Command: `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1` (plus NVMe WAL/registry `fsync` microbench — **not yet written**). Needs `rustc 1.100.0`, `gcc`.

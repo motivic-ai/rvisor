@@ -1,25 +1,498 @@
 # `rvisor-image` Storage Guest Workload Benchmarks (`native | runsc | rvisor`)
 
-Reproducible three-column (`native | runsc | rvisor`) storage guest workload benchmarks comparing native Linux against gVisor's `runsc` (`--platform=systrap`), per `AGENTS.md` ("gVisor is the comparison point"). Runs the exact same static musl x86-64 ELF workload binary interleaved across columns in one invocation on the same host.
+Reproducible three-column (`native | runsc | rvisor`) storage guest workload benchmarks comparing native Linux, gVisor's `runsc` (`--platform=systrap`) and `rvisor-warden`, per `AGENTS.md` ("gVisor is the comparison point"). Runs the exact same static musl x86-64 ELF workload binary interleaved across columns in one invocation on the same host.
 
 ## Command
 
 ```sh
-cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1
+RVISOR_WARDEN_BIN=<path to rvisor-warden> \
+  cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1
 ```
 
-Benchmark source: [`tests/storage_runsc_bench.rs`](tests/storage_runsc_bench.rs).
+Benchmark source: [`tests/storage_runsc_bench.rs`](tests/storage_runsc_bench.rs). Without `RVISOR_WARDEN_BIN` the `rvisor` column is empty with the reason. `RVISOR_WARDEN_PLATFORM` picks the warden's `--platform` (default `systrap`); `RVISOR_RUNSC_PLATFORM` does the same for `runsc`.
 
-The harness includes an `RVISOR_WARDEN_BIN` (plus optional `RVISOR_WARDEN_EXTRA_ARGS`) hook that currently invokes `<warden> [extra_args...] --run <workload_bin> -- <args...>`. Once `rvisor-warden` lands guest rootfs, shared-volume, and worker-pager mount CLI flags, wire those mount flags via `RVISOR_WARDEN_EXTRA_ARGS` (or extend `RunnerKind::RvisorWarden` for per-workload mount args) to populate the third column in the same invocation:
+What each column runs:
 
-```sh
-RVISOR_WARDEN_BIN=target/release/rvisor-warden \
-  cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1
+- **native:** the binary on the host, against the fixture tree materialized out of the `RVIM` image onto the host file system (`ext4`).
+- **`runsc`:** the same binary against the same host tree. `rootfs`: `--overlay2=none do -quiet -force-overlay=false` (directfs to host `ext4`, writes and `fsync` reach the disk); `volume`: the same plus `-volume=<dir>`; `coldstart`: plain `runsc do -quiet`.
+- **`rvisor`:** `rvisor-warden --platform systrap --image <image_id> --blob-dir <store> -- /bin/storage_workload ...`. The fixture image holds the workload binary, `/fixture` (the tree) and an empty `/rw`; the warden serves it as the guest's `/` through `ExtentFs` over the `LocalDirStore` data blobs with an in-memory copy-up overlay, and loads the binary from it. `rootfs` reads come from the image and its writes go to the overlay (`/rw`, memory: `fsync` reaches no disk); `volume` runs on the warden's tmpfs `/tmp` (record locks included), because the warden has no shared-volume mount yet; `coldstart` reads `/fixture/usr/lib/payload.bin` from the image.
+- **Cold vs warm** (`coldstart`): before each cold iteration the host page cache of the payload's backing file is dropped with `POSIX_FADV_DONTNEED` (native and `runsc`: the host file; `rvisor`: the payload's data blob file in the store); before each warm one it is read on the host. Every `rvisor` boot is a new warden process, so the guest page cache starts empty in both cases.
+
+---
+
+## Three columns, warden and bench at `main` `71412487` (2026-11-29, evening)
+
+- **Command:** `RVISOR_WARDEN_BIN=<warden> timeout 3000 cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1`, three invocations back to back, all exit `0` (`1 passed; 0 failed`). Each invocation runs 3 interleaved rounds, so each cell has 9 samples. 1-minute load average at the start and end of each invocation: 57 → 72, 72 → 70, 70 → 62.
+- **Commit:** `main` at `71412487` (includes #273 `--image`, #372 `fcntl` record and OFD locks and `flock`, #491 this bench). The bench ran from that checkout and the warden was built there with `CARGO_BUILD_JOBS=12 cargo build --release -p rvisor-warden`, run with `--platform systrap` (KVM on this host is nested).
+- **Toolchain & build profile, machine, `runsc`:** as in the superseded section below (`rustc 1.100.0`, `--release`, the same 66,752-byte `musl-gcc -O2 -static` workload; AMD Ryzen 9 9950X3D, 32 threads, WSL2 Linux `6.18.58.1`, `ext4` on a virtual disk, shared and loaded; `runsc release-20261123.2 --platform=systrap`).
+
+### Table (median [min .. max] over 9 samples)
+
+The "vs" columns compare medians, in the metric's direction. Where the two `[min .. max]` ranges overlap, nothing is decided. Where `rvisor` does different work, the ratio is left out.
+
+| Metric | native | `runsc` | `rvisor` | `runsc` vs native | `rvisor` vs `runsc` |
+|---|---|---|---|---|---|
+| `rootfs_seq_read_mibs` (4 MiB, 64 KiB reads) | 7890 MiB/s [6336 .. 10510] | 1303 [359 .. 2057] | 320 [157 .. 491] | 6.05x slower | 4.07x slower, ranges overlap |
+| `rootfs_rand_read_us` (1,000 x 4 KiB `pread`) | 0.66 µs [0.43 .. 3.85] | 42.9 [13.8 .. 57.0] | 33.8 [4.4 .. 116.5] | 65x slower | 1.27x faster, ranges overlap |
+| `rootfs_walk_ms` (200 files `readdir` + `lstat`) | 0.97 ms [0.80 .. 11.80] | 67.2 [51.0 .. 131.4] | 11.7 [1.9 .. 38.1] | 69x slower | 5.76x faster |
+| `rootfs_small_write_us` (200 x 4 KiB create+write) | 109.5 µs [43.4 .. 248.0] | 815.5 [513.2 .. 3398.3] | 101.3 [15.7 .. 394.7] (memory overlay) | 7.45x slower | not the same work |
+| `rootfs_small_fsync_us` (50 x 4 KiB write+`fsync`) | 7012 µs [4222 .. 37306] | 6287 [2813 .. 34832] | 76.7 [19.8 .. 649.1] (memory overlay; no disk) | 1.12x faster, ranges overlap | not the same work (no disk) |
+| `vol_lock_write_unlock_us` (200 x `fcntl(F_SETLKW)` + 4 KiB `pwrite` + unlock) | 3.58 µs [2.41 .. 20.47] | 110.0 [40.0 .. 606.0] | 20.1 [8.0 .. 412.2] (tmpfs `/tmp`) | 30.8x slower | not the same work |
+| `vol_lock_write_fsync_us` (50 x the same + `fdatasync`) | 1012 µs [662 .. 1874] | 1741 [1012 .. 2300] | 14.1 [11.2 .. 607.6] (tmpfs `/tmp`; no disk) | 1.72x slower, ranges overlap | not the same work (no disk) |
+| `vol_create_tree_ms` (500 x 1 KiB in 20 dirs) | 84.6 ms [37.8 .. 191.6] | 388.2 [271.4 .. 1231.5] | 121.3 [8.4 .. 331.2] (tmpfs `/tmp`) | 4.59x slower | not the same work |
+| `vol_seq_rw_mibs` (4 MiB write + verified read) | 1369 MiB/s [436 .. 2793] | 458 [185 .. 870] | 456 [181 .. 2081] (tmpfs `/tmp`) | 2.99x slower, ranges overlap | not the same work |
+| `coldstart_cold_wall_ms` (spawn + 4 MiB read + exit, host cache dropped) | 4.23 ms [2.65 .. 11.02] | 204.1 [81.5 .. 477.3] | 44.7 [22.1 .. 110.1] | 48x slower | 4.57x faster, ranges overlap |
+| `coldstart_cold_read_ms` (in-guest part of the above) | 3.29 ms [2.10 .. 3.80] | 10.27 [6.43 .. 40.11] | 16.73 [12.03 .. 51.64] | 3.13x slower | 1.63x slower, ranges overlap |
+| `coldstart_warm_wall_ms` (spawn + 4 MiB read + exit, host cache warm) | 1.26 ms [0.93 .. 4.95] | 141.6 [72.8 .. 266.9] | 33.4 [19.4 .. 67.7] | 113x slower | 4.24x faster |
+| `coldstart_warm_read_ms` (in-guest part of the above) | 0.540 ms [0.357 .. 0.639] | 4.72 [2.94 .. 7.57] | 12.54 [9.71 .. 16.59] | 8.74x slower | 2.66x slower |
+
+(`rootfs_seq_read_ms` is the same measurement as `rootfs_seq_read_mibs` and is in the raw output.)
+
+### What it shows
+
+- **The lock cells now run.** With #372, `fcntl(F_SETLKW)` succeeds in the guest: no `_error` line was printed, the `rvisor` column has no gaps, and every checksum and count verified in all three columns.
+- **Lock cells are not like-for-like.** Under `rvisor`, the guest locks and writes a file on the warden's tmpfs `/tmp`: the lock is the warden's own, the `pwrite` lands in memory, and `fdatasync` has no disk under it. Under `runsc`, the file is on the `-volume=<dir>` host mount: the `pwrite` goes to the host file and `fdatasync` reaches the host disk. As far as I know, gVisor keeps record locks in the sentry and does not take them on the host file, so the lock itself is in-sandbox in both runtimes; neither column measures a lock that another sandbox would see. The write half differs, so the table gives no ratio, and `vol_lock_write_fsync_us` measures no disk at all for `rvisor`.
+- **Decided in this run (direction only; ranges separate):** the metadata walk is faster under `rvisor` (11.7 against 67.2 ms). `rvisor` answers `readdir` and `lstat` from the image index in memory, while `runsc` makes a host call per entry. Warm start-up plus teardown is faster under `rvisor-warden --image` than under `runsc do` with this bench's flags (33.4 against 141.6 ms). The warm in-guest read of the 4 MiB image file is slower under `rvisor` (12.5 against 4.7 ms).
+- **Not decided in this run:** cold-start wall time is 4.57x faster by median, but the ranges overlap (`rvisor` max 110.1 ms, `runsc` min 81.5 ms), unlike in the superseded section. Sequential and random reads, cold in-guest read: ranges overlap.
+- **Factors move with load.** This run was at a 1-minute load of 57 to 72; the superseded section has runs at 91 to 133 and 34 to 36 with different factors in the same directions.
+
+### Gaps
+
+- **Shared-volume mount:** the warden still has no host-backed or volume mount, so the `volume` cells run on tmpfs `/tmp` and are labelled that way.
+
+### Not measured
+
+- `rvisor` through `rvisor-worker-pager` (`PagerClientBlobStore`) instead of `LocalDirStore`, `--platform kvm` (nested here), a quiet host, arm64.
+
+### Raw output
+
+Invocation 1:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=816ab2b645a9c8cb8c1ad353c242c705229e14baf0759d84dadbfb606921353e6f (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=22.92 ms, materialize=1140.79 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=7016.694 rootfs_seq_read_ms=0.570 rootfs_rand_read_us=0.989 rootfs_walk_ms=0.969 rootfs_small_write_us=82.296 rootfs_small_fsync_us=5060.977 vol_lock_write_unlock_us=20.474 vol_lock_write_fsync_us=1545.763 vol_create_tree_ms=57.182 vol_seq_rw_mibs=1387.703 coldstart_cold_wall_ms=3.150 coldstart_cold_read_ms=2.607 coldstart_warm_wall_ms=1.212 coldstart_warm_read_ms=0.514
+  [runsc  run 1/3] rootfs_seq_read_mibs=1303.230 rootfs_seq_read_ms=3.069 rootfs_rand_read_us=33.608 rootfs_walk_ms=107.482 rootfs_small_write_us=572.575 rootfs_small_fsync_us=8879.357 vol_lock_write_unlock_us=89.400 vol_lock_write_fsync_us=2299.847 vol_create_tree_ms=388.219 vol_seq_rw_mibs=422.678 coldstart_cold_wall_ms=247.580 coldstart_cold_read_ms=10.622 coldstart_warm_wall_ms=230.578 coldstart_warm_read_ms=2.943
+  [rvisor run 1/3] rootfs_seq_read_mibs=212.786 rootfs_seq_read_ms=18.798 rootfs_rand_read_us=5.580 rootfs_walk_ms=3.462 rootfs_small_write_us=200.117 rootfs_small_fsync_us=627.030 vol_lock_write_unlock_us=412.221 vol_lock_write_fsync_us=607.585 vol_create_tree_ms=219.298 vol_seq_rw_mibs=424.091 coldstart_cold_wall_ms=60.775 coldstart_cold_read_ms=36.823 coldstart_warm_wall_ms=19.351 coldstart_warm_read_ms=9.712
+  [native run 2/3] rootfs_seq_read_mibs=10509.721 rootfs_seq_read_ms=0.381 rootfs_rand_read_us=0.429 rootfs_walk_ms=0.796 rootfs_small_write_us=74.365 rootfs_small_fsync_us=37305.774 vol_lock_write_unlock_us=2.407 vol_lock_write_fsync_us=719.476 vol_create_tree_ms=40.671 vol_seq_rw_mibs=2793.458 coldstart_cold_wall_ms=2.975 coldstart_cold_read_ms=2.372 coldstart_warm_wall_ms=0.932 coldstart_warm_read_ms=0.435
+  [runsc  run 2/3] rootfs_seq_read_mibs=2056.834 rootfs_seq_read_ms=1.945 rootfs_rand_read_us=42.861 rootfs_walk_ms=71.831 rootfs_small_write_us=1208.485 rootfs_small_fsync_us=6463.001 vol_lock_write_unlock_us=132.597 vol_lock_write_fsync_us=1886.747 vol_create_tree_ms=320.884 vol_seq_rw_mibs=185.173 coldstart_cold_wall_ms=477.270 coldstart_cold_read_ms=40.114 coldstart_warm_wall_ms=266.890 coldstart_warm_read_ms=7.573
+  [rvisor run 2/3] rootfs_seq_read_mibs=157.037 rootfs_seq_read_ms=25.472 rootfs_rand_read_us=85.512 rootfs_walk_ms=11.655 rootfs_small_write_us=101.284 rootfs_small_fsync_us=49.634 vol_lock_write_unlock_us=9.735 vol_lock_write_fsync_us=14.132 vol_create_tree_ms=212.306 vol_seq_rw_mibs=341.095 coldstart_cold_wall_ms=60.843 coldstart_cold_read_ms=19.659 coldstart_warm_wall_ms=40.618 coldstart_warm_read_ms=15.015
+  [native run 3/3] rootfs_seq_read_mibs=6336.182 rootfs_seq_read_ms=0.631 rootfs_rand_read_us=0.624 rootfs_walk_ms=1.776 rootfs_small_write_us=43.430 rootfs_small_fsync_us=11656.800 vol_lock_write_unlock_us=3.726 vol_lock_write_fsync_us=987.212 vol_create_tree_ms=37.774 vol_seq_rw_mibs=2070.044 coldstart_cold_wall_ms=4.960 coldstart_cold_read_ms=3.641 coldstart_warm_wall_ms=4.037 coldstart_warm_read_ms=0.588
+  [runsc  run 3/3] rootfs_seq_read_mibs=359.299 rootfs_seq_read_ms=11.133 rootfs_rand_read_us=57.013 rootfs_walk_ms=77.044 rootfs_small_write_us=940.385 rootfs_small_fsync_us=6287.159 vol_lock_write_unlock_us=204.564 vol_lock_write_fsync_us=1552.760 vol_create_tree_ms=380.530 vol_seq_rw_mibs=612.994 coldstart_cold_wall_ms=261.097 coldstart_cold_read_ms=10.272 coldstart_warm_wall_ms=99.835 coldstart_warm_read_ms=6.896
+  [rvisor run 3/3] rootfs_seq_read_mibs=362.725 rootfs_seq_read_ms=11.028 rootfs_rand_read_us=116.453 rootfs_walk_ms=35.321 rootfs_small_write_us=381.621 rootfs_small_fsync_us=649.120 vol_lock_write_unlock_us=263.580 vol_lock_write_fsync_us=12.457 vol_create_tree_ms=331.195 vol_seq_rw_mibs=308.710 coldstart_cold_wall_ms=110.073 coldstart_cold_read_ms=51.641 coldstart_warm_wall_ms=67.717 coldstart_warm_read_ms=16.586
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 7016.7 MiB/s [6336.2 .. 10509.7] | 1303.2 MiB/s [359.3 .. 2056.8] | 212.8 MiB/s [157.0 .. 362.7] | 5.38x slower | 6.12x slower (ranges overlap) |
+| rootfs_seq_read_ms (4 MiB total) | 0.570 ms [0.381 .. 0.631] | 3.069 ms [1.945 .. 11.133] | 18.798 ms [11.028 .. 25.472] | 5.38x slower | 6.12x slower (ranges overlap) |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.62 us/op [0.43 .. 0.99] | 42.86 us/op [33.61 .. 57.01] | 85.51 us/op [5.58 .. 116.45] | 68.70x slower | 2.00x slower (ranges overlap) |
+| rootfs_walk_ms (200 nested files lstat) | 0.969 ms [0.796 .. 1.776] | 77.044 ms [71.831 .. 107.482] | 11.655 ms [3.462 .. 35.321] | 79.49x slower | 6.61x faster |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 74.36 us/file [43.43 .. 82.30] | 940.38 us/file [572.57 .. 1208.49] | 200.12 us/file [101.28 .. 381.62] (into the image's in-memory copy-up overlay) | 12.65x slower | not the same work |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 11656.8 us/file [5061.0 .. 37305.8] | 6463.0 us/file [6287.2 .. 8879.4] | 627.0 us/file [49.6 .. 649.1] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 1.80x faster (ranges overlap) | not the same work |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 3.73 us/txn [2.41 .. 20.47] | 132.60 us/txn [89.40 .. 204.56] | 263.58 us/txn [9.74 .. 412.22] (warden tmpfs /tmp, not a shared volume) | 35.59x slower | not the same work |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 987.2 us/txn [719.5 .. 1545.8] | 1886.7 us/txn [1552.8 .. 2299.8] | 14.1 us/txn [12.5 .. 607.6] (warden tmpfs /tmp, not a shared volume; fdatasync reaches no disk) | 1.91x slower | not the same work |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 40.67 ms [37.77 .. 57.18] | 380.53 ms [320.88 .. 388.22] | 219.30 ms [212.31 .. 331.20] (warden tmpfs /tmp, not a shared volume) | 9.36x slower | not the same work |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2070.0 MiB/s [1387.7 .. 2793.5] | 422.7 MiB/s [185.2 .. 613.0] | 341.1 MiB/s [308.7 .. 424.1] (warden tmpfs /tmp, not a shared volume) | 4.90x slower | not the same work |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 3.15 ms [2.97 .. 4.96] | 261.10 ms [247.58 .. 477.27] | 60.84 ms [60.77 .. 110.07] | 82.90x slower | 4.29x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.607 ms [2.372 .. 3.641] | 10.622 ms [10.272 .. 40.114] | 36.823 ms [19.659 .. 51.641] | 4.07x slower | 3.47x slower (ranges overlap) |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 1.21 ms [0.93 .. 4.04] | 230.58 ms [99.84 .. 266.89] | 40.62 ms [19.35 .. 67.72] | 190.19x slower | 5.68x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.514 ms [0.435 .. 0.588] | 6.896 ms [2.943 .. 7.573] | 15.015 ms [9.712 .. 16.586] | 13.40x slower | 2.18x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 34.36s
+```
+
+Invocation 2:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=81664b8a738b24dade53a1d5833e82d201f4dcc45819fd7e9373f0acd84d62c515 (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=121.17 ms, materialize=1815.16 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=9376.091 rootfs_seq_read_ms=0.427 rootfs_rand_read_us=0.540 rootfs_walk_ms=1.046 rootfs_small_write_us=109.531 rootfs_small_fsync_us=7012.031 vol_lock_write_unlock_us=3.576 vol_lock_write_fsync_us=662.495 vol_create_tree_ms=96.585 vol_seq_rw_mibs=758.746 coldstart_cold_wall_ms=11.017 coldstart_cold_read_ms=3.797 coldstart_warm_wall_ms=4.952 coldstart_warm_read_ms=0.639
+  [runsc  run 1/3] rootfs_seq_read_mibs=1703.402 rootfs_seq_read_ms=2.348 rootfs_rand_read_us=54.777 rootfs_walk_ms=50.965 rootfs_small_write_us=815.486 rootfs_small_fsync_us=11761.391 vol_lock_write_unlock_us=92.283 vol_lock_write_fsync_us=1344.112 vol_create_tree_ms=271.350 vol_seq_rw_mibs=869.760 coldstart_cold_wall_ms=321.943 coldstart_cold_read_ms=12.482 coldstart_warm_wall_ms=205.438 coldstart_warm_read_ms=3.077
+  [rvisor run 1/3] rootfs_seq_read_mibs=224.496 rootfs_seq_read_ms=17.818 rootfs_rand_read_us=58.934 rootfs_walk_ms=23.946 rootfs_small_write_us=61.668 rootfs_small_fsync_us=109.180 vol_lock_write_unlock_us=217.414 vol_lock_write_fsync_us=17.936 vol_create_tree_ms=153.062 vol_seq_rw_mibs=455.640 coldstart_cold_wall_ms=49.134 coldstart_cold_read_ms=18.220 coldstart_warm_wall_ms=35.474 coldstart_warm_read_ms=12.536
+  [native run 2/3] rootfs_seq_read_mibs=8438.178 rootfs_seq_read_ms=0.474 rootfs_rand_read_us=3.854 rootfs_walk_ms=1.041 rootfs_small_write_us=248.032 rootfs_small_fsync_us=9080.561 vol_lock_write_unlock_us=4.373 vol_lock_write_fsync_us=1764.051 vol_create_tree_ms=86.830 vol_seq_rw_mibs=634.024 coldstart_cold_wall_ms=6.258 coldstart_cold_read_ms=2.264 coldstart_warm_wall_ms=1.609 coldstart_warm_read_ms=0.540
+  [runsc  run 2/3] rootfs_seq_read_mibs=867.537 rootfs_seq_read_ms=4.611 rootfs_rand_read_us=44.587 rootfs_walk_ms=51.140 rootfs_small_write_us=513.243 rootfs_small_fsync_us=2813.362 vol_lock_write_unlock_us=110.048 vol_lock_write_fsync_us=1011.667 vol_create_tree_ms=384.176 vol_seq_rw_mibs=185.714 coldstart_cold_wall_ms=81.485 coldstart_cold_read_ms=7.808 coldstart_warm_wall_ms=141.558 coldstart_warm_read_ms=6.035
+  [rvisor run 2/3] rootfs_seq_read_mibs=332.089 rootfs_seq_read_ms=12.045 rootfs_rand_read_us=5.605 rootfs_walk_ms=4.398 rootfs_small_write_us=33.864 rootfs_small_fsync_us=32.109 vol_lock_write_unlock_us=12.250 vol_lock_write_fsync_us=13.415 vol_create_tree_ms=17.317 vol_seq_rw_mibs=1158.169 coldstart_cold_wall_ms=26.217 coldstart_cold_read_ms=13.555 coldstart_warm_wall_ms=22.606 coldstart_warm_read_ms=11.595
+  [native run 3/3] rootfs_seq_read_mibs=7127.825 rootfs_seq_read_ms=0.561 rootfs_rand_read_us=0.800 rootfs_walk_ms=0.962 rootfs_small_write_us=182.549 rootfs_small_fsync_us=7696.136 vol_lock_write_unlock_us=12.724 vol_lock_write_fsync_us=1071.259 vol_create_tree_ms=62.295 vol_seq_rw_mibs=1368.756 coldstart_cold_wall_ms=2.649 coldstart_cold_read_ms=2.098 coldstart_warm_wall_ms=0.941 coldstart_warm_read_ms=0.357
+  [runsc  run 3/3] rootfs_seq_read_mibs=1490.055 rootfs_seq_read_ms=2.684 rootfs_rand_read_us=13.792 rootfs_walk_ms=131.396 rootfs_small_write_us=621.835 rootfs_small_fsync_us=3520.416 vol_lock_write_unlock_us=39.971 vol_lock_write_fsync_us=1740.662 vol_create_tree_ms=473.793 vol_seq_rw_mibs=362.177 coldstart_cold_wall_ms=86.126 coldstart_cold_read_ms=6.425 coldstart_warm_wall_ms=152.632 coldstart_warm_read_ms=3.514
+  [rvisor run 3/3] rootfs_seq_read_mibs=319.814 rootfs_seq_read_ms=12.507 rootfs_rand_read_us=33.834 rootfs_walk_ms=38.103 rootfs_small_write_us=394.722 rootfs_small_fsync_us=480.200 vol_lock_write_unlock_us=20.123 vol_lock_write_fsync_us=15.389 vol_create_tree_ms=121.309 vol_seq_rw_mibs=180.908 coldstart_cold_wall_ms=44.674 coldstart_cold_read_ms=16.548 coldstart_warm_wall_ms=41.864 coldstart_warm_read_ms=14.612
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 8438.2 MiB/s [7127.8 .. 9376.1] | 1490.1 MiB/s [867.5 .. 1703.4] | 319.8 MiB/s [224.5 .. 332.1] | 5.66x slower | 4.66x slower |
+| rootfs_seq_read_ms (4 MiB total) | 0.474 ms [0.427 .. 0.561] | 2.684 ms [2.348 .. 4.611] | 12.507 ms [12.045 .. 17.818] | 5.66x slower | 4.66x slower |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.80 us/op [0.54 .. 3.85] | 44.59 us/op [13.79 .. 54.78] | 33.83 us/op [5.60 .. 58.93] | 55.75x slower | 1.32x faster (ranges overlap) |
+| rootfs_walk_ms (200 nested files lstat) | 1.041 ms [0.962 .. 1.046] | 51.140 ms [50.965 .. 131.396] | 23.946 ms [4.398 .. 38.103] | 49.11x slower | 2.14x faster |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 182.55 us/file [109.53 .. 248.03] | 621.84 us/file [513.24 .. 815.49] | 61.67 us/file [33.86 .. 394.72] (into the image's in-memory copy-up overlay) | 3.41x slower | not the same work |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 7696.1 us/file [7012.0 .. 9080.6] | 3520.4 us/file [2813.4 .. 11761.4] | 109.2 us/file [32.1 .. 480.2] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 2.19x faster (ranges overlap) | not the same work |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 4.37 us/txn [3.58 .. 12.72] | 92.28 us/txn [39.97 .. 110.05] | 20.12 us/txn [12.25 .. 217.41] (warden tmpfs /tmp, not a shared volume) | 21.10x slower | not the same work |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 1071.3 us/txn [662.5 .. 1764.1] | 1344.1 us/txn [1011.7 .. 1740.7] | 15.4 us/txn [13.4 .. 17.9] (warden tmpfs /tmp, not a shared volume; fdatasync reaches no disk) | 1.25x slower (ranges overlap) | not the same work |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 86.83 ms [62.29 .. 96.58] | 384.18 ms [271.35 .. 473.79] | 121.31 ms [17.32 .. 153.06] (warden tmpfs /tmp, not a shared volume) | 4.42x slower | not the same work |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 758.7 MiB/s [634.0 .. 1368.8] | 362.2 MiB/s [185.7 .. 869.8] | 455.6 MiB/s [180.9 .. 1158.2] (warden tmpfs /tmp, not a shared volume) | 2.09x slower (ranges overlap) | not the same work |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 6.26 ms [2.65 .. 11.02] | 86.13 ms [81.49 .. 321.94] | 44.67 ms [26.22 .. 49.13] | 13.76x slower | 1.93x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.264 ms [2.098 .. 3.797] | 7.808 ms [6.425 .. 12.482] | 16.548 ms [13.555 .. 18.220] | 3.45x slower | 2.12x slower |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 1.61 ms [0.94 .. 4.95] | 152.63 ms [141.56 .. 205.44] | 35.47 ms [22.61 .. 41.86] | 94.83x slower | 4.30x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.540 ms [0.357 .. 0.639] | 3.514 ms [3.077 .. 6.035] | 12.536 ms [11.595 .. 14.612] | 6.51x slower | 3.57x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 24.19s
+```
+
+Invocation 3:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=81c0e56e15fb26ef35cee21f2263fd33d8081ee621231ec16eaa0b9c745e64baaf (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=73.60 ms, materialize=1691.90 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=7890.029 rootfs_seq_read_ms=0.507 rootfs_rand_read_us=0.708 rootfs_walk_ms=11.795 rootfs_small_write_us=143.518 rootfs_small_fsync_us=4222.325 vol_lock_write_unlock_us=2.687 vol_lock_write_fsync_us=947.748 vol_create_tree_ms=191.614 vol_seq_rw_mibs=435.552 coldstart_cold_wall_ms=4.417 coldstart_cold_read_ms=3.540 coldstart_warm_wall_ms=1.226 coldstart_warm_read_ms=0.591
+  [runsc  run 1/3] rootfs_seq_read_mibs=439.406 rootfs_seq_read_ms=9.103 rootfs_rand_read_us=26.644 rootfs_walk_ms=67.170 rootfs_small_write_us=1282.611 rootfs_small_fsync_us=5500.482 vol_lock_write_unlock_us=83.616 vol_lock_write_fsync_us=1786.702 vol_create_tree_ms=452.509 vol_seq_rw_mibs=551.542 coldstart_cold_wall_ms=168.359 coldstart_cold_read_ms=11.014 coldstart_warm_wall_ms=84.271 coldstart_warm_read_ms=5.862
+  [rvisor run 1/3] rootfs_seq_read_mibs=395.952 rootfs_seq_read_ms=10.102 rootfs_rand_read_us=5.329 rootfs_walk_ms=3.815 rootfs_small_write_us=24.918 rootfs_small_fsync_us=30.199 vol_lock_write_unlock_us=8.861 vol_lock_write_fsync_us=11.228 vol_create_tree_ms=11.443 vol_seq_rw_mibs=1065.212 coldstart_cold_wall_ms=23.658 coldstart_cold_read_ms=12.514 coldstart_warm_wall_ms=25.890 coldstart_warm_read_ms=12.196
+  [native run 2/3] rootfs_seq_read_mibs=7851.543 rootfs_seq_read_ms=0.509 rootfs_rand_read_us=0.657 rootfs_walk_ms=0.943 rootfs_small_write_us=94.777 rootfs_small_fsync_us=6960.041 vol_lock_write_unlock_us=2.687 vol_lock_write_fsync_us=1873.836 vol_create_tree_ms=88.442 vol_seq_rw_mibs=842.406 coldstart_cold_wall_ms=4.121 coldstart_cold_read_ms=3.285 coldstart_warm_wall_ms=1.446 coldstart_warm_read_ms=0.509
+  [runsc  run 2/3] rootfs_seq_read_mibs=547.787 rootfs_seq_read_ms=7.302 rootfs_rand_read_us=38.971 rootfs_walk_ms=60.290 rootfs_small_write_us=630.688 rootfs_small_fsync_us=4327.421 vol_lock_write_unlock_us=159.810 vol_lock_write_fsync_us=2209.601 vol_create_tree_ms=480.599 vol_seq_rw_mibs=458.312 coldstart_cold_wall_ms=86.852 coldstart_cold_read_ms=7.884 coldstart_warm_wall_ms=72.766 coldstart_warm_read_ms=4.307
+  [rvisor run 2/3] rootfs_seq_read_mibs=490.543 rootfs_seq_read_ms=8.154 rootfs_rand_read_us=4.415 rootfs_walk_ms=1.891 rootfs_small_write_us=15.718 rootfs_small_fsync_us=19.820 vol_lock_write_unlock_us=7.989 vol_lock_write_fsync_us=11.551 vol_create_tree_ms=8.434 vol_seq_rw_mibs=2080.669 coldstart_cold_wall_ms=22.112 coldstart_cold_read_ms=12.030 coldstart_warm_wall_ms=23.386 coldstart_warm_read_ms=11.847
+  [native run 3/3] rootfs_seq_read_mibs=9150.449 rootfs_seq_read_ms=0.437 rootfs_rand_read_us=0.663 rootfs_walk_ms=0.877 rootfs_small_write_us=233.658 rootfs_small_fsync_us=4402.914 vol_lock_write_unlock_us=2.705 vol_lock_write_fsync_us=1011.771 vol_create_tree_ms=84.593 vol_seq_rw_mibs=2097.841 coldstart_cold_wall_ms=4.229 coldstart_cold_read_ms=3.614 coldstart_warm_wall_ms=1.257 coldstart_warm_read_ms=0.543
+  [runsc  run 3/3] rootfs_seq_read_mibs=1412.877 rootfs_seq_read_ms=2.831 rootfs_rand_read_us=46.781 rootfs_walk_ms=51.485 rootfs_small_write_us=3398.268 rootfs_small_fsync_us=34832.447 vol_lock_write_unlock_us=605.994 vol_lock_write_fsync_us=1076.644 vol_create_tree_ms=1231.489 vol_seq_rw_mibs=815.593 coldstart_cold_wall_ms=204.124 coldstart_cold_read_ms=8.286 coldstart_warm_wall_ms=101.487 coldstart_warm_read_ms=4.720
+  [rvisor run 3/3] rootfs_seq_read_mibs=290.658 rootfs_seq_read_ms=13.762 rootfs_rand_read_us=65.466 rootfs_walk_ms=15.256 rootfs_small_write_us=343.762 rootfs_small_fsync_us=76.736 vol_lock_write_unlock_us=358.091 vol_lock_write_fsync_us=124.212 vol_create_tree_ms=12.774 vol_seq_rw_mibs=707.944 coldstart_cold_wall_ms=34.020 coldstart_cold_read_ms=16.731 coldstart_warm_wall_ms=33.355 coldstart_warm_read_ms=13.538
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 7890.0 MiB/s [7851.5 .. 9150.4] | 547.8 MiB/s [439.4 .. 1412.9] | 396.0 MiB/s [290.7 .. 490.5] | 14.40x slower | 1.38x slower (ranges overlap) |
+| rootfs_seq_read_ms (4 MiB total) | 0.507 ms [0.437 .. 0.509] | 7.302 ms [2.831 .. 9.103] | 10.102 ms [8.154 .. 13.762] | 14.40x slower | 1.38x slower (ranges overlap) |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.66 us/op [0.66 .. 0.71] | 38.97 us/op [26.64 .. 46.78] | 5.33 us/op [4.41 .. 65.47] | 58.80x slower | 7.31x faster (ranges overlap) |
+| rootfs_walk_ms (200 nested files lstat) | 0.943 ms [0.877 .. 11.795] | 60.290 ms [51.485 .. 67.170] | 3.815 ms [1.891 .. 15.256] | 63.96x slower | 15.80x faster |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 143.52 us/file [94.78 .. 233.66] | 1282.61 us/file [630.69 .. 3398.27] | 24.92 us/file [15.72 .. 343.76] (into the image's in-memory copy-up overlay) | 8.94x slower | not the same work |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 4402.9 us/file [4222.3 .. 6960.0] | 5500.5 us/file [4327.4 .. 34832.4] | 30.2 us/file [19.8 .. 76.7] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 1.25x slower (ranges overlap) | not the same work |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 2.69 us/txn [2.69 .. 2.70] | 159.81 us/txn [83.62 .. 605.99] | 8.86 us/txn [7.99 .. 358.09] (warden tmpfs /tmp, not a shared volume) | 59.47x slower | not the same work |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 1011.8 us/txn [947.7 .. 1873.8] | 1786.7 us/txn [1076.6 .. 2209.6] | 11.6 us/txn [11.2 .. 124.2] (warden tmpfs /tmp, not a shared volume; fdatasync reaches no disk) | 1.77x slower (ranges overlap) | not the same work |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 88.44 ms [84.59 .. 191.61] | 480.60 ms [452.51 .. 1231.49] | 11.44 ms [8.43 .. 12.77] (warden tmpfs /tmp, not a shared volume) | 5.43x slower | not the same work |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 842.4 MiB/s [435.6 .. 2097.8] | 551.5 MiB/s [458.3 .. 815.6] | 1065.2 MiB/s [707.9 .. 2080.7] (warden tmpfs /tmp, not a shared volume) | 1.53x slower (ranges overlap) | not the same work |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 4.23 ms [4.12 .. 4.42] | 168.36 ms [86.85 .. 204.12] | 23.66 ms [22.11 .. 34.02] | 39.81x slower | 7.12x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 3.540 ms [3.285 .. 3.614] | 8.286 ms [7.884 .. 11.014] | 12.514 ms [12.030 .. 16.731] | 2.34x slower | 1.51x slower |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 1.26 ms [1.23 .. 1.45] | 84.27 ms [72.77 .. 101.49] | 25.89 ms [23.39 .. 33.35] | 67.04x slower | 3.25x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.543 ms [0.509 .. 0.591] | 4.720 ms [4.307 .. 5.862] | 12.196 ms [11.847 .. 13.538] | 8.69x slower | 2.58x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 23.16s
 ```
 
 ---
 
-## Environment & Metadata
+## Superseded: three columns with the warden from PR #273 before it merged (2026-11-29)
+
+Superseded by the section above: the warden here was built from PR #273 at `6331db27` before it merged, and had no `fcntl` record locks yet (PR #372 added them). Kept as recorded.
+
+- **Command:** `RVISOR_WARDEN_BIN=<warden> timeout 3000 cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1`, four invocations, all exit `0` (`1 passed; 0 failed`). Each invocation runs 3 interleaved rounds (native, `runsc`, `rvisor`). Invocations 1–3 ran back to back at a 1-minute load average of 91 to 133 and are pooled (9 samples per cell). Invocation 4 ran 30 minutes later at a 1-minute load average of 34 to 36 (3 samples per cell).
+- **Bench commit:** invocations 1–3 at `ab987646`; invocation 4 at `709d5cb4`. The diff between them is output labelling and timeouts on the compiler and `runsc --version` calls; the workload and the measured paths are unchanged.
+- **Warden:** built from PR #273 at `6331db27` (before it merged), run with `--platform systrap` (KVM on this host is nested).
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`; workload built with `musl-gcc` (`x86_64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`, `-O2 -static`), 66,752 bytes.
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), ~78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`, `ext4` on a virtual disk. Shared with other agents' builds and tests, and heavily loaded: every column moves with the load (for example `runsc`'s cold-start wall time is 232 ms in invocations 1–3, 51 ms in invocation 4, and 39 ms in the quiet earlier record below). Numbers from the two records are not comparable with each other, and neither are the factors between columns from runs at different loads.
+- **`runsc`:** `release-20261123.2` (`spec: 1.2.1`), `--platform=systrap --rootless --ignore-cgroups --network=none`.
+
+### Invocations 1–3, 1-minute load average 91 to 133 (median [min .. max] over 9 samples)
+
+The "vs" columns compare medians, in the metric's direction. Where the two `[min .. max]` ranges overlap, the spread is wider than the gap and nothing is decided for that cell. The factors depend on the host load (see invocation 4); only a direction that holds with separated ranges at both loads is taken as decided.
+
+| Metric | native | `runsc` | `rvisor` | `runsc` vs native | `rvisor` vs `runsc` |
+|---|---|---|---|---|---|
+| `rootfs_seq_read_mibs` (4 MiB, 64 KiB reads) | 8437 MiB/s [6903 .. 9360] | 1552 [368 .. 2532] | 331 [122 .. 452] | 5.44x slower | 4.69x slower, ranges overlap |
+| `rootfs_rand_read_us` (1,000 x 4 KiB `pread`) | 0.63 µs [0.55 .. 0.80] | 35.6 [30.3 .. 89.0] | 107.8 [4.8 .. 135.6] | 56x slower | 3.03x slower, ranges overlap |
+| `rootfs_walk_ms` (200 files `readdir` + `lstat`) | 0.88 ms [0.78 .. 3.26] | 58.3 [40.3 .. 83.8] | 4.16 [2.06 .. 48.7] | 67x slower | 14x faster, ranges overlap |
+| `rootfs_small_write_us` (200 x 4 KiB create+write) | 81.6 µs [53.0 .. 238.9] | 477.6 [302.1 .. 863.6] | 48.8 [21.8 .. 499.8] (into the memory overlay) | 5.85x slower | not the same work |
+| `rootfs_small_fsync_us` (50 x 4 KiB write+`fsync`) | 10565 µs [6104 .. 96129] | 6575 [4457 .. 13511] | 459 [29 .. 573] (memory overlay; no disk) | 1.61x faster, ranges overlap | not the same work (no disk) |
+| `vol_lock_write_unlock_us` (200 x `fcntl` lock + 4 KiB `pwrite` + unlock) | 3.74 µs [2.92 .. 5.79] | 133.4 [52.3 .. 343.3] | — (`fcntl(F_SETLKW)` → `EINVAL`) | 36x slower | — |
+| `vol_lock_write_fsync_us` (50 x the same + `fdatasync`) | 894 µs [673 .. 2066] | 1765 [1047 .. 3401] | — (`fcntl(F_SETLKW)` → `EINVAL`) | 1.97x slower, ranges overlap | — |
+| `vol_create_tree_ms` (500 x 1 KiB in 20 dirs) | 64.4 ms [39.1 .. 84.0] | 304.8 [239.1 .. 432.0] | 197.2 [12.0 .. 271.8] (tmpfs `/tmp`) | 4.73x slower | not the same work |
+| `vol_seq_rw_mibs` (4 MiB write + verified read) | 2231 MiB/s [1261 .. 2449] | 844 [209 .. 1175] | 449 [211 .. 469] (tmpfs `/tmp`) | 2.64x slower | not the same work |
+| `coldstart_cold_wall_ms` (spawn + 4 MiB read + exit, host cache dropped) | 7.22 ms [5.32 .. 12.23] | 231.9 [109.8 .. 324.6] | 49.3 [39.0 .. 64.7] | 32x slower | 4.71x faster |
+| `coldstart_cold_read_ms` (in-guest part of the above) | 2.74 ms [2.36 .. 5.03] | 7.85 [4.40 .. 14.52] | 17.44 [13.38 .. 22.45] | 2.86x slower, ranges overlap | 2.22x slower, ranges overlap |
+| `coldstart_warm_wall_ms` (spawn + 4 MiB read + exit, host cache warm) | 3.88 ms [1.77 .. 4.79] | 175.6 [122.1 .. 488.8] | 45.1 [34.0 .. 62.1] | 45x slower | 3.89x faster |
+| `coldstart_warm_read_ms` (in-guest part of the above) | 0.585 ms [0.532 .. 0.606] | 2.94 [2.46 .. 6.95] | 11.97 [11.16 .. 20.62] | 5.03x slower | 4.07x slower |
+
+(`rootfs_seq_read_ms` is the same measurement as `rootfs_seq_read_mibs` and is in the raw output.)
+
+### Invocation 4, 1-minute load average 34 to 36 (median [min .. max] over 3 samples)
+
+| Metric | native | `runsc` | `rvisor` | `runsc` vs native | `rvisor` vs `runsc` |
+|---|---|---|---|---|---|
+| `rootfs_seq_read_mibs` | 14232 MiB/s [12805 .. 14301] | 1720 [1421 .. 1855] | 555 [525 .. 589] | 8.27x slower | 3.10x slower |
+| `rootfs_rand_read_us` | 0.41 µs [0.39 .. 0.45] | 5.68 [5.20 .. 8.53] | 2.89 [2.37 .. 3.10] | 13.7x slower | 1.96x faster |
+| `rootfs_walk_ms` | 0.616 ms [0.571 .. 0.653] | 55.0 [51.2 .. 62.6] | 1.68 [1.39 .. 1.78] | 89x slower | 33x faster |
+| `rootfs_small_write_us` | 31.9 µs [29.6 .. 35.2] | 408.8 [378.0 .. 501.2] | 14.7 [12.5 .. 15.1] (memory overlay) | 12.8x slower | not the same work |
+| `rootfs_small_fsync_us` | 1672 µs [1417 .. 2165] | 2190 [1887 .. 3172] | 18.2 [18.0 .. 20.7] (memory overlay; no disk) | 1.31x slower, ranges overlap | not the same work (no disk) |
+| `vol_lock_write_unlock_us` | 1.93 µs [1.92 .. 1.95] | 16.7 [15.4 .. 19.0] | — (`fcntl(F_SETLKW)` → `EINVAL`) | 8.68x slower | — |
+| `vol_lock_write_fsync_us` | 552 µs [542 .. 826] | 700 [677 .. 757] | — (`fcntl(F_SETLKW)` → `EINVAL`) | 1.27x slower, ranges overlap | — |
+| `vol_create_tree_ms` | 22.8 ms [19.8 .. 23.4] | 275.3 [263.3 .. 296.3] | 5.42 [4.99 .. 5.85] (tmpfs `/tmp`) | 12.1x slower | not the same work |
+| `vol_seq_rw_mibs` | 4157 MiB/s [4133 .. 4478] | 571 [546 .. 578] | 2020 [1701 .. 2321] (tmpfs `/tmp`) | 7.28x slower | not the same work |
+| `coldstart_cold_wall_ms` | 2.26 ms [2.17 .. 2.36] | 51.1 [50.8 .. 54.6] | 15.3 [15.3 .. 16.2] | 22.7x slower | 3.33x faster |
+| `coldstart_cold_read_ms` | 1.83 ms [1.77 .. 1.93] | 5.75 [4.88 .. 5.78] | 8.50 [8.45 .. 8.68] | 3.14x slower | 1.48x slower |
+| `coldstart_warm_wall_ms` | 0.60 ms [0.56 .. 0.74] | 47.8 [47.2 .. 50.7] | 14.3 [14.1 .. 14.6] | 79x slower | 3.35x faster |
+| `coldstart_warm_read_ms` | 0.223 ms [0.222 .. 0.259] | 2.89 [2.76 .. 3.17] | 7.50 [7.13 .. 7.52] | 13.0x slower | 2.59x slower |
+
+### What it shows
+
+Only directions are decided; the factors move with the host load. A direction counts as decided when it held, with separated ranges, at both loads (invocations 1–3 at 1-minute load average 91 to 133, invocation 4 at 34 to 36).
+
+- **Decided (direction):** start-up plus teardown is faster under `rvisor-warden --image` than under `runsc do` with this bench's flags (`--rootless --ignore-cgroups --network=none`, default overlay, `--platform=systrap`). Cold-start wall time was 49.3 against 231.9 ms (4.71x) in invocations 1–3 and 15.3 against 51.1 ms (3.33x) in invocation 4; warm, 45.1 against 175.6 ms (3.89x) and 14.3 against 47.8 ms (3.35x). This says nothing about `runsc` in other configurations.
+- **Decided (direction):** `rvisor`'s in-guest read of the 4 MiB image file with a warm host cache is slower than `runsc`'s read of the same bytes from a host file: 12.0 against 2.9 ms (4.07x) in invocations 1–3, 7.5 against 2.9 ms (2.59x) in invocation 4. The size of the gap halved between the two loads.
+- The storage lead's reviewer ran one invocation (at `36b5240a`, 1-minute load 42 to 54; raw output in the review on PR #491, not in this file). It got the same directions: cold wall 3.56x faster, warm wall 3.66x faster, warm in-guest read 1.95x slower, ranges separated.
+- **Where the `rvisor` read time goes:** with a warm host cache the guest still takes 12.0 ms (invocation 4: 7.5 ms) for 4 MiB, and dropping the host cache adds 5.5 ms (1.0 ms). Most of the cost does not depend on the host page cache. It is the warden's path from a guest `read` to the `ExtentFs` page-in. Every boot pays it, because the guest page cache starts empty. Per 64 KiB window, `RvimExtentImageSource::read_blob_range` calls `LocalDirStore::get_range`, which opens the blob file, `fstat`s it, reads into a freshly allocated `Vec`, and is then copied into the caller's buffer. Holding the fd and reading straight into the destination is a concrete storage-swath lead, though nothing here measures its share. That fits the `pread` micro-benchmark in [`crates/rvisor-warden/BENCHMARKS.md`](../rvisor-warden/BENCHMARKS.md), whose numbers come from another day and are not compared here.
+- **Random reads:** nothing is decided. `rvisor` was 3.03x slower than `runsc` with overlapping ranges in invocations 1–3 (108 against 36 µs, at load 91 to 133), and 1.96x faster with separated ranges in invocation 4 (2.9 against 5.7 µs). The direction flipped with the load.
+- **Sequential reads:** `rvisor` was slower in both runs (4.69x with overlapping ranges, then 3.10x with separated ranges), so the direction is not decided under the rule above.
+- **Metadata walk:** `rvisor` answers `readdir` and `lstat` from the image index it holds in memory, while `runsc` makes a host call per entry through directfs, so the two do the same guest-visible work by different means. In invocations 1–3, 5 of 9 `rvisor` samples were 2.1 to 4.2 ms against 40 to 84 ms for `runsc`. The other four were 25 to 49 ms, and one of them (48.7 ms) reaches into `runsc`'s range, so nothing is decided there. Invocation 4 separates: 1.7 against 55.0 ms. The direction is not decided under the rule above.
+- **Boot overhead** (warm wall time minus warm in-guest read) was about 33 ms for `rvisor` against about 173 ms for `runsc` in invocations 1–3, and about 7 ms against about 45 ms in invocation 4.
+- **Writes are not the same work:** `rvisor`'s `rootfs` writes land in the image's in-memory copy-up overlay and its `volume` phases run on tmpfs, while native and `runsc` write to host `ext4`. Those cells say what `rvisor` does today, not a like-for-like win; the `fsync`/`fdatasync` cells in particular measure no disk at all.
+
+### Gaps the warden has (cells left empty)
+
+1. **`fcntl` record locks.** `fcntl(fd, F_SETLKW, &(struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 4096 })` on a file opened `O_CREAT | O_RDWR` in the warden's `/tmp` (and in the image overlay) returns `-1 EINVAL`; Linux returns `0` (uncontended lock). `rvisor-kernel-sys/src/sys/fcntl.rs` handles only `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ`, so `F_GETLK`, `F_SETLK`, `F_SETLKW` and the `F_OFD_*` variants all fall through to `EINVAL`. Both `vol_lock_*` cells wait on it: open PR #372 adds these commands (and `flock`), and the cells should be re-run when it merges. The workload probes one lock before the lock phases; on failure it prints `<metric>_error=...` for the two lock metrics and still runs its lock-free phases, in all three columns.
+2. **No shared-volume mount.** The warden has no way to mount a host directory or an `rvisor-warden-volume` volume into the guest, so the `volume` cells run on its tmpfs `/tmp` and are labelled so. They wait on a volume mount in the warden.
+
+### Not measured
+
+- The `rvisor` column with `main`'s warden: `--image` is in PR #273, not yet merged.
+- `rvisor` through `rvisor-worker-pager` (`PagerClientBlobStore`) instead of `LocalDirStore`, and `--platform kvm` (nested here) for either runtime.
+- A quiet host: the lowest load here was invocation 4 at a 1-minute load average of 34 to 36 on 32 threads.
+- arm64.
+
+### Raw output
+
+Invocation 1:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=817b1bc05eae0d678e22cc460496ba920e68d10709718502e4eaf5d526df020adc (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=22.85 ms, materialize=2521.63 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=9359.615 rootfs_seq_read_ms=0.427 rootfs_rand_read_us=0.740 rootfs_walk_ms=3.260 rootfs_small_write_us=101.630 rootfs_small_fsync_us=6109.044 vol_lock_write_unlock_us=3.387 vol_lock_write_fsync_us=1157.174 vol_create_tree_ms=64.428 vol_seq_rw_mibs=2366.533 coldstart_cold_wall_ms=7.452 coldstart_cold_read_ms=2.363 coldstart_warm_wall_ms=2.528 coldstart_warm_read_ms=0.604
+  [runsc  run 1/3] rootfs_seq_read_mibs=367.885 rootfs_seq_read_ms=10.873 rootfs_rand_read_us=89.022 rootfs_walk_ms=79.995 rootfs_small_write_us=863.629 rootfs_small_fsync_us=11331.392 vol_lock_write_unlock_us=156.262 vol_lock_write_fsync_us=1949.682 vol_create_tree_ms=400.077 vol_seq_rw_mibs=449.617 coldstart_cold_wall_ms=324.581 coldstart_cold_read_ms=13.295 coldstart_warm_wall_ms=488.845 coldstart_warm_read_ms=6.848
+  [rvisor run 1/3] rootfs_seq_read_mibs=405.366 rootfs_seq_read_ms=9.868 rootfs_rand_read_us=107.847 rootfs_walk_ms=4.160 rootfs_small_write_us=21.847 rootfs_small_fsync_us=37.196 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=207.775 vol_seq_rw_mibs=450.770 coldstart_cold_wall_ms=64.733 coldstart_cold_read_ms=14.093 coldstart_warm_wall_ms=44.350 coldstart_warm_read_ms=11.369
+  [rvisor run 1/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 1/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 2/3] rootfs_seq_read_mibs=7857.882 rootfs_seq_read_ms=0.509 rootfs_rand_read_us=0.596 rootfs_walk_ms=0.778 rootfs_small_write_us=238.937 rootfs_small_fsync_us=96129.086 vol_lock_write_unlock_us=4.217 vol_lock_write_fsync_us=2066.323 vol_create_tree_ms=59.040 vol_seq_rw_mibs=1260.601 coldstart_cold_wall_ms=12.234 coldstart_cold_read_ms=5.033 coldstart_warm_wall_ms=4.787 coldstart_warm_read_ms=0.606
+  [runsc  run 2/3] rootfs_seq_read_mibs=1053.963 rootfs_seq_read_ms=3.795 rootfs_rand_read_us=30.390 rootfs_walk_ms=65.891 rootfs_small_write_us=475.155 rootfs_small_fsync_us=10783.639 vol_lock_write_unlock_us=235.303 vol_lock_write_fsync_us=1824.579 vol_create_tree_ms=431.964 vol_seq_rw_mibs=208.811 coldstart_cold_wall_ms=296.446 coldstart_cold_read_ms=14.519 coldstart_warm_wall_ms=175.556 coldstart_warm_read_ms=2.544
+  [rvisor run 2/3] rootfs_seq_read_mibs=279.195 rootfs_seq_read_ms=14.327 rootfs_rand_read_us=132.369 rootfs_walk_ms=2.813 rootfs_small_write_us=185.712 rootfs_small_fsync_us=521.590 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=235.387 vol_seq_rw_mibs=366.657 coldstart_cold_wall_ms=40.860 coldstart_cold_read_ms=17.141 coldstart_warm_wall_ms=45.549 coldstart_warm_read_ms=11.300
+  [rvisor run 2/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 2/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 3/3] rootfs_seq_read_mibs=8437.092 rootfs_seq_read_ms=0.474 rootfs_rand_read_us=0.634 rootfs_walk_ms=1.588 rootfs_small_write_us=53.017 rootfs_small_fsync_us=29061.353 vol_lock_write_unlock_us=4.025 vol_lock_write_fsync_us=733.411 vol_create_tree_ms=74.120 vol_seq_rw_mibs=2230.829 coldstart_cold_wall_ms=8.642 coldstart_cold_read_ms=4.670 coldstart_warm_wall_ms=4.424 coldstart_warm_read_ms=0.549
+  [runsc  run 3/3] rootfs_seq_read_mibs=2532.202 rootfs_seq_read_ms=1.580 rootfs_rand_read_us=42.971 rootfs_walk_ms=51.491 rootfs_small_write_us=302.105 rootfs_small_fsync_us=4457.402 vol_lock_write_unlock_us=133.393 vol_lock_write_fsync_us=1272.812 vol_create_tree_ms=276.441 vol_seq_rw_mibs=1114.656 coldstart_cold_wall_ms=124.183 coldstart_cold_read_ms=7.551 coldstart_warm_wall_ms=122.064 coldstart_warm_read_ms=3.450
+  [rvisor run 3/3] rootfs_seq_read_mibs=355.317 rootfs_seq_read_ms=11.258 rootfs_rand_read_us=126.255 rootfs_walk_ms=38.070 rootfs_small_write_us=363.899 rootfs_small_fsync_us=507.169 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=178.031 vol_seq_rw_mibs=466.480 coldstart_cold_wall_ms=39.023 coldstart_cold_read_ms=13.384 coldstart_warm_wall_ms=41.215 coldstart_warm_read_ms=11.159
+  [rvisor run 3/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 3/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 8437.1 MiB/s [7857.9 .. 9359.6] | 1054.0 MiB/s [367.9 .. 2532.2] | 355.3 MiB/s [279.2 .. 405.4] | 8.01x slower | 2.97x slower (ranges overlap) |
+| rootfs_seq_read_ms (4 MiB total) | 0.474 ms [0.427 .. 0.509] | 3.795 ms [1.580 .. 10.873] | 11.258 ms [9.868 .. 14.327] | 8.01x slower | 2.97x slower (ranges overlap) |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.63 us/op [0.60 .. 0.74] | 42.97 us/op [30.39 .. 89.02] | 126.25 us/op [107.85 .. 132.37] | 67.80x slower | 2.94x slower |
+| rootfs_walk_ms (200 nested files lstat) | 1.588 ms [0.778 .. 3.260] | 65.891 ms [51.491 .. 79.995] | 4.160 ms [2.813 .. 38.070] | 41.49x slower | 15.84x faster |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 101.63 us/file [53.02 .. 238.94] | 475.15 us/file [302.11 .. 863.63] | 185.71 us/file [21.85 .. 363.90] (into the image's in-memory copy-up overlay) | 4.68x slower | 2.56x faster (ranges overlap) |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 29061.4 us/file [6109.0 .. 96129.1] | 10783.6 us/file [4457.4 .. 11331.4] | 507.2 us/file [37.2 .. 521.6] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 2.69x faster (ranges overlap) | 21.26x faster |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 4.03 us/txn [3.39 .. 4.22] | 156.26 us/txn [133.39 .. 235.30] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 38.82x slower | — |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 1157.2 us/txn [733.4 .. 2066.3] | 1824.6 us/txn [1272.8 .. 1949.7] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 1.58x slower (ranges overlap) | — |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 64.43 ms [59.04 .. 74.12] | 400.08 ms [276.44 .. 431.96] | 207.78 ms [178.03 .. 235.39] (warden tmpfs /tmp, not a shared volume) | 6.21x slower | 1.93x faster |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2230.8 MiB/s [1260.6 .. 2366.5] | 449.6 MiB/s [208.8 .. 1114.7] | 450.8 MiB/s [366.7 .. 466.5] (warden tmpfs /tmp, not a shared volume) | 4.96x slower | 1.00x faster (ranges overlap) |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 8.64 ms [7.45 .. 12.23] | 296.45 ms [124.18 .. 324.58] | 40.86 ms [39.02 .. 64.73] | 34.30x slower | 7.26x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 4.670 ms [2.363 .. 5.033] | 13.295 ms [7.551 .. 14.519] | 14.093 ms [13.384 .. 17.141] | 2.85x slower | 1.06x slower (ranges overlap) |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 4.42 ms [2.53 .. 4.79] | 175.56 ms [122.06 .. 488.85] | 44.35 ms [41.22 .. 45.55] | 39.68x slower | 3.96x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.604 ms [0.549 .. 0.606] | 3.450 ms [2.544 .. 6.848] | 11.300 ms [11.159 .. 11.369] | 5.71x slower | 3.28x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 42.96s
+```
+
+Invocation 2:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=81073afa205e164df7fa8e758453b32145f0a500df33a2af24b3f8c87f64a081a5 (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=20.14 ms, materialize=1606.11 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=7253.302 rootfs_seq_read_ms=0.551 rootfs_rand_read_us=0.551 rootfs_walk_ms=0.811 rootfs_small_write_us=127.018 rootfs_small_fsync_us=10565.049 vol_lock_write_unlock_us=5.720 vol_lock_write_fsync_us=681.439 vol_create_tree_ms=39.116 vol_seq_rw_mibs=2119.322 coldstart_cold_wall_ms=6.615 coldstart_cold_read_ms=2.563 coldstart_warm_wall_ms=1.925 coldstart_warm_read_ms=0.557
+  [runsc  run 1/3] rootfs_seq_read_mibs=1872.897 rootfs_seq_read_ms=2.136 rootfs_rand_read_us=35.606 rootfs_walk_ms=53.403 rootfs_small_write_us=421.168 rootfs_small_fsync_us=6194.869 vol_lock_write_unlock_us=52.286 vol_lock_write_fsync_us=1764.606 vol_create_tree_ms=327.094 vol_seq_rw_mibs=838.754 coldstart_cold_wall_ms=160.079 coldstart_cold_read_ms=5.774 coldstart_warm_wall_ms=129.800 coldstart_warm_read_ms=2.854
+  [rvisor run 1/3] rootfs_seq_read_mibs=331.012 rootfs_seq_read_ms=12.084 rootfs_rand_read_us=4.840 rootfs_walk_ms=4.120 rootfs_small_write_us=33.204 rootfs_small_fsync_us=466.420 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=197.215 vol_seq_rw_mibs=448.692 coldstart_cold_wall_ms=45.876 coldstart_cold_read_ms=22.446 coldstart_warm_wall_ms=34.025 coldstart_warm_read_ms=11.953
+  [rvisor run 1/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 1/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 2/3] rootfs_seq_read_mibs=8348.883 rootfs_seq_read_ms=0.479 rootfs_rand_read_us=0.800 rootfs_walk_ms=0.876 rootfs_small_write_us=81.359 rootfs_small_fsync_us=8534.667 vol_lock_write_unlock_us=5.786 vol_lock_write_fsync_us=894.317 vol_create_tree_ms=65.858 vol_seq_rw_mibs=2448.753 coldstart_cold_wall_ms=6.516 coldstart_cold_read_ms=2.954 coldstart_warm_wall_ms=1.767 coldstart_warm_read_ms=0.535
+  [runsc  run 2/3] rootfs_seq_read_mibs=1552.194 rootfs_seq_read_ms=2.577 rootfs_rand_read_us=33.082 rootfs_walk_ms=41.385 rootfs_small_write_us=551.255 rootfs_small_fsync_us=6340.624 vol_lock_write_unlock_us=131.688 vol_lock_write_fsync_us=1949.737 vol_create_tree_ms=239.055 vol_seq_rw_mibs=1124.906 coldstart_cold_wall_ms=124.679 coldstart_cold_read_ms=4.517 coldstart_warm_wall_ms=144.662 coldstart_warm_read_ms=2.940
+  [rvisor run 2/3] rootfs_seq_read_mibs=195.578 rootfs_seq_read_ms=20.452 rootfs_rand_read_us=127.071 rootfs_walk_ms=24.994 rootfs_small_write_us=48.795 rootfs_small_fsync_us=282.803 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=271.762 vol_seq_rw_mibs=211.044 coldstart_cold_wall_ms=55.866 coldstart_cold_read_ms=17.439 coldstart_warm_wall_ms=45.075 coldstart_warm_read_ms=16.052
+  [rvisor run 2/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 2/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 3/3] rootfs_seq_read_mibs=8823.828 rootfs_seq_read_ms=0.453 rootfs_rand_read_us=0.558 rootfs_walk_ms=1.411 rootfs_small_write_us=86.311 rootfs_small_fsync_us=6104.059 vol_lock_write_unlock_us=3.739 vol_lock_write_fsync_us=727.885 vol_create_tree_ms=83.963 vol_seq_rw_mibs=2128.864 coldstart_cold_wall_ms=6.531 coldstart_cold_read_ms=3.347 coldstart_warm_wall_ms=4.025 coldstart_warm_read_ms=0.606
+  [runsc  run 3/3] rootfs_seq_read_mibs=1064.091 rootfs_seq_read_ms=3.759 rootfs_rand_read_us=30.269 rootfs_walk_ms=83.770 rootfs_small_write_us=477.644 rootfs_small_fsync_us=6574.690 vol_lock_write_unlock_us=162.359 vol_lock_write_fsync_us=1654.514 vol_create_tree_ms=271.793 vol_seq_rw_mibs=843.664 coldstart_cold_wall_ms=109.812 coldstart_cold_read_ms=4.399 coldstart_warm_wall_ms=126.760 coldstart_warm_read_ms=2.809
+  [rvisor run 3/3] rootfs_seq_read_mibs=355.558 rootfs_seq_read_ms=11.250 rootfs_rand_read_us=25.330 rootfs_walk_ms=2.683 rootfs_small_write_us=25.295 rootfs_small_fsync_us=29.257 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=195.000 vol_seq_rw_mibs=469.121 coldstart_cold_wall_ms=42.277 coldstart_cold_read_ms=15.784 coldstart_warm_wall_ms=45.701 coldstart_warm_read_ms=14.575
+  [rvisor run 3/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 3/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 8348.9 MiB/s [7253.3 .. 8823.8] | 1552.2 MiB/s [1064.1 .. 1872.9] | 331.0 MiB/s [195.6 .. 355.6] | 5.38x slower | 4.69x slower |
+| rootfs_seq_read_ms (4 MiB total) | 0.479 ms [0.453 .. 0.551] | 2.577 ms [2.136 .. 3.759] | 12.084 ms [11.250 .. 20.452] | 5.38x slower | 4.69x slower |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.56 us/op [0.55 .. 0.80] | 33.08 us/op [30.27 .. 35.61] | 25.33 us/op [4.84 .. 127.07] | 59.23x slower | 1.31x faster (ranges overlap) |
+| rootfs_walk_ms (200 nested files lstat) | 0.876 ms [0.811 .. 1.411] | 53.403 ms [41.385 .. 83.770] | 4.120 ms [2.683 .. 24.994] | 60.95x slower | 12.96x faster |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 86.31 us/file [81.36 .. 127.02] | 477.64 us/file [421.17 .. 551.26] | 33.20 us/file [25.30 .. 48.79] (into the image's in-memory copy-up overlay) | 5.53x slower | 14.39x faster |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 8534.7 us/file [6104.1 .. 10565.0] | 6340.6 us/file [6194.9 .. 6574.7] | 282.8 us/file [29.3 .. 466.4] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 1.35x faster (ranges overlap) | 22.42x faster |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 5.72 us/txn [3.74 .. 5.79] | 131.69 us/txn [52.29 .. 162.36] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 23.02x slower | — |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 727.9 us/txn [681.4 .. 894.3] | 1764.6 us/txn [1654.5 .. 1949.7] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 2.42x slower | — |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 65.86 ms [39.12 .. 83.96] | 271.79 ms [239.05 .. 327.09] | 197.21 ms [195.00 .. 271.76] (warden tmpfs /tmp, not a shared volume) | 4.13x slower | 1.38x faster (ranges overlap) |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2128.9 MiB/s [2119.3 .. 2448.8] | 843.7 MiB/s [838.8 .. 1124.9] | 448.7 MiB/s [211.0 .. 469.1] (warden tmpfs /tmp, not a shared volume) | 2.52x slower | 1.88x slower |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 6.53 ms [6.52 .. 6.62] | 124.68 ms [109.81 .. 160.08] | 45.88 ms [42.28 .. 55.87] | 19.09x slower | 2.72x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.954 ms [2.563 .. 3.347] | 4.517 ms [4.399 .. 5.774] | 17.439 ms [15.784 .. 22.446] | 1.53x slower | 3.86x slower |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 1.92 ms [1.77 .. 4.03] | 129.80 ms [126.76 .. 144.66] | 45.08 ms [34.03 .. 45.70] | 67.43x slower | 2.88x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.557 ms [0.535 .. 0.606] | 2.854 ms [2.809 .. 2.940] | 14.575 ms [11.953 .. 16.052] | 5.12x slower | 5.11x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 22.03s
+```
+
+Invocation 3:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=81efa0d3acf10db5005f1a8c6997f73493c1516d0885baacc7318eedffe8d6a431 (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=18.22 ms, materialize=1847.21 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=8946.684 rootfs_seq_read_ms=0.447 rootfs_rand_read_us=0.763 rootfs_walk_ms=1.002 rootfs_small_write_us=56.712 rootfs_small_fsync_us=31964.528 vol_lock_write_unlock_us=3.009 vol_lock_write_fsync_us=1324.126 vol_create_tree_ms=69.869 vol_seq_rw_mibs=2345.665 coldstart_cold_wall_ms=7.223 coldstart_cold_read_ms=2.476 coldstart_warm_wall_ms=3.884 coldstart_warm_read_ms=0.585
+  [runsc  run 1/3] rootfs_seq_read_mibs=705.175 rootfs_seq_read_ms=5.672 rootfs_rand_read_us=39.562 rootfs_walk_ms=40.289 rootfs_small_write_us=482.981 rootfs_small_fsync_us=8123.928 vol_lock_write_unlock_us=343.347 vol_lock_write_fsync_us=3401.272 vol_create_tree_ms=352.923 vol_seq_rw_mibs=1174.654 coldstart_cold_wall_ms=249.809 coldstart_cold_read_ms=9.923 coldstart_warm_wall_ms=226.935 coldstart_warm_read_ms=6.950
+  [rvisor run 1/3] rootfs_seq_read_mibs=238.257 rootfs_seq_read_ms=16.789 rootfs_rand_read_us=92.669 rootfs_walk_ms=37.541 rootfs_small_write_us=411.086 rootfs_small_fsync_us=458.720 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=11.961 vol_seq_rw_mibs=356.488 coldstart_cold_wall_ms=50.537 coldstart_cold_read_ms=19.965 coldstart_warm_wall_ms=62.060 coldstart_warm_read_ms=20.620
+  [rvisor run 1/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 1/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 2/3] rootfs_seq_read_mibs=8865.582 rootfs_seq_read_ms=0.451 rootfs_rand_read_us=0.569 rootfs_walk_ms=0.834 rootfs_small_write_us=75.080 rootfs_small_fsync_us=89388.324 vol_lock_write_unlock_us=3.302 vol_lock_write_fsync_us=902.127 vol_create_tree_ms=47.416 vol_seq_rw_mibs=1856.286 coldstart_cold_wall_ms=8.323 coldstart_cold_read_ms=2.633 coldstart_warm_wall_ms=3.983 coldstart_warm_read_ms=0.585
+  [runsc  run 2/3] rootfs_seq_read_mibs=2296.615 rootfs_seq_read_ms=1.742 rootfs_rand_read_us=34.080 rootfs_walk_ms=60.015 rootfs_small_write_us=459.749 rootfs_small_fsync_us=13510.880 vol_lock_write_unlock_us=129.285 vol_lock_write_fsync_us=1715.961 vol_create_tree_ms=294.259 vol_seq_rw_mibs=533.488 coldstart_cold_wall_ms=251.447 coldstart_cold_read_ms=8.828 coldstart_warm_wall_ms=218.646 coldstart_warm_read_ms=5.878
+  [rvisor run 2/3] rootfs_seq_read_mibs=122.055 rootfs_seq_read_ms=32.772 rootfs_rand_read_us=135.642 rootfs_walk_ms=48.663 rootfs_small_write_us=499.849 rootfs_small_fsync_us=572.908 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=203.995 vol_seq_rw_mibs=450.711 coldstart_cold_wall_ms=62.903 coldstart_cold_read_ms=20.695 coldstart_warm_wall_ms=46.922 coldstart_warm_read_ms=16.944
+  [rvisor run 2/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 2/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 3/3] rootfs_seq_read_mibs=6902.681 rootfs_seq_read_ms=0.580 rootfs_rand_read_us=0.799 rootfs_walk_ms=0.874 rootfs_small_write_us=81.603 rootfs_small_fsync_us=6721.443 vol_lock_write_unlock_us=2.918 vol_lock_write_fsync_us=672.782 vol_create_tree_ms=43.570 vol_seq_rw_mibs=2293.745 coldstart_cold_wall_ms=5.316 coldstart_cold_read_ms=2.743 coldstart_warm_wall_ms=2.047 coldstart_warm_read_ms=0.532
+  [runsc  run 3/3] rootfs_seq_read_mibs=2522.420 rootfs_seq_read_ms=1.586 rootfs_rand_read_us=38.109 rootfs_walk_ms=58.282 rootfs_small_write_us=625.234 rootfs_small_fsync_us=5497.600 vol_lock_write_unlock_us=95.596 vol_lock_write_fsync_us=1047.332 vol_create_tree_ms=304.824 vol_seq_rw_mibs=968.847 coldstart_cold_wall_ms=231.919 coldstart_cold_read_ms=7.854 coldstart_warm_wall_ms=200.446 coldstart_warm_read_ms=2.464
+  [rvisor run 3/3] rootfs_seq_read_mibs=451.507 rootfs_seq_read_ms=8.859 rootfs_rand_read_us=106.787 rootfs_walk_ms=2.058 rootfs_small_write_us=23.921 rootfs_small_fsync_us=31.236 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=67.337 vol_seq_rw_mibs=350.408 coldstart_cold_wall_ms=49.286 coldstart_cold_read_ms=20.009 coldstart_warm_wall_ms=38.755 coldstart_warm_read_ms=11.965
+  [rvisor run 3/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 3/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 8865.6 MiB/s [6902.7 .. 8946.7] | 2296.6 MiB/s [705.2 .. 2522.4] | 238.3 MiB/s [122.1 .. 451.5] | 3.86x slower | 9.64x slower |
+| rootfs_seq_read_ms (4 MiB total) | 0.451 ms [0.447 .. 0.580] | 1.742 ms [1.586 .. 5.672] | 16.789 ms [8.859 .. 32.772] | 3.86x slower | 9.64x slower |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.76 us/op [0.57 .. 0.80] | 38.11 us/op [34.08 .. 39.56] | 106.79 us/op [92.67 .. 135.64] | 49.95x slower | 2.80x slower |
+| rootfs_walk_ms (200 nested files lstat) | 0.874 ms [0.834 .. 1.002] | 58.282 ms [40.289 .. 60.015] | 37.541 ms [2.058 .. 48.663] | 66.69x slower | 1.55x faster (ranges overlap) |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 75.08 us/file [56.71 .. 81.60] | 482.98 us/file [459.75 .. 625.23] | 411.09 us/file [23.92 .. 499.85] (into the image's in-memory copy-up overlay) | 6.43x slower | 1.17x faster (ranges overlap) |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 31964.5 us/file [6721.4 .. 89388.3] | 8123.9 us/file [5497.6 .. 13510.9] | 458.7 us/file [31.2 .. 572.9] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 3.93x faster (ranges overlap) | 17.71x faster |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 3.01 us/txn [2.92 .. 3.30] | 129.28 us/txn [95.60 .. 343.35] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 42.97x slower | — |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 902.1 us/txn [672.8 .. 1324.1] | 1716.0 us/txn [1047.3 .. 3401.3] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 1.90x slower (ranges overlap) | — |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 47.42 ms [43.57 .. 69.87] | 304.82 ms [294.26 .. 352.92] | 67.34 ms [11.96 .. 203.99] (warden tmpfs /tmp, not a shared volume) | 6.43x slower | 4.53x faster |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2293.7 MiB/s [1856.3 .. 2345.7] | 968.8 MiB/s [533.5 .. 1174.7] | 356.5 MiB/s [350.4 .. 450.7] (warden tmpfs /tmp, not a shared volume) | 2.37x slower | 2.72x slower |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 7.22 ms [5.32 .. 8.32] | 249.81 ms [231.92 .. 251.45] | 50.54 ms [49.29 .. 62.90] | 34.58x slower | 4.94x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.633 ms [2.476 .. 2.743] | 8.828 ms [7.854 .. 9.923] | 20.009 ms [19.965 .. 20.695] | 3.35x slower | 2.27x slower |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 3.88 ms [2.05 .. 3.98] | 218.65 ms [200.45 .. 226.94] | 46.92 ms [38.75 .. 62.06] | 56.29x slower | 4.66x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.585 ms [0.532 .. 0.585] | 5.878 ms [2.464 .. 6.950] | 16.944 ms [11.965 .. 20.620] | 10.05x slower | 2.88x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 40.52s
+```
+
+Invocation 4:
+
+```text
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66752 bytes)
+RVIM fixture: image_id=817b522f510efa9118fe2505384e9c4f829236b3149179eb32f44c823281b08688 (219 inodes, 3 data blobs, payload=4194304 B in 1 blob file(s), nested_files=200, ingest=44.98 ms, materialize=486.95 ms)
+runsc: release-20261123.2 (platform=systrap)
+rvisor: rvisor-warden --platform systrap --image <image_id> --blob-dir <store>
+columns: native runs the binary on the host against the image tree materialized to the host file system; runsc runs the same binary against the same host tree (rootfs: --overlay2=none -force-overlay=false, directfs to the host file system; volume: -volume=<dir>; coldstart: plain `runsc do`); rvisor boots the RVIM image itself as the guest's / (ExtentFs over LocalDirStore data blobs, in-memory copy-up overlay) and loads the binary from it: rootfs reads come from the image and writes go to the overlay, volume runs on the warden's tmpfs /tmp (no shared-volume mount yet), coldstart reads the payload from the image. Cold = the host page cache of the payload's backing file evicted (native/runsc: the host file; rvisor: its data blob file(s)).
+
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs_seq_read_mibs=14231.685 rootfs_seq_read_ms=0.281 rootfs_rand_read_us=0.387 rootfs_walk_ms=0.616 rootfs_small_write_us=31.864 rootfs_small_fsync_us=2164.555 vol_lock_write_unlock_us=1.916 vol_lock_write_fsync_us=826.171 vol_create_tree_ms=19.787 vol_seq_rw_mibs=4478.203 coldstart_cold_wall_ms=2.359 coldstart_cold_read_ms=1.926 coldstart_warm_wall_ms=0.737 coldstart_warm_read_ms=0.259
+  [runsc  run 1/3] rootfs_seq_read_mibs=1719.936 rootfs_seq_read_ms=2.326 rootfs_rand_read_us=8.533 rootfs_walk_ms=62.594 rootfs_small_write_us=501.228 rootfs_small_fsync_us=3171.801 vol_lock_write_unlock_us=16.722 vol_lock_write_fsync_us=757.227 vol_create_tree_ms=263.323 vol_seq_rw_mibs=545.651 coldstart_cold_wall_ms=54.586 coldstart_cold_read_ms=4.884 coldstart_warm_wall_ms=50.651 coldstart_warm_read_ms=2.893
+  [rvisor run 1/3] rootfs_seq_read_mibs=589.441 rootfs_seq_read_ms=6.786 rootfs_rand_read_us=3.099 rootfs_walk_ms=1.784 rootfs_small_write_us=14.688 rootfs_small_fsync_us=20.694 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=5.853 vol_seq_rw_mibs=1700.578 coldstart_cold_wall_ms=16.222 coldstart_cold_read_ms=8.684 coldstart_warm_wall_ms=14.548 coldstart_warm_read_ms=7.501
+  [rvisor run 1/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 1/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 2/3] rootfs_seq_read_mibs=14301.190 rootfs_seq_read_ms=0.280 rootfs_rand_read_us=0.414 rootfs_walk_ms=0.571 rootfs_small_write_us=29.587 rootfs_small_fsync_us=1672.094 vol_lock_write_unlock_us=1.954 vol_lock_write_fsync_us=551.797 vol_create_tree_ms=23.390 vol_seq_rw_mibs=4157.222 coldstart_cold_wall_ms=2.258 coldstart_cold_read_ms=1.830 coldstart_warm_wall_ms=0.602 coldstart_warm_read_ms=0.222
+  [runsc  run 2/3] rootfs_seq_read_mibs=1854.807 rootfs_seq_read_ms=2.157 rootfs_rand_read_us=5.677 rootfs_walk_ms=51.203 rootfs_small_write_us=408.834 rootfs_small_fsync_us=2189.613 vol_lock_write_unlock_us=15.373 vol_lock_write_fsync_us=699.725 vol_create_tree_ms=296.254 vol_seq_rw_mibs=570.786 coldstart_cold_wall_ms=51.138 coldstart_cold_read_ms=5.748 coldstart_warm_wall_ms=47.781 coldstart_warm_read_ms=3.171
+  [rvisor run 2/3] rootfs_seq_read_mibs=554.989 rootfs_seq_read_ms=7.207 rootfs_rand_read_us=2.371 rootfs_walk_ms=1.390 rootfs_small_write_us=15.070 rootfs_small_fsync_us=18.229 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=5.417 vol_seq_rw_mibs=2019.705 coldstart_cold_wall_ms=15.250 coldstart_cold_read_ms=8.502 coldstart_warm_wall_ms=14.131 coldstart_warm_read_ms=7.126
+  [rvisor run 2/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 2/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [native run 3/3] rootfs_seq_read_mibs=12805.245 rootfs_seq_read_ms=0.312 rootfs_rand_read_us=0.451 rootfs_walk_ms=0.653 rootfs_small_write_us=35.196 rootfs_small_fsync_us=1417.130 vol_lock_write_unlock_us=1.927 vol_lock_write_fsync_us=541.902 vol_create_tree_ms=22.770 vol_seq_rw_mibs=4133.316 coldstart_cold_wall_ms=2.175 coldstart_cold_read_ms=1.765 coldstart_warm_wall_ms=0.560 coldstart_warm_read_ms=0.223
+  [runsc  run 3/3] rootfs_seq_read_mibs=1420.699 rootfs_seq_read_ms=2.816 rootfs_rand_read_us=5.197 rootfs_walk_ms=55.005 rootfs_small_write_us=378.041 rootfs_small_fsync_us=1886.612 vol_lock_write_unlock_us=19.010 vol_lock_write_fsync_us=676.790 vol_create_tree_ms=275.340 vol_seq_rw_mibs=577.844 coldstart_cold_wall_ms=50.831 coldstart_cold_read_ms=5.783 coldstart_warm_wall_ms=47.222 coldstart_warm_read_ms=2.758
+  [rvisor run 3/3] rootfs_seq_read_mibs=525.262 rootfs_seq_read_ms=7.615 rootfs_rand_read_us=2.893 rootfs_walk_ms=1.675 rootfs_small_write_us=12.522 rootfs_small_fsync_us=17.964 vol_lock_write_unlock_us=— vol_lock_write_fsync_us=— vol_create_tree_ms=4.992 vol_seq_rw_mibs=2321.283 coldstart_cold_wall_ms=15.344 coldstart_cold_read_ms=8.453 coldstart_warm_wall_ms=14.274 coldstart_warm_read_ms=7.518
+  [rvisor run 3/3] gap vol_lock_write_fsync_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+  [rvisor run 3/3] gap vol_lock_write_unlock_us: fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)
+
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | rvisor | runsc vs native | rvisor vs runsc |
+|---|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 14231.7 MiB/s [12805.2 .. 14301.2] | 1719.9 MiB/s [1420.7 .. 1854.8] | 555.0 MiB/s [525.3 .. 589.4] | 8.27x slower | 3.10x slower |
+| rootfs_seq_read_ms (4 MiB total) | 0.281 ms [0.280 .. 0.312] | 2.326 ms [2.157 .. 2.816] | 7.207 ms [6.786 .. 7.615] | 8.27x slower | 3.10x slower |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.41 us/op [0.39 .. 0.45] | 5.68 us/op [5.20 .. 8.53] | 2.89 us/op [2.37 .. 3.10] | 13.72x slower | 1.96x faster |
+| rootfs_walk_ms (200 nested files lstat) | 0.616 ms [0.571 .. 0.653] | 55.005 ms [51.203 .. 62.594] | 1.675 ms [1.390 .. 1.784] | 89.25x slower | 32.84x faster |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 31.86 us/file [29.59 .. 35.20] | 408.83 us/file [378.04 .. 501.23] | 14.69 us/file [12.52 .. 15.07] (into the image's in-memory copy-up overlay) | 12.83x slower | not the same work |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 1672.1 us/file [1417.1 .. 2164.6] | 2189.6 us/file [1886.6 .. 3171.8] | 18.2 us/file [18.0 .. 20.7] (into the image's in-memory copy-up overlay; fsync reaches no disk) | 1.31x slower (ranges overlap) | not the same work |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 1.93 us/txn [1.92 .. 1.95] | 16.72 us/txn [15.37 .. 19.01] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 8.68x slower | — |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 551.8 us/txn [541.9 .. 826.2] | 699.7 us/txn [676.8 .. 757.2] | — (fcntl(fd, F_SETLKW, {F_WRLCK, SEEK_SET, 0, 4096}) failed: errno 22 (Invalid argument)) | 1.27x slower (ranges overlap) | — |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 22.77 ms [19.79 .. 23.39] | 275.34 ms [263.32 .. 296.25] | 5.42 ms [4.99 .. 5.85] (warden tmpfs /tmp, not a shared volume) | 12.09x slower | not the same work |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 4157.2 MiB/s [4133.3 .. 4478.2] | 570.8 MiB/s [545.7 .. 577.8] | 2019.7 MiB/s [1700.6 .. 2321.3] (warden tmpfs /tmp, not a shared volume) | 7.28x slower | not the same work |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 2.26 ms [2.17 .. 2.36] | 51.14 ms [50.83 .. 54.59] | 15.34 ms [15.25 .. 16.22] | 22.65x slower | 3.33x faster |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 1.830 ms [1.765 .. 1.926] | 5.748 ms [4.884 .. 5.783] | 8.502 ms [8.453 .. 8.684] | 3.14x slower | 1.48x slower |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 0.60 ms [0.56 .. 0.74] | 47.78 ms [47.22 .. 50.65] | 14.27 ms [14.13 .. 14.55] | 79.38x slower | 3.35x faster |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.223 ms [0.222 .. 0.259] | 2.893 ms [2.758 .. 3.171] | 7.501 ms [7.126 .. 7.518] | 12.99x slower | 2.59x slower |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7.89s
+```
+
+---
+
+## Earlier record: two columns at `ec4ea03`, before the warden had a file system
+
+Kept as recorded, minus its projections of how `rvisor` would perform (written before `rvisor` could run the workload, and contradicted by the measured path above) and its note that the warden was not wired.
+
+### Environment & Metadata
 
 - **Measured commit:** `ec4ea03702d5f361b9afcfd9b1100cdf0e82177c` (`storage-runsc-workloads`, merged with `origin/main` `485df73`)
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`) profile
@@ -33,7 +506,7 @@ RVISOR_WARDEN_BIN=target/release/rvisor-warden \
 
 ---
 
-## Summary Table (3 Interleaved Back-to-Back Runs)
+### Summary Table (3 Interleaved Back-to-Back Runs)
 
 All metrics report **median `[min .. max]`** across 3 interleaved back-to-back runs in one invocation (`native`, then `runsc` per run index). Each run gets a fresh writable scratch directory and fresh pre-allocated lock file.
 
@@ -59,7 +532,7 @@ All metrics report **median `[min .. max]`** across 3 interleaved back-to-back r
 
 ---
 
-## Methodology & Truthful Reporting Notes
+### Methodology & Truthful Reporting Notes
 
 1. **Real `rvisor-blob` + `rvisor-image` (`RVIM`) fixture pipeline:** Both Workload 1's rootfs tree (`215` inodes: `200` nested files across `10` subdirectories + `4 MiB` structured/PRNG payload) and Workload 3's `4 MiB` blob payload are ingested into a fresh `rvisor_blob::LocalDirStore` via `rvisor_image::ingest_dir` (`10.88 ms`, `2` data blobs, `RVIM` image `5905529a270108bd..`) and materialized back out via `rvisor_image::ImageReader`. Every run verifies exact sequential XOR checksum (streaming across arbitrary short `read()` boundaries), deterministic random-`pread` XOR checksum, walked file count, and walked byte count.
 2. **Why Workload 1 disables `runsc do`'s default tmpfs overlay:** By default, `runsc do` enables `-force-overlay=true`, wrapping `/` in an in-memory tmpfs upper layer where `fsync()` completes in ~40 µs without flushing to host `ext4` (which would falsely appear ~30× faster than native Linux `ext4` `fsync()`). Passing `--overlay2=none` + `-force-overlay=false` routes both reads (`directfs`, `cache=fscache`) and writes/`fsync` to the exact same host `ext4` filesystem as native Linux.
@@ -71,18 +544,7 @@ All metrics report **median `[min .. max]`** across 3 interleaved back-to-back r
 
 ---
 
-## Architectural Analysis: Where `runsc` Spends Cycles (and Where `rvisor` Storage Beats It)
-
-Even with gVisor's modern `--directfs=true` fast path (avoiding cross-process lisafs/gofer RPCs on every file op), `runsc --platform=systrap` pays steep storage overhead on metadata-heavy and uncached-syscall paths:
-
-1. **Metadata walks are ~69× slower (`35.24 ms` vs `0.511 ms` for 200 files):** Every `opendir`/`readdir`/`lstat` pays systrap syscall entry + Go sentry VFS lock/dentry allocation + host `openat`/`fstatat` traversal. `rvisor-image`'s immutable `RVIM` format (`ImageReader`) packs the entire image inode, sorted dirent, and string-pool tables into a single verified buffer: resolving/walking 200 entries requires **zero host syscalls** and runs purely in-memory via O(1) inode indexing and O(log N) binary search.
-2. **Sequential & random rootfs reads are 7.1–11.5× slower (`2.16 GiB/s` vs `15.37 GiB/s`; `4.20 µs` vs `0.37 µs` per 4 KiB `pread`):** Every `read`/`pread` crosses systrap + sentry copy-out. `rvisor-worker-pager` maps immutable `RVIM` data blobs into shared memory (`mmap`, single VMA per 8 MiB blob from one open read-only fd) and serves faults over lock-free `rvisor-ring` descriptors, eliminating per-read copy-through on warm host blobs.
-3. **Small-file creation & shared-volume operations are 7–11.5× slower (`vol_lock_write_unlock_us`: `13.55 µs` vs `1.94 µs`; `vol_create_tree_ms`: `203.5 ms` vs `20.2 ms`; `rootfs_small_write_us`: `329.1 µs` vs `28.8 µs`):** Under gVisor's shared-volume mode (`cache=remote_revalidating`), `open`/`create`/`stat` revalidate against the host mount and `pwrite` writes through, while POSIX `fcntl` advisory locks are handled in-sentry (still paying systrap syscall overhead per lock/unlock). `rvisor-warden-volume`'s local lease caching (holding an exclusive volume lease when uncontended so `fcntl` locks, buffered writes, and small-file creates resolve locally in the warden until a conflicting lease recall arrives, flushing on `fsync`/lease release) directly targets this 7–11.5× tax.
-4. **Cold-start wall time is 18× slower cold / 75× slower warm (`38.84 ms` vs `2.13 ms` / `36.86 ms` vs `0.49 ms`):** ~34–36 ms of `runsc`'s latency is Go sentry startup before the guest reads byte 0, matching `crates/rvisor-bench/BENCHMARKS.md`'s `34.4 ms` `noop` startup baseline. Keeping `rvisor-warden` + `rvisor-worker-pager` cold-boot under a few milliseconds plus direct shared-memory blob mapping attacks both the ~35 ms startup tax and the 2.0–12.0× in-guest read tax simultaneously.
-
----
-
-## Verbatim Raw Output (Commit `ec4ea03702d5f361b9afcfd9b1100cdf0e82177c`)
+### Verbatim Raw Output (Commit `ec4ea03702d5f361b9afcfd9b1100cdf0e82177c`)
 
 ```text
 running 1 test
@@ -124,9 +586,8 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 
 ---
 
-## Not Measured on This Host
+### Not Measured on This Host
 
-- **`rvisor` column:** `rvisor-warden` guest rootfs, shared volume, and worker-pager runtime wiring is not yet landed; once ready, set `RVISOR_WARDEN_BIN=target/release/rvisor-warden` (plus mount flags once supported by `rvisor-warden` CLI) to populate column 3 in the same invocation.
 - **Bare-metal Linux & physical NVMe cold cache:** Measured inside WSL2 (`ext4` on virtual disk `/dev/sdd`); `POSIX_FADV_DONTNEED` evicts the Linux VM page cache, not the outer Windows host cache or NVMe device DRAM.
 - **Remote WAN object-store cold start:** Workload 3 measures local materialized blob cold vs. warm host page cache; WAN S3 fetch latency is tracked separately in `rvisor-worker-pager` and `rvisor-blob`.
 - **`runsc --directfs=false` (gofer/lisafs) & `--platform=kvm`:** Primary table uses gVisor's default `--directfs=true` and `--platform=systrap` (nested KVM in WSL2 yields unrealistic exit timings).
@@ -289,3 +750,54 @@ exit 0
 
 - **Live warden `RUN` execution & remote S3/WAN object store latency:** `BenchBuildRunner` exercises the storage/overlay/cache-key/copy-out/purge paths deterministically in-process against `LocalDirStore` and `FamilyArenaStore`; end-to-end guest `RUN` execution latency (once `rvisor-worker` wires a live warden `StepRunner`) and remote S3 copy-out/purge latency are not measured here.
 - **Bare-metal NVMe & `arm64` Linux hardware:** Measured on `x86_64` under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`).
+
+---
+
+## Overlay Small-Write Patch Scaling (`#232` follow-up, `overlay_patch_scaling`)
+
+Benchmarks `apply_overlay_to_image` for many small 4 KiB `patch_file_extents` writes into a 64 MiB file, both when the file starts as a buffered `write_file` (`NewBytes`) and when it starts as a committed 64 MiB base-extent file (`MemoryStore`, 3 trials each).
+
+- **Command:** `cargo bench -p rvisor-image --bench overlay_patch_scaling` (exit `0`)
+- **Benchmark source:** [`benches/overlay_patch_scaling.rs`](benches/overlay_patch_scaling.rs)
+- **Commit:** `f01802fa`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` (`--release` / optimized)
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), ~78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2`, shared host (1-minute load average `41.29` before and after the run).
+
+### Summary (median [min .. max] across 3 trials)
+
+| Workload (64 MiB file, `MemoryStore`) | Median [min .. max] | Key Counters |
+|---|---|---|
+| `buffered_64mib_1000_seq_4k` (64 MiB `write_file` + 1,000 seq 4 KiB patches) | 82.094 ms [79.065 .. 100.840] | 9 data blobs, 67,108,864 B written, 9 extents |
+| `buffered_64mib_4000_rand_4k` (64 MiB `write_file` + 4,000 rand 4 KiB patches) | 97.681 ms [90.547 .. 132.584] | 63 data blobs, 67,108,864 B written, 118 extents |
+| `base_64mib_1000_seq_4k` (64 MiB base extents + 1,000 seq 4 KiB patches) | 6.517 ms [6.431 .. 7.642] | 1 data blob, 4,096,000 B written, 8 reused base extents, 9 extents |
+| `base_64mib_4000_rand_4k` (64 MiB base extents + 4,000 rand 4 KiB patches) | 46.876 ms [29.059 .. 48.925] | 2 data blobs, 14,589,952 B written, 2,786 reused base extents, 5,567 extents |
+
+### What was decided
+
+Borrowing `&'a [u8]` slices inside `OverlayTree<'a>` / `PatchSet<'a>` (`PatchEntry<'a>` / `PatchDataRef<'a>`) eliminates the O(N × file\_size) `Vec::to_vec()` copies on every `slice_patch` split as well as the upfront `bytes.clone()` / `patches.clone()` copies during overlay replay, and replacing `Vec::splice` in `splice_extents` with a single-pass O(N + M) merge keeps heavily fragmented extent splicing linear. Under load average `41.29`, 64 MiB + 1,000 sequential 4 KiB buffered patches commits in 82 ms median (storing exactly 64 MiB once) rather than copying ~64 GiB.
+
+### Not measured
+
+- Disk-backed `LocalDirStore`, quiet host, and `arm64` Linux hardware.
+
+### Raw output
+
+```text
+=== rvisor-image Overlay Small-Write Patch Scaling Benchmark (64 MiB file, 3 trials, MemoryStore) ===
+  [buffered_64mib_1000_seq_4k trial 1/3] commit_ms=100.840 data_blobs=9 data_bytes=67108864 extents=9
+  [buffered_64mib_1000_seq_4k trial 2/3] commit_ms=82.094 data_blobs=9 data_bytes=67108864 extents=9
+  [buffered_64mib_1000_seq_4k trial 3/3] commit_ms=79.065 data_blobs=9 data_bytes=67108864 extents=9
+SUMMARY buffered_64mib_1000_seq_4k: median=82.094 ms [79.065 .. 100.840] | data_blobs=9 data_bytes=67108864 extents=9
+  [buffered_64mib_4000_rand_4k trial 1/3] commit_ms=132.584 data_blobs=63 data_bytes=67108864 extents=118
+  [buffered_64mib_4000_rand_4k trial 2/3] commit_ms=90.547 data_blobs=63 data_bytes=67108864 extents=118
+  [buffered_64mib_4000_rand_4k trial 3/3] commit_ms=97.681 data_blobs=63 data_bytes=67108864 extents=118
+SUMMARY buffered_64mib_4000_rand_4k: median=97.681 ms [90.547 .. 132.584] | data_blobs=63 data_bytes=67108864 extents=118
+  [base_64mib_1000_seq_4k trial 1/3] commit_ms=6.517 data_blobs=1 data_bytes=4096000 reused_base_extents=8 extents=9
+  [base_64mib_1000_seq_4k trial 2/3] commit_ms=7.642 data_blobs=1 data_bytes=4096000 reused_base_extents=8 extents=9
+  [base_64mib_1000_seq_4k trial 3/3] commit_ms=6.431 data_blobs=1 data_bytes=4096000 reused_base_extents=8 extents=9
+SUMMARY base_64mib_1000_seq_4k: median=6.517 ms [6.431 .. 7.642] | data_blobs=1 data_bytes=4096000 reused_base_extents=8 extents=9
+  [base_64mib_4000_rand_4k trial 1/3] commit_ms=46.876 data_blobs=2 data_bytes=14589952 reused_base_extents=2786 extents=5567
+  [base_64mib_4000_rand_4k trial 2/3] commit_ms=48.925 data_blobs=2 data_bytes=14589952 reused_base_extents=2786 extents=5567
+  [base_64mib_4000_rand_4k trial 3/3] commit_ms=29.059 data_blobs=2 data_bytes=14589952 reused_base_extents=2786 extents=5567
+SUMMARY base_64mib_4000_rand_4k: median=46.876 ms [29.059 .. 48.925] | data_blobs=2 data_bytes=14589952 reused_base_extents=2786 extents=5567
+```

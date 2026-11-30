@@ -14,6 +14,7 @@ use crate::directory::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::router::TenantQuotaMode;
+use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{
     ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, format_job_id,
     get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
@@ -484,6 +485,15 @@ fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState)
         },
         None => TierQuota::default_spot(),
     };
+    let batch = match get_non_null(&obj, "batch") {
+        Some(v) => match parse_tier_quota_json(v, TierQuota::default_batch()) {
+            Ok(q) => q,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => TierQuota::default_batch(),
+    };
     let global_rate_limit = match get_non_null(&obj, "global_rate_limit") {
         Some(v) => match v.as_object() {
             Some(gobj) => {
@@ -544,6 +554,7 @@ fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState)
         enabled,
         on_demand,
         spot,
+        batch,
         global_rate_limit,
         created_at_unix_ms: now_unix_ms(),
     };
@@ -904,6 +915,23 @@ fn handle_delete_alias(
 // ============================================================================
 // 4. Shared-Address Ingress Name & Certificate Directory (`/v1/ingress/*`)
 // ============================================================================
+
+pub(crate) fn dispatch_scoped_ingress_lookup(
+    req: &HttpRequest,
+    scope: &RouterTokenScope,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use GET",
+        );
+    }
+    handle_ingress_lookup_inner(req, state, Some(scope))
+}
 
 pub(crate) fn dispatch_ingress(
     req: &HttpRequest,
@@ -1396,11 +1424,17 @@ fn handle_ingress_upsert_route(
 /// Service-scoped tokens die with the service: once no route names it, by delete or retarget.
 fn drop_tokens_if_service_gone(state: &ApiState, old: &IngressRouteRecord) {
     if let IngressTarget::ReplicaPool { service_id, .. } = &old.target
-        && state.ingress.service_auth(service_id).is_none()
+        && state
+            .ingress
+            .service_auth(service_id)
+            .is_none_or(|(owner, _, _)| owner != old.tenant_id)
     {
         state
             .service_tokens
             .revoke_service(old.tenant_id, service_id);
+        state
+            .router_tokens
+            .revoke_all_for_service(old.tenant_id, service_id);
     }
 }
 
@@ -1489,6 +1523,14 @@ fn handle_ingress_delete_route(
 }
 
 fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    handle_ingress_lookup_inner(req, state, None)
+}
+
+fn handle_ingress_lookup_inner(
+    req: &HttpRequest,
+    state: &ApiState,
+    scope: Option<&RouterTokenScope>,
+) -> HttpResponse {
     let Some(host) = req
         .query_param("host")
         .or_else(|| req.query_param("hostname"))
@@ -1504,6 +1546,11 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
 
     match state.ingress.lookup(host) {
         IngressLookupOutcome::Resolved(mut rec) => {
+            if let Some(scope) = scope
+                && !scope.allows_lookup(&rec)
+            {
+                return router_scope_forbidden(Some(rec.directory_version));
+            }
             if rec.domain_kind == DomainKind::PlatformWildcard
                 && rec.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
                 && state.ingress.explicit_wildcard_cert_id().is_none()
@@ -1529,6 +1576,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("reserved_domain"));
             obj.insert("hostname".into(), JsonValue::from(hostname));
@@ -1544,6 +1594,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             directory_version,
             reason,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("domain_not_verified"));
             obj.insert("reason".into(), JsonValue::from(reason));
@@ -1559,6 +1612,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("domain_revoked"));
             obj.insert("hostname".into(), JsonValue::from(hostname));
@@ -1573,6 +1629,9 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
             hostname,
             directory_version,
         } => {
+            if scope.is_some() {
+                return router_scope_forbidden(Some(directory_version));
+            }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("not_found"));
             obj.insert("hostname".into(), JsonValue::from(hostname));
@@ -1977,6 +2036,7 @@ fn tenant_record_to_json_obj(t: &TenantRecord) -> JsonObject {
     obj.insert("enabled".into(), JsonValue::from(t.enabled));
     obj.insert("on_demand".into(), tier_quota_to_json(&t.on_demand));
     obj.insert("spot".into(), tier_quota_to_json(&t.spot));
+    obj.insert("batch".into(), tier_quota_to_json(&t.batch));
     if let Some((rate, burst)) = t.global_rate_limit {
         let mut g = JsonObject::new();
         g.insert("rate_per_sec".into(), JsonValue::from(rate));
@@ -2069,6 +2129,7 @@ fn quota_snapshot_to_json(snap: &TenantQuotaSnapshot) -> JsonValue {
         tier_quota_usage_to_json(&snap.on_demand),
     );
     obj.insert("spot".into(), tier_quota_usage_to_json(&snap.spot));
+    obj.insert("batch".into(), tier_quota_usage_to_json(&snap.batch));
     JsonValue::Object(obj)
 }
 

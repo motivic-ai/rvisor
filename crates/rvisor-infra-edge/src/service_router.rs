@@ -59,7 +59,7 @@ use rustls_pki_types::{
 use rvisor_protocol::{JobId, TenantId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::api_client::{AsyncRemoteSignerPool, RemoteSignScheme, SignRequest};
@@ -68,19 +68,26 @@ use crate::proxy_tier::{
     ReplicaWakeup, RequestContext, ScaleFromZeroCoordinator, ScaleFromZeroError, ServicePool,
     inject_client_ip_headers,
 };
+use crate::proxy_tier::{IngressDirectory, IngressResolveError, ResolvedService};
 use crate::service_domains::{
-    ServiceDomainRegistry, ServiceDomainResolveError, extract_host_without_port,
-    matches_wildcard_service_domain, normalize_dns_hostname, normalize_service_domain,
+    extract_host_without_port, matches_wildcard_service_domain, normalize_dns_hostname,
+    normalize_service_domain,
 };
 use crate::sni_proxy::{PROXY_V2_SIGNATURE, ProxyV2Header};
 
-/// Single-constant switch controlling whether `@app.server(...)` services require
-/// bearer-token authentication by default (Issue #210).
+/// Whether a router started WITHOUT the API requires a bearer token by default (Issue #210).
 ///
-/// Flipping this one constant changes the default policy returned by
-/// [`ServiceAuthConfig::default_for_service`], [`ServiceAuthConfig::for_service`],
-/// and [`ServiceRouterConfig::with_default_service_auth`].
+/// Governs [`ServiceAuthConfig::default_for_service`], [`ServiceAuthConfig::for_service`],
+/// [`ServiceRouterConfig::with_default_service_auth`] and the standalone `service-router` CLI.
+/// An API-fed router ([`ServiceAuthConfig::HashedTokens`]) never reads it: it takes
+/// `auth_required` from the API, which owns the default for every declared server.
 pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;
+
+/// Domain prefix of a service token hash: `SHA-256(prefix || salt || token)` (issue 278).
+pub const SERVICE_TOKEN_HASH_DOMAIN: &[u8] = b"rvisor-service-token-v1\0";
+
+/// Every API-issued service token reads `rvst_<token_id>.<secret>`.
+pub const SERVICE_TOKEN_PREFIX: &[u8] = b"rvst_";
 
 /// Boxed error type returned by streaming HTTP bodies.
 pub type RouterError = Box<dyn std::error::Error + Send + Sync>;
@@ -232,9 +239,9 @@ impl ServiceTlsConfig {
 /// Declarative edge authentication policy evaluated BEFORE pool selection or scale-from-zero.
 ///
 /// Note: [`Default`] remains [`ServiceAuthConfig::Public`] for low-level router tests;
-/// `@app.server(...)` service pool builders should use [`ServiceAuthConfig::default_for_service`]
-/// or [`ServiceAuthConfig::for_service`], which are governed by the single-constant switch
-/// [`DEFAULT_SERVICE_AUTH_REQUIRED`].
+/// a router started without the API should use [`ServiceAuthConfig::default_for_service`]
+/// or [`ServiceAuthConfig::for_service`] ([`DEFAULT_SERVICE_AUTH_REQUIRED`]), and an API-fed
+/// router uses [`ServiceAuthConfig::HashedTokens`].
 #[derive(Clone, Default)]
 pub enum ServiceAuthConfig {
     /// No authentication required.
@@ -244,6 +251,10 @@ pub enum ServiceAuthConfig {
     /// via constant-time comparison (`ring::constant_time::verify_slices_are_equal`).
     /// An empty token list fails closed (`401 Unauthorized` for every request).
     BearerTokens(Vec<Vec<u8>>),
+    /// The API's hashed tokens and `auth_required`, swapped live by
+    /// [`crate::api_client::ServiceAuthFeed`]. Denies everything until the first snapshot
+    /// lands and once the current one is older than its `max_age`.
+    HashedTokens(Arc<HashedServiceAuth>),
 }
 
 impl ServiceAuthConfig {
@@ -272,9 +283,30 @@ impl ServiceAuthConfig {
         }
     }
 
-    /// Return `true` if incoming requests must present a matching bearer token.
+    /// `false` only for [`Self::Public`]; the other modes may refuse a request.
     pub fn requires_auth(&self) -> bool {
-        matches!(self, Self::BearerTokens(_))
+        !matches!(self, Self::Public)
+    }
+
+    /// The check a request passes before it may touch the pool or wake a replica.
+    pub fn allows(&self, headers: &http::HeaderMap) -> bool {
+        match self {
+            Self::Public => true,
+            Self::BearerTokens(tokens) => {
+                let Some(candidate) = bearer_credential(headers) else {
+                    return false;
+                };
+                let mut matched = false;
+                for expected in tokens {
+                    #[allow(deprecated)]
+                    if ring::constant_time::verify_slices_are_equal(candidate, expected).is_ok() {
+                        matched = true;
+                    }
+                }
+                matched
+            }
+            Self::HashedTokens(auth) => auth.allows(bearer_credential(headers), Instant::now()),
+        }
     }
 }
 
@@ -285,8 +317,223 @@ impl fmt::Debug for ServiceAuthConfig {
             Self::BearerTokens(tokens) => {
                 write!(f, "BearerTokens([REDACTED; {} token(s)])", tokens.len())
             }
+            Self::HashedTokens(_) => write!(f, "HashedTokens"),
         }
     }
+}
+
+/// One service token as the API publishes it: an id, a salt and a hash, never the token.
+#[derive(Clone, Eq, PartialEq)]
+pub struct HashedServiceToken {
+    pub token_id: String,
+    pub salt: [u8; 16],
+    pub hash: [u8; 32],
+}
+
+impl fmt::Debug for HashedServiceToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HashedServiceToken")
+            .field("token_id", &self.token_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The API's auth answer for one service, valid for `max_age` after `fetched_at`.
+#[derive(Clone, Debug)]
+pub struct ServiceAuthSnapshot {
+    pub auth_required: bool,
+    pub tokens: Vec<HashedServiceToken>,
+    /// When the fetch that produced this snapshot started, on this process's monotonic clock.
+    pub fetched_at: Instant,
+    pub max_age: Duration,
+}
+
+struct InstalledSnapshot {
+    auth_required: bool,
+    tokens: HashMap<String, ([u8; 16], [u8; 32])>,
+    deny_after: Instant,
+}
+
+/// Live, swappable state behind [`ServiceAuthConfig::HashedTokens`]. Starts empty: deny all.
+pub struct HashedServiceAuth {
+    current: RwLock<Option<InstalledSnapshot>>,
+    version: watch::Sender<u64>,
+}
+
+impl Default for HashedServiceAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for HashedServiceAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("HashedServiceAuth")
+            .field("installed", &guard.is_some())
+            .field("tokens", &guard.as_ref().map_or(0, |s| s.tokens.len()))
+            .finish()
+    }
+}
+
+impl HashedServiceAuth {
+    pub fn new() -> Self {
+        let (version, _) = watch::channel(0u64);
+        Self {
+            current: RwLock::new(None),
+            version,
+        }
+    }
+
+    /// Replace the current snapshot and notify any active WebSocket watchers.
+    pub fn install(&self, snapshot: ServiceAuthSnapshot) {
+        let installed = InstalledSnapshot {
+            auth_required: snapshot.auth_required,
+            tokens: snapshot
+                .tokens
+                .into_iter()
+                .map(|t| (t.token_id, (t.salt, t.hash)))
+                .collect(),
+            deny_after: snapshot.fetched_at + snapshot.max_age,
+        };
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(installed);
+        self.version.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Drop the current snapshot: every request is denied until the next [`Self::install`].
+    pub fn clear(&self) {
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.version.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Issue 278: accept iff a fresh snapshot says the service is public, or `bearer` is
+    /// `rvst_<token_id>.<secret>` and `SHA-256(domain || salt || bearer)` equals that id's hash.
+    pub fn allows(&self, bearer: Option<&[u8]>, now: Instant) -> bool {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let Some(snap) = guard.as_ref() else {
+            return false;
+        };
+        if now >= snap.deny_after {
+            return false;
+        }
+        if !snap.auth_required {
+            return true;
+        }
+        verify_bearer_against_snapshot(snap, bearer).is_some()
+    }
+
+    /// Authenticate a request and return a non-secret authorization witness for long-lived
+    /// connections (WebSockets): `Some(None)` if admitted because `auth_required == false`,
+    /// `Some(Some((token_id, hash)))` if admitted via a matching token, or `None` if denied.
+    pub fn authenticate(
+        &self,
+        bearer: Option<&[u8]>,
+        now: Instant,
+    ) -> Option<Option<(String, [u8; 32])>> {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.as_ref()?;
+        if now >= snap.deny_after {
+            return None;
+        }
+        if !snap.auth_required {
+            return Some(None);
+        }
+        let (token_id, hash) = verify_bearer_against_snapshot(snap, bearer)?;
+        Some(Some((token_id.to_owned(), hash)))
+    }
+
+    /// Check whether a non-secret authorization witness captured at connection admission is
+    /// still authorized at `now`. Returns `Some(deny_after)` if still valid, or `None` if
+    /// the token was revoked, `auth_required` flipped to `true` for a `None` witness, or
+    /// the snapshot is missing or expired.
+    pub fn witness_valid_until(
+        &self,
+        witness: &Option<(String, [u8; 32])>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.as_ref()?;
+        if now >= snap.deny_after {
+            return None;
+        }
+        if !snap.auth_required {
+            return Some(snap.deny_after);
+        }
+        let (token_id, expected_hash) = witness.as_ref()?;
+        let (_, current_hash) = snap.tokens.get(token_id)?;
+        #[allow(deprecated)]
+        if ring::constant_time::verify_slices_are_equal(current_hash, expected_hash).is_ok() {
+            Some(snap.deny_after)
+        } else {
+            None
+        }
+    }
+
+    /// Wait until `witness` is no longer authorized — waking immediately when a new snapshot
+    /// revokes the token, flips `auth_required` to `true` for an unauthenticated witness, or
+    /// clears the snapshot, or when `deny_after` elapses without a refresh.
+    pub async fn wait_until_revoked(&self, witness: Option<(String, [u8; 32])>) {
+        let mut rx = self.version.subscribe();
+        loop {
+            // Mark the current version as seen BEFORE reading `self.current` so any
+            // `install`/`clear` racing with `witness_valid_until` wakes `rx.changed()`.
+            let _ = *rx.borrow_and_update();
+            let Some(deny_after) = self.witness_valid_until(&witness, Instant::now()) else {
+                return;
+            };
+            let deadline = tokio::time::Instant::from_std(deny_after);
+            match race_biased(rx.changed(), tokio::time::sleep_until(deadline)).await {
+                Either::Left(Ok(())) => {
+                    // Snapshot updated; re-evaluate witness on the next iteration.
+                }
+                Either::Left(Err(_)) => {
+                    // Sender dropped; fail closed.
+                    return;
+                }
+                Either::Right(()) => {
+                    // `deny_after` elapsed; loop to re-check in case a refresh raced.
+                }
+            }
+        }
+    }
+}
+
+fn verify_bearer_against_snapshot<'a>(
+    snap: &InstalledSnapshot,
+    bearer: Option<&'a [u8]>,
+) -> Option<(&'a str, [u8; 32])> {
+    let token = bearer?;
+    let token_id = parse_service_token_id(token)?;
+    let (salt, expected) = snap.tokens.get(token_id)?;
+    let computed = service_token_hash(salt, token);
+    #[allow(deprecated)]
+    if ring::constant_time::verify_slices_are_equal(&computed, expected).is_ok() {
+        Some((token_id, *expected))
+    } else {
+        None
+    }
+}
+
+/// The `<token_id>` of `rvst_<token_id>.<secret>`, both parts non-empty.
+fn parse_service_token_id(token: &[u8]) -> Option<&str> {
+    let rest = token.strip_prefix(SERVICE_TOKEN_PREFIX)?;
+    let dot = rest.iter().position(|&b| b == b'.')?;
+    let (id, secret) = (&rest[..dot], &rest[dot + 1..]);
+    if id.is_empty() || secret.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(id).ok()
+}
+
+/// `SHA-256(SERVICE_TOKEN_HASH_DOMAIN || salt || token)` over the whole presented token.
+pub fn service_token_hash(salt: &[u8; 16], token: &[u8]) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(SERVICE_TOKEN_HASH_DOMAIN);
+    ctx.update(salt);
+    ctx.update(token);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
 }
 
 /// Strictly declarative configuration for a per-service tenant-boundary [`ServiceRouter`].
@@ -305,12 +552,13 @@ pub struct ServiceRouterConfig {
     pub client_ip_forwarding: ClientIpForwardingConfig,
     /// Authentication gate evaluated before touching the pool or scale-from-zero.
     pub auth: ServiceAuthConfig,
-    /// Optional service URL & custom-domain ownership registry (Issue #210).
+    /// Where this router learns which hostnames are its service's (Issue #210).
     /// When set, both TLS SNI certificate selection and HTTP `Host` / `:authority`
-    /// dispatch verify that the target hostname belongs to this active service (either
-    /// its generated FQDN or a verified custom domain) and fail closed on unverified
-    /// (`PendingProof`) or deleted/tombstoned (`ServiceDeleted`) domains.
-    pub domain_registry: Option<Arc<ServiceDomainRegistry>>,
+    /// dispatch require the directory to resolve the hostname to this `service_id` and
+    /// `tenant_id`, and fail closed on unknown, unverified and revoked hosts. In production
+    /// this is [`crate::api_client::ApiIngressDirectory`], so the router's view is the API's
+    /// `/v1/ingress/lookup` answer and cannot disagree with it.
+    pub service_hosts: Option<Arc<dyn IngressDirectory>>,
     /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
     pub drain_timeout: Duration,
     /// Upstream TCP connect + handshake timeout per replica (default: 3s).
@@ -324,6 +572,19 @@ pub struct ServiceRouterConfig {
     /// Freshness TTL for [`BalancingPolicy::LeastLoadedReported`] scores before falling back
     /// to [`BalancingPolicy::LeastInFlight`] (default: 30s).
     pub load_ttl: Duration,
+    /// Directory lookups this router may start per second for hosts the directory has not
+    /// cached; the burst is the same number (default: 50; [`ServiceRouter::start`] refuses 0).
+    /// Hosts that last resolved to this service get a second budget of the same size, so a
+    /// flood of other hosts cannot starve their refresh. Over budget an uncached host is
+    /// refused without a lookup: `503` with `Retry-After`, or no certificate over TLS.
+    /// Concurrent misses for one host share one lookup and its result, waiting at most 1 s.
+    pub host_lookups_per_sec: u32,
+    /// Hostnames seeded into the router's known-host set at startup (for example this service's
+    /// generated URL and verified custom domains). Seeded hosts still verify against
+    /// [`Self::service_hosts`] on first lookup and are evicted if rejected, but their initial
+    /// lookup draws on the known-host budget so a cold-start flood of junk hostnames cannot
+    /// delay them. Normalized, deduplicated, and capped at 64 entries.
+    pub known_hosts: Vec<String>,
 }
 
 impl ServiceRouterConfig {
@@ -341,10 +602,20 @@ impl ServiceRouterConfig {
         self
     }
 
-    /// Attach a live [`ServiceDomainRegistry`] enforcing generated URLs, verified custom
-    /// domains, and anti-takeover tombstones on TLS SNI and HTTP `Host` dispatch.
-    pub fn with_domain_registry(mut self, registry: Arc<ServiceDomainRegistry>) -> Self {
-        self.domain_registry = Some(registry);
+    /// Check TLS SNI and HTTP `Host` against `directory` (see [`Self::service_hosts`]).
+    pub fn with_service_hosts(mut self, directory: Arc<dyn IngressDirectory>) -> Self {
+        self.service_hosts = Some(directory);
+        self
+    }
+
+    /// Seed hostnames into the router's known-host lookup budget at startup
+    /// (see [`Self::known_hosts`]).
+    pub fn with_known_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.known_hosts = hosts.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -360,12 +631,14 @@ impl Default for ServiceRouterConfig {
             expect_proxy_v2: false,
             client_ip_forwarding: ClientIpForwardingConfig::default(),
             auth: ServiceAuthConfig::Public,
-            domain_registry: None,
+            service_hosts: None,
             drain_timeout: Duration::from_secs(30),
             upstream_connect_timeout: Duration::from_secs(3),
             upstream_h2_prior_knowledge: false,
             scale_from_zero: None,
             load_ttl: Duration::from_secs(30),
+            host_lookups_per_sec: 50,
+            known_hosts: Vec::new(),
         }
     }
 }
@@ -381,7 +654,7 @@ impl fmt::Debug for ServiceRouterConfig {
             .field("expect_proxy_v2", &self.expect_proxy_v2)
             .field("client_ip_forwarding", &self.client_ip_forwarding)
             .field("auth", &self.auth)
-            .field("domain_registry", &self.domain_registry)
+            .field("service_hosts", &self.service_hosts.is_some())
             .field("drain_timeout", &self.drain_timeout)
             .field("upstream_connect_timeout", &self.upstream_connect_timeout)
             .field(
@@ -390,6 +663,8 @@ impl fmt::Debug for ServiceRouterConfig {
             )
             .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
             .field("load_ttl", &self.load_ttl)
+            .field("host_lookups_per_sec", &self.host_lookups_per_sec)
+            .field("known_hosts", &self.known_hosts)
             .finish()
     }
 }
@@ -546,7 +821,8 @@ impl QueueWaitTracker {
 fn build_rustls_server_config(
     tls_cfg: &ServiceTlsConfig,
     service_id: &str,
-    domain_registry: Option<Arc<ServiceDomainRegistry>>,
+    tenant_id: TenantId,
+    service_hosts: Option<Arc<dyn IngressDirectory>>,
 ) -> io::Result<(Arc<ServerConfig>, Arc<ServiceCertResolver>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let alpn = if tls_cfg.alpn_protocols.is_empty() {
@@ -561,33 +837,14 @@ fn build_rustls_server_config(
         tls_cfg.remote_sign_timeout,
     )?;
 
-    let normalized_service_domain = match (&tls_cfg.service_domain, &domain_registry) {
-        (Some(raw), Some(reg)) => {
-            let norm = normalize_service_domain(raw).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("tls service_domain: {e}"),
-                )
-            })?;
-            if norm != reg.service_domain() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "tls service_domain `{norm}` does not match ServiceDomainRegistry `{}`",
-                        reg.service_domain()
-                    ),
-                ));
-            }
-            Some(norm)
-        }
-        (Some(raw), None) => Some(normalize_service_domain(raw).map_err(|e| {
+    let normalized_service_domain = match &tls_cfg.service_domain {
+        Some(raw) => Some(normalize_service_domain(raw).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("tls service_domain: {e}"),
             )
         })?),
-        (None, Some(reg)) => Some(reg.service_domain().to_owned()),
-        (None, None) => None,
+        None => None,
     };
 
     let mut custom_certs = HashMap::with_capacity(tls_cfg.custom_domain_certs.len());
@@ -619,8 +876,9 @@ fn build_rustls_server_config(
         provider: Arc::clone(&provider),
         remote_sign_timeout: tls_cfg.remote_sign_timeout,
         service_id: service_id.to_owned(),
+        tenant_id,
         service_domain: normalized_service_domain,
-        domain_registry,
+        service_hosts,
         default_cert,
         custom_certs: RwLock::new(custom_certs),
     });
@@ -752,15 +1010,19 @@ fn load_private_key_der(
     ))
 }
 
-/// Inspect leaf X.509 DER bytes to identify P-256 vs Ed25519 remote signing scheme.
+/// Inspect leaf X.509 DER bytes to identify the P-256, P-384 or Ed25519 remote signing scheme.
 fn detect_remote_sign_scheme(leaf_cert_der: &[u8]) -> RemoteSignScheme {
     // prime256v1 OID (1.2.840.10045.3.1.7): 06 08 2a 86 48 ce 3d 03 01 07
     const OID_P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    // secp384r1 OID (1.3.132.0.34): 06 05 2b 81 04 00 22
+    const OID_P384: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
     // id-Ed25519 OID (1.3.101.112): 06 03 2b 65 70
     const OID_ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
 
     if leaf_cert_der.windows(OID_P256.len()).any(|w| w == OID_P256) {
         RemoteSignScheme::EcdsaP256Sha256
+    } else if leaf_cert_der.windows(OID_P384.len()).any(|w| w == OID_P384) {
+        RemoteSignScheme::EcdsaP384Sha384
     } else if leaf_cert_der
         .windows(OID_ED25519.len())
         .any(|w| w == OID_ED25519)
@@ -780,8 +1042,9 @@ struct ServiceCertResolver {
     provider: Arc<rustls::crypto::CryptoProvider>,
     remote_sign_timeout: Duration,
     service_id: String,
+    tenant_id: TenantId,
     service_domain: Option<String>,
-    domain_registry: Option<Arc<ServiceDomainRegistry>>,
+    service_hosts: Option<Arc<dyn IngressDirectory>>,
     default_cert: Arc<CertifiedKey>,
     custom_certs: RwLock<HashMap<String, StoredDomainCert>>,
 }
@@ -792,7 +1055,7 @@ impl fmt::Debug for ServiceCertResolver {
         f.debug_struct("ServiceCertResolver")
             .field("service_id", &self.service_id)
             .field("service_domain", &self.service_domain)
-            .field("has_registry", &self.domain_registry.is_some())
+            .field("has_service_hosts", &self.service_hosts.is_some())
             .field("custom_cert_count", &custom_count)
             .finish()
     }
@@ -832,23 +1095,24 @@ impl ServiceCertResolver {
 
 impl ResolvesServerCert for ServiceCertResolver {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // 1. Registry-backed mode (Issue #210): fail closed on missing SNI, unverified
-        //    (`PendingProof`), tombstoned (`DanglingTombstone`), deleted, or foreign hosts.
-        if let Some(ref registry) = self.domain_registry {
-            let sni = client_hello.server_name()?;
-            let norm_sni = normalize_dns_hostname(sni).ok()?;
-            let resolved = registry
-                .resolve_for_service(&self.service_id, &norm_sni)
-                .ok()?;
+        // 1. Directory-backed mode (Issue #210): fail closed on missing SNI and on unknown,
+        //    unverified, revoked or foreign hosts.
+        if let Some(ref hosts) = self.service_hosts {
+            let norm_sni = normalize_dns_hostname(client_hello.server_name()?).ok()?;
+            let resolved =
+                resolve_service_host(hosts.as_ref(), &self.service_id, self.tenant_id, &norm_sni)
+                    .ok()?;
             if !resolved.is_custom_domain {
-                if !matches_wildcard_service_domain(&resolved.hostname, registry.service_domain()) {
+                if let Some(ref svc_domain) = self.service_domain
+                    && !matches_wildcard_service_domain(&norm_sni, svc_domain)
+                {
                     return None;
                 }
                 return Some(Arc::clone(&self.default_cert));
             }
-            // Verified custom domain MUST serve its per-domain cert (never fall back to wildcard).
+            // A custom domain serves its own cert, never the wildcard.
             let guard = self.custom_certs.read().unwrap();
-            let stored = guard.get(&resolved.hostname)?;
+            let stored = guard.get(&norm_sni)?;
             if let (Some(stored_id), Some(expected_id)) = (stored.cert_id, resolved.cert_id)
                 && stored_id != expected_id
             {
@@ -857,7 +1121,7 @@ impl ResolvesServerCert for ServiceCertResolver {
             return Some(Arc::clone(&stored.certified_key));
         }
 
-        // 2. Multi-certificate SNI mode without a registry (wildcard domain + custom certs).
+        // 2. Multi-certificate SNI mode without a directory (wildcard domain + custom certs).
         let custom_guard = self.custom_certs.read().unwrap();
         let has_custom = !custom_guard.is_empty();
         if self.service_domain.is_some() || has_custom {
@@ -904,10 +1168,7 @@ impl fmt::Debug for RemotePoolSigningKey {
 
 impl SigningKey for RemotePoolSigningKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        let rustls_scheme = match self.scheme {
-            RemoteSignScheme::EcdsaP256Sha256 => SignatureScheme::ECDSA_NISTP256_SHA256,
-            RemoteSignScheme::Ed25519 => SignatureScheme::ED25519,
-        };
+        let rustls_scheme = rustls_sign_scheme(self.scheme);
         if offered.contains(&rustls_scheme) {
             Some(Box::new(RemotePoolSigner {
                 pool: Arc::clone(&self.pool),
@@ -925,9 +1186,19 @@ impl SigningKey for RemotePoolSigningKey {
 
     fn algorithm(&self) -> SignatureAlgorithm {
         match self.scheme {
-            RemoteSignScheme::EcdsaP256Sha256 => SignatureAlgorithm::ECDSA,
+            RemoteSignScheme::EcdsaP256Sha256 | RemoteSignScheme::EcdsaP384Sha384 => {
+                SignatureAlgorithm::ECDSA
+            }
             RemoteSignScheme::Ed25519 => SignatureAlgorithm::ED25519,
         }
+    }
+}
+
+fn rustls_sign_scheme(scheme: RemoteSignScheme) -> SignatureScheme {
+    match scheme {
+        RemoteSignScheme::EcdsaP256Sha256 => SignatureScheme::ECDSA_NISTP256_SHA256,
+        RemoteSignScheme::EcdsaP384Sha384 => SignatureScheme::ECDSA_NISTP384_SHA384,
+        RemoteSignScheme::Ed25519 => SignatureScheme::ED25519,
     }
 }
 
@@ -1478,32 +1749,69 @@ impl Drop for HeldRequestGuard<'_> {
     }
 }
 
+type WsAuthWatch = (Arc<HashedServiceAuth>, Option<(String, [u8; 32])>);
+
 impl RouterCore {
     async fn handle_request(
         self: Arc<Self>,
-        req: Request<Incoming>,
+        mut req: Request<Incoming>,
         meta: ConnMeta,
     ) -> Response<RouterBody> {
         self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
 
-        // 0. Optional service-domain / custom-domain ownership check FIRST — fail closed
-        //    with `404 Not Found` on unknown, unverified (`PendingProof`), or deleted /
-        //    tombstoned (`ServiceDeleted`) hosts BEFORE auth, pool lookup, or wakeup!
-        if let Some(ref registry) = self.config.domain_registry
-            && let Err(err) = check_request_domain(registry, &self.config.service_id, &req, &meta)
+        // 0. Host check FIRST: `404` on unknown, unverified or revoked hosts, `503` when no
+        //    lookup can answer now, BEFORE auth, pool lookup, or wakeup.
+        if let Some(ref hosts) = self.config.service_hosts
+            && let Err(err) = check_request_domain(hosts.as_ref(), &self.config, &req, &meta)
         {
             let reason = match err {
-                ServiceDomainResolveError::ServiceDeleted => "service deleted",
-                ServiceDomainResolveError::DomainNotVerified => "custom domain not verified",
-                ServiceDomainResolveError::NotFound => "unknown service host",
+                IngressResolveError::Unavailable => {
+                    return build_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some(1),
+                        "host lookup unavailable",
+                    );
+                }
+                IngressResolveError::CustomDomainRevoked => "custom domain revoked",
+                IngressResolveError::CustomDomainUnverified => "custom domain not verified",
+                IngressResolveError::NotFound | IngressResolveError::ReservedPlatformDomain => {
+                    "unknown service host"
+                }
             };
             return build_error_response(StatusCode::NOT_FOUND, None, reason);
         }
 
         // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
-        if !check_auth(&self.config.auth, req.headers()) {
-            self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
-            return build_401_response();
+        let ws_upgrade = is_websocket_upgrade(&req);
+        let ws_auth_watch = if ws_upgrade {
+            match &self.config.auth {
+                ServiceAuthConfig::HashedTokens(auth) => {
+                    let Some(witness) =
+                        auth.authenticate(bearer_credential(req.headers()), Instant::now())
+                    else {
+                        self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                        return build_401_response();
+                    };
+                    Some((Arc::clone(auth), witness))
+                }
+                other => {
+                    if !other.allows(req.headers()) {
+                        self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                        return build_401_response();
+                    }
+                    None
+                }
+            }
+        } else {
+            if !self.config.auth.allows(req.headers()) {
+                self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                return build_401_response();
+            }
+            None
+        };
+        // An API service token can open other services of the tenant: never hand it to a replica.
+        if bearer_credential(req.headers()).is_some_and(|c| c.starts_with(SERVICE_TOKEN_PREFIX)) {
+            req.headers_mut().remove(header::AUTHORIZATION);
         }
 
         // 2. Build RequestContext lazily (zero header allocations unless BoundedConsistentHash needs them).
@@ -1530,9 +1838,9 @@ impl RouterCore {
         let (item_guard, cancel) = self.active.register(replica_id);
 
         // 5. Route WebSocket upgrades vs streaming HTTP/2 & HTTP/1.1 requests.
-        if is_websocket_upgrade(&req) {
+        if ws_upgrade {
             return self
-                .forward_websocket(req, meta, lease, item_guard, cancel)
+                .forward_websocket(req, meta, lease, item_guard, cancel, ws_auth_watch)
                 .await;
         }
 
@@ -1869,6 +2177,7 @@ impl RouterCore {
         lease: InFlightLease,
         item_guard: ActiveItemGuard,
         cancel: Arc<DrainCancelToken>,
+        ws_auth_watch: Option<WsAuthWatch>,
     ) -> Response<RouterBody> {
         let replica_addr = lease.addr();
         let mut stream = match connect_tcp_with_timeout(
@@ -1942,7 +2251,18 @@ impl RouterCore {
             tokio::spawn(async move {
                 let _lease = lease;
                 let _guard = item_guard;
-                let upgraded = race_biased(cancel.cancelled(), async move {
+                let stop = async {
+                    match ws_auth_watch {
+                        Some((auth, witness)) => {
+                            let _ =
+                                race_biased(cancel.cancelled(), auth.wait_until_revoked(witness))
+                                    .await;
+                        }
+                        None => cancel.cancelled().await,
+                    }
+                };
+                let mut stop = std::pin::pin!(stop);
+                let upgraded = race_biased(stop.as_mut(), async move {
                     let c = client_upgrade.await.ok()?;
                     let u = upstream_upgrade.await.ok()?;
                     Some((c, u))
@@ -1953,11 +2273,8 @@ impl RouterCore {
                 };
                 let mut c_io = TokioIo::new(c_up);
                 let mut u_io = TokioIo::new(u_up);
-                let _ = race_biased(
-                    cancel.cancelled(),
-                    tokio::io::copy_bidirectional(&mut c_io, &mut u_io),
-                )
-                .await;
+                let _ =
+                    race_biased(stop, tokio::io::copy_bidirectional(&mut c_io, &mut u_io)).await;
                 let _ = c_io.shutdown().await;
                 let _ = u_io.shutdown().await;
             });
@@ -2030,13 +2347,13 @@ where
 // ===========================================================================
 
 fn check_request_domain(
-    registry: &ServiceDomainRegistry,
-    service_id: &str,
+    hosts: &dyn IngressDirectory,
+    config: &ServiceRouterConfig,
     req: &Request<Incoming>,
     meta: &ConnMeta,
-) -> Result<(), ServiceDomainResolveError> {
+) -> Result<(), IngressResolveError> {
     if req.headers().get_all(header::HOST).iter().count() > 1 {
-        return Err(ServiceDomainResolveError::NotFound);
+        return Err(IngressResolveError::NotFound);
     }
     let host_hdr = req
         .headers()
@@ -2050,7 +2367,7 @@ fn check_request_domain(
             .trim_end_matches('.')
             .eq_ignore_ascii_case(u.trim_end_matches('.'))
     {
-        return Err(ServiceDomainResolveError::NotFound);
+        return Err(IngressResolveError::NotFound);
     }
 
     let effective = host_hdr
@@ -2060,36 +2377,315 @@ fn check_request_domain(
                 .as_deref()
                 .and_then(extract_host_without_port)
         })
-        .ok_or(ServiceDomainResolveError::NotFound)?;
+        .ok_or(IngressResolveError::NotFound)?;
 
-    registry.resolve_for_service(service_id, effective)?;
+    // Only a valid DNS name of at most 253 bytes is worth a directory lookup.
+    let host = normalize_dns_hostname(effective).map_err(|_| IngressResolveError::NotFound)?;
+    resolve_service_host(hosts, &config.service_id, config.tenant_id, &host)?;
     Ok(())
 }
 
-fn check_auth(auth: &ServiceAuthConfig, headers: &http::HeaderMap) -> bool {
-    let ServiceAuthConfig::BearerTokens(tokens) = auth else {
-        return true;
-    };
-    let Some(raw) = headers.get(header::AUTHORIZATION) else {
-        return false;
-    };
-    let bytes = raw.as_bytes();
-    // RFC 6750 / RFC 7235: `Bearer <token>` (case-insensitive scheme).
-    if bytes.len() <= 7 || !bytes[..6].eq_ignore_ascii_case(b"bearer") || bytes[6] != b' ' {
-        return false;
+/// Resolve `host` and require it to be `service_id`'s, owned by `tenant_id`. A cache miss on
+/// a directory that does I/O runs off the reactor via `block_in_place`.
+fn resolve_service_host(
+    hosts: &dyn IngressDirectory,
+    service_id: &str,
+    tenant_id: TenantId,
+    host: &str,
+) -> Result<ResolvedService, IngressResolveError> {
+    let resolved = match hosts.resolve_hostname_cached(host) {
+        Some(hit) => hit,
+        None => match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| hosts.resolve_hostname(host))
+            }
+            _ => hosts.resolve_hostname(host),
+        },
+    }?;
+    if resolved.service_id != service_id || resolved.tenant_id != tenant_id {
+        return Err(IngressResolveError::NotFound);
     }
-    let candidate = trim_ascii_whitespace(&bytes[7..]);
-    if candidate.is_empty() {
-        return false;
+    Ok(resolved)
+}
+
+/// Hosts the directory last said are this router's service; they refresh from their own budget.
+const MAX_KNOWN_HOSTS: usize = 64;
+
+/// The longest a request waits on another request's lookup for the same host.
+const HOST_LOOKUP_WAIT: Duration = Duration::from_secs(1);
+
+/// Initial per-host cooldown after a known host's directory lookup returns `Unavailable`.
+const KNOWN_HOST_BACKOFF_BASE: Duration = Duration::from_millis(100);
+
+/// Maximum per-host cooldown after repeated `Unavailable` lookups for a known host.
+const KNOWN_HOST_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+type Resolution = Result<ResolvedService, IngressResolveError>;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KnownHostState {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+}
+
+fn normalize_known_host(raw: &str) -> Option<String> {
+    let host = extract_host_without_port(raw)?;
+    normalize_dns_hostname(host).ok()
+}
+
+fn failure_backoff(base: Duration, max: Duration, consecutive_failures: u32) -> Duration {
+    if base.is_zero() || max.is_zero() || consecutive_failures == 0 {
+        return Duration::ZERO;
     }
-    let mut matched = false;
-    for expected in tokens {
-        #[allow(deprecated)]
-        if ring::constant_time::verify_slices_are_equal(candidate, expected).is_ok() {
-            matched = true;
+    let shift = consecutive_failures.saturating_sub(1).min(31);
+    base.saturating_mul(1u32 << shift).min(max)
+}
+
+enum LookupBudget<'a> {
+    BackedOff,
+    Budget(&'a TokenBucket),
+}
+
+struct TokenBucket {
+    per_sec: f64,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl TokenBucket {
+    fn new(per_sec: u32) -> Self {
+        let per_sec = f64::from(per_sec);
+        Self {
+            per_sec,
+            state: Mutex::new((per_sec, Instant::now())),
         }
     }
-    matched
+
+    fn refilled(&self) -> std::sync::MutexGuard<'_, (f64, Instant)> {
+        let mut b = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let refill = now.saturating_duration_since(b.1).as_secs_f64() * self.per_sec;
+        b.0 = (b.0 + refill).min(self.per_sec);
+        b.1 = now;
+        b
+    }
+
+    fn has_token(&self) -> bool {
+        self.refilled().0 >= 1.0
+    }
+
+    fn take(&self) -> bool {
+        let mut b = self.refilled();
+        if b.0 >= 1.0 {
+            b.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostLookup {
+    result: Mutex<Option<Resolution>>,
+    done: Condvar,
+}
+
+/// The router's view of its host directory: cache hits pass straight through; a miss joins
+/// the lookup already running for that host and shares its result, or starts one if the
+/// budget allows. Hosts that resolved to this service (or were seeded at startup, at most
+/// [`MAX_KNOWN_HOSTS`]) draw on their own budget, so junk hosts cannot starve them; any
+/// rejecting answer drops them, and repeated `Unavailable` lookups back off per host so one
+/// failing known host cannot exhaust `known_budget` for other known hosts.
+struct GatedHosts {
+    inner: Arc<dyn IngressDirectory>,
+    service_id: String,
+    tenant_id: TenantId,
+    in_flight: Mutex<HashMap<String, Arc<HostLookup>>>,
+    known: Mutex<HashMap<String, KnownHostState>>,
+    known_budget: TokenBucket,
+    other_budget: TokenBucket,
+    wait: Duration,
+    backoff_base: Duration,
+    backoff_max: Duration,
+}
+
+impl GatedHosts {
+    fn new(
+        inner: Arc<dyn IngressDirectory>,
+        per_sec: u32,
+        service_id: String,
+        tenant_id: TenantId,
+        seeded_hosts: &[String],
+    ) -> Self {
+        let mut known = HashMap::new();
+        for raw in seeded_hosts {
+            if known.len() >= MAX_KNOWN_HOSTS {
+                break;
+            }
+            if let Some(host) = normalize_known_host(raw) {
+                known.entry(host).or_insert_with(KnownHostState::default);
+            }
+        }
+        Self {
+            inner,
+            service_id,
+            tenant_id,
+            in_flight: Mutex::new(HashMap::new()),
+            known: Mutex::new(known),
+            known_budget: TokenBucket::new(per_sec),
+            other_budget: TokenBucket::new(per_sec),
+            wait: HOST_LOOKUP_WAIT,
+            backoff_base: KNOWN_HOST_BACKOFF_BASE,
+            backoff_max: KNOWN_HOST_BACKOFF_MAX,
+        }
+    }
+
+    fn lookup_budget(&self, hostname: &str, now: Instant) -> LookupBudget<'_> {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        match known.get(hostname) {
+            Some(state) => {
+                if state.retry_after.is_some_and(|until| now < until) {
+                    LookupBudget::BackedOff
+                } else {
+                    LookupBudget::Budget(&self.known_budget)
+                }
+            }
+            None => LookupBudget::Budget(&self.other_budget),
+        }
+    }
+
+    fn note(&self, hostname: &str, result: &Resolution, now: Instant) {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(r) if r.service_id == self.service_id && r.tenant_id == self.tenant_id => {
+                if let Some(state) = known.get_mut(hostname) {
+                    *state = KnownHostState::default();
+                } else if known.len() < MAX_KNOWN_HOSTS {
+                    known.insert(hostname.to_owned(), KnownHostState::default());
+                }
+            }
+            Err(IngressResolveError::Unavailable) => {
+                if let Some(state) = known.get_mut(hostname) {
+                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                    let delay = failure_backoff(
+                        self.backoff_base,
+                        self.backoff_max,
+                        state.consecutive_failures,
+                    );
+                    state.retry_after = (!delay.is_zero()).then(|| now + delay);
+                }
+            }
+            _ => {
+                known.remove(hostname);
+            }
+        }
+    }
+}
+
+/// Publishes the leader's result to its waiters, `Unavailable` if it unwinds without one.
+struct LookupLeader<'a> {
+    gate: &'a GatedHosts,
+    host: &'a str,
+    lookup: Arc<HostLookup>,
+}
+
+impl LookupLeader<'_> {
+    fn finish(&self, result: &Resolution) {
+        *self.lookup.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+    }
+}
+
+impl Drop for LookupLeader<'_> {
+    fn drop(&mut self) {
+        self.gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.host);
+        self.lookup
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(Err(IngressResolveError::Unavailable));
+        self.lookup.done.notify_all();
+    }
+}
+
+impl IngressDirectory for GatedHosts {
+    fn resolve_hostname(&self, hostname: &str) -> Resolution {
+        let leader = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lookup) = in_flight.get(hostname).cloned() {
+                drop(in_flight);
+                let result = lookup.result.lock().unwrap_or_else(|e| e.into_inner());
+                let (result, _) = lookup
+                    .done
+                    .wait_timeout_while(result, self.wait, |r| r.is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                return result
+                    .clone()
+                    .unwrap_or(Err(IngressResolveError::Unavailable));
+            }
+            if let Some(hit) = self.inner.resolve_hostname_cached(hostname) {
+                return hit;
+            }
+            match self.lookup_budget(hostname, Instant::now()) {
+                LookupBudget::BackedOff => return Err(IngressResolveError::Unavailable),
+                LookupBudget::Budget(bucket) => {
+                    if !bucket.take() {
+                        return Err(IngressResolveError::Unavailable);
+                    }
+                }
+            }
+            let lookup = Arc::new(HostLookup::default());
+            in_flight.insert(hostname.to_owned(), Arc::clone(&lookup));
+            LookupLeader {
+                gate: self,
+                host: hostname,
+                lookup,
+            }
+        };
+        let result = self.inner.resolve_hostname(hostname);
+        self.note(hostname, &result, Instant::now());
+        leader.finish(&result);
+        result
+    }
+
+    fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>> {
+        self.inner.get_service_pool(service_id)
+    }
+
+    /// A cache hit, a per-host failure backoff, or a refusal over budget needs no lookup.
+    fn resolve_hostname_cached(&self, hostname: &str) -> Option<Resolution> {
+        if let Some(hit) = self.inner.resolve_hostname_cached(hostname) {
+            return Some(hit);
+        }
+        let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if in_flight.contains_key(hostname) {
+            return None;
+        }
+        let can_lookup = match self.lookup_budget(hostname, Instant::now()) {
+            LookupBudget::BackedOff => false,
+            LookupBudget::Budget(bucket) => bucket.has_token(),
+        };
+        (!can_lookup).then_some(Err(IngressResolveError::Unavailable))
+    }
+}
+
+/// The credential of a single `Authorization: Bearer <token>` header (RFC 6750, scheme
+/// case-insensitive). Repeated `Authorization` headers yield nothing.
+fn bearer_credential(headers: &http::HeaderMap) -> Option<&[u8]> {
+    let mut all = headers.get_all(header::AUTHORIZATION).iter();
+    let raw = all.next()?;
+    if all.next().is_some() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() <= 7 || !bytes[..6].eq_ignore_ascii_case(b"bearer") || bytes[6] != b' ' {
+        return None;
+    }
+    let candidate = trim_ascii_whitespace(&bytes[7..]);
+    (!candidate.is_empty()).then_some(candidate)
 }
 
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
@@ -2361,13 +2957,29 @@ pub struct ServiceRouter {
 impl ServiceRouter {
     /// Start a production [`ServiceRouter`] on its own dedicated Tokio runtime with
     /// `config.worker_threads` worker threads (clamped `>= 1`).
-    pub fn start(config: ServiceRouterConfig, pool: Arc<ServicePool>) -> io::Result<Self> {
+    pub fn start(mut config: ServiceRouterConfig, pool: Arc<ServicePool>) -> io::Result<Self> {
+        if config.host_lookups_per_sec == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "host_lookups_per_sec must be at least 1",
+            ));
+        }
+        if let Some(inner) = config.service_hosts.take() {
+            config.service_hosts = Some(Arc::new(GatedHosts::new(
+                inner,
+                config.host_lookups_per_sec,
+                config.service_id.clone(),
+                config.tenant_id,
+                &config.known_hosts,
+            )));
+        }
         let (tls_acceptor, cert_resolver) = match &config.tls {
             Some(tls_cfg) => {
                 let (server_cfg, resolver) = build_rustls_server_config(
                     tls_cfg,
                     &config.service_id,
-                    config.domain_registry.clone(),
+                    config.tenant_id,
+                    config.service_hosts.clone(),
                 )?;
                 (Some(TlsAcceptor::from(server_cfg)), Some(resolver))
             }
@@ -2453,10 +3065,9 @@ impl ServiceRouter {
     /// Dynamically install or rotate a per-domain TLS certificate ([`TlsKeySource::LocalDer`]
     /// or [`TlsKeySource::RemoteSigner`]) for `hostname` on this running TLS router.
     ///
-    /// When a [`ServiceDomainRegistry`] is attached, installing a certificate never bypasses
-    /// proof-of-ownership or deleted-service tombstones: the SNI resolver still verifies that
-    /// `hostname` is actively [`crate::service_domains::CustomDomainState::Verified`] for this
-    /// service on every handshake.
+    /// With [`ServiceRouterConfig::service_hosts`] set, installing a certificate never bypasses
+    /// the directory: every handshake still needs `hostname` to resolve to this service as a
+    /// verified custom domain.
     pub fn upsert_custom_domain_cert(
         &self,
         hostname: &str,
@@ -2912,37 +3523,487 @@ mod tests {
 
         // Fail-closed check: BearerTokens(vec![]) rejects every request (missing or present header).
         let mut no_hdr = http::HeaderMap::new();
-        assert!(!check_auth(
-            &ServiceAuthConfig::BearerTokens(vec![]),
-            &no_hdr
-        ));
+        assert!(!ServiceAuthConfig::BearerTokens(vec![]).allows(&no_hdr));
         no_hdr.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer anything"),
         );
-        assert!(!check_auth(
-            &ServiceAuthConfig::BearerTokens(vec![]),
-            &no_hdr
-        ));
+        assert!(!ServiceAuthConfig::BearerTokens(vec![]).allows(&no_hdr));
 
         // Explicit per-service overrides work independently of DEFAULT_SERVICE_AUTH_REQUIRED.
         let forced_public = ServiceAuthConfig::for_service(Some(false), vec![b"tok-1".to_vec()]);
         assert!(!forced_public.requires_auth());
-        assert!(check_auth(&forced_public, &http::HeaderMap::new()));
+        assert!(forced_public.allows(&http::HeaderMap::new()));
 
         let forced_auth = ServiceAuthConfig::for_service(Some(true), vec![b"tok-1".to_vec()]);
         assert!(forced_auth.requires_auth());
-        assert!(!check_auth(&forced_auth, &http::HeaderMap::new()));
+        assert!(!forced_auth.allows(&http::HeaderMap::new()));
         let mut valid_hdr = http::HeaderMap::new();
         valid_hdr.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer tok-1"),
         );
-        assert!(check_auth(&forced_auth, &valid_hdr));
+        assert!(forced_auth.allows(&valid_hdr));
 
         // ServiceRouterConfig builder hooks cleanly.
         let cfg =
             ServiceRouterConfig::default().with_default_service_auth(vec![b"s3cr3t".to_vec()]);
         assert_eq!(cfg.auth.requires_auth(), DEFAULT_SERVICE_AUTH_REQUIRED);
+    }
+
+    const TOKEN: &[u8] = b"rvst_0123456789abcdef01234567.c0ffee";
+
+    fn hashed(token_id: &str, token: &[u8], salt: [u8; 16]) -> HashedServiceToken {
+        HashedServiceToken {
+            token_id: token_id.to_owned(),
+            salt,
+            hash: service_token_hash(&salt, token),
+        }
+    }
+
+    fn snapshot(auth_required: bool, tokens: Vec<HashedServiceToken>) -> ServiceAuthSnapshot {
+        ServiceAuthSnapshot {
+            auth_required,
+            tokens,
+            fetched_at: Instant::now(),
+            max_age: Duration::from_secs(5),
+        }
+    }
+
+    fn bearer(value: &str) -> http::HeaderMap {
+        let mut h = http::HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[test]
+    fn service_token_hash_matches_issue_278_definition() {
+        let salt = [7u8; 16];
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(b"rvisor-service-token-v1\0");
+        ctx.update(&salt);
+        ctx.update(TOKEN);
+        assert_eq!(
+            service_token_hash(&salt, TOKEN).as_slice(),
+            ctx.finish().as_ref()
+        );
+    }
+
+    #[test]
+    fn hashed_tokens_accept_only_the_right_bearer_token() {
+        let auth = Arc::new(HashedServiceAuth::new());
+        let cfg = ServiceAuthConfig::HashedTokens(Arc::clone(&auth));
+        assert!(!cfg.allows(&bearer("Bearer rvst_0123456789abcdef01234567.c0ffee")));
+
+        auth.install(snapshot(
+            true,
+            vec![hashed("0123456789abcdef01234567", TOKEN, [9; 16])],
+        ));
+        assert!(cfg.allows(&bearer("Bearer rvst_0123456789abcdef01234567.c0ffee")));
+        assert!(cfg.allows(&bearer("bearer  rvst_0123456789abcdef01234567.c0ffee ")));
+
+        // Wrong secret, unknown id, malformed, wrong scheme, missing.
+        assert!(!cfg.allows(&bearer("Bearer rvst_0123456789abcdef01234567.c0ffef")));
+        assert!(!cfg.allows(&bearer("Bearer rvst_ffffffffffffffffffffffff.c0ffee")));
+        assert!(!cfg.allows(&bearer("Bearer rvst_0123456789abcdef01234567.")));
+        assert!(!cfg.allows(&bearer("Bearer rvst_.c0ffee")));
+        assert!(!cfg.allows(&bearer("Bearer 0123456789abcdef01234567.c0ffee")));
+        assert!(!cfg.allows(&bearer("Basic rvst_0123456789abcdef01234567.c0ffee")));
+        assert!(!cfg.allows(&http::HeaderMap::new()));
+
+        // Never from anywhere but `Authorization`: a query-string or other-header token is not read.
+        let mut elsewhere = http::HeaderMap::new();
+        elsewhere.insert(
+            HeaderName::from_static("x-rvisor-token"),
+            HeaderValue::from_static("rvst_0123456789abcdef01234567.c0ffee"),
+        );
+        assert!(!cfg.allows(&elsewhere));
+
+        // Two `Authorization` headers are ambiguous: refused even if one is right.
+        let mut twice = bearer("Bearer rvst_0123456789abcdef01234567.c0ffee");
+        twice.append(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        assert!(!cfg.allows(&twice));
+
+        // Revocation: the next snapshot without the token refuses it.
+        auth.install(snapshot(true, Vec::new()));
+        assert!(!cfg.allows(&bearer("Bearer rvst_0123456789abcdef01234567.c0ffee")));
+
+        // `auth_required: false` from the API admits anyone; clearing denies again.
+        auth.install(snapshot(false, Vec::new()));
+        assert!(cfg.allows(&http::HeaderMap::new()));
+        auth.clear();
+        assert!(!cfg.allows(&http::HeaderMap::new()));
+    }
+
+    #[test]
+    fn hashed_tokens_deny_everything_once_the_snapshot_is_older_than_max_age() {
+        let auth = HashedServiceAuth::new();
+        let fetched_at = Instant::now();
+        let max_age = Duration::from_millis(5000);
+        let good = Some(TOKEN);
+        auth.install(ServiceAuthSnapshot {
+            auth_required: true,
+            tokens: vec![hashed("0123456789abcdef01234567", TOKEN, [1; 16])],
+            fetched_at,
+            max_age,
+        });
+        assert!(auth.allows(good, fetched_at + max_age - Duration::from_millis(1)));
+        assert!(!auth.allows(good, fetched_at + max_age));
+
+        auth.install(ServiceAuthSnapshot {
+            auth_required: false,
+            tokens: Vec::new(),
+            fetched_at,
+            max_age,
+        });
+        assert!(auth.allows(None, fetched_at));
+        assert!(!auth.allows(None, fetched_at + max_age));
+    }
+
+    #[test]
+    fn remote_sign_scheme_detects_p384_and_maps_to_rustls() {
+        // SubjectPublicKeyInfo algorithm of a P-384 key: id-ecPublicKey + secp384r1.
+        let p384_spki_alg = [
+            0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+            0x81, 0x04, 0x00, 0x22,
+        ];
+        assert_eq!(
+            detect_remote_sign_scheme(&p384_spki_alg),
+            RemoteSignScheme::EcdsaP384Sha384
+        );
+        assert_eq!(
+            RemoteSignScheme::EcdsaP384Sha384.as_wire_str(),
+            "ecdsa_p384_sha384"
+        );
+        assert_eq!(
+            rustls_sign_scheme(RemoteSignScheme::EcdsaP384Sha384),
+            SignatureScheme::ECDSA_NISTP384_SHA384
+        );
+    }
+
+    /// Every lookup blocks until released, then answers `answer`; caches nothing.
+    struct BlockingDir {
+        lookups: AtomicUsize,
+        released: Mutex<bool>,
+        release: Condvar,
+        answer: Resolution,
+    }
+
+    impl BlockingDir {
+        fn new(answer: Resolution) -> Arc<Self> {
+            Arc::new(Self {
+                lookups: AtomicUsize::new(0),
+                released: Mutex::new(false),
+                release: Condvar::new(),
+                answer,
+            })
+        }
+
+        fn open(&self) {
+            *self.released.lock().unwrap() = true;
+            self.release.notify_all();
+        }
+    }
+
+    impl IngressDirectory for BlockingDir {
+        fn resolve_hostname(&self, _hostname: &str) -> Resolution {
+            self.lookups.fetch_add(1, Ordering::AcqRel);
+            let released = self.released.lock().unwrap();
+            drop(self.release.wait_while(released, |r| !*r).unwrap());
+            self.answer.clone()
+        }
+
+        fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+            None
+        }
+
+        fn resolve_hostname_cached(&self, _hostname: &str) -> Option<Resolution> {
+            None
+        }
+    }
+
+    fn resolved(service_id: &str) -> Resolution {
+        Ok(ResolvedService {
+            service_id: service_id.into(),
+            tenant_id: 10,
+            network_id: 1,
+            exposure: crate::proxy_tier::ExposureMode::SharedProxy,
+            matched_hostname: String::new(),
+            is_custom_domain: false,
+            cert_id: None,
+            pool: Arc::new(ServicePool::new(
+                service_id.into(),
+                10,
+                1,
+                BalancingPolicy::LeastInFlight,
+                false,
+            )),
+        })
+    }
+
+    fn gated(dir: &Arc<BlockingDir>, per_sec: u32) -> Arc<GatedHosts> {
+        let inner: Arc<dyn IngressDirectory> = dir.clone();
+        Arc::new(GatedHosts::new(inner, per_sec, "web".into(), 10, &[]))
+    }
+
+    fn joined(gate: &GatedHosts, host: &str) -> usize {
+        gate.in_flight
+            .lock()
+            .unwrap()
+            .get(host)
+            .map_or(0, Arc::strong_count)
+    }
+
+    fn wait_for(what: &str, mut pred: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !pred() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn waiters_share_the_leaders_failed_lookup() {
+        let dir = BlockingDir::new(Err(IngressResolveError::Unavailable));
+        let gate = gated(&dir, 1000);
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                thread::spawn(move || gate.resolve_hostname("same.example"))
+            })
+            .collect();
+        // The map's entry, the leader's and seven waiters'.
+        wait_for("all eight requests join one lookup", || {
+            joined(&gate, "same.example") == 9
+        });
+        dir.open();
+        for c in clients {
+            assert_eq!(
+                c.join().unwrap().err(),
+                Some(IngressResolveError::Unavailable)
+            );
+        }
+        assert_eq!(dir.lookups.load(Ordering::Acquire), 1);
+        assert_eq!(joined(&gate, "same.example"), 0);
+    }
+
+    #[test]
+    fn waiting_on_another_requests_lookup_is_bounded() {
+        let dir = BlockingDir::new(resolved("web"));
+        let mut g = GatedHosts::new(dir.clone(), 1000, "web".into(), 10, &[]);
+        g.wait = Duration::from_millis(100);
+        let gate = Arc::new(g);
+        let leader = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || gate.resolve_hostname("slow.example").is_ok())
+        };
+        wait_for("the leader's lookup starts", || {
+            joined(&gate, "slow.example") > 0
+        });
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || tx.send(gate.resolve_hostname("slow.example").err()))
+        };
+        let got = rx.recv_timeout(Duration::from_secs(30));
+        dir.open();
+        assert_eq!(
+            got.expect("the waiter must give up"),
+            Some(IngressResolveError::Unavailable)
+        );
+        waiter.join().unwrap().unwrap();
+        assert!(leader.join().unwrap());
+        assert_eq!(dir.lookups.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn only_this_services_hosts_become_known_and_they_are_bounded() {
+        let ours = BlockingDir::new(resolved("web"));
+        ours.open();
+        let gate = gated(&ours, 1000);
+        for i in 0..MAX_KNOWN_HOSTS + 10 {
+            assert!(gate.resolve_hostname(&format!("h{i}.example")).is_ok());
+        }
+        assert_eq!(gate.known.lock().unwrap().len(), MAX_KNOWN_HOSTS);
+
+        for answer in [
+            resolved("other"),
+            Err(IngressResolveError::NotFound),
+            Err(IngressResolveError::CustomDomainRevoked),
+        ] {
+            let dir = BlockingDir::new(answer);
+            dir.open();
+            let gate = gated(&dir, 1000);
+            gate.known
+                .lock()
+                .unwrap()
+                .insert("h.example".into(), KnownHostState::default());
+            gate.resolve_hostname("h.example").ok();
+            assert!(gate.known.lock().unwrap().is_empty());
+        }
+
+        let down = BlockingDir::new(Err(IngressResolveError::Unavailable));
+        down.open();
+        let gate = gated(&down, 1000);
+        gate.known
+            .lock()
+            .unwrap()
+            .insert("h.example".into(), KnownHostState::default());
+        gate.resolve_hostname("h.example").ok();
+        assert!(
+            gate.known.lock().unwrap().contains_key("h.example"),
+            "a failed lookup keeps the host known"
+        );
+    }
+
+    #[test]
+    fn over_budget_refusal_is_answered_without_a_lookup() {
+        let dir = BlockingDir::new(Err(IngressResolveError::NotFound));
+        dir.open();
+        let gate = gated(&dir, 3);
+        gate.known
+            .lock()
+            .unwrap()
+            .insert("ours.example".into(), KnownHostState::default());
+        while gate.other_budget.take() {}
+        assert_eq!(
+            gate.resolve_hostname_cached("junk.example")
+                .map(|r| r.err()),
+            Some(Some(IngressResolveError::Unavailable))
+        );
+        assert!(gate.resolve_hostname_cached("ours.example").is_none());
+        assert_eq!(dir.lookups.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn seeded_known_hosts_are_normalized_deduplicated_and_capped() {
+        let dir = BlockingDir::new(resolved("web"));
+        dir.open();
+        let mut seeds = vec![
+            "  App.Example.COM.:443  ".to_owned(),
+            "app.example.com".to_owned(),
+            "APP.EXAMPLE.COM.".to_owned(),
+            "".to_owned(),
+            "   ".to_owned(),
+            "singlelabel".to_owned(),
+            "[::1]:443".to_owned(),
+            "bad host.example".to_owned(),
+        ];
+        for i in 0..MAX_KNOWN_HOSTS + 20 {
+            seeds.push(format!("H{i}.Example.COM."));
+        }
+        let gate = GatedHosts::new(dir, 100, "web".into(), 10, &seeds);
+        let known = gate.known.lock().unwrap();
+        assert_eq!(known.len(), MAX_KNOWN_HOSTS);
+        assert!(known.contains_key("app.example.com"));
+        assert!(known.contains_key("h0.example.com"));
+        assert!(known.contains_key(&format!("h{}.example.com", MAX_KNOWN_HOSTS - 2)));
+        assert!(!known.contains_key(&format!("h{}.example.com", MAX_KNOWN_HOSTS - 1)));
+    }
+
+    /// Per-host programmable directory with per-host lookup counts and no caching.
+    struct PerHostDir {
+        answers: Mutex<HashMap<String, Resolution>>,
+        lookups: Mutex<HashMap<String, usize>>,
+    }
+
+    impl PerHostDir {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(HashMap::new()),
+                lookups: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn set(&self, host: &str, answer: Resolution) {
+            self.answers.lock().unwrap().insert(host.to_owned(), answer);
+        }
+
+        fn lookups_for(&self, host: &str) -> usize {
+            self.lookups.lock().unwrap().get(host).copied().unwrap_or(0)
+        }
+    }
+
+    impl IngressDirectory for PerHostDir {
+        fn resolve_hostname(&self, hostname: &str) -> Resolution {
+            *self
+                .lookups
+                .lock()
+                .unwrap()
+                .entry(hostname.to_owned())
+                .or_insert(0) += 1;
+            self.answers
+                .lock()
+                .unwrap()
+                .get(hostname)
+                .cloned()
+                .unwrap_or(Err(IngressResolveError::NotFound))
+        }
+
+        fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+            None
+        }
+
+        fn resolve_hostname_cached(&self, _hostname: &str) -> Option<Resolution> {
+            None
+        }
+    }
+
+    #[test]
+    fn failing_known_host_backs_off_without_starving_peer_and_recovers() {
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 1),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 2),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 3),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 32),
+            Duration::from_millis(200)
+        );
+
+        let dir = PerHostDir::new();
+        dir.set("failing.example", Err(IngressResolveError::Unavailable));
+        dir.set("healthy.example", resolved("web"));
+
+        let seeds = vec!["failing.example".to_owned(), "healthy.example".to_owned()];
+        let mut gate = GatedHosts::new(dir.clone(), 2, "web".into(), 10, &seeds);
+        gate.backoff_base = Duration::from_millis(40);
+        gate.backoff_max = Duration::from_millis(160);
+
+        // Hammer the failing known host: only the first request consumes a token and hits
+        // `inner`; subsequent requests during cooldown are refused immediately.
+        for _ in 0..20 {
+            assert_eq!(
+                gate.resolve_hostname("failing.example").err(),
+                Some(IngressResolveError::Unavailable)
+            );
+        }
+        assert_eq!(dir.lookups_for("failing.example"), 1);
+        assert_eq!(
+            gate.resolve_hostname_cached("failing.example")
+                .map(|r| r.err()),
+            Some(Some(IngressResolveError::Unavailable))
+        );
+
+        // The peer known host is not starved out of `known_budget`.
+        assert!(gate.resolve_hostname("healthy.example").is_ok());
+        assert_eq!(dir.lookups_for("healthy.example"), 1);
+
+        // Once the directory recovers and cooldown elapses, the failing host recovers and
+        // resets its backoff state.
+        dir.set("failing.example", resolved("web"));
+        wait_for("failing known host recovers after backoff", || {
+            gate.resolve_hostname("failing.example").is_ok()
+        });
+        let state = gate.known.lock().unwrap()["failing.example"];
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.retry_after.is_none());
     }
 }
