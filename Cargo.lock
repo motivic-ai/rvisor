@@ -991,6 +991,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -1090,6 +1091,7 @@ dependencies = [
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1148,6 +1150,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-data",
  "rvisor-infra-log",
+ "rvisor-infra-volume",
  "rvisor-protocol",
 ]
 
@@ -1256,6 +1259,7 @@ dependencies = [
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
+ "rvisor-kernel-platform",
 ]
 
 [[package]]
@@ -1355,11 +1359,14 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
+ "rvisor-warden-gpu",
+ "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
  "rvisor-worker",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "sha2 0.11.2",
  "signal-hook",
 ]
 
@@ -1413,6 +1420,7 @@ name = "rvisor-warden-gpuio"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rvisor-kernel-core",
  "rvisor-protocol",
  "rvisor-warden-gpu",
 ]
@@ -1449,7 +1457,10 @@ dependencies = [
 name = "rvisor-warden-volume"
 version = "0.1.0"
 dependencies = [
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-protocol",
  "rvisor-ring",
 ]

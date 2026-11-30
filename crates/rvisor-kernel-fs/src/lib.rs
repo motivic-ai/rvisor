@@ -93,9 +93,10 @@ pub use eventfd::{
     EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EVENTFD_MAX_COUNTER, EventFd, EventFdStore,
 };
 pub use extentfs::{
-    DEFAULT_MAX_COPYUP_EXTENT_SIZE, DEFAULT_READAHEAD_PAGES, EXTENT_ROOT_INO, ExtentFileStore,
-    ExtentFs, ExtentFsConfig, ExtentFsStats, ExtentImageSource, FileContentHost, ImageBlobId,
-    ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
+    DEFAULT_MAX_COPYUP_EXTENT_SIZE, DEFAULT_READAHEAD_PAGES, EXTENT_ROOT_INO, ExtentDataChange,
+    ExtentDirChange, ExtentFileStore, ExtentFs, ExtentFsConfig, ExtentFsStats, ExtentImageSource,
+    ExtentInodeChange, ExtentOverlayChanges, FileContentHost, ImageBlobId, ImageDirEntry,
+    ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
     StandaloneFileContentHost,
 };
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};
@@ -107,8 +108,8 @@ pub use fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_CACHED, DENTRY_FLAG_DEAD,
     DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PINNED_ROOT,
     DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem,
-    FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, InodeMeta, LockfreeChildLookup,
-    MagicLink, TableMemoryTracker,
+    FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, FsUsage, InodeMeta,
+    LockfreeChildLookup, MagicLink, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
 pub use lock::{

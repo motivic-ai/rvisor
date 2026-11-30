@@ -32,8 +32,8 @@ pub use elf::{
     NoInterp, load_elf64, load_elf64_for_arch, load_static_elf64, load_static_elf64_for_arch,
 };
 pub use process::{
-    CloneArgs, Kernel, KernelConfig, NewTask, TaskSpawner, VcpuRegistry, do_clone, do_execve,
-    run_guest_task,
+    CloneArgs, Executable, Kernel, KernelConfig, NewTask, SyscallTrace, TaskSpawner, VcpuRegistry,
+    do_clone, do_execve, run_guest_task,
 };
 pub use runloop::{
     NoopHooks, RunLoopError, RunLoopHooks, RunLoopOutcome, RunLoopServices, RunLoopStats,

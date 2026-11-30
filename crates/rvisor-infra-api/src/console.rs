@@ -21,8 +21,8 @@ use rvisor_protocol::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::routes::{
     ApiState, DEFAULT_TERMINATE_GRACE_MS, TerminateWait, WorkerLookupError,
-    backend_unavailable_response, execute_terminate, format_job_id, parse_job_id, resolve_worker,
-    wait_for_placement_for_terminate,
+    backend_unavailable_response, execute_terminate_at_epoch, format_job_id, parse_job_id,
+    resolve_worker, wait_for_placement_for_terminate,
 };
 use crate::tenancy::AuthIdentity;
 use crate::worker_rpc::{WorkerRpcError, open_console, read_console};
@@ -74,6 +74,7 @@ impl Drop for AttachSlot {
 pub(crate) struct ConsoleUpgrade {
     worker: TcpStream,
     job_id: JobId,
+    attach_epoch: PlacementEpoch,
     kill_on_close: bool,
     auth: AuthIdentity,
     _slot: AttachSlot,
@@ -386,6 +387,7 @@ pub(crate) fn handle_attach(
                 ConsoleUpgrade {
                     worker,
                     job_id,
+                    attach_epoch: target.epoch,
                     kill_on_close,
                     auth,
                     _slot: slot,
@@ -431,6 +433,7 @@ pub(crate) fn relay(up: ConsoleUpgrade, client: TcpStream, buffered: Vec<u8>, st
     let ConsoleUpgrade {
         worker,
         job_id,
+        attach_epoch,
         kill_on_close,
         auth,
         _slot,
@@ -439,7 +442,14 @@ pub(crate) fn relay(up: ConsoleUpgrade, client: TcpStream, buffered: Vec<u8>, st
     let _ = client.shutdown(Shutdown::Both);
     let _ = worker.shutdown(Shutdown::Both);
     if kill_on_close {
-        let _ = execute_terminate(job_id, DEFAULT_TERMINATE_GRACE_MS, auth, state, None);
+        let _ = execute_terminate_at_epoch(
+            job_id,
+            DEFAULT_TERMINATE_GRACE_MS,
+            auth,
+            state,
+            None,
+            attach_epoch,
+        );
     }
 }
 
