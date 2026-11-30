@@ -35,7 +35,9 @@ use rvisor_kernel_table::{
     Handle, PersistError, QuiescenceDomain, RegisteredThread, Table, TableSchemaDescriptor,
     inspect_snapshot,
 };
-use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_task::{
+    ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables, WorldStoppedGuard,
+};
 use rvisor_protocol::{HostArch, JobId};
 
 use crate::error::SnapshotError;
@@ -487,8 +489,9 @@ impl Drop for FrozenMemoryGuard {
 
 /// Self-contained frozen snapshot state produced by [`SnapshotEngine::prepare_snapshot_stw`].
 ///
-/// The guest sandbox is **already resumed** when this struct is returned!
-/// Calling [`Self::commit_to_store`] or [`Self::commit_in_background`] performs
+/// The guest sandbox is **already resumed** when [`SnapshotEngine::prepare_snapshot_stw`]
+/// returns this struct, and still stopped when [`SnapshotEngine::prepare_snapshot_stopped`]
+/// does. Calling [`Self::commit_to_store`] or [`Self::commit_in_background`] performs
 /// all hashing, false-dirt checks, CoW extent-tree updates, and blob writes
 /// concurrently with live guest execution, and releases [`FrozenExtentHold`]
 /// automatically on completion, error, or drop. Dropping an uncommitted
@@ -496,6 +499,9 @@ impl Drop for FrozenMemoryGuard {
 /// drained dirty-page state into `ExtentPool` before releasing frozen holds.
 pub struct FrozenSnapshot {
     options: CaptureOptions,
+    /// The requested parts, without FILESYSTEM when no filesystem state was given
+    /// next to MEMORY.
+    captured_parts: SnapshotParts,
     lineage: SnapshotLineage,
     saved_clocks: SavedClocks,
     sandbox_epoch: u64,
@@ -561,6 +567,7 @@ impl FrozenSnapshot {
         // restoring dirty bits into `ExtentPool` before releasing `hold`.
         let Self {
             options,
+            captured_parts,
             mut lineage,
             saved_clocks,
             sandbox_epoch,
@@ -700,7 +707,7 @@ impl FrozenSnapshot {
             min_build: options.min_build,
             arch: options.arch,
             job_id: options.job_id,
-            parts: options.parts,
+            parts: captured_parts,
             mode: options.mode,
             durable: options.durable,
             family_id: lineage.family_id,
@@ -715,6 +722,7 @@ impl FrozenSnapshot {
             gpu_meta: options.gpu_meta,
             transient_secrets,
             live_tasks,
+            guest_cpu: None,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;
@@ -814,6 +822,40 @@ impl SnapshotEngine {
         kick_vcpu: impl Fn(Handle<Task>),
         stopped_check: impl FnOnce() -> Result<(), SnapshotError>,
     ) -> Result<FrozenSnapshot, SnapshotError> {
+        let (frozen, stopped) =
+            Self::prepare_snapshot_stopped(input, options, lineage, kick_vcpu, stopped_check)?;
+        let _ = stopped.resume();
+        Ok(frozen)
+    }
+
+    /// [`Self::prepare_snapshot_stw_checked`] for a snapshot that ends the sandbox: the
+    /// world stays stopped until the returned guard is resumed or dropped, so the caller
+    /// can commit the capture before any task runs past the captured point.
+    pub fn prepare_snapshot_stopped<'a, P: Platform>(
+        input: &CaptureInput<'a, P>,
+        options: CaptureOptions,
+        lineage: &SnapshotLineage,
+        kick_vcpu: impl Fn(Handle<Task>),
+        stopped_check: impl FnOnce() -> Result<(), SnapshotError>,
+    ) -> Result<(FrozenSnapshot, WorldStoppedGuard<'a>), SnapshotError> {
+        Self::prepare_snapshot_stopped_with(input, options, lineage, kick_vcpu, || {
+            stopped_check()?;
+            Ok(input.address_spaces.to_vec())
+        })
+    }
+
+    /// Like [`Self::prepare_snapshot_stopped`], but resolves the `(raw_id, Handle<AddressSpace>)`
+    /// list *after* the world has stopped (inside STW, before any table dump, write-protect, or
+    /// dirty-page drain). Returning `Err(...)` resumes the world cleanly without freezing or
+    /// mutating anything, preventing races with concurrent task exit or `execve` address-space
+    /// swaps.
+    pub fn prepare_snapshot_stopped_with<'a, P: Platform>(
+        input: &CaptureInput<'a, P>,
+        options: CaptureOptions,
+        lineage: &SnapshotLineage,
+        kick_vcpu: impl Fn(Handle<Task>),
+        resolve_stopped: impl FnOnce() -> Result<Vec<(u64, Handle<AddressSpace>)>, SnapshotError>,
+    ) -> Result<(FrozenSnapshot, WorldStoppedGuard<'a>), SnapshotError> {
         options.parts.validate()?;
         options.tree_config.validate()?;
         if options.parts.contains(SnapshotParts::GPU) && options.gpu_meta.is_none() {
@@ -833,6 +875,14 @@ impl SnapshotEngine {
             )));
         }
 
+        let mut captured_parts = options.parts;
+        if input.tables.is_empty()
+            && options.fs_roots.is_empty()
+            && options.parts.contains(SnapshotParts::MEMORY)
+        {
+            captured_parts.0 &= !SnapshotParts::FILESYSTEM.0;
+        }
+
         // Durable snapshots MUST NEVER capture or embed TLS/transient secrets!
         let transient_secrets = if options.durable {
             None
@@ -850,7 +900,7 @@ impl SnapshotEngine {
             options.stw_timeout,
             kick_vcpu,
         )?;
-        stopped_check()?;
+        let address_spaces = resolve_stopped()?;
         let pause_start_ns = host().monotonic_nanos();
 
         // 2. Capture guest clocks via ClockRebase or raw host clocks (Rule H1).
@@ -866,6 +916,19 @@ impl SnapshotEngine {
             }
         };
         let sandbox_epoch = input.tasks.sandbox_epoch();
+
+        // 2b. Capture what can refuse the snapshot before anything is frozen or drained.
+        let reg_thread = input.tasks.quiescence().register();
+        let mut process_states = Vec::new();
+        if options.parts.contains(SnapshotParts::MEMORY) {
+            for task_h in input.tasks.alive_tasks() {
+                let state = input
+                    .tasks
+                    .capture_process_snapshot_state(&reg_thread, task_h)
+                    .map_err(SnapshotError::UnsupportedTaskState)?;
+                process_states.push((task_h, state));
+            }
+        }
 
         // 3. Dump table snapshots inside STW.
         let t_dump_start = host().monotonic_nanos();
@@ -1006,7 +1069,7 @@ impl SnapshotEngine {
                 }
 
                 // Freeze AddressSpaces.
-                for &(raw_id, as_handle) in input.address_spaces {
+                for &(raw_id, as_handle) in &address_spaces {
                     mm.write_protect_address_space(as_handle)?;
                     let oid = address_space_object_id(raw_id);
                     seen_oids.insert(oid);
@@ -1173,13 +1236,11 @@ impl SnapshotEngine {
         //     private state) while every task is safely parked under STW.
         let mut live_tasks = Vec::new();
         if options.parts.contains(SnapshotParts::MEMORY) {
-            let as_handle_to_oid: HashMap<Handle<AddressSpace>, u64> = input
-                .address_spaces
+            let as_handle_to_oid: HashMap<Handle<AddressSpace>, u64> = address_spaces
                 .iter()
                 .map(|&(raw_id, h)| (h, address_space_object_id(raw_id)))
                 .collect();
-            let reg_thread = input.tasks.quiescence().register();
-            for task_h in input.tasks.alive_tasks() {
+            for (task_h, process) in process_states {
                 let Some(claim) = input.tasks.try_claim_task(task_h) else {
                     continue;
                 };
@@ -1188,8 +1249,7 @@ impl SnapshotEngine {
                 let as_oid = handles
                     .and_then(|h| as_handle_to_oid.get(&h.address_space).copied())
                     .unwrap_or_else(|| {
-                        input
-                            .address_spaces
+                        address_spaces
                             .first()
                             .map(|&(raw_id, _)| address_space_object_id(raw_id))
                             .unwrap_or(0)
@@ -1202,16 +1262,16 @@ impl SnapshotEngine {
                     fp_state: *input.tasks.fp_state_claimed(&claim),
                     restart_record: *input.tasks.restart_record_claimed(&claim),
                     private_state: *input.tasks.private_state_claimed(&claim),
+                    process,
                 });
             }
         }
 
-        // 5. RESUME THE WORLD IMMEDIATELY!
         let stw_pause_ns = host().monotonic_nanos().saturating_sub(pause_start_ns);
-        let _ = stw_guard.resume();
 
-        Ok(FrozenSnapshot {
+        let frozen = FrozenSnapshot {
             options,
+            captured_parts,
             lineage: lineage.clone(),
             saved_clocks,
             sandbox_epoch,
@@ -1231,7 +1291,8 @@ impl SnapshotEngine {
             stw_pause_ns,
             table_dump_ns,
             write_protect_ns,
-        })
+        };
+        Ok((frozen, stw_guard))
     }
 
     /// Convenience helper: execute STW capture (resuming the world immediately)

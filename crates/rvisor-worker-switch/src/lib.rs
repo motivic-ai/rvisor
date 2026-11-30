@@ -18,6 +18,8 @@ pub mod ratelimit;
 pub mod shm_nic;
 pub mod switch;
 pub mod tunnel;
+pub mod upgrade;
+pub mod uplink;
 
 pub use address::{
     AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
@@ -50,38 +52,46 @@ pub use location::{InMemoryLocationDirectory, LocationCache, LocationEntry, Loca
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
     NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
-    NicHello, NicPort, PacketRing, UnixNicConnection, UnixNicListener, UnixNicPort,
+    NicHello, NicPort, PacketRing, TxWake, UnixNicConnection, UnixNicListener, UnixNicPort,
     VirtNicFrameHeader, WardenNicHandle, is_supported_nic_version, negotiate_nic_version,
 };
 pub use policy::{
-    CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock,
-    EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState, ExportedVerdict,
-    FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES, MAX_FIRST_FLIGHT_PACKETS,
-    ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC, STATE_TOKEN_VERSION,
-    SandboxPolicyEngine, StateTokenError, build_tls_client_hello, extract_http_host,
-    extract_tls_sni, is_special_protected_ip, normalize_domain, seal_sandbox_state,
-    unseal_sandbox_state, validate_egress_source,
+    CidrProto, CidrRule, DedicatedIngressIp, DeniedDestination, DomainPattern, DomainRule,
+    EgressBlock, EgressDecision, EgressPolicy, ExportedFlowVerdict, ExportedSandboxState,
+    ExportedVerdict, FlowKey, IpCidr, LearnedAllowance, MAX_FIRST_FLIGHT_BYTES,
+    MAX_FIRST_FLIGHT_PACKETS, ParseOutcome, PolicyDropReason, RuleAction, STATE_TOKEN_MAGIC,
+    STATE_TOKEN_VERSION, SandboxPolicyEngine, StateTokenError, build_tls_client_hello,
+    extract_http_host, extract_tls_sni, is_special_protected_ip, normalize_domain,
+    seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
 };
 pub use ratelimit::{RateLimits, SandboxRateLimiter};
 pub use shm_nic::{
-    SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SharedMemNicPort, SharedMemNicStats,
-    ShmNicError, StandbyWardenShmNic, WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats,
-    WardenShmHandoverFds, WardenShmNicHandle, WardenShmNicPump, WardenShmRx, WardenShmTx,
-    decode_shm_frame, decode_shm_frame_ref, default_shm_nic_pair_config,
-    default_shm_nic_ring_config, encode_shm_frame, encode_shm_frame_into, nic_frame_from_meta,
-    nic_frame_meta_from_header, nic_frame_to_meta,
+    SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SWITCH_SHM_HANDOVER_MAGIC,
+    SWITCH_SHM_HANDOVER_VERSION, SharedMemNicPort, SharedMemNicStats, ShmNicError,
+    StandbySwitchShmNicPort, StandbyWardenShmNic, SwitchShmHandoverFds, SwitchShmHandoverMeta,
+    WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats, WardenShmHandoverFds,
+    WardenShmNicHandle, WardenShmNicPump, WardenShmRx, WardenShmTx, decode_shm_frame,
+    decode_shm_frame_ref, default_shm_nic_pair_config, default_shm_nic_ring_config,
+    encode_shm_frame, encode_shm_frame_into, nic_frame_from_meta, nic_frame_meta_from_header,
+    nic_frame_to_meta,
 };
 pub use switch::{
-    CaptureEgressSink, EgressPacket, EgressSink, ImportedSandboxState, ManualClock, MonotonicClock,
-    MoveInSummary, MoveOutSummary, SandboxRegistration, Switch, SwitchConfig, SwitchError,
-    SwitchStats, SystemMonotonicClock,
+    CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
+    ImportedSandboxState, ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError,
+    SandboxRegistration, Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,
-    DEFAULT_UDP_SOCKET_BUF_BYTES, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN,
-    MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator, TUNNEL_MAGIC,
-    TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
+    DEFAULT_UDP_SOCKET_BUF_BYTES, HMAC_TRAILER_LEN, MAX_GSO_BYTES, MAX_GSO_SEGMENTS,
+    MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator,
+    TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
     TunnelMessageType, TunnelTransport, UdpTunnelTransport, configure_udp_socket_buffers,
     decode_tunnel_datagram, encode_moved_frame, encode_tunnel_datagram,
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
 };
+pub use upgrade::{
+    SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch, SwitchUpgradeError,
+    UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary, decode_egress_policy,
+    encode_egress_policy,
+};
+pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

@@ -22,13 +22,16 @@ use crate::abi::{
 };
 use crate::sockopt::{self, SocketOptions, SockoptTarget, TcpInfo};
 use crate::tcp::columns::{
-    CongestionAlgo, ConnHandle, ConnTupleRow, NetSchemaVersion, OPT_FLAG_BOUND, OPT_FLAG_CORK,
-    OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
-    OPT_FLAG_REUSEADDR, OPT_FLAG_REUSEPORT, OPT_FLAG_SYN_COOKIES_FORCED, OPT_FLAG_V6ONLY,
-    SackCubicRackRow, TcpHotRow, TcpOptsRow, TcpState,
+    BufMetaRow, CongestionAlgo, ConnHandle, ConnTupleRow, NetSchemaVersion, OPT_FLAG_BOUND,
+    OPT_FLAG_CORK, OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
+    OPT_FLAG_RCVBUF_LOCK, OPT_FLAG_REUSEADDR, OPT_FLAG_REUSEPORT, OPT_FLAG_SNDBUF_LOCK,
+    OPT_FLAG_SYN_COOKIES_FORCED, OPT_FLAG_V6ONLY, SackCubicRackRow, TcpHotRow, TcpOptsRow,
+    TcpState,
 };
 use crate::tcp::flow_map::CacheAligned;
-use crate::tcp::shard::{SegmentOutcome, ShardSnapshot, TcpConfig, TcpProcEntry, TcpShard};
+use crate::tcp::shard::{
+    LossEvent, RecoveryStats, SegmentOutcome, ShardSnapshot, TcpConfig, TcpProcEntry, TcpShard,
+};
 use crate::tcp::syn_cookie::SynCookieSecret;
 use crate::wire::ip::{IpAddrBytes, flow_hash_from_tuple};
 use crate::wire::nic::{
@@ -103,6 +106,9 @@ pub struct ControlSocketState {
     pub bound_ip: Option<IpAddrBytes>,
     pub bound_port: u16,
     pub listening: bool,
+    /// Listener that takes SYNs for any destination address and port
+    /// ([`TcpEngine::listen_any_destination`]); never set through the socket syscalls.
+    pub any_destination: bool,
     pub shutdown_rd: bool,
     pub backlog: u32,
     pub syn_backlog: u32,
@@ -151,6 +157,12 @@ impl ControlSocketState {
         }
         if self.force_syn_cookies {
             opt_flags |= OPT_FLAG_SYN_COOKIES_FORCED;
+        }
+        if self.sockopts.sndbuf_locked {
+            opt_flags |= OPT_FLAG_SNDBUF_LOCK;
+        }
+        if self.sockopts.rcvbuf_locked {
+            opt_flags |= OPT_FLAG_RCVBUF_LOCK;
         }
         TcpOptsRow {
             opt_flags,
@@ -232,9 +244,24 @@ impl ControlTable {
     fn match_listener(&self, dst_ip: &IpAddrBytes, dst_port: u16, flow_hash: u64) -> Option<u32> {
         let mut exact_matches: Vec<u32> = Vec::new();
         let mut wildcard_matches: Vec<u32> = Vec::new();
+        let mut any_destination: Option<u32> = None;
 
         for s in self.sockets.values() {
-            if !s.listening || s.shutdown_rd || s.bound_port != dst_port {
+            if !s.listening || s.shutdown_rd {
+                continue;
+            }
+            if s.any_destination {
+                let family_ok = if dst_ip.version == 4 {
+                    s.domain == AF_INET as u8 || !s.sockopts.ipv6_v6only
+                } else {
+                    s.domain == AF_INET6 as u8
+                };
+                if family_ok && any_destination.is_none_or(|id| s.id < id) {
+                    any_destination = Some(s.id);
+                }
+                continue;
+            }
+            if s.bound_port != dst_port {
                 continue;
             }
             let Some(bip) = s.bound_ip else {
@@ -279,7 +306,7 @@ impl ControlTable {
             wildcard_matches.sort_unstable();
             wildcard_matches
         } else {
-            return None;
+            return any_destination;
         };
 
         // SO_REUSEPORT deterministic distribution across listeners by flow hash!
@@ -450,6 +477,7 @@ impl TcpEngine {
                 bound_ip: None,
                 bound_port: 0,
                 listening: false,
+                any_destination: false,
                 shutdown_rd: false,
                 backlog: 0,
                 syn_backlog: 128,
@@ -475,7 +503,7 @@ impl TcpEngine {
         let mut ctrl = self.control.write().unwrap();
         let (domain, reuse_addr, reuse_port, v6only) = {
             let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
-            if s.promoted.is_some() || s.bound_port != 0 {
+            if s.promoted.is_some() || s.bound_port != 0 || s.any_destination {
                 return Err(Errno::EINVAL);
             }
             (
@@ -541,7 +569,7 @@ impl TcpEngine {
 
         let (needs_port, ip) = {
             let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
-            if s.promoted.is_some() {
+            if s.promoted.is_some() || s.any_destination {
                 return Err(Errno::EINVAL);
             }
             let default_ip = if s.domain == AF_INET as u8 {
@@ -568,6 +596,29 @@ impl TcpEngine {
         s.shutdown_rd = false;
         s.backlog = eff_backlog;
         s.syn_backlog = eff_backlog.max(1);
+        Ok(())
+    }
+
+    /// Listen for connections to any destination address and port, for a gateway that
+    /// terminates flows addressed to hosts the stack does not own. A bound listener that matches
+    /// a SYN still wins. An accepted connection's local address ([`Self::getsockname`]) is the
+    /// destination the peer dialled. `sock` must be unbound; it takes no port.
+    pub fn listen_any_destination(&self, sock: TcpSocketId, backlog: u32) -> Result<(), Errno> {
+        let TcpSocketId::Control(id) = sock else {
+            return Err(Errno::EINVAL);
+        };
+        let max_backlog = self.somaxconn.load(Ordering::Relaxed);
+        let eff_backlog = backlog.clamp(1, max_backlog);
+        let mut ctrl = self.control.write().unwrap();
+        let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
+        if s.promoted.is_some() || s.listening || s.bound_port != 0 {
+            return Err(Errno::EINVAL);
+        }
+        s.listening = true;
+        s.any_destination = true;
+        s.shutdown_rd = false;
+        s.backlog = eff_backlog;
+        s.syn_backlog = eff_backlog;
         Ok(())
     }
 
@@ -1185,8 +1236,9 @@ impl TcpEngine {
             let mut shard = self.lock_shard(h.shard as usize);
             let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
             let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
+            let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
             let mut adapter =
-                ConnSockoptAdapter::from_rows(&tuple, &o_row, shard.tcp_info(h, now_us));
+                ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, shard.tcp_info(h, now_us));
             sockopt::setsockopt(&mut adapter, level, optname, val)?;
             let new_row = adapter.to_opts_row(o_row);
             shard.set_opts_row(h, new_row, now_us, sink)?;
@@ -1281,8 +1333,9 @@ impl TcpEngine {
             let mut shard = self.lock_shard(h.shard as usize);
             let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
             let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
+            let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
             let info = shard.tcp_info(h, now_us);
-            let mut adapter = ConnSockoptAdapter::from_rows(&tuple, &o_row, info);
+            let mut adapter = ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, info);
             if level == crate::abi::SOL_SOCKET && optname == 4
             /* SO_ERROR */
             {
@@ -1605,7 +1658,7 @@ impl TcpEngine {
         let opts = TcpOptions {
             mss: Some(local_mss),
             window_scale: if wscale_neg {
-                Some(self.config.rcv_wscale(l_rcvbuf))
+                Some(self.config.rcv_wscale(l_rcvbuf, l_opts.opt_flags))
             } else {
                 None
             },
@@ -1928,6 +1981,38 @@ impl TcpEngine {
             .map(|i| self.lock_shard(i).live_count())
             .sum()
     }
+
+    /// Segments dropped by the RFC 7323 PAWS check since this engine was created.
+    pub fn paws_drops(&self) -> u64 {
+        (0..self.shards.len())
+            .map(|i| self.lock_shard(i).paws_drops)
+            .sum()
+    }
+
+    /// Loss-recovery counters of every connection since this engine was created.
+    pub fn recovery_stats(&self) -> RecoveryStats {
+        let mut total = RecoveryStats::default();
+        for i in 0..self.shards.len() {
+            total += self.lock_shard(i).recovery;
+        }
+        total
+    }
+
+    /// Starts (or stops and clears) the per-connection [`LossEvent`] trace. Off by default.
+    pub fn set_loss_trace(&self, on: bool) {
+        for i in 0..self.shards.len() {
+            self.lock_shard(i).set_loss_trace(on);
+        }
+    }
+
+    /// Takes the trace recorded so far, in time order.
+    pub fn take_loss_trace(&self) -> Vec<LossEvent> {
+        let mut all: Vec<LossEvent> = (0..self.shards.len())
+            .flat_map(|i| self.lock_shard(i).take_loss_trace())
+            .collect();
+        all.sort_by_key(|e| e.at_us);
+        all
+    }
 }
 
 // ============================================================================
@@ -1980,8 +2065,17 @@ struct ConnSockoptAdapter {
 }
 
 impl ConnSockoptAdapter {
-    fn from_rows(tuple: &ConnTupleRow, row: &TcpOptsRow, info: Option<TcpInfo>) -> Self {
+    fn from_rows(
+        tuple: &ConnTupleRow,
+        row: &TcpOptsRow,
+        meta: &BufMetaRow,
+        info: Option<TcpInfo>,
+    ) -> Self {
         let mut opts = SocketOptions {
+            sndbuf: meta.tx_cap,
+            rcvbuf: meta.rx_cap,
+            sndbuf_locked: (row.opt_flags & OPT_FLAG_SNDBUF_LOCK) != 0,
+            rcvbuf_locked: (row.opt_flags & OPT_FLAG_RCVBUF_LOCK) != 0,
             tcp_nodelay: (row.opt_flags & OPT_FLAG_NODELAY) != 0,
             tcp_cork: (row.opt_flags & OPT_FLAG_CORK) != 0,
             keepalive: (row.opt_flags & OPT_FLAG_KEEPALIVE) != 0,
@@ -2032,6 +2126,16 @@ impl ConnSockoptAdapter {
             self.opts.reuse_port,
         );
         set_bit(&mut prev.opt_flags, OPT_FLAG_V6ONLY, self.opts.ipv6_v6only);
+        set_bit(
+            &mut prev.opt_flags,
+            OPT_FLAG_SNDBUF_LOCK,
+            self.opts.sndbuf_locked,
+        );
+        set_bit(
+            &mut prev.opt_flags,
+            OPT_FLAG_RCVBUF_LOCK,
+            self.opts.rcvbuf_locked,
+        );
         set_bit(
             &mut prev.opt_flags,
             OPT_FLAG_LINGER_ON,

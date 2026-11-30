@@ -52,7 +52,7 @@ use rvisor_ring::{
 };
 
 use crate::nic::{
-    MAX_NIC_PAYLOAD_LEN, NIC_FRAME_MAGIC, NicError, NicFrame, NicFrameFlags, NicPort,
+    MAX_NIC_PAYLOAD_LEN, NIC_FRAME_MAGIC, NicError, NicFrame, NicFrameFlags, NicPort, TxWake,
     VirtNicFrameHeader, is_supported_nic_version,
 };
 
@@ -71,10 +71,16 @@ const SHM_NIC_HANDOVER_MAGIC: [u8; 4] = *b"RVSH";
 /// Wire version of the blue-green standby warden handover control message.
 const SHM_NIC_HANDOVER_VERSION: u16 = 1;
 
-/// Fixed byte length of the standby handover handshake payload.
+/// Fixed byte length of the standby warden handover handshake payload.
 const SHM_NIC_HANDOVER_LEN: usize = 24;
 
-/// Exact file descriptor count transferred in a standby warden handover
+/// Magic bytes for the blue-green standby switch handover control message (`"RVSW"`).
+pub const SWITCH_SHM_HANDOVER_MAGIC: [u8; 4] = *b"RVSW";
+
+/// Wire version of the blue-green standby switch handover control message.
+pub const SWITCH_SHM_HANDOVER_VERSION: u16 = 1;
+
+/// Exact file descriptor count transferred in a standby handover
 /// (3 TX ring fds + 3 RX ring fds + 1 companion socket fd).
 const SHM_NIC_HANDOVER_FD_COUNT: usize = 7;
 
@@ -389,15 +395,18 @@ pub struct SharedMemNicStats {
 }
 
 struct RxProducerState {
-    producer: RingProducer,
+    producer: Option<RingProducer>,
     scratch: Vec<u8>,
     next_seq: u64,
     drained_up_to: u64,
 }
 
 struct TxConsumerState {
-    consumer: RingConsumer,
+    consumer: Option<RingConsumer>,
     scratch: Vec<u8>,
+    /// Set once `try_pop` reports the ring closed or corrupted, or after `detach_for_handover`:
+    /// it never yields again.
+    dead: bool,
 }
 
 /// Switch-side shared-memory virtual NIC port implementing [`NicPort`].
@@ -492,6 +501,16 @@ impl SharedMemNicPort {
     /// `rx` = warden -> switch TX).
     pub fn from_endpoint(endpoint: RingEndpoint) -> Self {
         let (to_warden, from_warden, fd_sock) = endpoint.split();
+        Self::from_parts(to_warden, from_warden, fd_sock, 0, 0)
+    }
+
+    fn from_parts(
+        to_warden: RingProducer,
+        from_warden: RingConsumer,
+        fd_sock: OwnedFd,
+        next_seq: u64,
+        drained_up_to: u64,
+    ) -> Self {
         let rx_wake_raw_fd = to_warden.wake_raw_fd();
         let tx_wake_raw_fd = from_warden.wake_raw_fd();
         let rx_capacity = to_warden.capacity();
@@ -501,14 +520,15 @@ impl SharedMemNicPort {
 
         Self {
             to_warden: Mutex::new(RxProducerState {
-                producer: to_warden,
+                producer: Some(to_warden),
                 scratch: Vec::new(),
-                next_seq: 0,
-                drained_up_to: 0,
+                next_seq,
+                drained_up_to,
             }),
             from_warden: Mutex::new(TxConsumerState {
-                consumer: from_warden,
+                consumer: Some(from_warden),
                 scratch: Vec::new(),
+                dead: false,
             }),
             fd_sock,
             rx_wake_raw_fd,
@@ -517,7 +537,7 @@ impl SharedMemNicPort {
             rx_max_msg_len,
             tx_capacity,
             tx_max_msg_len,
-            published_rx_consumer_idx: AtomicU64::new(0),
+            published_rx_consumer_idx: AtomicU64::new(drained_up_to),
             rx_enqueued_frames: AtomicU64::new(0),
             rx_dropped_frames: AtomicU64::new(0),
             tx_dequeued_frames: AtomicU64::new(0),
@@ -558,37 +578,53 @@ impl SharedMemNicPort {
     /// [`Self::tx_wake_raw_fd`].
     pub fn arm_tx_wakeup(&self) -> Result<bool, ShmNicError> {
         let state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(state.consumer.arm_wakeup()?)
+        let Some(consumer) = state.consumer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        Ok(consumer.arm_wakeup()?)
     }
 
     /// Disarm TX wakeup notifications and drain any pending wakeup event.
     pub fn disarm_tx_wakeup(&self) -> Result<(), ShmNicError> {
         let state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(state.consumer.disarm_wakeup()?)
+        let Some(consumer) = state.consumer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        Ok(consumer.disarm_wakeup()?)
     }
 
     /// Arm external `poll`/`epoll` wakeup notifications for RX backpressure relief on
     /// [`Self::rx_wake_raw_fd`].
     pub fn arm_rx_wakeup(&self, min_free_bytes: usize) -> Result<bool, ShmNicError> {
         let state = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(state.producer.arm_wakeup(min_free_bytes)?)
+        let Some(producer) = state.producer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        Ok(producer.arm_wakeup(min_free_bytes)?)
     }
 
     /// Disarm RX backpressure wakeup notifications and drain any pending wakeup event.
     pub fn disarm_rx_wakeup(&self) -> Result<(), ShmNicError> {
         let state = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(state.producer.disarm_wakeup()?)
+        let Some(producer) = state.producer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        Ok(producer.disarm_wakeup()?)
     }
 
     /// Configure adaptive busy-spin iterations before sleeping in `poll(2)` on blocking calls.
     pub fn set_spin_iters(&self, spin_iters: u32) {
         {
             let mut rx = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
-            rx.producer.set_spin_iters(spin_iters);
+            if let Some(producer) = rx.producer.as_mut() {
+                producer.set_spin_iters(spin_iters);
+            }
         }
         {
             let mut tx = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-            tx.consumer.set_spin_iters(spin_iters);
+            if let Some(consumer) = tx.consumer.as_mut() {
+                consumer.set_spin_iters(spin_iters);
+            }
         }
     }
 
@@ -623,6 +659,11 @@ impl SharedMemNicPort {
             next_seq,
             ..
         } = &mut *state;
+
+        let Some(producer) = producer.as_mut() else {
+            self.rx_dropped_frames.fetch_add(1, Ordering::Relaxed);
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
 
         let before = producer.producer_idx();
         let seq = *next_seq;
@@ -663,6 +704,11 @@ impl SharedMemNicPort {
             ..
         } = &mut *state;
 
+        let Some(producer) = producer.as_mut() else {
+            self.rx_dropped_frames.fetch_add(1, Ordering::Relaxed);
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+
         let before = producer.producer_idx();
         let seq = *next_seq;
         if let Err(err) = encode_shm_frame_into(frame, seq, scratch) {
@@ -688,7 +734,12 @@ impl SharedMemNicPort {
     /// Non-blocking single-frame pop from the TX (warden -> switch) ring.
     pub fn try_recv(&self) -> Result<NicFrame, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
+        let Some(consumer) = consumer.as_mut() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
         match consumer.try_pop(scratch) {
             Ok(_) => match decode_shm_frame(scratch) {
                 Ok(frame) => {
@@ -713,7 +764,12 @@ impl SharedMemNicPort {
     /// `eventfd` wakeup up to `timeout`.
     pub fn recv_blocking(&self, timeout: Option<Duration>) -> Result<NicFrame, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
+        let Some(consumer) = consumer.as_mut() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
         match consumer.pop_blocking(scratch, timeout) {
             Ok(_) => match decode_shm_frame(scratch) {
                 Ok(frame) => {
@@ -741,7 +797,12 @@ impl SharedMemNicPort {
         payload_out: &mut Vec<u8>,
     ) -> Result<VirtNicFrameHeader, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
+        let Some(consumer) = consumer.as_mut() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
         match consumer.try_pop(scratch) {
             Ok(_) => match decode_shm_frame_ref(scratch) {
                 Ok((header, payload)) => {
@@ -772,7 +833,12 @@ impl SharedMemNicPort {
         timeout: Option<Duration>,
     ) -> Result<VirtNicFrameHeader, ShmNicError> {
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer, scratch, ..
+        } = &mut *state;
+        let Some(consumer) = consumer.as_mut() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
         match consumer.pop_blocking(scratch, timeout) {
             Ok(_) => match decode_shm_frame_ref(scratch) {
                 Ok((header, payload)) => {
@@ -803,7 +869,10 @@ impl SharedMemNicPort {
     /// last observed consumer tail, or if any frame fails integrity validation.
     pub fn drain_rx_from_checked(&self, consumer_idx: u64) -> Result<Vec<NicFrame>, ShmNicError> {
         let mut state = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let prod = state.producer.producer_idx();
+        let Some(producer) = state.producer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        let prod = producer.producer_idx();
 
         if !consumer_idx.is_multiple_of(FRAME_ALIGN as u64) {
             self.ring_errors.fetch_add(1, Ordering::Relaxed);
@@ -819,7 +888,7 @@ impl SharedMemNicPort {
         }
 
         let effective_start = consumer_idx.max(state.drained_up_to);
-        let raw_frames = match state.producer.drain_unconsumed_from(effective_start) {
+        let raw_frames = match producer.drain_unconsumed_from(effective_start) {
             Ok(frames) => frames,
             Err(err) => {
                 self.ring_errors.fetch_add(1, Ordering::Relaxed);
@@ -842,7 +911,10 @@ impl SharedMemNicPort {
     /// [`RingProducer::drain_unconsumed_from`] without advancing the switch's drain watermark.
     pub fn peek_unconsumed_rx_from(&self, consumer_idx: u64) -> Result<Vec<NicFrame>, ShmNicError> {
         let state = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let raw_frames = state.producer.drain_unconsumed_from(consumer_idx)?;
+        let Some(producer) = state.producer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        let raw_frames = producer.drain_unconsumed_from(consumer_idx)?;
         let mut decoded = Vec::with_capacity(raw_frames.len());
         for raw in raw_frames {
             decoded.push(decode_shm_frame(&raw)?);
@@ -854,28 +926,34 @@ impl SharedMemNicPort {
     pub fn close(&self) {
         {
             let rx = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
-            rx.producer.close();
+            if let Some(producer) = rx.producer.as_ref() {
+                producer.close();
+            }
         }
         {
             let tx = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-            tx.consumer.close();
+            if let Some(consumer) = tx.consumer.as_ref() {
+                consumer.close();
+            }
         }
     }
 
-    /// Returns `true` if either direction of the ring pair is closed.
+    /// Returns `true` if either direction of the ring pair is closed or detached for handover.
     pub fn is_closed(&self) -> bool {
         let rx_closed = self
             .to_warden
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .producer
-            .is_closed();
+            .as_ref()
+            .is_none_or(|p| p.is_closed());
         let tx_closed = self
             .from_warden
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .consumer
-            .is_closed();
+            .as_ref()
+            .is_none_or(|c| c.is_closed());
         rx_closed || tx_closed
     }
 
@@ -889,6 +967,339 @@ impl SharedMemNicPort {
             ring_errors: self.ring_errors.load(Ordering::Relaxed),
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Blue-Green Switch Self-Upgrade Standby Seam (M8)
+    // ------------------------------------------------------------------------
+
+    /// Clone all 7 switch-side descriptors (`to_warden` RX producer's 3 fds + `from_warden` TX
+    /// consumer's 3 fds + companion `fd_sock`) and snapshot ring metadata WITHOUT modifying
+    /// shared-memory `head`, `tail`, or peer state flags.
+    pub fn try_clone_handover_fds(
+        &self,
+    ) -> Result<(SwitchShmHandoverFds, SwitchShmHandoverMeta), ShmNicError> {
+        let rx = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(producer) = rx.producer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        let Some(consumer) = tx.consumer.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        let (rx_shm_fd, rx_wake_rx_fd, rx_wake_tx_fd) = producer.try_clone_handover_fds()?;
+        let (tx_shm_fd, tx_wake_rx_fd, tx_wake_tx_fd) = consumer.try_clone_handover_fds()?;
+        let fd_sock = self.fd_sock.try_clone()?;
+
+        let fds = SwitchShmHandoverFds {
+            rx_shm_fd,
+            rx_wake_rx_fd,
+            rx_wake_tx_fd,
+            tx_shm_fd,
+            tx_wake_rx_fd,
+            tx_wake_tx_fd,
+            fd_sock,
+        };
+        let meta = SwitchShmHandoverMeta {
+            rx_capacity: self.rx_capacity,
+            rx_max_msg_len: self.rx_max_msg_len,
+            tx_capacity: self.tx_capacity,
+            tx_max_msg_len: self.tx_max_msg_len,
+            next_seq: rx.next_seq,
+            drained_up_to: rx.drained_up_to,
+        };
+        Ok((fds, meta))
+    }
+
+    /// Send a blue-green switch standby handover bundle (40-byte `"RVSW"` metadata + 7 fds)
+    /// over Unix domain socket `sock` (`SCM_RIGHTS`) without disturbing the live ring pair.
+    ///
+    /// Pair on the standby switch process with [`Self::attach_standby_from_peer`].
+    pub fn send_handover_to_standby(&self, sock: impl AsFd) -> Result<(), ShmNicError> {
+        let (fds, meta) = self.try_clone_handover_fds()?;
+        let payload = meta.encode();
+        let borrowed = [
+            fds.rx_shm_fd.as_fd(),
+            fds.rx_wake_rx_fd.as_fd(),
+            fds.rx_wake_tx_fd.as_fd(),
+            fds.tx_shm_fd.as_fd(),
+            fds.tx_wake_rx_fd.as_fd(),
+            fds.tx_wake_tx_fd.as_fd(),
+            fds.fd_sock.as_fd(),
+        ];
+        send_all_fds(sock, &payload, &borrowed)?;
+        Ok(())
+    }
+
+    /// Attach a standby switch port to a live ring pair WITHOUT mutating `head`, `tail`, or peer
+    /// state bits.
+    ///
+    /// Dropping the returned [`StandbySwitchShmNicPort`] before
+    /// [`StandbySwitchShmNicPort::commit`] leaves the active switch's rings completely untouched.
+    pub fn attach_standby(
+        handover: SwitchShmHandoverFds,
+        meta: SwitchShmHandoverMeta,
+        spin_iters: u32,
+    ) -> Result<StandbySwitchShmNicPort, ShmNicError> {
+        let to_warden = RingProducer::attach_standby(
+            handover.rx_shm_fd,
+            handover.rx_wake_rx_fd,
+            handover.rx_wake_tx_fd,
+            spin_iters,
+        )?;
+        let from_warden = RingConsumer::attach_standby(
+            handover.tx_shm_fd,
+            handover.tx_wake_rx_fd,
+            handover.tx_wake_tx_fd,
+            spin_iters,
+        )?;
+        if to_warden.capacity() != meta.rx_capacity
+            || to_warden.max_msg_len() != meta.rx_max_msg_len
+        {
+            return Err(ShmNicError::Ring(RingError::Corrupted(
+                "standby switch RX ring header does not match handover metadata",
+            )));
+        }
+        if from_warden.capacity() != meta.tx_capacity
+            || from_warden.max_msg_len() != meta.tx_max_msg_len
+        {
+            return Err(ShmNicError::Ring(RingError::Corrupted(
+                "standby switch TX ring header does not match handover metadata",
+            )));
+        }
+        if (to_warden.max_msg_len() as usize) < VirtNicFrameHeader::WIRE_LEN
+            || (from_warden.max_msg_len() as usize) < VirtNicFrameHeader::WIRE_LEN
+        {
+            return Err(ShmNicError::InvalidConfig(
+                "standby switch NIC ring max_msg_len is smaller than VirtNicFrameHeader::WIRE_LEN",
+            ));
+        }
+        Ok(StandbySwitchShmNicPort {
+            to_warden,
+            from_warden,
+            fd_sock: handover.fd_sock,
+            meta,
+        })
+    }
+
+    /// Receive a blue-green switch standby handover bundle over Unix domain socket `sock`
+    /// (`SCM_RIGHTS`) and attach in read-only standby mode without mutating `head`, `tail`, or
+    /// peer state bits.
+    pub fn attach_standby_from_peer(
+        sock: impl AsFd,
+        spin_iters: u32,
+    ) -> Result<StandbySwitchShmNicPort, ShmNicError> {
+        let (payload, fds) = recv_all_fds(
+            sock,
+            SwitchShmHandoverMeta::WIRE_LEN,
+            SHM_NIC_HANDOVER_FD_COUNT,
+        )?;
+        if fds.len() != SHM_NIC_HANDOVER_FD_COUNT {
+            return Err(ShmNicError::Ring(RingError::Protocol(
+                "unexpected switch standby handover fd count",
+            )));
+        }
+        let meta = SwitchShmHandoverMeta::decode(&payload)?;
+
+        let mut iter = fds.into_iter();
+        let handover = SwitchShmHandoverFds {
+            rx_shm_fd: iter.next().unwrap(),
+            rx_wake_rx_fd: iter.next().unwrap(),
+            rx_wake_tx_fd: iter.next().unwrap(),
+            tx_shm_fd: iter.next().unwrap(),
+            tx_wake_rx_fd: iter.next().unwrap(),
+            tx_wake_tx_fd: iter.next().unwrap(),
+            fd_sock: iter.next().unwrap(),
+        };
+        Self::attach_standby(handover, meta, spin_iters)
+    }
+
+    /// Retire this active switch port during a planned blue-green switch self-upgrade WITHOUT
+    /// setting `STATE_CLOSED` on either ring, returning the final `(next_seq, drained_up_to)`.
+    ///
+    /// Subsequent operations on this port cleanly report closed/disconnected without touching
+    /// shared memory. Calling twice returns `Err(ShmNicError::Ring(RingError::Closed))`.
+    pub fn detach_for_handover(&self) -> Result<(u64, u64), ShmNicError> {
+        let mut rx = self.to_warden.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tx = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
+        let producer = rx.producer.take();
+        let consumer = tx.consumer.take();
+        tx.dead = true;
+        match (producer, consumer) {
+            (Some(p), Some(c)) => {
+                p.detach_for_handover();
+                c.detach_for_handover();
+                Ok((rx.next_seq, rx.drained_up_to))
+            }
+            (Some(p), None) => {
+                p.detach_for_handover();
+                Err(ShmNicError::Ring(RingError::Closed))
+            }
+            (None, Some(c)) => {
+                c.detach_for_handover();
+                Err(ShmNicError::Ring(RingError::Closed))
+            }
+            (None, None) => Err(ShmNicError::Ring(RingError::Closed)),
+        }
+    }
+}
+
+/// Cloned switch-side file descriptors for zero-downtime blue-green switch self-upgrade (M8).
+///
+/// Created by [`SharedMemNicPort::try_clone_handover_fds`] without mutating `head`, `tail`, or
+/// peer state bits.
+#[derive(Debug)]
+pub struct SwitchShmHandoverFds {
+    /// Shared-memory backing fd for the RX (switch -> warden) ring.
+    pub rx_shm_fd: OwnedFd,
+    /// Producer wakeup-receive fd for the RX (switch -> warden) ring.
+    pub rx_wake_rx_fd: OwnedFd,
+    /// Consumer wakeup-send fd for the RX (switch -> warden) ring.
+    pub rx_wake_tx_fd: OwnedFd,
+    /// Shared-memory backing fd for the TX (warden -> switch) ring.
+    pub tx_shm_fd: OwnedFd,
+    /// Consumer wakeup-receive fd for the TX (warden -> switch) ring.
+    pub tx_wake_rx_fd: OwnedFd,
+    /// Producer wakeup-send fd for the TX (warden -> switch) ring.
+    pub tx_wake_tx_fd: OwnedFd,
+    /// Cloned companion Unix domain socket connected to the warden.
+    pub fd_sock: OwnedFd,
+}
+
+/// Wire-serialized 40-byte metadata accompanying [`SwitchShmHandoverFds`] (`"RVSW"` v1).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SwitchShmHandoverMeta {
+    pub rx_capacity: u32,
+    pub rx_max_msg_len: u32,
+    pub tx_capacity: u32,
+    pub tx_max_msg_len: u32,
+    pub next_seq: u64,
+    pub drained_up_to: u64,
+}
+
+impl SwitchShmHandoverMeta {
+    /// Fixed wire length in bytes (`4 + 2 + 2 + 4*4 + 8*2 = 40`).
+    pub const WIRE_LEN: usize = 40;
+
+    /// Encode metadata into its fixed 40-byte little-endian `"RVSW"` wire payload.
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..4].copy_from_slice(&SWITCH_SHM_HANDOVER_MAGIC);
+        out[4..6].copy_from_slice(&SWITCH_SHM_HANDOVER_VERSION.to_le_bytes());
+        // 6..8 reserved = 0
+        out[8..12].copy_from_slice(&self.rx_capacity.to_le_bytes());
+        out[12..16].copy_from_slice(&self.rx_max_msg_len.to_le_bytes());
+        out[16..20].copy_from_slice(&self.tx_capacity.to_le_bytes());
+        out[20..24].copy_from_slice(&self.tx_max_msg_len.to_le_bytes());
+        out[24..32].copy_from_slice(&self.next_seq.to_le_bytes());
+        out[32..40].copy_from_slice(&self.drained_up_to.to_le_bytes());
+        out
+    }
+
+    /// Decode and strictly validate a 40-byte `"RVSW"` handover metadata payload.
+    pub fn decode(buf: &[u8]) -> Result<Self, ShmNicError> {
+        if buf.len() != Self::WIRE_LEN {
+            return Err(ShmNicError::Ring(RingError::Protocol(
+                "unexpected switch standby handover payload length",
+            )));
+        }
+        if buf[0..4] != SWITCH_SHM_HANDOVER_MAGIC {
+            return Err(ShmNicError::Ring(RingError::Protocol(
+                "invalid switch standby handover magic",
+            )));
+        }
+        let version = u16::from_le_bytes([buf[4], buf[5]]);
+        if version != SWITCH_SHM_HANDOVER_VERSION {
+            return Err(ShmNicError::Ring(RingError::UnsupportedVersion {
+                found: version,
+                min: SWITCH_SHM_HANDOVER_VERSION,
+                max: SWITCH_SHM_HANDOVER_VERSION,
+            }));
+        }
+        let reserved = u16::from_le_bytes([buf[6], buf[7]]);
+        if reserved != 0 {
+            return Err(ShmNicError::Ring(RingError::Protocol(
+                "non-zero reserved switch standby handover flags",
+            )));
+        }
+        Ok(Self {
+            rx_capacity: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            rx_max_msg_len: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            tx_capacity: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            tx_max_msg_len: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+            next_seq: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            drained_up_to: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
+        })
+    }
+}
+
+/// Read-only standby switch NIC port attached to a live shared-memory ring pair (M8).
+///
+/// Dropping before [`Self::commit`] performs ZERO writes to shared memory and does NOT set
+/// `STATE_CLOSED`, leaving the active switch's rings completely untouched on upgrade rollback.
+#[derive(Debug)]
+pub struct StandbySwitchShmNicPort {
+    to_warden: StandbyRingProducer,
+    from_warden: StandbyRingConsumer,
+    fd_sock: OwnedFd,
+    meta: SwitchShmHandoverMeta,
+}
+
+impl StandbySwitchShmNicPort {
+    /// Activate this standby switch port after the previous switch retired via
+    /// [`SharedMemNicPort::detach_for_handover`], re-reading and validating live `head`/`tail`
+    /// cursors from shared memory and continuing `next_seq` and `drained_up_to` monotonically.
+    pub fn commit(
+        self,
+        committed_next_seq: Option<u64>,
+        committed_drained_up_to: Option<u64>,
+    ) -> Result<SharedMemNicPort, ShmNicError> {
+        let to_warden = self.to_warden.commit()?;
+        let from_warden = self.from_warden.commit()?;
+        let next_seq = committed_next_seq
+            .unwrap_or(self.meta.next_seq)
+            .max(self.meta.next_seq);
+        let drained_up_to = committed_drained_up_to
+            .unwrap_or(self.meta.drained_up_to)
+            .max(self.meta.drained_up_to);
+        Ok(SharedMemNicPort::from_parts(
+            to_warden,
+            from_warden,
+            self.fd_sock,
+            next_seq,
+            drained_up_to,
+        ))
+    }
+
+    /// Snapshot metadata captured during Phase 1 handover.
+    pub const fn meta(&self) -> SwitchShmHandoverMeta {
+        self.meta
+    }
+
+    /// RX (switch -> warden) ring capacity in bytes.
+    pub const fn rx_capacity(&self) -> u32 {
+        self.to_warden.capacity()
+    }
+
+    /// RX (switch -> warden) ring maximum wire message length in bytes.
+    pub const fn rx_max_msg_len(&self) -> u32 {
+        self.to_warden.max_msg_len()
+    }
+
+    /// TX (warden -> switch) ring capacity in bytes.
+    pub const fn tx_capacity(&self) -> u32 {
+        self.from_warden.capacity()
+    }
+
+    /// TX (warden -> switch) ring maximum wire message length in bytes.
+    pub const fn tx_max_msg_len(&self) -> u32 {
+        self.from_warden.max_msg_len()
+    }
+
+    /// Query kernel-authenticated peer credentials (`SO_PEERCRED` on Linux) on the companion Unix
+    /// domain socket.
+    pub fn peer_cred(&self) -> Result<PeerCred, ShmNicError> {
+        Ok(peer_cred(self.fd_sock.as_fd())?)
+    }
 }
 
 impl NicPort for SharedMemNicPort {
@@ -897,7 +1308,15 @@ impl NicPort for SharedMemNicPort {
             return 0;
         }
         let mut state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
-        let TxConsumerState { consumer, scratch } = &mut *state;
+        let TxConsumerState {
+            consumer,
+            scratch,
+            dead,
+        } = &mut *state;
+        let Some(consumer) = consumer.as_mut() else {
+            *dead = true;
+            return 0;
+        };
 
         let mut popped = 0usize;
         let mut malformed = 0u64;
@@ -913,9 +1332,14 @@ impl NicPort for SharedMemNicPort {
                         malformed += 1;
                     }
                 },
-                Err(RingError::Empty | RingError::Closed) => break,
+                Err(RingError::Empty) => break,
+                Err(RingError::Closed) => {
+                    *dead = true;
+                    break;
+                }
                 Err(_) => {
                     self.ring_errors.fetch_add(1, Ordering::Relaxed);
+                    *dead = true;
                     break;
                 }
             }
@@ -942,6 +1366,11 @@ impl NicPort for SharedMemNicPort {
             next_seq,
             ..
         } = &mut *state;
+        let Some(producer) = producer.as_mut() else {
+            self.rx_dropped_frames
+                .fetch_add(frames.len() as u64, Ordering::Relaxed);
+            return 0;
+        };
 
         let mut accepted = 0usize;
         for frame in frames {
@@ -987,7 +1416,8 @@ impl NicPort for SharedMemNicPort {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .producer
-            .producer_idx()
+            .as_ref()
+            .map_or(0, |p| p.producer_idx())
     }
 
     fn publish_rx_consumer_idx(&self, consumer_idx: u64) {
@@ -999,6 +1429,36 @@ impl NicPort for SharedMemNicPort {
 
     fn drain_rx_from(&self, consumer_idx: u64) -> Vec<NicFrame> {
         self.drain_rx_from_checked(consumer_idx).unwrap_or_default()
+    }
+
+    fn tx_wake_fd(&self) -> Option<RawFd> {
+        Some(self.tx_wake_raw_fd)
+    }
+
+    fn arm_tx_wakeup(&self) -> TxWake {
+        let state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
+        if state.dead {
+            return TxWake::Dead;
+        }
+        let Some(consumer) = state.consumer.as_ref() else {
+            return TxWake::Dead;
+        };
+        match consumer.arm_wakeup() {
+            Ok(true) => TxWake::Armed,
+            Ok(false) => TxWake::Pending,
+            Err(_) => TxWake::Dead,
+        }
+    }
+
+    fn disarm_tx_wakeup(&self) {
+        let state = self.from_warden.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(consumer) = state.consumer.as_ref() {
+            let _ = consumer.disarm_wakeup();
+        }
+    }
+
+    fn as_shm_nic(&self) -> Option<&SharedMemNicPort> {
+        Some(self)
     }
 }
 
@@ -2061,7 +2521,7 @@ pub struct WardenShmNicPump {
     /// [`Drop`].
     paused_halves: Option<(WardenShmTx, WardenShmRx)>,
     /// Companion Unix domain socket retained for the pump's lifetime (`SO_PEERCRED` / peer state).
-    fd_sock: OwnedFd,
+    fd_sock: Option<OwnedFd>,
 }
 
 impl fmt::Debug for WardenShmNicPump {
@@ -2160,7 +2620,7 @@ impl WardenShmNicPump {
             rx_thread: Some(rx_thread),
             tx_thread: Some(tx_thread),
             paused_halves: None,
-            fd_sock,
+            fd_sock: Some(fd_sock),
         })
     }
 
@@ -2217,7 +2677,20 @@ impl WardenShmNicPump {
     /// Query kernel-authenticated peer credentials (`SO_PEERCRED` on Linux) on the retained
     /// companion Unix domain socket.
     pub fn peer_cred(&self) -> Result<PeerCred, ShmNicError> {
-        Ok(peer_cred(self.fd_sock.as_fd())?)
+        let Some(fd_sock) = self.fd_sock.as_ref() else {
+            return Err(ShmNicError::Ring(RingError::Closed));
+        };
+        Ok(peer_cred(fd_sock.as_fd())?)
+    }
+
+    /// Pause this pump without closing the shared rings and reclaim the underlying
+    /// [`WardenShmNicHandle`] for blue-green warden handover (`detach_for_handover` /
+    /// `send_handover_to_standby`).
+    pub fn into_handle_for_handover(mut self) -> Option<WardenShmNicHandle> {
+        self.pause_for_snapshot();
+        let (tx, rx) = self.paused_halves.take()?;
+        let fd_sock = self.fd_sock.take()?;
+        Some(WardenShmNicHandle::from_split(tx, rx, fd_sock))
     }
 
     /// Cleanly pause both pump threads for snapshot or M3/L4 live-migration cutover without

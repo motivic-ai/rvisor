@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -177,6 +177,32 @@ const PAYLOAD_VDSO_MONO_LOOP: [u32; 17] = [
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The tests in this binary run in parallel and share one fd table. Every test holds
+/// `fd_shared()` for its whole body; a test that counts this process's own fds holds
+/// `fd_exclusive()` instead, so no other test opens or closes an fd while it counts.
+static FD_TABLE: RwLock<()> = RwLock::new(());
+
+fn fd_shared() -> RwLockReadGuard<'static, ()> {
+    FD_TABLE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn fd_exclusive() -> RwLockWriteGuard<'static, ()> {
+    FD_TABLE.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `/proc/self/fd`: fd number -> link target.
+fn open_fds() -> std::collections::BTreeMap<u32, String> {
+    fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let fd = e.file_name().to_str()?.parse().ok()?;
+            let target = fs::read_link(e.path()).ok()?;
+            Some((fd, target.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -243,6 +269,63 @@ unsafe extern "C" {
         status: *mut core::ffi::c_int,
         options: core::ffi::c_int,
     ) -> core::ffi::c_int;
+    fn waitid(
+        idtype: core::ffi::c_uint,
+        id: core::ffi::c_uint,
+        infop: *mut [u64; 16],
+        options: core::ffi::c_int,
+    ) -> core::ffi::c_int;
+}
+
+fn is_our_child(pid: i32) -> bool {
+    let our_pid = std::process::id();
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let after_comm = stat.rsplit_once(')')?.1;
+            after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+        })
+        .is_some_and(|ppid| ppid == our_pid)
+}
+
+/// Wait until `pid` is either already reaped (`ECHILD`) or guaranteed reapable by
+/// `wait4(pid, WNOHANG)` without consuming its wait status (`WEXITED | WNOHANG | WNOWAIT`).
+fn assert_pid_reapable_or_gone(pid: i32) {
+    const P_PID: core::ffi::c_uint = 1;
+    const WNOHANG: core::ffi::c_int = 1;
+    const WEXITED: core::ffi::c_int = 4;
+    const WNOWAIT: core::ffi::c_int = 0x0100_0000;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut siginfo = [0u64; 16];
+        // SAFETY: `siginfo` is an 8-byte-aligned 128-byte buffer for Linux `siginfo_t`;
+        // `WNOWAIT` peeks without reaping `pid`.
+        let rc = unsafe {
+            waitid(
+                P_PID,
+                pid as core::ffi::c_uint,
+                &raw mut siginfo,
+                WEXITED | WNOHANG | WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            let si_signo = (siginfo[0] & 0xffff_ffff) as i32;
+            if si_signo != 0 {
+                return;
+            }
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == Errno::ECHILD.raw() {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stub pid {pid} still not reapable 2s after destroy"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn assert_pid_fully_reaped(pid: i32) {
@@ -256,26 +339,15 @@ fn assert_pid_fully_reaped(pid: i32) {
         rc == -1 && err == Errno::ECHILD.raw(),
         "stub pid {pid} was not reaped: waitpid returned {rc}, errno={err}"
     );
-
-    let our_pid = std::process::id();
-    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-        && let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest)
-    {
-        let mut fields = after_comm.split_whitespace();
-        let _state = fields.next();
-        if let Some(ppid_str) = fields.next()
-            && let Ok(ppid) = ppid_str.parse::<u32>()
-        {
-            assert_ne!(
-                ppid, our_pid,
-                "stub pid {pid} is still a child of our process: {stat}"
-            );
-        }
-    }
+    assert!(
+        !is_our_child(pid),
+        "stub pid {pid} is still listed as a child of our process"
+    );
 }
 
 #[test]
 fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
+    let _fds = fd_shared();
     for config in [
         SeccompTrapConfig::default(),
         SeccompTrapConfig::pure_futex(),
@@ -337,9 +409,18 @@ fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
         open_fds.sort();
         assert_eq!(
             open_fds,
-            vec!["3".to_owned()],
+            vec!["3".to_owned(), "4".to_owned()],
             "stub must close fds 0, 1, 2, notif_fd, and all inherited warden fds"
         );
+        // fd 4 is the MM reply memfd, which the stub holds but never maps.
+        let reply = fs::read_link(format!("/proc/{stub_pid}/fd/4")).expect("readlink fd 4");
+        assert!(
+            reply
+                .to_string_lossy()
+                .contains("rvisor-arm64-systrap-reply"),
+            "fd 4 must be the MM reply memfd, got {reply:?}"
+        );
+        assert!(!maps.contains("rvisor-arm64-systrap-reply"));
 
         let mem = host
             .alloc_backing(2 * PAGE_SIZE as usize)
@@ -459,6 +540,7 @@ fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
 
 #[test]
 fn systrap_arm64_restart_errnos_arbitrary_64bit_x0_and_concurrent_kick_race() {
+    let _fds = fd_shared();
     let registry = Arc::new(BackingRegistry::new());
     let host = LinuxHost::with_registry(Arc::clone(&registry));
     let plat = Arc::new(
@@ -729,6 +811,7 @@ fn systrap_arm64_restart_errnos_arbitrary_64bit_x0_and_concurrent_kick_race() {
 
 #[test]
 fn systrap_arm64_fp_state_roundtrip_and_lazy_preservation() {
+    let _fds = fd_shared();
     for config in [
         SeccompTrapConfig::default(),
         SeccompTrapConfig::pure_futex(),
@@ -842,6 +925,7 @@ fn systrap_arm64_fp_state_roundtrip_and_lazy_preservation() {
 
 #[test]
 fn systrap_arm64_precise_esr_fault_access_signals_and_pstate_validation() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("create SeccompTrapPlatform"));
     let space = plat.new_address_space().expect("new_address_space");
@@ -1093,6 +1177,7 @@ fn systrap_arm64_precise_esr_fault_access_signals_and_pstate_validation() {
 
 #[test]
 fn systrap_arm64_map_protect_unmap_and_readonly_file_offset() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = SeccompTrapPlatform::new().expect("create SeccompTrapPlatform");
     let space = plat.new_address_space().expect("new_address_space");
@@ -1264,6 +1349,7 @@ fn systrap_arm64_map_protect_unmap_and_readonly_file_offset() {
 
 #[test]
 fn systrap_arm64_rule_h2_layout_sigreturn_trampoline_and_k5_vdso() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = SeccompTrapPlatform::new().expect("create SeccompTrapPlatform");
     assert_eq!(plat.layout(), ARM64_LAYOUT);
@@ -1464,6 +1550,7 @@ fn systrap_arm64_rule_h2_layout_sigreturn_trampoline_and_k5_vdso() {
 
 #[test]
 fn systrap_arm64_kick_prelatched_double_inflight_and_delivery_order_race() {
+    let _fds = fd_shared();
     // Part 1: Pre-latched, coalesced double kick, and in-flight cross-thread kick in BOTH modes.
     for config in [
         SeccompTrapConfig::default(),
@@ -1746,6 +1833,7 @@ fn systrap_arm64_kick_prelatched_double_inflight_and_delivery_order_race() {
 
 #[test]
 fn systrap_arm64_multi_vcpu_fp_migration_and_kick_under_contention() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("create SeccompTrapPlatform"));
 
@@ -1906,6 +1994,7 @@ fn systrap_arm64_multi_vcpu_fp_migration_and_kick_under_contention() {
 
 #[test]
 fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm() {
+    let _fds = fd_shared();
     let registry = Arc::new(BackingRegistry::new());
     let host = LinuxHost::with_registry(Arc::clone(&registry));
     let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry))
@@ -2136,6 +2225,8 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         (215, "SYS_MUNMAP", None, 7),
         (212, "SYS_RECVMSG", None, 7),
         (57, "SYS_CLOSE", None, 7),
+        (68, "SYS_PWRITE64(reply fd 4)", Some((4, 0)), 1),
+        (24, "SYS_DUP3(fd 3 -> cache fd 16)", Some((3, 16)), 0),
         (167, "SYS_PRCTL", None, 7),
         (56, "SYS_OPENAT", None, 7),
         (277, "SYS_SECCOMP", None, 7),
@@ -2352,6 +2443,8 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
 
 #[test]
 fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
+    // Part 3 counts this process's fds: no other test may open or close one meanwhile.
+    let _fds = fd_exclusive();
     // 1. Explicit destroy_vcpu before destroy_address_space AND reverse order -> zero zombies.
     {
         let plat = SeccompTrapPlatform::new().expect("create plat");
@@ -2361,17 +2454,19 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
         assert!(std::path::Path::new(&format!("/proc/{pid1}")).exists());
         plat.destroy_vcpu(v1).expect("destroy v1");
         plat.destroy_address_space(s1).expect("destroy s1");
-        assert_pid_fully_reaped(pid1);
+        assert_pid_reapable_or_gone(pid1);
 
         let s2 = plat.new_address_space().expect("s2");
+        assert_pid_fully_reaped(pid1);
         let v2 = plat.new_vcpu(&VcpuConfig::default()).expect("v2");
         let pid2 = plat.stub_pid(s2).expect("pid2");
         plat.destroy_address_space(s2).expect("destroy s2 first");
-        assert_pid_fully_reaped(pid2);
+        assert_pid_reapable_or_gone(pid2);
         plat.destroy_vcpu(v2).expect("destroy v2 second");
 
-        // Drop platform directly with live space -> still reaps synchronously!
+        // Drop platform directly with live space -> sweeps s2 and reaps s3 synchronously!
         let s3 = plat.new_address_space().expect("s3");
+        assert_pid_fully_reaped(pid2);
         let pid3 = plat.stub_pid(s3).expect("pid3");
         drop(plat);
         assert_pid_fully_reaped(pid3);
@@ -2441,8 +2536,6 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
     // 3. 64 rapid space create/run/destroy cycles -> zero zombies, zero leaked fds!
     {
         let host = LinuxHost::new();
-        let plat = SeccompTrapPlatform::new().expect("create plat");
-        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
         let mem = host
             .alloc_backing(2 * PAGE_SIZE as usize)
             .expect("alloc_backing");
@@ -2450,21 +2543,11 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
         let stack_va = 0x00e1_0000u64;
         write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
 
-        let count_open_fds = || -> usize {
-            fs::read_dir("/proc/self/fd")
-                .expect("read /proc/self/fd")
-                .count()
-        };
-        // Warm up once before measuring baseline fd count.
-        let warm = plat.new_address_space().expect("warm space");
-        plat.destroy_address_space(warm).expect("destroy warm");
-        let fds_before = count_open_fds();
-
-        for i in 0..64u64 {
+        let run_cycle = |plat: &SeccompTrapPlatform, vcpu, i: u64| -> i32 {
             let s = plat.new_address_space().expect("rapid space");
             let pid = plat.stub_pid(s).expect("rapid pid");
             map_backing(
-                &plat,
+                plat,
                 s,
                 code_va,
                 mem.id,
@@ -2474,7 +2557,7 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
             )
             .expect("map code");
             map_backing(
-                &plat,
+                plat,
                 s,
                 stack_va,
                 mem.id,
@@ -2486,26 +2569,84 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
 
             let mut r = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
             // Exercise both normal TRAP and -516 USER_NOTIF across rapid cycles!
-            r.pt.x[0] = if i % 8 == 0 { 0x1234_5678_FFFF_FDFC } else { i };
+            r.pt.x[0] = if i.is_multiple_of(8) {
+                0x1234_5678_FFFF_FDFC
+            } else {
+                i
+            };
             assert_eq!(plat.run(vcpu, s, &mut r), Ok(Exit::Syscall));
             assert_eq!(
                 r.pt.x[0],
-                if i % 8 == 0 { 0x1234_5678_FFFF_FDFC } else { i }
+                if i.is_multiple_of(8) {
+                    0x1234_5678_FFFF_FDFC
+                } else {
+                    i
+                }
             );
 
             plat.destroy_address_space(s).expect("destroy rapid space");
+            pid
+        };
+
+        // Warm-up cycles down both paths (USER_NOTIF, then TRAP) open anything created once
+        // per process before the baseline is taken; dropping `plat_warm` drains `DyingStubs`.
+        {
+            let plat_warm = SeccompTrapPlatform::new().expect("create warm plat");
+            let vcpu_warm = plat_warm
+                .new_vcpu(&VcpuConfig::default())
+                .expect("warm vcpu");
+            let p0 = run_cycle(&plat_warm, vcpu_warm, 0);
+            let p1 = run_cycle(&plat_warm, vcpu_warm, 1);
+            plat_warm
+                .destroy_vcpu(vcpu_warm)
+                .expect("destroy warm vcpu");
+            drop(plat_warm);
+            assert_pid_fully_reaped(p0);
+            assert_pid_fully_reaped(p1);
+        }
+        let warm_deadline = Instant::now() + Duration::from_secs(2);
+        while open_fds().values().any(|t| {
+            t.contains("rvisor-arm64-systrap-shm") || t.contains("rvisor-arm64-systrap-reply")
+        }) && Instant::now() < warm_deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let fds_before = open_fds();
+
+        let plat = SeccompTrapPlatform::new().expect("create plat");
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let mut pids = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            pids.push(run_cycle(&plat, vcpu, i));
+        }
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        drop(plat);
+
+        for pid in pids {
             assert_pid_fully_reaped(pid);
         }
 
-        // Allow `NotifWatcher` epoll loop a brief moment to drop any in-flight `Arc<OwnedFd>`.
-        std::thread::sleep(Duration::from_millis(20));
-        let fds_after = count_open_fds();
+        // `NotifWatcher` may still hold the last space's `Arc<StubProcess>` for one epoll
+        // iteration after `destroy_address_space` returns: wait for the table to settle
+        // instead of sleeping a fixed time. A leaked fd never comes back.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut fds_after = open_fds();
+        while fds_after.len() > fds_before.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+            fds_after = open_fds();
+        }
+        let grown: Vec<_> = fds_after
+            .iter()
+            .filter(|&(fd, target)| fds_before.get(fd) != Some(target))
+            .collect();
         assert!(
-            fds_after <= fds_before + 4,
-            "file descriptor leak across 64 rapid space cycles: before={fds_before}, after={fds_after}"
+            fds_after.len() <= fds_before.len(),
+            "file descriptor leak across 64 rapid space cycles: before={}, after={}, new: {grown:?}",
+            fds_before.len(),
+            fds_after.len()
         );
 
-        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
         host.release_region(mem.id).expect("release mem");
     }
 }
@@ -2522,6 +2663,7 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
 /// space that reused the same OS fd number.
 #[test]
 fn systrap_arm64_notif_watcher_fd_reuse_aba_under_concurrent_space_churn() {
+    let _fds = fd_shared();
     let registry = Arc::new(BackingRegistry::new());
     let host = Arc::new(LinuxHost::with_registry(Arc::clone(&registry)));
     let plat = Arc::new(
@@ -2611,11 +2753,13 @@ fn systrap_arm64_notif_watcher_fd_reuse_aba_under_concurrent_space_churn() {
         let region_id = mem.id;
         churners.push(std::thread::spawn(move || {
             let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("churn vcpu");
+            let mut pids = Vec::with_capacity(24);
             bar.wait();
 
             for iter in 0..24u64 {
                 let space = plat.new_address_space().expect("churn new_address_space");
                 let pid = plat.stub_pid(space).expect("churn stub_pid");
+                pids.push(pid);
                 map_backing(
                     plat.as_ref(),
                     space,
@@ -2658,20 +2802,25 @@ fn systrap_arm64_notif_watcher_fd_reuse_aba_under_concurrent_space_churn() {
                 }
                 plat.destroy_address_space(space)
                     .expect("churn destroy_address_space");
-                assert_pid_fully_reaped(pid);
             }
 
             plat.destroy_vcpu(vcpu).expect("churn destroy_vcpu");
+            pids
         }));
     }
 
+    let mut churn_pids = Vec::new();
     for h in churners {
-        h.join().expect("churn thread panicked");
+        churn_pids.extend(h.join().expect("churn thread panicked"));
     }
     done.store(true, Ordering::Release);
     for h in workers {
         let completed = h.join().expect("worker thread panicked");
         assert!(completed >= 60);
+    }
+    drop(plat);
+    for pid in churn_pids {
+        assert_pid_fully_reaped(pid);
     }
 
     host.release_region(mem.id).expect("release mem");
@@ -2819,6 +2968,7 @@ fn join_or_kick<T>(
 
 #[test]
 fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
+    let _fds = fd_shared();
     for config in [
         SeccompTrapConfig::default(),
         SeccompTrapConfig::pure_futex(),
@@ -2965,6 +3115,7 @@ fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
         plat.destroy_vcpu(vcpu2).expect("destroy vcpu2");
         plat.destroy_address_space(space)
             .expect("destroy_address_space");
+        drop(plat);
         assert_pid_fully_reaped(stub_pid);
         assert_vcpu_process_gone(s0.tid);
         assert_vcpu_process_gone(s1.tid);
@@ -2974,6 +3125,7 @@ fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
 
 #[test]
 fn systrap_arm64_smp_map_protect_unmap_while_vcpus_run_never_expose_stale_mapping() {
+    let _fds = fd_shared();
     const VAL_A: u64 = 0xAAAA_0000_0000_000A;
     const VAL_B: u64 = 0xBBBB_0000_0000_000B;
     const WITNESS: [usize; 2] = [0x000, 0x100];
@@ -3303,6 +3455,7 @@ impl Drop for KillOnDrop {
 /// vCPU child of this stub; it adopts the genuine child or fails closed.
 #[test]
 fn systrap_arm64_forged_spawn_tid_never_adopts_or_signals_a_foreign_process() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
     let (space, _, _) = hostile_space(&plat, &host);
@@ -3365,6 +3518,7 @@ fn systrap_arm64_forged_spawn_tid_never_adopts_or_signals_a_foreign_process() {
 /// write-through to a private file source.
 #[test]
 fn systrap_arm64_forged_mm_ack_never_completes_or_misassociates_a_map() {
+    let _fds = fd_shared();
     const SECRET: u64 = 0x5EC2_E700_0000_0001;
     const MARKER_W: u64 = 0xBAD0_0000_0000_C0DE;
     const MARKER_F: u64 = 0xF11E_0000_0000_BEEF;
@@ -3463,6 +3617,7 @@ fn systrap_arm64_forged_mm_ack_never_completes_or_misassociates_a_map() {
 /// Every map must map exactly its own page.
 #[test]
 fn systrap_arm64_overwritten_mm_recv_fd_never_misassociates_a_map() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
     let (space, stack_host, _) = hostile_space(&plat, &host);
@@ -3517,6 +3672,7 @@ fn systrap_arm64_overwritten_mm_recv_fd_never_misassociates_a_map() {
 /// the kick deadline instead of hanging, and teardown must not wedge.
 #[test]
 fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
+    let _fds = fd_shared();
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
     let (space, stack_host, frame_host) = hostile_space(&plat, &host);
@@ -3553,4 +3709,305 @@ fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
     );
     assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
     let _ = plat.destroy_address_space(space);
+}
+
+fn stub_fds(pid: i32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("stub /proc/fd")
+        .count()
+}
+
+/// The stub keeps backing fds across `map` calls (64-entry fd cache). A released backing is
+/// never served again, even when the warden reuses its fd number; a released region cannot
+/// be mapped from the cache; with more live backings than cache entries every map still gets
+/// its own backing; and the stub's fd table stays bounded and drops released backings.
+#[test]
+fn systrap_arm64_map_fd_cache_is_never_stale_and_bounded() {
+    let _fds = fd_shared();
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    let load = |va: u64| run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [va, 0]);
+    let page = |value: u64| {
+        let p = host.alloc_backing(PAGE_SIZE as usize).expect("page");
+        write_region_bytes(p.base, 0, &value.to_le_bytes());
+        p
+    };
+    let map = |va: u64, region: RegionId| {
+        map_backing(plat.as_ref(), space, va, region, 0, PAGE_SIZE, Prot::READ)
+    };
+    let va = 0x0100_0000u64;
+
+    // Map, hit, unmap, release: the next backing (often on the same host fd) is never stale.
+    for round in 0..100u64 {
+        let p = page(0x5eed_0000 + round);
+        for _ in 0..2 {
+            map(va, p.id).expect("map");
+            assert_eq!(
+                load(va),
+                (Ok(Exit::Syscall), 0x5eed_0000 + round),
+                "round {round}"
+            );
+        }
+        plat.unmap(space, GuestRange::new(va, PAGE_SIZE))
+            .expect("unmap");
+        host.release_region(p.id).expect("release");
+    }
+    assert!(
+        stub_fds(pid) <= 4,
+        "dead cache fds stay open: {}",
+        stub_fds(pid)
+    );
+
+    // Released while still mapped: the guest keeps its pages, but the region cannot be
+    // mapped again, and the next backing at the same address is its own.
+    let p = page(0xdead);
+    map(va, p.id).expect("map");
+    host.release_region(p.id).expect("release");
+    assert!(map(va + PAGE_SIZE, p.id).is_err(), "released region mapped");
+    assert!(
+        matches!(load(va + PAGE_SIZE).0, Ok(Exit::Fault { addr, .. }) if addr == va + PAGE_SIZE),
+        "nothing may be mapped from a released region"
+    );
+    assert_eq!(load(va), (Ok(Exit::Syscall), 0xdead));
+    let q = page(0xbeef);
+    map(va, q.id).expect("map q");
+    assert_eq!(load(va), (Ok(Exit::Syscall), 0xbeef));
+
+    // More live backings than cache entries: eviction never mixes them up.
+    let pages: Vec<_> = (0..80u64).map(|i| page(0xc000 + i)).collect();
+    for round in 0..2 {
+        for (i, p) in pages.iter().enumerate() {
+            let at = 0x0200_0000 + i as u64 * 0x1_0000;
+            map(at, p.id).expect("map");
+            assert_eq!(
+                load(at),
+                (Ok(Exit::Syscall), 0xc000 + i as u64),
+                "round {round} page {i}"
+            );
+        }
+        assert!(
+            stub_fds(pid) <= 2 + 64,
+            "fd cache unbounded: {}",
+            stub_fds(pid)
+        );
+    }
+    for p in &pages {
+        host.release_region(p.id).expect("release");
+    }
+    host.release_region(q.id).expect("release q");
+    let r = page(0x1234);
+    map(va, r.id).expect("map r");
+    assert_eq!(load(va), (Ok(Exit::Syscall), 0x1234));
+    assert!(
+        stub_fds(pid) <= 4,
+        "released backings still pinned: {}",
+        stub_fds(pid)
+    );
+    plat.destroy_address_space(space).expect("destroy");
+    host.release_region(r.id).expect("release r");
+}
+
+unsafe extern "C" {
+    fn prlimit(
+        pid: core::ffi::c_int,
+        resource: core::ffi::c_int,
+        new_limit: *const [u64; 2],
+        old_limit: *mut [u64; 2],
+    ) -> core::ffi::c_int;
+}
+
+/// Set the soft limit only (raising a hard limit needs `CAP_SYS_RESOURCE`).
+fn set_stub_rlimit(pid: i32, resource: i32, cur: u64) {
+    let mut old = [0u64; 2];
+    // SAFETY: `old` is a valid writable `struct rlimit`; no new value is passed.
+    let rc = unsafe { prlimit(pid, resource, std::ptr::null(), &mut old) };
+    assert_eq!(rc, 0, "prlimit({pid}, {resource}) get");
+    let lim = [cur.min(old[1]), old[1]];
+    // SAFETY: `lim` is a valid `struct rlimit`; no old value is requested.
+    let rc = unsafe { prlimit(pid, resource, &lim, std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "prlimit({pid}, {resource}, {cur})");
+}
+
+fn stub_fd_numbers(pid: i32) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("stub /proc/fd")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Review m1 of #485: a cache install whose `dup3` succeeds but whose `mmap` fails (here
+/// the stub's `RLIMIT_AS` is its current size) must not leave the backing at a cache fd the
+/// warden records as free.
+#[test]
+fn systrap_arm64_failed_cache_install_leaves_no_untracked_fd() {
+    let _fds = fd_shared();
+    const RLIMIT_AS: i32 = 9;
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    let before = stub_fd_numbers(pid);
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    let vm_kib: u64 = status_field(&status, "VmSize:")
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .expect("VmSize");
+
+    let a = host.alloc_backing(PAGE_SIZE as usize).expect("a");
+    set_stub_rlimit(pid, RLIMIT_AS, vm_kib * 1024);
+    let res = map_backing(
+        plat.as_ref(),
+        space,
+        0x0100_0000,
+        a.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    );
+    set_stub_rlimit(pid, RLIMIT_AS, u64::MAX);
+    assert!(res.is_err(), "map under RLIMIT_AS = VmSize: {res:?}");
+    assert_eq!(
+        stub_fd_numbers(pid),
+        before,
+        "untracked cache fd left in the stub"
+    );
+
+    let b = host.alloc_backing(PAGE_SIZE as usize).expect("b");
+    write_region_bytes(b.base, 0, &0xbbbbu64.to_le_bytes());
+    map_backing(
+        plat.as_ref(),
+        space,
+        0x0100_0000,
+        b.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map b");
+    assert_eq!(
+        run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [0x0100_0000, 0]),
+        (Ok(Exit::Syscall), 0xbbbb)
+    );
+    plat.destroy_address_space(space).expect("destroy");
+    host.release_region(a.id).expect("release a");
+    host.release_region(b.id).expect("release b");
+}
+
+/// Review m2 of #485: with the stub's `RLIMIT_NOFILE` below the cache fds, `dup3` fails;
+/// every map must then fall back to the uncached path instead of failing for good.
+#[test]
+fn systrap_arm64_low_nofile_limit_falls_back_to_uncached_map() {
+    let _fds = fd_shared();
+    const RLIMIT_NOFILE: i32 = 7;
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    set_stub_rlimit(pid, RLIMIT_NOFILE, 18);
+    let mut pages = Vec::new();
+    for i in 0..6u64 {
+        let p = host.alloc_backing(PAGE_SIZE as usize).expect("page");
+        write_region_bytes(p.base, 0, &(0x100 + i).to_le_bytes());
+        let va = 0x0100_0000 + i * 0x1_0000;
+        map_backing(plat.as_ref(), space, va, p.id, 0, PAGE_SIZE, Prot::READ)
+            .unwrap_or_else(|e| panic!("map {i} with RLIMIT_NOFILE=18: {e:?}"));
+        assert_eq!(
+            run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [va, 0]),
+            (Ok(Exit::Syscall), 0x100 + i)
+        );
+        pages.push(p);
+    }
+    plat.destroy_address_space(space).expect("destroy");
+    for p in pages {
+        host.release_region(p.id).expect("release");
+    }
+}
+
+/// `DyingStubs` sweeps killed stubs without blocking on subsequent space creations and
+/// destructions, keeps unreaped stubs bounded by `MAX_DYING_STUBS` (8) during a rapid
+/// create/destroy storm, never reuses a stub across spaces, and reaps all remaining live
+/// and dying stubs synchronously on `SeccompTrapPlatform::drop` with zero zombies.
+#[test]
+fn systrap_arm64_dying_stubs_sweep_bounded_and_reap_cleanly_on_drop() {
+    let _fds = fd_shared();
+    let host = LinuxHost::new();
+    let plat = SeccompTrapPlatform::new().expect("platform");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x00d0_0000u64;
+    let stack_va = 0x00d1_0000u64;
+    write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
+
+    // 1. Fresh stub after a destroyed space's guest ran, swept on the next space creation.
+    let s1 = plat.new_address_space().expect("space 1");
+    let pid1 = plat.stub_pid(s1).expect("pid 1");
+    map_backing(
+        &plat,
+        s1,
+        code_va,
+        mem.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    map_backing(
+        &plat,
+        s1,
+        stack_va,
+        mem.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+    let mut r = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    r.pt.x[0] = 42;
+    assert_eq!(plat.run(vcpu, s1, &mut r), Ok(Exit::Syscall));
+    assert_eq!(r.pt.x[0], 42);
+    plat.destroy_address_space(s1).expect("destroy s1");
+    assert_pid_reapable_or_gone(pid1);
+
+    let s2 = plat.new_address_space().expect("space 2");
+    assert_pid_fully_reaped(pid1);
+    let pid2 = plat.stub_pid(s2).expect("pid 2");
+    assert_ne!(pid1, pid2);
+    plat.destroy_address_space(s2).expect("destroy s2");
+    plat.destroy_vcpu(vcpu).expect("destroy vcpu");
+
+    // 2. A 64-space create/destroy storm keeps unreaped stubs bounded by MAX_DYING_STUBS (8),
+    //    allowing at most 9 (the 8 held + the one just killed).
+    let mut pids = vec![pid2];
+    for _ in 0..64 {
+        let s = plat.new_address_space().expect("storm space");
+        pids.push(plat.stub_pid(s).expect("storm pid"));
+        plat.destroy_address_space(s).expect("storm destroy");
+        let unreaped = pids.iter().filter(|&&p| is_our_child(p)).count();
+        assert!(
+            unreaped <= 9,
+            "{unreaped} destroyed stubs still unreaped (limit MAX_DYING_STUBS=8)"
+        );
+    }
+
+    // 3. Create one more live space and drop the platform immediately; every dying and live
+    //    stub must be reaped synchronously by `Drop` with zero zombies.
+    let live = plat.new_address_space().expect("live space");
+    pids.push(plat.stub_pid(live).expect("live pid"));
+    drop(plat);
+
+    for pid in pids {
+        assert_pid_fully_reaped(pid);
+    }
+    host.release_region(mem.id).expect("release mem");
 }

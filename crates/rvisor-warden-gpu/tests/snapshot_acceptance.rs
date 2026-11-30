@@ -73,6 +73,8 @@ fn h100_gpu(host_minor: u32, host_gpu_id: u32, uuid_byte: u8) -> HostGpuConfig {
         uuid: GpuUuid([uuid_byte; 16]),
         total_vram_bytes: 80 * 1024 * 1024 * 1024,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     }
 }
 

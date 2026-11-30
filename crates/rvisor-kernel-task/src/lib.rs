@@ -51,6 +51,7 @@ pub mod regs;
 pub mod resources;
 pub mod restart;
 pub mod signal;
+pub mod snapshot;
 pub mod stw;
 pub mod tables;
 pub mod wait;
@@ -71,10 +72,11 @@ pub use futex::{
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
     ForkOptions, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE, ProcessLifecycleState,
-    ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WCONTINUED, WEXITED, WNOHANG,
-    WNOWAIT, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult,
-    make_sigchld_info, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
-    wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
+    ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WALL, WCLONE, WCONTINUED,
+    WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED,
+    WaitChildError, WaitChildResult, make_sigchld_info, wcoredump, wexitstatus, wifcontinued,
+    wifexited, wifsignaled, wifstopped, wstatus_exited, wstatus_signaled, wstatus_stopped,
+    wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{
@@ -92,6 +94,13 @@ pub use signal::{
     PendingSignalQueue, PlainSigAction, QueuedSigInfo, SignalActionTable, SignalDisposition,
     SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
     is_uncatchable, is_valid_signal,
+};
+pub use snapshot::{
+    MAX_SNAPSHOT_ACTIONS_PER_TABLE, MAX_SNAPSHOT_CHILDREN_PER_GROUP,
+    MAX_SNAPSHOT_MEMBERS_PER_GROUP, MAX_SNAPSHOT_PENDING_PER_QUEUE, MAX_SNAPSHOT_SIGNAL_HANDLERS,
+    MAX_SNAPSHOT_TASKS, MAX_SNAPSHOT_THREAD_GROUPS, ProcessSnapshotState, RestoredTaskTree,
+    SignalHandlersSnapshot, TASK_TREE_SNAPSHOT_MAGIC, TaskResourceIds, TaskSnapshot,
+    TaskTreeSnapshot, TaskTreeSnapshotError, ThreadGroupLifecycleSnapshot, ThreadGroupSnapshot,
 };
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{

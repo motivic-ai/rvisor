@@ -592,8 +592,9 @@ step=l2_wakeup_bench exit=101
   machine is recorded above.
 - A quiet host: other agents were compiling throughout (load figures above).
 - Cross-process warden/switch (`SCM_RIGHTS`); both pumps and the switch run in one process.
-- A production switch loop: `Switch` has no blocking wait yet (`run_until` sleeps, the bench loop
-  spins), so the switch hop here is a spinning thread.
+- The production switch loop: when this was measured `Switch` had no blocking wait (`run_until`
+  slept 1 ms, the bench loop spins), so the switch hop here is a spinning thread. `Switch::run`
+  (PR `#342`, `## Switch Loop` below) now blocks in epoll.
 
 ### Raw Output
 
@@ -978,3 +979,509 @@ Invocation 3:
 | ring ChaCha20-Poly1305, MAC only | 1133.8 [951.6-1180.6] (10.58 Gbps) | 31558.1 [26902.7-32772.3] (16.48 Gbps) | 49975.0 [42134.9-51161.1] (10.41 Gbps) |
 | ring ChaCha20-Poly1305, encrypt | 1444.5 [1266.1-1558.2] (8.31 Gbps) | 44313.9 [40555.3-49647.1] (11.73 Gbps) | 61890.8 [55087.8-72189.7] (8.40 Gbps) |
 ```
+
+## Internet egress through the host-socket uplink (`egress_uplink_3col`)
+
+TCP connection set-up time and bulk goodput, both directions, from a client to a host-kernel TCP
+server on the same machine; the uplink's CPU time per GB, and where the rvisor column's time goes.
+
+### Environment & reproduction
+
+- **Command**: `cargo bench -p rvisor-worker-switch --bench egress_uplink_3col` (one invocation,
+  5 trials, the four columns interleaved within each trial). `-- rvisor-only` runs only the last
+  column; `uplink-send-buffer=<bytes>` sets `HostUplinkConfig::stack_send_buffer` (called `send_buffer`
+  at the recorded commit).
+- **Commit**: `a793791` (branch `net-egress-uplink`, after PR 342's event-driven `Switch::run`
+  and the PR 411 review fixes). An earlier record at `587eed4`, under the polling switch loop
+  and before the review fixes, is in git history.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58. Shared with other agents: 1-minute load average 26 before and 25 after the
+  full run, 23 after the send-buffer runs.
+- **`runsc`**: `release-20261123.2`, `--platform=systrap --network=sandbox`, inside
+  `unshare -Urn` with a veth pair (mtu 1500) to a peer namespace that holds the server.
+- **Workload per trial and column**: 200 connects (`connect()` to established, then close), one
+  64 MiB upload answered with one byte, one 64 MiB download ended by the server's FIN.
+
+Columns:
+
+1. native Linux, loopback: the benchmark binary's client against the server on `127.0.0.1`.
+2. native Linux, veth: the same client in the peer namespace, server on `10.200.0.1`.
+3. `runsc --network=sandbox`: the same client binary inside gVisor in the peer namespace, over the
+   same veth (gVisor's netstack on `AF_PACKET`).
+4. rvisor: a guest-side `NetStack` behind its shared-memory NIC and `WardenShmNicPump`, the
+   `Switch` driven by `Switch::run` (one epoll set), the `HostSocketUplink`, and the server on
+   `127.0.0.1` (an uplink redirect maps the dialled `198.51.100.10` to it). The guest stack is
+   driven in-process and its reader polls with `yield`; no warden, no syscall platform. Uplink CPU
+   is the gateway thread's on-CPU time (`/proc/self/task/<tid>/schedstat`); "busy" is that over
+   the transfer's wall time.
+
+### Summary (median [min-max] over 5 trials)
+
+| metric | native Linux (loopback) | native Linux (veth mtu 1500) | runsc systrap --network=sandbox (veth mtu 1500) | rvisor guest stack -> switch -> uplink (host leg loopback) |
+|---|---:|---:|---:|---:|
+| connect p50 (us) | 26.0 [20.2-30.1] | 22.7 [18.1-23.1] | 350.6 [333.2-418.0] | 245.1 [236.3-255.2] |
+| connect p90 (us) | 34.5 [22.9-55.7] | 39.0 [21.1-43.0] | 541.8 [494.0-614.0] | 303.6 [293.1-330.2] |
+| upload goodput (Mbit/s) | 18411.1 [8811.6-30830.6] | 20941.0 [17110.3-27162.1] | 16040.6 [12702.4-16333.5] | 4237.9 [3219.5-4276.0] |
+| download goodput (Mbit/s) | 25687.1 [19853.0-31116.8] | 33719.1 [25174.9-36235.7] | 13633.6 [12971.1-16996.0] | 1108.1 [1063.7-1206.9] |
+| uplink CPU, upload (ms/GB) | n/a | n/a | n/a | 1450.1 [1395.4-1583.1] |
+| uplink CPU, download (ms/GB) | n/a | n/a | n/a | 716.3 [624.5-798.1] |
+| uplink thread busy, upload (%) | n/a | n/a | n/a | 77.4 [57.1-77.9] |
+| uplink thread busy, download (%) | n/a | n/a | n/a | 9.6 [8.3-12.0] |
+
+### What the numbers say, and what they do not decide
+
+- Set-up through the uplink (the guest's SYN is held until the host connect succeeds, so this
+  includes the host-side handshake) is 0.25 ms at the median, below `runsc`'s 0.35 ms in the same
+  run and an order of magnitude above native.
+- Upload through the uplink reaches 4.2 Gbit/s, with the gateway thread busy 57-78 % of the
+  transfer: the uplink is busiest in this direction. Download stays at
+  1.06-1.21 Gbit/s with the gateway 8-12 % busy; see "Attribution".
+- Upload against download CPU per GB of the gateway thread: 1395-1583 against 625-798 ms/GB in
+  this run, upload higher in every trial. The earlier record's ranges overlapped; this one does
+  not, at a load average of about 25 instead of 80.
+- Feeding each pass's frames to a sandbox's stack in one `process_rx_batch` call (commit
+  `cd5e7c5`) was compared with one call per frame in three interleaved before/after pairs at a
+  load average of about 150-188: lower upload CPU medians after in each pair, ranges overlapping.
+  Nothing is decided; the batch stays because it is one stack call per sandbox and pass.
+- Not measured: ICMP (not carried), IPv6 (not carried), many concurrent flows or sandboxes,
+  a real internet path (see `docs/swaths/network.md` for the one manual fetch).
+
+### Attribution of the rvisor download
+
+Each rvisor transfer prints a `probe` line: on-CPU and run-queue wait of each thread name over the
+transfer's wall time, frames each way through the switch, the sandbox pump's stack calls, the
+uplink's relay turns and how they ended, the guest reader's polls, the uplink's `TCP_INFO` sample
+of the latest gateway connection that filled its send buffer, and the guest connection's
+`TCP_INFO`. Measured in the full run above and in six back-to-back `-- rvisor-only` invocations
+at the same commit, alternating `uplink-send-buffer=262144` and `=1048576`:
+
+- **Not the switch loop's CPU or scheduling.** Under `Switch::run` its thread is 1-3 % on CPU
+  with 0-3 % run-queue wait during downloads. Its wake on each guest acknowledgement is on the
+  path named below and was not measured.
+- **Not the gateway's CPU, the NIC ring, or congestion control.** The gateway thread is 7-12 % on
+  CPU, `nic_full` stays 0, and the gateway connection's congestion window (about 1000-1330
+  segments at 256 KiB) is far above what is in flight.
+- **The gateway is ACK-clocked.** At 256 KiB, 96-99 % of its relay turns end with its send buffer
+  towards the guest full. In flight is exactly that buffer: 182 segments (263 KB) at 256 KiB. Each turn
+  sends what one guest acknowledgement frees: about 560-640 turns and 545-670 guest frames per
+  64 MiB, so about 110 KB per acknowledgement, every 0.8 ms.
+- **A 4x window helps 2-9 %.** With a 1 MiB send buffer, in flight rises to 725 segments
+  (1.05 MB) and only 55-70 % of turns end on a full buffer. Download medians go from 1077-1134 to
+  1137-1200 Mbit/s over three invocations each; the two sets do not overlap. The round trip
+  implied by in flight over goodput grows from about 1.9 ms to about 7 ms, so something after the
+  gateway's send queues; the window is not what binds.
+- **The guest side receives in small, late batches.** The pump's RX thread wakes 390-780 times
+  per 64 MiB at 256 KiB and finds about 2.5-5 frames of 33 KB each time. The guest reader finds nothing in all
+  but a few hundred of several hundred thousand polls. The guest's receive window is not the
+  limit (`rcv_space` 4 MiB), and the guest's `srtt` reads 1.0-1.1 ms (millisecond-granular
+  timestamps).
+- **What this decides.** The download limit lies on the path from the gateway's emitted frames
+  through the NIC ring, the pump's RX wake, the guest stack and its acknowledgement back. It
+  does not lie in the uplink's CPU, its window or its congestion control. Which stage on that path
+  is not yet located: the next measurement is per-frame timestamps at gateway emit, pump RX and
+  guest ACK emit. The 256 KiB send buffer stays, since 4x the per-flow memory bought 2-9 %.
+- **Slow uploads** (98-191 Mbit/s in three of five trials of an earlier run at `67ded18`, under a
+  load average of about 80) coincided with 64-128 guest retransmissions while the uplink dropped
+  nothing. The runs at `a793791` (load about 25) had none: uploads were 3.2-4.3 Gbit/s, and the
+  switch, pump and uplink counted no drops. Whether those were spurious timeouts under scheduling
+  stalls or uncounted drops is open.
+
+<details><summary>Raw output, full run (commit a793791)</summary>
+
+```
+egress_uplink_3col: 5 interleaved trials; 200 connects, 64 MiB each way
+trial 0 native loopback: Sample { connect_p50_us: 30.127000000000002, connect_p90_us: 52.608999999999995, up_mbps: 8811.632444583334, down_mbps: 25375.189934299797, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 0 native veth: Sample { connect_p50_us: 23.1, connect_p90_us: 38.0, up_mbps: 27162.1, down_mbps: 36235.7, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 0 runsc sandbox veth: Sample { connect_p50_us: 363.2, connect_p90_us: 590.7, up_mbps: 12702.4, down_mbps: 13087.8, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+probe upload: wall 137.4 ms; egress_uplink_3 cpu 87% runq 1%; rvisor-uplink cpu 77% runq 1%; switch-loop cpu 38% runq 2%; rvisor-warden-n cpu 53% runq 3%; frames guest->uplink 46350, uplink->guest 773; pump rx 709 batches 773 frames 52 B avg, stack rx 14%; pump tx 1644 drains 46350 frames, stack tx 49%; uplink relay turns 791, ended on a full send buffer to the guest 0, on a full host socket 0; guest app reads 1 (empty polls 887); gateway flow at its last full send buffer: cwnd 0 segs, unacked 0 segs, srtt 0 us, mss 0
+probe upload guest TCP_INFO: srtt 1000 us, rttvar 0 us, cwnd 1550 segs, unacked 0, rcv_rtt 1000 us, rcv_space 262144 B, retrans total 0, rto 200000 us
+probe download: wall 503.6 ms; egress_uplink_3 cpu 95% runq 3%; rvisor-uplink cpu 10% runq 5%; switch-loop cpu 2% runq 2%; rvisor-warden-n cpu 8% runq 5%; bench-server cpu 3% runq 1%; frames guest->uplink 574, uplink->guest 2051; pump rx 641 batches 2051 frames 32772 B avg, stack rx 4%; pump tx 1883 drains 574 frames, stack tx 3%; uplink relay turns 581, ended on a full send buffer to the guest 570, on a full host socket 0; guest app reads 659 (empty polls 671046); gateway flow at its last full send buffer: cwnd 1138 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+trial 0 rvisor uplink: Sample { connect_p50_us: 245.134, connect_p90_us: 298.014, up_mbps: 3912.6973587774423, down_mbps: 1066.6397037964039, up_cpu_ms_per_gb: Some(1583.1269025802612), down_cpu_ms_per_gb: Some(716.3403928279876), up_busy_pct: Some(77.42870562919127), down_busy_pct: Some(9.550963805293055) }
+trial 1 native loopback: Sample { connect_p50_us: 26.038999999999998, connect_p90_us: 55.665000000000006, up_mbps: 18407.67967900808, down_mbps: 19853.026101247193, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 1 native veth: Sample { connect_p50_us: 22.8, connect_p90_us: 40.7, up_mbps: 17110.3, down_mbps: 25174.9, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 1 runsc sandbox veth: Sample { connect_p50_us: 418.0, connect_p90_us: 614.0, up_mbps: 15207.2, down_mbps: 12971.1, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+probe upload: wall 167.0 ms; egress_uplink_3 cpu 77% runq 14%; rvisor-uplink cpu 57% runq 19%; switch-loop cpu 35% runq 13%; rvisor-warden-n cpu 38% runq 22%; frames guest->uplink 46357, uplink->guest 1024; pump rx 799 batches 1024 frames 52 B avg, stack rx 14%; pump tx 1722 drains 46357 frames, stack tx 44%; uplink relay turns 1116, ended on a full send buffer to the guest 0, on a full host socket 0; guest app reads 1 (empty polls 752); gateway flow at its last full send buffer: cwnd 1138 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe upload guest TCP_INFO: srtt 1000 us, rttvar 0 us, cwnd 2051 segs, unacked 0, rcv_rtt 1000 us, rcv_space 262144 B, retrans total 0, rto 200000 us
+probe download: wall 505.0 ms; egress_uplink_3 cpu 94% runq 4%; rvisor-uplink cpu 8% runq 5%; switch-loop cpu 2% runq 1%; rvisor-warden-n cpu 8% runq 8%; bench-server cpu 2% runq 2%; frames guest->uplink 671, uplink->guest 2038; pump rx 597 batches 2038 frames 32980 B avg, stack rx 4%; pump tx 1910 drains 671 frames, stack tx 3%; uplink relay turns 615, ended on a full send buffer to the guest 610, on a full host socket 0; guest app reads 818 (empty polls 625299); gateway flow at its last full send buffer: cwnd 1330 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1125 us, rttvar 625 us, cwnd 10 segs, unacked 0, rcv_rtt 1125 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+trial 1 rvisor uplink: Sample { connect_p50_us: 246.797, connect_p90_us: 303.625, up_mbps: 3219.4980052722995, down_mbps: 1063.6647366145162, up_cpu_ms_per_gb: Some(1420.0208783149717), down_cpu_ms_per_gb: Some(624.5270669460297), up_busy_pct: Some(57.14692981475088), down_busy_pct: Some(8.303592727147311) }
+trial 2 native loopback: Sample { connect_p50_us: 26.038999999999998, connect_p90_us: 34.474999999999994, up_mbps: 30830.58808125612, down_mbps: 25687.072496874705, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 2 native veth: Sample { connect_p50_us: 18.1, connect_p90_us: 21.1, up_mbps: 17749.9, down_mbps: 33719.1, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 2 runsc sandbox veth: Sample { connect_p50_us: 350.6, connect_p90_us: 541.8, up_mbps: 16333.5, down_mbps: 13633.6, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+probe upload: wall 125.7 ms; egress_uplink_3 cpu 86% runq 0%; rvisor-uplink cpu 77% runq 0%; switch-loop cpu 36% runq 0%; rvisor-warden-n cpu 55% runq 0%; frames guest->uplink 46350, uplink->guest 744; pump rx 699 batches 744 frames 52 B avg, stack rx 14%; pump tx 1576 drains 46350 frames, stack tx 48%; uplink relay turns 755, ended on a full send buffer to the guest 0, on a full host socket 0; guest app reads 1 (empty polls 658); gateway flow at its last full send buffer: cwnd 1330 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe upload guest TCP_INFO: srtt 1101 us, rttvar 194 us, cwnd 1492 segs, unacked 0, rcv_rtt 1101 us, rcv_space 262144 B, retrans total 0, rto 200000 us
+probe download: wall 445.0 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 12% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 11% runq 0%; bench-server cpu 3% runq 0%; frames guest->uplink 548, uplink->guest 2024; pump rx 456 batches 2024 frames 33208 B avg, stack rx 5%; pump tx 1569 drains 548 frames, stack tx 3%; uplink relay turns 575, ended on a full send buffer to the guest 560, on a full host socket 0; guest app reads 728 (empty polls 726180); gateway flow at its last full send buffer: cwnd 1097 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+trial 2 rvisor uplink: Sample { connect_p50_us: 236.257, connect_p90_us: 293.104, up_mbps: 4276.0135750596255, down_mbps: 1206.8607083422062, up_cpu_ms_per_gb: Some(1450.07748901844), down_cpu_ms_per_gb: Some(798.1283068656921), up_busy_pct: Some(77.50688784914031), down_busy_pct: Some(12.040371172148687) }
+trial 3 native loopback: Sample { connect_p50_us: 20.177999999999997, connect_p90_us: 22.934, up_mbps: 22827.799039003465, down_mbps: 31116.774965942994, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 3 native veth: Sample { connect_p50_us: 20.3, connect_p90_us: 39.0, up_mbps: 20941.0, down_mbps: 30067.3, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 3 runsc sandbox veth: Sample { connect_p50_us: 335.1, connect_p90_us: 508.2, up_mbps: 16045.2, down_mbps: 16996.0, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+probe upload: wall 126.0 ms; egress_uplink_3 cpu 87% runq 0%; rvisor-uplink cpu 74% runq 1%; switch-loop cpu 37% runq 0%; rvisor-warden-n cpu 55% runq 2%; frames guest->uplink 46349, uplink->guest 742; pump rx 691 batches 742 frames 52 B avg, stack rx 13%; pump tx 1552 drains 46349 frames, stack tx 49%; uplink relay turns 748, ended on a full send buffer to the guest 0, on a full host socket 0; guest app reads 1 (empty polls 1190); gateway flow at its last full send buffer: cwnd 1097 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe upload guest TCP_INFO: srtt 1000 us, rttvar 0 us, cwnd 1488 segs, unacked 0, rcv_rtt 1000 us, rcv_space 262144 B, retrans total 0, rto 200000 us
+probe download: wall 484.7 ms; egress_uplink_3 cpu 96% runq 0%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 11% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 549, uplink->guest 2030; pump rx 456 batches 2030 frames 33110 B avg, stack rx 5%; pump tx 1572 drains 549 frames, stack tx 3%; uplink relay turns 583, ended on a full send buffer to the guest 578, on a full host socket 0; guest app reads 737 (empty polls 760349); gateway flow at its last full send buffer: cwnd 1082 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+trial 3 rvisor uplink: Sample { connect_p50_us: 243.27100000000002, connect_p90_us: 330.165, up_mbps: 4267.2559746668485, down_mbps: 1108.105132647278, up_cpu_ms_per_gb: Some(1395.3556269407272), down_cpu_ms_per_gb: Some(760.8762681484222), up_busy_pct: Some(74.4292454480978), down_busy_pct: Some(10.539136225559666) }
+trial 4 native loopback: Sample { connect_p50_us: 21.48, connect_p90_us: 24.355999999999998, up_mbps: 18411.147835569835, down_mbps: 25999.791273660234, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 4 native veth: Sample { connect_p50_us: 22.7, connect_p90_us: 43.0, up_mbps: 21236.2, down_mbps: 35269.3, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+trial 4 runsc sandbox veth: Sample { connect_p50_us: 333.2, connect_p90_us: 494.0, up_mbps: 16040.6, down_mbps: 16157.9, up_cpu_ms_per_gb: None, down_cpu_ms_per_gb: None, up_busy_pct: None, down_busy_pct: None }
+probe upload: wall 126.8 ms; egress_uplink_3 cpu 87% runq 0%; rvisor-uplink cpu 78% runq 0%; switch-loop cpu 37% runq 1%; rvisor-warden-n cpu 54% runq 0%; frames guest->uplink 46348, uplink->guest 744; pump rx 703 batches 744 frames 52 B avg, stack rx 14%; pump tx 1625 drains 46348 frames, stack tx 47%; uplink relay turns 754, ended on a full send buffer to the guest 0, on a full host socket 0; guest app reads 1 (empty polls 826); gateway flow at its last full send buffer: cwnd 1082 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe upload guest TCP_INFO: srtt 1000 us, rttvar 0 us, cwnd 1492 segs, unacked 0, rcv_rtt 1000 us, rcv_space 262144 B, retrans total 0, rto 200000 us
+probe download: wall 477.1 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 10% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 545, uplink->guest 2037; pump rx 438 batches 2037 frames 32996 B avg, stack rx 4%; pump tx 1526 drains 545 frames, stack tx 3%; uplink relay turns 598, ended on a full send buffer to the guest 593, on a full host socket 0; guest app reads 727 (empty polls 809184); gateway flow at its last full send buffer: cwnd 1054 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+trial 4 rvisor uplink: Sample { connect_p50_us: 255.243, connect_p90_us: 319.234, up_mbps: 4237.927671334653, down_mbps: 1125.8189599749214, up_cpu_ms_per_gb: Some(1471.2680727243423), down_cpu_ms_per_gb: Some(682.0494085550307), up_busy_pct: Some(77.93909596687116), down_busy_pct: Some(9.598301947386688) }
+uplink stats: HostUplinkStats { tcp_opened: 1010, tcp_open: 0, udp_opened: 0, udp_open: 0, udp_evicted: 0, refused_destination: 0, refused_capacity: 0, connect_failed: 0, bytes_to_host: 335544410, bytes_to_sandbox: 335544325, inbox_drops: 0, unsupported_frames: 0, sandboxes: 1, nic_full: 0, relay_turns: 9392, sandbox_send_full: 2911, send_full_cwnd: 1054, send_full_unacked: 182, send_full_srtt_us: 1000, send_full_mss: 1448, host_write_full: 0, loop_passes: 11509, max_flows: 4096, running: true, cpu_ns: Some(934470210) }
+switch stats: SwitchStats { local_forwarded_frames: 0, tunnel_tx_datagrams: 0, tunnel_rx_datagrams: 0, gso_segments_emitted: 0, gro_frames_delivered: 0, egress_forwarded_datagrams: 0, egress_uplink_frames: 238671, egress_return_frames: 17227, egress_return_drops: 0, dns_queries_handled: 0, control_endpoint_delivered: 0, control_prefix_drops: 0, unauthenticated_control_drops: 0, cross_tenant_drops: 0, spoofed_egress_drops: 0, egress_policy_drops: 0, stale_epoch_drops: 0, lease_fenced_drops: 0, rate_limited_drops: 0, crypto_auth_drops: 0, tunnel_recv_errors: 0, moved_control_sent: 0, moved_control_received: 0, move_out_drained_frames: 0, move_out_stragglers_forwarded: 0, move_in_buffered_frames: 0, move_in_delivered_frames: 0, loop_passes: 11002 }
+pump stats: WardenNicPumpStats { rx_frames: 17227, rx_bytes: 336448209, tx_frames: 238671, tx_bytes: 347963382, timer_polls: 1620, tx_wakeups: 10276 }
+runsc: runsc version release-20261123.2
+```
+
+</details>
+
+<details><summary>Raw output, send buffer 256 KiB against 1 MiB (commit a793791)</summary>
+
+```
+== uplink-send-buffer=262144 run 1
+probe download: wall 473.7 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 8% runq 0%; bench-server cpu 1% runq 1%; frames guest->uplink 545, uplink->guest 2034; pump rx 419 batches 2034 frames 33045 B avg, stack rx 4%; pump tx 1532 drains 545 frames, stack tx 2%; uplink relay turns 575, ended on a full send buffer to the guest 567, on a full host socket 0; guest app reads 755 (empty polls 803305); gateway flow at its last full send buffer: cwnd 1058 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 481.0 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 8% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 526, uplink->guest 2045; pump rx 394 batches 2045 frames 32868 B avg, stack rx 3%; pump tx 1474 drains 526 frames, stack tx 2%; uplink relay turns 564, ended on a full send buffer to the guest 554, on a full host socket 0; guest app reads 703 (empty polls 810062); gateway flow at its last full send buffer: cwnd 1022 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 483.6 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 10% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 534, uplink->guest 2030; pump rx 432 batches 2030 frames 33110 B avg, stack rx 4%; pump tx 1525 drains 534 frames, stack tx 2%; uplink relay turns 584, ended on a full send buffer to the guest 577, on a full host socket 0; guest app reads 704 (empty polls 834830); gateway flow at its last full send buffer: cwnd 1046 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 469.2 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 518, uplink->guest 2029; pump rx 405 batches 2029 frames 33126 B avg, stack rx 3%; pump tx 1444 drains 518 frames, stack tx 2%; uplink relay turns 573, ended on a full send buffer to the guest 567, on a full host socket 0; guest app reads 673 (empty polls 805407); gateway flow at its last full send buffer: cwnd 1012 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 469.3 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 1% runq 0%; frames guest->uplink 539, uplink->guest 2030; pump rx 447 batches 2030 frames 33110 B avg, stack rx 3%; pump tx 1556 drains 539 frames, stack tx 2%; uplink relay turns 578, ended on a full send buffer to the guest 573, on a full host socket 0; guest app reads 740 (empty polls 815010); gateway flow at its last full send buffer: cwnd 1054 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+| upload goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 4533.5 [4298.8-4965.0] |
+| download goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 1133.8 [1110.5-1144.6] |
+== uplink-send-buffer=1048576 run 1
+probe download: wall 438.3 ms; egress_uplink_3 cpu 99% runq 0%; rvisor-uplink cpu 7% runq 0%; switch-loop cpu 1% runq 0%; rvisor-warden-n cpu 6% runq 0%; bench-server cpu 1% runq 0%; frames guest->uplink 455, uplink->guest 1620; pump rx 316 batches 1620 frames 41477 B avg, stack rx 3%; pump tx 1166 drains 455 frames, stack tx 2%; uplink relay turns 432, ended on a full send buffer to the guest 272, on a full host socket 0; guest app reads 606 (empty polls 762840); gateway flow at its last full send buffer: cwnd 826 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 448.5 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 9% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 8% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 506, uplink->guest 1626; pump rx 381 batches 1626 frames 41324 B avg, stack rx 4%; pump tx 1311 drains 506 frames, stack tx 2%; uplink relay turns 424, ended on a full send buffer to the guest 255, on a full host socket 0; guest app reads 651 (empty polls 778542); gateway flow at its last full send buffer: cwnd 776 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 451.7 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 9% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 514, uplink->guest 1703; pump rx 392 batches 1703 frames 39458 B avg, stack rx 4%; pump tx 1355 drains 514 frames, stack tx 2%; uplink relay turns 401, ended on a full send buffer to the guest 227, on a full host socket 0; guest app reads 689 (empty polls 764235); gateway flow at its last full send buffer: cwnd 823 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 447.5 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 8% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 7% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 454, uplink->guest 1643; pump rx 338 batches 1643 frames 40897 B avg, stack rx 3%; pump tx 1206 drains 454 frames, stack tx 2%; uplink relay turns 420, ended on a full send buffer to the guest 245, on a full host socket 0; guest app reads 586 (empty polls 765022); gateway flow at its last full send buffer: cwnd 798 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 445.8 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 9% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 8% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 475, uplink->guest 1631; pump rx 357 batches 1631 frames 41197 B avg, stack rx 4%; pump tx 1228 drains 475 frames, stack tx 2%; uplink relay turns 418, ended on a full send buffer to the guest 260, on a full host socket 0; guest app reads 634 (empty polls 765258); gateway flow at its last full send buffer: cwnd 918 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+| upload goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 5042.2 [4677.6-5700.4] |
+| download goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 1200.1 [1189.0-1225.3] |
+== uplink-send-buffer=262144 run 2
+probe download: wall 475.1 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 10% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 509, uplink->guest 2030; pump rx 404 batches 2030 frames 33110 B avg, stack rx 5%; pump tx 1429 drains 509 frames, stack tx 3%; uplink relay turns 574, ended on a full send buffer to the guest 566, on a full host socket 0; guest app reads 634 (empty polls 771069); gateway flow at its last full send buffer: cwnd 998 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 478.8 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 529, uplink->guest 2026; pump rx 438 batches 2026 frames 33175 B avg, stack rx 4%; pump tx 1513 drains 529 frames, stack tx 2%; uplink relay turns 600, ended on a full send buffer to the guest 596, on a full host socket 0; guest app reads 681 (empty polls 794838); gateway flow at its last full send buffer: cwnd 1030 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 483.2 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 10% runq 0%; bench-server cpu 3% runq 0%; frames guest->uplink 530, uplink->guest 2030; pump rx 456 batches 2030 frames 33110 B avg, stack rx 4%; pump tx 1572 drains 530 frames, stack tx 3%; uplink relay turns 589, ended on a full send buffer to the guest 573, on a full host socket 0; guest app reads 697 (empty polls 787371); gateway flow at its last full send buffer: cwnd 1045 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 432.1 ms; egress_uplink_3 cpu 93% runq 4%; rvisor-uplink cpu 8% runq 3%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 10% runq 7%; bench-server cpu 1% runq 1%; frames guest->uplink 567, uplink->guest 2029; pump rx 622 batches 2029 frames 33126 B avg, stack rx 5%; pump tx 1939 drains 567 frames, stack tx 5%; uplink relay turns 629, ended on a full send buffer to the guest 624, on a full host socket 0; guest app reads 808 (empty polls 671322); gateway flow at its last full send buffer: cwnd 1112 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 488.1 ms; egress_uplink_3 cpu 89% runq 9%; rvisor-uplink cpu 10% runq 4%; switch-loop cpu 2% runq 1%; rvisor-warden-n cpu 11% runq 6%; bench-server cpu 2% runq 1%; frames guest->uplink 646, uplink->guest 2021; pump rx 778 batches 2021 frames 33257 B avg, stack rx 4%; pump tx 2209 drains 646 frames, stack tx 3%; uplink relay turns 638, ended on a full send buffer to the guest 627, on a full host socket 0; guest app reads 868 (empty polls 551425); gateway flow at its last full send buffer: cwnd 1276 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+| upload goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 4508.1 [3943.8-5020.0] |
+| download goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 1121.8 [1100.5-1243.2] |
+== uplink-send-buffer=1048576 run 2
+probe download: wall 473.3 ms; egress_uplink_3 cpu 95% runq 2%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 10% runq 2%; bench-server cpu 3% runq 0%; frames guest->uplink 444, uplink->guest 1640; pump rx 332 batches 1640 frames 40972 B avg, stack rx 5%; pump tx 1152 drains 444 frames, stack tx 3%; uplink relay turns 438, ended on a full send buffer to the guest 271, on a full host socket 0; guest app reads 564 (empty polls 651003); gateway flow at its last full send buffer: cwnd 840 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 452.9 ms; egress_uplink_3 cpu 98% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 8% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 469, uplink->guest 1602; pump rx 382 batches 1602 frames 41942 B avg, stack rx 4%; pump tx 1304 drains 469 frames, stack tx 2%; uplink relay turns 432, ended on a full send buffer to the guest 257, on a full host socket 0; guest app reads 638 (empty polls 747209); gateway flow at its last full send buffer: cwnd 812 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 465.0 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 4% runq 0%; frames guest->uplink 440, uplink->guest 1669; pump rx 333 batches 1669 frames 40261 B avg, stack rx 5%; pump tx 1212 drains 440 frames, stack tx 3%; uplink relay turns 423, ended on a full send buffer to the guest 246, on a full host socket 0; guest app reads 598 (empty polls 780962); gateway flow at its last full send buffer: cwnd 818 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 472.5 ms; egress_uplink_3 cpu 96% runq 0%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 11% runq 0%; bench-server cpu 4% runq 0%; frames guest->uplink 439, uplink->guest 1652; pump rx 332 batches 1652 frames 40674 B avg, stack rx 5%; pump tx 1189 drains 439 frames, stack tx 3%; uplink relay turns 439, ended on a full send buffer to the guest 282, on a full host socket 0; guest app reads 583 (empty polls 685625); gateway flow at its last full send buffer: cwnd 853 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 489.9 ms; egress_uplink_3 cpu 90% runq 8%; rvisor-uplink cpu 9% runq 5%; switch-loop cpu 1% runq 2%; rvisor-warden-n cpu 9% runq 12%; bench-server cpu 2% runq 3%; frames guest->uplink 454, uplink->guest 1804; pump rx 508 batches 1804 frames 37252 B avg, stack rx 4%; pump tx 1454 drains 454 frames, stack tx 3%; uplink relay turns 441, ended on a full send buffer to the guest 284, on a full host socket 0; guest app reads 551 (empty polls 606785); gateway flow at its last full send buffer: cwnd 814 segs, unacked 725 segs, srtt 1582 us, mss 1448
+probe download guest TCP_INFO: srtt 1032 us, rttvar 397 us, cwnd 10 segs, unacked 0, rcv_rtt 1032 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+| upload goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 3951.7 [2557.1-4665.3] |
+| download goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 1137.1 [1096.6-1185.9] |
+== uplink-send-buffer=262144 run 3
+probe download: wall 514.6 ms; egress_uplink_3 cpu 96% runq 1%; rvisor-uplink cpu 11% runq 3%; switch-loop cpu 2% runq 1%; rvisor-warden-n cpu 10% runq 6%; bench-server cpu 2% runq 1%; frames guest->uplink 586, uplink->guest 2030; pump rx 545 batches 2030 frames 33110 B avg, stack rx 6%; pump tx 1765 drains 586 frames, stack tx 3%; uplink relay turns 631, ended on a full send buffer to the guest 620, on a full host socket 0; guest app reads 845 (empty polls 669195); gateway flow at its last full send buffer: cwnd 1162 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 498.8 ms; egress_uplink_3 cpu 96% runq 2%; rvisor-uplink cpu 10% runq 2%; switch-loop cpu 2% runq 1%; rvisor-warden-n cpu 9% runq 4%; bench-server cpu 2% runq 1%; frames guest->uplink 601, uplink->guest 2028; pump rx 627 batches 2028 frames 33143 B avg, stack rx 4%; pump tx 1897 drains 601 frames, stack tx 3%; uplink relay turns 611, ended on a full send buffer to the guest 599, on a full host socket 0; guest app reads 732 (empty polls 751187); gateway flow at its last full send buffer: cwnd 1186 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 580.7 ms; egress_uplink_3 cpu 93% runq 4%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 3%; rvisor-warden-n cpu 9% runq 1%; bench-server cpu 2% runq 1%; frames guest->uplink 547, uplink->guest 2020; pump rx 461 batches 2020 frames 33274 B avg, stack rx 4%; pump tx 1575 drains 547 frames, stack tx 2%; uplink relay turns 588, ended on a full send buffer to the guest 568, on a full host socket 0; guest app reads 706 (empty polls 735665); gateway flow at its last full send buffer: cwnd 1074 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1250 us, rttvar 875 us, cwnd 10 segs, unacked 0, rcv_rtt 1250 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 494.9 ms; egress_uplink_3 cpu 96% runq 0%; rvisor-uplink cpu 11% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 12% runq 0%; bench-server cpu 3% runq 0%; frames guest->uplink 565, uplink->guest 2030; pump rx 498 batches 2030 frames 33110 B avg, stack rx 5%; pump tx 1648 drains 565 frames, stack tx 3%; uplink relay turns 613, ended on a full send buffer to the guest 593, on a full host socket 0; guest app reads 747 (empty polls 635251); gateway flow at its last full send buffer: cwnd 1110 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 487.7 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 3% runq 0%; rvisor-warden-n cpu 11% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 529, uplink->guest 2027; pump rx 439 batches 2027 frames 33159 B avg, stack rx 5%; pump tx 1507 drains 529 frames, stack tx 3%; uplink relay turns 604, ended on a full send buffer to the guest 591, on a full host socket 0; guest app reads 684 (empty polls 815302); gateway flow at its last full send buffer: cwnd 1038 segs, unacked 182 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+| upload goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 3710.4 [2321.6-4266.5] |
+| download goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 1076.8 [924.9-1101.2] |
+== uplink-send-buffer=1048576 run 3
+probe download: wall 487.7 ms; egress_uplink_3 cpu 94% runq 3%; rvisor-uplink cpu 9% runq 3%; switch-loop cpu 2% runq 2%; rvisor-warden-n cpu 7% runq 8%; bench-server cpu 2% runq 3%; frames guest->uplink 477, uplink->guest 1661; pump rx 492 batches 1661 frames 40454 B avg, stack rx 6%; pump tx 1420 drains 477 frames, stack tx 4%; uplink relay turns 435, ended on a full send buffer to the guest 268, on a full host socket 0; guest app reads 462 (empty polls 665517); gateway flow at its last full send buffer: cwnd 446 segs, unacked 447 segs, srtt 3272 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 453.3 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 9% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 484, uplink->guest 1681; pump rx 378 batches 1681 frames 39973 B avg, stack rx 4%; pump tx 1296 drains 484 frames, stack tx 2%; uplink relay turns 408, ended on a full send buffer to the guest 245, on a full host socket 0; guest app reads 643 (empty polls 707159); gateway flow at its last full send buffer: cwnd 866 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1821 us, rttvar 961 us, cwnd 10 segs, unacked 0, rcv_rtt 1821 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 457.4 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 10% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 446, uplink->guest 1625; pump rx 306 batches 1625 frames 41349 B avg, stack rx 5%; pump tx 1151 drains 446 frames, stack tx 2%; uplink relay turns 436, ended on a full send buffer to the guest 277, on a full host socket 0; guest app reads 597 (empty polls 766253); gateway flow at its last full send buffer: cwnd 828 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 457.9 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 9% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 9% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 462, uplink->guest 1609; pump rx 321 batches 1609 frames 41760 B avg, stack rx 4%; pump tx 1197 drains 462 frames, stack tx 2%; uplink relay turns 422, ended on a full send buffer to the guest 261, on a full host socket 0; guest app reads 611 (empty polls 778576); gateway flow at its last full send buffer: cwnd 850 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+probe download: wall 453.6 ms; egress_uplink_3 cpu 97% runq 0%; rvisor-uplink cpu 9% runq 0%; switch-loop cpu 2% runq 0%; rvisor-warden-n cpu 10% runq 0%; bench-server cpu 2% runq 0%; frames guest->uplink 429, uplink->guest 1601; pump rx 318 batches 1601 frames 41968 B avg, stack rx 5%; pump tx 1146 drains 429 frames, stack tx 2%; uplink relay turns 446, ended on a full send buffer to the guest 302, on a full host socket 0; guest app reads 567 (empty polls 768571); gateway flow at its last full send buffer: cwnd 774 segs, unacked 725 segs, srtt 1000 us, mss 1448
+probe download guest TCP_INFO: srtt 1000 us, rttvar 375 us, cwnd 10 segs, unacked 0, rcv_rtt 1000 us, rcv_space 4194304 B, retrans total 0, rto 200000 us
+| upload goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 4320.5 [2806.3-4399.3] |
+| download goodput (Mbit/s) | not measured: no samples | not measured: no samples | not measured: no samples | 1174.2 [1101.4-1185.0] |
+```
+
+</details>
+
+## Switch Loop: Polling vs Event-Driven `Switch::run`
+
+`Switch::run` replaces `run_until(stop, idle_sleep)`. One epoll set (`mio`) holds every
+sandbox's TX ring wake fd (`rvisor-ring` `eventfd`, armed with the same Dekker handshake the
+warden pump uses), the tunnel UDP socket, and a waker for registration changes and stop. The loop
+blocks with no timeout while idle. It serves only the rings that signalled, one `tx_batch_size`
+batch each per pass, and re-arms a ring when it comes up empty. Ports or transports without a
+wake fd (`InMemoryNicPort`, `UnixNicPort`) are still polled: every pass while any of them fills
+its batch, every 1 ms while idle. The switch has no timers. Lease fences, TTLs and straggler
+grace are read from the clock on the packet path.
+
+### Environment & Reproduction
+
+- **Commit**: `02fed97` (after merging `origin/main` with PR `#310`)
+- **Command**: `cargo bench -p rvisor-worker-switch --bench switch_loop_bench`, run twice back to
+  back (`5` trials each, every strategy in every trial, interleaved)
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`,
+  `bench` profile
+- **Machine**: x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB, Ubuntu 24.04 under
+  WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, nested KVM
+- **Host load**: shared with other agents. The 1-minute load average was `11.70` and `18.54` at
+  the start of the two runs.
+- **Topology**: sandboxes are bare `WardenShmNicHandle` endpoints on threads blocking on the ring
+  `eventfd` (`spin_iters = 0`), so the rows differ only in the switch loop. Switch CPU comes from
+  `/proc/self/task/*/schedstat` of the switch threads. During bulk it is sampled every 2 ms and
+  taken up to the last delivered frame.
+- **Rows**:
+  - `poll + 1 ms sleep` is the old production CLI loop.
+  - `poll + spin/yield/50us` is the switch pump that `guest_tcp_3col` and `l2_wakeup_bench` used.
+  - `epoll run, N us spin` is `Switch::run` with `SwitchConfig::idle_spin = N us` (keep polling
+    for `N` us after the last frame before blocking).
+
+### Summary (median `[min–max]` over 5 trials; run 1 / run 2)
+
+| Loop | local RTT p50 (us) | tunnel RTT p50 (us) | idle CPU, 100 sandboxes (% core) | trickle CPU, 100 x 1 frame / 10 ms (% core) |
+|---|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 2223.01 `[17.27–2240.66]` / 2198.45 `[2188.05–2232.29]` | 3334.49 `[3326.24–3342.62]` / 3288.51 `[3280.93–3302.17]` | 2.760 `[1.949–2.921]` / 1.845 `[1.304–2.059]` | 5.58 `[5.05–6.42]` / 4.97 `[4.01–5.29]` |
+| poll + spin/yield/50us (old bench) | 66.38 `[15.76–79.42]` / 62.86 `[58.49–76.24]` | 76.58 `[28.38–94.61]` / 89.68 `[76.39–100.72]` | 13.963 `[10.332–15.205]` / 10.946 `[10.001–12.331]` | 99.97 `[66.19–99.99]` / 99.67 `[97.72–99.98]` |
+| **epoll run, no spin (default)** | **143.15** `[24.85–145.39]` / **129.29** `[111.60–158.05]` | **235.92** `[44.19–249.49]` / **214.30** `[195.91–246.97]` | **0.000** `[0.000–0.000]` / **0.000** `[0.000–0.000]` | **12.86** `[8.83–20.05]` / **23.00** `[21.72–23.65]` |
+| epoll run, 25 us spin | 22.56 `[17.38–81.61]` / 69.36 `[62.30–74.85]` | 128.13 `[123.69–185.44]` / 144.97 `[138.72–158.03]` | 0.000 / 0.000 | 34.93 `[29.94–34.98]` / 42.38 `[35.30–45.93]` |
+| epoll run, 50 us spin | 77.57 `[18.11–90.34]` / 66.57 `[62.12–69.50]` | 159.57 `[40.03–206.57]` / 144.86 `[82.60–170.45]` | 0.000 / 0.000 | 49.70 `[33.86–56.23]` / 65.85 `[61.65–67.58]` |
+| epoll run, 100 us spin | 73.84 `[18.34–84.48]` / 64.36 `[61.12–73.55]` | 106.39 `[72.49–258.86]` / 84.87 `[81.65–86.09]` | 0.000 / 0.000 | 78.10 `[64.81–92.94]` / 96.40 `[89.19–96.84]` |
+
+Bulk, 1,500 B frames, median over 5 trials, run 1 / run 2:
+
+| Loop | 1 pair (Gbps) | 8 pairs (Gbps) | switch CPU, 1 pair (% core) | switch CPU, 8 pairs (% core) |
+|---|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 6.86 / 9.89 | 5.85 / 10.15 | 87.9 / 97.5 | 93.2 / 98.1 |
+| poll + spin/yield/50us (old bench) | 6.58 / 10.08 | 7.68 / 6.85 | 97.5 / 98.0 | 98.4 / 98.1 |
+| **epoll run, no spin (default)** | 6.55 / 10.08 | 6.10 / 9.79 | 97.7 / 97.6 | 92.4 / 98.0 |
+| epoll run, 25 us spin | 5.39 / 10.97 | 6.08 / 10.15 | 70.7 / 98.0 | 95.1 / 97.5 |
+| epoll run, 50 us spin | 5.07 / 9.39 | 5.83 / 9.77 | 86.2 / 97.2 | 91.1 / 97.4 |
+| epoll run, 100 us spin | 5.68 / 10.80 | 4.77 / 10.31 | 91.3 / 97.4 | 78.6 / 98.5 |
+
+The p99 values, switch CPU per round trip, the bulk spreads and the delivered fractions are in the
+raw output. Single low trials (`15-25 us` local p50) recur in several rows of both runs. They look
+like moments when the host kept the endpoint vCPUs awake, and they do not change any median except
+`25 us spin` in run 1, which therefore decides nothing.
+
+### What this decides
+
+- **`Switch::run` with no spin is the default** (`SwitchConfig::idle_spin = 0`). Against the old
+  production loop:
+  - local RTT p50 drops from `~2,200` to `~130-145 us`;
+  - tunnel RTT p50 drops from `~3,300` to `~215-235 us`;
+  - idle CPU with 100 registered sandboxes drops from `1.3-2.9%` of a core (up to `1,000`
+    wakeups/s) to `0.000%` in all 10 trials.
+
+  Bulk throughput is within spread of every other row.
+- **Against the spinning bench pump the cost is the wakeups**. Local round trips (two switch
+  wakeups) go from `~63-66` to `~129-143 us` (`+66-77 us`). Tunnel round trips cross two switches
+  (four wakeups) and go from `~77-90` to `~214-236 us` (`+125-159 us`). The previous run at
+  `80e0ee6` gave `+59-63` and `+133-154 us`.
+- **What the old loop bought cheaply, and the new one does not**: under trickle traffic (10,000
+  frames/s spread over 100 sandboxes) the 1 ms sleep batched about 10 frames per wakeup, at
+  `5-6%` of a core. `Switch::run` wakes once per frame and used `13-23%`. That is the price of not
+  adding up to 1 ms per hop.
+- **Spin windows trade CPU for RTT**: each step (`25`, `50`, `100` us) costs `15-31` points of a
+  core under trickle. With `100 us`, tunnel RTT comes within the spinning pump's spread (`85-106`
+  vs `77-90 us`). Any spin brings local RTT to the spinning pump's (`~65-78 us`). Idle CPU stays at
+  `0%` with any spin, since spinning only follows traffic. `idle_spin` stays a knob, off by default
+  as in the warden pump (`WardenNicPumpConfig::rx_spin`, PR `#310`). Turning it on is a
+  latency/CPU policy call.
+- **In run 2 one switch thread was busy near a full core at `~10 Gbps` of 1,500 B frames**:
+  - Every row ran at `97.2-98.5%` of a core (median) during bulk and delivered `9.4-11.0 Gbps`
+    with 1 pair and `6.9-10.3 Gbps` with 8 pairs. 8 pairs did not raise the aggregate.
+  - Run 1, at load `~12-20`, delivered `5.1-6.9 Gbps` at `71-98%` of a core. That is the host
+    varying, not a second ceiling, so it decides nothing about the rate.
+  - Every loop row lands at the same rate, so the switch's per-frame work (decode, copies,
+    policy) is what fills the core, not the loop.
+  - The guest path peaks at `~2.4 Gbps` at Layer 2 (`guest_tcp_3col`), well below this, so
+    per-core shards can wait until a workload gets near it.
+
+### Not measured here
+
+- No arm64 run and no bare-metal run. The per-wakeup cost (`~30-35 us` of switch CPU per wakeup
+  here) is this nested-virtualised host's and will differ on bare metal.
+- The endpoints are bare ring handles, not `WardenShmNicPump` + `NetStack`. The guest-level
+  effect is in `crates/rvisor-infra-edge/BENCHMARKS.md` (section 12).
+
+### Raw Output
+
+```text
+# run 1 commit 02fed97 start=2026-11-29T18:43:27Z load=11.70 20.72 22.68
+=== Switch loop: polling vs epoll, same run ===
+trials=5 rtt=100+1000 x 64 B | bulk 100000 x 1,500 B over 1 and 8 pairs | idle 100 sandboxes, 3 s
+  trial 1 | poll + 1 ms sleep (old CLI)        | local p50= 2223.01 p99= 2353.03 cpu/rtt=  76.70 us | tunnel p50= 3326.62 p99= 4522.21 cpu/rtt= 195.72 us | bulk 1p=  4.13 Gbps (93.9%, sw cpu 64%) 8p=  5.85 Gbps (100.0%, sw cpu 90%) | idle=  2.794% trickle=  5.44%
+  trial 1 | poll + spin/yield/50us (old bench) | local p50=   66.38 p99=  118.30 cpu/rtt=  68.00 us | tunnel p50=   76.58 p99=  140.33 cpu/rtt= 159.99 us | bulk 1p=  6.58 Gbps (98.9%, sw cpu 97%) 8p=  7.74 Gbps (100.0%, sw cpu 99%) | idle= 10.332% trickle= 99.98%
+  trial 1 | epoll run, no spin                 | local p50=  143.15 p99=  227.57 cpu/rtt=  61.15 us | tunnel p50=  207.74 p99=  342.00 cpu/rtt= 142.38 us | bulk 1p=  7.50 Gbps (100.0%, sw cpu 98%) 8p=  6.11 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle=  9.27%
+  trial 1 | epoll run, 25 us spin              | local p50=   22.03 p99=  158.64 cpu/rtt=  19.26 us | tunnel p50=  124.05 p99= 3341.95 cpu/rtt= 114.54 us | bulk 1p=  2.82 Gbps (92.7%, sw cpu 48%) 8p=  2.02 Gbps (94.2%, sw cpu 53%) | idle=  0.000% trickle= 29.94%
+  trial 1 | epoll run, 50 us spin              | local p50=   18.11 p99=  882.17 cpu/rtt=  37.09 us | tunnel p50=  159.57 p99=  447.43 cpu/rtt= 167.18 us | bulk 1p=  2.26 Gbps (93.9%, sw cpu 42%) 8p=  2.09 Gbps (99.8%, sw cpu 52%) | idle=  0.000% trickle= 37.52%
+  trial 1 | epoll run, 100 us spin             | local p50=   18.34 p99=  149.91 cpu/rtt=  21.73 us | tunnel p50=  123.55 p99=  680.61 cpu/rtt= 174.83 us | bulk 1p=  2.85 Gbps (84.3%, sw cpu 55%) 8p=  4.67 Gbps (99.5%, sw cpu 74%) | idle=  0.000% trickle= 64.81%
+  trial 2 | poll + 1 ms sleep (old CLI)        | local p50=   17.27 p99= 2986.16 cpu/rtt=  12.28 us | tunnel p50= 3326.24 p99= 7177.91 cpu/rtt= 189.35 us | bulk 1p=  6.88 Gbps (89.7%, sw cpu 88%) 8p=  5.81 Gbps (100.0%, sw cpu 93%) | idle=  2.760% trickle=  6.30%
+  trial 2 | poll + spin/yield/50us (old bench) | local p50=   15.76 p99=  134.32 cpu/rtt=  25.64 us | tunnel p50=   30.12 p99=  216.66 cpu/rtt=  99.23 us | bulk 1p=  3.99 Gbps (83.1%, sw cpu 87%) 8p=  6.39 Gbps (100.0%, sw cpu 98%) | idle= 13.963% trickle= 66.19%
+  trial 2 | epoll run, no spin                 | local p50=   24.85 p99=   90.50 cpu/rtt=  14.97 us | tunnel p50=   44.19 p99=   98.45 cpu/rtt=  35.60 us | bulk 1p=  1.92 Gbps (90.4%, sw cpu 34%) 8p=  2.60 Gbps (98.5%, sw cpu 56%) | idle=  0.000% trickle=  8.83%
+  trial 2 | epoll run, 25 us spin              | local p50=   17.38 p99=   77.66 cpu/rtt=  17.77 us | tunnel p50=  123.69 p99=  209.96 cpu/rtt= 113.01 us | bulk 1p=  3.05 Gbps (82.9%, sw cpu 57%) 8p=  2.49 Gbps (99.6%, sw cpu 54%) | idle=  0.000% trickle= 33.02%
+  trial 2 | epoll run, 50 us spin              | local p50=   90.34 p99=  178.77 cpu/rtt=  91.59 us | tunnel p50=   40.03 p99=  299.93 cpu/rtt= 125.97 us | bulk 1p=  5.07 Gbps (78.5%, sw cpu 86%) 8p=  6.42 Gbps (100.0%, sw cpu 95%) | idle=  0.000% trickle= 33.86%
+  trial 2 | epoll run, 100 us spin             | local p50=   19.55 p99=  975.66 cpu/rtt=  23.48 us | tunnel p50=  258.86 p99=  566.94 cpu/rtt= 254.92 us | bulk 1p=  5.28 Gbps (84.4%, sw cpu 73%) 8p=  2.54 Gbps (98.1%, sw cpu 59%) | idle=  0.000% trickle= 78.10%
+  trial 3 | poll + 1 ms sleep (old CLI)        | local p50= 2240.66 p99= 2410.43 cpu/rtt=  85.95 us | tunnel p50= 3334.49 p99= 4518.98 cpu/rtt= 199.47 us | bulk 1p=  8.72 Gbps (100.0%, sw cpu 98%) 8p=  8.01 Gbps (100.0%, sw cpu 97%) | idle=  1.949% trickle=  5.58%
+  trial 3 | poll + spin/yield/50us (old bench) | local p50=   16.73 p99=  121.68 cpu/rtt=  29.20 us | tunnel p50=   28.38 p99=  210.37 cpu/rtt=  83.06 us | bulk 1p=  1.28 Gbps (57.5%, sw cpu 55%) 8p=  2.27 Gbps (99.0%, sw cpu 51%) | idle= 15.205% trickle= 99.97%
+  trial 3 | epoll run, no spin                 | local p50=  145.24 p99=  212.74 cpu/rtt=  61.27 us | tunnel p50=  249.49 p99=  361.23 cpu/rtt= 158.69 us | bulk 1p=  8.34 Gbps (100.0%, sw cpu 98%) 8p=  6.10 Gbps (100.0%, sw cpu 92%) | idle=  0.000% trickle= 12.86%
+  trial 3 | epoll run, 25 us spin              | local p50=   22.56 p99=  128.79 cpu/rtt=  18.86 us | tunnel p50=  128.13 p99=  271.41 cpu/rtt= 117.13 us | bulk 1p=  5.39 Gbps (87.6%, sw cpu 71%) 8p=  6.08 Gbps (100.0%, sw cpu 95%) | idle=  0.000% trickle= 34.98%
+  trial 3 | epoll run, 50 us spin              | local p50=   77.57 p99=  132.18 cpu/rtt=  79.80 us | tunnel p50=  175.74 p99=  271.22 cpu/rtt= 272.48 us | bulk 1p=  3.98 Gbps (83.8%, sw cpu 65%) 8p=  5.83 Gbps (100.0%, sw cpu 91%) | idle=  0.000% trickle= 49.70%
+  trial 3 | epoll run, 100 us spin             | local p50=   73.84 p99=  111.97 cpu/rtt=  75.78 us | tunnel p50=  103.70 p99=  160.80 cpu/rtt= 213.32 us | bulk 1p=  8.02 Gbps (100.0%, sw cpu 99%) 8p=  6.19 Gbps (100.0%, sw cpu 94%) | idle=  0.000% trickle= 76.16%
+  trial 4 | poll + 1 ms sleep (old CLI)        | local p50= 1110.86 p99= 3235.82 cpu/rtt=  36.74 us | tunnel p50= 3339.08 p99= 5095.99 cpu/rtt= 201.53 us | bulk 1p=  4.90 Gbps (81.1%, sw cpu 77%) 8p=  4.33 Gbps (100.0%, sw cpu 81%) | idle=  2.237% trickle=  5.05%
+  trial 4 | poll + spin/yield/50us (old bench) | local p50=   72.12 p99=  109.09 cpu/rtt=  71.96 us | tunnel p50=   90.02 p99=  130.12 cpu/rtt= 184.00 us | bulk 1p=  9.73 Gbps (100.0%, sw cpu 98%) 8p=  9.33 Gbps (100.0%, sw cpu 99%) | idle= 14.594% trickle= 97.65%
+  trial 4 | epoll run, no spin                 | local p50=  145.39 p99=  200.78 cpu/rtt=  61.17 us | tunnel p50=  244.47 p99=  449.18 cpu/rtt= 158.59 us | bulk 1p=  6.05 Gbps (96.4%, sw cpu 87%) 8p=  3.27 Gbps (99.0%, sw cpu 60%) | idle=  0.000% trickle= 19.74%
+  trial 4 | epoll run, 25 us spin              | local p50=   78.26 p99=  168.82 cpu/rtt=  79.94 us | tunnel p50=  175.69 p99=  296.12 cpu/rtt= 219.50 us | bulk 1p=  7.88 Gbps (100.0%, sw cpu 97%) 8p=  8.70 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 34.93%
+  trial 4 | epoll run, 50 us spin              | local p50=   90.25 p99=  167.56 cpu/rtt=  91.78 us | tunnel p50=  206.57 p99=  313.05 cpu/rtt= 298.96 us | bulk 1p=  6.67 Gbps (100.0%, sw cpu 98%) 8p=  3.49 Gbps (98.8%, sw cpu 62%) | idle=  0.000% trickle= 51.79%
+  trial 4 | epoll run, 100 us spin             | local p50=   84.48 p99=  160.34 cpu/rtt=  85.04 us | tunnel p50=   72.49 p99=  518.51 cpu/rtt= 169.26 us | bulk 1p=  5.68 Gbps (77.5%, sw cpu 91%) 8p=  4.77 Gbps (100.0%, sw cpu 79%) | idle=  0.000% trickle= 84.99%
+  trial 5 | poll + 1 ms sleep (old CLI)        | local p50= 2240.48 p99= 2818.54 cpu/rtt=  76.71 us | tunnel p50= 3342.62 p99= 7853.22 cpu/rtt= 224.24 us | bulk 1p=  6.86 Gbps (100.0%, sw cpu 97%) 8p=  9.52 Gbps (100.0%, sw cpu 97%) | idle=  2.921% trickle=  6.42%
+  trial 5 | poll + spin/yield/50us (old bench) | local p50=   79.42 p99=  128.03 cpu/rtt=  84.01 us | tunnel p50=   94.61 p99=  146.64 cpu/rtt= 191.96 us | bulk 1p=  7.09 Gbps (100.0%, sw cpu 98%) 8p=  7.68 Gbps (100.0%, sw cpu 98%) | idle= 12.452% trickle= 99.99%
+  trial 5 | epoll run, no spin                 | local p50=  132.29 p99=  219.10 cpu/rtt=  59.27 us | tunnel p50=  235.92 p99=  337.34 cpu/rtt= 151.73 us | bulk 1p=  6.55 Gbps (99.8%, sw cpu 99%) 8p=  7.01 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 20.05%
+  trial 5 | epoll run, 25 us spin              | local p50=   81.61 p99=  177.73 cpu/rtt=  83.48 us | tunnel p50=  185.44 p99=  280.73 cpu/rtt= 225.47 us | bulk 1p=  7.60 Gbps (99.8%, sw cpu 99%) 8p=  7.89 Gbps (100.0%, sw cpu 100%) | idle=  0.000% trickle= 34.98%
+  trial 5 | epoll run, 50 us spin              | local p50=   74.14 p99=  112.17 cpu/rtt=  76.48 us | tunnel p50=  151.15 p99=  227.68 cpu/rtt= 232.78 us | bulk 1p= 10.22 Gbps (100.0%, sw cpu 99%) 8p=  9.65 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 56.23%
+  trial 5 | epoll run, 100 us spin             | local p50=   78.75 p99=  114.27 cpu/rtt=  79.63 us | tunnel p50=  106.39 p99=  166.03 cpu/rtt= 219.52 us | bulk 1p= 10.39 Gbps (100.0%, sw cpu 97%) 8p= 10.04 Gbps (100.0%, sw cpu 96%) | idle=  0.000% trickle= 92.94%
+
+| Loop | local RTT p50 (us) | local RTT p99 (us) | switch CPU / local RTT (us) | tunnel RTT p50 (us) | tunnel RTT p99 (us) | switch CPU / tunnel RTT (us) | bulk 1 pair (Gbps) | bulk 8 pairs (Gbps) | idle CPU, 100 sandboxes (% core) | trickle CPU, 100 x 1 frame / 10 ms (% core) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 2223.01 `[17.27–2240.66]` | 2818.54 `[2353.03–3235.82]` | 76.70 `[12.28–85.95]` | 3334.49 `[3326.24–3342.62]` | 5095.99 `[4518.98–7853.22]` | 199.47 `[189.35–224.24]` | 6.86 `[4.13–8.72]` | 5.85 `[4.33–9.52]` | 2.760 `[1.949–2.921]` | 5.58 `[5.05–6.42]` |
+| poll + spin/yield/50us (old bench) | 66.38 `[15.76–79.42]` | 121.68 `[109.09–134.32]` | 68.00 `[25.64–84.01]` | 76.58 `[28.38–94.61]` | 146.64 `[130.12–216.66]` | 159.99 `[83.06–191.96]` | 6.58 `[1.28–9.73]` | 7.68 `[2.27–9.33]` | 13.963 `[10.332–15.205]` | 99.97 `[66.19–99.99]` |
+| epoll run, no spin | 143.15 `[24.85–145.39]` | 212.74 `[90.50–227.57]` | 61.15 `[14.97–61.27]` | 235.92 `[44.19–249.49]` | 342.00 `[98.45–449.18]` | 151.73 `[35.60–158.69]` | 6.55 `[1.92–8.34]` | 6.10 `[2.60–7.01]` | 0.000 `[0.000–0.000]` | 12.86 `[8.83–20.05]` |
+| epoll run, 25 us spin | 22.56 `[17.38–81.61]` | 158.64 `[77.66–177.73]` | 19.26 `[17.77–83.48]` | 128.13 `[123.69–185.44]` | 280.73 `[209.96–3341.95]` | 117.13 `[113.01–225.47]` | 5.39 `[2.82–7.88]` | 6.08 `[2.02–8.70]` | 0.000 `[0.000–0.000]` | 34.93 `[29.94–34.98]` |
+| epoll run, 50 us spin | 77.57 `[18.11–90.34]` | 167.56 `[112.17–882.17]` | 79.80 `[37.09–91.78]` | 159.57 `[40.03–206.57]` | 299.93 `[227.68–447.43]` | 232.78 `[125.97–298.96]` | 5.07 `[2.26–10.22]` | 5.83 `[2.09–9.65]` | 0.000 `[0.000–0.000]` | 49.70 `[33.86–56.23]` |
+| epoll run, 100 us spin | 73.84 `[18.34–84.48]` | 149.91 `[111.97–975.66]` | 75.78 `[21.73–85.04]` | 106.39 `[72.49–258.86]` | 518.51 `[160.80–680.61]` | 213.32 `[169.26–254.92]` | 5.68 `[2.85–10.39]` | 4.77 `[2.54–10.04]` | 0.000 `[0.000–0.000]` | 78.10 `[64.81–92.94]` |
+
+bulk switch-thread CPU, % of one core until the last frame (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 87.9 `[64.2–98.4]` | 8 pairs 93.2 `[80.8–97.2]`
+  poll + spin/yield/50us (old bench) 1 pair 97.5 `[55.4–98.5]` | 8 pairs 98.4 `[51.1–99.3]`
+  epoll run, no spin                 1 pair 97.7 `[34.3–99.1]` | 8 pairs 92.4 `[56.4–99.2]`
+  epoll run, 25 us spin              1 pair 70.7 `[48.1–98.9]` | 8 pairs 95.1 `[53.3–99.7]`
+  epoll run, 50 us spin              1 pair 86.2 `[42.2–99.4]` | 8 pairs 91.1 `[51.7–99.4]`
+  epoll run, 100 us spin             1 pair 91.3 `[55.3–98.6]` | 8 pairs 78.6 `[59.2–96.5]`
+
+bulk delivered % (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 93.9 `[81.1–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  poll + spin/yield/50us (old bench) 1 pair 98.9 `[57.5–100.0]` | 8 pairs 100.0 `[99.0–100.0]`
+  epoll run, no spin                 1 pair 99.8 `[90.4–100.0]` | 8 pairs 100.0 `[98.5–100.0]`
+  epoll run, 25 us spin              1 pair 92.7 `[82.9–100.0]` | 8 pairs 100.0 `[94.2–100.0]`
+  epoll run, 50 us spin              1 pair 93.9 `[78.5–100.0]` | 8 pairs 100.0 `[98.8–100.0]`
+  epoll run, 100 us spin             1 pair 84.4 `[77.5–100.0]` | 8 pairs 100.0 `[98.1–100.0]`
+exit 0
+```
+
+```text
+# run 2 commit 02fed97 start=2026-11-29T18:48:03Z load=18.54 23.96 23.96
+=== Switch loop: polling vs epoll, same run ===
+trials=5 rtt=100+1000 x 64 B | bulk 100000 x 1,500 B over 1 and 8 pairs | idle 100 sandboxes, 3 s
+  trial 1 | poll + 1 ms sleep (old CLI)        | local p50= 2232.29 p99= 2321.85 cpu/rtt=  80.10 us | tunnel p50= 3300.19 p99=12332.82 cpu/rtt= 187.19 us | bulk 1p=  9.89 Gbps (100.0%, sw cpu 98%) 8p=  8.37 Gbps (100.0%, sw cpu 98%) | idle=  2.059% trickle=  4.97%
+  trial 1 | poll + spin/yield/50us (old bench) | local p50=   71.42 p99=  105.31 cpu/rtt=  71.98 us | tunnel p50=   89.68 p99=  135.15 cpu/rtt= 183.93 us | bulk 1p= 10.08 Gbps (100.0%, sw cpu 97%) 8p=  6.42 Gbps (100.0%, sw cpu 98%) | idle= 11.844% trickle= 99.98%
+  trial 1 | epoll run, no spin                 | local p50=  115.42 p99=  231.52 cpu/rtt=  53.18 us | tunnel p50=  195.91 p99=  294.04 cpu/rtt= 132.90 us | bulk 1p= 10.81 Gbps (100.0%, sw cpu 100%) 8p= 10.22 Gbps (100.0%, sw cpu 100%) | idle=  0.000% trickle= 23.65%
+  trial 1 | epoll run, 25 us spin              | local p50=   62.30 p99=  137.98 cpu/rtt=  64.38 us | tunnel p50=  143.27 p99=  261.56 cpu/rtt= 193.61 us | bulk 1p= 11.20 Gbps (100.0%, sw cpu 96%) 8p= 10.36 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 45.93%
+  trial 1 | epoll run, 50 us spin              | local p50=   63.11 p99=  129.96 cpu/rtt=  65.45 us | tunnel p50=   82.60 p99=  204.64 cpu/rtt= 185.44 us | bulk 1p= 11.40 Gbps (100.0%, sw cpu 97%) 8p= 10.44 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 61.65%
+  trial 1 | epoll run, 100 us spin             | local p50=   73.55 p99=  107.80 cpu/rtt=  71.95 us | tunnel p50=   81.65 p99=  127.62 cpu/rtt= 167.55 us | bulk 1p= 11.13 Gbps (100.0%, sw cpu 96%) 8p= 10.72 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 95.03%
+  trial 2 | poll + 1 ms sleep (old CLI)        | local p50= 2208.08 p99= 2296.08 cpu/rtt=  69.30 us | tunnel p50= 3288.51 p99= 4378.75 cpu/rtt= 151.02 us | bulk 1p= 10.92 Gbps (100.0%, sw cpu 99%) 8p= 10.15 Gbps (100.0%, sw cpu 96%) | idle=  1.481% trickle=  5.29%
+  trial 2 | poll + spin/yield/50us (old bench) | local p50=   76.24 p99=  177.51 cpu/rtt=  76.63 us | tunnel p50=  100.72 p99=  154.68 cpu/rtt= 207.97 us | bulk 1p=  6.44 Gbps (97.9%, sw cpu 100%) 8p=  4.07 Gbps (100.0%, sw cpu 72%) | idle= 12.331% trickle= 99.67%
+  trial 2 | epoll run, no spin                 | local p50=  158.05 p99=  283.98 cpu/rtt=  68.09 us | tunnel p50=  242.23 p99=  357.74 cpu/rtt= 154.48 us | bulk 1p=  7.06 Gbps (99.8%, sw cpu 98%) 8p=  9.92 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 23.01%
+  trial 2 | epoll run, 25 us spin              | local p50=   69.97 p99=  146.10 cpu/rtt=  71.56 us | tunnel p50=  144.97 p99=  258.91 cpu/rtt= 195.09 us | bulk 1p= 10.97 Gbps (100.0%, sw cpu 98%) 8p=  8.99 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 45.01%
+  trial 2 | epoll run, 50 us spin              | local p50=   62.12 p99=  125.98 cpu/rtt=  66.34 us | tunnel p50=   87.97 p99=  194.92 cpu/rtt= 196.33 us | bulk 1p= 11.12 Gbps (100.0%, sw cpu 96%) 8p= 10.28 Gbps (100.0%, sw cpu 100%) | idle=  0.000% trickle= 67.05%
+  trial 2 | epoll run, 100 us spin             | local p50=   66.08 p99=  115.47 cpu/rtt=  67.95 us | tunnel p50=   84.87 p99=  136.98 cpu/rtt= 172.20 us | bulk 1p= 10.98 Gbps (100.0%, sw cpu 98%) 8p= 10.31 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 96.84%
+  trial 3 | poll + 1 ms sleep (old CLI)        | local p50= 2198.45 p99= 2284.88 cpu/rtt=  64.30 us | tunnel p50= 3302.17 p99= 4448.13 cpu/rtt= 178.68 us | bulk 1p=  7.11 Gbps (100.0%, sw cpu 97%) 8p=  7.87 Gbps (100.0%, sw cpu 99%) | idle=  1.921% trickle=  4.21%
+  trial 3 | poll + spin/yield/50us (old bench) | local p50=   62.86 p99=   97.55 cpu/rtt=  63.98 us | tunnel p50=   81.18 p99=  130.69 cpu/rtt= 167.90 us | bulk 1p= 11.04 Gbps (100.0%, sw cpu 98%) 8p= 10.31 Gbps (100.0%, sw cpu 98%) | idle= 10.759% trickle= 99.89%
+  trial 3 | epoll run, no spin                 | local p50=  146.87 p99=  245.67 cpu/rtt=  63.82 us | tunnel p50=  246.97 p99=  422.10 cpu/rtt= 159.26 us | bulk 1p= 10.08 Gbps (100.0%, sw cpu 97%) 8p=  9.79 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 23.00%
+  trial 3 | epoll run, 25 us spin              | local p50=   74.85 p99=  143.72 cpu/rtt=  76.17 us | tunnel p50=  155.12 p99=  290.65 cpu/rtt= 204.61 us | bulk 1p=  9.92 Gbps (100.0%, sw cpu 97%) 8p=  6.48 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 35.30%
+  trial 3 | epoll run, 50 us spin              | local p50=   69.50 p99=  113.67 cpu/rtt=  72.33 us | tunnel p50=  169.33 p99=  241.31 cpu/rtt= 262.79 us | bulk 1p=  9.39 Gbps (100.0%, sw cpu 97%) 8p=  7.86 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 67.58%
+  trial 3 | epoll run, 100 us spin             | local p50=   62.57 p99=  105.21 cpu/rtt=  63.99 us | tunnel p50=   82.48 p99=  133.26 cpu/rtt= 175.50 us | bulk 1p=  7.83 Gbps (100.0%, sw cpu 97%) 8p=  9.81 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 96.40%
+  trial 4 | poll + 1 ms sleep (old CLI)        | local p50= 2188.05 p99= 2284.84 cpu/rtt=  59.56 us | tunnel p50= 3288.47 p99= 4332.39 cpu/rtt= 156.69 us | bulk 1p= 10.74 Gbps (100.0%, sw cpu 96%) 8p= 10.52 Gbps (100.0%, sw cpu 99%) | idle=  1.845% trickle=  5.06%
+  trial 4 | poll + spin/yield/50us (old bench) | local p50=   62.84 p99=  102.33 cpu/rtt=  67.99 us | tunnel p50=   90.52 p99=  147.47 cpu/rtt= 184.04 us | bulk 1p=  8.41 Gbps (100.0%, sw cpu 99%) 8p=  6.85 Gbps (100.0%, sw cpu 100%) | idle= 10.946% trickle= 98.52%
+  trial 4 | epoll run, no spin                 | local p50=  111.60 p99=  184.26 cpu/rtt=  51.50 us | tunnel p50=  211.43 p99=  325.19 cpu/rtt= 144.68 us | bulk 1p= 11.26 Gbps (100.0%, sw cpu 98%) 8p=  9.75 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 21.72%
+  trial 4 | epoll run, 25 us spin              | local p50=   68.09 p99=  142.84 cpu/rtt=  70.04 us | tunnel p50=  138.72 p99=  235.47 cpu/rtt= 187.96 us | bulk 1p= 11.41 Gbps (100.0%, sw cpu 99%) 8p= 10.15 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 39.86%
+  trial 4 | epoll run, 50 us spin              | local p50=   66.61 p99=  156.19 cpu/rtt=  69.29 us | tunnel p50=  170.45 p99=  339.51 cpu/rtt= 249.06 us | bulk 1p=  7.24 Gbps (100.0%, sw cpu 95%) 8p=  5.91 Gbps (99.9%, sw cpu 95%) | idle=  0.000% trickle= 65.85%
+  trial 4 | epoll run, 100 us spin             | local p50=   64.36 p99=  110.66 cpu/rtt=  67.83 us | tunnel p50=   85.58 p99=  154.25 cpu/rtt= 180.55 us | bulk 1p= 10.80 Gbps (100.0%, sw cpu 99%) 8p= 10.42 Gbps (100.0%, sw cpu 98%) | idle=  0.000% trickle= 96.47%
+  trial 5 | poll + 1 ms sleep (old CLI)        | local p50= 2193.82 p99= 2287.25 cpu/rtt=  61.21 us | tunnel p50= 3280.93 p99= 4359.12 cpu/rtt= 143.25 us | bulk 1p=  9.54 Gbps (100.0%, sw cpu 98%) 8p= 10.49 Gbps (100.0%, sw cpu 96%) | idle=  1.304% trickle=  4.01%
+  trial 5 | poll + spin/yield/50us (old bench) | local p50=   58.49 p99=  121.93 cpu/rtt=  60.00 us | tunnel p50=   76.39 p99=  113.66 cpu/rtt= 160.00 us | bulk 1p= 11.15 Gbps (100.0%, sw cpu 96%) 8p= 10.44 Gbps (100.0%, sw cpu 97%) | idle= 10.001% trickle= 97.72%
+  trial 5 | epoll run, no spin                 | local p50=  129.29 p99=  212.26 cpu/rtt=  58.45 us | tunnel p50=  214.30 p99=  360.43 cpu/rtt= 146.07 us | bulk 1p=  8.57 Gbps (100.0%, sw cpu 97%) 8p=  5.91 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 22.74%
+  trial 5 | epoll run, 25 us spin              | local p50=   69.36 p99=  123.71 cpu/rtt=  71.37 us | tunnel p50=  158.03 p99=  251.10 cpu/rtt= 204.32 us | bulk 1p= 10.58 Gbps (100.0%, sw cpu 99%) 8p= 10.46 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 42.38%
+  trial 5 | epoll run, 50 us spin              | local p50=   66.57 p99=  162.83 cpu/rtt=  63.12 us | tunnel p50=  144.86 p99=  247.45 cpu/rtt= 228.15 us | bulk 1p=  7.36 Gbps (100.0%, sw cpu 98%) 8p=  9.77 Gbps (100.0%, sw cpu 97%) | idle=  0.000% trickle= 64.47%
+  trial 5 | epoll run, 100 us spin             | local p50=   61.12 p99=  111.80 cpu/rtt=  63.76 us | tunnel p50=   86.09 p99=  152.94 cpu/rtt= 181.31 us | bulk 1p= 10.67 Gbps (100.0%, sw cpu 97%) 8p=  6.67 Gbps (100.0%, sw cpu 99%) | idle=  0.000% trickle= 89.19%
+
+| Loop | local RTT p50 (us) | local RTT p99 (us) | switch CPU / local RTT (us) | tunnel RTT p50 (us) | tunnel RTT p99 (us) | switch CPU / tunnel RTT (us) | bulk 1 pair (Gbps) | bulk 8 pairs (Gbps) | idle CPU, 100 sandboxes (% core) | trickle CPU, 100 x 1 frame / 10 ms (% core) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| poll + 1 ms sleep (old CLI) | 2198.45 `[2188.05–2232.29]` | 2287.25 `[2284.84–2321.85]` | 64.30 `[59.56–80.10]` | 3288.51 `[3280.93–3302.17]` | 4378.75 `[4332.39–12332.82]` | 156.69 `[143.25–187.19]` | 9.89 `[7.11–10.92]` | 10.15 `[7.87–10.52]` | 1.845 `[1.304–2.059]` | 4.97 `[4.01–5.29]` |
+| poll + spin/yield/50us (old bench) | 62.86 `[58.49–76.24]` | 105.31 `[97.55–177.51]` | 67.99 `[60.00–76.63]` | 89.68 `[76.39–100.72]` | 135.15 `[113.66–154.68]` | 183.93 `[160.00–207.97]` | 10.08 `[6.44–11.15]` | 6.85 `[4.07–10.44]` | 10.946 `[10.001–12.331]` | 99.67 `[97.72–99.98]` |
+| epoll run, no spin | 129.29 `[111.60–158.05]` | 231.52 `[184.26–283.98]` | 58.45 `[51.50–68.09]` | 214.30 `[195.91–246.97]` | 357.74 `[294.04–422.10]` | 146.07 `[132.90–159.26]` | 10.08 `[7.06–11.26]` | 9.79 `[5.91–10.22]` | 0.000 `[0.000–0.000]` | 23.00 `[21.72–23.65]` |
+| epoll run, 25 us spin | 69.36 `[62.30–74.85]` | 142.84 `[123.71–146.10]` | 71.37 `[64.38–76.17]` | 144.97 `[138.72–158.03]` | 258.91 `[235.47–290.65]` | 195.09 `[187.96–204.61]` | 10.97 `[9.92–11.41]` | 10.15 `[6.48–10.46]` | 0.000 `[0.000–0.000]` | 42.38 `[35.30–45.93]` |
+| epoll run, 50 us spin | 66.57 `[62.12–69.50]` | 129.96 `[113.67–162.83]` | 66.34 `[63.12–72.33]` | 144.86 `[82.60–170.45]` | 241.31 `[194.92–339.51]` | 228.15 `[185.44–262.79]` | 9.39 `[7.24–11.40]` | 9.77 `[5.91–10.44]` | 0.000 `[0.000–0.000]` | 65.85 `[61.65–67.58]` |
+| epoll run, 100 us spin | 64.36 `[61.12–73.55]` | 110.66 `[105.21–115.47]` | 67.83 `[63.76–71.95]` | 84.87 `[81.65–86.09]` | 136.98 `[127.62–154.25]` | 175.50 `[167.55–181.31]` | 10.80 `[7.83–11.13]` | 10.31 `[6.67–10.72]` | 0.000 `[0.000–0.000]` | 96.40 `[89.19–96.84]` |
+
+bulk switch-thread CPU, % of one core until the last frame (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 97.5 `[96.4–98.6]` | 8 pairs 98.1 `[95.8–99.0]`
+  poll + spin/yield/50us (old bench) 1 pair 98.0 `[96.5–99.6]` | 8 pairs 98.1 `[72.2–99.6]`
+  epoll run, no spin                 1 pair 97.6 `[97.0–99.5]` | 8 pairs 98.0 `[97.3–99.5]`
+  epoll run, 25 us spin              1 pair 98.0 `[96.2–99.0]` | 8 pairs 97.5 `[96.7–99.0]`
+  epoll run, 50 us spin              1 pair 97.2 `[95.2–98.3]` | 8 pairs 97.4 `[95.1–99.6]`
+  epoll run, 100 us spin             1 pair 97.4 `[96.5–98.7]` | 8 pairs 98.5 `[97.6–99.5]`
+
+bulk delivered % (median [min–max]):
+  poll + 1 ms sleep (old CLI)        1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  poll + spin/yield/50us (old bench) 1 pair 100.0 `[97.9–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  epoll run, no spin                 1 pair 100.0 `[99.8–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  epoll run, 25 us spin              1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+  epoll run, 50 us spin              1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[99.9–100.0]`
+  epoll run, 100 us spin             1 pair 100.0 `[100.0–100.0]` | 8 pairs 100.0 `[100.0–100.0]`
+exit 0
+```
+
+## Egress destinations no tenant rule can allow: per-packet cost (issue 527)
+
+`SwitchConfig::refused_egress` runs on every external egress packet before the sandbox's policy
+(`SwitchConfig::egress_denied`, then the protected metadata, link-local, loopback and unspecified
+ranges). Question: does it change the steady-state verdict cost?
+
+- **Command**: `cargo test -p rvisor-worker-switch --release --test acceptance_t6 bench_ -- --nocapture`,
+  the "remembered-verdict steady-state" line: 50,000 x 1,400 B TCP packets on an authorised flow.
+  At this branch the loop also runs `refused_egress` with four `egress_denied` entries (a listen
+  address and three control-plane addresses), as a worker will configure it. Three binaries built
+  back to back, run interleaved (before, after, after2, six rounds): "before" is
+  `crates/rvisor-worker-switch` from `origin/main` (`31392da`, no check); "after" is a first
+  version that compared each entry as an `IpCidr` and checked the IPv4-mapped form separately;
+  "after2" is the committed version, which keeps each entry as a 128-bit network and mask in the
+  IPv4-mapped space and compares the destination once.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58, shared with other agents (1-minute load average 21 before and after).
+
+| binary | ns/pkt, six interleaved runs (sorted) | median |
+|---|---|---:|
+| before (no check) | 70.2, 70.5, 72.0, 75.8, 102.3, 110.7 | 73.9 |
+| after (first version) | 77.3, 78.1, 79.0, 80.2, 84.1, 104.3 | 79.6 |
+| after2 (committed) | 70.4, 70.7, 72.7, 75.1, 76.6, 83.1 | 73.9 |
+
+An earlier three-pair run of before against after, at a 1-minute load of about 11, gave
+69.3 / 74.8, 69.0 / 74.4 and 68.9 / 76.4 ns/pkt.
+
+**Decided**:
+- The first version cost about 6 ns per packet, about 8 % of the verdict. The committed
+  precompiled matcher shows no difference from no check at all: the medians are equal, and the
+  spread is wider than any gap. So the steady-state verdict cost is unchanged within what this host
+  can resolve.
+- Not measured: lists longer than four entries. The check is linear in the list, and a worker
+  configures a handful of entries.

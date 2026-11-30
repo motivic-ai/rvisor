@@ -249,11 +249,13 @@ impl GarbageCollector {
             parent_of,
             mut dangling_refs,
             dangling_ids,
+            ..
         } = trace_roots(
             self.store.as_ref(),
-            self.families.as_ref(),
+            self.families.as_ref().map(FamilyArenas::view),
             self.config.verify_index_blobs,
             root_ids,
+            None,
         )?;
 
         // Step 4: pin pre-upload reservations in `marked` (and transitively mark any already-
@@ -433,12 +435,49 @@ pub(crate) struct FamilyArenas {
     pub(crate) arena: Arc<FamilyArenaStore>,
 }
 
+impl FamilyArenas {
+    pub(crate) fn view(&self) -> (&FamilyRegistry, &FamilyArenaStore) {
+        (&self.registry, &self.arena)
+    }
+}
+
+/// Transitive arena locality of a traced `BlobClass::Index` blob and all its reachable index
+/// descendants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClosureScope {
+    /// The blob itself and all its transitive index descendants live in `shared_store`.
+    SharedOnly,
+    /// The blob and its transitive index descendants live in `shared_store` and/or ONLY in the
+    /// named family's arena (at least one node resides in that arena, none in any other).
+    SingleFamilyArena(FamilyId),
+    /// The blob or its transitive index descendants touch more than one family arena.
+    /// Never cached.
+    ForeignOrMixed,
+}
+
+impl ClosureScope {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::SharedOnly, s) | (s, Self::SharedOnly) => s,
+            (Self::SingleFamilyArena(a), Self::SingleFamilyArena(b)) if a == b => {
+                Self::SingleFamilyArena(a)
+            }
+            _ => Self::ForeignOrMixed,
+        }
+    }
+}
+
 pub(crate) struct Traced {
     pub(crate) root_count: usize,
     pub(crate) marked: HashSet<BlobId>,
     pub(crate) parent_of: HashMap<BlobId, Option<BlobId>>,
     pub(crate) dangling_refs: Vec<DanglingRef>,
     pub(crate) dangling_ids: HashSet<BlobId>,
+    /// Final transitive [`ClosureScope`] for each `BlobClass::Index` blob visited during the
+    /// trace (populated when `track_scopes` is `true` and `dangling_refs` is empty).
+    pub(crate) index_scopes: HashMap<BlobId, ClosureScope>,
+    /// Subset of `index_scopes` keys that were short-circuited by `should_skip`.
+    pub(crate) skipped_indices: HashSet<BlobId>,
 }
 
 fn fetch<S: BlobStore + ?Sized>(
@@ -454,23 +493,50 @@ fn fetch<S: BlobStore + ?Sized>(
 }
 
 /// Envelope-only BFS from committed `roots`. An index blob missing from `store` is read from the
-/// parent's family arena first (for a root, the family its snapshot lease names), then from every
+/// parent's family arena first (for a root, `root_family` or else the family its snapshot lease
+/// names), then from every
 /// active family arena; one missing from all of them is dangling. Blobs found in a family (and
 /// their children) stay out of `parent_of`, since they are not expected in the `store` listing.
 pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
     store: &S,
-    families: Option<&FamilyArenas>,
+    families: Option<(&FamilyRegistry, &FamilyArenaStore)>,
     verify: bool,
     roots: Vec<BlobId>,
+    root_family: Option<FamilyId>,
 ) -> Result<Traced, RegistryError> {
+    trace_roots_with_skip(store, families, verify, roots, root_family, false, |_| None)
+}
+
+/// Like [`trace_roots`], but skips fetching and descending into any `BlobClass::Index` node for
+/// which `should_skip(id)` returns `Some(cached_scope)`. When `track_scopes` is `true` and the
+/// trace completes with no dangling refs, `Traced::index_scopes` contains the exact transitive
+/// [`ClosureScope`] of every visited (and skipped) `BlobClass::Index` node.
+pub(crate) fn trace_roots_with_skip<S, F>(
+    store: &S,
+    families: Option<(&FamilyRegistry, &FamilyArenaStore)>,
+    verify: bool,
+    roots: Vec<BlobId>,
+    root_family: Option<FamilyId>,
+    track_scopes: bool,
+    mut should_skip: F,
+) -> Result<Traced, RegistryError>
+where
+    S: BlobStore + ?Sized,
+    F: FnMut(BlobId) -> Option<ClosureScope>,
+{
     let family_ids = families
-        .map(|f| f.registry.family_ids())
+        .map(|(registry, _)| registry.family_ids())
         .unwrap_or_default();
     let mut family_of: HashMap<BlobId, FamilyId> = HashMap::new();
     let mut marked = HashSet::new();
     let mut parent_of = HashMap::new();
     let mut queue: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
     let mut root_count = 0usize;
+
+    let mut index_scopes: HashMap<BlobId, ClosureScope> = HashMap::new();
+    let mut skipped_indices: HashSet<BlobId> = HashSet::new();
+    let mut reverse_edges: HashMap<BlobId, Vec<BlobId>> = HashMap::new();
+    let mut scope_worklist: VecDeque<BlobId> = VecDeque::new();
 
     for id in roots {
         if marked.insert(id) {
@@ -487,22 +553,30 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
         if id.tag.class() != BlobClass::Index {
             continue;
         }
+        if let Some(cached_scope) = should_skip(id) {
+            if track_scopes {
+                index_scopes.insert(id, cached_scope);
+                skipped_indices.insert(id);
+                if cached_scope != ClosureScope::SharedOnly {
+                    scope_worklist.push_back(id);
+                }
+            }
+            continue;
+        }
 
         let mut bytes = fetch(store, &id, verify);
         let mut home = None;
-        if let (Err(BlobError::NotFound(_)), Some(fa)) = (&bytes, families) {
+        if let (Err(BlobError::NotFound(_)), Some((registry, arena))) = (&bytes, families) {
             let hint = match parent {
                 Some(p) => family_of.get(&p).copied(),
-                None => fa
-                    .registry
-                    .get_snapshot_lease(&id)
-                    .and_then(|l| l.family_id),
+                None => root_family
+                    .or_else(|| registry.get_snapshot_lease(&id).and_then(|l| l.family_id)),
             };
             for fid in hint.into_iter().chain(family_ids.iter().copied()) {
-                if !fa.arena.family_dir(fid).exists() {
+                if !arena.family_dir(fid).try_exists()? {
                     continue;
                 }
-                match fetch(fa.arena.family_store(fid)?.as_ref(), &id, verify) {
+                match fetch(arena.family_store(fid)?.as_ref(), &id, verify) {
                     Err(BlobError::NotFound(_)) => {}
                     other => {
                         bytes = other;
@@ -520,7 +594,20 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
         let reason = match bytes {
             Ok(raw) => match IndexEnvelope::parse_refs(&raw) {
                 Ok((_kind, refs)) => {
+                    if track_scopes {
+                        let local_scope = match home {
+                            None => ClosureScope::SharedOnly,
+                            Some(fid) => ClosureScope::SingleFamilyArena(fid),
+                        };
+                        index_scopes.insert(id, local_scope);
+                        if local_scope != ClosureScope::SharedOnly {
+                            scope_worklist.push_back(id);
+                        }
+                    }
                     for child in refs {
+                        if track_scopes && child.tag.class() == BlobClass::Index {
+                            reverse_edges.entry(child).or_default().push(id);
+                        }
                         if marked.insert(child) {
                             if home.is_none() {
                                 parent_of.insert(child, Some(id));
@@ -547,12 +634,31 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
         });
     }
 
+    if track_scopes && dangling_refs.is_empty() {
+        while let Some(child) = scope_worklist.pop_front() {
+            let child_scope = index_scopes[&child];
+            if let Some(parents) = reverse_edges.get(&child) {
+                for &parent in parents {
+                    if let Some(&prev) = index_scopes.get(&parent) {
+                        let merged = prev.merge(child_scope);
+                        if merged != prev {
+                            index_scopes.insert(parent, merged);
+                            scope_worklist.push_back(parent);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(Traced {
         root_count,
         marked,
         parent_of,
         dangling_refs,
         dangling_ids,
+        index_scopes,
+        skipped_indices,
     })
 }
 

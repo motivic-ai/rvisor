@@ -10,7 +10,8 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
@@ -49,6 +50,14 @@ pub const HMAC_TRAILER_LEN: usize = SHA256_LEN;
 /// autotuned TCP bursts (`TcpConfig::default()` scales up to `4 MiB`), causing silent
 /// kernel UDP datagram drops (`Udp: RcvbufErrors`) and TCP retransmission storms.
 pub const DEFAULT_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most datagrams [`TunnelTransport::send_segments`] is handed at once (Linux's
+/// `UDP_MAX_SEGMENTS` before it was raised).
+pub const MAX_GSO_SEGMENTS: usize = 64;
+
+/// Most bytes [`TunnelTransport::send_segments`] is handed at once: the UDP payload limit of
+/// one IPv4 datagram, which one `UDP_SEGMENT` send may not exceed.
+pub const MAX_GSO_BYTES: usize = 65_507;
 
 /// Discriminant for canonical UDP tunnel frames (`TunnelHeader` byte 5).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -805,6 +814,20 @@ pub trait TunnelTransport: Send + Sync {
     /// Non-blocking receive of one datagram into `buf`, returning `Ok(Some((len, peer_addr)))`
     /// if a datagram was available or `Ok(None)` if the socket would block.
     fn try_recv_from(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, TunnelError>;
+
+    /// Pollable fd that becomes readable when a datagram arrives. `None`: the switch loop polls.
+    fn recv_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Send the datagrams laid end to end in `buf` to `dst`, in order: each is `seg` bytes
+    /// except the last, which may be shorter. At most [`MAX_GSO_SEGMENTS`] datagrams and
+    /// [`MAX_GSO_BYTES`] bytes. Returns how many were sent; the default sends one at a time.
+    fn send_segments(&self, dst: SocketAddr, buf: &[u8], seg: usize) -> usize {
+        buf.chunks(seg.max(1))
+            .filter(|d| self.send_to(dst, d).is_ok())
+            .count()
+    }
 }
 
 /// Best-effort configuration of `SO_RCVBUF` and `SO_SNDBUF` on a standard [`UdpSocket`].
@@ -845,11 +868,16 @@ fn apply_udp_buf_best_effort(target: usize, mut apply: impl FnMut(usize) -> io::
 }
 
 /// Real non-blocking UDP socket implementation of [`TunnelTransport`].
+///
+/// [`TunnelTransport::send_segments`] hands the kernel all its datagrams in one `sendmsg` with
+/// `UDP_SEGMENT` where the kernel supports it, and falls back to one send per datagram when it
+/// refuses.
 pub struct UdpTunnelTransport {
     socket: UdpSocket,
     local_addr: SocketAddr,
     effective_recv_buf: usize,
     effective_send_buf: usize,
+    gso: AtomicBool,
 }
 
 impl UdpTunnelTransport {
@@ -876,11 +904,13 @@ impl UdpTunnelTransport {
         let (effective_recv_buf, effective_send_buf) =
             configure_udp_socket_buffers(&socket, recv_bytes, send_bytes);
         let local_addr = socket.local_addr()?;
+        let gso = AtomicBool::new(gso_supported(&socket));
         Ok(Self {
             socket,
             local_addr,
             effective_recv_buf,
             effective_send_buf,
+            gso,
         })
     }
 
@@ -899,6 +929,40 @@ impl UdpTunnelTransport {
     pub fn effective_socket_buffer_sizes(&self) -> (usize, usize) {
         (self.effective_recv_buf, self.effective_send_buf)
     }
+
+    /// Whether [`TunnelTransport::send_segments`] still hands the kernel one `UDP_SEGMENT`
+    /// send; cleared when the kernel lacks it or a send shows the device cannot segment.
+    pub fn gso_enabled(&self) -> bool {
+        self.gso.load(Ordering::Relaxed)
+    }
+
+    /// Stop using `UDP_SEGMENT`: every datagram is sent on its own.
+    pub fn disable_gso(&self) {
+        self.gso.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gso_supported(sock: &UdpSocket) -> bool {
+    nix::sys::socket::getsockopt(sock, nix::sys::socket::sockopt::UdpGsoSegment).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gso_supported(_: &UdpSocket) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn gso_send(sock: &UdpSocket, dst: SocketAddr, buf: &[u8], seg: usize) -> nix::Result<usize> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+    let seg = u16::try_from(seg).map_err(|_| nix::errno::Errno::EINVAL)?;
+    sendmsg(
+        sock.as_raw_fd(),
+        &[io::IoSlice::new(buf)],
+        &[ControlMessage::UdpGsoSegments(&seg)],
+        MsgFlags::empty(),
+        Some(&SockaddrStorage::from(dst)),
+    )
 }
 
 impl TunnelTransport for UdpTunnelTransport {
@@ -916,6 +980,28 @@ impl TunnelTransport for UdpTunnelTransport {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(TunnelError::Io(e)),
         }
+    }
+
+    fn recv_fd(&self) -> Option<RawFd> {
+        Some(self.socket.as_raw_fd())
+    }
+
+    fn send_segments(&self, dst: SocketAddr, buf: &[u8], seg: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        if seg > 0 && buf.len() > seg && self.gso_enabled() {
+            use nix::errno::Errno;
+            match gso_send(&self.socket, dst, buf, seg) {
+                Ok(_) => return buf.len().div_ceil(seg),
+                // No UDP_SEGMENT here, or a device without checksum offload: never again.
+                Err(Errno::EIO | Errno::ENOPROTOOPT | Errno::EOPNOTSUPP) => self.disable_gso(),
+                // This send only (too many segments, a segment beyond the path MTU, a full
+                // buffer): one datagram at a time, each succeeding or failing on its own.
+                Err(_) => {}
+            }
+        }
+        buf.chunks(seg.max(1))
+            .filter(|d| self.socket.send_to(d, dst).is_ok())
+            .count()
     }
 }
 

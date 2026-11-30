@@ -4,7 +4,7 @@
 //!
 //! Usage:
 //! ```sh
-//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ingress-signer-token <token>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
+//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ingress-signer-token <token>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>] [--enable-batch-tier]
 //! ```
 
 use std::env;
@@ -40,7 +40,9 @@ struct CliArgs {
     addr_file: Option<PathBuf>,
     api_key: Option<String>,
     api_key_file: Option<PathBuf>,
+    peer_key_file: Option<PathBuf>,
     allow_unauthenticated: bool,
+    enable_batch_tier: bool,
     ingress_signer_token: Option<String>,
     ready_timeout_ms: Option<u64>,
     batch_window_ms: Option<u64>,
@@ -66,11 +68,13 @@ fn usage() -> &'static str {
        --addr-file <path>                 Atomically write bound <host:port> address to file\n\
        --api-key <key>                    Require Authorization: Bearer <key> on /v1/* and RVRP (overrides RVISOR_API_KEY)\n\
        --api-key-file <path>              Read the API key from a file (trimmed; overrides RVISOR_API_KEY; not with --api-key)\n\
+       --peer-key-file <path>             Key shared with workers that signs console requests (one token)\n\
        --allow-unauthenticated            Serve without a key on a non-loopback address (refused otherwise)\n\
        --ingress-signer-token <token>     Dedicated Bearer token for /v1/internal/ingress/{certs/fetch,sign} (overrides RVISOR_INGRESS_SIGNER_TOKEN)\n\
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
        --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
+       --enable-batch-tier                Accept \"tier\":\"batch\" creates (only once every log replica, scheduler and API front is at or after c468eec)\n\
        -h, --help                         Print this help message and exit\n"
 }
 
@@ -87,7 +91,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut addr_file: Option<PathBuf> = None;
     let mut api_key: Option<String> = None;
     let mut api_key_file: Option<PathBuf> = None;
+    let mut peer_key_file: Option<PathBuf> = None;
     let mut allow_unauthenticated = false;
+    let mut enable_batch_tier = false;
     let mut ingress_signer_token: Option<String> = None;
     let mut ready_timeout_ms: Option<u64> = None;
     let mut batch_window_ms: Option<u64> = None;
@@ -144,7 +150,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--addr-file" => addr_file = Some(PathBuf::from(next_val()?)),
             "--api-key" => api_key = Some(next_val()?),
             "--api-key-file" => api_key_file = Some(PathBuf::from(next_val()?)),
+            "--peer-key-file" => peer_key_file = Some(PathBuf::from(next_val()?)),
             "--allow-unauthenticated" => allow_unauthenticated = true,
+            "--enable-batch-tier" => enable_batch_tier = true,
             "--ingress-signer-token" => ingress_signer_token = Some(next_val()?),
             "--ready-timeout-ms" => {
                 let raw_ms = next_val()?;
@@ -216,7 +224,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         addr_file,
         api_key,
         api_key_file,
+        peer_key_file,
         allow_unauthenticated,
+        enable_batch_tier,
         ingress_signer_token,
         ready_timeout_ms,
         batch_window_ms,
@@ -451,6 +461,28 @@ fn main() {
         },
         None => resolve_api_key(cli.api_key.as_deref(), env_api_key.as_deref()),
     };
+    let peer_key = match cli.peer_key_file.as_deref() {
+        None => None,
+        Some(path) => match fs::read_to_string(path) {
+            Ok(text) => match rvisor_protocol::peer_auth::parse_peer_key(&text) {
+                Some(key) => Some(key),
+                None => {
+                    eprintln!(
+                        "rvisor-infra-api: --peer-key-file `{}` must hold one key without whitespace",
+                        path.display()
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "rvisor-infra-api: cannot read --peer-key-file `{}`: {err}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        },
+    };
     let rpc_addr = match cli
         .rpc_listen
         .as_deref()
@@ -481,6 +513,7 @@ fn main() {
     );
     let mut config = ApiConfig::new(listen_addr, backend)
         .with_api_key(api_key)
+        .with_peer_key(peer_key)
         .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress)
         .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new()));
@@ -513,6 +546,7 @@ fn main() {
     if let Some(bridge) = membership {
         config = config.with_membership(bridge);
     }
+    config = config.with_batch_tier(cli.enable_batch_tier);
     if let Some(ms) = cli.ready_timeout_ms {
         let timeout = Duration::from_millis(ms);
         config = config
@@ -585,6 +619,7 @@ mod tests {
             "apps.example.test",
             "--ingress-signer-token",
             "signer-cli-tok",
+            "--enable-batch-tier",
         ]
         .into_iter()
         .map(ToOwned::to_owned)
@@ -594,6 +629,7 @@ mod tests {
         assert_eq!(parsed.shards.len(), 2);
         assert_eq!(parsed.ready_timeout_ms, Some(3000));
         assert_eq!(parsed.batch_window_ms, Some(2));
+        assert!(parsed.enable_batch_tier);
         assert_eq!(parsed.apps_domain.as_deref(), Some("apps.example.test"));
         assert_eq!(
             parsed.ingress_signer_token.as_deref(),

@@ -395,7 +395,11 @@ impl NullWorkerState {
             | WorkerMessage::LeaseRenewRequest(_)
             | WorkerMessage::LeaseRenewResponse(_)
             | WorkerMessage::SnapshotRequest(_)
-            | WorkerMessage::SnapshotResponse(_) => {}
+            | WorkerMessage::SnapshotResponse(_)
+            | WorkerMessage::ConsoleAttachRequest(_)
+            | WorkerMessage::ConsoleAttachResponse(_)
+            | WorkerMessage::ConsoleReadRequest(_)
+            | WorkerMessage::ConsoleReadResponse(_) => {}
         }
     }
 
@@ -1360,6 +1364,7 @@ mod tests {
                 memory_mib: mem,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         }
     }
 

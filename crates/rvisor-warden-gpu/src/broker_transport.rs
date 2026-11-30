@@ -6,6 +6,8 @@
 //! `rvisor-warden-gpuio`. This module is strictly `#![forbid(unsafe_code)]`.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,9 +20,25 @@ use rvisor_warden_gpuio::{
 };
 
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, StagedIoctl,
-    TransientMapId, TransientMapping, staged_nested_offset,
+    BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, PollNotifier,
+    StagedBlock, StagedIoctl, TransientMapId, TransientMapping, staged_nested_offset,
 };
+
+/// Read end of the broker's `PollNotifier` pipe: a byte per latch, EOF when the connection ends.
+struct PipeNotifier(File);
+
+impl PollNotifier for PipeNotifier {
+    fn wait(&mut self) -> bool {
+        let mut buf = [0u8; 64];
+        loop {
+            match self.0.read(&mut buf) {
+                Ok(n) => return n > 0,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+    }
+}
 
 /// Linux `PROT_READ` bitmask value (architecture-independent POSIX/Linux ABI).
 const LINUX_PROT_READ: u32 = 0x1;
@@ -554,6 +572,14 @@ impl BrokerTransport for GpuioBrokerTransport {
         Ok(latch.events)
     }
 
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        let pipe = self
+            .client
+            .poll_notifier()
+            .map_err(|e| map_broker_error("poll_notifier", e, self.arena_capacity()))?;
+        Ok(pipe.map(|fd| Box::new(PipeNotifier(File::from(fd))) as Box<dyn PollNotifier>))
+    }
+
     fn arena_base(&self) -> u64 {
         self.client.arena().base()
     }
@@ -627,6 +653,49 @@ impl BrokerTransport for GpuioBrokerTransport {
                 block[r.clone()].copy_from_slice(&orig[r]);
             }
             staged.read_back(&block);
+        }
+        Ok(res.ret)
+    }
+
+    /// Stages the block in one lease with each pointer field holding the broker address
+    /// of its target inside that lease.
+    fn ioctl_block(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        block.check()?;
+        let len = block.bytes.len();
+        let cap = self.effective_ioctl_cap();
+        let len_u32 = u32::try_from(len)
+            .ok()
+            .filter(|_| len <= cap)
+            .ok_or(PassthroughError::ParamTooLarge { len, max: cap })?;
+        let err = |op, e| map_broker_error(op, e, self.arena_capacity());
+        let mut staged = block.bytes.clone();
+        let mut lease = self.alloc_arena_lease(len)?;
+        for &(field, target) in &block.ptrs {
+            let va = lease
+                .broker_va_at(target)
+                .map_err(|e| err("ioctl_block_va", e))?;
+            staged[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        lease
+            .write(0, &staged)
+            .map_err(|e| err("ioctl_block_write", e))?;
+        let res = self
+            .client
+            .ioctl(BrokerFd(fd.0), request, lease.offset() as u64, len_u32)
+            .map_err(|e| err("ioctl", e))?;
+        if res.ret >= 0 {
+            lease
+                .read(0, &mut staged)
+                .map_err(|e| err("ioctl_block_read", e))?;
+            for &(field, _) in &block.ptrs {
+                staged[field..field + 8].copy_from_slice(&block.bytes[field..field + 8]);
+            }
+            block.bytes = staged;
         }
         Ok(res.ret)
     }

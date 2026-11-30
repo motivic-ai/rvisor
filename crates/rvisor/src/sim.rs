@@ -6,7 +6,7 @@
 //! and optional `--strict-g1` mode returning `501 Not Implemented` for M2/M3
 //! endpoints (`exec`, `snapshot`, `fork`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -17,10 +17,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
-    Attempt, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue, PlacementEpoch,
-    PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, TerminateResponse,
-    WorkerInfo, encode_hex, generate_request_id, parse_create_mode, parse_job_id, parse_job_tier,
-    parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    Attempt, CertificateMetadata, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue,
+    PlacementEpoch, PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome,
+    TerminateResponse, WorkerInfo, encode_hex, generate_request_id, parse_create_mode,
+    parse_job_id, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
+    parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -30,6 +31,8 @@ const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod console;
+
 /// Configuration for the in-process Issue #4 simulator server.
 #[derive(Clone, Debug)]
 pub struct SimConfig {
@@ -37,6 +40,9 @@ pub struct SimConfig {
     pub strict_g1: bool,
     pub api_key: Option<String>,
     pub state_dir: Option<PathBuf>,
+    /// An attached console that carried nothing for this long gets an empty `Output`
+    /// frame, as control's worker does every 2 s. Zero sends none, like an older server.
+    pub console_heartbeat: Duration,
 }
 
 impl Default for SimConfig {
@@ -46,6 +52,7 @@ impl Default for SimConfig {
             strict_g1: false,
             api_key: None,
             state_dir: None,
+            console_heartbeat: Duration::from_secs(2),
         }
     }
 }
@@ -56,6 +63,7 @@ impl Default for SimConfig {
 pub struct SimServer {
     addr: SocketAddr,
     strict_g1: bool,
+    state: Arc<Mutex<SimState>>,
     shutdown: Arc<AtomicBool>,
     accept_handle: Option<JoinHandle<()>>,
 }
@@ -78,15 +86,15 @@ impl SimServer {
         let listener = TcpListener::bind(config.bind_addr)?;
         let addr = listener.local_addr()?;
 
-        let state = Arc::new(Mutex::new(SimState::new(
-            addr,
-            config.strict_g1,
-            config.api_key,
-        )));
+        let mut sim_state = SimState::new(addr, config.strict_g1, config.api_key);
+        sim_state.console_heartbeat = config.console_heartbeat;
+        let state = Arc::new(Mutex::new(sim_state));
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
+        let accept_state = Arc::clone(&state);
 
         let accept_handle = thread::spawn(move || {
+            let state = accept_state;
             let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
             for incoming in listener.incoming() {
                 if stop.load(Ordering::Acquire) {
@@ -109,6 +117,7 @@ impl SimServer {
         Ok(Self {
             addr,
             strict_g1: config.strict_g1,
+            state,
             shutdown,
             accept_handle: Some(accept_handle),
         })
@@ -124,6 +133,60 @@ impl SimServer {
 
     pub fn strict_g1(&self) -> bool {
         self.strict_g1
+    }
+
+    /// How many `POST /v1/sandboxes/<id>/terminate` requests have arrived.
+    pub fn terminate_requests(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.terminate_requests
+    }
+
+    /// Answer the next `count` attach and output requests with `status` and error `code`,
+    /// as an API in front of a busy, old or distrustful worker would.
+    pub fn refuse_console(&self, count: u32, status: u16, code: &'static str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.console_refusals = (count, status, code);
+    }
+
+    /// How many sandboxes a `kill_on_close=1` attach has ended.
+    pub fn kill_on_close_kills(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.kill_on_close_kills
+    }
+
+    /// Override a sandbox's state string (for testing transitions such as `region_blackout`
+    /// and `missing`). Clears any prior `exit` record when the new state is not an exit state.
+    pub fn set_sandbox_state(&self, id: JobId, new_state: impl Into<String>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sb) = state.sandboxes.get_mut(&id) else {
+            return false;
+        };
+        let next = new_state.into();
+        if !next.eq_ignore_ascii_case("exited") && !next.eq_ignore_ascii_case("failed") {
+            sb.exit = None;
+        }
+        sb.state = next;
+        true
+    }
+
+    /// Set or clear a sandbox's optional `region` field (for testing).
+    pub fn set_sandbox_region(&self, id: JobId, region: Option<String>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sb) = state.sandboxes.get_mut(&id) else {
+            return false;
+        };
+        sb.region = region;
+        true
+    }
+
+    /// Transition a sandbox into `region_blackout` state (for testing).
+    pub fn mark_region_blackout(&self, id: JobId) -> bool {
+        self.set_sandbox_state(id, "region_blackout")
+    }
+
+    /// Transition a sandbox into `missing` state (for testing).
+    pub fn mark_missing(&self, id: JobId) -> bool {
+        self.set_sandbox_state(id, "missing")
     }
 
     pub fn shutdown(&mut self) {
@@ -163,6 +226,15 @@ struct SimState {
     sandbox_resources: BTreeMap<JobId, (u32, u32)>,
     snapshots: BTreeMap<String, String>,
     worker_endpoint: String,
+    consoles: BTreeMap<JobId, console::OutputRing>,
+    unplaced: BTreeSet<JobId>,
+    console_heartbeat: Duration,
+    console_refusals: (u32, u16, &'static str),
+    terminate_requests: u64,
+    kill_on_close_kills: u64,
+    ingress_dir_version: u64,
+    acme_challenges: BTreeMap<(String, String), (String, u64)>,
+    ingress_certs: BTreeMap<(u64, u64), CertificateMetadata>,
 }
 
 impl SimState {
@@ -177,6 +249,15 @@ impl SimState {
             sandbox_resources: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             worker_endpoint: format!("sim://{bind_addr}"),
+            consoles: BTreeMap::new(),
+            unplaced: BTreeSet::new(),
+            console_heartbeat: Duration::ZERO,
+            console_refusals: (0, 0, ""),
+            terminate_requests: 0,
+            kill_on_close_kills: 0,
+            ingress_dir_version: 0,
+            acme_challenges: BTreeMap::new(),
+            ingress_certs: BTreeMap::new(),
         }
     }
 
@@ -292,8 +373,9 @@ struct RawResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
-    extra_headers: Vec<(&'static str, &'static str)>,
-    body: String,
+    extra_headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+    attach: Option<console::Attach>,
 }
 
 impl RawResponse {
@@ -303,7 +385,8 @@ impl RawResponse {
             reason,
             content_type: "application/json",
             extra_headers: Vec::new(),
-            body: val.to_json_string(),
+            body: val.to_json_string().into_bytes(),
+            attach: None,
         }
     }
 
@@ -313,12 +396,13 @@ impl RawResponse {
             reason,
             content_type: "text/plain; charset=utf-8",
             extra_headers: Vec::new(),
-            body,
+            body: body.into_bytes(),
+            attach: None,
         }
     }
 
     fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
-        self.extra_headers.push((name, value));
+        self.extra_headers.push((name, value.to_owned()));
         self
     }
 
@@ -358,7 +442,11 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<SimState>>, shutdown: 
 
         let close = req.wants_close();
         let omit_body = req.method.eq_ignore_ascii_case("HEAD");
-        let resp = dispatch_request(&req, state);
+        let mut resp = dispatch_request(&req, state);
+        if let Some(attach) = resp.attach.take() {
+            console::run_session(&mut reader, attach, state, shutdown);
+            break;
+        }
         if write_http_response(reader.get_mut(), &resp, close, omit_body).is_err() {
             break;
         }
@@ -390,7 +478,7 @@ fn write_http_response(
     }
     buf.extend_from_slice(b"\r\n");
     if !omit_body {
-        buf.extend_from_slice(resp.body.as_bytes());
+        buf.extend_from_slice(&resp.body);
     }
     stream.write_all(&buf)
 }
@@ -968,6 +1056,13 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         return dispatch_frontend(req, path, &state);
     }
 
+    if path == "/v1/ingress/certs"
+        || path.starts_with("/v1/ingress/certs/")
+        || path.starts_with("/v1/ingress/acme/")
+    {
+        return dispatch_ingress_certs(req, path, &mut state);
+    }
+
     if path == "/v1/aliases"
         || path.starts_with("/v1/aliases/")
         || path == "/v1/tenants"
@@ -1035,6 +1130,25 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     }
                     handle_fork(id_str, req, &mut state, wants_json)
                 }
+                "attach" | "output" if req.method != "GET" => RawResponse::error(
+                    wants_json,
+                    405,
+                    "Method Not Allowed",
+                    "method_not_allowed",
+                    "use GET",
+                ),
+                "attach" | "output" if state.console_refusals.0 > 0 => {
+                    let (left, status, code) = state.console_refusals;
+                    state.console_refusals.0 = left - 1;
+                    let reason = match status {
+                        501 => "Not Implemented",
+                        503 => "Service Unavailable",
+                        _ => "Conflict",
+                    };
+                    RawResponse::error(wants_json, status, reason, code, "refused by the simulator")
+                }
+                "attach" => console::handle_attach(id_str, req, &mut state, wants_json),
+                "output" => console::handle_output(id_str, req, &state, wants_json),
                 _ => RawResponse::error(
                     wants_json,
                     404,
@@ -1060,6 +1174,325 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
     RawResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
 }
 
+fn sim_query_tenant_id(req: &ParsedRequest) -> Result<u64, RawResponse> {
+    if let Some(ref q) = req.query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "tenant_id" {
+                let tid = v.trim().parse::<u64>().map_err(|_| {
+                    RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid tenant_id query parameter",
+                    )
+                })?;
+                return Ok(tid);
+            }
+        }
+    }
+    Ok(1)
+}
+
+fn sim_cert_metadata_to_json(meta: &CertificateMetadata) -> JsonValue {
+    let mut val = meta.to_json_value();
+    if let JsonValue::Object(ref mut obj) = val {
+        obj.insert(
+            "private_key".into(),
+            JsonValue::from("<redacted-private-key>"),
+        );
+    }
+    val
+}
+
+fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState) -> RawResponse {
+    if let Some(rest) = path.strip_prefix("/v1/ingress/acme/")
+        && let Some((host, token)) = rest.split_once('/')
+        && !host.is_empty()
+        && !token.is_empty()
+        && !token.contains('/')
+    {
+        let host_norm = host.to_ascii_lowercase();
+        return match req.method.as_str() {
+            "PUT" => {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be valid UTF-8",
+                        );
+                    }
+                };
+                let Ok(val) = parse_json(body_str) else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid JSON body",
+                    );
+                };
+                let Some(key_auth) = val
+                    .as_object()
+                    .and_then(|o| o.get("key_authorization"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`key_authorization` is required",
+                    );
+                };
+                state.ingress_dir_version = state.ingress_dir_version.saturating_add(1);
+                let ver = state.ingress_dir_version;
+                state.acme_challenges.insert(
+                    (host_norm.clone(), token.to_owned()),
+                    (key_auth.to_owned(), ver),
+                );
+                let mut out = JsonObject::new();
+                out.insert("hostname".into(), JsonValue::from(host_norm));
+                out.insert("token".into(), JsonValue::from(token));
+                out.insert("key_authorization".into(), JsonValue::from(key_auth));
+                out.insert("directory_version".into(), JsonValue::from(ver));
+                RawResponse::json(200, "OK", &JsonValue::Object(out))
+            }
+            "GET" | "HEAD" => {
+                let dir_ver = state.ingress_dir_version;
+                let Some((key_auth, _)) = state
+                    .acme_challenges
+                    .get(&(host_norm.clone(), token.to_owned()))
+                else {
+                    let mut out = JsonObject::new();
+                    out.insert("error".into(), JsonValue::from("not_found"));
+                    out.insert(
+                        "message".into(),
+                        JsonValue::from("ACME HTTP-01 challenge not found"),
+                    );
+                    out.insert("directory_version".into(), JsonValue::from(dir_ver));
+                    return RawResponse::json(404, "Not Found", &JsonValue::Object(out));
+                };
+                let mut out = JsonObject::new();
+                out.insert("hostname".into(), JsonValue::from(host_norm));
+                out.insert("token".into(), JsonValue::from(token));
+                out.insert(
+                    "key_authorization".into(),
+                    JsonValue::from(key_auth.as_str()),
+                );
+                out.insert("directory_version".into(), JsonValue::from(dir_ver));
+                RawResponse::json(200, "OK", &JsonValue::Object(out))
+            }
+            _ => RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, PUT",
+            ),
+        };
+    }
+
+    if path == "/v1/ingress/certs" {
+        return match req.method.as_str() {
+            "POST" | "PUT" => {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be valid UTF-8",
+                        );
+                    }
+                };
+                let Ok(val) = parse_json(body_str) else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid JSON body",
+                    );
+                };
+                let Some(obj) = val.as_object() else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "request body must be a JSON object",
+                    );
+                };
+                let Some(cert_id) = obj
+                    .get("cert_id")
+                    .and_then(JsonValue::as_u64)
+                    .filter(|&id| id > 0)
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`cert_id` must be a non-zero u64",
+                    );
+                };
+                let Some(cert_chain_pem) = obj
+                    .get("cert_chain_pem")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`cert_chain_pem` is required",
+                    );
+                };
+                let Some(_private_key) = obj
+                    .get("private_key")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`private_key` is required",
+                    );
+                };
+                let is_wildcard = obj
+                    .get("is_wildcard")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let hostname = if is_wildcard {
+                    Some("*.apps.rvisor.local".to_owned())
+                } else {
+                    obj.get("hostname")
+                        .and_then(JsonValue::as_str)
+                        .map(|h| h.to_ascii_lowercase())
+                };
+                let tenant_id = if is_wildcard {
+                    0
+                } else if let Some(tid) = obj.get("tenant_id").and_then(JsonValue::as_u64) {
+                    if tid == 0 {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "`tenant_id` must be non-zero",
+                        );
+                    }
+                    tid
+                } else {
+                    match sim_query_tenant_id(req) {
+                        Ok(0) => {
+                            return RawResponse::error(
+                                true,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "`tenant_id` must be non-zero",
+                            );
+                        }
+                        Ok(tid) => tid,
+                        Err(resp) => return resp,
+                    }
+                };
+                let expires_at_unix_ms = obj.get("expires_at_unix_ms").and_then(JsonValue::as_u64);
+                let meta = CertificateMetadata {
+                    tenant_id,
+                    cert_id,
+                    hostname,
+                    is_wildcard,
+                    cert_chain_pem,
+                    created_at_unix_ms: now_unix_ms(),
+                    expires_at_unix_ms,
+                };
+                state
+                    .ingress_certs
+                    .insert((tenant_id, cert_id), meta.clone());
+                RawResponse::json(201, "Created", &sim_cert_metadata_to_json(&meta))
+            }
+            "GET" | "HEAD" => {
+                let tid = match sim_query_tenant_id(req) {
+                    Ok(t) => t,
+                    Err(resp) => return resp,
+                };
+                let items: Vec<JsonValue> = state
+                    .ingress_certs
+                    .iter()
+                    .filter(|((t, _), _)| *t == tid)
+                    .map(|(_, meta)| sim_cert_metadata_to_json(meta))
+                    .collect();
+                let mut out = JsonObject::new();
+                out.insert("tenant_id".into(), JsonValue::from(tid));
+                out.insert("certificates".into(), JsonValue::Array(items));
+                RawResponse::json(200, "OK", &JsonValue::Object(out))
+            }
+            _ => RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, POST, PUT",
+            ),
+        };
+    }
+
+    if let Some(cert_id_str) = path.strip_prefix("/v1/ingress/certs/") {
+        if req.method != "GET" && req.method != "HEAD" {
+            return RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            );
+        }
+        let Ok(cert_id) = cert_id_str.trim().parse::<u64>() else {
+            return RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "cert_id must be a u64",
+            );
+        };
+        let tid = match sim_query_tenant_id(req) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        let Some(meta) = state.ingress_certs.get(&(tid, cert_id)) else {
+            return RawResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                "certificate not found",
+            );
+        };
+        return RawResponse::json(200, "OK", &sim_cert_metadata_to_json(meta));
+    }
+
+    RawResponse::error(true, 404, "Not Found", "not_found", "unknown ingress route")
+}
+
 #[derive(Default)]
 struct CreateFields {
     request_id: Option<String>,
@@ -1075,6 +1508,7 @@ struct CreateFields {
     memory_mib: Option<u32>,
     shape_class: Option<u32>,
     deadline_unix_ms: Option<u64>,
+    wait_ready: bool,
 }
 
 fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
@@ -1137,6 +1571,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         fields.deadline_unix_ms = obj.get("deadline_unix_ms").and_then(JsonValue::as_u64);
+        fields.wait_ready = obj.get("wait_ready").and_then(JsonValue::as_bool) == Some(true);
     } else if !body_str.is_empty() {
         let kv = parse_kv_lines(body_str);
         if let Some(s) = kv.get("request_id") {
@@ -1267,12 +1702,18 @@ fn handle_create_sandbox(
                 epoch: Some(PlacementEpoch(1)),
                 control_endpoint: Some(format!("sim://worker-1/{}:{}", id.shard, id.sequence)),
                 tier: Some(fields.tier),
+                batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
+                region: None,
+                spec_digest: None,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
             state.sandboxes.insert(id, info.clone());
+            if !fields.wait_ready {
+                state.unplaced.insert(id);
+            }
             state.sandbox_resources.insert(
                 id,
                 (
@@ -1390,12 +1831,16 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         let mut placed = 0u64;
         let mut running = 0u64;
         let mut exited = 0u64;
+        let mut region_blackout = 0u64;
+        let mut missing = 0u64;
         let mut items = Vec::with_capacity(state.sandboxes.len());
         for sb in state.sandboxes.values() {
             match sb.state.as_str() {
                 "pending" => pending += 1,
                 "placed" => placed += 1,
                 "running" => running += 1,
+                "region_blackout" => region_blackout += 1,
+                "missing" => missing += 1,
                 _ => exited += 1,
             }
             let mut val = sb.to_json_value();
@@ -1413,6 +1858,8 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         summary.insert("placed".into(), JsonValue::from(placed));
         summary.insert("running".into(), JsonValue::from(running));
         summary.insert("exited".into(), JsonValue::from(exited));
+        summary.insert("region_blackout".into(), JsonValue::from(region_blackout));
+        summary.insert("missing".into(), JsonValue::from(missing));
         summary.insert("shard_count".into(), JsonValue::from(1u64));
 
         let mut obj = JsonObject::new();
@@ -1623,6 +2070,7 @@ fn handle_terminate(
     state: &mut SimState,
     wants_json: bool,
 ) -> RawResponse {
+    state.terminate_requests += 1;
     let Ok(id) = parse_job_id(id_str) else {
         return RawResponse::error(
             wants_json,
@@ -2085,8 +2533,11 @@ fn handle_fork(
             new_id.shard, new_id.sequence
         )),
         tier: Some(tier),
+        batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),
         image: src_image,
+        region: None,
+        spec_digest: None,
         exit: None,
     };
     let src_resources = state

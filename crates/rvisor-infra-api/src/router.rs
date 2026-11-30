@@ -30,11 +30,12 @@ use rvisor_infra_log::rpc::{
     ControlMessage, JobSummary, RpcError, WorkerSummary, read_control_frame,
 };
 use rvisor_infra_log::{
-    CreateOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient, MAX_LONG_POLL_WAIT_MS,
-    SharedShardLog,
+    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
+    MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
 use rvisor_protocol::{
-    CreateMode, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId, TenantId, WorkerId,
+    CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId,
+    TenantId, WorkerId,
 };
 
 use crate::backend::BackendError;
@@ -1094,6 +1095,52 @@ impl ShardHandle {
         }
     }
 
+    fn append_exit(
+        &self,
+        term: LeaderTerm,
+        record: ExitRecord,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.append_exit(term, record)),
+            ShardClientKind::Embedded(s) => {
+                Ok(s.append_exit(term, record).map_err(|e| e.to_string()))
+            }
+        }
+    }
+
+    fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.record_manifest_owner(job_id, manifest))
+            }
+            ShardClientKind::Embedded(s) => Ok(s
+                .record_manifest_owner(job_id, manifest)
+                .map_err(|e| e.to_string())),
+        }
+    }
+
+    fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.manifest_owned(tenant_id, manifest))
+            }
+            ShardClientKind::Embedded(s) => Ok(s.manifest_owned(tenant_id, &manifest)),
+        }
+    }
+
+    fn shard_capabilities(&self) -> Result<rvisor_infra_log::ShardCapabilities, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(LogClient::get_shard_capabilities)
+            }
+            ShardClientKind::Embedded(s) => Ok(s.capabilities()),
+        }
+    }
+
     fn wait_ready_once(&self, job_id: JobId, wait_ms: u64) -> Result<JobReadyStatus, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
@@ -1303,6 +1350,62 @@ impl MultiShardBackend {
             return Ok(not_found_query_status(job_id));
         };
         handle.query_job(job_id)
+    }
+
+    /// Commit an exit on `record.job_id.shard` under `term`.
+    pub fn append_exit(
+        &self,
+        term: LeaderTerm,
+        record: ExitRecord,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        let handle = self
+            .shards
+            .get(&record.job_id.shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {}", record.job_id.shard)))?;
+        handle.append_exit(term, record)
+    }
+
+    /// Record `manifest` as a snapshot of `job_id` on the job's shard.
+    pub fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, BackendError> {
+        let handle = self
+            .shards
+            .get(&job_id.shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {}", job_id.shard)))?;
+        handle.record_manifest_owner(job_id, manifest)
+    }
+
+    /// Whether any shard records `manifest` as a snapshot of one of `tenant_id`'s jobs.
+    /// A miss is only reported when every shard answered.
+    pub fn manifest_owned(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, BackendError> {
+        let mut failed = None;
+        for handle in self.shards.values() {
+            match handle.manifest_owned(tenant_id, manifest) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(err) => failed = Some(err),
+            }
+        }
+        failed.map_or(Ok(false), Err)
+    }
+
+    /// Query `shard_id`'s supported and effective state-machine versions.
+    pub fn shard_capabilities(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<rvisor_infra_log::ShardCapabilities, BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.shard_capabilities()
     }
 
     /// Perform one bounded `WaitReady` RPC on `job_id.shard`.

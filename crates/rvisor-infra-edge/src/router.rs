@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
-use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, ipproto};
+use rustix::net::{AddressFamily, RecvFlags, SocketType, ipproto};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
@@ -185,6 +185,15 @@ pub struct EdgeRouterConfig {
     /// join the group and take a share of worker flows, so only raise this when the edge runs
     /// under a uid of its own.
     pub tunnel_rx_threads: usize,
+    /// Turn on `UDP_GRO` on the tunnel sockets (Linux; default on, `BENCHMARKS.md` section 14):
+    /// the kernel hands a reactor several datagrams of one flow and one size per receive, and
+    /// each is still verified on its own. Where the kernel refuses the option the reactor
+    /// receives one datagram at a time.
+    pub tunnel_rx_gro: bool,
+    /// Send each batch's internet-bound packets to the internet egress peer as runs of equal
+    /// size with `UDP_SEGMENT` (Linux; default on, `BENCHMARKS.md` section 14), one `sendmsg`
+    /// per run instead of one per packet; where the kernel refuses, one send per packet.
+    pub internet_tx_gso: bool,
 }
 
 impl Default for EdgeRouterConfig {
@@ -206,6 +215,8 @@ impl Default for EdgeRouterConfig {
             udp_send_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
             tunnel_rx_batch: DEFAULT_TUNNEL_RX_BATCH,
             tunnel_rx_threads: DEFAULT_TUNNEL_RX_THREADS,
+            tunnel_rx_gro: true,
+            internet_tx_gso: true,
         }
     }
 }
@@ -1602,6 +1613,7 @@ pub struct EdgeUdpNode {
     tunnel_sock: Arc<UdpSocket>,
     inter_region_sock: Arc<UdpSocket>,
     effective_socket_bufs: [(usize, usize); 3],
+    tunnel_rx_gro: bool,
     stop: Arc<AtomicBool>,
     hold_signal: Arc<(Mutex<bool>, Condvar)>,
     handles: Vec<JoinHandle<()>>,
@@ -1621,6 +1633,8 @@ impl EdgeUdpNode {
         let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
         let tunnel_batch = router.tunnel_rx_batch();
         let tunnel_threads = router.config.tunnel_rx_threads.max(1);
+        let tunnel_gro = router.config.tunnel_rx_gro;
+        let internet_gso = router.config.internet_tx_gso;
         let tunnel_key = router.config.intra_region_key;
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
@@ -1646,7 +1660,10 @@ impl EdgeUdpNode {
         let internet_sock = Arc::new(internet_sock);
         let tunnel_sock = Arc::new(tunnel_sock);
         let inter_region_sock = Arc::new(inter_region_sock);
-        let mut tunnel_rx_socks = vec![Arc::clone(&tunnel_sock)];
+        let mut tunnel_rx_socks = vec![(
+            Arc::clone(&tunnel_sock),
+            tunnel_gro && enable_udp_gro(&tunnel_sock),
+        )];
         if tunnel_threads > 1 {
             rustix::net::sockopt::set_socket_reuseport(&*tunnel_sock, true)?;
         }
@@ -1654,7 +1671,8 @@ impl EdgeUdpNode {
             let s = bind_reuseport_udp(tunnel_addr)?;
             configure_udp_socket_buffers(&s, req_recv_buf, req_send_buf);
             s.set_read_timeout(read_timeout)?;
-            tunnel_rx_socks.push(Arc::new(s));
+            let gro = tunnel_gro && enable_udp_gro(&s);
+            tunnel_rx_socks.push((Arc::new(s), gro));
         }
 
         let router = Arc::new(Mutex::new(router));
@@ -1670,6 +1688,7 @@ impl EdgeUdpNode {
             tunnel_sock,
             inter_region_sock,
             effective_socket_bufs: [inet_buf, tun_buf, ir_buf],
+            tunnel_rx_gro: tunnel_rx_socks.iter().all(|(_, gro)| *gro),
             stop,
             hold_signal,
             handles: Vec::with_capacity(3 + tunnel_threads),
@@ -1724,7 +1743,7 @@ impl EdgeUdpNode {
         }
 
         // 2. Worker switch tunnel socket reactors (Moved, UnknownSandbox, outbound Data).
-        for tun_rx in tunnel_rx_socks {
+        for (tun_rx, gro) in tunnel_rx_socks {
             let router_bg = Arc::clone(&node.router);
             let stop_bg = Arc::clone(&node.stop);
             let inet_tx = Arc::clone(&node.internet_sock);
@@ -1736,8 +1755,16 @@ impl EdgeUdpNode {
                     let mut rx = vec![[0u8; RX_SLOT]; tunnel_batch];
                     let mut lens = Vec::with_capacity(tunnel_batch);
                     let mut emits = Vec::with_capacity(tunnel_batch);
+                    let mut cmsg = gro_cmsg_space();
+                    let mut gso_buf = Vec::new();
+                    let mut gso_ok = true;
                     while !stop_bg.load(Ordering::Acquire) {
-                        match recv_batch(&tun_rx, &mut rx, &mut lens) {
+                        let got = if gro {
+                            recv_batch_gro(&tun_rx, &mut rx, &mut lens, &mut cmsg, tunnel_batch)
+                        } else {
+                            recv_batch(&tun_rx, &mut rx, &mut lens)
+                        };
+                        match got {
                             Ok(()) => {}
                             Err(e) if is_retryable_recv_err(&e) => continue,
                             Err(_) => break,
@@ -1746,12 +1773,12 @@ impl EdgeUdpNode {
                             break;
                         }
                         let now = Instant::now();
-                        for (slot, &n) in rx.iter().zip(&lens) {
-                            if n == 0 {
-                                continue;
-                            }
-                            let action = match verify_worker_frame(&slot[..n], tunnel_key.as_ref())
-                            {
+                        let datagrams = rx
+                            .iter()
+                            .zip(&lens)
+                            .flat_map(|(slot, &(n, seg))| slot[..n].chunks(seg.max(1)));
+                        for datagram in datagrams {
+                            let action = match verify_worker_frame(datagram, tunnel_key.as_ref()) {
                                 Ok((hdr, payload)) => router_bg
                                     .lock()
                                     .unwrap()
@@ -1784,11 +1811,18 @@ impl EdgeUdpNode {
                                 | WorkerControlAction::Dropped(_) => {}
                             }
                         }
-                        for payload in emits.drain(..) {
-                            if let Some(peer) = internet_egress_peer {
-                                let _ = inet_tx.send_to(&payload, peer);
+                        match internet_egress_peer {
+                            Some(peer) if internet_gso => {
+                                send_coalesced(&inet_tx, peer, &emits, &mut gso_buf, &mut gso_ok);
                             }
+                            Some(peer) => {
+                                for payload in &emits {
+                                    let _ = inet_tx.send_to(payload, peer);
+                                }
+                            }
+                            None => {}
                         }
+                        emits.clear();
                     }
                 })?;
             node.handles.push(h);
@@ -1897,6 +1931,12 @@ impl EdgeUdpNode {
 
     pub fn internet_addr(&self) -> SocketAddr {
         self.internet_addr
+    }
+
+    /// Whether every tunnel reactor receives with `UDP_GRO` ([`EdgeRouterConfig::tunnel_rx_gro`]
+    /// requested and the kernel accepted it).
+    pub fn tunnel_rx_gro_enabled(&self) -> bool {
+        self.tunnel_rx_gro
     }
 
     pub fn tunnel_addr(&self) -> SocketAddr {
@@ -2047,20 +2087,206 @@ fn is_retryable_recv_err(err: &io::Error) -> bool {
 }
 
 /// Block for one datagram into `rx[0]`, then take more without blocking, one per slot,
-/// until the socket is empty or every slot is used; `lens` gets their sizes.
-fn recv_batch(sock: &UdpSocket, rx: &mut [[u8; RX_SLOT]], lens: &mut Vec<usize>) -> io::Result<()> {
+/// until the socket is empty or every slot is used; `lens` gets `(size, size)` for each.
+fn recv_batch(
+    sock: &UdpSocket,
+    rx: &mut [[u8; RX_SLOT]],
+    lens: &mut Vec<(usize, usize)>,
+) -> io::Result<()> {
     lens.clear();
     let mut slots = rx.iter_mut();
     if let Some(first) = slots.next() {
-        lens.push(sock.recv(first)?);
+        let n = sock.recv(first)?;
+        lens.push((n, n));
     }
     for slot in slots {
         match rustix::net::recv(sock, slot, RecvFlags::DONTWAIT) {
-            Ok((n, _)) => lens.push(n),
+            Ok((n, _)) => lens.push((n, n)),
             Err(_) => break,
         }
     }
     Ok(())
+}
+
+/// [`recv_batch`] on a socket with `UDP_GRO`: a slot may hold several datagrams laid end to
+/// end, each `seg` bytes except a shorter last one, and `lens` gets `(bytes, seg)` per slot.
+/// Stops once `max` datagrams are in hand.
+#[cfg(target_os = "linux")]
+fn recv_batch_gro(
+    sock: &UdpSocket,
+    rx: &mut [[u8; RX_SLOT]],
+    lens: &mut Vec<(usize, usize)>,
+    cmsg: &mut [u8],
+    max: usize,
+) -> io::Result<()> {
+    use nix::sys::socket::MsgFlags;
+    lens.clear();
+    let mut held = 0;
+    for (i, slot) in rx.iter_mut().enumerate() {
+        let flags = if i == 0 {
+            MsgFlags::empty()
+        } else {
+            MsgFlags::MSG_DONTWAIT
+        };
+        let (n, seg) = match recv_gro(sock, slot, cmsg, flags) {
+            Ok(got) => got,
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => break,
+        };
+        lens.push((n, seg));
+        held += n.div_ceil(seg.max(1)).max(1);
+        if held >= max {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recv_batch_gro(
+    sock: &UdpSocket,
+    rx: &mut [[u8; RX_SLOT]],
+    lens: &mut Vec<(usize, usize)>,
+    _: &mut [u8],
+    _: usize,
+) -> io::Result<()> {
+    recv_batch(sock, rx, lens)
+}
+
+/// One receive on a `UDP_GRO` socket: `(bytes, segment size)`, the size being `bytes` when
+/// the kernel did not coalesce.
+#[cfg(target_os = "linux")]
+fn recv_gro(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+    cmsg: &mut [u8],
+    flags: nix::sys::socket::MsgFlags,
+) -> io::Result<(usize, usize)> {
+    use nix::sys::socket::{ControlMessageOwned, recvmsg};
+    use std::os::fd::AsRawFd;
+    let mut iov = [io::IoSliceMut::new(buf)];
+    let msg = recvmsg::<()>(sock.as_raw_fd(), &mut iov, Some(cmsg), flags)?;
+    let seg = msg
+        .cmsgs()
+        .ok()
+        .into_iter()
+        .flatten()
+        .find_map(|c| match c {
+            ControlMessageOwned::UdpGroSegments(s) => usize::try_from(s).ok(),
+            _ => None,
+        })
+        .filter(|&s| s > 0)
+        .unwrap_or(msg.bytes);
+    Ok((msg.bytes, seg))
+}
+
+#[cfg(target_os = "linux")]
+fn gro_cmsg_space() -> Vec<u8> {
+    nix::cmsg_space!(i32)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gro_cmsg_space() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Most datagrams and bytes in one `UDP_SEGMENT` send (Linux's `UDP_MAX_SEGMENTS` before it
+/// was raised; the UDP payload limit of one IPv4 datagram).
+const GSO_MAX_SEGMENTS: usize = 64;
+const GSO_MAX_BYTES: usize = 65_507;
+
+/// Send `packets` to `dst` in order, each run of equal sizes (closed by a shorter packet) in
+/// one `UDP_SEGMENT` send. `gso_ok` is cleared, and every packet sent on its own from then on,
+/// once the kernel shows it cannot segment.
+fn send_coalesced(
+    sock: &UdpSocket,
+    dst: SocketAddr,
+    packets: &[Vec<u8>],
+    buf: &mut Vec<u8>,
+    gso_ok: &mut bool,
+) {
+    let mut start = 0;
+    while start < packets.len() {
+        let seg = packets[start].len();
+        let mut end = start + 1;
+        let mut bytes = seg;
+        while end < packets.len()
+            && end - start < GSO_MAX_SEGMENTS
+            && packets[end].len() <= seg
+            && packets[end - 1].len() == seg
+            && bytes + packets[end].len() <= GSO_MAX_BYTES
+        {
+            bytes += packets[end].len();
+            end += 1;
+        }
+        let run = &packets[start..end];
+        if run.len() == 1 || !*gso_ok || !send_gso(sock, dst, run, seg, buf, gso_ok) {
+            for p in run {
+                let _ = sock.send_to(p, dst);
+            }
+        }
+        start = end;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_gso(
+    sock: &UdpSocket,
+    dst: SocketAddr,
+    run: &[Vec<u8>],
+    seg: usize,
+    buf: &mut Vec<u8>,
+    gso_ok: &mut bool,
+) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+    use std::os::fd::AsRawFd;
+    let Ok(seg) = u16::try_from(seg) else {
+        return false;
+    };
+    buf.clear();
+    for p in run {
+        buf.extend_from_slice(p);
+    }
+    match sendmsg(
+        sock.as_raw_fd(),
+        &[io::IoSlice::new(buf)],
+        &[ControlMessage::UdpGsoSegments(&seg)],
+        MsgFlags::empty(),
+        Some(&SockaddrStorage::from(dst)),
+    ) {
+        Ok(_) => true,
+        Err(Errno::EIO | Errno::ENOPROTOOPT | Errno::EOPNOTSUPP) => {
+            *gso_ok = false;
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_gso(
+    _: &UdpSocket,
+    _: SocketAddr,
+    _: &[Vec<u8>],
+    _: usize,
+    _: &mut Vec<u8>,
+    gso_ok: &mut bool,
+) -> bool {
+    *gso_ok = false;
+    false
+}
+
+/// Ask the kernel for `UDP_GRO` on `sock`; `false` where it refuses.
+#[cfg(target_os = "linux")]
+pub fn enable_udp_gro(sock: &UdpSocket) -> bool {
+    nix::sys::socket::setsockopt(sock, nix::sys::socket::sockopt::UdpGroSegment, &true).is_ok()
+}
+
+/// Ask the kernel for `UDP_GRO` on `sock`; `false` where it refuses.
+#[cfg(not(target_os = "linux"))]
+pub fn enable_udp_gro(_: &UdpSocket) -> bool {
+    false
 }
 
 /// Join the `SO_REUSEPORT` group already bound at `addr`. The first socket binds without the
@@ -2071,12 +2297,20 @@ fn bind_reuseport_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     } else {
         AddressFamily::INET6
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let fd = rustix::net::socket_with(
         family,
         SocketType::DGRAM,
-        SocketFlags::CLOEXEC,
+        rustix::net::SocketFlags::CLOEXEC,
         Some(ipproto::UDP),
     )?;
+    // No SOCK_CLOEXEC here: set it straight after creation.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let fd = {
+        let fd = rustix::net::socket(family, SocketType::DGRAM, Some(ipproto::UDP))?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        fd
+    };
     rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
     rustix::net::bind(&fd, &addr)?;
     Ok(UdpSocket::from(fd))
@@ -2675,6 +2909,224 @@ mod tests {
         let t0 = Instant::now();
         node.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn send_coalesced_keeps_order_and_sizes_with_and_without_gso() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        configure_udp_socket_buffers(&rx, DEFAULT_UDP_SOCKET_BUF_BYTES, 0);
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let dst = rx.local_addr().unwrap();
+        // Runs longer than one send may carry, size changes, short packets closing runs.
+        let lens: Vec<usize> = (0..300)
+            .map(|i| match i % 100 {
+                0..=69 => 1000,
+                70 => 20,
+                71..=89 => 500,
+                _ => 1 + i % 7,
+            })
+            .collect();
+        let packets: Vec<Vec<u8>> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| {
+                let mut p = vec![0u8; l.max(2)];
+                p[..2].copy_from_slice(&(i as u16).to_be_bytes());
+                p
+            })
+            .collect();
+        for start_ok in [true, false] {
+            let (mut buf, mut ok) = (Vec::new(), start_ok);
+            send_coalesced(&tx, dst, &packets, &mut buf, &mut ok);
+            let mut got = Vec::new();
+            let mut b = [0u8; 2048];
+            while let Ok(n) = rx.recv(&mut b) {
+                got.push((u16::from_be_bytes([b[0], b[1]]), n));
+                if got.len() == packets.len() {
+                    break;
+                }
+            }
+            let want: Vec<(u16, usize)> = packets
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i as u16, p.len()))
+                .collect();
+            assert_eq!(got, want, "gso_ok={start_ok}");
+        }
+    }
+
+    #[test]
+    fn udp_gro_refused_is_reported_not_fatal() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = std::os::fd::AsFd::as_fd(&tcp).try_clone_to_owned().unwrap();
+        assert!(!enable_udp_gro(&UdpSocket::from(fd)));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod udp_offload {
+        use super::*;
+
+        const GRO_KEY: [u8; 32] = [0x5C; 32];
+
+        fn gro_edge(gro: bool) -> (EdgeUdpNode, UdpSocket) {
+            gso_edge(gro, false)
+        }
+
+        fn gso_edge(gro: bool, internet_gso: bool) -> (EdgeUdpNode, UdpSocket) {
+            let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+            let router = EdgeRouter::new(
+                EdgeRouterConfig {
+                    intra_region_key: Some(GRO_KEY),
+                    tunnel_rx_gro: gro,
+                    internet_tx_gso: internet_gso,
+                    ..EdgeRouterConfig::default()
+                },
+                dir.clone(),
+                dir.clone(),
+                dir,
+            );
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            configure_udp_socket_buffers(&peer, DEFAULT_UDP_SOCKET_BUF_BYTES, 0);
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let node = EdgeUdpNode::spawn(router, lo, lo, lo, Some(peer.local_addr().unwrap()))
+                .expect("spawn EdgeUdpNode");
+            (node, peer)
+        }
+
+        // One RVTN datagram whose inner UDP payload is `seq` padded to `len` bytes.
+        fn gro_frame(seq: u16, len: usize) -> Vec<u8> {
+            let hdr = TunnelHeader::data(
+                JobId::new(1, 9),
+                7,
+                PlacementEpoch(1),
+                1,
+                1,
+                TunnelFlags::NONE,
+                0,
+            );
+            let mut body = vec![0xA5; len];
+            body[..2].copy_from_slice(&seq.to_be_bytes());
+            let inner = crate::packet::build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 9),
+                Ipv4Addr::new(203, 0, 113, 9),
+                2000,
+                4000,
+                &body,
+            );
+            let mut frame = Vec::new();
+            encode_intra_region_frame_into(&hdr, &inner, Some(&GRO_KEY), &mut frame).unwrap();
+            frame
+        }
+
+        // One UDP_SEGMENT send of `frames` laid end to end, segment size the first frame's.
+        fn gso_send(sock: &UdpSocket, dst: SocketAddr, frames: &[Vec<u8>]) {
+            use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+            use std::os::fd::AsRawFd;
+            let seg = frames[0].len() as u16;
+            let buf = frames.concat();
+            sendmsg(
+                sock.as_raw_fd(),
+                &[io::IoSlice::new(&buf)],
+                &[ControlMessage::UdpGsoSegments(&seg)],
+                MsgFlags::empty(),
+                Some(&SockaddrStorage::from(dst)),
+            )
+            .expect("UDP_SEGMENT send");
+        }
+
+        fn gro_seqs(peer: &UdpSocket, want: usize) -> Vec<u16> {
+            gro_seqs_and_lens(peer, want)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        }
+
+        fn gro_seqs_and_lens(peer: &UdpSocket, want: usize) -> Vec<(u16, usize)> {
+            let mut buf = [0u8; 2048];
+            let mut got = Vec::new();
+            while got.len() < want {
+                let Ok(n) = peer.recv(&mut buf) else {
+                    break;
+                };
+                assert!(n >= 30);
+                got.push((u16::from_be_bytes([buf[28], buf[29]]), n));
+            }
+            got
+        }
+
+        #[test]
+        fn internet_gso_sends_every_packet_in_order_with_its_size() {
+            let (mut node, peer) = gso_edge(true, true);
+            let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dst = node.tunnel_addr();
+            let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
+            frames.push(gro_frame(40, 100));
+            gso_send(&switch, dst, &frames);
+            let sizes = [64usize, 64, 1264, 1264, 300, 300, 300, 10, 1264];
+            for (i, &len) in sizes.iter().enumerate() {
+                switch
+                    .send_to(&gro_frame(100 + i as u16, len), dst)
+                    .unwrap();
+            }
+            let mut want: Vec<(u16, usize)> = (0..41)
+                .map(|i| (i, 28 + if i == 40 { 100 } else { 1264 }))
+                .collect();
+            want.extend(
+                sizes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &l)| (100 + i as u16, 28 + l)),
+            );
+            assert_eq!(gro_seqs_and_lens(&peer, want.len()), want);
+            node.shutdown();
+        }
+
+        #[test]
+        fn gro_reactor_verifies_every_coalesced_segment_and_keeps_order() {
+            let (mut node, peer) = gro_edge(true);
+            assert!(node.tunnel_rx_gro_enabled());
+            let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dst = node.tunnel_addr();
+
+            // 40 full segments and a short last one, in one send.
+            let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
+            frames.push(gro_frame(40, 100));
+            gso_send(&switch, dst, &frames);
+            assert_eq!(gro_seqs(&peer, 41), (0..41).collect::<Vec<u16>>());
+
+            // A tampered segment in the middle of a coalesced receive: only it is dropped.
+            let mut frames: Vec<Vec<u8>> = (100..120).map(|i| gro_frame(i, 1264)).collect();
+            let mid = frames[7].len() / 2;
+            frames[7][mid] ^= 0x01;
+            gso_send(&switch, dst, &frames);
+            let want: Vec<u16> = (100..120).filter(|&s| s != 107).collect();
+            assert_eq!(gro_seqs(&peer, want.len()), want);
+
+            // Mixed sizes, sent one datagram at a time, as a switch without UDP_SEGMENT does.
+            for (i, len) in [64usize, 1264, 300, 1264, 1264, 10].into_iter().enumerate() {
+                switch
+                    .send_to(&gro_frame(200 + i as u16, len), dst)
+                    .unwrap();
+            }
+            assert_eq!(gro_seqs(&peer, 6), (200..206).collect::<Vec<u16>>());
+            assert!(gro_seqs(&peer, 1).is_empty(), "nothing extra delivered");
+            node.shutdown();
+        }
+
+        #[test]
+        fn reactor_without_gro_still_takes_a_segmented_send() {
+            let (mut node, peer) = gro_edge(false);
+            assert!(!node.tunnel_rx_gro_enabled());
+            let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let frames: Vec<Vec<u8>> = (0..30).map(|i| gro_frame(i, 1264)).collect();
+            gso_send(&switch, node.tunnel_addr(), &frames);
+            assert_eq!(gro_seqs(&peer, 30), (0..30).collect::<Vec<u16>>());
+            node.shutdown();
+        }
     }
 
     #[test]

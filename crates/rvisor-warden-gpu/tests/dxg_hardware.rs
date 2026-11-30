@@ -1950,6 +1950,8 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         uuid: GpuUuid([tag; 16]),
         total_vram_bytes: 32 * 1024 * 1024 * 1024,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     };
 
     // Host has 2 GPUs; sandbox is assigned ONLY host GPU 1 (minor=1, id=0x200).
@@ -1971,14 +1973,32 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     let mem = Arc::new(AtomicGuestMemory::new(0x55_0000, 32 * 1024));
 
     // -----------------------------------------------------------------------
-    // 1. `_IOWR('F', NV_ESC_CARD_INFO, ...)` MUST be normalized and filtered!
+    // 1. `_IOWR('F', NV_ESC_CARD_INFO, ...)` MUST be normalized and filtered! The flat
+    //    1024 B table is refused on an ABI-wired proxy and filtered on a legacy one.
     // -----------------------------------------------------------------------
     let card_info_iowr = nv_iowr(nv_abi_const::NV_ESC_CARD_INFO, 1024);
     let card_len = NV_MAX_DEVICES * NvCardInfoEntry::WIRE_LEN;
-    proxy
-        .ioctl(
+    assert!(matches!(
+        proxy.ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
+            card_info_iowr,
+            0x55_0000,
+            card_len,
+            mem.as_ref(),
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    let legacy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![unassigned_gpu.clone(), assigned_gpu.clone()]),
+        vec![assigned_gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let legacy_ctl = legacy.open_ctl(0).unwrap();
+    legacy
+        .ioctl(
+            IoctlCaller::Guest,
+            legacy_ctl.guest_fd,
             card_info_iowr,
             0x55_0000,
             card_len,
@@ -2393,6 +2413,8 @@ fn nvidia_proxy_wired_to_generated_driver_abi_versions() {
         uuid: GpuUuid([0x59; 16]),
         total_vram_bytes: 32 * 1024 * 1024 * 1024,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     };
 
     // 1. Qualification enforcement: unqualified 570.172.08 fails unless opted in; unknown fails.
@@ -2559,17 +2581,22 @@ fn nvidia_proxy_wired_to_generated_driver_abi_versions() {
         Err(PassthroughError::IoctlDenied { .. })
     ));
 
-    // Frontend `NV_ESC_CARD_INFO` succeeds with ABI-wired proxy (1024 <= 2304 B).
-    proxy_620
-        .ioctl(
+    // Frontend `NV_ESC_CARD_INFO` on an ABI-wired proxy takes exactly the driver's 2304 B.
+    let card_info = |len| {
+        proxy_620.ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
             NV_ESC_CARD_INFO,
             0x50_3000,
-            1024,
+            len,
             &mem,
         )
-        .unwrap();
+    };
+    assert!(matches!(
+        card_info(1024),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    card_info(2304).unwrap();
 }
 
 #[test]
@@ -2602,6 +2629,8 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
             mig_uuid,
             memory_bytes: 16 * 1024 * 1024 * 1024,
         }),
+        guest_uuid: None,
+        guest_pci: None,
     };
 
     let proxy = NvidiaProxy::with_driver_version_str(
@@ -2707,8 +2736,8 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
         "copy-out must not leak the translated host_uuid into guest memory"
     );
 
-    // 4. `UVM_UNREGISTER_CHANNEL` is excluded from `is_safe_uvm_simple` (R550..R580
-    // carries untranslated `gpu_uuid`), so it fails closed on R550.
+    // 4. `UVM_UNREGISTER_CHANNEL` carries `gpu_uuid` (R550..R580): a UUID that is not
+    // an assigned GPU's fails closed.
     let proxy_550 = NvidiaProxy::with_driver_version_str(
         MockNvidiaBroker::new(vec![gpu.clone()]),
         vec![gpu],
@@ -2718,6 +2747,7 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
     )
     .unwrap();
     let uvm_550 = proxy_550.open_uvm(2).unwrap();
+    mem.write_bytes(0x56_1000, &[0x77; 16]).unwrap();
     assert!(matches!(
         proxy_550.ioctl(
             IoctlCaller::Guest,
@@ -2727,7 +2757,7 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
             28,
             &mem,
         ),
-        Err(PassthroughError::IoctlDenied { .. })
+        Err(PassthroughError::DeviceNotAssigned(_))
     ));
 
     // 5. `_IOC`-encoded frontend request whose `_IOC_SIZE` exceeds `param_len`

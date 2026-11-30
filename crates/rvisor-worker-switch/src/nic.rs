@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -426,6 +427,37 @@ pub trait NicPort: Send + Sync {
     /// Drain all unconsumed RX frames with `seq >= consumer_idx` during move-out,
     /// returning them in exact sequence order and advancing the ring so none remain.
     fn drain_rx_from(&self, consumer_idx: u64) -> Vec<NicFrame>;
+
+    /// Pollable fd that becomes readable when TX frames arrive while armed
+    /// ([`arm_tx_wakeup`](Self::arm_tx_wakeup)). `None`: the switch loop polls this port.
+    fn tx_wake_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Ask to be signalled on [`tx_wake_fd`](Self::tx_wake_fd) once more TX frames arrive.
+    fn arm_tx_wakeup(&self) -> TxWake {
+        TxWake::Pending
+    }
+
+    /// Stop signalling and clear any pending signal on [`tx_wake_fd`](Self::tx_wake_fd).
+    fn disarm_tx_wakeup(&self) {}
+
+    /// Downcast to [`crate::shm_nic::SharedMemNicPort`] when this port is backed by shared-memory
+    /// rings (used by switch live self-upgrade to clone/detach ring descriptors).
+    fn as_shm_nic(&self) -> Option<&crate::shm_nic::SharedMemNicPort> {
+        None
+    }
+}
+
+/// Result of [`NicPort::arm_tx_wakeup`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TxWake {
+    /// TX is empty and open; the port signals its wake fd on the next frame.
+    Armed,
+    /// TX frames may be waiting; dequeue before arming again.
+    Pending,
+    /// TX is closed or corrupted and will never yield another frame.
+    Dead,
 }
 
 /// Type alias matching the packet-ring terminology in T5.

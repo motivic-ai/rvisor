@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
 
+use crate::pinned::AddressSpaceId;
+
 /// Hard upper bound on a single ioctl parameter block (1 MiB).
 ///
 /// Refuses oversized debug controls (such as 1 GiB driver dump ioctls) before
@@ -264,6 +266,65 @@ pub trait GuestMemory: Send + Sync {
 
     /// Copy `data` into guest virtual memory starting at `addr`.
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError>;
+
+    /// Pins the page-aligned guest range `[addr, addr + len)` for a driver that keeps its
+    /// pages for DMA through a broker mapping (`write`: the pin needs write access). Until
+    /// the returned pin is dropped, the range's backing is its one extent, shared with no
+    /// other mapping (copy-on-write broken before returning), and a munmap, fork, move or
+    /// snapshot of the range must neither move nor reuse those pages.
+    fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, PassthroughError> {
+        let _ = (addr, len, write);
+        Err(PassthroughError::InvalidArgument(
+            "guest memory has no region backing".into(),
+        ))
+    }
+}
+
+/// A pinned guest range ([`GuestMemory::pin_backing`]); dropping it releases the pin.
+pub struct GuestPin {
+    pub extent: ExtentRun,
+    pub space: AddressSpaceId,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl GuestPin {
+    /// `release` runs once, when the pin is dropped.
+    pub fn new(
+        extent: ExtentRun,
+        space: AddressSpaceId,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            extent,
+            space,
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for GuestPin {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl fmt::Debug for GuestPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestPin")
+            .field("extent", &self.extent)
+            .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Blocking source of broker poll-readiness notifications. It does not borrow the
+/// transport, so a thread waiting on it never keeps the broker connection open.
+pub trait PollNotifier: Send {
+    /// Blocks until the broker may have latched readiness on some armed descriptor;
+    /// `false` once no further notification can arrive (the broker connection ended).
+    fn wait(&mut self) -> bool;
 }
 
 /// Maps a descriptor number a guest embedded in an ioctl struct to the passthrough
@@ -368,6 +429,52 @@ impl StagedIoctl {
     }
 }
 
+/// Ioctl parameters staged as one block whose structs point at each other: for each
+/// `(field, target)` in `ptrs`, the 8-byte field at block offset `field` holds the broker
+/// address of block offset `target`, only in what the driver sees.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StagedBlock {
+    pub bytes: Vec<u8>,
+    pub ptrs: Vec<(usize, usize)>,
+}
+
+impl StagedBlock {
+    pub fn new(primary: Vec<u8>) -> Self {
+        Self {
+            bytes: primary,
+            ptrs: Vec::new(),
+        }
+    }
+
+    /// Appends `buf` (64-byte aligned) as the target of the pointer field at `field`
+    /// and returns its block offset.
+    pub fn push(&mut self, field: usize, buf: &[u8]) -> usize {
+        let off = self.bytes.len().next_multiple_of(64);
+        self.bytes.resize(off, 0);
+        self.bytes.extend_from_slice(buf);
+        self.ptrs.push((field, off));
+        off
+    }
+
+    /// Every pointer field must lie inside the block, 8-byte aligned, apart from the others.
+    pub fn check(&self) -> Result<(), PassthroughError> {
+        let len = self.bytes.len();
+        let mut fields: Vec<usize> = self.ptrs.iter().map(|p| p.0).collect();
+        fields.sort_unstable();
+        let apart = fields.windows(2).all(|w| w[0] + 8 <= w[1]);
+        let inside = self
+            .ptrs
+            .iter()
+            .all(|&(f, t)| f % 8 == 0 && f.checked_add(8).is_some_and(|e| e <= len) && t < len);
+        if len == 0 || !apart || !inside {
+            return Err(PassthroughError::InvalidArgument(
+                "staged block pointer field out of place".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Validated byte ranges of a [`StagedIoctl`]'s pointer and descriptor fields.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedRanges {
@@ -420,6 +527,12 @@ pub trait BrokerTransport: Send + Sync {
 
     /// Take (read and clear) the latched poll readiness bits for `fd`.
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
+
+    /// Notifications that some [`Self::arm_poll`] latch may be set: `Ok(None)` if this broker
+    /// never sends them (an `N - 1` broker). At most one per transport; a second call fails.
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        Ok(None)
+    }
 
     /// Fixed base virtual address where the broker maps its shared parameter arena.
     fn arena_base(&self) -> u64;
@@ -540,6 +653,38 @@ pub trait BrokerTransport: Send + Sync {
                 block[r.clone()].copy_from_slice(&orig[r]);
             }
             staged.read_back(&block);
+        }
+        Ok(ret)
+    }
+
+    /// Issue an ioctl on a [`StagedBlock`]. When `ret >= 0`, `block.bytes` receives the
+    /// driver's output with every pointer field restored to the caller's bytes; otherwise
+    /// it is left as it was.
+    ///
+    /// The default emulates the broker in-process for mocks.
+    fn ioctl_block(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        block.check()?;
+        let cap = MAX_IOCTL_PARAM_BYTES.min(self.arena_capacity());
+        let len = block.bytes.len();
+        if len > cap {
+            return Err(PassthroughError::ParamTooLarge { len, max: cap });
+        }
+        let mut staged = block.bytes.clone();
+        for &(field, target) in &block.ptrs {
+            let va = self.arena_base() + target as u64;
+            staged[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        let ret = self.ioctl(fd, request, 0, &mut staged)?;
+        if ret >= 0 {
+            for &(field, _) in &block.ptrs {
+                staged[field..field + 8].copy_from_slice(&block.bytes[field..field + 8]);
+            }
+            block.bytes = staged;
         }
         Ok(ret)
     }
@@ -1149,6 +1294,24 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         let _in_flight_guard = self.in_flight.enter()?;
         self.dispatched_ioctls.fetch_add(1, Ordering::Relaxed);
         self.broker.ioctl_staged(fd.broker_fd, request, staged)
+    }
+
+    /// [`Self::dispatch_staged`] for a [`StagedBlock`].
+    pub fn dispatch_block(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        self.ensure_active("ioctl")?;
+        let cap = self.max_param_bytes.min(self.broker.arena_capacity());
+        let len = block.bytes.len();
+        if len > cap {
+            return Err(PassthroughError::ParamTooLarge { len, max: cap });
+        }
+        let _in_flight_guard = self.in_flight.enter()?;
+        self.dispatched_ioctls.fetch_add(1, Ordering::Relaxed);
+        self.broker.ioctl_block(fd.broker_fd, request, block)
     }
 }
 

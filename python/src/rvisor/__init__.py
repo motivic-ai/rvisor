@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .console import ConsoleExit, ConsoleSession, ConsoleStart, SandboxOutput
 from .compute import (
     AuthMode,
     BalancingPolicy,
@@ -74,6 +75,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureError,
     FutureResolvedError,
     LockContendedError,
@@ -92,9 +94,12 @@ from .errors import (
 )
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -120,6 +125,7 @@ from .types import (
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -140,6 +146,10 @@ __all__ = [
     "Snapshot",
     "ExecResult",
     "Client",
+    "ConsoleExit",
+    "ConsoleSession",
+    "ConsoleStart",
+    "SandboxOutput",
     "JobTier",
     "JobRuntime",
     # Compute primitives
@@ -198,6 +208,10 @@ __all__ = [
     "DeleteIngressRouteResponse",
     "IngressLookupResponse",
     "CustomDomainRecord",
+    "AcmeChallenge",
+    "StoreCertificateRequest",
+    "CertificateMetadata",
+    "CertificateList",
     # Data primitives & client
     "Ring",
     "Queue",
@@ -241,6 +255,7 @@ __all__ = [
     "TimeoutError",
     "DataError",
     "DataTimeoutError",
+    "DrainingError",
     "NotLeaderError",
     "RingLaggedError",
     "LockError",

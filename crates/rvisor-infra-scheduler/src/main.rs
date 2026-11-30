@@ -12,11 +12,14 @@
 //!                        [--fence-margin-ms <ms>]
 //!                        [--shard-id <u16>]
 //!                        [--leader-term <u64>]
+//!                        [--batch-room-shards <u16>]
+//!                        [--membership-addr <host:port>]
 //! ```
 
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -28,6 +31,7 @@ use rvisor_infra_scheduler::{
 };
 use rvisor_protocol::{LeaderTerm, ShardId};
 
+#[derive(Debug, Eq, PartialEq)]
 struct CliArgs {
     listen: String,
     state_dir: Option<PathBuf>,
@@ -37,16 +41,58 @@ struct CliArgs {
     fence_margin_ms: u64,
     shard_id: ShardId,
     leader_term: LeaderTerm,
+    batch_room_shards: u16,
+    membership_addrs: Vec<SocketAddr>,
 }
 
 fn usage() -> &'static str {
     "Usage: rvisor-infra-scheduler --listen <host:port> [--state-dir <dir>] [--log <host:port>] \
      [--addr-file <path>] [--lease-duration-ms <ms>] [--fence-margin-ms <ms>] \
-     [--shard-id <u16>] [--leader-term <u64>]"
+     [--shard-id <u16>] [--leader-term <u64>] [--batch-room-shards <u16>] \
+     [--membership-addr <host:port>]"
+}
+
+fn resolve_membership_addr(raw: &str) -> Result<SocketAddr, String> {
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    raw.to_socket_addrs()
+        .map_err(|e| format!("invalid --membership-addr '{raw}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("invalid --membership-addr '{raw}': resolved to no addresses"))
+}
+
+fn parse_membership_addrs(raw_list: &str, out: &mut Vec<SocketAddr>) -> Result<(), String> {
+    let mut added = 0usize;
+    for part in raw_list.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "invalid --membership-addr '{raw_list}': empty address segment"
+            ));
+        }
+        out.push(resolve_membership_addr(trimmed)?);
+        added += 1;
+    }
+    if added == 0 {
+        return Err("invalid --membership-addr: value must not be empty".to_string());
+    }
+    Ok(())
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut args = env::args().skip(1);
+    let raw: Vec<String> = env::args().skip(1).collect();
+    match parse_args_from(&raw)? {
+        Some(cli) => Ok(cli),
+        None => {
+            println!("{}", usage());
+            process::exit(0);
+        }
+    }
+}
+
+fn parse_args_from(raw_args: &[String]) -> Result<Option<CliArgs>, String> {
+    let mut args = raw_args.iter();
     let mut listen: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut log_addr: Option<String> = None;
@@ -55,69 +101,75 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut fence_margin_ms = DEFAULT_FENCE_MARGIN_MS;
     let mut shard_id: ShardId = 0;
     let mut leader_term = LeaderTerm(1);
+    let mut batch_room_shards: u16 = 1;
+    let mut membership_addrs: Vec<SocketAddr> = Vec::new();
 
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg.as_str(), None),
+        };
+        let mut next_val = |flag_name: &str, hint: &str| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                Ok(v.to_string())
+            } else {
+                args.next()
+                    .cloned()
+                    .ok_or_else(|| format!("{flag_name} requires a {hint} value"))
+            }
+        };
+
+        match flag {
             "-h" | "--help" => {
-                println!("{}", usage());
-                process::exit(0);
+                return Ok(None);
             }
             "--listen" => {
-                listen = Some(
-                    args.next()
-                        .ok_or_else(|| "--listen requires a <host:port> value".to_string())?,
-                );
+                listen = Some(next_val("--listen", "<host:port>")?);
             }
             "--state-dir" => {
-                state_dir =
-                    Some(PathBuf::from(args.next().ok_or_else(|| {
-                        "--state-dir requires a <dir> value".to_string()
-                    })?));
+                state_dir = Some(PathBuf::from(next_val("--state-dir", "<dir>")?));
             }
             "--log" => {
-                log_addr = Some(
-                    args.next()
-                        .ok_or_else(|| "--log requires a <host:port> value".to_string())?,
-                );
+                log_addr = Some(next_val("--log", "<host:port>")?);
             }
             "--addr-file" => {
-                addr_file =
-                    Some(PathBuf::from(args.next().ok_or_else(|| {
-                        "--addr-file requires a <path> value".to_string()
-                    })?));
+                addr_file = Some(PathBuf::from(next_val("--addr-file", "<path>")?));
             }
             "--lease-duration-ms" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--lease-duration-ms requires a <ms> value".to_string())?;
+                let raw = next_val("--lease-duration-ms", "<ms>")?;
                 lease_duration_ms = raw
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --lease-duration-ms '{raw}': {e}"))?;
             }
             "--fence-margin-ms" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--fence-margin-ms requires a <ms> value".to_string())?;
+                let raw = next_val("--fence-margin-ms", "<ms>")?;
                 fence_margin_ms = raw
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --fence-margin-ms '{raw}': {e}"))?;
             }
             "--shard-id" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--shard-id requires a <u16> value".to_string())?;
+                let raw = next_val("--shard-id", "<u16>")?;
                 shard_id = raw
                     .parse::<ShardId>()
                     .map_err(|e| format!("invalid --shard-id '{raw}': {e}"))?;
             }
             "--leader-term" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--leader-term requires a <u64> value".to_string())?;
+                let raw = next_val("--leader-term", "<u64>")?;
                 let term = raw
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --leader-term '{raw}': {e}"))?;
                 leader_term = LeaderTerm(term);
+            }
+            "--batch-room-shards" => {
+                let raw = next_val("--batch-room-shards", "<u16>")?;
+                batch_room_shards =
+                    raw.parse::<u16>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        format!("invalid --batch-room-shards '{raw}': want 1..=65535")
+                    })?;
+            }
+            "--membership-addr" => {
+                let raw = next_val("--membership-addr", "<host:port>")?;
+                parse_membership_addrs(&raw, &mut membership_addrs)?;
             }
             other => {
                 return Err(format!("unknown argument: '{other}'\n{}", usage()));
@@ -141,7 +193,7 @@ fn parse_args() -> Result<CliArgs, String> {
         ));
     }
 
-    Ok(CliArgs {
+    Ok(Some(CliArgs {
         listen,
         state_dir,
         log_addr,
@@ -150,7 +202,9 @@ fn parse_args() -> Result<CliArgs, String> {
         fence_margin_ms,
         shard_id,
         leader_term,
-    })
+        batch_room_shards,
+        membership_addrs,
+    }))
 }
 
 fn write_addr_file_atomic(path: &Path, addr: &str) -> io::Result<()> {
@@ -199,6 +253,8 @@ fn run() -> Result<(), String> {
         fence_margin_ms: cli.fence_margin_ms,
         telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        batch_room_shards: cli.batch_room_shards,
+        membership_addrs: cli.membership_addrs,
     };
 
     let server =
@@ -224,5 +280,51 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("rvisor-infra-scheduler: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_repeatable_membership_addr_flag() {
+        let args: Vec<String> = vec![
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "/tmp/unused",
+            "--membership-addr",
+            "127.0.0.1:7001",
+            "--membership-addr=127.0.0.1:7002,127.0.0.1:7003",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let parsed = parse_args_from(&args).expect("parse").expect("not help");
+        assert_eq!(
+            parsed.membership_addrs,
+            vec![
+                "127.0.0.1:7001".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:7002".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:7003".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        for bad in ["", "   ", ",,,", "127.0.0.1:7001,", ",127.0.0.1:7001"] {
+            let bad_args: Vec<String> = vec![
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/unused".to_owned(),
+                "--membership-addr".to_owned(),
+                bad.to_owned(),
+            ];
+            assert!(
+                parse_args_from(&bad_args).is_err(),
+                "expected parse error for --membership-addr '{bad}'"
+            );
+        }
     }
 }

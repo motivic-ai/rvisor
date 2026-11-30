@@ -12,6 +12,8 @@ import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .console import ConsoleSession, SandboxOutput
+from .console import interact as console_interact
 from .rpc import is_rpc_url, resolve_rpc_url
 from .compute import (
     AuthMode,
@@ -87,6 +89,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureError,
     FutureResolvedError,
     LockContendedError,
@@ -104,9 +107,12 @@ from .errors import (
     UnsupportedOperationError,
 )
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -132,6 +138,7 @@ from .types import (
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -556,6 +563,7 @@ class Sandbox:
         *,
         image: Image | Snapshot | str | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
+        within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
@@ -565,6 +573,9 @@ class Sandbox:
         manifest_digest: str | None = None,
         spec_digest: str | None = None,
         image_digest: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        tty: bool | None = None,
         wait_ready: bool | None = None,
         app: App | None = None,
         client: Client | None = None,
@@ -598,7 +609,11 @@ class Sandbox:
                 spec_digest=s_dig,
                 image_digest=i_dig,
                 image=img_name,
+                argv=argv,
+                env=env,
+                tty=tty,
                 tier=tier,
+                within_ms=within_ms,
                 preemption_outcome=preemption_outcome,
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
@@ -616,6 +631,7 @@ class Sandbox:
         *,
         image: Image | Snapshot | str | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
+        within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
@@ -625,6 +641,9 @@ class Sandbox:
         manifest_digest: str | None = None,
         spec_digest: str | None = None,
         image_digest: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        tty: bool | None = None,
         wait_ready: bool | None = None,
         app: App | None = None,
         client: Client | None = None,
@@ -633,6 +652,7 @@ class Sandbox:
         return cls(
             image=image,
             tier=tier,
+            within_ms=within_ms,
             preemption_outcome=preemption_outcome,
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
@@ -642,6 +662,9 @@ class Sandbox:
             manifest_digest=manifest_digest,
             spec_digest=spec_digest,
             image_digest=image_digest,
+            argv=argv,
+            env=env,
+            tty=tty,
             wait_ready=wait_ready,
             app=app,
             client=client,
@@ -772,6 +795,43 @@ class Sandbox:
             snapshot=snapshot,
         )
 
+    def attach(
+        self,
+        *,
+        offset: int = 0,
+        kill_on_close: bool = False,
+        heartbeat_timeout: float | None = None,
+    ) -> ConsoleSession:
+        """Attach to this sandbox's console (`rvisor-console/1`); see `ConsoleSession`."""
+        return self._client.attach_console(
+            self._info.job_id,
+            offset=offset,
+            kill_on_close=kill_on_close,
+            heartbeat_timeout=heartbeat_timeout,
+        )
+
+    def interact(
+        self,
+        *,
+        kill_on_close: bool = False,
+        raw: bool | None = None,
+        stdin_fd: int = 0,
+        stdout_fd: int = 1,
+        heartbeat_timeout: float | None = 10.0,
+    ) -> int:
+        """Attach the local terminal to this sandbox's console until its main process exits,
+        and return the status to exit with (see `rvisor.console.interact`).
+
+        `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))`
+        is `rvisor shell`: the sandbox is terminated on the way out.
+        """
+        with self.attach(kill_on_close=kill_on_close, heartbeat_timeout=heartbeat_timeout) as session:
+            return console_interact(session, raw=raw, stdin_fd=stdin_fd, stdout_fd=stdout_fd)
+
+    def output(self, *, offset: int = 0) -> SandboxOutput:
+        """What this sandbox has written to its console from byte `offset`."""
+        return self._client.sandbox_output(self._info.job_id, offset=offset)
+
     def snapshot(self, *, mode: str | SnapshotMode = SnapshotMode.STOP) -> Snapshot:
         """Capture a snapshot of this sandbox (M2+/M3+)."""
         return self._client.snapshot_sandbox(self._info.job_id, mode=mode)
@@ -805,12 +865,15 @@ class Sandbox:
         *,
         timeout: float | None = 30.0,
         poll_interval: float = 0.05,
+        wait_through_blackout: bool = False,
     ) -> SandboxInfo:
-        """Wait for the sandbox to exit and return the final `SandboxInfo`."""
+        """Wait for the sandbox to reach a terminal state (or `region_blackout`
+        unless `wait_through_blackout=True`) and return the latest `SandboxInfo`."""
         self._info = self._client.wait_for_exit(
             self._info.job_id,
             timeout=timeout,
             poll_interval=poll_interval,
+            wait_through_blackout=wait_through_blackout,
         )
         return self._info
 
@@ -818,13 +881,16 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._info.is_missing:
+            return
         try:
             self.terminate()
         except NotFoundError:
             pass
         except RvisorError:
-            # Never mask an active exception raised inside the `with` block.
-            if exc_type is None:
+            # Never mask an active exception raised inside the `with` block,
+            # and do not fail cleanup when the sandbox is in region_blackout.
+            if exc_type is None and not self._info.is_region_blackout:
                 raise
 
     def __repr__(self) -> str:
@@ -941,7 +1007,7 @@ class App:
             frame.run_cleanups()
             if self._cleanup_on_exit:
                 for sb in reversed(frame.snapshot_tracked()):
-                    if sb._terminated_locally or sb.info.is_exited:
+                    if sb._terminated_locally or sb.info.is_terminal:
                         continue
                     try:
                         sb.terminate()
@@ -1274,6 +1340,66 @@ class _IngressNamespace:
     def revoke_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
         return _get_default_client(client=client).revoke_ingress_domain(hostname)
 
+    @staticmethod
+    def set_acme_http01(
+        hostname: str,
+        token: str,
+        key_authorization: str,
+        *,
+        client: Client | None = None,
+    ) -> AcmeChallenge:
+        return _get_default_client(client=client).set_acme_http01(
+            hostname, token, key_authorization
+        )
+
+    @staticmethod
+    def lookup_acme_http01(
+        hostname: str,
+        token: str,
+        *,
+        client: Client | None = None,
+    ) -> AcmeChallenge:
+        return _get_default_client(client=client).lookup_acme_http01(hostname, token)
+
+    @staticmethod
+    def store_cert(
+        cert_id: int | StoreCertificateRequest,
+        cert_chain_pem: str | None = None,
+        private_key: str | None = None,
+        *,
+        hostname: str | None = None,
+        is_wildcard: bool = False,
+        tenant_id: int | None = None,
+        expires_at_unix_ms: int | None = None,
+        client: Client | None = None,
+    ) -> CertificateMetadata:
+        return _get_default_client(client=client).store_cert(
+            cert_id,
+            cert_chain_pem,
+            private_key,
+            hostname=hostname,
+            is_wildcard=is_wildcard,
+            tenant_id=tenant_id,
+            expires_at_unix_ms=expires_at_unix_ms,
+        )
+
+    @staticmethod
+    def list_certs(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> CertificateList:
+        return _get_default_client(client=client).list_certs(tenant_id=tenant_id)
+
+    @staticmethod
+    def get_cert(
+        cert_id: int,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> CertificateMetadata:
+        return _get_default_client(client=client).get_cert(cert_id, tenant_id=tenant_id)
+
 
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
@@ -1322,6 +1448,10 @@ class _RvisorNamespace:
     DeleteIngressRouteResponse = DeleteIngressRouteResponse
     IngressLookupResponse = IngressLookupResponse
     CustomDomainRecord = CustomDomainRecord
+    AcmeChallenge = AcmeChallenge
+    StoreCertificateRequest = StoreCertificateRequest
+    CertificateMetadata = CertificateMetadata
+    CertificateList = CertificateList
 
     # Compute primitives (Issue #210 / #212)
     Function = staticmethod(Function)
@@ -1393,6 +1523,7 @@ class _RvisorNamespace:
     TimeoutError = TimeoutError
     DataError = DataError
     DataTimeoutError = DataTimeoutError
+    DrainingError = DrainingError
     NotLeaderError = NotLeaderError
     RingLaggedError = RingLaggedError
     LockError = LockError

@@ -3,15 +3,23 @@
 //! Endpoints:
 //! - `GET /healthz`
 //! - `POST /v1/templates/<name>`
-//! - `GET /v1/templates/<name>[?epoch=<u32>]`
+//! - `POST /v1/templates/<name>/upgrade`
+//! - `POST /v1/templates/<name>/pin`
+//! - `GET /v1/templates/<name>[?epoch=<u32>|?min_epoch=<u32>&max_epoch=<u32>]`
 //! - `DELETE /v1/templates/<name>[?epoch=<u32>]`
 //! - `POST /v1/snapshots/<id>`
 //! - `GET /v1/snapshots/<id>`
 //! - `DELETE /v1/snapshots/<id>`
+//! - `GET /v1/builds`
+//! - `POST /v1/builds/<version>`
+//! - `GET /v1/builds/<version>`
+//! - `POST /v1/builds/<version>/active`
+//! - `DELETE /v1/builds/<version>`
 //! - `POST /v1/families`
 //! - `GET /v1/families`
 //! - `POST /v1/families/<id>/snapshots`
 //! - `DELETE /v1/families/<id>/snapshots/<blob_id>`
+//! - `DELETE /v1/families/<id>/base_image`
 //! - `PUT /v1/profiles`
 //! - `GET /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
 //! - `DELETE /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
@@ -27,7 +35,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{BlobId, FamilyId, format_key, hex_decode_32, parse_key};
+use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, hex_decode_32, parse_key};
 
 use crate::error::RegistryError;
 use crate::family::{
@@ -37,7 +45,8 @@ use crate::family::{
 use crate::gc::{GarbageCollector, GcReport};
 use crate::registry::ManifestRegistry;
 use crate::state::{
-    ManifestMetadata, SnapshotEntry, TemplateEntry, validate_blob_id, write_atomic_synced,
+    BuildEntry, ManifestMetadata, SnapshotEntry, TemplateEntry, validate_blob_id,
+    write_atomic_synced,
 };
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -162,25 +171,24 @@ impl RegistryHttpHandler {
                 "Method Not Allowed",
                 "unsupported method for /v1/profiles",
             ),
+            ("GET", "/v1/builds") => self.handle_get_builds(),
+            (_, "/v1/builds") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/builds",
+            ),
+            (method, path) if path.starts_with("/v1/builds/") => {
+                self.handle_builds_subpath(method, &path["/v1/builds/".len()..], &req.body)
+            }
             (method, path) if path.starts_with("/v1/families/") => {
                 self.handle_family_subpath(method, &path["/v1/families/".len()..], &req.body)
             }
-            (method, path) if path.starts_with("/v1/templates/") => {
-                let name = &path["/v1/templates/".len()..];
-                if !is_valid_segment(name) {
-                    return HttpResponse::json_error(400, "Bad Request", "invalid template name");
-                }
-                match method {
-                    "POST" => self.handle_post_template(name, &req.body),
-                    "GET" => self.handle_get_template(name, req.query.as_deref()),
-                    "DELETE" => self.handle_delete_template(name, req.query.as_deref()),
-                    _ => HttpResponse::json_error(
-                        405,
-                        "Method Not Allowed",
-                        "unsupported method for /v1/templates/<name>",
-                    ),
-                }
-            }
+            (method, path) if path.starts_with("/v1/templates/") => self.handle_template_subpath(
+                method,
+                &path["/v1/templates/".len()..],
+                req.query.as_deref(),
+                &req.body,
+            ),
             (method, path) if path.starts_with("/v1/snapshots/") => {
                 let id = &path["/v1/snapshots/".len()..];
                 if !is_valid_segment(id) {
@@ -201,86 +209,67 @@ impl RegistryHttpHandler {
         }
     }
 
+    fn handle_template_subpath(
+        &self,
+        method: &str,
+        rest: &str,
+        query: Option<&str>,
+        body: &[u8],
+    ) -> HttpResponse {
+        if let Some((name, action)) = rest.split_once('/') {
+            if !is_valid_segment(name) {
+                return HttpResponse::json_error(400, "Bad Request", "invalid template name");
+            }
+            return match action {
+                "upgrade" => match method {
+                    "POST" => self.handle_post_template_upgrade(name, body),
+                    _ => HttpResponse::json_error(
+                        405,
+                        "Method Not Allowed",
+                        "unsupported method for /v1/templates/<name>/upgrade",
+                    ),
+                },
+                "pin" => match method {
+                    "POST" => self.handle_post_template_pin(name, body),
+                    _ => HttpResponse::json_error(
+                        405,
+                        "Method Not Allowed",
+                        "unsupported method for /v1/templates/<name>/pin",
+                    ),
+                },
+                _ if action.is_empty() || action.contains("..") => {
+                    HttpResponse::json_error(400, "Bad Request", "invalid /v1/templates/ path")
+                }
+                _ => HttpResponse::json_error(404, "Not Found", "unknown /v1/templates endpoint"),
+            };
+        }
+
+        if !is_valid_segment(rest) {
+            return HttpResponse::json_error(400, "Bad Request", "invalid template name");
+        }
+        match method {
+            "POST" => self.handle_post_template(rest, body),
+            "GET" => self.handle_get_template(rest, query),
+            "DELETE" => self.handle_delete_template(rest, query),
+            _ => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/templates/<name>",
+            ),
+        }
+    }
+
     fn handle_post_template(&self, name: &str, body: &[u8]) -> HttpResponse {
         let obj = match parse_json_object(body) {
             Ok(map) => map,
             Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
         };
 
-        let manifest_str = match obj.get("manifest") {
-            Some(JsonVal::Str(s)) => s.as_str(),
-            _ => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "missing string field 'manifest'",
-                );
-            }
-        };
-        let manifest = match parse_key(manifest_str) {
-            Ok(id) => id,
-            Err(err) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    &format!("invalid manifest blob key: {err}"),
-                );
-            }
-        };
-
-        let schema_epoch = match obj.get("schema_epoch") {
-            None => 0u32,
-            Some(JsonVal::Num(n)) => match u32::try_from(*n) {
-                Ok(v) => v,
-                Err(_) => {
-                    return HttpResponse::json_error(
-                        400,
-                        "Bad Request",
-                        "field 'schema_epoch' exceeds u32",
-                    );
-                }
-            },
-            Some(_) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "field 'schema_epoch' must be an unsigned integer",
-                );
-            }
-        };
-
-        let shape_class = match obj.get("shape_class") {
-            None | Some(JsonVal::Null) => None,
-            Some(JsonVal::Num(n)) => match u32::try_from(*n) {
-                Ok(v) => Some(v),
-                Err(_) => {
-                    return HttpResponse::json_error(
-                        400,
-                        "Bad Request",
-                        "field 'shape_class' exceeds u32",
-                    );
-                }
-            },
-            Some(_) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "field 'shape_class' must be an unsigned integer",
-                );
-            }
-        };
-
-        let min_build = match obj.get("min_build") {
-            None | Some(JsonVal::Null) => None,
-            Some(JsonVal::Str(s)) => Some(s.clone()),
-            Some(_) => {
-                return HttpResponse::json_error(
-                    400,
-                    "Bad Request",
-                    "field 'min_build' must be a string",
-                );
-            }
-        };
+        let (manifest, schema_epoch, shape_class, min_build) =
+            match parse_template_body(&obj, false) {
+                Ok(parsed) => parsed,
+                Err(resp) => return resp,
+            };
 
         let entry = match self
             .registry
@@ -306,60 +295,156 @@ impl RegistryHttpHandler {
         HttpResponse::json(200, "OK", format_template_json(&entry, meta.as_ref()))
     }
 
-    fn handle_get_template(&self, name: &str, query: Option<&str>) -> HttpResponse {
-        if let Some(epoch_str) = query_param(query, "epoch") {
-            let epoch: u32 = match epoch_str.parse() {
-                Ok(v) => v,
-                Err(_) => {
-                    return HttpResponse::json_error(
-                        400,
-                        "Bad Request",
-                        "invalid query parameter 'epoch'",
-                    );
-                }
-            };
-            let Some((manifest, meta)) = self
-                .registry
-                .resolve_template_with_metadata(name, Some(epoch))
-            else {
-                return HttpResponse::json_error(404, "Not Found", "template or epoch not found");
-            };
-            let manifest_key = format_key(&manifest).unwrap_or_default();
-            let mut out = format!(
-                "{{\"name\":\"{}\",\"schema_epoch\":{},\"manifest\":\"{}\"",
-                json_escape(name),
-                epoch,
-                json_escape(&manifest_key),
-            );
-            if let Some(m) = meta {
-                out.push_str(&format!(
-                    ",\"shape_class\":{},\"min_build\":\"{}\"",
-                    m.shape_class,
-                    json_escape(&m.min_build)
-                ));
-            }
-            out.push_str("}\n");
-            return HttpResponse::json(200, "OK", out);
+    fn handle_post_template_upgrade(&self, name: &str, body: &[u8]) -> HttpResponse {
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(
+            &obj,
+            &["manifest", "schema_epoch", "shape_class", "min_build"],
+        ) {
+            return resp;
         }
 
-        let Some(entry) = self.registry.get_template(name) else {
-            return HttpResponse::json_error(404, "Not Found", "template not found");
+        let (manifest, schema_epoch, shape_class, min_build) = match parse_template_body(&obj, true)
+        {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
         };
+
+        let entry = match self.registry.upgrade_template(name, manifest, schema_epoch) {
+            Ok(entry) => entry,
+            Err(err) => return map_registry_error(err),
+        };
+
+        if let Some(sc) = shape_class {
+            let meta = ManifestMetadata {
+                manifest,
+                shape_class: sc,
+                min_build: min_build.unwrap_or_else(|| "0.0.0".into()),
+                schema_epoch,
+            };
+            if let Err(err) = self.registry.put_manifest_metadata(meta) {
+                return map_registry_error(err);
+            }
+        }
+
         let meta = self.registry.get_manifest_metadata(&entry.current_manifest);
         HttpResponse::json(200, "OK", format_template_json(&entry, meta.as_ref()))
     }
 
-    fn handle_delete_template(&self, name: &str, query: Option<&str>) -> HttpResponse {
-        if let Some(epoch_str) = query_param(query, "epoch") {
-            let epoch: u32 = match epoch_str.parse() {
-                Ok(v) => v,
-                Err(_) => {
+    fn handle_post_template_pin(&self, name: &str, body: &[u8]) -> HttpResponse {
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(
+            &obj,
+            &["manifest", "schema_epoch", "shape_class", "min_build"],
+        ) {
+            return resp;
+        }
+
+        let (manifest, schema_epoch, shape_class, min_build) = match parse_template_body(&obj, true)
+        {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+
+        let entry = match self
+            .registry
+            .pin_template_manifest(name, schema_epoch, manifest)
+        {
+            Ok(entry) => entry,
+            Err(err) => return map_registry_error(err),
+        };
+
+        if let Some(sc) = shape_class {
+            let meta = ManifestMetadata {
+                manifest,
+                shape_class: sc,
+                min_build: min_build.unwrap_or_else(|| "0.0.0".into()),
+                schema_epoch,
+            };
+            if let Err(err) = self.registry.put_manifest_metadata(meta) {
+                return map_registry_error(err);
+            }
+        }
+
+        let meta = self.registry.get_manifest_metadata(&entry.current_manifest);
+        HttpResponse::json(200, "OK", format_template_json(&entry, meta.as_ref()))
+    }
+
+    fn handle_get_template(&self, name: &str, query: Option<&str>) -> HttpResponse {
+        let parsed = match parse_template_get_query(query) {
+            Ok(q) => q,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        match parsed {
+            TemplateGetQuery::Current => {
+                let Some(entry) = self.registry.get_template(name) else {
+                    return HttpResponse::json_error(404, "Not Found", "template not found");
+                };
+                let meta = self.registry.get_manifest_metadata(&entry.current_manifest);
+                HttpResponse::json(200, "OK", format_template_json(&entry, meta.as_ref()))
+            }
+            TemplateGetQuery::ExactEpoch(epoch) => {
+                let Some((manifest, meta)) = self
+                    .registry
+                    .resolve_template_with_metadata(name, Some(epoch))
+                else {
                     return HttpResponse::json_error(
-                        400,
-                        "Bad Request",
-                        "invalid query parameter 'epoch'",
+                        404,
+                        "Not Found",
+                        "template or epoch not found",
                     );
-                }
+                };
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    format_resolved_template_json(name, epoch, &manifest, meta.as_ref()),
+                )
+            }
+            TemplateGetQuery::EpochRange {
+                min_epoch,
+                max_epoch,
+            } => {
+                let Some(entry) = self.registry.get_template(name) else {
+                    return HttpResponse::json_error(404, "Not Found", "template not found");
+                };
+                let Some((resolved_epoch, manifest)) =
+                    entry.best_manifest_for_epoch_range(min_epoch, max_epoch)
+                else {
+                    return HttpResponse::json_error(
+                        404,
+                        "Not Found",
+                        "no template manifest found in requested schema_epoch range",
+                    );
+                };
+                let meta = self.registry.get_manifest_metadata(&manifest);
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    format_resolved_template_json(name, resolved_epoch, &manifest, meta.as_ref()),
+                )
+            }
+        }
+    }
+
+    fn handle_delete_template(&self, name: &str, query: Option<&str>) -> HttpResponse {
+        if let Some(q) = query.filter(|q| !q.is_empty()) {
+            let [epoch_str] = match strict_query(Some(q), ["epoch"]) {
+                Ok(v) => v,
+                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+            };
+            let Some(epoch) = parse_decimal_u32(epoch_str) else {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "invalid query parameter 'epoch'",
+                );
             };
             return match self.registry.retire_template_epoch(name, epoch) {
                 Ok(true) => HttpResponse::json(
@@ -387,6 +472,192 @@ impl RegistryHttpHandler {
                 404,
                 "Not Found",
                 format!("{{\"deleted\":false,\"name\":\"{}\"}}\n", json_escape(name)),
+            ),
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_get_builds(&self) -> HttpResponse {
+        let builds = self.registry.list_builds();
+        HttpResponse::json(200, "OK", format_builds_json(&builds))
+    }
+
+    fn handle_builds_subpath(&self, method: &str, rest: &str, body: &[u8]) -> HttpResponse {
+        if let Some((version, action)) = rest.split_once('/') {
+            if !is_valid_segment(version) {
+                return HttpResponse::json_error(400, "Bad Request", "invalid build version");
+            }
+            return match action {
+                "active" => match method {
+                    "POST" => self.handle_post_build_active(version, body),
+                    _ => HttpResponse::json_error(
+                        405,
+                        "Method Not Allowed",
+                        "unsupported method for /v1/builds/<version>/active",
+                    ),
+                },
+                _ if action.is_empty() || action.contains("..") => {
+                    HttpResponse::json_error(400, "Bad Request", "invalid /v1/builds/ path")
+                }
+                _ => HttpResponse::json_error(404, "Not Found", "unknown /v1/builds endpoint"),
+            };
+        }
+
+        if !is_valid_segment(rest) {
+            return HttpResponse::json_error(400, "Bad Request", "invalid build version");
+        }
+        match method {
+            "POST" => self.handle_post_build(rest, body),
+            "GET" => self.handle_get_build(rest),
+            "DELETE" => self.handle_delete_build(rest),
+            _ => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/builds/<version>",
+            ),
+        }
+    }
+
+    fn handle_post_build(&self, version: &str, body: &[u8]) -> HttpResponse {
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(
+            &obj,
+            &[
+                "build_index",
+                "min_schema_epoch",
+                "max_schema_epoch",
+                "active",
+            ],
+        ) {
+            return resp;
+        }
+
+        let build_index_str = match obj.get("build_index") {
+            Some(JsonVal::Str(s)) => s.as_str(),
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing string field 'build_index'",
+                );
+            }
+        };
+        let build_index = match parse_key(build_index_str) {
+            Ok(id) => id,
+            Err(err) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    &format!("invalid build_index blob key: {err}"),
+                );
+            }
+        };
+        if build_index.tag.class() != BlobClass::Index {
+            return HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "field 'build_index' must be an index blob key ('i/<64-hex>')",
+            );
+        }
+
+        let min_schema_epoch = match parse_required_u32_field(&obj, "min_schema_epoch") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let max_schema_epoch = match parse_required_u32_field(&obj, "max_schema_epoch") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if min_schema_epoch > max_schema_epoch {
+            return HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "field 'min_schema_epoch' exceeds 'max_schema_epoch'",
+            );
+        }
+
+        let active = match obj.get("active") {
+            None => true,
+            Some(JsonVal::Bool(b)) => *b,
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'active' must be a boolean",
+                );
+            }
+        };
+
+        let entry = BuildEntry {
+            build_version: version.to_owned(),
+            build_index,
+            min_schema_epoch,
+            max_schema_epoch,
+            active,
+        };
+
+        match self.registry.register_build(entry.clone()) {
+            Ok(()) => HttpResponse::json(200, "OK", format_build_json(&entry)),
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_get_build(&self, version: &str) -> HttpResponse {
+        match self.registry.get_build(version) {
+            Some(entry) => HttpResponse::json(200, "OK", format_build_json(&entry)),
+            None => HttpResponse::json_error(404, "Not Found", "build not found"),
+        }
+    }
+
+    fn handle_post_build_active(&self, version: &str, body: &[u8]) -> HttpResponse {
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(&obj, &["active"]) {
+            return resp;
+        }
+
+        let active = match obj.get("active") {
+            Some(JsonVal::Bool(b)) => *b,
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing boolean field 'active'",
+                );
+            }
+        };
+
+        match self.registry.set_build_active(version, active) {
+            Ok(()) => match self.registry.get_build(version) {
+                Some(entry) => HttpResponse::json(200, "OK", format_build_json(&entry)),
+                None => HttpResponse::json_error(404, "Not Found", "build not found"),
+            },
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_delete_build(&self, version: &str) -> HttpResponse {
+        match self.registry.delete_build(version) {
+            Ok(true) => HttpResponse::json(
+                200,
+                "OK",
+                format!(
+                    "{{\"deleted\":true,\"build_version\":\"{}\"}}\n",
+                    json_escape(version)
+                ),
+            ),
+            Ok(false) => HttpResponse::json(
+                404,
+                "Not Found",
+                format!(
+                    "{{\"deleted\":false,\"build_version\":\"{}\"}}\n",
+                    json_escape(version)
+                ),
             ),
             Err(err) => map_registry_error(err),
         }
@@ -586,6 +857,17 @@ impl RegistryHttpHandler {
             Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
         };
 
+        if after_id == "base_image" {
+            return match method {
+                "DELETE" => self.handle_delete_base_image(family_id),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/families/<id>/base_image",
+                ),
+            };
+        }
+
         if after_id == "snapshots" {
             return match method {
                 "POST" => self.handle_post_family_snapshot(family_id, body),
@@ -737,6 +1019,22 @@ impl RegistryHttpHandler {
                     json_escape(&key_str)
                 ),
             ),
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_delete_base_image(&self, family_id: FamilyId) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        match families.try_clear_base_image(family_id) {
+            Ok(true) => HttpResponse::json(
+                200,
+                "OK",
+                format!("{{\"family_id\":{},\"base_image\":null}}\n", family_id.0),
+            ),
+            Ok(false) => HttpResponse::json_error(404, "Not Found", "family not found"),
             Err(err) => map_registry_error(err),
         }
     }
@@ -903,7 +1201,14 @@ impl RegistryHttpHandler {
             Err(resp) => return resp,
         };
         match collector.collect_direct() {
-            Ok(report) => HttpResponse::json(200, "OK", format_family_gc_report_json(&report)),
+            Ok(report) if report.failed_families.is_empty() => {
+                HttpResponse::json(200, "OK", format_family_gc_report_json(&report))
+            }
+            Ok(report) => HttpResponse::json(
+                500,
+                "Internal Server Error",
+                format_family_gc_report_json(&report),
+            ),
             Err(err) => map_registry_error(err),
         }
     }
@@ -1110,8 +1415,16 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+const MAX_SEGMENT_LEN: usize = 256;
+
 fn is_valid_segment(seg: &str) -> bool {
-    !seg.is_empty() && !seg.contains('/') && seg != "." && seg != ".."
+    !seg.is_empty()
+        && seg.len() <= MAX_SEGMENT_LEN
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && seg != "."
+        && seg != ".."
+        && !seg.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn parse_family_id_segment(seg: &str) -> Result<FamilyId, String> {
@@ -1188,16 +1501,196 @@ fn percent_decode(raw: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "percent-decoded URL component is not valid UTF-8".into())
 }
 
-fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
-    let q = query?;
+enum TemplateGetQuery {
+    Current,
+    ExactEpoch(u32),
+    EpochRange { min_epoch: u32, max_epoch: u32 },
+}
+
+fn parse_template_get_query(query: Option<&str>) -> Result<TemplateGetQuery, String> {
+    let Some(q) = query.filter(|q| !q.is_empty()) else {
+        return Ok(TemplateGetQuery::Current);
+    };
+
+    let mut epoch: Option<&str> = None;
+    let mut min_epoch: Option<&str> = None;
+    let mut max_epoch: Option<&str> = None;
+
     for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(v);
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("query pair {pair:?} is missing '='"))?;
+        match k {
+            "epoch" => {
+                if epoch.replace(v).is_some() {
+                    return Err("duplicate query parameter 'epoch'".into());
+                }
+            }
+            "min_epoch" => {
+                if min_epoch.replace(v).is_some() {
+                    return Err("duplicate query parameter 'min_epoch'".into());
+                }
+            }
+            "max_epoch" => {
+                if max_epoch.replace(v).is_some() {
+                    return Err("duplicate query parameter 'max_epoch'".into());
+                }
+            }
+            _ => return Err(format!("unknown query parameter {k:?}")),
         }
     }
-    None
+
+    if epoch.is_some() && (min_epoch.is_some() || max_epoch.is_some()) {
+        return Err("cannot combine 'epoch' with 'min_epoch'/'max_epoch'".into());
+    }
+
+    if let Some(epoch_str) = epoch {
+        let parsed = parse_decimal_u32(epoch_str)
+            .ok_or_else(|| "invalid query parameter 'epoch'".to_owned())?;
+        return Ok(TemplateGetQuery::ExactEpoch(parsed));
+    }
+
+    match (min_epoch, max_epoch) {
+        (Some(min_str), Some(max_str)) => {
+            let min_val = parse_decimal_u32(min_str)
+                .ok_or_else(|| "invalid query parameter 'min_epoch'".to_owned())?;
+            let max_val = parse_decimal_u32(max_str)
+                .ok_or_else(|| "invalid query parameter 'max_epoch'".to_owned())?;
+            if min_val > max_val {
+                return Err("'min_epoch' must be <= 'max_epoch'".into());
+            }
+            Ok(TemplateGetQuery::EpochRange {
+                min_epoch: min_val,
+                max_epoch: max_val,
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err("both 'min_epoch' and 'max_epoch' are required".into())
+        }
+        (None, None) => Ok(TemplateGetQuery::Current),
+    }
+}
+
+fn reject_unknown_json_keys(
+    obj: &BTreeMap<String, JsonVal>,
+    allowed: &[&str],
+) -> Result<(), HttpResponse> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                &format!("unknown JSON field '{key}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_required_u32_field(
+    obj: &BTreeMap<String, JsonVal>,
+    field: &str,
+) -> Result<u32, HttpResponse> {
+    match obj.get(field) {
+        Some(JsonVal::Num(n)) => u32::try_from(*n).map_err(|_| {
+            HttpResponse::json_error(400, "Bad Request", &format!("field '{field}' exceeds u32"))
+        }),
+        Some(_) => Err(HttpResponse::json_error(
+            400,
+            "Bad Request",
+            &format!("field '{field}' must be an unsigned integer"),
+        )),
+        None => Err(HttpResponse::json_error(
+            400,
+            "Bad Request",
+            &format!("missing unsigned integer field '{field}'"),
+        )),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_template_body(
+    obj: &BTreeMap<String, JsonVal>,
+    require_schema_epoch: bool,
+) -> Result<(BlobId, u32, Option<u32>, Option<String>), HttpResponse> {
+    let manifest_str = match obj.get("manifest") {
+        Some(JsonVal::Str(s)) => s.as_str(),
+        _ => {
+            return Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "missing string field 'manifest'",
+            ));
+        }
+    };
+    let manifest = parse_key(manifest_str).map_err(|err| {
+        HttpResponse::json_error(
+            400,
+            "Bad Request",
+            &format!("invalid manifest blob key: {err}"),
+        )
+    })?;
+    validate_blob_id(&manifest).map_err(map_registry_error)?;
+    if manifest.tag.class() != BlobClass::Index {
+        return Err(HttpResponse::json_error(
+            400,
+            "Bad Request",
+            "field 'manifest' must be an index blob key",
+        ));
+    }
+
+    let schema_epoch = if require_schema_epoch {
+        parse_required_u32_field(obj, "schema_epoch")?
+    } else {
+        match obj.get("schema_epoch") {
+            None => 0u32,
+            Some(JsonVal::Num(n)) => u32::try_from(*n).map_err(|_| {
+                HttpResponse::json_error(400, "Bad Request", "field 'schema_epoch' exceeds u32")
+            })?,
+            Some(_) => {
+                return Err(HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'schema_epoch' must be an unsigned integer",
+                ));
+            }
+        }
+    };
+
+    let shape_class = match obj.get("shape_class") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(u32::try_from(*n).map_err(|_| {
+            HttpResponse::json_error(400, "Bad Request", "field 'shape_class' exceeds u32")
+        })?),
+        Some(_) => {
+            return Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "field 'shape_class' must be an unsigned integer",
+            ));
+        }
+    };
+
+    let min_build = match obj.get("min_build") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Str(s)) if s.is_empty() => {
+            return Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "field 'min_build' must not be empty",
+            ));
+        }
+        Some(JsonVal::Str(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                "field 'min_build' must be a string",
+            ));
+        }
+    };
+
+    Ok((manifest, schema_epoch, shape_class, min_build))
 }
 
 /// Parse `query` in one pass into exactly the values of `keys`: every pair needs `=`, keys are
@@ -1241,6 +1734,13 @@ fn parse_profile_key_query(query: Option<&str>) -> Result<ProfileHintKey, String
     })
 }
 
+fn parse_decimal_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_decimal_u64(raw: &str) -> Option<u64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1254,7 +1754,10 @@ fn map_registry_error(err: RegistryError) -> HttpResponse {
             HttpResponse::json_error(400, "Bad Request", &msg)
         }
         RegistryError::NotFound(msg) => HttpResponse::json_error(404, "Not Found", &msg),
-        RegistryError::MarkAborted { .. } | RegistryError::BlobNotUploaded(_) => {
+        RegistryError::MarkAborted { .. }
+        | RegistryError::BlobNotUploaded(_)
+        | RegistryError::LeaseLapsed(_)
+        | RegistryError::BaseImageInUse(_) => {
             HttpResponse::json_error(409, "Conflict", &err.to_string())
         }
         other => HttpResponse::json_error(500, "Internal Server Error", &other.to_string()),
@@ -1353,6 +1856,60 @@ fn format_family_gc_report_json(report: &FamilyGcReport) -> String {
         report.max_reclaim_lag_ms,
         failed.join(","),
     )
+}
+
+fn format_resolved_template_json(
+    name: &str,
+    schema_epoch: u32,
+    manifest: &BlobId,
+    meta: Option<&ManifestMetadata>,
+) -> String {
+    let manifest_key = format_key(manifest).unwrap_or_default();
+    let mut out = format!(
+        "{{\"name\":\"{}\",\"schema_epoch\":{},\"manifest\":\"{}\"",
+        json_escape(name),
+        schema_epoch,
+        json_escape(&manifest_key),
+    );
+    if let Some(m) = meta {
+        out.push_str(&format!(
+            ",\"shape_class\":{},\"min_build\":\"{}\"",
+            m.shape_class,
+            json_escape(&m.min_build)
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn format_build_object(entry: &BuildEntry) -> String {
+    let build_index = format_key(&entry.build_index).unwrap_or_default();
+    format!(
+        "{{\"build_version\":\"{}\",\"build_index\":\"{}\",\"min_schema_epoch\":{},\"max_schema_epoch\":{},\"active\":{}}}",
+        json_escape(&entry.build_version),
+        json_escape(&build_index),
+        entry.min_schema_epoch,
+        entry.max_schema_epoch,
+        entry.active,
+    )
+}
+
+fn format_build_json(entry: &BuildEntry) -> String {
+    let mut out = format_build_object(entry);
+    out.push('\n');
+    out
+}
+
+fn format_builds_json(builds: &[BuildEntry]) -> String {
+    let mut out = String::from("{\"builds\":[");
+    for (idx, entry) in builds.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format_build_object(entry));
+    }
+    out.push_str("]}\n");
+    out
 }
 
 fn format_template_json(entry: &TemplateEntry, meta: Option<&ManifestMetadata>) -> String {

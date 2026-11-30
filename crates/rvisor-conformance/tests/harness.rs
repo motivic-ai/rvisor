@@ -16,14 +16,15 @@ use rvisor_conformance::elf::{
     Arch, ELFCLASS64, ELFDATA2LSB, EM_AARCH64, EM_X86_64, ET_EXEC, PT_DYNAMIC, PT_INTERP, PT_LOAD,
     inspect_elf_bytes, verify_static_elf,
 };
-use rvisor_conformance::gtest::{SubtestStatus, parse_gtest_json, parse_gtest_stdout};
+use rvisor_conformance::gtest::{SubtestStatus, parse_gtest_list, parse_gtest_stdout};
 use rvisor_conformance::json::{self, JsonValue};
 use rvisor_conformance::matrix::{
-    ComparisonMatrix, HostMetadata, MatrixDiff, PassMatrix, RunnerColumn,
+    ComparisonDiff, ComparisonMatrix, HostMetadata, LoadedMatrix, MatrixDiff, PassMatrix,
+    RunnerColumn, RvisorPlatformColumn,
 };
 use rvisor_conformance::runner::{
     BinaryRunResult, BinaryStatus, RunConfig, RunnerKind, TempDir, WardenMode, discover_binaries,
-    resolve_rvisor_platform, run_suite, validate_runner,
+    parse_rvisor_platforms, resolve_rvisor_platform, run_suite, validate_runner,
 };
 
 /// Construct a minimal synthetic ELF64 binary in memory with given machine and
@@ -119,7 +120,7 @@ fn json_roundtrip_and_escapes() {
 fn build_parser_and_catalog_classify_tiers_and_categories() {
     let sample_linux_build = r#"
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "cc_binary", "cc_library", "select_gtest")
+load("//tools:defs.bzl", "cc_binary", "cc_library", "select_gtest", "select_system")
 
 cc_binary(
     name = "exec_basic_workload",
@@ -208,6 +209,16 @@ cc_binary(
         "//test/util:test_main",
     ],
 )
+
+cc_binary(
+    name = "sync_test",
+    testonly = 1,
+    srcs = select_system(linux = ["sync.cc"]),
+    linkstatic = 1,
+    deps = select_gtest() + [
+        "//test/util:test_main",
+    ],
+)
 "#;
 
     let build_x86 = LinuxSyscallBuild::parse_linux_build(sample_linux_build, Arch::X86_64)
@@ -215,7 +226,7 @@ cc_binary(
     let catalog = Catalog::from_build(&build_x86, None, Arch::X86_64);
 
     assert_eq!(catalog.helper_binaries, vec!["exec_basic_workload"]);
-    assert_eq!(catalog.tests.len(), 6);
+    assert_eq!(catalog.tests.len(), 7);
 
     let find = |name: &str| catalog.tests.iter().find(|t| t.name == name).unwrap();
 
@@ -252,6 +263,9 @@ cc_binary(
     assert!(!pauth.supports_arch(Arch::X86_64));
     assert!(pauth.supports_arch(Arch::Aarch64));
 
+    // `select_system(linux = [...])` is the linux list, not a placeholder.
+    assert_eq!(find("sync_test").srcs, vec!["sync.cc"]);
+
     // Verify arm64 select_arch picks up pointer_auth.cc.
     let build_arm = LinuxSyscallBuild::parse_linux_build(sample_linux_build, Arch::Aarch64)
         .expect("parse BUILD for aarch64");
@@ -264,46 +278,8 @@ cc_binary(
 }
 
 #[test]
-fn gtest_json_and_stdout_parsers_handle_pass_fail_skip_crash_and_timeout() {
-    let sample_json = r#"{
-      "tests": 4,
-      "failures": 1,
-      "disabled": 1,
-      "errors": 0,
-      "time": "0.025s",
-      "name": "AllTests",
-      "testsuites": [
-        {
-          "name": "BrkTest",
-          "tests": 4,
-          "failures": 1,
-          "testsuite": [
-            {"name": "GrowShrink", "status": "RUN", "result": "COMPLETED", "time": "0.004s"},
-            {"name": "RequiresRoot", "status": "RUN", "result": "SKIPPED", "time": "0s", "skipped": [{"message": "CAP_SYS_ADMIN required"}]},
-            {"name": "DISABLED_Slow", "status": "NOTRUN", "result": "SUPPRESSED", "time": "0s"},
-            {"name": "BadLimit", "status": "RUN", "result": "COMPLETED", "time": "0.011s", "failures": [{"failure": "Expected 0, got -1"}]}
-          ]
-        }
-      ]
-    }"#;
-
-    let parsed = parse_gtest_json(sample_json).expect("parse gtest JSON");
-    assert_eq!(parsed.source, "gtest_json");
-    assert_eq!(parsed.total(), 4);
-    assert_eq!(parsed.passed, 1);
-    assert_eq!(parsed.failed, 1);
-    assert_eq!(parsed.skipped, 2);
-    assert_eq!(parsed.subtests[0].duration_ms, 4);
-    assert_eq!(parsed.subtests[3].status, SubtestStatus::Failed);
-    assert!(
-        parsed.subtests[3]
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("Expected 0")
-    );
-
-    // Stdout fallback with crash mid-test.
+fn gtest_stdout_parser_handles_pass_fail_skip_crash_and_timeout() {
+    // Crash mid-test.
     let crashed_stdout = "\
 [==========] Running 3 tests from 1 test suite.
 [ RUN      ] SigTest.Basic
@@ -312,7 +288,7 @@ fn gtest_json_and_stdout_parsers_handle_pass_fail_skip_crash_and_timeout() {
 [  SKIPPED ] SigTest.Skipped (0 ms)
 [ RUN      ] SigTest.Fault
 ";
-    let fallback = parse_gtest_stdout(crashed_stdout, false, Some(11));
+    let fallback = parse_gtest_stdout(&[], crashed_stdout, false, Some(11));
     assert_eq!(fallback.source, "gtest_stdout");
     assert_eq!(fallback.passed, 1);
     assert_eq!(fallback.skipped, 1);
@@ -328,7 +304,7 @@ fn gtest_json_and_stdout_parsers_handle_pass_fail_skip_crash_and_timeout() {
     );
 
     // Timeout attribution.
-    let timed_out = parse_gtest_stdout("[ RUN      ] HangTest.Forever\n", true, Some(9));
+    let timed_out = parse_gtest_stdout(&[], "[ RUN      ] HangTest.Forever\n", true, Some(9));
     assert_eq!(timed_out.timed_out, 1);
     assert_eq!(timed_out.subtests[0].status, SubtestStatus::TimedOut);
 
@@ -345,10 +321,117 @@ fn gtest_json_and_stdout_parsers_handle_pass_fail_skip_crash_and_timeout() {
 [  SKIPPED ] CapTest.One
 [  SKIPPED ] CapTest.Two
 ";
-    let skipped_parsed = parse_gtest_stdout(skipped_summary_stdout, false, None);
+    let skipped_parsed = parse_gtest_stdout(&[], skipped_summary_stdout, false, None);
     assert_eq!(skipped_parsed.total(), 2);
     assert_eq!(skipped_parsed.skipped, 2);
     assert_eq!(skipped_parsed.passed, 0);
+}
+
+#[test]
+fn cases_are_counted_once_by_name_from_the_top_level_process() {
+    let list = "\
+Running main() from gtest_main.cc
+ForkTest.
+  Parent
+  Forks
+  AfterFork
+  DISABLED_Slow
+  Last
+Sockets/StreamTest.
+  Echo/0  # GetParam() = 16-byte object <01-00>
+  Echo/1  # GetParam() = 16-byte object <02-00>
+Typed/0.  # TypeParam = int
+  Works
+DISABLED_Whole.
+  Thing
+";
+    let cases = parse_gtest_list(list);
+    assert_eq!(
+        cases,
+        [
+            "ForkTest.Parent",
+            "ForkTest.Forks",
+            "ForkTest.AfterFork",
+            "ForkTest.Last",
+            "Sockets/StreamTest.Echo/0",
+            "Sockets/StreamTest.Echo/1",
+            "Typed/0.Works",
+        ]
+    );
+    assert!(
+        parse_gtest_list("[ RUN      ] Suite.Case\n[       OK ] Suite.Case (1 ms)\n").is_empty()
+    );
+
+    // Pid 7 is the test process. Pid 9 is a child forked in `Forks` that ran on into
+    // the GoogleTest loop: it fails `Forks`, passes `AfterFork` and `Last`, and exits
+    // before the parent reports. The parent then crashes in `AfterFork`.
+    let stdout = "\
+[==========] Running 7 tests from 3 test suites.
+[ RUN      ] ForkTest.Parent
+[rvisor-case] 7 run ForkTest.Parent 0
+[rvisor-case] 7 ok ForkTest.Parent 2
+[       OK ] ForkTest.Parent (2 ms)
+[ RUN      ] ForkTest.Forks
+[rvisor-case] 7 run ForkTest.Forks 0
+child: execve failed
+[rvisor-case] 9 failed ForkTest.Forks 1
+[  FAILED  ] ForkTest.Forks (1 ms)
+[ RUN      ] ForkTest.AfterFork
+[rvisor-case] 9 run ForkTest.AfterFork 0
+[rvisor-case] 9 ok ForkTest.AfterFork 1
+[       OK ] ForkTest.AfterFork (1 ms)
+[ RUN      ] ForkTest.Last
+[rvisor-case] 9 run ForkTest.Last 0
+[rvisor-case] 9 ok ForkTest.Last 1
+[       OK ] ForkTest.Last (1 ms)
+partial line[rvisor-case] 7 ok ForkTest.Forks 40
+[       OK ] ForkTest.Forks (40 ms)
+[ RUN      ] ForkTest.AfterFork
+[rvisor-case] 7 run ForkTest.AfterFork 0
+";
+    let marked = parse_gtest_stdout(&cases, stdout, false, Some(11));
+    assert_eq!(marked.source, "case_markers");
+    let got: Vec<(&str, SubtestStatus)> = marked
+        .subtests
+        .iter()
+        .map(|s| (s.full_name.as_str(), s.status))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ForkTest.Parent", SubtestStatus::Passed),
+            ("ForkTest.Forks", SubtestStatus::Passed),
+            ("ForkTest.AfterFork", SubtestStatus::Crashed),
+            ("ForkTest.Last", SubtestStatus::NotRun),
+            ("Sockets/StreamTest.Echo/0", SubtestStatus::NotRun),
+            ("Sockets/StreamTest.Echo/1", SubtestStatus::NotRun),
+            ("Typed/0.Works", SubtestStatus::NotRun),
+        ]
+    );
+    assert_eq!(marked.subtests[1].duration_ms, 40);
+    assert_eq!((marked.passed, marked.crashed, marked.not_run), (2, 1, 4));
+    assert_eq!(marked.total(), cases.len());
+
+    // A binary that dies before GoogleTest starts still has every case in its total.
+    let dead = parse_gtest_stdout(&cases, "", false, Some(6));
+    assert_eq!((dead.total(), dead.not_run), (7, 7));
+
+    // Without markers the last result for a name wins and names stay unique; a
+    // reported case missing from the list is kept after the listed ones.
+    let plain = "\
+[ RUN      ] ForkTest.Parent
+[  FAILED  ] ForkTest.Parent (1 ms)
+[ RUN      ] ForkTest.Unlisted
+[       OK ] ForkTest.Unlisted (1 ms)
+[ RUN      ] ForkTest.Parent
+[       OK ] ForkTest.Parent (1 ms)
+";
+    let deduped = parse_gtest_stdout(&cases, plain, false, None);
+    assert_eq!(deduped.source, "gtest_stdout");
+    assert_eq!(deduped.total(), 8);
+    assert_eq!((deduped.passed, deduped.failed, deduped.not_run), (2, 0, 6));
+    assert_eq!(deduped.subtests[0].status, SubtestStatus::Passed);
+    assert_eq!(deduped.subtests[7].full_name, "ForkTest.Unlisted");
 }
 
 #[test]
@@ -366,6 +449,7 @@ fn pass_matrix_serialization_markdown_and_baseline_diff() {
         failed: usize::from(sub_status == SubtestStatus::Failed),
         skipped: 0,
         crashed: 0,
+        not_run: 0,
         subtests: vec![rvisor_conformance::gtest::SubtestResult {
             full_name: format!("{name}.Case1"),
             status: sub_status,
@@ -543,6 +627,7 @@ fn three_column_comparison_matrix_and_cli_compare() {
             failed,
             skipped: 0,
             crashed: 0,
+            not_run: 0,
             subtests: (0..passed + failed)
                 .map(|i| rvisor_conformance::gtest::SubtestResult {
                     full_name: format!("{name}.Case{i}"),
@@ -683,32 +768,56 @@ fn native_runner_executes_synthetic_tests_in_parallel_and_enforces_timeouts() {
     let bins = tmp.path().join("bins");
     fs::create_dir_all(&bins).unwrap();
 
-    // 1. Passing mock gtest binary emitting --gtest_output=json:<file> and asserting isolated TEST_TMPDIR.
+    // 1. Passing mock gtest binary that lists three cases and prints case markers,
+    //    one of them from a forked child (another pid), asserting isolated TEST_TMPDIR.
     write_exec_script(
         &bins.join("mock_pass_test"),
         r#"#!/bin/sh
 set -e
+if [ "$1" = "--gtest_list_tests" ]; then
+  printf 'MockSuite.\n  OkCase\n  SkipCase\n'
+  exit 0
+fi
 test -d "$TEST_TMPDIR"
 touch "$TEST_TMPDIR/isolated_marker"
-OUT=""
-for arg in "$@"; do
-  case "$arg" in
-    --gtest_output=json:*) OUT="${arg#--gtest_output=json:}" ;;
-  esac
-done
-if [ -n "$OUT" ]; then
-  cat > "$OUT" <<'EOF'
-{"tests":2,"failures":0,"testsuites":[{"name":"MockSuite","testsuite":[
-  {"name":"OkCase","status":"RUN","result":"COMPLETED","time":"0.002s"},
-  {"name":"SkipCase","status":"RUN","result":"SKIPPED","time":"0s"}
-]}]}
-EOF
-fi
+echo "[rvisor-case] 100 run MockSuite.OkCase 0"
+echo "[rvisor-case] 101 failed MockSuite.OkCase 1"
+echo "[rvisor-case] 100 ok MockSuite.OkCase 2"
+echo "[rvisor-case] 100 run MockSuite.SkipCase 0"
+echo "[rvisor-case] 100 skipped MockSuite.SkipCase 0"
 exit 0
 "#,
     );
 
-    // 2. Failing mock gtest binary emitting stdout only.
+    // 2. Exits 0 but never reports one listed case.
+    write_exec_script(
+        &bins.join("mock_partial_test"),
+        r#"#!/bin/sh
+if [ "$1" = "--gtest_list_tests" ]; then
+  printf 'PartialSuite.\n  OkCase\n  NeverRun\n'
+  exit 0
+fi
+echo "[rvisor-case] 100 run PartialSuite.OkCase 0"
+echo "[rvisor-case] 100 ok PartialSuite.OkCase 1"
+exit 0
+"#,
+    );
+
+    // 3. Linked with no test cases, as four binaries were before `select_system(linux = ...)`.
+    write_exec_script(
+        &bins.join("mock_empty_test"),
+        r#"#!/bin/sh
+if [ "$1" = "--gtest_list_tests" ]; then
+  exit 0
+fi
+echo "This test program does NOT link in any test case."
+echo "[==========] 0 tests from 0 test suites ran. (0 ms total)"
+echo "[  PASSED  ] 0 tests."
+exit 0
+"#,
+    );
+
+    // 4. Failing mock gtest binary emitting stdout only.
     write_exec_script(
         &bins.join("mock_fail_test"),
         r#"#!/bin/sh
@@ -721,7 +830,7 @@ exit 1
 "#,
     );
 
-    // 3. Hanging mock binary to test timeout + descendant cleanup.
+    // 5. Hanging mock binary to test timeout + descendant cleanup.
     write_exec_script(
         &bins.join("mock_hang_test"),
         r#"#!/bin/sh
@@ -746,20 +855,39 @@ wait
     };
 
     let (results, _wall_ms) = run_suite(&cfg).expect("run synthetic suite");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 5);
 
     let pass = results.iter().find(|r| r.name == "mock_pass_test").unwrap();
     assert_eq!(pass.status, BinaryStatus::Passed);
     assert_eq!(pass.passed, 1);
     assert_eq!(pass.skipped, 1);
     assert_eq!(pass.failed, 0);
-    assert_eq!(pass.parser_source, "gtest_json");
+    assert_eq!(pass.not_run, 0);
+    assert_eq!(pass.total_subtests(), 2);
+    assert_eq!(pass.parser_source, "case_markers");
+
+    let partial = results
+        .iter()
+        .find(|r| r.name == "mock_partial_test")
+        .unwrap();
+    assert_eq!(partial.status, BinaryStatus::Failed);
+    assert_eq!(partial.passed, 1);
+    assert_eq!(partial.not_run, 1);
+
+    let empty = results
+        .iter()
+        .find(|r| r.name == "mock_empty_test")
+        .unwrap();
+    assert_ne!(empty.status, BinaryStatus::Passed);
+    assert_eq!(empty.status, BinaryStatus::Skipped);
+    assert_eq!(empty.total_subtests(), 0);
 
     let fail = results.iter().find(|r| r.name == "mock_fail_test").unwrap();
     assert_eq!(fail.status, BinaryStatus::Failed);
     assert_eq!(fail.passed, 1);
     assert_eq!(fail.failed, 1);
-    assert_eq!(fail.parser_source, "gtest_stdout");
+    assert_eq!(fail.not_run, 0);
+    assert_eq!(fail.parser_source, "gtest_stdout_unlisted");
 
     let hang = results.iter().find(|r| r.name == "mock_hang_test").unwrap();
     assert_eq!(hang.status, BinaryStatus::TimedOut);
@@ -775,23 +903,43 @@ fn rvisor_direct_runner_invokes_run_flag_and_decodes_signal_exit_codes() {
     let bins = tmp.path().join("bins");
     fs::create_dir_all(&bins).unwrap();
 
-    // Mock `rvisor-warden --run <elf> -- <guest-args...>` wrapper script.
-    // Rejects `--gtest_output=json:` so Tier 0 no-VFS wardens never abort on fopen().
+    // Mock `rvisor-warden --rootfs <root> --run <guest-path> -- <guest-args...>`: checks the
+    // staged guest root and the guest environment, then runs the binary from the root.
+    // Rejects `--gtest_output=json:`, which no runner passes.
     let mock_warden = tmp.path().join("mock-warden");
     write_exec_script(
         &mock_warden,
         r#"#!/bin/sh
 set -e
-if [ "$1" != "--run" ]; then
-  echo "expected --run as first arg, got: $1" >&2
+if [ "$1" != "--rootfs" ] || [ "$3" != "--run" ]; then
+  echo "expected --rootfs <root> --run <guest-path>, got: $*" >&2
   exit 2
 fi
 if [ "${RVISOR_PLATFORM:-}" != "ptrace" ]; then
   echo "expected RVISOR_PLATFORM=ptrace, got: ${RVISOR_PLATFORM:-}" >&2
   exit 4
 fi
-BIN="$2"
-shift 2
+ROOT="$2"
+BIN="$4"
+shift 4
+case "$BIN" in
+  /conformance/*) ;;
+  *) echo "unexpected guest path $BIN" >&2; exit 5 ;;
+esac
+test -x "$ROOT$BIN"
+if [ "$BIN" = /conformance/brk_test ]; then
+  test -f "$ROOT/conformance/helpers/exec_basic_workload"
+else
+  test ! -e "$ROOT/conformance/helpers/exec_basic_workload"
+fi
+test -f "$ROOT/bin/busybox"
+test -s "$ROOT/etc/passwd"
+test "$(readlink "$ROOT/bin/sh")" = busybox
+test "$(readlink "$ROOT/bin/true")" = busybox
+test "$TEST_TMPDIR" = /tmp
+test "$TMPDIR" = /tmp
+test "$TEST_SRCDIR" = /conformance
+test "$RVISOR_RUNFILES_DIR" = /conformance
 if [ "${1:-}" = "--" ]; then
   shift
 fi
@@ -803,9 +951,18 @@ for arg in "$@"; do
       ;;
   esac
 done
-exec "$BIN" "$@"
+exec "$ROOT$BIN" "$@"
 "#,
     );
+    fs::create_dir_all(bins.join("helpers")).unwrap();
+    fs::write(bins.join("helpers/exec_basic_workload"), b"helper").unwrap();
+    fs::write(
+        bins.join("manifest.json"),
+        r#"{"targets": [{"name": "brk_test", "categories": ["needs-helpers"]}]}"#,
+    )
+    .unwrap();
+    let busybox = tmp.path().join("busybox");
+    fs::write(&busybox, b"busybox").unwrap();
 
     // Passing guest printing stdout gtest lines (no gtest JSON file written).
     write_exec_script(
@@ -832,6 +989,7 @@ exit 139
             warden_bin: mock_warden.clone(),
             mode: WardenMode::Direct,
             platform: Some("ptrace".into()),
+            busybox: Some(busybox.clone()),
         },
         jobs: 2,
         timeout: Duration::from_secs(5),
@@ -862,8 +1020,17 @@ exit 139
         warden_bin: mock_warden.clone(),
         mode: WardenMode::Direct,
         platform: Some("bogus".into()),
+        busybox: None,
     };
     assert!(validate_runner(&bogus).is_err());
+    let no_busybox = RunnerKind::Rvisor {
+        warden_bin: mock_warden.clone(),
+        mode: WardenMode::Direct,
+        platform: None,
+        busybox: Some(tmp.path().join("no-busybox")),
+    };
+    let err = validate_runner(&no_busybox).unwrap_err();
+    assert!(err.contains("busybox"), "{err}");
     let cli = |extra: &[&str]| {
         let mut args: Vec<String> = ["run", "--bins-dir"].map(String::from).to_vec();
         args.push(bins.display().to_string());
@@ -882,6 +1049,18 @@ exit 139
     ])
     .unwrap_err();
     assert!(err.contains("unsupported rvisor platform"), "{err}");
+    let err = cli(&["--busybox", &busybox.display().to_string()]).unwrap_err();
+    assert!(err.contains("only applies to the rvisor runner"), "{err}");
+    let err = cli(&[
+        "--runner",
+        "rvisor",
+        "--warden-bin",
+        "/x",
+        "--busybox",
+        "/nonexistent/busybox",
+    ])
+    .unwrap_err();
+    assert!(err.contains("no file at"), "{err}");
     let (results, _wall_ms) = run_suite(&cfg).expect("run direct warden suite");
     assert_eq!(results.len(), 2);
 
@@ -1000,6 +1179,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         warden_bin: "/nonexistent/rvisor-warden".into(),
         mode: WardenMode::ControlSocket,
         platform: None,
+        busybox: None,
     })
     .unwrap_err();
     assert!(err.contains("warden binary not found"), "unexpected: {err}");
@@ -1134,7 +1314,6 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
 fn parsers_handle_crafted_elf_overflow_json_edge_cases_starlark_utf8_and_param_gtest() {
     use rvisor_conformance::build_parser::LinuxSyscallBuild;
     use rvisor_conformance::elf::{Arch, inspect_elf_bytes};
-    use rvisor_conformance::gtest::parse_gtest_results;
 
     // 1. Crafted ELF64 with e_phoff = u64::MAX - 10 must return Err, not panic on overflow.
     let mut bad_elf = vec![0u8; 64];
@@ -1171,7 +1350,7 @@ fn parsers_handle_crafted_elf_overflow_json_edge_cases_starlark_utf8_and_param_g
 [ RUN      ] Suite/ParamTest.Case/1
 [       OK ] Suite/ParamTest.Case/1, where GetParam() = 99 (3 ms)
 ";
-    let res = parse_gtest_results(None, stdout, false, None);
+    let res = parse_gtest_stdout(&[], stdout, false, None);
     assert_eq!(res.passed, 1);
     assert_eq!(res.failed, 1);
     assert_eq!(res.subtests[0].full_name, "Suite/ParamTest.Case/0");
@@ -1227,4 +1406,409 @@ fn triage_parses_strace_summary_and_ranks_missing_syscalls() {
         rank_missing(&missing),
         vec![row("futex", 2, 1), row("prctl", 1, 2), row("rseq", 1, 3)]
     );
+}
+
+#[test]
+fn rvisor_platforms_cli_parsing_dedup_and_validation() {
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(
+            parse_rvisor_platforms("systrap,kvm,ptrace").unwrap(),
+            vec!["systrap", "kvm", "ptrace"]
+        );
+    }
+    assert_eq!(
+        parse_rvisor_platforms("systrap,ptrace,systrap").unwrap(),
+        vec!["systrap", "ptrace"]
+    );
+    assert_eq!(
+        parse_rvisor_platforms(" PTRACE , auto , ptrace ").unwrap(),
+        vec!["ptrace", "auto"]
+    );
+
+    assert!(parse_rvisor_platforms("").is_err());
+    assert!(parse_rvisor_platforms("   ").is_err());
+    assert!(parse_rvisor_platforms("systrap,").is_err());
+    assert!(parse_rvisor_platforms(",ptrace").is_err());
+    assert!(parse_rvisor_platforms("systrap,,ptrace").is_err());
+    let bad = parse_rvisor_platforms("systrap,bogus").unwrap_err();
+    assert!(bad.contains("bogus"), "unexpected error: {bad}");
+
+    // CLI rejects conflict between --rvisor-platform and --rvisor-platforms.
+    let conflict = run_cli(&[
+        "run".into(),
+        "--runner".into(),
+        "rvisor".into(),
+        "--rvisor-platform".into(),
+        "systrap".into(),
+        "--rvisor-platforms".into(),
+        "systrap,ptrace".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        conflict.contains("cannot specify both"),
+        "unexpected conflict error: {conflict}"
+    );
+
+    // CLI rejects --rvisor-platforms when rvisor runner is not selected.
+    let wrong_runner = run_cli(&[
+        "run".into(),
+        "--runner".into(),
+        "native".into(),
+        "--rvisor-platforms".into(),
+        "systrap,ptrace".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        wrong_runner.contains("only applies to the rvisor runner"),
+        "unexpected error: {wrong_runner}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_platform_fake_warden_produces_distinct_per_platform_markdown_and_json() {
+    let tmp = TempDir::new("rvisor-multi-plat").unwrap();
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&bins).unwrap();
+    let busybox = tmp.path().join("busybox");
+    fs::write(&busybox, b"busybox").unwrap();
+    let seen_platforms = tmp.path().join("seen_platforms.log");
+
+    // Two synthetic test binaries.
+    write_exec_script(
+        &bins.join("brk_test"),
+        r#"#!/bin/sh
+if [ "$1" = "--gtest_list_tests" ]; then
+  printf 'BrkTest.\n  Basic\n'
+  exit 0
+fi
+echo "[ RUN      ] BrkTest.Basic"
+echo "[       OK ] BrkTest.Basic (1 ms)"
+exit 0
+"#,
+    );
+    write_exec_script(
+        &bins.join("mmap_test"),
+        r#"#!/bin/sh
+if [ "$1" = "--gtest_list_tests" ]; then
+  printf 'MMapTest.\n  OkCase\n  PtraceFlake\n'
+  exit 0
+fi
+echo "[ RUN      ] MMapTest.OkCase"
+echo "[       OK ] MMapTest.OkCase (1 ms)"
+echo "[ RUN      ] MMapTest.PtraceFlake"
+if [ "${FAKE_WARDEN_PLAT:-}" = "ptrace" ]; then
+  echo "[  FAILED  ] MMapTest.PtraceFlake (2 ms)"
+  exit 1
+fi
+echo "[       OK ] MMapTest.PtraceFlake (1 ms)"
+exit 0
+"#,
+    );
+
+    // Fake warden records RVISOR_PLATFORM and forwards it to the guest script.
+    let fake_warden = tmp.path().join("fake-warden");
+    write_exec_script(
+        &fake_warden,
+        &format!(
+            r#"#!/bin/sh
+set -e
+if [ "$1" = "--version" ]; then
+  echo "fake-warden 0.1.0"
+  exit 0
+fi
+printf '%s\n' "${{RVISOR_PLATFORM:-}}" >> "{}"
+ROOT="$2"
+BIN="$4"
+shift 4
+if [ "${{1:-}}" = "--" ]; then
+  shift
+fi
+FAKE_WARDEN_PLAT="${{RVISOR_PLATFORM:-}}" exec "$ROOT$BIN" "$@"
+"#,
+            seen_platforms.display()
+        ),
+    );
+
+    // 1. `--compare-runners rvisor --rvisor-platforms systrap,ptrace`
+    let out_md = tmp.path().join("multi.md");
+    let out_json = tmp.path().join("multi.json");
+    run_cli(&[
+        "run".into(),
+        "--bins-dir".into(),
+        bins.display().to_string(),
+        "--compare-runners".into(),
+        "rvisor".into(),
+        "--warden-bin".into(),
+        fake_warden.display().to_string(),
+        "--busybox".into(),
+        busybox.display().to_string(),
+        "--rvisor-platforms".into(),
+        "systrap,ptrace".into(),
+        "--no-verify-static".into(),
+        "--jobs".into(),
+        "2".into(),
+        "--matrix-md".into(),
+        out_md.display().to_string(),
+        "--matrix-json".into(),
+        out_json.display().to_string(),
+    ])
+    .expect("run multi-platform rvisor");
+
+    let recorded = fs::read_to_string(&seen_platforms).unwrap();
+    assert!(recorded.lines().any(|l| l == "systrap"));
+    assert!(recorded.lines().any(|l| l == "ptrace"));
+
+    let md = fs::read_to_string(&out_md).unwrap();
+    assert!(
+        md.contains("| Metric | native | runsc | rvisor (systrap) | rvisor (ptrace) |"),
+        "unexpected multi-platform markdown header:\n{md}"
+    );
+    assert!(md.contains("| Binary | Tier | native | runsc | rvisor (systrap) | rvisor (ptrace) |"));
+    assert!(md.contains("2 / 2 (100.0%)")); // systrap passed both binaries
+    assert!(md.contains("1 / 2 (50.0%)")); // ptrace passed 1/2 binaries
+    assert!(md.contains("`failed` (1/2, 1 fail)"));
+
+    // JSON preserves backward-compatible `runners.rvisor` (first platform) and `rvisor_platforms`.
+    let parsed_json = json::parse(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    let rvisor_plats = parsed_json
+        .get("rvisor_platforms")
+        .and_then(JsonValue::as_array)
+        .expect("rvisor_platforms array");
+    assert_eq!(rvisor_plats.len(), 2);
+    assert_eq!(
+        rvisor_plats[0].get("platform").and_then(JsonValue::as_str),
+        Some("systrap")
+    );
+    assert_eq!(
+        rvisor_plats[1].get("platform").and_then(JsonValue::as_str),
+        Some("ptrace")
+    );
+    let loaded = ComparisonMatrix::load_json(&out_json).expect("round-trip ComparisonMatrix");
+    assert!(loaded.is_multi_platform());
+    assert_eq!(loaded.rvisor_platforms.len(), 2);
+    assert_eq!(loaded.rvisor.matrix().unwrap().summary.binaries_passed, 2);
+    assert_eq!(
+        loaded.rvisor_platforms[0]
+            .column
+            .matrix()
+            .unwrap()
+            .summary
+            .binaries_passed,
+        2
+    );
+    assert_eq!(
+        loaded.rvisor_platforms[1]
+            .column
+            .matrix()
+            .unwrap()
+            .summary
+            .binaries_passed,
+        1
+    );
+
+    // 2. `--compare-runners native,rvisor --rvisor-platforms systrap,ptrace`
+    let native_multi_md = tmp.path().join("native_multi.md");
+    run_cli(&[
+        "run".into(),
+        "--bins-dir".into(),
+        bins.display().to_string(),
+        "--compare-runners".into(),
+        "native,rvisor".into(),
+        "--warden-bin".into(),
+        fake_warden.display().to_string(),
+        "--busybox".into(),
+        busybox.display().to_string(),
+        "--rvisor-platforms".into(),
+        "systrap,ptrace".into(),
+        "--no-verify-static".into(),
+        "--matrix-md".into(),
+        native_multi_md.display().to_string(),
+    ])
+    .expect("run native + multi-platform rvisor");
+    let native_md = fs::read_to_string(&native_multi_md).unwrap();
+    assert!(native_md.contains(
+        "| Of the subtests passing natively | 3 / 3 (100.0%) |  | 3 / 3 (100.0%) | 2 / 3 (66.7%) |"
+    ));
+
+    // 3. Single platform `--rvisor-platforms systrap` stays 100% 3-column backward-compatible.
+    let single_md = tmp.path().join("single.md");
+    let single_json = tmp.path().join("single.json");
+    run_cli(&[
+        "run".into(),
+        "--bins-dir".into(),
+        bins.display().to_string(),
+        "--compare-runners".into(),
+        "native,rvisor".into(),
+        "--warden-bin".into(),
+        fake_warden.display().to_string(),
+        "--busybox".into(),
+        busybox.display().to_string(),
+        "--rvisor-platforms".into(),
+        "systrap".into(),
+        "--no-verify-static".into(),
+        "--matrix-md".into(),
+        single_md.display().to_string(),
+        "--matrix-json".into(),
+        single_json.display().to_string(),
+    ])
+    .expect("run single --rvisor-platforms");
+    let s_md = fs::read_to_string(&single_md).unwrap();
+    assert!(s_md.contains("| Metric | native | runsc | rvisor |"));
+    let s_json = json::parse(&fs::read_to_string(&single_json).unwrap()).unwrap();
+    assert!(s_json.get("rvisor_platforms").is_none());
+}
+
+#[test]
+fn multi_platform_matrix_renders_unavailable_column_and_detects_per_platform_regression() {
+    let make_res =
+        |name: &str, status: BinaryStatus, passed: usize, failed: usize| BinaryRunResult {
+            name: name.into(),
+            tier: Some(Tier::G1Adjacent),
+            categories: vec![Category::Mm],
+            status,
+            exit_code: Some(if status == BinaryStatus::Passed { 0 } else { 1 }),
+            signal: None,
+            timed_out: false,
+            duration_ms: 10,
+            passed,
+            failed,
+            skipped: 0,
+            crashed: 0,
+            not_run: 0,
+            subtests: (0..passed + failed)
+                .map(|i| rvisor_conformance::gtest::SubtestResult {
+                    full_name: format!("{name}.Case{i}"),
+                    status: if i < passed {
+                        SubtestStatus::Passed
+                    } else {
+                        SubtestStatus::Failed
+                    },
+                    duration_ms: 1,
+                    message: None,
+                })
+                .collect(),
+            parser_source: "gtest_stdout".into(),
+            diagnostics: None,
+        };
+
+    let systrap_ok = PassMatrix::new(
+        HostMetadata::detect_with_details(
+            "rvisor",
+            Some("0.1.0".into()),
+            Some("systrap, warden-mode=direct".into()),
+        ),
+        50,
+        vec![make_res("brk_test", BinaryStatus::Passed, 2, 0)],
+    );
+    let ptrace_ok = PassMatrix::new(
+        HostMetadata::detect_with_details(
+            "rvisor",
+            Some("0.1.0".into()),
+            Some("ptrace, warden-mode=direct".into()),
+        ),
+        60,
+        vec![make_res("brk_test", BinaryStatus::Passed, 2, 0)],
+    );
+    let ptrace_regressed = PassMatrix::new(
+        HostMetadata::detect_with_details(
+            "rvisor",
+            Some("0.1.0".into()),
+            Some("ptrace, warden-mode=direct".into()),
+        ),
+        65,
+        vec![make_res("brk_test", BinaryStatus::Failed, 1, 1)],
+    );
+
+    let baseline_cmp = ComparisonMatrix::new_multi_platform(
+        RunnerColumn::unavailable("not requested"),
+        RunnerColumn::unavailable("not requested"),
+        vec![
+            RvisorPlatformColumn {
+                platform: "systrap".into(),
+                column: RunnerColumn::Measured(Box::new(systrap_ok.clone())),
+            },
+            RvisorPlatformColumn {
+                platform: "kvm".into(),
+                column: RunnerColumn::unavailable(
+                    "rvisor kvm platform unavailable: /dev/kvm does not exist",
+                ),
+            },
+            RvisorPlatformColumn {
+                platform: "ptrace".into(),
+                column: RunnerColumn::Measured(Box::new(ptrace_ok)),
+            },
+        ],
+    );
+
+    // Unavailable column renders cleanly alongside available columns.
+    let md = baseline_cmp.to_markdown();
+    assert!(
+        md.contains(
+            "| Metric | native | runsc | rvisor (systrap) | rvisor (kvm) | rvisor (ptrace) |"
+        ),
+        "unexpected header:\n{md}"
+    );
+    assert!(md.contains("rvisor kvm platform unavailable: /dev/kvm does not exist"));
+    let summary_txt = baseline_cmp.format_text_summary();
+    assert!(summary_txt.contains("rvisor (kvm)"));
+    assert!(summary_txt.contains("/dev/kvm does not exist"));
+
+    let regressed_cmp = ComparisonMatrix::new_multi_platform(
+        RunnerColumn::unavailable("not requested"),
+        RunnerColumn::unavailable("not requested"),
+        vec![
+            RvisorPlatformColumn {
+                platform: "systrap".into(),
+                column: RunnerColumn::Measured(Box::new(systrap_ok)),
+            },
+            RvisorPlatformColumn {
+                platform: "kvm".into(),
+                column: RunnerColumn::unavailable(
+                    "rvisor kvm platform unavailable: /dev/kvm does not exist",
+                ),
+            },
+            RvisorPlatformColumn {
+                platform: "ptrace".into(),
+                column: RunnerColumn::Measured(Box::new(ptrace_regressed)),
+            },
+        ],
+    );
+
+    // Save both to JSON and verify `ComparisonDiff` + CLI `diff --fail-on-regression`.
+    let tmp = TempDir::new("rvisor-multi-diff").unwrap();
+    let base_json = tmp.path().join("base.json");
+    let curr_json = tmp.path().join("curr.json");
+    baseline_cmp.save_json(&base_json).unwrap();
+    regressed_cmp.save_json(&curr_json).unwrap();
+
+    let diff = ComparisonDiff::compare(
+        &LoadedMatrix::load_json(&base_json).unwrap(),
+        &LoadedMatrix::load_json(&curr_json).unwrap(),
+    )
+    .expect("diff multi-platform JSON");
+    assert_eq!(diff.entries.len(), 2);
+    assert_eq!(diff.entries[0].0, "rvisor (systrap)");
+    assert!(!diff.entries[0].1.has_regressions());
+    assert_eq!(diff.entries[1].0, "rvisor (ptrace)");
+    assert!(diff.entries[1].1.has_regressions());
+    assert!(diff.has_regressions());
+
+    let err = run_cli(&[
+        "diff".into(),
+        base_json.display().to_string(),
+        curr_json.display().to_string(),
+        "--fail-on-regression".into(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("regression detected"), "unexpected err: {err}");
+
+    // Comparing baseline against itself reports no regressions.
+    run_cli(&[
+        "diff".into(),
+        base_json.display().to_string(),
+        base_json.display().to_string(),
+        "--fail-on-regression".into(),
+    ])
+    .expect("identical multi-platform diff should pass");
 }

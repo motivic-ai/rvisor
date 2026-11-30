@@ -1477,8 +1477,10 @@ impl EpollRegistry {
         out: &mut [EpollEvent],
         thread: &RegisteredThread,
     ) -> (usize, bool) {
-        // Phase 1 (under `EpollReady = 130`): pop a batch of candidate keys.
-        let batch_cap = out.len().max(16);
+        // Phase 1 (under `EpollReady = 130`): pop a batch of candidate keys. Never more than
+        // `out` holds: polling can consume readiness (NVIDIA dataless events), and Linux's
+        // `ep_send_events` likewise only polls items it can return.
+        let batch_cap = out.len();
         let candidates: Vec<(u64, Handle<FileDescription>, u64)> = {
             let _guard = ep.lock.write();
             let mut inner = ep.inner.lock().unwrap();
@@ -1743,5 +1745,75 @@ impl FileOps for EpollRegistry {
 
     fn epoll_instance_id(&self, ctx: &FileOpContext<'_>) -> Option<u64> {
         Some(ctx.backend_id)
+    }
+}
+
+/// Internal snapshot view of a registered `epoll` interest entry.
+pub(crate) struct EpollInterestSnapshot {
+    pub fd: u32,
+    pub file: Handle<FileDescription>,
+    pub events: u32,
+    pub data: u64,
+    pub disabled: bool,
+}
+
+impl EpollRegistry {
+    /// Snapshot all registered interest entries for `epoll_id` in deterministic order.
+    pub(crate) fn snapshot_interests(&self, epoll_id: u64) -> Option<Vec<EpollInterestSnapshot>> {
+        let ep = self.get(epoll_id)?;
+        let _guard = ep.lock.read();
+        let inner = ep.inner.lock().unwrap();
+        let mut out: Vec<EpollInterestSnapshot> = inner
+            .by_key
+            .values()
+            .map(|it| EpollInterestSnapshot {
+                fd: it.fd,
+                file: it.file,
+                events: it.events,
+                data: it.data,
+                disabled: it.disabled,
+            })
+            .collect();
+        out.sort_by_key(|e| (e.fd, e.file.index, e.file.generation));
+        Some(out)
+    }
+
+    /// Restore a single interest entry onto `epoll_id` watching `target_file` at `fd`.
+    /// Must be called with `held_lock_count() == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_interest(
+        self: &Arc<Self>,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        epoll_id: u64,
+        fd: u32,
+        target_file: Handle<FileDescription>,
+        ev: EpollEvent,
+        disabled: bool,
+    ) -> Result<(), Errno> {
+        let ep = self.get(epoll_id).ok_or(Errno::EBADF)?;
+        let mut supports = false;
+        let mut target_ep_id = None;
+        vfs.with_pinned_file_ops(thread, target_file, |ops, ctx| {
+            supports = ops.supports_epoll(ctx);
+            target_ep_id = ops.epoll_instance_id(ctx);
+            Ok(())
+        })?;
+        if !supports {
+            return Err(Errno::EPERM);
+        }
+        self.ctl_add(vfs, thread, &ep, fd, target_file, target_ep_id, ev)?;
+        if disabled {
+            let _guard = ep.lock.write();
+            let mut inner = ep.inner.lock().unwrap();
+            if let Some(&key) = inner.by_fd_file.get(&(fd, target_file)) {
+                if let Some(it) = inner.by_key.get_mut(&key) {
+                    it.disabled = true;
+                    it.in_ready = false;
+                }
+                inner.ready_queue.retain(|&k| k != key);
+            }
+        }
+        Ok(())
     }
 }
