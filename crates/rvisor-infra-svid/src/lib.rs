@@ -11,6 +11,7 @@ pub mod attest;
 pub mod ca;
 pub mod gcp_attest;
 pub mod identity;
+pub mod revocation;
 pub mod ticket;
 pub mod tls;
 pub mod transport;
@@ -30,6 +31,10 @@ pub use gcp_attest::{
     GcpJwtAlgorithm, GcpTrustKey, MAX_GCP_JWT_LEN, sign_gcp_jwt_eddsa,
 };
 pub use identity::{AllowedPeers, PeerPolicy, SvidError, SvidId, SvidRole, SvidRoleKind};
+pub use revocation::{
+    FederatedTrustBundle, REVOCATION_LIST_DOMAIN_SEPARATOR, RevocationEntry, RevocationError,
+    RevocationReason, RevocationStore, RevocationTarget, SignedRevocationList,
+};
 pub use ticket::{
     ATTACH_TICKET_HEADER, AttachTicketClaims, AttachTicketIssuer, AttachTicketKeyPair,
     AttachTicketKind, AttachTicketPublicKey, AttachTicketVerifier, AttachTicketVerifyOptions,
