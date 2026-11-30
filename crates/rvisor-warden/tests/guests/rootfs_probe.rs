@@ -179,6 +179,13 @@ fn run(args: &[&[u8]]) -> c_int {
         }
     }
 
+    if args.contains(&b"net".as_slice()) {
+        match read_path("/proc/net/dev") {
+            Some(v) if v.windows(3).any(|w| w == b"lo:") && report("net", b"lo") => {}
+            _ => return 70,
+        }
+    }
+
     if args.contains(&b"stdin".as_slice()) {
         match read_fd(0) {
             Some(v) if report("stdin", &v) => {}
