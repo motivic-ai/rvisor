@@ -86,6 +86,13 @@ pub enum LogError {
         expected: Option<(WorkerId, Attempt, PlacementEpoch)>,
         got: (WorkerId, Attempt, PlacementEpoch),
     },
+    /// Requested operation requires a higher shard state-machine version than the shard's
+    /// current effective version (e.g., mixed-version Raft group with a v1 voter).
+    UnsupportedCapability {
+        feature: &'static str,
+        required: u16,
+        effective: u16,
+    },
     /// Monotonic counter overflow (sequence or placement epoch reached `u64::MAX`).
     CounterOverflow(&'static str),
     /// Fixed-layout record encoding or decoding failed.
@@ -214,6 +221,14 @@ impl fmt::Display for LogError {
                 f,
                 "stale exit for {}:{}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
                 job_id.shard, job_id.sequence, got.0, got.1.0, got.2.0
+            ),
+            Self::UnsupportedCapability {
+                feature,
+                required,
+                effective,
+            } => write!(
+                f,
+                "shard capability unsupported for {feature}: requires sm v{required}, effective sm v{effective}"
             ),
             Self::CounterOverflow(name) => write!(f, "counter overflow: {name}"),
             Self::Wire(e) => write!(f, "wire error: {e}"),

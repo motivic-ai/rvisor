@@ -1,0 +1,786 @@
+#![forbid(unsafe_code)]
+
+//! `GET /v1/sandboxes/<id>/attach` and `/output` against a mock worker that speaks the
+//! console messages on its `--listen` socket.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
+};
+use rvisor_infra_log::rpc::WorkerSummary;
+use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_protocol::{
+    Attempt, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
+    ConsoleStatus, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm,
+    PlacementEpoch, PlacementRecord, RECORD_VERSION, TerminateResponse, TerminateStatus,
+    WorkerMessage,
+};
+
+const LEADER: LeaderTerm = LeaderTerm(5);
+const LEASE: LeaseTerm = LeaseTerm(11);
+const EPOCH: PlacementEpoch = PlacementEpoch(2);
+const WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Echo,
+    Status(ConsoleStatus),
+    CloseWithoutReply,
+    SendThenEnd,
+}
+
+#[derive(Default)]
+struct Seen {
+    attaches: Vec<ConsoleAttachRequest>,
+    reads: Vec<ConsoleReadRequest>,
+    terminates: usize,
+}
+
+struct MockWorker {
+    addr: SocketAddr,
+    mode: Arc<Mutex<Mode>>,
+    seen: Arc<Mutex<Seen>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
+    let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+    stream.read_exact(&mut hdr).ok()?;
+    let h = FrameHeader::decode(&hdr).ok()?;
+    let mut full = hdr.to_vec();
+    full.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+    stream.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;
+    let (h, msg) = WorkerMessage::decode_frame(&full).ok()?;
+    Some((h.correlation_id, msg))
+}
+
+fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &AtomicBool) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let deadline = Instant::now() + WAIT;
+    let frame = loop {
+        let mut probe = [0u8; 1];
+        match stream.peek(&mut probe) {
+            Ok(0) => return,
+            Ok(_) => {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                break read_frame(&mut stream);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if stop.load(Ordering::Acquire) || Instant::now() > deadline {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    };
+    let Some((corr, msg)) = frame else {
+        return;
+    };
+    if mode == Mode::CloseWithoutReply {
+        return;
+    }
+    let status = match mode {
+        Mode::Status(s) => s,
+        _ => ConsoleStatus::Ok,
+    };
+    let reply = match msg {
+        WorkerMessage::ConsoleAttachRequest(req) => {
+            seen.lock().unwrap().attaches.push(req);
+            WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
+                job_id: req.job_id,
+                status,
+            })
+        }
+        WorkerMessage::ConsoleReadRequest(req) => {
+            seen.lock().unwrap().reads.push(req);
+            WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+                job_id: req.job_id,
+                status,
+                offset: req.offset + 3,
+                data: if status == ConsoleStatus::Ok {
+                    b"\x00out\xff".to_vec()
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+        WorkerMessage::TerminateRequest(req) => {
+            seen.lock().unwrap().terminates += 1;
+            WorkerMessage::TerminateResponse(TerminateResponse {
+                job_id: req.job_id,
+                status: TerminateStatus::Delivered,
+            })
+        }
+        _ => return,
+    };
+    let is_attach = matches!(reply, WorkerMessage::ConsoleAttachResponse(_));
+    if stream
+        .write_all(&reply.encode_frame_with_version(3, corr).unwrap())
+        .is_err()
+        || !is_attach
+        || status != ConsoleStatus::Ok
+    {
+        return;
+    }
+    if mode == Mode::SendThenEnd {
+        let _ = stream.write_all(b"tail-bytes");
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut sink = [0u8; 64];
+        let _ = stream.set_read_timeout(Some(WAIT));
+        while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut buf = [0u8; 4096];
+    while !stop.load(Ordering::Acquire) {
+        match stream.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+impl MockWorker {
+    fn start(mode: Mode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mode = Arc::new(Mutex::new(mode));
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mode_c, seen_c, stop_c) = (Arc::clone(&mode), Arc::clone(&seen), Arc::clone(&stop));
+        let handle = thread::spawn(move || {
+            let mut peers = Vec::new();
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mode = *mode_c.lock().unwrap();
+                        let (seen, stop) = (Arc::clone(&seen_c), Arc::clone(&stop_c));
+                        peers.push(thread::spawn(move || {
+                            serve_peer(stream, mode, &seen, &stop)
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for p in peers {
+                let _ = p.join();
+            }
+        });
+        Self {
+            addr,
+            mode,
+            seen,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn terminates(&self) -> usize {
+        self.seen.lock().unwrap().terminates
+    }
+}
+
+impl Drop for MockWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct Stack {
+    api: ApiServer,
+    log: SharedShardLog,
+    worker: MockWorker,
+}
+
+impl Stack {
+    fn start(mode: Mode, tenants: Option<TenantRegistry>) -> Self {
+        Self::start_with(mode, |config| match tenants {
+            Some(t) => config.with_tenants(t),
+            None => config,
+        })
+    }
+
+    fn start_with(mode: Mode, configure: impl FnOnce(ApiConfig) -> ApiConfig) -> Self {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LEADER));
+        let worker = MockWorker::start(mode);
+        log.register_worker(WorkerSummary {
+            worker_id: 42,
+            identity: "worker-42".into(),
+            listen_addr: worker.addr.to_string(),
+            arch: HostArch::X86_64,
+            lease_term: LEASE,
+            total_cpu_millis: 8000,
+            free_cpu_millis: 8000,
+            total_memory_mib: 8192,
+            free_memory_mib: 8192,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 0,
+        });
+        let config = ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_terminate_wait_timeout(Duration::from_millis(300));
+        let api = ApiServer::start(configure(config)).unwrap();
+        Self { api, log, worker }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.api.local_addr()
+    }
+
+    fn create_placed(&self, auth: Option<&str>) -> JobId {
+        let headers: Vec<(&str, &str)> = auth.map(|a| ("Authorization", a)).into_iter().collect();
+        let c = http(self.addr(), "POST", "/v1/sandboxes", &headers);
+        assert_eq!(c.status, 201, "{}", c.body_text());
+        let seq: u64 = c
+            .body_text()
+            .lines()
+            .find_map(|l| l.strip_prefix("job_id=0:"))
+            .expect("job_id")
+            .parse()
+            .unwrap();
+        let job_id = JobId::new(0, seq);
+        self.log
+            .append_placement(
+                LEADER,
+                PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+            )
+            .unwrap();
+        job_id
+    }
+}
+
+struct Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn read_head(stream: &mut TcpStream) -> (u16, Vec<(String, String)>) {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut b).expect("read head");
+        assert_eq!(
+            n,
+            1,
+            "EOF in response head: {:?}",
+            String::from_utf8_lossy(&head)
+        );
+        head.push(b[0]);
+    }
+    let text = String::from_utf8(head).unwrap();
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    (status, headers)
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.set_write_timeout(Some(WAIT)).unwrap();
+    s
+}
+
+fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> Resp {
+    let mut s = connect(addr);
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Content-Length: 0\r\n\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let (status, headers) = read_head(&mut s);
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, v)| v.parse().unwrap());
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).unwrap();
+    Resp {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn get(addr: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Resp {
+    http(addr, "GET", path, headers)
+}
+
+/// Send an attach request with `early` right behind its head.
+fn attach(
+    addr: SocketAddr,
+    query: &str,
+    auth: Option<&str>,
+    early: &[u8],
+) -> (TcpStream, u16, Vec<(String, String)>) {
+    let mut s = connect(addr);
+    let mut req = format!(
+        "GET /v1/sandboxes/0:1/attach{query} HTTP/1.1\r\nHost: test\r\n\
+         Connection: Upgrade\r\nUpgrade: rvisor-console/1\r\n"
+    )
+    .into_bytes();
+    if let Some(a) = auth {
+        req.extend_from_slice(format!("Authorization: {a}\r\n").as_bytes());
+    }
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(early);
+    s.write_all(&req).unwrap();
+    let (status, headers) = read_head(&mut s);
+    if status == 101 {
+        let upgrade = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("upgrade"));
+        assert_eq!(upgrade.map(|(_, v)| v.as_str()), Some("rvisor-console/1"));
+    }
+    (s, status, headers)
+}
+
+fn read_body(s: &mut TcpStream, headers: &[(String, String)]) -> String {
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, v)| v.parse().unwrap());
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).unwrap();
+    String::from_utf8(body).unwrap()
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn attach_upgrades_and_relays_bytes_unchanged_both_ways() {
+    let stack = Stack::start(Mode::Echo, None);
+    let job_id = stack.create_placed(None);
+    assert_eq!(job_id, JobId::new(0, 1));
+
+    let early: &[u8] = b"\x01\x03\x00\x00\x00abc";
+    let (mut s, status, _) = attach(stack.addr(), "?offset=77", None, early);
+    assert_eq!(status, 101);
+    let mut back = vec![0u8; early.len()];
+    s.read_exact(&mut back).unwrap();
+    assert_eq!(back, early);
+
+    let bulk: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let mut writer = s.try_clone().unwrap();
+    let sent = bulk.clone();
+    let w = thread::spawn(move || writer.write_all(&sent).unwrap());
+    let mut echoed = vec![0u8; bulk.len()];
+    s.read_exact(&mut echoed).unwrap();
+    w.join().unwrap();
+    assert_eq!(echoed, bulk);
+
+    let seen = stack.worker.seen.lock().unwrap().attaches.clone();
+    assert_eq!(
+        seen,
+        [ConsoleAttachRequest {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            job_id,
+            epoch: EPOCH,
+            offset: 77,
+            auth: [0; 32],
+        }]
+    );
+}
+
+#[test]
+fn attach_without_upgrade_headers_is_rejected() {
+    let stack = Stack::start(Mode::Echo, None);
+    stack.create_placed(None);
+    let r = get(stack.addr(), "/v1/sandboxes/0:1/attach", &[]);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.header("upgrade"), Some("rvisor-console/1"));
+    assert!(
+        r.body_text().contains("upgrade_required"),
+        "{}",
+        r.body_text()
+    );
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/0:1/attach",
+        &[("Upgrade", "websocket"), ("Connection", "Upgrade")],
+    );
+    assert_eq!(r.status, 400);
+    let post = http(stack.addr(), "POST", "/v1/sandboxes/0:1/output", &[]);
+    assert_eq!(post.status, 405);
+    assert!(stack.worker.seen.lock().unwrap().attaches.is_empty());
+}
+
+#[test]
+fn output_returns_bytes_and_offsets() {
+    let stack = Stack::start(Mode::Echo, None);
+    stack.create_placed(None);
+    let r = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    assert_eq!(r.status, 200, "{}", r.body_text());
+    assert_eq!(r.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(r.body, b"\x00out\xff");
+    assert_eq!(r.header("x-rvisor-output-offset"), Some("13"));
+    assert_eq!(r.header("x-rvisor-output-next"), Some("18"));
+    let read = stack.worker.seen.lock().unwrap().reads[0];
+    assert_eq!(
+        (
+            read.leader_term,
+            read.lease_term,
+            read.epoch,
+            read.offset,
+            read.max_len
+        ),
+        (LEADER, LEASE, EPOCH, 10, 1 << 20)
+    );
+    let bad = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=-1", &[]);
+    assert_eq!(bad.status, 400);
+}
+
+#[test]
+fn worker_answers_map_to_http_statuses() {
+    let stack = Stack::start(Mode::Echo, None);
+    stack.create_placed(None);
+    let cases = [
+        (Mode::Status(ConsoleStatus::NoConsole), 409, "no_console"),
+        (
+            Mode::Status(ConsoleStatus::NotFound),
+            409,
+            "worker_job_not_found",
+        ),
+        (Mode::Status(ConsoleStatus::Busy), 503, "console_busy"),
+        (Mode::CloseWithoutReply, 501, "not_implemented"),
+    ];
+    for (mode, status, code) in cases {
+        stack.worker.set_mode(mode);
+        let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+        assert_eq!(out.status, status, "{}", out.body_text());
+        assert!(out.body_text().contains(code), "{}", out.body_text());
+        let (mut s, got, headers) = attach(stack.addr(), "", None, b"");
+        assert_eq!(got, status);
+        assert!(read_body(&mut s, &headers).contains(code));
+    }
+
+    let unplaced = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
+    assert_eq!(unplaced.status, 201);
+    let r = get(stack.addr(), "/v1/sandboxes/0:2/output", &[]);
+    assert_eq!(r.status, 409);
+    assert!(r.body_text().contains("job_not_placed"));
+}
+
+#[test]
+fn another_tenant_gets_the_unknown_id_404_on_both_routes() {
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "t1", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(2, "t2", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let k1 = format!(
+        "Bearer {}",
+        tenants.issue_api_key(1, "k1").unwrap().plaintext_key
+    );
+    let k2 = format!(
+        "Bearer {}",
+        tenants.issue_api_key(2, "k2").unwrap().plaintext_key
+    );
+    let stack = Stack::start(Mode::Echo, Some(tenants));
+    let job_id = stack.create_placed(Some(&k1));
+    assert_eq!(job_id, JobId::new(0, 1));
+
+    let own = get(
+        stack.addr(),
+        "/v1/sandboxes/0:1/output",
+        &[("Authorization", &k1)],
+    );
+    assert_eq!(own.status, 200);
+    let reads_before = stack.worker.seen.lock().unwrap().reads.len();
+
+    for route in ["output", "attach"] {
+        let headers = [
+            ("Authorization", k2.as_str()),
+            ("Connection", "Upgrade"),
+            ("Upgrade", "rvisor-console/1"),
+        ];
+        let other = get(
+            stack.addr(),
+            &format!("/v1/sandboxes/0:1/{route}"),
+            &headers,
+        );
+        let unknown = get(
+            stack.addr(),
+            &format!("/v1/sandboxes/0:9/{route}"),
+            &headers,
+        );
+        assert_eq!(other.status, 404);
+        assert_eq!(unknown.status, 404);
+        assert_eq!(other.body_text().replace("0:1", "0:9"), unknown.body_text());
+        let unauth = get(
+            stack.addr(),
+            &format!("/v1/sandboxes/0:1/{route}"),
+            &headers[1..],
+        );
+        assert_eq!(unauth.status, 401);
+    }
+    let seen = stack.worker.seen.lock().unwrap();
+    assert_eq!(seen.reads.len(), reads_before);
+    assert!(seen.attaches.is_empty());
+}
+
+#[test]
+fn kill_on_close_terminates_when_the_client_goes_away() {
+    let stack = Stack::start(Mode::Echo, None);
+    stack.create_placed(None);
+
+    let (s, status, _) = attach(stack.addr(), "?kill_on_close=0", None, b"");
+    assert_eq!(status, 101);
+    drop(s);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(stack.worker.terminates(), 0);
+
+    let (s, status, _) = attach(stack.addr(), "?kill_on_close=1", None, b"");
+    assert_eq!(status, 101);
+    drop(s);
+    wait_until("TerminateRequest", || stack.worker.terminates() == 1);
+
+    let bad = attach(stack.addr(), "?kill_on_close=yes", None, b"").1;
+    assert_eq!(bad, 400);
+}
+
+#[test]
+fn attaches_are_capped_below_the_connection_limit() {
+    let stack = Stack::start_with(Mode::Echo, |c| c.with_max_connections(4));
+    stack.create_placed(None);
+    let first = attach(stack.addr(), "", None, b"");
+    let second = attach(stack.addr(), "", None, b"");
+    assert_eq!((first.1, second.1), (101, 101));
+    let (mut s, status, headers) = attach(stack.addr(), "", None, b"");
+    assert_eq!(status, 503);
+    assert!(read_body(&mut s, &headers).contains("too_many_attaches"));
+    drop(first);
+    wait_until("a free attach slot", || {
+        attach(stack.addr(), "", None, b"").1 == 101
+    });
+    assert_eq!(get(stack.addr(), "/healthz", &[]).status, 200);
+}
+
+#[test]
+fn worker_end_of_stream_reaches_the_client_after_the_last_byte() {
+    let stack = Stack::start(Mode::SendThenEnd, None);
+    stack.create_placed(None);
+    let (mut s, status, _) = attach(stack.addr(), "", None, b"");
+    assert_eq!(status, 101);
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"tail-bytes");
+}
+
+#[test]
+fn shutdown_with_an_idle_attach_is_prompt() {
+    let mut stack = Stack::start(Mode::Echo, None);
+    stack.create_placed(None);
+    let (mut s, status, _) = attach(stack.addr(), "", None, b"");
+    assert_eq!(status, 101);
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    stack.api.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+    assert!(rest.is_empty());
+}
+
+#[test]
+fn output_and_attach_work_after_job_exits() {
+    let stack = Stack::start(Mode::SendThenEnd, None);
+    let job_id = stack.create_placed(None);
+    assert_eq!(job_id, JobId::new(0, 1));
+
+    stack
+        .log
+        .append_exit(
+            LEADER,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 42,
+                epoch: EPOCH,
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let status = stack.log.query_job(job_id);
+    assert!(status.placement.is_none());
+    assert!(status.exit.is_some());
+
+    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    assert_eq!(out.status, 200, "{}", out.body_text());
+    assert_eq!(out.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(out.body, b"\x00out\xff");
+    assert_eq!(out.header("x-rvisor-output-offset"), Some("13"));
+    assert_eq!(out.header("x-rvisor-output-next"), Some("18"));
+    let read = stack.worker.seen.lock().unwrap().reads[0];
+    assert_eq!(
+        (read.leader_term, read.lease_term, read.epoch, read.offset),
+        (LEADER, LEASE, EPOCH, 10)
+    );
+
+    let (mut s, status, _) = attach(stack.addr(), "?kill_on_close=1", None, b"");
+    assert_eq!(status, 101);
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"tail-bytes");
+    drop(s);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(stack.worker.terminates(), 0);
+}
+
+#[test]
+fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
+    let stack = Stack::start(Mode::Echo, None);
+    let created = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let job_id = JobId::new(0, 1);
+
+    let log = stack.log.clone();
+    let placer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        log.append_placement(
+            LEADER,
+            PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+        )
+        .unwrap();
+        log.append_exit(
+            LEADER,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 42,
+                epoch: EPOCH,
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+    });
+
+    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=4", &[]);
+    placer.join().unwrap();
+    assert_eq!(out.status, 200, "{}", out.body_text());
+    assert_eq!(out.body, b"\x00out\xff");
+    assert_eq!(out.header("x-rvisor-output-offset"), Some("7"));
+    assert_eq!(out.header("x-rvisor-output-next"), Some("12"));
+}
+
+#[test]
+fn pre_placement_exit_returns_job_not_placed() {
+    let stack = Stack::start(Mode::Echo, None);
+    let created = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let job_id = JobId::new(0, 1);
+
+    stack
+        .log
+        .append_placement(
+            LEADER,
+            PlacementRecord::assigned(job_id, 0, Attempt(1), EPOCH, 0, 0),
+        )
+        .unwrap();
+    stack
+        .log
+        .append_exit(
+            LEADER,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Killed,
+                worker_id: 0,
+                epoch: EPOCH,
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+    assert_eq!(out.status, 409, "{}", out.body_text());
+    assert!(
+        out.body_text().contains("job_not_placed"),
+        "{}",
+        out.body_text()
+    );
+
+    let (mut s, status, headers) = attach(stack.addr(), "", None, b"");
+    assert_eq!(status, 409);
+    let body = read_body(&mut s, &headers);
+    assert!(body.contains("job_not_placed"), "{body}");
+
+    let seen = stack.worker.seen.lock().unwrap();
+    assert!(seen.reads.is_empty());
+    assert!(seen.attaches.is_empty());
+}

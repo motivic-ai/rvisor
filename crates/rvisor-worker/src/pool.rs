@@ -23,6 +23,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::console::{self, Console, ConsoleHub};
+
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(5);
 const POOL_ERROR_RETRY_BACKOFF: Duration = Duration::from_millis(200);
@@ -52,9 +54,15 @@ pub struct PrestartedWarden {
     stream: Option<UnixStream>,
     socket_path: PathBuf,
     exit_journal_path: PathBuf,
+    console: Option<Arc<Console>>,
 }
 
 impl PrestartedWarden {
+    /// Console holding this warden's stdin and stdout pipes, if the worker keeps consoles.
+    pub fn console(&self) -> Option<Arc<Console>> {
+        self.console.clone()
+    }
+
     /// Socket path bound by this pre-started warden.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
@@ -116,6 +124,7 @@ struct PoolInner {
 
 struct PoolShared {
     config: WardenPoolConfig,
+    consoles: Option<Arc<ConsoleHub>>,
     /// Per-pool-incarnation nonce preventing socket/exit-journal collisions if a
     /// restarted worker reuses the same PID (e.g. PID 1 in containers).
     incarnation_nonce: u32,
@@ -158,6 +167,7 @@ impl WardenPool {
                 socket_dir: PathBuf::new(),
                 inherit_stdout: false,
             },
+            consoles: None,
             incarnation_nonce: 0,
             inner: Mutex::new(PoolInner {
                 ready: VecDeque::new(),
@@ -184,6 +194,15 @@ impl WardenPool {
     /// Returns immediately without waiting for any warden to launch so worker
     /// `join` is never delayed.
     pub fn start(config: WardenPoolConfig) -> io::Result<Self> {
+        Self::start_with_consoles(config, None)
+    }
+
+    /// As [`Self::start`], giving each pre-started warden stdin and stdout pipes held by
+    /// `consoles` so the job it is handed has a console from its first byte.
+    pub fn start_with_consoles(
+        config: WardenPoolConfig,
+        consoles: Option<Arc<ConsoleHub>>,
+    ) -> io::Result<Self> {
         if config.target_size == 0 {
             return Ok(Self::disabled());
         }
@@ -191,6 +210,7 @@ impl WardenPool {
 
         let shared = Arc::new(PoolShared {
             config,
+            consoles,
             incarnation_nonce: next_incarnation_nonce(),
             inner: Mutex::new(PoolInner {
                 ready: VecDeque::new(),
@@ -423,12 +443,18 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
         .arg(&shared.config.blob_dir)
         .arg("--exit-journal")
         .arg(&exit_journal_path)
-        .stdin(Stdio::null())
-        .stdout(crate::supervisor::warden_stdout(
+        .stdin(console::warden_stdin(shared.consoles.as_ref()))
+        .stdout(console::warden_stdout(
+            shared.consoles.as_ref(),
             shared.config.inherit_stdout,
         ))
         .stderr(Stdio::null())
         .spawn()?;
+    let console = shared.consoles.as_ref().map(|hub| {
+        let console = Console::new();
+        hub.adopt(&mut child, &console);
+        console
+    });
 
     let start = Instant::now();
     let mut backoff = Duration::from_micros(250);
@@ -447,6 +473,7 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
                     stream: Some(stream),
                     socket_path,
                     exit_journal_path,
+                    console,
                 }));
             }
             Err(err) => {
