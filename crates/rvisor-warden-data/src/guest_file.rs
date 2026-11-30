@@ -5,12 +5,12 @@
 //! guest `read(2)` returns reply bytes. `pread`/`pwrite`/`lseek` fail with `ESPIPE`, as on a
 //! socket.
 //!
-//! Not scoped: the file is a transparent pipe to whatever the socket serves. Frame headers are
-//! not parsed on this path (so not even the server-to-server opcode range is refused here), and
-//! a guest can send any `RVDT` opcode, `ListObjects`, `DeleteObject` and the server-to-server
-//! sync opcodes included, to any namespace. Before [`DataFile::install`] is wired into a warden
-//! that runs untrusted guests, the endpoint behind the socket must be per-sandbox and scoped
-//! (namespace pinned, opcode allowlist). That is a tracked roadmap step, not done here.
+//! Scoping:
+//! - [`DataFile::install`] / [`DataFile::new`] create an unscoped transparent pipe for trusted
+//!   or benchmark setups: frame headers are not parsed on that path.
+//! - [`DataFile::install_scoped`] / [`DataFile::new_scoped`] attach a [`crate::DataScope`] that
+//!   enforces a guest opcode allowlist, pins `CreateOrOpenObject` to one namespace, and isolates
+//!   `object_id` and `session_id` access per sandbox before bytes reach the upstream socket.
 //!
 //! No call waits in the host. The socket is non-blocking; `read` and `write` return `EAGAIN`
 //! when it is not ready, and the syscall layer then parks the task on the description's wait
@@ -203,31 +203,56 @@ impl Conn {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(
+        &self,
+        buf: &mut [u8],
+        shared: &Shared,
+        thread: &RegisteredThread,
+    ) -> Result<usize, Errno> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state();
-        if st.start == st.end {
-            st.fill();
-        }
-        if st.start < st.end {
-            let n = buf.len().min(st.end - st.start);
-            buf[..n].copy_from_slice(&st.rx[st.start..st.start + n]);
-            st.start += n;
-            if !st.drained && st.start == st.end {
+        let mut notify_out = false;
+        let res = {
+            let mut st = self.state();
+            if st.start == st.end {
                 st.fill();
             }
-            return Ok(n);
+            if st.start < st.end {
+                let n = buf.len().min(st.end - st.start);
+                buf[..n].copy_from_slice(&st.rx[st.start..st.start + n]);
+                st.start += n;
+                if (!st.drained
+                    || st
+                        .filter
+                        .as_ref()
+                        .is_some_and(ConnFilter::has_injectable_local_replies))
+                    && st.start == st.end
+                {
+                    st.fill();
+                }
+                if st
+                    .filter
+                    .as_mut()
+                    .is_some_and(ConnFilter::take_cleared_local_backpressure)
+                {
+                    st.ready |= PollEvents::OUT;
+                    notify_out = true;
+                }
+                Ok(n)
+            } else if let Some(e) = st.rx_err.take() {
+                st.eof = true;
+                Err(e)
+            } else if st.eof {
+                Ok(0)
+            } else {
+                Err(Errno::EAGAIN)
+            }
+        };
+        if notify_out {
+            shared.notify(self, PollEvents::OUT, thread);
         }
-        if let Some(e) = st.rx_err.take() {
-            st.eof = true;
-            return Err(e);
-        }
-        if st.eof {
-            return Ok(0);
-        }
-        Err(Errno::EAGAIN)
+        res
     }
 
     fn write(
@@ -412,6 +437,14 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
                     if st.readable() {
                         ev |= PollEvents::IN;
                     }
+                    if st
+                        .filter
+                        .as_mut()
+                        .is_some_and(ConnFilter::take_cleared_local_backpressure)
+                    {
+                        st.ready |= PollEvents::OUT;
+                        ev |= PollEvents::OUT;
+                    }
                 }
             }
             if ev != PollEvents::EMPTY {
@@ -566,7 +599,7 @@ impl FileOps for DataFile {
         if !ctx.flags.is_readable() {
             return Err(Errno::EBADF);
         }
-        self.conn(ctx)?.read(buf)
+        self.conn(ctx)?.read(buf, &self.shared, ctx.thread)
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {

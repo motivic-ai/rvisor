@@ -512,3 +512,146 @@ fn scoped_file_poisons_connection_on_corrupt_header_and_forwards_nothing() {
     spy.join().expect("spy thread");
     assert_eq!(bytes_seen.load(Ordering::SeqCst), 0);
 }
+
+/// Regression test for B1: pipelining `Ping(stream_id=S, nonce=VICTIM_ID)` followed by
+/// `CreateOrOpenObject(stream_id=S)` (or `OpenSession(stream_id=S)`) must NEVER register
+/// `VICTIM_ID` as an allowed object or session.
+#[test]
+fn scoped_file_blocks_stream_id_reuse_ping_nonce_forgery() {
+    let dir = TempDir::new("stream-reuse");
+    let sock = dir.0.join("data.sock");
+    let server = DataServer::bind(
+        ListenEndpoint::Unix(sock.clone()),
+        Arc::new(DataService::in_memory()),
+    )
+    .expect("bind data server")
+    .spawn();
+
+    let mut host = DataClient::connect_unix(&sock).expect("host client");
+    let victim_dict = host
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "tenant-b",
+            "victim",
+        ))
+        .unwrap()
+        .object_id;
+    host.dict_put(victim_dict, &[(b"secret", b"classified")], false)
+        .unwrap();
+
+    let env = ScopedEnv::new(&sock, DataScope::new("tenant-a"));
+    let fd = env.open();
+
+    // Pipeline Ping(stream_id=77, nonce=victim_dict) + CreateOrOpenObject(stream_id=77, tenant-a)
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&encode_frame_u16(
+        Opcode::Ping as u16,
+        77,
+        &victim_dict.to_le_bytes(),
+    ));
+    let own_create = encode_create_req(ObjectKind::Dict, "tenant-a", "mine", 0);
+    batch.extend_from_slice(&encode_frame_u16(
+        Opcode::CreateOrOpenObject as u16,
+        77,
+        &own_create,
+    ));
+    env.write_all(fd, &batch);
+
+    let (h1, _) = env.read_frame(fd);
+    let (h2, _) = env.read_frame(fd);
+    assert_eq!(h1.opcode, Opcode::Ping as u16);
+    assert_eq!(h1.status, StatusCode::Ok as u16);
+    assert_eq!(h2.opcode, Opcode::CreateOrOpenObject as u16);
+    assert_eq!(h2.status, StatusCode::Ok as u16);
+
+    // Attempt to read tenant-b's victim_dict: MUST still be Unauthorized!
+    let mut steal = BinWriter::new();
+    steal.write_u64(victim_dict);
+    steal.write_u32(1);
+    steal.write_bytes(b"secret");
+    let (hdr, _) = env.call_raw(fd, Opcode::DictGet, 78, steal.as_slice());
+    assert_eq!(hdr.status, StatusCode::Unauthorized as u16);
+
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    server.shutdown();
+}
+
+/// Regression test for B3: 0-byte `CreateOrOpenObject` returns `InvalidFrame` immediately
+/// without waiting for a second write.
+#[test]
+fn scoped_file_rejects_empty_create_or_open_without_stalling() {
+    let dir = TempDir::new("empty-create");
+    let sock = dir.0.join("data.sock");
+    let _listener = UnixListener::bind(&sock).expect("bind socket");
+
+    let env = ScopedEnv::new(&sock, DataScope::new("tenant-a"));
+    let fd = env.open();
+
+    let empty = encode_frame_u16(Opcode::CreateOrOpenObject as u16, 55, &[]);
+    env.write_all(fd, &empty);
+    let (hdr, _) = env.read_frame(fd);
+    assert_eq!(hdr.stream_id, 55);
+    assert_eq!(hdr.opcode, Opcode::CreateOrOpenObject as u16);
+    assert_eq!(hdr.status, StatusCode::InvalidFrame as u16);
+
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+}
+
+/// Regression test for B2: flooding forbidden frames hits `local_replies` backpressure (`EAGAIN`
+/// and `POLLOUT` cleared), and reading the replies restores `POLLOUT` cleanly without deadlocking.
+#[test]
+fn scoped_file_restores_pollout_after_local_reply_backpressure_drains() {
+    use rvisor_kernel_fs::PollEvents;
+
+    let dir = TempDir::new("backpressure");
+    let sock = dir.0.join("data.sock");
+    let _listener = UnixListener::bind(&sock).expect("bind socket");
+
+    let env = ScopedEnv::new(&sock, DataScope::new("tenant-a"));
+    let fd = env.open();
+
+    let forbidden = encode_frame_u16(Opcode::DeleteObject as u16, 1, &1u64.to_le_bytes());
+    let mut sent = 0usize;
+    let mut hit_eagain = false;
+    for _ in 0..4000 {
+        match env.vfs.write(&env.thread, &env.fds, fd, &forbidden) {
+            Ok(n) => {
+                assert_eq!(n, forbidden.len());
+                sent += 1;
+            }
+            Err(Errno::EAGAIN) => {
+                hit_eagain = true;
+                break;
+            }
+            Err(e) => panic!("unexpected write err: {e:?}"),
+        }
+    }
+    assert!(hit_eagain, "expected local_replies backpressure EAGAIN");
+    assert!(
+        !env.vfs
+            .poll_readiness(&env.thread, &env.fds, fd)
+            .unwrap()
+            .contains(PollEvents::OUT),
+        "POLLOUT should be clear while local_replies is full"
+    );
+
+    // Drain all sent error frames.
+    for _ in 0..sent {
+        let (hdr, _) = env.read_frame(fd);
+        assert_eq!(hdr.status, StatusCode::Unauthorized as u16);
+    }
+
+    // POLLOUT must be restored and subsequent writes must succeed!
+    assert!(
+        env.vfs
+            .poll_readiness(&env.thread, &env.fds, fd)
+            .unwrap()
+            .contains(PollEvents::OUT),
+        "POLLOUT must be restored once local_replies drains"
+    );
+    env.write_all(fd, &forbidden);
+    let (hdr, _) = env.read_frame(fd);
+    assert_eq!(hdr.status, StatusCode::Unauthorized as u16);
+
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+}

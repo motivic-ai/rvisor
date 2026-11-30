@@ -21,8 +21,12 @@ const DATA_PROTO_VERSION: u16 = 1;
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum `CreateOrOpenObject` payload buffered for inspection.
 const MAX_CREATE_PAYLOAD: usize = 64 * 1024;
+/// Minimum valid `CreateOrOpenObject` prefix (`kind: u8` + `ns_len: u32` + `name_len: u32` + `session_id: u64`).
+const MIN_CREATE_PAYLOAD: usize = 1 + 4 + 4 + 8;
 /// Maximum `object_id`s or `session_id`s tracked per sandbox scope.
 const MAX_TRACKED_IDS: usize = 65_536;
+/// Maximum in-flight `CreateOrOpenObject` or `OpenSession` stream IDs tracked per connection.
+const MAX_PENDING_CAPTURES: usize = 1024;
 /// Maximum queued local error replies per connection before backpressure (`EAGAIN`).
 const MAX_LOCAL_REPLY_BYTES: usize = 64 * 1024;
 
@@ -283,18 +287,29 @@ impl RxTracker {
             bytes = &bytes[take..];
             if self.hdr_len == FRAME_HEADER_LEN {
                 self.hdr_len = 0;
-                if self.hdr[0..4] != DATA_FRAME_MAGIC {
+                let version = u16::from_le_bytes([self.hdr[4], self.hdr[5]]);
+                let flags = u16::from_le_bytes([self.hdr[6], self.hdr[7]]);
+                let opcode = u16::from_le_bytes([self.hdr[8], self.hdr[9]]);
+                let status = u16::from_le_bytes([self.hdr[10], self.hdr[11]]);
+                let stream_id = u64::from_le_bytes(self.hdr[12..20].try_into().unwrap());
+                let payload_len = u32::from_le_bytes(self.hdr[20..24].try_into().unwrap());
+                if self.hdr[0..4] != DATA_FRAME_MAGIC
+                    || version != DATA_PROTO_VERSION
+                    || (flags & FLAG_RESPONSE) == 0
+                    || payload_len > MAX_DATA_FRAME_LEN
+                {
                     self.desynced = true;
                     return;
                 }
-                let status = u16::from_le_bytes([self.hdr[10], self.hdr[11]]);
-                let stream_id = u64::from_le_bytes(self.hdr[12..20].try_into().unwrap());
-                let payload_len = u32::from_le_bytes(self.hdr[20..24].try_into().unwrap()) as usize;
+                let payload_len = payload_len as usize;
                 self.body_rem = payload_len;
                 self.cap_len = 0;
-                self.capture = if pending_creates.remove(&stream_id) {
+                // Match BOTH opcode and stream_id so a pipelined Ping (or OpenSession vs
+                // CreateOrOpenObject) reusing the same stream_id can never forge an allowed ID.
+                self.capture = if opcode == OP_CREATE_OR_OPEN && pending_creates.remove(&stream_id)
+                {
                     (status == STATUS_OK && payload_len >= 8).then_some(CaptureKind::Object)
-                } else if pending_sessions.remove(&stream_id) {
+                } else if opcode == OP_OPEN_SESSION && pending_sessions.remove(&stream_id) {
                     (status == STATUS_OK && payload_len >= 8).then_some(CaptureKind::Session)
                 } else {
                     None
@@ -316,6 +331,9 @@ pub(crate) struct ConnFilter {
     pending_sessions: HashSet<u64>,
     /// Locally-synthesized error frames waiting for an upstream response frame boundary.
     local_replies: VecDeque<u8>,
+    /// True when `write()` paused solely due to `local_replies` backpressure (not upstream socket
+    /// `WouldBlock`), so `read()` must restore `POLLOUT` and wake writers once space frees up.
+    local_backpressure: bool,
     rx_tracker: RxTracker,
 }
 
@@ -331,6 +349,7 @@ impl ConnFilter {
             pending_creates: HashSet::new(),
             pending_sessions: HashSet::new(),
             local_replies: VecDeque::new(),
+            local_backpressure: false,
             rx_tracker: RxTracker::new(),
         }
     }
@@ -345,6 +364,20 @@ impl ConnFilter {
 
     pub(crate) fn has_injectable_local_replies(&self) -> bool {
         !self.local_replies.is_empty() && self.rx_tracker.at_frame_boundary()
+    }
+
+    /// Returns `true` if `local_replies` backpressure was active and has now cleared while no
+    /// upstream `tx_out` bytes remain pending, meaning `POLLOUT` should be restored and notified.
+    pub(crate) fn take_cleared_local_backpressure(&mut self) -> bool {
+        if self.local_backpressure
+            && self.local_replies.len() < MAX_LOCAL_REPLY_BYTES
+            && self.tx_out.is_empty()
+        {
+            self.local_backpressure = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Flush queued validated bytes to `stream`. Returns `Ok(true)` if `tx_out` is now empty,
@@ -435,6 +468,7 @@ impl ConnFilter {
                 }
             }
             if self.local_replies.len() >= MAX_LOCAL_REPLY_BYTES {
+                self.local_backpressure = true;
                 return if consumed > 0 {
                     Ok((consumed, produced_reply))
                 } else {
@@ -642,18 +676,22 @@ impl ConnFilter {
             );
         }
 
-        // A FLAG_CANCEL request on an allowed opcode only cancels a stream on this connection.
+        // A FLAG_CANCEL request on an allowed opcode only cancels a stream on this connection;
+        // reject non-empty payloads for defense-in-depth.
         if (flags & FLAG_CANCEL) != 0 && opcode != OP_CANCEL_STREAM {
+            if payload_len != 0 {
+                return self.reject_frame(
+                    opcode,
+                    stream_id,
+                    payload_len,
+                    STATUS_INVALID_FRAME,
+                    "FLAG_CANCEL request must have empty payload",
+                );
+            }
             self.tx_out.extend(hdr);
-            self.tx = if payload_len == 0 {
-                TxState::Header {
-                    buf: [0u8; FRAME_HEADER_LEN],
-                    len: 0,
-                }
-            } else {
-                TxState::StreamBody {
-                    remaining: payload_len,
-                }
+            self.tx = TxState::Header {
+                buf: [0u8; FRAME_HEADER_LEN],
+                len: 0,
             };
             return false;
         }
@@ -674,6 +712,17 @@ impl ConnFilter {
                 false
             }
             OpcodeClass::OpenSession => {
+                if self.pending_sessions.contains(&stream_id)
+                    || self.pending_sessions.len() >= MAX_PENDING_CAPTURES
+                {
+                    return self.reject_frame(
+                        opcode,
+                        stream_id,
+                        payload_len,
+                        STATUS_INVALID_FRAME,
+                        "duplicate or too many in-flight OpenSession stream ids",
+                    );
+                }
                 self.pending_sessions.insert(stream_id);
                 self.tx_out.extend(hdr);
                 self.tx = if payload_len == 0 {
@@ -731,6 +780,15 @@ impl ConnFilter {
                 false
             }
             OpcodeClass::CreateOrOpen => {
+                if payload_len < MIN_CREATE_PAYLOAD {
+                    return self.reject_frame(
+                        opcode,
+                        stream_id,
+                        payload_len,
+                        STATUS_INVALID_FRAME,
+                        "truncated CreateOrOpenObject payload",
+                    );
+                }
                 if payload_len > MAX_CREATE_PAYLOAD {
                     return self.reject_frame(
                         opcode,
@@ -786,6 +844,17 @@ impl ConnFilter {
                 stream_id,
                 STATUS_UNAUTHORIZED,
                 "session not owned by this sandbox",
+            ));
+            return true;
+        }
+        if self.pending_creates.contains(&stream_id)
+            || self.pending_creates.len() >= MAX_PENDING_CAPTURES
+        {
+            self.local_replies.extend(make_error_frame(
+                OP_CREATE_OR_OPEN,
+                stream_id,
+                STATUS_INVALID_FRAME,
+                "duplicate or too many in-flight CreateOrOpenObject stream ids",
             ));
             return true;
         }
