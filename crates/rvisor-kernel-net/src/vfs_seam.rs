@@ -44,7 +44,7 @@ use crate::sockabi::{
 use crate::sockopt;
 use crate::stack::NetStack;
 use crate::tcp::{ConnHandle, SocketAddr, TcpSocketId, TcpState};
-use crate::udp::UdpSocketId;
+use crate::udp::{UdpSendOverrides, UdpSocketId};
 use crate::unix::UnixTable;
 use crate::unix::types::{RecvControlLimit, SendControl, UnixAddr, UnixSockType};
 use crate::wire::icmp::ICMP_HDR_LEN;
@@ -313,10 +313,19 @@ pub struct SendMsgControl {
     pub rights_fds: Vec<i32>,
     /// Optional explicit `SCM_CREDENTIALS` (`None` uses caller's credentials).
     pub creds: Option<PeerCredentials>,
+    /// Optional per-packet `IP_TOS` override (`IPPROTO_IP`, type 1).
+    pub ip_tos: Option<u8>,
+    /// Optional per-packet `IP_TTL` override (`IPPROTO_IP`, type 2).
+    pub ip_ttl: Option<u8>,
+    /// Optional per-packet `IPV6_TCLASS` override (`IPPROTO_IPV6`, type 67).
+    pub ipv6_tclass: Option<u8>,
+    /// Optional per-packet `IPV6_HOPLIMIT` override (`IPPROTO_IPV6`, type 52).
+    pub ipv6_hoplimit: Option<u8>,
 }
 
 impl SendMsgControl {
-    /// Extract `SCM_RIGHTS` and `SCM_CREDENTIALS` from decoded [`LinuxCmsg`] entries.
+    /// Extract `SCM_RIGHTS`, `SCM_CREDENTIALS`, and IP/IPv6 per-packet control overrides
+    /// from decoded [`LinuxCmsg`] entries.
     pub fn from_cmsgs(cmsgs: &[LinuxCmsg]) -> Result<Self, Errno> {
         let mut out = Self::default();
         for cmsg in cmsgs {
@@ -330,12 +339,82 @@ impl SendMsgControl {
                 LinuxCmsg::Credentials(c) => {
                     out.creds = Some(*c);
                 }
+                LinuxCmsg::Raw {
+                    level: 0,     /* IPPROTO_IP */
+                    cmsg_type: 1, /* IP_TOS */
+                    data,
+                } => {
+                    if data.len() == 1 {
+                        out.ip_tos = Some(data[0]);
+                    } else if data.len() == 4 {
+                        let v = i32::from_ne_bytes(data[..4].try_into().unwrap());
+                        out.ip_tos = Some(v as u8);
+                    } else {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                LinuxCmsg::Raw {
+                    level: 0,     /* IPPROTO_IP */
+                    cmsg_type: 2, /* IP_TTL */
+                    data,
+                } => {
+                    if data.len() < 4 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let v = i32::from_ne_bytes(data[..4].try_into().unwrap());
+                    if (1..=255).contains(&v) {
+                        out.ip_ttl = Some(v as u8);
+                    } else {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                LinuxCmsg::Raw {
+                    level: 41,     /* IPPROTO_IPV6 */
+                    cmsg_type: 52, /* IPV6_HOPLIMIT */
+                    data,
+                } => {
+                    if data.len() < 4 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let v = i32::from_ne_bytes(data[..4].try_into().unwrap());
+                    if v == -1 {
+                        out.ipv6_hoplimit = None;
+                    } else if (0..=255).contains(&v) {
+                        out.ipv6_hoplimit = Some(v as u8);
+                    } else {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                LinuxCmsg::Raw {
+                    level: 41,     /* IPPROTO_IPV6 */
+                    cmsg_type: 67, /* IPV6_TCLASS */
+                    data,
+                } => {
+                    if data.len() < 4 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let v = i32::from_ne_bytes(data[..4].try_into().unwrap());
+                    if v == -1 {
+                        out.ipv6_tclass = Some(0);
+                    } else if (0..=255).contains(&v) {
+                        out.ipv6_tclass = Some(v as u8);
+                    } else {
+                        return Err(Errno::EINVAL);
+                    }
+                }
                 LinuxCmsg::Raw { .. } => {
                     return Err(Errno::EINVAL);
                 }
             }
         }
         Ok(out)
+    }
+
+    pub fn has_ip_overrides(&self) -> bool {
+        self.ip_tos.is_some()
+            || self.ip_ttl.is_some()
+            || self.ipv6_tclass.is_some()
+            || self.ipv6_hoplimit.is_some()
     }
 }
 
@@ -1041,6 +1120,17 @@ impl NetSubsystem {
         n
     }
 
+    /// Move queued outbound external NIC TX frames into `out` without copying payloads (`O(1)`
+    /// swap when `out` is empty), delivering any deferred wakes.
+    pub fn drain_nic_tx_frames(
+        &self,
+        out: &mut std::collections::VecDeque<crate::wire::nic::CapturedFrame>,
+    ) -> usize {
+        let (n, actions) = self.stack.drain_tx_frames(out, self.now_us());
+        self.execute_deferred(actions, None, None);
+        n
+    }
+
     /// Advance network stack timers (TCP RTO/delack/keepalive/TIME_WAIT and IPv4 reassembly).
     pub fn poll_timers(&self) {
         let actions = self.stack.poll_timers(self.now_us());
@@ -1433,11 +1523,18 @@ impl NetSubsystem {
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
                 InetSocketKey::Udp { id, domain } => {
-                    let sa = if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
-                        SocketAddr::new(IpAddrBytes::UNSPEC_V4, 0)
-                    } else {
-                        linux_to_inet_addr(domain, addr)?
-                    };
+                    // Linux allows `bind(AF_UNSPEC)` on an unbound `AF_INET` socket
+                    // with `0.0.0.0:0` as a compatibility quirk without locking the
+                    // local address/port (so a subsequent `connect` + `AF_UNSPEC`
+                    // disconnect resets `getsockname` back to `0.0.0.0:0`).
+                    if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
+                        let local = self.stack.udp_getsockname(id)?;
+                        if local.port != 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        return Ok(());
+                    }
+                    let sa = linux_to_inet_addr(domain, addr)?;
                     let _ = self.stack.udp_bind(id, sa)?;
                     Ok(())
                 }
@@ -2019,7 +2116,13 @@ impl NetSubsystem {
                 InetSocketKey::TcpControl { id, .. } => {
                     let tcp_id = TcpSocketId::Control(id);
                     let peek = flags.contains(MsgFlags::PEEK);
-                    let (n, actions) = self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?;
+                    let (n, actions) = if flags.contains(MsgFlags::TRUNC) {
+                        let mut discard = vec![0u8; buf.len()];
+                        self.stack
+                            .tcp_recv(tcp_id, &mut discard, peek, self.now_us())?
+                    } else {
+                        self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?
+                    };
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
                     // Linux `tcp_recvmsg` does not populate `msg_name` / `src_addr` for stream sockets.
@@ -2028,7 +2131,13 @@ impl NetSubsystem {
                 InetSocketKey::TcpConn { handle, .. } => {
                     let tcp_id = TcpSocketId::Conn(handle);
                     let peek = flags.contains(MsgFlags::PEEK);
-                    let (n, actions) = self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?;
+                    let (n, actions) = if flags.contains(MsgFlags::TRUNC) {
+                        let mut discard = vec![0u8; buf.len()];
+                        self.stack
+                            .tcp_recv(tcp_id, &mut discard, peek, self.now_us())?
+                    } else {
+                        self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?
+                    };
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
                     Ok((n, None, MsgFlags::EMPTY))
@@ -2111,8 +2220,38 @@ impl NetSubsystem {
             if !control.rights_fds.is_empty() || control.creds.is_some() {
                 return Err(net_errno::EOPNOTSUPP);
             }
+            if let ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) = sock
+                && control.has_ip_overrides()
+            {
+                if self.udp_is_wr_shutdown(id) {
+                    return Err(Errno::EPIPE);
+                }
+                let dest_sa = match dest {
+                    Some(d) => Some(linux_to_inet_addr(domain, d)?),
+                    None => None,
+                };
+                let overrides = UdpSendOverrides {
+                    ip_ttl: control.ip_ttl,
+                    ip_tos: control.ip_tos,
+                    ipv6_hoplimit: control.ipv6_hoplimit,
+                    ipv6_tclass: control.ipv6_tclass,
+                };
+                let (n, actions) = self.stack.udp_sendto_with_overrides(
+                    id,
+                    data,
+                    dest_sa,
+                    overrides,
+                    self.now_us(),
+                )?;
+                self.execute_deferred(actions, Some(vfs), Some(thread));
+                self.maybe_wake_tx();
+                return Ok(n);
+            }
             return self.sendto_resolved(vfs, thread, sock, data, flags, dest, caller_creds);
         };
+        if control.has_ip_overrides() {
+            return Err(Errno::EINVAL);
+        }
 
         if control.rights_fds.len() > SCM_MAX_FD {
             return Err(Errno::EINVAL);
@@ -2231,15 +2370,52 @@ impl NetSubsystem {
         let ResolvedSocket::Unix(ep) = sock else {
             if let ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) = sock {
                 return match self.stack.udp_recvfrom_with_meta(id, buf, flags) {
-                    Ok((
-                        bytes,
-                        src,
-                        dst,
-                        out_flags,
-                        (ipv6_recvpktinfo, ipv6_recvorigdstaddr, ip_recvorigdstaddr),
-                    )) => {
+                    Ok((bytes, src, out_flags, meta)) => {
+                        let dst = meta.orig_dst;
+                        let o = meta.opts;
                         let mut extra_cmsgs = Vec::new();
-                        if ipv6_recvpktinfo && domain == AF_INET6 as u8 {
+                        if o.timestamp {
+                            let tv_sec = (meta.rx_timestamp_us / 1_000_000) as i64;
+                            let tv_usec = (meta.rx_timestamp_us % 1_000_000) as i64;
+                            let mut data = Vec::with_capacity(16);
+                            data.extend_from_slice(&tv_sec.to_ne_bytes());
+                            data.extend_from_slice(&tv_usec.to_ne_bytes());
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 1,      // SOL_SOCKET
+                                cmsg_type: 29, // SO_TIMESTAMP
+                                data,
+                            });
+                        }
+                        if o.ip_pktinfo
+                            && meta.ip_ver == 4
+                            && let Some(v4) = dst.ip.to_v4()
+                        {
+                            let ifindex: i32 = if v4.is_loopback() { 1 } else { 2 };
+                            let mut data = Vec::with_capacity(12);
+                            data.extend_from_slice(&ifindex.to_ne_bytes());
+                            data.extend_from_slice(&v4.octets());
+                            data.extend_from_slice(&v4.octets());
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 0,     // IPPROTO_IP
+                                cmsg_type: 8, // IP_PKTINFO
+                                data,
+                            });
+                        }
+                        if o.ip_recvttl && meta.ip_ver == 4 {
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 0,     // IPPROTO_IP
+                                cmsg_type: 2, // IP_TTL
+                                data: i32::from(meta.ttl).to_ne_bytes().to_vec(),
+                            });
+                        }
+                        if o.ip_recvtos && meta.ip_ver == 4 {
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 0,     // IPPROTO_IP
+                                cmsg_type: 1, // IP_TOS (1-byte u8 on Linux)
+                                data: vec![meta.tos],
+                            });
+                        }
+                        if o.ipv6_recvpktinfo && domain == AF_INET6 as u8 {
                             let ip6_bytes = if dst.ip.version == 6 {
                                 dst.ip.bytes
                             } else {
@@ -2264,7 +2440,21 @@ impl NetSubsystem {
                                 data,
                             });
                         }
-                        if ipv6_recvorigdstaddr && domain == AF_INET6 as u8 {
+                        if o.ipv6_recvhoplimit && meta.ip_ver == 6 && domain == AF_INET6 as u8 {
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 41,     // IPPROTO_IPV6
+                                cmsg_type: 52, // IPV6_HOPLIMIT
+                                data: i32::from(meta.ttl).to_ne_bytes().to_vec(),
+                            });
+                        }
+                        if o.ipv6_recvtclass && meta.ip_ver == 6 && domain == AF_INET6 as u8 {
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 41,     // IPPROTO_IPV6
+                                cmsg_type: 67, // IPV6_TCLASS
+                                data: i32::from(meta.tos).to_ne_bytes().to_vec(),
+                            });
+                        }
+                        if o.ipv6_recvorigdstaddr && domain == AF_INET6 as u8 {
                             let (data, _) =
                                 encode_sockaddr(&inet_addr_to_linux(AF_INET6 as u8, dst), 28);
                             extra_cmsgs.push(LinuxCmsg::Raw {
@@ -2273,7 +2463,10 @@ impl NetSubsystem {
                                 data,
                             });
                         }
-                        if ip_recvorigdstaddr && let Some(v4) = dst.ip.to_v4() {
+                        if o.ip_recvorigdstaddr
+                            && meta.ip_ver == 4
+                            && let Some(v4) = dst.ip.to_v4()
+                        {
                             let (data, _) = encode_sockaddr(&LinuxSockAddr::Inet(v4, dst.port), 16);
                             extra_cmsgs.push(LinuxCmsg::Raw {
                                 level: 0,      // IPPROTO_IP
@@ -2307,15 +2500,36 @@ impl NetSubsystem {
                     Err(e) => Err(e),
                 };
             }
+            let tcp_id = match &sock {
+                ResolvedSocket::Inet(InetSocketKey::TcpControl { id, .. }) => {
+                    Some(TcpSocketId::Control(*id))
+                }
+                ResolvedSocket::Inet(InetSocketKey::TcpConn { handle, .. }) => {
+                    Some(TcpSocketId::Conn(*handle))
+                }
+                _ => None,
+            };
             let (bytes, src_addr, out_flags) =
                 self.recvfrom_resolved(vfs, thread, sock, buf, flags, fd_flags)?;
+            let mut extra_cmsgs = Vec::new();
+            if let Some(tcp_id) = tcp_id
+                && self.stack.tcp_inq_enabled(tcp_id)
+            {
+                let unread = self.stack.tcp_unread_bytes(tcp_id).unwrap_or(0);
+                let inq = unread.min(i32::MAX as usize) as i32;
+                extra_cmsgs.push(LinuxCmsg::Raw {
+                    level: 6,      // IPPROTO_TCP
+                    cmsg_type: 36, // TCP_CM_INQ
+                    data: inq.to_ne_bytes().to_vec(),
+                });
+            }
             return Ok(RecvMsgOutput {
                 bytes,
                 flags: out_flags,
                 src_addr,
                 rights_fds: Vec::new(),
                 creds: None,
-                extra_cmsgs: Vec::new(),
+                extra_cmsgs,
             });
         };
 
@@ -2786,6 +3000,51 @@ impl FileOps for InetSocketFileOps {
                 Ok(n as u64)
             }
             FIONBIO => self.net.apply_fionbio(ctx, arg),
+            0x8906 /* SIOCGSTAMP_OLD */ => {
+                let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
+                match key {
+                    InetSocketKey::Udp { id, .. } => {
+                        if self.net.stack.udp_last_rx_timestamp_us(id)?.is_none() {
+                            return Err(Errno::ENOENT);
+                        }
+                        // Non-empty timestamp requires `GuestMemoryIo` copy-out; handled in
+                        // `ioctl_with_memory` once `Vfs::ioctl_with_memory` dispatches socket kinds.
+                        Err(Errno::ENOTTY)
+                    }
+                    _ => Err(Errno::ENOENT),
+                }
+            }
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn ioctl_with_memory(
+        &self,
+        ctx: &IoctlFileContext<'_>,
+        cmd: u64,
+        arg: u64,
+        mem: &dyn GuestMemoryIo,
+    ) -> Result<u64, Errno> {
+        const SIOCGSTAMP_OLD: u64 = 0x8906;
+        match cmd {
+            SIOCGSTAMP_OLD => {
+                let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
+                match key {
+                    InetSocketKey::Udp { id, .. } => {
+                        let Some(ts_us) = self.net.stack.udp_last_rx_timestamp_us(id)? else {
+                            return Err(Errno::ENOENT);
+                        };
+                        let tv_sec = (ts_us / 1_000_000) as i64;
+                        let tv_usec = (ts_us % 1_000_000) as i64;
+                        let mut buf = [0u8; 16];
+                        buf[..8].copy_from_slice(&tv_sec.to_ne_bytes());
+                        buf[8..16].copy_from_slice(&tv_usec.to_ne_bytes());
+                        mem.copy_out(arg, &buf)?;
+                        Ok(0)
+                    }
+                    _ => Err(Errno::ENOENT),
+                }
+            }
             _ => Err(Errno::ENOTTY),
         }
     }

@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
-    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, JoinReport, JoinTarget,
-    LoadgenConfig, LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig,
+    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, GpuBenchConfig,
+    GpuScoreboardReport, GpuWorkload, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier,
+    NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig, compare_gpu_reports,
     parse_byte_size, run_create_scoreboard, run_cutover_benchmark, run_drain_scoreboard,
-    run_exec_blue_helper, run_exec_green_helper, run_loadgen, run_null_worker,
+    run_exec_blue_helper, run_exec_green_helper, run_gpu_scoreboard, run_loadgen, run_null_worker,
     run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
 };
 
@@ -23,6 +24,7 @@ fn print_usage() {
          \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --live, --worker, --jobs, --notice-ms, --json, --save, --compare)\n\
          \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
          \x20 workloads [options]       Run real-workload rows (busybox, glibc, bash prompt) in the same 3 columns\n\
+         \x20 gpu [options]             Run the 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden)\n\
          \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
          \x20 snapshot [options]        Run the 3-column snapshot size-scaling and multi-clone PSS density scoreboard\n\
          \x20 cutover [options]         Run the hermetic live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd)\n\
@@ -934,6 +936,237 @@ fn cmd_cutover(args: &[String]) {
     }
 }
 
+fn print_gpu_usage() {
+    eprintln!(
+        "Usage: rvisor-bench gpu [options]\n\n\
+         Options:\n\
+         \x20 --iters <n>                 Measured runs per workload/column (default: 3, must be >= 1)\n\
+         \x20 --warmup <n>                Unmeasured warm-up runs per workload/column (default: 1)\n\
+         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch\n\
+         \x20 --runsc-bin <path>          Path to runsc binary (auto-detected from PATH)\n\
+         \x20 --runsc-platform <name>     runsc --platform value (default: systrap)\n\
+         \x20 --skip-runsc                Skip runsc --nvproxy column\n\
+         \x20 --warden-bin <path>         Path to rvisor-warden binary (default: sibling of current exe)\n\
+         \x20 --broker-bin <path>         Path to rvisor-warden-gpuio binary (default: sibling of current exe)\n\
+         \x20 --rvisor-platform <name>    rvisor-warden --platform value (default: systrap on x86_64, ptrace on arm64)\n\
+         \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir)\n\
+         \x20 --blob-dir <dir>            Blob directory for --image\n\
+         \x20 --rootfs <dir>              Rootfs directory for rvisor-warden --rootfs\n\
+         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer (requires #1109+ warden)\n\
+         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: none; requires #1109+ warden)\n\
+         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: none; requires #1109+ warden)\n\
+         \x20 --torch-python <path>       Python with CUDA-enabled PyTorch (or TORCH_PYTHON env)\n\
+         \x20 --cold                      Do not hold /dev/nvidia0 open during the run\n\
+         \x20 --require-gpu               Exit non-zero if no /dev/nvidiactl or nvidia module is present\n\
+         \x20 --self-test                 Deterministic offline self-test (no GPU, runsc, or root needed)\n\
+         \x20 --json                      Emit compact JSON report\n\
+         \x20 --save <path>               Save JSON report to path\n\
+         \x20 --compare <path>            Compare against saved JSON baseline"
+    );
+}
+
+#[derive(Debug, PartialEq)]
+enum GpuCliAction {
+    Help,
+    Run {
+        config: Box<GpuBenchConfig>,
+        json: bool,
+        save: Option<PathBuf>,
+        compare: Option<PathBuf>,
+    },
+}
+
+fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliAction, String> {
+    let mut cfg = GpuBenchConfig::default();
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+
+    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires an argument"))
+    };
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(GpuCliAction::Help),
+            "--iters" => {
+                let raw = take_val(args, &mut i, "--iters")?;
+                cfg.iters = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --iters `{raw}`: {e}"))?;
+            }
+            "--warmup" => {
+                let raw = take_val(args, &mut i, "--warmup")?;
+                cfg.warmup = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --warmup `{raw}`: {e}"))?;
+            }
+            "--workloads" => {
+                let raw = take_val(args, &mut i, "--workloads")?;
+                let mut list = Vec::new();
+                for tok in raw.split(',') {
+                    let tok = tok.trim();
+                    if tok.is_empty() {
+                        return Err(format!("invalid --workloads `{raw}`: empty element"));
+                    }
+                    let w = GpuWorkload::parse(tok)?;
+                    if !list.contains(&w) {
+                        list.push(w);
+                    }
+                }
+                if list.is_empty() {
+                    return Err("--workloads requires at least one workload".to_owned());
+                }
+                cfg.workloads = list;
+            }
+            "--runsc-bin" => {
+                cfg.runsc_bin = Some(PathBuf::from(take_val(args, &mut i, "--runsc-bin")?));
+            }
+            "--runsc-platform" => {
+                cfg.runsc_platform = take_val(args, &mut i, "--runsc-platform")?;
+            }
+            "--skip-runsc" => cfg.skip_runsc = true,
+            "--warden-bin" => {
+                cfg.warden_bin = Some(PathBuf::from(take_val(args, &mut i, "--warden-bin")?));
+            }
+            "--broker-bin" => {
+                cfg.broker_bin = Some(PathBuf::from(take_val(args, &mut i, "--broker-bin")?));
+            }
+            "--rvisor-platform" | "--platform" => {
+                let flag = args[i].as_str();
+                cfg.rvisor_platform = take_val(args, &mut i, flag)?;
+            }
+            "--image" => {
+                cfg.image = Some(take_val(args, &mut i, "--image")?);
+            }
+            "--blob-dir" => {
+                cfg.blob_dir = Some(PathBuf::from(take_val(args, &mut i, "--blob-dir")?));
+            }
+            "--rootfs" => {
+                cfg.rootfs = Some(PathBuf::from(take_val(args, &mut i, "--rootfs")?));
+            }
+            "--driver-layer" | "--nvidia-driver-layer" => {
+                let flag = args[i].as_str();
+                cfg.driver_layer = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+            }
+            "--guest-uuid" => {
+                let raw = take_val(args, &mut i, "--guest-uuid")?;
+                if raw.eq_ignore_ascii_case("none") {
+                    cfg.guest_uuid = None;
+                } else {
+                    cfg.guest_uuid = Some(raw);
+                }
+            }
+            "--guest-pci" => {
+                let raw = take_val(args, &mut i, "--guest-pci")?;
+                if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
+                    cfg.guest_pci = None;
+                } else {
+                    cfg.guest_pci = Some(raw);
+                }
+            }
+            "--torch-python" => {
+                cfg.torch_python = Some(PathBuf::from(take_val(args, &mut i, "--torch-python")?));
+            }
+            "--cold" => cfg.cold = true,
+            "--require-gpu" => cfg.require_gpu = true,
+            "--self-test" => cfg.self_test = true,
+            "--json" => json = true,
+            "--save" => save = Some(PathBuf::from(take_val(args, &mut i, "--save")?)),
+            "--compare" => compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?)),
+            other => return Err(format!("unknown `gpu` option: {other}")),
+        }
+        i += 1;
+    }
+
+    if cfg.torch_python.is_none() {
+        cfg.torch_python = torch_env;
+    }
+    cfg.validate()?;
+
+    Ok(GpuCliAction::Run {
+        config: Box::new(cfg),
+        json,
+        save,
+        compare,
+    })
+}
+
+fn cmd_gpu(args: &[String]) {
+    let torch_env = env::var_os("TORCH_PYTHON")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (cfg, json, save, compare) = match parse_gpu_args(args, torch_env) {
+        Ok(GpuCliAction::Help) => {
+            print_gpu_usage();
+            return;
+        }
+        Ok(GpuCliAction::Run {
+            config,
+            json,
+            save,
+            compare,
+        }) => (config, json, save, compare),
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_gpu_usage();
+            process::exit(2);
+        }
+    };
+
+    let report = match run_gpu_scoreboard(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench gpu error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving gpu report: {e}");
+        process::exit(1);
+    }
+
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render_table());
+    }
+
+    if let Some(ref path) = compare {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading gpu baseline `{}`: {e}", path.display());
+                process::exit(1);
+            }
+        };
+        let baseline = match GpuScoreboardReport::from_json(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error parsing gpu baseline `{}`: {e}", path.display());
+                process::exit(1);
+            }
+        };
+        let diff = compare_gpu_reports(&report, &baseline);
+        if json {
+            eprint!("\n{diff}");
+        } else {
+            print!("\n{diff}");
+        }
+    }
+
+    if !report.all_measured_passed {
+        process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -952,6 +1185,9 @@ fn main() {
             println!("runtime      Three-column runtime scoreboard (native | runsc | rvisor)");
             println!("workloads    Real-workload rows in the same three columns (issue 353)");
             println!(
+                "gpu          Three-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden)"
+            );
+            println!(
                 "create       End-to-end create latency through the control plane, with stages"
             );
             println!(
@@ -967,6 +1203,7 @@ fn main() {
         "drain" => cmd_drain(&args),
         "runtime" => cmd_runtime(&args),
         "workloads" => cmd_workloads(&args),
+        "gpu" => cmd_gpu(&args),
         "create" => cmd_create(&args),
         "snapshot" => cmd_snapshot(&args),
         "cutover" => cmd_cutover(&args),
@@ -996,5 +1233,118 @@ fn main() {
             print_usage();
             process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn gpu_cli_defaults_and_flags() {
+        let act = parse_gpu_args(&s(&["gpu"]), None).unwrap();
+        let GpuCliAction::Run {
+            config,
+            json,
+            save,
+            compare,
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(config.iters, 3);
+        assert_eq!(config.warmup, 1);
+        assert!(config.guest_uuid.is_none());
+        assert!(config.guest_pci.is_none());
+        assert!(!config.self_test);
+        assert!(!json);
+        assert!(save.is_none());
+        assert!(compare.is_none());
+
+        let act = parse_gpu_args(
+            &s(&[
+                "gpu",
+                "--iters",
+                "5",
+                "--warmup",
+                "2",
+                "--workloads",
+                "nvidia-smi,cuda_uvm",
+                "--runsc-platform",
+                "kvm",
+                "--skip-runsc",
+                "--rvisor-platform",
+                "ptrace",
+                "--image",
+                "abc123",
+                "--blob-dir",
+                "/tmp/blobs",
+                "--driver-layer",
+                "/tmp/layer",
+                "--guest-uuid",
+                "GPU-00000000-1111-2222-3333-444444444444",
+                "--guest-pci",
+                "none",
+                "--cold",
+                "--require-gpu",
+                "--self-test",
+                "--json",
+                "--save",
+                "/tmp/out.json",
+                "--compare",
+                "/tmp/base.json",
+            ]),
+            Some(PathBuf::from("/env/python")),
+        )
+        .unwrap();
+        let GpuCliAction::Run {
+            config,
+            json,
+            save,
+            compare,
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(config.iters, 5);
+        assert_eq!(config.warmup, 2);
+        assert_eq!(
+            config.workloads,
+            vec![GpuWorkload::NvidiaSmi, GpuWorkload::CudaUvm]
+        );
+        assert_eq!(config.runsc_platform, "kvm");
+        assert!(config.skip_runsc);
+        assert_eq!(config.rvisor_platform, "ptrace");
+        assert_eq!(config.image.as_deref(), Some("abc123"));
+        assert_eq!(config.blob_dir, Some(PathBuf::from("/tmp/blobs")));
+        assert_eq!(config.driver_layer, Some(PathBuf::from("/tmp/layer")));
+        assert_eq!(
+            config.guest_uuid.as_deref(),
+            Some("GPU-00000000-1111-2222-3333-444444444444")
+        );
+        assert!(config.guest_pci.is_none());
+        assert_eq!(config.torch_python, Some(PathBuf::from("/env/python")));
+        assert!(config.cold);
+        assert!(config.require_gpu);
+        assert!(config.self_test);
+        assert!(json);
+        assert_eq!(save, Some(PathBuf::from("/tmp/out.json")));
+        assert_eq!(compare, Some(PathBuf::from("/tmp/base.json")));
+    }
+
+    #[test]
+    fn gpu_cli_rejects_invalid_args() {
+        assert!(parse_gpu_args(&s(&["gpu", "--iters", "0"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--workloads", "nope"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--image", "deadbeef"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--unknown-flag"]), None).is_err());
+        assert_eq!(
+            parse_gpu_args(&s(&["gpu", "--help"]), None).unwrap(),
+            GpuCliAction::Help
+        );
     }
 }

@@ -22,8 +22,8 @@ use rvisor_protocol::{
     WardenStartFromManifest, WorkerId,
 };
 use rvisor_warden_control::{
-    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WardenControlServer,
-    WardenTerminate,
+    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WARDEN_BINARY_VERSION,
+    WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
@@ -39,6 +39,7 @@ use crate::runtime::{
 };
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
+use crate::tty::TtySize;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -62,7 +63,7 @@ const MAX_WIRE_ERROR_BYTES: usize = 4_096;
 const STOP_HOLD: Duration = Duration::from_secs(5);
 
 /// Warden build number written into captured manifests and checked on restore.
-const SNAPSHOT_BUILD: u32 = 1;
+const SNAPSHOT_BUILD: u32 = WARDEN_BINARY_VERSION as u32;
 
 const HOST_ARCH: HostArch = if cfg!(target_arch = "aarch64") {
     HostArch::Arm64
@@ -154,6 +155,16 @@ where
         .transpose()?;
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
+    if let Some(parent) = args.control_socket.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
+    if let Some(parent) = args.exit_journal.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
@@ -469,6 +480,7 @@ fn start_sandbox_from_manifest(
     }
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
+    check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
     let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
     let options = match req.mode {
         SpawnMode::Resume if manifest.job_id == req.job_id => {
@@ -511,15 +523,12 @@ where
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    // Seam: `ColdBootSpec::tty` (PR 409) goes here; the terminal is pumped to the
-    // warden's stdin/stdout, 24x80 until resized.
-    let tty = false;
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
-        ..SandboxFsConfig::for_job(req.job_id).with_tty(tty)
+        ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)
 }
@@ -570,9 +579,8 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
-        ControlCommand::ConsoleResize { rows, cols } => {
-            // Forward to `RunningSandbox::resize_tty` once kernel #422 lands (#391).
-            let _ = (rows, cols);
+        ControlCommand::ConsoleResize { rows, cols } if rows > 0 && cols > 0 => {
+            sandbox.resize_tty(TtySize { rows, cols });
         }
         _ => {}
     }
@@ -679,6 +687,7 @@ fn take_snapshot(
         Err(err) => return reply(Err(wire_error(&WardenError::from(err)))),
     };
     let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
+    options.min_build = SNAPSHOT_BUILD;
     options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
     let result = if matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move) {
         let mut replied = false;

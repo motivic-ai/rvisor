@@ -32,7 +32,7 @@ use crate::tcp::{
     CacheAligned, ConnHandle, DEFAULT_TCP_SHARDS, NetSchemaVersion, SocketAddr, TcpConfig,
     TcpEngine, TcpSocketId, TcpState,
 };
-use crate::udp::{UdpDeliverOutcome, UdpSocketId, UdpTable};
+use crate::udp::{UdpDeliverOutcome, UdpRecvMeta, UdpSendOverrides, UdpSocketId, UdpTable};
 use crate::wire::icmp::{IcmpErrorKind, build_icmp_port_unreach_vec, parse_icmp_from_ip};
 use crate::wire::ip::{
     IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_TCP, IP_PROTO_UDP, IpAddrBytes, Ipv4Reassembler,
@@ -381,10 +381,20 @@ impl NetStack {
         val: &[u8],
         now_us: u64,
     ) -> Result<DeferredActions, Errno> {
-        let (r, actions) = self.with_tx(now_us, |tx| {
+        let (r, mut actions) = self.with_tx(now_us, |tx| {
             self.tcp.setsockopt(sock, level, optname, val, now_us, tx)
         });
         r?;
+        // Increasing `SO_SNDBUF` can immediately create TX buffer space and must wake
+        // any thread blocked in `send`/`write`/`poll(POLLOUT)`.
+        if level == crate::abi::SOL_SOCKET && optname == 7
+        /* SO_SNDBUF */
+        {
+            actions.push_wake(sock.wait_token(), Readiness::OUT);
+            if let Some(h) = self.tcp.resolve_conn(sock) {
+                actions.push_wake(TcpSocketId::Conn(h).wait_token(), Readiness::OUT);
+            }
+        }
         Ok(actions)
     }
 
@@ -419,6 +429,10 @@ impl NetStack {
         self.tcp.unread_bytes(sock)
     }
 
+    pub fn tcp_inq_enabled(&self, sock: TcpSocketId) -> bool {
+        self.tcp.tcp_inq_enabled(sock)
+    }
+
     // ========================================================================
     // UDP & ICMP Socket API
     // ========================================================================
@@ -444,6 +458,17 @@ impl NetStack {
         dest: Option<SocketAddr>,
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
+        self.udp_sendto_with_overrides(id, payload, dest, UdpSendOverrides::default(), now_us)
+    }
+
+    pub fn udp_sendto_with_overrides(
+        &self,
+        id: UdpSocketId,
+        payload: &[u8],
+        dest: Option<SocketAddr>,
+        overrides: UdpSendOverrides,
+        now_us: u64,
+    ) -> Result<(usize, DeferredActions), Errno> {
         if let Some(dest) = dest {
             self.require_udp_route(id, dest.ip)?;
         }
@@ -452,7 +477,7 @@ impl NetStack {
             self.udp
                 .lock()
                 .unwrap()
-                .sendto(id, payload, dest, v4, v6, tx)
+                .sendto_with_overrides(id, payload, dest, overrides, v4, v6, tx)
         });
         Ok((n?, actions))
     }
@@ -466,14 +491,17 @@ impl NetStack {
         self.udp.lock().unwrap().recvfrom(id, dst, flags)
     }
 
-    #[allow(clippy::type_complexity)]
     pub fn udp_recvfrom_with_meta(
         &self,
         id: UdpSocketId,
         dst: &mut [u8],
         flags: MsgFlags,
-    ) -> Result<(usize, SocketAddr, SocketAddr, MsgFlags, (bool, bool, bool)), Errno> {
+    ) -> Result<(usize, SocketAddr, MsgFlags, UdpRecvMeta), Errno> {
         self.udp.lock().unwrap().recvfrom_with_meta(id, dst, flags)
+    }
+
+    pub fn udp_last_rx_timestamp_us(&self, id: UdpSocketId) -> Result<Option<u64>, Errno> {
+        self.udp.lock().unwrap().last_rx_timestamp_us(id)
     }
 
     pub fn udp_setsockopt(
@@ -656,7 +684,14 @@ impl NetStack {
         (frames.len(), actions)
     }
 
-    /// Drain all queued outbound external TX frames into `sink` (zero-copy when pending in TCP shards).
+    /// Drain all queued outbound external TX frames into `sink` without holding `tx_queue` across
+    /// sink I/O (ring pushes / `eventfd` wakeups). Unsent frames on sink backpressure are prepended
+    /// back to the front of `tx_queue` in FIFO order.
+    ///
+    /// # Concurrency
+    /// Callers must serialize concurrent invocations of `drain_tx_batch` (single-drainer
+    /// contract, satisfied by `WardenShmNicPump`'s `shared.tx` lock) to preserve strict FIFO
+    /// frame ordering.
     pub fn drain_tx_batch(
         &self,
         sink: &mut impl TxFrameSink,
@@ -664,19 +699,48 @@ impl NetStack {
     ) -> (usize, DeferredActions) {
         let (_, actions) = self.with_tx(now_us, |tx| self.tcp.flush_all_pending_tx(now_us, tx));
 
+        let mut local = {
+            let mut q = self.tx_queue.lock().unwrap();
+            if q.is_empty() {
+                return (0, actions);
+            }
+            core::mem::take(&mut *q)
+        };
+
         let mut drained = 0usize;
-        let mut q = self.tx_queue.lock().unwrap();
-        while let Some(frame) = q.pop_front() {
+        while let Some(frame) = local.pop_front() {
             let ok = sink.emit_in_place(frame.meta, frame.bytes.len(), |dst| {
                 dst.copy_from_slice(&frame.bytes);
             });
             if !ok {
-                q.push_front(frame);
+                local.push_front(frame);
+                let mut q = self.tx_queue.lock().unwrap();
+                while let Some(unsent) = local.pop_back() {
+                    q.push_front(unsent);
+                }
                 break;
             }
             drained += 1;
         }
         (drained, actions)
+    }
+
+    /// Move all queued outbound external TX frames into `out` without copying payloads or
+    /// holding `tx_queue` during subsequent NIC ring emission (`O(1)` swap when `out` is empty).
+    pub fn drain_tx_frames(
+        &self,
+        out: &mut VecDeque<CapturedFrame>,
+        now_us: u64,
+    ) -> (usize, DeferredActions) {
+        let (_, actions) = self.with_tx(now_us, |tx| self.tcp.flush_all_pending_tx(now_us, tx));
+        let mut q = self.tx_queue.lock().unwrap();
+        let n = q.len();
+        if out.is_empty() {
+            core::mem::swap(out, &mut *q);
+        } else {
+            out.append(&mut *q);
+        }
+        (n, actions)
     }
 
     /// Advance all TCP/reassembly timers at `now_us` and drain any pending loopback frames.
@@ -1054,7 +1118,11 @@ impl NetStack {
                 let Some(dgram) = parse_udp_from_ip(&ip_pkt, csum_mode) else {
                     return;
                 };
-                let res = self.udp.lock().unwrap().on_udp_datagram(&dgram, actions);
+                let res = self
+                    .udp
+                    .lock()
+                    .unwrap()
+                    .on_udp_datagram_at(&dgram, now_us, actions);
                 if res == UdpDeliverOutcome::PortUnreachable
                     && !dgram.dst_ip.is_non_unicast()
                     && !dgram.src_ip.is_non_unicast()

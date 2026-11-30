@@ -105,6 +105,74 @@ impl EffectiveBackend {
     }
 }
 
+/// Internet egress uplink mode passed to `rvisor-worker --egress-uplink` on `--worker real`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum EgressUplinkMode {
+    /// No uplink (`--egress-uplink none`): external egress stays denied unless an edge tunnel carries it.
+    None,
+    /// Unprivileged host-socket uplink (`--egress-uplink host`).
+    #[default]
+    Host,
+}
+
+impl EgressUplinkMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "host" => Ok(Self::Host),
+            other => Err(format!(
+                "invalid --egress-uplink `{other}`: expected `none` or `host`"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Host => "host",
+        }
+    }
+}
+
+/// Validate an IPv4 or IPv6 CIDR (or bare IP address) matching `rvisor-worker` / `rvisor-worker-switch`.
+pub fn validate_ip_cidr(raw: &str) -> Result<(), String> {
+    let (ip_str, prefix_str) = raw
+        .split_once('/')
+        .map_or((raw, None), |(ip, len)| (ip, Some(len)));
+    let ip: IpAddr = ip_str
+        .parse()
+        .map_err(|e| format!("invalid CIDR `{raw}`: {e}"))?;
+    let max: u8 = if ip.is_ipv4() { 32 } else { 128 };
+    if let Some(len) = prefix_str {
+        let parsed = len
+            .parse::<u8>()
+            .ok()
+            .filter(|&l| l <= max)
+            .ok_or_else(|| format!("invalid CIDR `{raw}`: prefix length must be 0..={max}"))?;
+        let _ = parsed;
+    }
+    Ok(())
+}
+
+/// Validate a `--net-egress-block` value (`<ipv4>:<port>:<count>` with `count > 0`), matching `rvisor-worker`.
+pub fn validate_net_egress_block(raw: &str) -> Result<(), String> {
+    let mut parts = raw.split(':');
+    let ok = (|| -> Option<()> {
+        let _ip: Ipv4Addr = parts.next()?.parse().ok()?;
+        let _port: u16 = parts.next()?.parse().ok()?;
+        let count: u16 = parts.next()?.parse().ok()?;
+        (parts.next().is_none() && count > 0).then_some(())
+    })()
+    .is_some();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid --net-egress-block `{raw}` (expected <ipv4>:<port>:<count> with count > 0)"
+        ))
+    }
+}
+
 /// Configuration options for `rvisor local up` / `rvisor local smoke`.
 #[derive(Clone, Debug)]
 pub struct LocalUpOptions {
@@ -134,6 +202,19 @@ pub struct LocalUpOptions {
     pub startup_timeout: Duration,
     pub null_worker_capacity: u32,
     pub exit_on_stdin_eof: bool,
+    /// Enable virtual-switch networking (`--net`) on spawned `rvisor-worker` processes
+    /// (default: `true` for `--worker real`; ignored for `--worker null` and `--mode sim`).
+    pub net: bool,
+    /// Internet egress uplink mode (`--egress-uplink <none|host>`); defaults to `Host` when `net` is enabled.
+    pub egress_uplink: Option<EgressUplinkMode>,
+    /// Additional CIDRs permitted by the host-socket uplink (`--egress-uplink-allow <cidr>`).
+    pub egress_uplink_allow: Vec<String>,
+    /// Additional CIDRs denied by the host-socket uplink (`--egress-uplink-deny <cidr>`).
+    pub egress_uplink_deny: Vec<String>,
+    /// Default tenant ID passed to `rvisor-worker --net-tenant <u64>`.
+    pub net_tenant: Option<u64>,
+    /// Egress port blocks passed to `rvisor-worker --net-egress-block <ip:port:n>`.
+    pub net_egress_blocks: Vec<String>,
 }
 
 impl Default for LocalUpOptions {
@@ -159,7 +240,87 @@ impl Default for LocalUpOptions {
             startup_timeout: Duration::from_secs(10),
             null_worker_capacity: 64,
             exit_on_stdin_eof: false,
+            net: true,
+            egress_uplink: None,
+            egress_uplink_allow: Vec::new(),
+            egress_uplink_deny: Vec::new(),
+            net_tenant: None,
+            net_egress_blocks: Vec::new(),
         }
+    }
+}
+
+impl LocalUpOptions {
+    /// Effective `--egress-uplink` mode for `rvisor-worker` when networking is enabled.
+    pub fn effective_egress_uplink(&self) -> Option<EgressUplinkMode> {
+        self.net
+            .then(|| self.egress_uplink.unwrap_or(EgressUplinkMode::Host))
+    }
+
+    /// Whether any non-default worker networking configuration was requested.
+    pub fn has_custom_net_config(&self) -> bool {
+        !self.net
+            || self.egress_uplink.is_some()
+            || !self.egress_uplink_allow.is_empty()
+            || !self.egress_uplink_deny.is_empty()
+            || self.net_tenant.is_some()
+            || !self.net_egress_blocks.is_empty()
+    }
+
+    /// Validate worker networking flag combinations and formats.
+    pub fn validate_net_options(&self) -> Result<(), String> {
+        for cidr in &self.egress_uplink_allow {
+            validate_ip_cidr(cidr).map_err(|e| format!("--egress-uplink-allow: {e}"))?;
+        }
+        for cidr in &self.egress_uplink_deny {
+            validate_ip_cidr(cidr).map_err(|e| format!("--egress-uplink-deny: {e}"))?;
+        }
+        for block in &self.net_egress_blocks {
+            validate_net_egress_block(block)?;
+        }
+
+        let has_net_subflags = self.egress_uplink.is_some()
+            || !self.egress_uplink_allow.is_empty()
+            || !self.egress_uplink_deny.is_empty()
+            || self.net_tenant.is_some()
+            || !self.net_egress_blocks.is_empty();
+
+        if (self.mode == LocalMode::Sim || self.worker == WorkerKind::Null) && has_net_subflags {
+            return Err(
+                "worker networking flags (`--net`, `--egress-uplink*`, `--net-tenant`, `--net-egress-block`) require `--worker real` and are not supported with `--worker null` or `--mode sim`"
+                    .to_owned(),
+            );
+        }
+
+        if !self.net {
+            if self.egress_uplink == Some(EgressUplinkMode::Host) {
+                return Err(
+                    "`--egress-uplink host` requires worker networking (cannot be combined with `--no-net`)"
+                        .to_owned(),
+                );
+            }
+            if !self.egress_uplink_allow.is_empty() || !self.egress_uplink_deny.is_empty() {
+                return Err(
+                    "`--egress-uplink-allow` and `--egress-uplink-deny` require worker networking and `--egress-uplink host` (cannot be combined with `--no-net`)"
+                        .to_owned(),
+                );
+            }
+            if self.net_tenant.is_some() || !self.net_egress_blocks.is_empty() {
+                return Err(
+                    "`--net-tenant` and `--net-egress-block` require worker networking (cannot be combined with `--no-net`)"
+                        .to_owned(),
+                );
+            }
+        } else if self.effective_egress_uplink() != Some(EgressUplinkMode::Host)
+            && (!self.egress_uplink_allow.is_empty() || !self.egress_uplink_deny.is_empty())
+        {
+            return Err(
+                "`--egress-uplink-allow` and `--egress-uplink-deny` require `--egress-uplink host`"
+                    .to_owned(),
+            );
+        }
+
+        Ok(())
     }
 }
 
@@ -459,6 +620,7 @@ impl LocalStack {
                     .to_owned(),
             );
         }
+        opts.validate_net_options()?;
         let (state_dir, owned_temp_dir) = match &opts.state_dir {
             Some(dir) => {
                 fs::create_dir_all(dir).map_err(|e| {
@@ -1142,6 +1304,59 @@ fn build_scheduler_command(
     cmd
 }
 
+/// Build the `rvisor-worker` command for `--worker real` (`WorkerKind::Warden`).
+///
+/// By default (`opts.net == true`), passes `--net` and `--egress-uplink host` (or `none` if
+/// overridden), plus any `--net-tenant`, `--net-egress-block`, `--egress-uplink-allow`, and
+/// `--egress-uplink-deny` flags.
+#[allow(clippy::too_many_arguments)]
+pub fn build_worker_command(
+    worker_bin: &Path,
+    warden_bin: &Path,
+    sched_addr: SocketAddr,
+    blob_dir: &Path,
+    journal_dir: &Path,
+    peer_key_file: Option<&Path>,
+    identity: Option<&str>,
+    opts: &LocalUpOptions,
+) -> Command {
+    let mut cmd = Command::new(worker_bin);
+    cmd.arg("--control-plane")
+        .arg(sched_addr.to_string())
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--blob-dir")
+        .arg(blob_dir)
+        .arg("--journal-dir")
+        .arg(journal_dir)
+        .arg("--warden-bin")
+        .arg(warden_bin);
+    if let Some(id) = identity {
+        cmd.arg("--identity").arg(id);
+    }
+    if let Some(peer_key) = peer_key_file {
+        cmd.arg("--peer-key-file").arg(peer_key);
+    }
+    if let Some(uplink) = opts.effective_egress_uplink() {
+        cmd.arg("--net").arg("--egress-uplink").arg(uplink.as_str());
+        if let Some(tenant) = opts.net_tenant {
+            cmd.arg("--net-tenant").arg(tenant.to_string());
+        }
+        for block in &opts.net_egress_blocks {
+            cmd.arg("--net-egress-block").arg(block);
+        }
+        if uplink == EgressUplinkMode::Host {
+            for cidr in &opts.egress_uplink_allow {
+                cmd.arg("--egress-uplink-allow").arg(cidr);
+            }
+            for cidr in &opts.egress_uplink_deny {
+                cmd.arg("--egress-uplink-deny").arg(cidr);
+            }
+        }
+    }
+    cmd
+}
+
 impl RealParts {
     fn rpc_url(&self) -> Option<String> {
         self.rpc_addr.map(|a| format!("rvrp://{a}"))
@@ -1178,6 +1393,32 @@ fn start_real_components(
             spec.args.push("--workers".to_owned());
             spec.args.push(opts.workers.to_string());
         }
+        if opts.worker == WorkerKind::Warden {
+            if !opts.net {
+                spec.args.push("--no-net".to_owned());
+            } else {
+                if let Some(uplink) = opts.egress_uplink {
+                    spec.args.push("--egress-uplink".to_owned());
+                    spec.args.push(uplink.as_str().to_owned());
+                }
+                if let Some(tenant) = opts.net_tenant {
+                    spec.args.push("--net-tenant".to_owned());
+                    spec.args.push(tenant.to_string());
+                }
+                for block in &opts.net_egress_blocks {
+                    spec.args.push("--net-egress-block".to_owned());
+                    spec.args.push(block.clone());
+                }
+                for cidr in &opts.egress_uplink_allow {
+                    spec.args.push("--egress-uplink-allow".to_owned());
+                    spec.args.push(cidr.clone());
+                }
+                for cidr in &opts.egress_uplink_deny {
+                    spec.args.push("--egress-uplink-deny".to_owned());
+                    spec.args.push(cidr.clone());
+                }
+            }
+        }
         let mut cmd = Command::new(&spec.program);
         cmd.current_dir(&workspace_root).args(&spec.args);
         let mut children = vec![ChildGuard::spawn(&mut cmd, "docker rvisor-dev:arm64")?];
@@ -1207,6 +1448,7 @@ fn start_real_components(
         && opts.workers == 1
         && opts.api_key.is_none()
         && !want_shell
+        && !opts.has_custom_net_config()
         && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
     {
         let internal_addr_file = state_dir.join("local-stack.addr");
@@ -1371,23 +1613,17 @@ fn start_real_components(
                 };
                 fs::create_dir_all(&journal_dir)
                     .map_err(|e| format!("failed to create `{}`: {e}", journal_dir.display()))?;
-                let mut cmd = Command::new(worker_bin);
-                cmd.arg("--control-plane")
-                    .arg(sched_addr.to_string())
-                    .arg("--listen")
-                    .arg("127.0.0.1:0")
-                    .arg("--blob-dir")
-                    .arg(&blob_dir)
-                    .arg("--journal-dir")
-                    .arg(&journal_dir)
-                    .arg("--warden-bin")
-                    .arg(warden_bin);
-                if opts.workers > 1 {
-                    cmd.arg("--identity").arg(format!("local-worker-{idx}"));
-                }
-                if let Some(ref peer_key) = peer_key_file {
-                    cmd.arg("--peer-key-file").arg(peer_key);
-                }
+                let identity = (opts.workers > 1).then(|| format!("local-worker-{idx}"));
+                let mut cmd = build_worker_command(
+                    worker_bin,
+                    warden_bin,
+                    sched_addr,
+                    &blob_dir,
+                    &journal_dir,
+                    peer_key_file.as_deref(),
+                    identity.as_deref(),
+                    opts,
+                );
                 let label = if opts.workers == 1 {
                     "rvisor-worker".to_owned()
                 } else {
@@ -2419,5 +2655,181 @@ mod tests {
         assert_eq!(trimmed.len(), 64);
         assert!(trimmed.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!trimmed.contains(char::is_whitespace));
+    }
+
+    fn cmd_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_str().expect("utf-8 arg").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn worker_command_defaults_to_net_with_host_egress_uplink() {
+        let opts = LocalUpOptions::default();
+        let cmd = build_worker_command(
+            Path::new("/bin/rvisor-worker"),
+            Path::new("/bin/rvisor-warden"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/blobs"),
+            Path::new("/tmp/journal"),
+            Some(Path::new("/tmp/peer.key")),
+            None,
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--net", "--egress-uplink", "host"]),
+            "expected default worker argv to include --net --egress-uplink host, got {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "--net-tenant"));
+        assert!(!args.iter().any(|a| a == "--net-egress-block"));
+        assert!(!args.iter().any(|a| a == "--egress-uplink-allow"));
+        assert!(!args.iter().any(|a| a == "--egress-uplink-deny"));
+    }
+
+    #[test]
+    fn worker_command_no_net_omits_net_and_egress_uplink() {
+        let opts = LocalUpOptions {
+            net: false,
+            ..LocalUpOptions::default()
+        };
+        assert!(opts.validate_net_options().is_ok());
+        let cmd = build_worker_command(
+            Path::new("/bin/rvisor-worker"),
+            Path::new("/bin/rvisor-warden"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/blobs"),
+            Path::new("/tmp/journal"),
+            None,
+            Some("local-worker-0"),
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        assert!(!args.iter().any(|a| a == "--net"), "args={args:?}");
+        assert!(
+            !args.iter().any(|a| a.starts_with("--egress-uplink")),
+            "args={args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("--net-")),
+            "args={args:?}"
+        );
+    }
+
+    #[test]
+    fn worker_command_egress_uplink_none_passes_net_and_none() {
+        let opts = LocalUpOptions {
+            egress_uplink: Some(EgressUplinkMode::None),
+            ..LocalUpOptions::default()
+        };
+        assert!(opts.validate_net_options().is_ok());
+        let cmd = build_worker_command(
+            Path::new("/bin/rvisor-worker"),
+            Path::new("/bin/rvisor-warden"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/blobs"),
+            Path::new("/tmp/journal"),
+            None,
+            None,
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--net", "--egress-uplink", "none"]),
+            "expected --net --egress-uplink none, got {args:?}"
+        );
+    }
+
+    #[test]
+    fn worker_command_forwards_repeatable_net_flags_in_order() {
+        let opts = LocalUpOptions {
+            net: true,
+            egress_uplink: Some(EgressUplinkMode::Host),
+            net_tenant: Some(42),
+            net_egress_blocks: vec![
+                "198.51.100.1:40000:64".to_owned(),
+                "198.51.100.2:41000:32".to_owned(),
+            ],
+            egress_uplink_allow: vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()],
+            egress_uplink_deny: vec!["169.254.169.254/32".to_owned(), "100.64.0.0/10".to_owned()],
+            ..LocalUpOptions::default()
+        };
+        assert!(opts.validate_net_options().is_ok());
+        let cmd = build_worker_command(
+            Path::new("/bin/rvisor-worker"),
+            Path::new("/bin/rvisor-warden"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/blobs"),
+            Path::new("/tmp/journal"),
+            None,
+            None,
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        let net_idx = args
+            .iter()
+            .position(|a| a == "--net")
+            .expect("--net present");
+        assert_eq!(
+            &args[net_idx..],
+            &[
+                "--net",
+                "--egress-uplink",
+                "host",
+                "--net-tenant",
+                "42",
+                "--net-egress-block",
+                "198.51.100.1:40000:64",
+                "--net-egress-block",
+                "198.51.100.2:41000:32",
+                "--egress-uplink-allow",
+                "10.0.0.0/8",
+                "--egress-uplink-allow",
+                "2001:db8::/32",
+                "--egress-uplink-deny",
+                "169.254.169.254/32",
+                "--egress-uplink-deny",
+                "100.64.0.0/10",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_net_options_accepts_defaults_for_sim_and_null_and_rejects_invalid() {
+        let sim_default = LocalUpOptions {
+            mode: LocalMode::Sim,
+            ..LocalUpOptions::default()
+        };
+        assert!(sim_default.validate_net_options().is_ok());
+
+        let null_default = LocalUpOptions {
+            mode: LocalMode::Real,
+            worker: WorkerKind::Null,
+            ..LocalUpOptions::default()
+        };
+        assert!(null_default.validate_net_options().is_ok());
+
+        let bad_no_net_host = LocalUpOptions {
+            net: false,
+            egress_uplink: Some(EgressUplinkMode::Host),
+            ..LocalUpOptions::default()
+        };
+        assert!(bad_no_net_host.validate_net_options().is_err());
+
+        let bad_none_allow = LocalUpOptions {
+            egress_uplink: Some(EgressUplinkMode::None),
+            egress_uplink_allow: vec!["1.2.3.4/32".to_owned()],
+            ..LocalUpOptions::default()
+        };
+        assert!(bad_none_allow.validate_net_options().is_err());
+
+        let bad_null_uplink = LocalUpOptions {
+            worker: WorkerKind::Null,
+            egress_uplink: Some(EgressUplinkMode::Host),
+            ..LocalUpOptions::default()
+        };
+        assert!(bad_null_uplink.validate_net_options().is_err());
     }
 }
