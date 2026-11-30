@@ -41,11 +41,23 @@ pub fn parse_tls_server_name(host: &str) -> Result<ServerName<'static>, DataErro
         .map_err(|e| DataError::InvalidArgument(format!("invalid TLS server name '{host}': {e}")))
 }
 
+/// Stream capability hook for [`BufferedConn::has_pending_write`].
+///
+/// Plaintext sockets have no hidden userspace write buffer beyond `BufferedConn::wbuf`,
+/// whereas `rustls` TLS streams may hold encrypted ciphertext inside `ConnectionCommon`
+/// even after `BufferedConn::wbuf` has been drained (for example on writes `>= wcap`
+/// that bypass `wbuf` or after partial `write_tls` / `EINTR`).
+pub(crate) trait PendingWrite {
+    fn wants_write(&self) -> bool {
+        false
+    }
+}
+
 /// Single-owner buffered bidirectional stream replacing split `BufReader<S>` + `BufWriter<S>`.
 ///
 /// Eliminates `try_clone()` (which is impossible on `rustls` connection state and saves a file
 /// descriptor on plaintext sockets too) while exposing [`Self::read_buffer`],
-/// [`Self::consume_read`], and [`Self::write_buffer`] for B1 pipelined burst coalescing.
+/// [`Self::consume_read`], and [`Self::has_pending_write`] for B1 pipelined burst coalescing.
 pub(crate) struct BufferedConn<S> {
     stream: S,
     rbuf: Vec<u8>,
@@ -88,10 +100,14 @@ impl<S> BufferedConn<S> {
     pub(crate) fn consume_read(&mut self, amt: usize) {
         self.rpos = (self.rpos + amt).min(self.rlen);
     }
+}
 
+impl<S: PendingWrite> BufferedConn<S> {
+    /// Returns `true` if either `self.wbuf` or the underlying stream (e.g. `rustls`
+    /// encrypted output buffer) still has unflushed bytes to write.
     #[inline]
-    pub(crate) fn write_buffer(&self) -> &[u8] {
-        &self.wbuf
+    pub(crate) fn has_pending_write(&self) -> bool {
+        !self.wbuf.is_empty() || self.stream.wants_write()
     }
 }
 
@@ -263,6 +279,9 @@ pub(crate) fn complete_client_handshake(
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
             Err(e) => {
                 flush_client_alerts(&mut conn, &mut stream);
                 return Err(DataError::Io(format!("TLS client handshake failed: {e}")));
@@ -301,4 +320,108 @@ pub(crate) fn shutdown_client_tls(stream: &mut StreamOwned<ClientConnection, Tcp
         }
     }
     let _ = stream.sock.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    struct MockTlsStream {
+        pending_tls: Vec<u8>,
+        flushed: Vec<u8>,
+    }
+
+    impl PendingWrite for MockTlsStream {
+        fn wants_write(&self) -> bool {
+            !self.pending_tls.is_empty()
+        }
+    }
+
+    impl Write for MockTlsStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            // Simulate rustls::Stream::write absorbing payload into internal ciphertext buffer
+            // without flushing it to the socket yet.
+            self.pending_tls.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed.append(&mut self.pending_tls);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn buffered_conn_has_pending_write_tracks_inner_wants_write_on_large_bypass() {
+        let mock = MockTlsStream {
+            pending_tls: Vec::new(),
+            flushed: Vec::new(),
+        };
+        let mut conn = BufferedConn::new(mock, 4096, 4096);
+        assert!(!conn.has_pending_write());
+
+        // Write >= wcap (4096) bypasses `wbuf` and writes directly into `stream`.
+        let large = vec![0xABu8; 8192];
+        conn.write_all(&large).expect("write_all");
+        assert!(
+            conn.wbuf.is_empty(),
+            "large write should bypass BufferedConn::wbuf"
+        );
+        assert!(
+            conn.has_pending_write(),
+            "has_pending_write must be true when inner stream wants_write()"
+        );
+
+        conn.flush().expect("flush");
+        assert!(!conn.has_pending_write());
+        assert_eq!(conn.get_ref().flushed.len(), 8192);
+    }
+
+    #[test]
+    fn complete_client_handshake_classifies_stalled_peer_as_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let _accept = std::thread::spawn(move || {
+            let (_s, _) = listener.accept().expect("accept");
+            // Hold socket open without sending ServerHello until test finishes.
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let authority = rvisor_infra_svid::TwoLoopAuthority::new(
+            "rvisor.test",
+            rvisor_infra_svid::now_unix_secs(),
+            rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+            rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .expect("authority");
+        let role = rvisor_infra_svid::SvidRole::worker("us-west", "w1");
+        let svid_id = rvisor_infra_svid::SvidId::from_role("rvisor.test", &role).expect("svid_id");
+        let leaf = authority
+            .issue_leaf(
+                &svid_id,
+                rvisor_infra_svid::now_unix_secs(),
+                rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS,
+            )
+            .expect("leaf");
+        let resolver = Arc::new(rvisor_infra_svid::RotatingSvidStore::new(&leaf).expect("store"));
+        let client_cfg = rvisor_infra_svid::build_mtls_client_config(
+            resolver,
+            authority.trust_bundle_store(),
+            rvisor_infra_svid::PeerPolicy::any_in_trust_domain("rvisor.test"),
+        )
+        .expect("client_cfg");
+
+        let stream = TcpStream::connect(addr).expect("connect");
+        let res = complete_client_handshake(
+            client_cfg,
+            default_tls_server_name(),
+            stream,
+            Duration::from_millis(80),
+        );
+        assert!(
+            matches!(res, Err(DataError::Timeout(_))),
+            "expected DataError::Timeout on stalled TLS peer, got {res:?}"
+        );
+    }
 }

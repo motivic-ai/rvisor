@@ -262,7 +262,15 @@ impl PersistentRpcConn {
             io.get_mut().shutdown_tls();
         }
     }
+}
 
+impl Drop for PersistentRpcConn {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl PersistentRpcConn {
     fn ensure_connected(&mut self) -> Result<(), DataError> {
         if self.io.is_none() {
             let t =

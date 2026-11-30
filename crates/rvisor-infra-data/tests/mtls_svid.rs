@@ -13,13 +13,14 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
+use rvisor_infra_data::proto::{BinReader, BinWriter, Opcode};
 use rvisor_infra_data::{
     BoundAddress, Consistency, CreateOrOpenReq, DataClient, DataError, DataServer, DataService,
-    DataServiceConfig, LocalWalDataLog, LockMode, ObjectKind, SystemClock,
+    DataServiceConfig, LocalWalDataLog, LockMode, ObjectKind, StatusCode, SystemClock,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, PeerPolicy,
@@ -824,4 +825,126 @@ fn mtls_cross_region_crdt_sync_and_global_forwarding() {
     srv_ap.shutdown();
     srv_eu.shutdown();
     srv_us.shutdown();
+}
+
+/// Regression test for the TLS 1.3 B1 flush-before-block gap:
+/// A `>= 256 KiB` response bypasses `BufferedConn::wbuf` and writes directly into `rustls`,
+/// which can leave ciphertext buffered inside `ServerConnection` (`wants_write() == true`)
+/// while `wbuf` is empty. When immediately followed in the same pipelined burst by a blocking
+/// op (`RingFetch` with `wait_ms = 5_000`), the server MUST flush the large TLS response
+/// before parking on `RingFetch` so the client receives it promptly and can unblock the ring
+/// without deadlocking.
+#[test]
+fn mtls_pipelined_large_response_flushes_before_blocking_op() {
+    let authority = new_authority();
+    let server_role = SvidRole::log("us-west", "data", "node-pipe");
+    let client_role = SvidRole::worker("us-west", "worker-pipe");
+
+    let (_srv_res, server_cfg) = make_server_cfg(
+        &authority,
+        &server_role,
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, "us-west", [SvidRoleKind::Worker]),
+    );
+    let (_cli_res, client_cfg) = make_client_cfg(
+        &authority,
+        &client_role,
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, "us-west", [SvidRoleKind::Log]),
+    );
+
+    let handle = DataServer::bind_tcp_tls("127.0.0.1:0", in_memory_service(), server_cfg)
+        .expect("bind_tcp_tls")
+        .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+
+    let mut client = DataClient::connect_tcp_tls_default_name(addr, Arc::clone(&client_cfg))
+        .expect("connect mTLS client");
+    let mut waker = DataClient::connect_tcp_tls_default_name(addr, client_cfg)
+        .expect("connect mTLS waker client");
+
+    let dict = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "ns-pipe",
+            "big-dict",
+        ))
+        .expect("create dict");
+    let ring = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Ring,
+            "ns-pipe",
+            "wait-ring",
+        ))
+        .expect("create ring");
+
+    // 384 KiB value (> 256 KiB IO_BUF_CAPACITY) forces BufferedConn::write's large-write bypass.
+    let big_value = vec![0x5Au8; 384 * 1024];
+    client
+        .dict_put(
+            dict.object_id,
+            &[(b"big".as_slice(), big_value.as_slice())],
+            false,
+        )
+        .expect("dict_put 384 KiB");
+
+    // Build pipelined burst: [DictGet("big"), RingFetch(wait_ms = 5_000)].
+    let mut get_req = BinWriter::with_capacity(64);
+    get_req.write_u64(dict.object_id);
+    get_req.write_u32(1);
+    get_req.write_bytes(b"big");
+
+    let mut fetch_req = BinWriter::with_capacity(64);
+    fetch_req.write_u64(ring.object_id);
+    fetch_req.write_str("pipe-reader");
+    fetch_req.write_u64(0);
+    fetch_req.write_u32(10);
+    fetch_req.write_u32(64 * 1024);
+    fetch_req.write_u32(5_000);
+
+    let started = Instant::now();
+    let s1 = client
+        .send_pipelined(Opcode::DictGet, 0, get_req.as_slice())
+        .expect("send_pipelined DictGet");
+    let s2 = client
+        .send_pipelined(Opcode::RingFetch, 0, fetch_req.as_slice())
+        .expect("send_pipelined RingFetch");
+    client.flush().expect("flush pipelined burst");
+
+    // Response 1 (384 KiB DictGet) MUST arrive promptly BEFORE RingFetch's 5s wait_ms expires!
+    let (h1, p1) = client.recv_raw().expect("recv DictGet response");
+    let elapsed_r1 = started.elapsed();
+    assert_eq!(h1.stream_id, s1);
+    assert_eq!(h1.status, StatusCode::Ok);
+    assert!(
+        elapsed_r1 < Duration::from_millis(1_500),
+        "large pipelined mTLS response stalled behind blocking RingFetch: elapsed={elapsed_r1:?}"
+    );
+    let mut r1 = BinReader::new(&p1);
+    assert_eq!(r1.read_u32().expect("count"), 1);
+    assert!(r1.read_bool_u8("present").expect("present"));
+    let _ver = r1.read_u64().expect("version");
+    let got_val = r1.read_bytes_vec().expect("value");
+    r1.finish().expect("finish r1");
+    assert_eq!(got_val.len(), big_value.len());
+    assert_eq!(got_val, big_value);
+
+    // Now unblock the parked RingFetch from a second mTLS client and verify it wakes cleanly.
+    waker
+        .ring_append_batch(ring.object_id, &["unblock-ring"], false)
+        .expect("wake ring");
+
+    let (h2, p2) = client.recv_raw().expect("recv RingFetch response");
+    assert_eq!(h2.stream_id, s2);
+    assert_eq!(h2.status, StatusCode::Ok);
+    let mut r2 = BinReader::new(&p2);
+    let _next_seq = r2.read_u64().expect("next_seq");
+    let _tail_seq = r2.read_u64().expect("tail_seq");
+    assert_eq!(r2.read_u32().expect("item count"), 1);
+    let _seq = r2.read_u64().expect("seq");
+    let item_payload = r2.read_bytes_vec().expect("payload");
+    r2.finish().expect("finish r2");
+    assert_eq!(item_payload, b"unblock-ring");
+
+    drop(waker);
+    drop(client);
+    handle.shutdown();
 }

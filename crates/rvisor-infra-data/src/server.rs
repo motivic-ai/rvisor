@@ -24,7 +24,8 @@ use crate::proto::{
 use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
 use crate::tls::{
-    BufferedConn, DEFAULT_TLS_HANDSHAKE_TIMEOUT, complete_server_handshake, shutdown_server_tls,
+    BufferedConn, DEFAULT_TLS_HANDSHAKE_TIMEOUT, PendingWrite, complete_server_handshake,
+    shutdown_server_tls,
 };
 
 /// Default upper bound on concurrent accepted client connections.
@@ -672,6 +673,18 @@ impl ConnStream {
     }
 }
 
+impl PendingWrite for ConnStream {
+    #[inline]
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Tls(s) => s.conn.wants_write(),
+            Self::Tcp(_) => false,
+            #[cfg(unix)]
+            Self::Unix(_) => false,
+        }
+    }
+}
+
 impl Read for ConnStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -854,8 +867,8 @@ fn handle_connection(
     let mut burst_results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
-        // NEVER block on socket reads while buffered responses are waiting in `conn.write_buffer()`!
-        if !conn.write_buffer().is_empty()
+        // NEVER block on socket reads while buffered responses (or TLS ciphertext) are waiting!
+        if conn.has_pending_write()
             && !has_complete_buffered_frame(conn.read_buffer())
             && conn.flush().is_err()
         {
@@ -884,7 +897,7 @@ fn handle_connection(
         let payload_len = raw.payload_len as usize;
         if payload_len > 0
             && conn.read_buffer().len() < payload_len
-            && !conn.write_buffer().is_empty()
+            && conn.has_pending_write()
             && conn.flush().is_err()
         {
             break;
@@ -922,9 +935,10 @@ fn handle_connection(
             }
         };
 
-        // Flush any buffered pipelined responses before parking on a blocking or slow op
-        // (long-poll, FLAG_DURABLE, Lock/Future, durable_default, or Global remote forward!).
-        if !conn.write_buffer().is_empty()
+        // Flush any buffered pipelined responses (including TLS ciphertext) before parking on
+        // a blocking or slow op (long-poll, FLAG_DURABLE, Lock/Future, durable_default, or
+        // Global remote forward!).
+        if conn.has_pending_write()
             && service.may_block_or_slow_op(hdr.opcode, hdr.flags, &req_payload)
             && conn.flush().is_err()
         {
