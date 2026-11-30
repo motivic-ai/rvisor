@@ -2867,6 +2867,47 @@ fn o_path_open_of_fifo_socket_and_special_nodes_fstat_without_side_effects() {
 }
 
 #[test]
+fn o_path_ioctl_returns_ebadf() {
+    use rvisor_kernel_net::sockabi::{
+        FIONBIO, FIONREAD, IFREQ_LEN, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
+        SIOCGIFMTU, SIOCGIFNETMASK,
+    };
+
+    const O_PATH: u64 = 0o10000000;
+    const TCGETS: u64 = 0x5401;
+
+    each_arch(|env| {
+        ret(env.mknod("/tmp/sock", S_IFSOCK | 0o600, 0));
+        env.create("/tmp/reg", b"abc");
+
+        let arg = env.alloc(IFREQ_LEN as u64);
+        let cmds = [
+            SIOCGIFFLAGS,
+            SIOCGIFADDR,
+            SIOCGIFNETMASK,
+            SIOCGIFMTU,
+            SIOCGIFHWADDR,
+            SIOCGIFINDEX,
+            FIONBIO,
+            FIONREAD,
+            TCGETS,
+        ];
+
+        for path in ["/tmp/sock", "/tmp/reg"] {
+            let fd = env.open(path, O_PATH, 0);
+            for cmd in cmds {
+                assert_eq!(
+                    env.err("ioctl", &[fd, cmd, arg]),
+                    Errno::EBADF,
+                    "ioctl({path}, {cmd:#x}) on O_PATH fd must return EBADF"
+                );
+            }
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
 fn unlink_and_rmdir_dot_dotdot_and_trailing_slash_errnos_match_linux() {
     each_arch(|env| {
         let d = env.cstr("/tmp/dir");
