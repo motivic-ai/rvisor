@@ -54,3 +54,7 @@ harness = false
 [[bench]]
 name = "cpu_features"
 harness = false
+
+[[bench]]
+name = "kvm_dirty_log"
+harness = false
