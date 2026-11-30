@@ -750,3 +750,48 @@ exit 0
 
 - **Live warden `RUN` execution & remote S3/WAN object store latency:** `BenchBuildRunner` exercises the storage/overlay/cache-key/copy-out/purge paths deterministically in-process against `LocalDirStore` and `FamilyArenaStore`; end-to-end guest `RUN` execution latency (once `rvisor-worker` wires a live warden `StepRunner`) and remote S3 copy-out/purge latency are not measured here.
 - **Bare-metal NVMe & `arm64` Linux hardware:** Measured on `x86_64` under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`).
+
+---
+
+## `ExtentFs` Overlay Export: In-Place `commit_image_delta` vs Path-Replay `apply_overlay_to_image`
+
+Measures exporting a single-file 4 KiB write from a mounted `ExtentFs` overlay into a new `RVIM` image across synthetic base images of 5,051 / 50,501 / 500,501 inodes (index sizes `554 KB` / `5.54 MB` / `55.04 MB`), comparing `ExtentFs::overlay_changes` + inode-addressed `commit_image_delta` against path-replaying `apply_overlay_to_image` in the same invocation.
+
+- **Command:** `cargo test --release -p rvisor-warden --test rootfs_overlay_export -- --ignored --nocapture --test-threads=1` (3 back-to-back invocations)
+- **Commit:** `storage-overlay-export` (`39f67609` merged with `main` `681a1881`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), 78 GiB RAM, Ubuntu 24.04 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), shared host (1-min load average ~5.25 at end)
+- **Exit status:** `0` across all 3 runs
+
+### Raw Output (3 Runs)
+
+```text
+Run 1:
+| inodes | index bytes | scan + delta (ms) | in-place commit (ms) | replay commit (ms) | data blobs |
+|---|---|---|---|---|---|
+| 5051 | 554416 | 0.02 (0.02-0.02) | 1.06 (0.68-2.44) | 3.27 (1.89-5.12) | 1 |
+| 50501 | 5543116 | 0.03 (0.02-0.03) | 7.67 (5.68-10.87) | 32.50 (26.98-44.17) | 1 |
+| 500501 | 55043116 | 0.02 (0.02-0.03) | 114.83 (106.70-207.09) | 412.65 (337.68-718.79) | 1 |
+
+Run 2:
+| inodes | index bytes | scan + delta (ms) | in-place commit (ms) | replay commit (ms) | data blobs |
+|---|---|---|---|---|---|
+| 5051 | 554416 | 0.01 (0.01-0.02) | 0.54 (0.49-1.25) | 1.91 (1.55-2.82) | 1 |
+| 50501 | 5543116 | 0.02 (0.02-0.05) | 5.15 (4.98-8.77) | 18.35 (16.76-25.70) | 1 |
+| 500501 | 55043116 | 0.02 (0.02-0.02) | 112.80 (92.69-129.65) | 312.60 (297.79-386.66) | 1 |
+
+Run 3:
+| inodes | index bytes | scan + delta (ms) | in-place commit (ms) | replay commit (ms) | data blobs |
+|---|---|---|---|---|---|
+| 5051 | 554416 | 0.02 (0.01-0.02) | 0.58 (0.52-1.23) | 1.79 (1.58-2.87) | 1 |
+| 50501 | 5543116 | 0.02 (0.02-0.02) | 5.15 (5.08-8.06) | 21.04 (19.01-25.76) | 1 |
+| 500501 | 55043116 | 0.02 (0.02-0.02) | 98.35 (68.71-135.73) | 323.75 (272.93-394.24) | 1 |
+```
+
+### Decision
+
+Ship inode-addressed `ImageDelta` + `commit_image_delta` for `ExtentFs` rootfs export:
+- `ExtentFs::overlay_changes` scan + delta construction is **0.01–0.03 ms** independent of base image size (O(dirty), not O(image)).
+- `commit_image_delta` is **2.8x–4.2x faster** than path-replay `apply_overlay_to_image` across every image size (`0.54–1.06 ms` vs `1.79–3.27 ms` at 5k inodes; `5.15–7.67 ms` vs `18.35–32.50 ms` at 50k; `98.35–114.83 ms` vs `312.60–412.65 ms` at 500k), writes only **1 data blob** for the changed extent, and preserves all base inode IDs and untouched extents directly without path ordering.
+- Not measured: `arm64` Linux or live S3 store upload latency.
+
