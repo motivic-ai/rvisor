@@ -32,9 +32,11 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use rustls_pki_types::{CertificateDer, ServerName};
 use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, hex_decode_32, parse_key};
 
 use crate::error::RegistryError;
@@ -95,7 +97,7 @@ impl HttpResponse {
         Self::json(status, reason, format!("{{\"error\":\"{escaped}\"}}\n"))
     }
 
-    fn write_to(&self, stream: &mut TcpStream) -> io::Result<()> {
+    fn write_to<W: Write>(&self, stream: &mut W) -> io::Result<()> {
         let header = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.status,
@@ -1218,6 +1220,47 @@ impl RegistryHttpHandler {
 pub struct RegistryHttpServer {
     listener: TcpListener,
     handler: RegistryHttpHandler,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+}
+
+/// Handle for a background [`RegistryHttpServer`] that shuts down cleanly on [`Self::stop`]
+/// or drop.
+pub struct RegistryHttpServerHandle {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl RegistryHttpServerHandle {
+    /// Return the bound local socket address of the running server.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signal the server accept loop to stop and join the listener thread.
+    pub fn stop(&mut self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            let wake_addr = match self.addr {
+                SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                    SocketAddr::from(([127, 0, 0, 1], v4.port()))
+                }
+                SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+                }
+                other => other,
+            };
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RegistryHttpServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl RegistryHttpServer {
@@ -1229,7 +1272,11 @@ impl RegistryHttpServer {
     ) -> Result<Self, RegistryError> {
         let listener = TcpListener::bind(listen_addr)?;
         let handler = RegistryHttpHandler::new(registry, gc);
-        Ok(Self { listener, handler })
+        Ok(Self {
+            listener,
+            handler,
+            tls_config: None,
+        })
     }
 
     /// Attach a [`FamilyRegistry`] and [`FamilyCollector`] to serve `/v1/families`,
@@ -1240,6 +1287,12 @@ impl RegistryHttpServer {
         collector: Arc<FamilyCollector>,
     ) -> Self {
         self.handler = self.handler.with_families(families, collector);
+        self
+    }
+
+    /// Enable TLS 1.3 (typically mTLS via `rvisor-infra-svid`) on all accepted connections.
+    pub fn with_tls_config(mut self, tls_config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls_config = Some(tls_config);
         self
     }
 
@@ -1262,12 +1315,14 @@ impl RegistryHttpServer {
     /// Accept connections and serve HTTP/1.1 requests until the process exits or listener errors.
     pub fn serve_forever(self) -> Result<(), RegistryError> {
         let handler = Arc::new(self.handler);
+        let tls_config = self.tls_config;
         for incoming in self.listener.incoming() {
             match incoming {
                 Ok(stream) => {
                     let handler = Arc::clone(&handler);
+                    let tls_config = tls_config.clone();
                     thread::spawn(move || {
-                        handle_connection(stream, &handler);
+                        handle_connection(stream, &handler, tls_config);
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1276,21 +1331,407 @@ impl RegistryHttpServer {
         }
         Ok(())
     }
+
+    /// Spawn the accept loop on a background thread and return a [`RegistryHttpServerHandle`]
+    /// that stops the server cleanly on drop.
+    pub fn spawn_until_stopped(self) -> io::Result<RegistryHttpServerHandle> {
+        let addr = self.listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
+        let listener = self.listener;
+        let handler = Arc::new(self.handler);
+        let tls_config = self.tls_config;
+
+        let join = thread::spawn(move || {
+            while !shutdown_thread.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        if shutdown_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let handler = Arc::clone(&handler);
+                        let tls_config = tls_config.clone();
+                        thread::spawn(move || {
+                            handle_connection(stream, &handler, tls_config);
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(RegistryHttpServerHandle {
+            addr,
+            shutdown,
+            join: Some(join),
+        })
+    }
 }
 
-fn handle_connection(mut stream: TcpStream, handler: &RegistryHttpHandler) {
+/// Parsed HTTP/1.1 response received over mTLS by [`RegistryMtlsClient`].
+#[derive(Clone, Debug)]
+pub struct MtlsHttpResponse {
+    pub status: u16,
+    pub reason: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub peer_certificates: Vec<CertificateDer<'static>>,
+}
+
+impl MtlsHttpResponse {
+    /// Returns the server's peer certificate chain presented during the TLS 1.3 handshake.
+    pub fn peer_certificates(&self) -> &[CertificateDer<'static>] {
+        &self.peer_certificates
+    }
+}
+
+/// Synchronous mTLS 1.3 HTTP/1.1 client for [`RegistryHttpServer`].
+#[derive(Clone)]
+pub struct RegistryMtlsClient {
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+}
+
+impl RegistryMtlsClient {
+    /// Construct a new synchronous mTLS HTTP/1.1 client targeting `addr`.
+    pub fn new(
+        addr: SocketAddr,
+        server_name: ServerName<'static>,
+        tls_config: Arc<rustls::ClientConfig>,
+        timeout: Duration,
+    ) -> Result<Self, RegistryError> {
+        if timeout.is_zero() {
+            return Err(RegistryError::InvalidInput(
+                "mTLS HTTP client timeout must be non-zero".into(),
+            ));
+        }
+        Ok(Self {
+            addr,
+            server_name,
+            tls_config,
+            timeout,
+        })
+    }
+
+    /// Execute a single HTTP/1.1 request over a fresh TLS 1.3 mTLS connection.
+    pub fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> Result<MtlsHttpResponse, RegistryError> {
+        send_mtls_http_request(
+            self.addr,
+            self.server_name.clone(),
+            Arc::clone(&self.tls_config),
+            method,
+            path_and_query,
+            body,
+            self.timeout,
+        )
+    }
+}
+
+/// Execute a single synchronous HTTP/1.1 request over TLS 1.3 mTLS against [`RegistryHttpServer`].
+pub fn send_mtls_http_request(
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+    tls_config: Arc<rustls::ClientConfig>,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<MtlsHttpResponse, RegistryError> {
+    if timeout.is_zero() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS HTTP client timeout must be non-zero".into(),
+        ));
+    }
+    if method.is_empty()
+        || method
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(RegistryError::InvalidInput(format!(
+            "invalid HTTP method {method:?}"
+        )));
+    }
+    if !path_and_query.starts_with('/')
+        || path_and_query
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(RegistryError::InvalidInput(format!(
+            "invalid HTTP request target {path_and_query:?}"
+        )));
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(RegistryError::InvalidInput(format!(
+            "HTTP request body exceeds {MAX_BODY_BYTES} bytes"
+        )));
+    }
+
+    let stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let conn = rustls::ClientConnection::new(tls_config, server_name)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+
+    while tls_stream.conn.is_handshaking() {
+        tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+    }
+
+    let header = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+    );
+    tls_stream.write_all(header.as_bytes())?;
+    if !body.is_empty() {
+        tls_stream.write_all(body)?;
+    }
+    tls_stream.flush()?;
+
+    let (status, reason, content_type, resp_body) = read_http_response(&mut tls_stream)?;
+    let peer_certificates = tls_stream
+        .conn
+        .peer_certificates()
+        .map(|certs| certs.iter().map(|c| c.clone().into_owned()).collect())
+        .unwrap_or_default();
+
+    tls_stream.conn.send_close_notify();
+    let _ = tls_stream.conn.complete_io(&mut tls_stream.sock);
+
+    Ok(MtlsHttpResponse {
+        status,
+        reason,
+        content_type,
+        body: resp_body,
+        peer_certificates,
+    })
+}
+
+fn read_http_response<R: Read>(
+    stream: &mut R,
+) -> Result<(u16, String, String, Vec<u8>), RegistryError> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceed limit",
+            )
+            .into());
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF before HTTP response headers",
+            )
+            .into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP response headers are not valid UTF-8",
+        )
+    })?;
+
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty HTTP response status line",
+        )
+    })?;
+    let mut status_parts = status_line.splitn(3, ' ');
+    let version = status_parts.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response version")
+    })?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported HTTP response version {version:?}"),
+        )
+        .into());
+    }
+    let status_str = status_parts.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response status")
+    })?;
+    let status: u16 = status_str.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid HTTP response status {status_str:?}"),
+        )
+    })?;
+    let reason = status_parts.next().unwrap_or("").to_owned();
+
+    let mut content_length: Option<usize> = None;
+    let mut content_type = String::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed HTTP response header line",
+            )
+            .into());
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Content-Length in HTTP response",
+                )
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting Content-Length headers in HTTP response",
+                )
+                .into());
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = val.to_owned();
+        }
+    }
+
+    let body_start = header_end + 4;
+    let body = match content_length {
+        Some(len) => {
+            if len > MAX_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("HTTP response body exceeds {MAX_BODY_BYTES} bytes"),
+                )
+                .into());
+            }
+            let mut body = Vec::with_capacity(len);
+            if buf.len() > body_start {
+                let already = &buf[body_start..];
+                let take = already.len().min(len);
+                body.extend_from_slice(&already[..take]);
+            }
+            while body.len() < len {
+                let remaining = len - body.len();
+                let to_read = remaining.min(chunk.len());
+                let n = match stream.read(&mut chunk[..to_read]) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading HTTP response body",
+                    )
+                    .into());
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body
+        }
+        None => {
+            let mut body = Vec::new();
+            if buf.len() > body_start {
+                body.extend_from_slice(&buf[body_start..]);
+            }
+            if body.len() > MAX_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("HTTP response body exceeds {MAX_BODY_BYTES} bytes"),
+                )
+                .into());
+            }
+            loop {
+                let n = match stream.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if n == 0 {
+                    break;
+                }
+                if body.len().saturating_add(n) > MAX_BODY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("HTTP response body exceeds {MAX_BODY_BYTES} bytes"),
+                    )
+                    .into());
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body
+        }
+    };
+
+    Ok((status, reason, content_type, body))
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    handler: &RegistryHttpHandler,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    let response = match read_http_request(&mut stream) {
+    let Some(tls_config) = tls_config else {
+        let response = match read_http_request(&mut stream) {
+            Ok(req) => handler.handle(&req),
+            Err((status, reason, msg)) => HttpResponse::json_error(status, reason, &msg),
+        };
+        let _ = response.write_to(&mut stream);
+        return;
+    };
+
+    let Ok(conn) = rustls::ServerConnection::new(tls_config) else {
+        return;
+    };
+    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+    while tls_stream.conn.is_handshaking() {
+        if tls_stream.conn.complete_io(&mut tls_stream.sock).is_err() {
+            let _ = tls_stream.conn.write_tls(&mut tls_stream.sock);
+            return;
+        }
+    }
+
+    let response = match read_http_request(&mut tls_stream) {
         Ok(req) => handler.handle(&req),
         Err((status, reason, msg)) => HttpResponse::json_error(status, reason, &msg),
     };
 
-    let _ = response.write_to(&mut stream);
+    if response.write_to(&mut tls_stream).is_ok() {
+        tls_stream.conn.send_close_notify();
+        let _ = tls_stream.conn.complete_io(&mut tls_stream.sock);
+    }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str, String)> {
+fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, (u16, &'static str, String)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
 
