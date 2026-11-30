@@ -31,6 +31,7 @@ pub enum StatusCode {
     NotLeader = 18,
     InternalError = 19,
     Draining = 20,
+    FencingTokenStale = 21,
 }
 
 impl StatusCode {
@@ -57,6 +58,7 @@ impl StatusCode {
             18 => Some(Self::NotLeader),
             19 => Some(Self::InternalError),
             20 => Some(Self::Draining),
+            21 => Some(Self::FencingTokenStale),
             _ => None,
         }
     }
@@ -110,6 +112,7 @@ pub enum DataError {
     },
     InternalError(String),
     Draining(String),
+    FencingTokenStale(String),
     Io(String),
 }
 
@@ -136,6 +139,7 @@ impl DataError {
             Self::NotLeader { .. } => StatusCode::NotLeader,
             Self::InternalError(_) | Self::Io(_) => StatusCode::InternalError,
             Self::Draining(_) => StatusCode::Draining,
+            Self::FencingTokenStale(_) => StatusCode::FencingTokenStale,
         }
     }
 
@@ -210,6 +214,7 @@ impl fmt::Display for DataError {
             }
             Self::InternalError(m) => write!(f, "internal error: {m}"),
             Self::Draining(m) => write!(f, "server draining: {m}"),
+            Self::FencingTokenStale(m) => write!(f, "fencing token stale: {m}"),
             Self::Io(m) => write!(f, "io error: {m}"),
         }
     }
