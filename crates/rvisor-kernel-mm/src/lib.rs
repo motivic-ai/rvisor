@@ -45,7 +45,7 @@ pub mod trampoline;
 pub mod types;
 mod vma;
 
-pub use device::{DeviceMapping, DeviceRunInfo};
+pub use device::{DeviceIo, DeviceMapping, DeviceRunInfo};
 pub use error::{FaultError, FaultResolution, MmError};
 pub use file_content::{FileBacking, FileContentInfo, FileExtentInit, PageInExtent, RmapEntry};
 pub use guest_word::ResolvedGuestWord;
