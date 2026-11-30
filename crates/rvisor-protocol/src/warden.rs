@@ -9,7 +9,10 @@ use crate::records::ExitRecord;
 use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
-use crate::{DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, WireError, is_supported_version};
+use crate::{
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, WireError,
+    is_supported_version,
+};
 
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
 ///
@@ -109,6 +112,13 @@ pub enum WardenControlMessage {
     Snapshot(WardenSnapshot),
     /// Added in wire protocol v2.
     SnapshotCommitted(WardenSnapshotCommitted),
+    /// Added in wire protocol v3 ([`CONSOLE_PROTOCOL_VERSION`]): update the guest
+    /// console terminal window size. Sent by the worker only after the warden control
+    /// session has negotiated version >= 3 via `Hello` / `HelloAck`.
+    ConsoleResize {
+        rows: u16,
+        cols: u16,
+    },
 }
 
 impl WardenControlMessage {
@@ -126,6 +136,7 @@ impl WardenControlMessage {
     const MSG_START_FROM_MANIFEST: u16 = 111;
     const MSG_SNAPSHOT: u16 = 112;
     const MSG_SNAPSHOT_COMMITTED: u16 = 113;
+    const MSG_CONSOLE_RESIZE: u16 = 114;
 
     /// Encode this message at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -233,6 +244,14 @@ impl WardenControlMessage {
                 payload.push(parts.0);
                 put_u64(&mut payload, m.bytes_written);
                 Self::MSG_SNAPSHOT_COMMITTED
+            }
+            Self::ConsoleResize { rows, cols } => {
+                if version < CONSOLE_PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u16(&mut payload, *rows);
+                put_u16(&mut payload, *cols);
+                Self::MSG_CONSOLE_RESIZE
             }
         };
 
@@ -389,6 +408,15 @@ impl WardenControlMessage {
                         .validate_for_field("warden_snapshot_committed.captured_parts")?,
                     bytes_written: cur.get_u64()?,
                 })
+            }
+            Self::MSG_CONSOLE_RESIZE => {
+                if version < CONSOLE_PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::ConsoleResize {
+                    rows: cur.get_u16()?,
+                    cols: cur.get_u16()?,
+                }
             }
             v => {
                 return Err(WireError::InvalidDiscriminant {
