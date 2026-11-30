@@ -642,6 +642,12 @@ impl ShardStateMachine {
 }
 
 /// High-level replicated request-log shard backed by [`RaftNode<ShardStateMachine>`].
+///
+/// After `RaftError::OutcomeUnknown` or `Timeout` the command may have applied. A create may be
+/// resent as is: its `RequestId` returns the original `JobId` until the request's deadline and
+/// is refused after it. An exit is deduplicated by `JobId`. A placement or move is fenced by
+/// its epoch, so a resend of one that did apply is refused as stale: read the placement back
+/// before deciding it failed.
 pub struct ReplicatedShardLog {
     shard_id: ShardId,
     node: RaftNode<ShardStateMachine>,
