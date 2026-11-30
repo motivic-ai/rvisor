@@ -428,6 +428,29 @@ fn pipe2_direct_packet_mode_and_arch_flags_dual_arch() {
         assert_eq!(h.write_fd(wfd, b"cd"), SyscallOutcome::Return(2));
         assert_eq!(h.read_fd(rfd, 10), Ok(b"abcd".to_vec()));
 
+        // Mixed stream -> F_SETFL(O_DIRECT) -> direct -> F_SETFL(stream) -> stream must preserve
+        // preceding streaming bytes without losing or misaligning packet boundaries.
+        assert_eq!(h.write_fd(wfd, b"hello"), SyscallOutcome::Return(5));
+        assert_eq!(
+            h.fcntl(wfd, F_SETFL, u64::from(O_NONBLOCK | direct)),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(h.write_fd(wfd, b"ab"), SyscallOutcome::Return(2));
+        assert_eq!(
+            h.fcntl(wfd, F_SETFL, u64::from(O_NONBLOCK)),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(h.write_fd(wfd, b"xyz"), SyscallOutcome::Return(3));
+
+        // Short read on preceding stream chunk must NOT discard its tail.
+        assert_eq!(h.read_fd(rfd, 2), Ok(b"he".to_vec()));
+        assert_eq!(h.read_fd(rfd, 10), Ok(b"llo".to_vec()));
+        // Short read on the direct packet discards only the packet's remainder ("b").
+        assert_eq!(h.read_fd(rfd, 1), Ok(b"a".to_vec()));
+        // Following stream bytes remain intact.
+        assert_eq!(h.read_fd(rfd, 10), Ok(b"xyz".to_vec()));
+        assert_eq!(h.read_fd(rfd, 10), Err(Errno::EAGAIN));
+
         h.close(rfd);
         h.close(wfd);
     }

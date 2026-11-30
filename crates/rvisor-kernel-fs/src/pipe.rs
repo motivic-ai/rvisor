@@ -130,8 +130,9 @@ struct PipeRing {
     buf: Vec<u8>,
     head: usize,
     len: usize,
-    /// Packet lengths queued by `O_DIRECT` writes. Empty in normal streaming mode.
-    packets: VecDeque<usize>,
+    /// Chunk boundaries queued when `O_DIRECT` packets are present: `(len, is_packet)`.
+    /// Empty in pure streaming mode for zero overhead.
+    packets: VecDeque<(usize, bool)>,
 }
 
 impl PipeRing {
@@ -198,13 +199,27 @@ impl PipeRing {
     }
 
     fn read_into(&mut self, dst: &mut [u8]) -> usize {
-        if let Some(pkt_len) = self.packets.pop_front() {
-            let take = pkt_len.min(self.len);
-            let copied = take.min(dst.len());
+        if let Some(&(chunk_len, is_packet)) = self.packets.front() {
+            let avail = chunk_len.min(self.len);
+            if is_packet {
+                self.packets.pop_front();
+                let copied = avail.min(dst.len());
+                if copied > 0 {
+                    self.peek_into(&mut dst[..copied]);
+                }
+                self.discard(avail);
+                return copied;
+            }
+            let copied = avail.min(dst.len());
             if copied > 0 {
                 self.peek_into(&mut dst[..copied]);
+                self.discard(copied);
             }
-            self.discard(take);
+            if copied >= chunk_len || self.len == 0 {
+                self.packets.pop_front();
+            } else if let Some((front_len, _)) = self.packets.front_mut() {
+                *front_len -= copied;
+            }
             return copied;
         }
         let n = self.peek_into(dst);
@@ -212,7 +227,7 @@ impl PipeRing {
         n
     }
 
-    fn write_from(&mut self, src: &[u8]) -> usize {
+    fn write_raw(&mut self, src: &[u8]) -> usize {
         let n = self.free_space().min(src.len());
         if n == 0 {
             return 0;
@@ -229,15 +244,30 @@ impl PipeRing {
         n
     }
 
+    fn write_from(&mut self, src: &[u8]) -> usize {
+        let n = self.write_raw(src);
+        if n > 0 && !self.packets.is_empty() {
+            if let Some((last_len, false)) = self.packets.back_mut() {
+                *last_len += n;
+            } else {
+                self.packets.push_back((n, false));
+            }
+        }
+        n
+    }
+
     fn write_from_direct(&mut self, src: &[u8]) -> usize {
         let mut total = 0usize;
         while total < src.len() && self.free_space() > 0 {
             let chunk_len = (src.len() - total).min(PIPE_BUF).min(self.free_space());
-            let written = self.write_from(&src[total..total + chunk_len]);
+            if self.packets.is_empty() && self.len > 0 {
+                self.packets.push_back((self.len, false));
+            }
+            let written = self.write_raw(&src[total..total + chunk_len]);
             if written == 0 {
                 break;
             }
-            self.packets.push_back(written);
+            self.packets.push_back((written, true));
             total += written;
         }
         total
