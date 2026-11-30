@@ -344,6 +344,19 @@ pub trait FileOps: Send + Sync {
         Ok(())
     }
 
+    /// Synchronize file data (and metadata when `datasync` is `false`) for `fsync(2)` /
+    /// `fdatasync(2)`.
+    ///
+    /// Invoked by [`crate::Vfs::fsync`] for custom kinds (`>= FileKind::CUSTOM_BASE`,
+    /// never for `O_PATH`) strictly outside all VFS/table locks (`held_lock_count() == 0`)
+    /// and with no quiescence epoch pin held — just like [`Self::flush`] — so RPC-backed
+    /// [`FileOps`] implementations (such as `VolumeFs`) can safely perform blocking host I/O.
+    ///
+    /// Defaults to `Err(Errno::EINVAL)` (Linux behavior for files without `fsync` support).
+    fn fsync(&self, _ctx: &FileOpContext<'_>, _datasync: bool) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
     /// Final release hook invoked when both `external_pins` and `inflight_count` reach zero
     /// (never for `O_PATH`, and with no epoch pin held).
     fn release(&self, _ctx: &FileOpContext<'_>) {}
