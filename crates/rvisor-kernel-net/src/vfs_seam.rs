@@ -14,7 +14,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -571,6 +571,9 @@ pub struct NetSubsystem {
     /// `TcpSocketId::Control(id).wait_token()` so listeners and wait queues registered
     /// before or after `connect()` receive all RX/TX/close/`on_clone` wakes uniformly.
     promoted_tokens: RwLock<HashMap<WaitToken, WaitToken>>,
+    /// Control socket IDs with a non-blocking `connect(2)` still in Linux `SS_CONNECTING` state
+    /// (returned `EINPROGRESS` and not yet completed by a second `connect(2)` call).
+    connect_in_progress: RwLock<HashSet<u32>>,
     tx_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     timer_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Deadline (in `now_us` microseconds) a parked timer thread is sleeping until, or `u64::MAX`
@@ -628,6 +631,7 @@ impl NetSubsystem {
             waiters: RwLock::new(WaiterRegistry::default()),
             wait_queues: RwLock::new(HashMap::new()),
             promoted_tokens: RwLock::new(HashMap::new()),
+            connect_in_progress: RwLock::new(HashSet::new()),
             tx_waker: RwLock::new(None),
             timer_waker: RwLock::new(None),
             timers_parked_until: AtomicU64::new(0),
@@ -1638,7 +1642,11 @@ impl NetSubsystem {
         match sock {
             ResolvedSocket::Inet(key) => match key {
                 InetSocketKey::TcpControl { id, .. } => {
-                    let bl = if backlog <= 0 { 1 } else { backlog as u32 };
+                    let bl = if backlog <= 0 {
+                        1
+                    } else {
+                        (backlog as u32).saturating_add(1)
+                    };
                     self.stack.tcp_listen(TcpSocketId::Control(id), bl)
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
@@ -1783,13 +1791,54 @@ impl NetSubsystem {
         addr: &LinuxSockAddr,
         creds: PeerCredentials,
     ) -> Result<(), Errno> {
-        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        let (_guard, sock, flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        let nonblock = flags.contains(OpenFlags::NONBLOCK);
         match sock {
             ResolvedSocket::Inet(key) => match key {
                 InetSocketKey::TcpControl { id, domain } => {
                     let tcp_id = TcpSocketId::Control(id);
                     if let Some(existing) = self.stack.tcp_engine().resolve_conn(tcp_id) {
-                        return match self.stack.tcp_state(TcpSocketId::Conn(existing)) {
+                        let in_progress = self.connect_in_progress.read().unwrap().contains(&id);
+                        let state = self.stack.tcp_state(TcpSocketId::Conn(existing));
+                        if in_progress {
+                            return match state {
+                                Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
+                                    Err(net_errno::EALREADY)
+                                }
+                                Some(TcpState::Closed) | None => {
+                                    let mut err_buf = [0u8; 4];
+                                    let err_code = match self.stack.tcp_getsockopt(
+                                        TcpSocketId::Conn(existing),
+                                        crate::abi::SOL_SOCKET,
+                                        4, // SO_ERROR
+                                        &mut err_buf,
+                                        self.now_us(),
+                                    ) {
+                                        Ok(n) if n >= 4 => i32::from_le_bytes(err_buf),
+                                        _ => 0,
+                                    };
+                                    self.connect_in_progress.write().unwrap().remove(&id);
+                                    if let Some(fh) =
+                                        self.stack.tcp_disconnect_failed_connect(tcp_id)
+                                    {
+                                        self.promoted_tokens
+                                            .write()
+                                            .unwrap()
+                                            .remove(&fh.wait_token());
+                                    }
+                                    if err_code != 0 {
+                                        Err(Errno(err_code))
+                                    } else {
+                                        Err(net_errno::ECONNABORTED)
+                                    }
+                                }
+                                _ => {
+                                    self.connect_in_progress.write().unwrap().remove(&id);
+                                    Ok(())
+                                }
+                            };
+                        }
+                        return match state {
                             Some(TcpState::SynSent) => Err(net_errno::EALREADY),
                             Some(TcpState::Established)
                             | Some(TcpState::CloseWait)
@@ -1805,8 +1854,14 @@ impl NetSubsystem {
                         .write()
                         .unwrap()
                         .insert(h.wait_token(), tcp_id.wait_token());
+                    if nonblock {
+                        self.connect_in_progress.write().unwrap().insert(id);
+                    }
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
+                    if nonblock {
+                        return Err(net_errno::EINPROGRESS);
+                    }
                     match self.stack.tcp_state(TcpSocketId::Conn(h)) {
                         Some(TcpState::Established) | Some(TcpState::CloseWait) => Ok(()),
                         Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
@@ -1831,6 +1886,12 @@ impl NetSubsystem {
                                 }
                                 _ => net_errno::ECONNREFUSED,
                             };
+                            if let Some(fh) = self.stack.tcp_disconnect_failed_connect(tcp_id) {
+                                self.promoted_tokens
+                                    .write()
+                                    .unwrap()
+                                    .remove(&fh.wait_token());
+                            }
                             Err(err)
                         }
                         _ => Ok(()),
@@ -2124,6 +2185,16 @@ impl NetSubsystem {
         flags: MsgFlags,
         fd_flags: OpenFlags,
     ) -> Result<(usize, Option<LinuxSockAddr>, MsgFlags), Errno> {
+        const MSG_ERRQUEUE_BIT: u32 = 0x2000;
+        if (flags.bits() & MSG_ERRQUEUE_BIT) != 0 {
+            return match sock {
+                ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) => {
+                    let (n, err, out_flags) = self.stack.udp_recv_errqueue(id, buf, flags)?;
+                    Ok((n, Some(inet_addr_to_linux(domain, err.dst)), out_flags))
+                }
+                _ => Err(Errno::EAGAIN),
+            };
+        }
         match sock {
             ResolvedSocket::Inet(key) => match key {
                 InetSocketKey::TcpControl { id, .. } => {
@@ -2379,6 +2450,58 @@ impl NetSubsystem {
         max_rights: usize,
     ) -> Result<RecvMsgOutput, Errno> {
         let (_guard, sock, fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+
+        const MSG_ERRQUEUE_BIT: u32 = 0x2000;
+        if (flags.bits() & MSG_ERRQUEUE_BIT) != 0 {
+            return match sock {
+                ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) => {
+                    let (bytes, err, out_flags) = self.stack.udp_recv_errqueue(id, buf, flags)?;
+                    let mut cmsg_data = Vec::with_capacity(if err.ip_ver == 4 { 32 } else { 44 });
+                    // struct sock_extended_err (16 bytes)
+                    cmsg_data.extend_from_slice(&err.ee_errno.to_ne_bytes());
+                    cmsg_data.push(err.ee_origin);
+                    cmsg_data.push(err.ee_type);
+                    cmsg_data.push(err.ee_code);
+                    cmsg_data.push(0); // ee_pad
+                    cmsg_data.extend_from_slice(&err.ee_info.to_ne_bytes());
+                    cmsg_data.extend_from_slice(&err.ee_data.to_ne_bytes());
+                    // Followed immediately by offender sockaddr_in (16B) or sockaddr_in6 (28B).
+                    let (level, cmsg_type) = if err.ip_ver == 4 {
+                        let v4 = err.offender.to_v4().unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        cmsg_data.extend_from_slice(&AF_INET.to_ne_bytes());
+                        cmsg_data.extend_from_slice(&0u16.to_be_bytes());
+                        cmsg_data.extend_from_slice(&v4.octets());
+                        cmsg_data.extend_from_slice(&[0u8; 8]);
+                        (0i32, 11i32) // SOL_IP, IP_RECVERR
+                    } else {
+                        let v6 = if err.offender.version == 6 {
+                            err.offender.bytes
+                        } else {
+                            [0u8; 16]
+                        };
+                        cmsg_data.extend_from_slice(&AF_INET6.to_ne_bytes());
+                        cmsg_data.extend_from_slice(&0u16.to_be_bytes());
+                        cmsg_data.extend_from_slice(&0u32.to_ne_bytes());
+                        cmsg_data.extend_from_slice(&v6);
+                        cmsg_data.extend_from_slice(&0u32.to_ne_bytes());
+                        (41i32, 25i32) // SOL_IPV6, IPV6_RECVERR
+                    };
+                    Ok(RecvMsgOutput {
+                        bytes,
+                        src_addr: Some(inet_addr_to_linux(domain, err.dst)),
+                        flags: out_flags,
+                        rights_fds: Vec::new(),
+                        creds: None,
+                        extra_cmsgs: vec![LinuxCmsg::Raw {
+                            level,
+                            cmsg_type,
+                            data: cmsg_data,
+                        }],
+                    })
+                }
+                _ => Err(Errno::EAGAIN),
+            };
+        }
 
         let ResolvedSocket::Unix(ep) = sock else {
             if let ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) = sock {
@@ -3103,6 +3226,7 @@ impl FileOps for InetSocketFileOps {
         let wt = key.wait_token();
         match key {
             InetSocketKey::TcpControl { id, .. } => {
+                self.net.connect_in_progress.write().unwrap().remove(&id);
                 let tcp_id = TcpSocketId::Control(id);
                 let promoted = self.net.stack.tcp_engine().resolve_conn(tcp_id);
                 let actions = self

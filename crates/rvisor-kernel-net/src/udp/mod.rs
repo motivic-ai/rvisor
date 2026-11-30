@@ -214,11 +214,34 @@ pub struct UdpTableSnapshot {
     pub rx_queues: Vec<(u32, Vec<UdpRxDatagram>)>,
 }
 
+/// Maximum queued error entries per UDP socket (`IP_RECVERR` / `IPV6_RECVERR`).
+const MAX_UDP_ERR_QUEUE: usize = 64;
+
+/// Linux `MSG_ERRQUEUE` (`0x2000`) flag.
+const MSG_ERRQUEUE_BIT: u32 = 0x2000;
+
+/// Queued extended socket error (`IP_RECVERR` / `IPV6_RECVERR`) for `recvmsg(MSG_ERRQUEUE)`.
+#[derive(Clone, Debug)]
+pub struct UdpQueuedError {
+    pub payload: Vec<u8>,
+    pub dst: SocketAddr,
+    pub offender: IpAddrBytes,
+    pub ee_errno: u32,
+    pub ee_origin: u8,
+    pub ee_type: u8,
+    pub ee_code: u8,
+    pub ee_info: u32,
+    pub ee_data: u32,
+    /// IP version of the error cmsg (`4` -> `SOL_IP/IP_RECVERR`, `6` -> `SOL_IPV6/IPV6_RECVERR`).
+    pub ip_ver: u8,
+}
+
 /// Columnar plain-data UDP socket table.
 pub struct UdpTable {
     headers: ColumnStore<4>,
     rows: ColumnStore<{ UdpRow::SIZE }>,
     rx_queues: Vec<VecDeque<UdpRxDatagram>>,
+    err_queues: Vec<VecDeque<UdpQueuedError>>,
     sockopts: Vec<SocketOptions>,
     mcast_groups: Vec<Vec<[u8; 4]>>,
     bind_seq: Vec<u64>,
@@ -240,6 +263,7 @@ impl UdpTable {
             headers: ColumnStore::with_capacity(c),
             rows: ColumnStore::with_capacity(c),
             rx_queues: Vec::with_capacity(c),
+            err_queues: Vec::with_capacity(c),
             sockopts: Vec::with_capacity(c),
             mcast_groups: Vec::with_capacity(c),
             bind_seq: Vec::with_capacity(c),
@@ -296,6 +320,7 @@ impl UdpTable {
             self.headers.ensure_row(slot);
             self.rows.ensure_row(slot);
             self.rx_queues.push(VecDeque::new());
+            self.err_queues.push(VecDeque::new());
             self.sockopts.push(SocketOptions::default());
             self.mcast_groups.push(Vec::new());
             self.bind_seq.push(0);
@@ -333,6 +358,7 @@ impl UdpTable {
         };
         row.encode(self.rows.row_bytes_mut(idx));
         self.rx_queues[idx].clear();
+        self.err_queues[idx].clear();
         self.mcast_groups[idx].clear();
         self.bind_seq[idx] = 0;
         self.last_rx_timestamp_us[idx] = None;
@@ -533,12 +559,32 @@ impl UdpTable {
         if target.port == 0 {
             return Err(Errno::EINVAL);
         }
-        if payload.len() > 65_507 {
-            return Err(net_errno::EMSGSIZE);
-        }
 
         let (wire_dst, default_src) =
             self.resolve_dual_stack_pair(&row, &target.ip, default_local_v4, default_local_v6)?;
+
+        if payload.len() > 65_507 {
+            // Linux reports IPv6 oversized UDP payloads as a local error on `MSG_ERRQUEUE`
+            // when `IPV6_RECVERR` is enabled (IPv4 / IPv4-mapped does not enqueue).
+            if wire_dst.version == 6
+                && self.sockopts[idx].ipv6_recverr
+                && self.err_queues[idx].len() < MAX_UDP_ERR_QUEUE
+            {
+                self.err_queues[idx].push_back(UdpQueuedError {
+                    payload: Vec::new(),
+                    dst: SocketAddr::new(wire_dst, target.port),
+                    offender: IpAddrBytes::UNSPEC_V6,
+                    ee_errno: net_errno::EMSGSIZE.0 as u32,
+                    ee_origin: 1, // SO_EE_ORIGIN_LOCAL
+                    ee_type: 0,
+                    ee_code: 0,
+                    ee_info: 65_536, // loopback MTU (0x10000)
+                    ee_data: 0,
+                    ip_ver: 6,
+                });
+            }
+            return Err(net_errno::EMSGSIZE);
+        }
 
         let is_v4_multicast = wire_dst.version == 4 && (wire_dst.v4_octets()[0] & 0xf0) == 0xe0;
         let is_v4_broadcast = wire_dst.version == 4 && wire_dst.v4_octets() == [255, 255, 255, 255];
@@ -944,6 +990,10 @@ impl UdpTable {
         remote_port: u16,
         errno: Errno,
         new_pmtu: Option<u32>,
+        offender: &IpAddrBytes,
+        icmp_type: u8,
+        icmp_code: u8,
+        quoted_payload: &[u8],
         actions: &mut DeferredActions,
     ) -> bool {
         for idx in 0..(self.next_slot as usize) {
@@ -965,12 +1015,70 @@ impl UdpTable {
                     row.pmtu = mtu.clamp(576, 65535) as u16;
                 }
                 row.encode(self.rows.row_bytes_mut(idx));
+                let recverr = if local_ip.version == 4 {
+                    self.sockopts[idx].ip_recverr
+                } else {
+                    self.sockopts[idx].ipv6_recverr
+                };
+                if recverr && self.err_queues[idx].len() < MAX_UDP_ERR_QUEUE {
+                    self.err_queues[idx].push_back(UdpQueuedError {
+                        payload: quoted_payload.to_vec(),
+                        dst: SocketAddr::new(*remote_ip, remote_port),
+                        offender: *offender,
+                        ee_errno: errno.0 as u32,
+                        ee_origin: if local_ip.version == 4 { 2 } else { 3 }, // SO_EE_ORIGIN_ICMP / ICMP6
+                        ee_type: icmp_type,
+                        ee_code: icmp_code,
+                        ee_info: new_pmtu.unwrap_or(0),
+                        ee_data: 0,
+                        ip_ver: local_ip.version,
+                    });
+                }
                 let id = UdpSocketId::new(idx as u32, slot_gen);
                 actions.push_wake(id.wait_token(), Readiness::ERR | Readiness::IN);
                 return true;
             }
         }
         false
+    }
+
+    /// Dequeue (or peek) one queued extended error for `recvmsg(MSG_ERRQUEUE)`.
+    pub fn recv_errqueue(
+        &mut self,
+        id: UdpSocketId,
+        dst: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, UdpQueuedError, MsgFlags), Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let idx = id.index as usize;
+        let peek = flags.contains(MsgFlags::PEEK);
+        let trunc_req = flags.contains(MsgFlags::TRUNC);
+
+        let err = if peek {
+            self.err_queues[idx].front().cloned().ok_or(Errno::EAGAIN)?
+        } else {
+            self.err_queues[idx].pop_front().ok_or(Errno::EAGAIN)?
+        };
+
+        if !peek {
+            let mut row = UdpRow::decode(self.rows.row_bytes(idx));
+            row.last_error = self.err_queues[idx]
+                .front()
+                .map_or(0, |next| next.ee_errno as i32);
+            row.encode(self.rows.row_bytes_mut(idx));
+        }
+
+        let full_len = err.payload.len();
+        let copy_len = full_len.min(dst.len());
+        dst[..copy_len].copy_from_slice(&err.payload[..copy_len]);
+        let mut out_flags = MsgFlags::from_bits(MSG_ERRQUEUE_BIT);
+        if copy_len < full_len {
+            out_flags |= MsgFlags::TRUNC;
+        }
+        let ret_len = if trunc_req { full_len } else { copy_len };
+        Ok((ret_len, err, out_flags))
     }
 
     pub fn poll_readiness(&self, id: UdpSocketId) -> Readiness {
@@ -983,7 +1091,7 @@ impl UdpTable {
         if !self.rx_queues[idx].is_empty() {
             r |= Readiness::IN;
         }
-        if row.last_error != 0 {
+        if row.last_error != 0 || !self.err_queues[idx].is_empty() {
             r |= Readiness::ERR | Readiness::IN;
         }
         r
@@ -1122,6 +1230,7 @@ impl UdpTable {
         }
         let idx = id.index as usize;
         self.rx_queues[idx].clear();
+        self.err_queues[idx].clear();
         self.mcast_groups[idx].clear();
         UdpRow::default().encode(self.rows.row_bytes_mut(idx));
         self.write_gen(idx, id.generation.wrapping_add(1));
@@ -1174,6 +1283,7 @@ impl UdpTable {
         let rows = ColumnStore::restore_from_pages(&snap.rows)?;
         let n = snap.next_slot as usize;
         let mut rx_queues = vec![VecDeque::new(); n];
+        let err_queues = vec![VecDeque::new(); n];
         let mut sockopts = Vec::with_capacity(n);
         let mut free_list = Vec::new();
         let mut live_count = 0usize;
@@ -1212,6 +1322,7 @@ impl UdpTable {
             headers,
             rows,
             rx_queues,
+            err_queues,
             sockopts,
             mcast_groups,
             bind_seq,
