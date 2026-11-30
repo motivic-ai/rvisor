@@ -20,14 +20,17 @@ use rvisor_protocol::LeaderTerm;
 
 use crate::raft::core::{
     CommittedEntry, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, MIN_LEASE_MARGIN_MS, PersistAck,
-    RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, HardState, MIN_LEASE_MARGIN_MS,
+    PersistAck, RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role, Snapshot,
 };
 use crate::raft::transport::{PartitionControl, TcpTransport};
-use crate::raft::wal::{RaftWal, WalDurability, WalWriter};
+use crate::raft::wal::{
+    RaftWal, TempSnapshotFile, WalDurability, WalWriter, async_snapshot_tmp_path,
+    write_snapshot_streaming_to_path,
+};
 use crate::raft::wire::{
     ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, MAX_APPEND_ENTRIES_BYTES,
-    MAX_PROPOSAL_BYTES, NodeId, RaftRpc,
+    MAX_PROPOSAL_BYTES, MAX_TOTAL_SNAPSHOT_BYTES, NodeId, RaftRpc,
 };
 
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,6 +49,15 @@ pub trait StateMachine: Send + 'static {
 
     /// Serialize the full state machine into a snapshot byte vector.
     fn encode_snapshot(&self) -> Result<Vec<u8>, String>;
+
+    /// Optional copy-on-write / cheap-handle capture called on the Raft loop thread.
+    ///
+    /// If `Some(encode_fn)` is returned, `RaftNode` runs `encode_fn` on a dedicated background
+    /// thread so large state-machine serialization + CRC32C + `raft.snap` write/fsync never stall
+    /// Raft heartbeats or WAL appends. Returning `None` falls back to synchronous `encode_snapshot()`.
+    fn begin_async_snapshot(&self) -> Option<Box<dyn FnOnce() -> Vec<u8> + Send + 'static>> {
+        None
+    }
 
     /// Replace the local state machine from snapshot bytes produced by [`Self::encode_snapshot`].
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String>;
@@ -171,9 +183,25 @@ impl RaftConfig {
 
 type StateQueryFn<S> = Box<dyn FnOnce(&S) + Send + 'static>;
 
+struct PrewrittenSnapshot {
+    tmp_file: TempSnapshotFile,
+    bytes_written: u64,
+}
+
+struct AsyncCompactPayload {
+    data: Arc<[u8]>,
+    prewritten: Option<PrewrittenSnapshot>,
+}
+
+struct AsyncCompactDone {
+    snap_index: u64,
+    result: Result<AsyncCompactPayload, RaftError>,
+}
+
 enum ActorEvent<S: StateMachine> {
     Rpc(RaftRpc),
     WalAck(Result<PersistAck, RaftError>),
+    AsyncCompactDone(AsyncCompactDone),
     Cmd(NodeCmd<S>),
 }
 
@@ -365,19 +393,31 @@ impl<S: StateMachine> RaftNode<S> {
         let stopped = Arc::new(AtomicBool::new(false));
         let epoch = Instant::now();
 
+        let actor_state_dir = if config.durability == WalDurability::InMemory {
+            None
+        } else {
+            config.state_dir.clone()
+        };
+
         let actor = RaftActor {
             core,
             sm: state_machine,
             transport,
             wal_writer,
+            state_dir: actor_state_dir,
+            durability: config.durability,
+            event_tx: event_tx.clone(),
             event_rx,
             epoch,
             next_read_req_id: 1,
+            next_async_snap_seq: 1,
             batch_waiters: HashMap::new(),
             conf_waiters: HashMap::new(),
             read_waiters: HashMap::new(),
             compact_waiters: Vec::new(),
             deferred_compacts: Vec::new(),
+            in_flight_compaction: None,
+            prewritten_snapshots: HashMap::new(),
             pending_transfer: None,
             fatal_error: None,
             role_bits: Arc::clone(&role_bits),
@@ -834,6 +874,11 @@ struct QueuedPropose {
     reply: mpsc::SyncSender<Result<Vec<CommitReceipt>, RaftError>>,
 }
 
+struct InFlightCompaction {
+    reply: mpsc::SyncSender<Result<(), RaftError>>,
+    handle: JoinHandle<()>,
+}
+
 struct PendingTransfer {
     deadline: Instant,
     reply: mpsc::SyncSender<Result<NodeId, RaftError>>,
@@ -844,15 +889,21 @@ struct RaftActor<S: StateMachine> {
     sm: S,
     transport: TcpTransport,
     wal_writer: Option<WalWriter>,
+    state_dir: Option<PathBuf>,
+    durability: WalDurability,
+    event_tx: mpsc::Sender<ActorEvent<S>>,
     event_rx: mpsc::Receiver<ActorEvent<S>>,
     epoch: Instant,
 
     next_read_req_id: u64,
+    next_async_snap_seq: u64,
     batch_waiters: HashMap<u64, BatchWaiterSlot>,
     conf_waiters: HashMap<u64, ConfWaiter>,
     read_waiters: HashMap<u64, mpsc::SyncSender<Result<u64, RaftError>>>,
     compact_waiters: Vec<CompactWaiter>,
     deferred_compacts: Vec<DeferredCompact>,
+    in_flight_compaction: Option<InFlightCompaction>,
+    prewritten_snapshots: HashMap<u64, PrewrittenSnapshot>,
     pending_transfer: Option<PendingTransfer>,
     fatal_error: Option<RaftError>,
 
@@ -905,6 +956,7 @@ impl<S: StateMachine> RaftActor<S> {
         let mut drained = Vec::with_capacity(64);
         let mut pending_acks = Vec::with_capacity(16);
         let mut pending_rpcs = Vec::with_capacity(64);
+        let mut pending_async_compacts = Vec::with_capacity(2);
         let mut queued_proposes = Vec::with_capacity(32);
         let mut other_cmds = Vec::with_capacity(16);
 
@@ -935,6 +987,7 @@ impl<S: StateMachine> RaftActor<S> {
 
             pending_acks.clear();
             pending_rpcs.clear();
+            pending_async_compacts.clear();
             queued_proposes.clear();
             other_cmds.clear();
 
@@ -942,6 +995,7 @@ impl<S: StateMachine> RaftActor<S> {
                 match ev {
                     ActorEvent::WalAck(ack) => pending_acks.push(ack),
                     ActorEvent::Rpc(rpc) => pending_rpcs.push(rpc),
+                    ActorEvent::AsyncCompactDone(done) => pending_async_compacts.push(done),
                     ActorEvent::Cmd(cmd) => match cmd {
                         NodeCmd::Shutdown => shutdown = true,
                         NodeCmd::Kill => {
@@ -995,6 +1049,19 @@ impl<S: StateMachine> RaftActor<S> {
                 break;
             }
 
+            // 2b. Process completed off-loop snapshot compactions (after inbound RPCs so any
+            //     superseding `InstallSnapshot` advances `snapshot_index` first).
+            for done in pending_async_compacts.drain(..) {
+                self.handle_async_compact_done(done, &mut effects);
+                self.drain_effects(now, &mut effects);
+                if self.fatal_error.is_some() {
+                    break;
+                }
+            }
+            if self.fatal_error.is_some() {
+                break;
+            }
+
             // 3. Coalesce all pending client proposals into bounded RaftCore batches & WAL group-commits.
             if !queued_proposes.is_empty() {
                 let batch = std::mem::take(&mut queued_proposes);
@@ -1039,6 +1106,12 @@ impl<S: StateMachine> RaftActor<S> {
         for cmd in other_cmds.drain(..) {
             fail_unprocessed_cmd(cmd, exit_err.clone());
         }
+        let in_flight_compact_handle = self.in_flight_compaction.take().map(|c| {
+            let _ = c.reply.send(Err(exit_err.clone()));
+            c.handle
+        });
+        self.prewritten_snapshots.clear();
+        pending_async_compacts.clear();
         self.fail_all_waiters(exit_err);
 
         if hard_kill || fatal.is_some() {
@@ -1049,6 +1122,12 @@ impl<S: StateMachine> RaftActor<S> {
             w.shutdown_graceful();
         }
         self.transport.shutdown();
+        if let Some(h) = in_flight_compact_handle {
+            let _ = h.join();
+        }
+        // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
+        // unlink temporary files before `shutdown()` / `Drop` returns.
+        while self.event_rx.try_recv().is_ok() {}
         self.stopped.store(true, Ordering::Release);
         self.publish_status();
     }
@@ -1248,6 +1327,12 @@ impl<S: StateMachine> RaftActor<S> {
             let _ = reply.send(Ok(()));
             return;
         }
+        if self.in_flight_compaction.is_some() {
+            let _ = reply.send(Err(RaftError::Snapshot(
+                "snapshot compaction already in progress".into(),
+            )));
+            return;
+        }
         // Under async WAL durability (Fdatasync/WriteOnly), a leader can commit and
         // apply entries via two followers slightly before its own local WAL sync
         // completes (`applied > persisted`). Defer compaction until `on_persisted`
@@ -1268,6 +1353,74 @@ impl<S: StateMachine> RaftActor<S> {
             let _ = reply.send(Ok(()));
             return;
         }
+
+        // Off-loop / non-blocking snapshot path: capture cheap state handle + exact
+        // `(snap_index, snap_term, membership, hard_state)` on the Raft loop thread, then
+        // run serialization + CRC32 + `raft.snap.*.tmp` write/fsync on a background thread.
+        if let Some(encode_fn) = self.sm.begin_async_snapshot() {
+            let snap_index = applied;
+            let Some((snap_term, snap_config)) = self.core.snapshot_meta_at(snap_index) else {
+                let _ = reply.send(Err(RaftError::Snapshot(format!(
+                    "cannot compact to index {snap_index}: metadata unavailable (snapshot_index={})",
+                    self.core.snapshot_index()
+                ))));
+                return;
+            };
+            let hard_state = HardState {
+                term: self.core.current_term(),
+                voted_for: self.core.voted_for(),
+            };
+            let disk_target = self.state_dir.as_ref().map(|dir| {
+                let seq = self.next_async_snap_seq;
+                self.next_async_snap_seq += 1;
+                (
+                    async_snapshot_tmp_path(dir, snap_index, snap_term, seq),
+                    self.durability,
+                )
+            });
+            let tx = self.event_tx.clone();
+            let handle = thread::spawn(move || {
+                let result = (|| -> Result<AsyncCompactPayload, RaftError> {
+                    let raw = encode_fn();
+                    if raw.len() > MAX_TOTAL_SNAPSHOT_BYTES {
+                        return Err(RaftError::Snapshot(format!(
+                            "snapshot payload {} bytes exceeds MAX_TOTAL_SNAPSHOT_BYTES ({MAX_TOTAL_SNAPSHOT_BYTES})",
+                            raw.len()
+                        )));
+                    }
+                    let data: Arc<[u8]> = Arc::from(raw);
+                    let prewritten = if let Some((tmp_path, durability)) = disk_target {
+                        let tmp_file = TempSnapshotFile::new(tmp_path);
+                        let snap = Snapshot {
+                            last_included_index: snap_index,
+                            last_included_term: snap_term,
+                            config: snap_config,
+                            data: Arc::clone(&data),
+                        };
+                        let bytes_written = write_snapshot_streaming_to_path(
+                            tmp_file.path().unwrap(),
+                            durability,
+                            &snap,
+                            hard_state,
+                        )?;
+                        Some(PrewrittenSnapshot {
+                            tmp_file,
+                            bytes_written,
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(AsyncCompactPayload { data, prewritten })
+                })();
+                let _ = tx.send(ActorEvent::AsyncCompactDone(AsyncCompactDone {
+                    snap_index,
+                    result,
+                }));
+            });
+            self.in_flight_compaction = Some(InFlightCompaction { reply, handle });
+            return;
+        }
+
         let snap_bytes = match self.sm.encode_snapshot() {
             Ok(b) => b,
             Err(e) => {
@@ -1312,6 +1465,62 @@ impl<S: StateMachine> RaftActor<S> {
             }
             Err(err) => {
                 let _ = reply.send(Err(err));
+            }
+        }
+    }
+
+    fn handle_async_compact_done(&mut self, done: AsyncCompactDone, effects: &mut Vec<RaftEffect>) {
+        let Some(in_flight) = self.in_flight_compaction.take() else {
+            return;
+        };
+        let _ = in_flight.handle.join();
+
+        let payload = match done.result {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = in_flight.reply.send(Err(err));
+                return;
+            }
+        };
+
+        // If a newer snapshot (e.g., via `InstallSnapshot` from a new leader) was installed
+        // while this off-loop compaction ran, discard the stale result cleanly. Dropping
+        // `payload.prewritten` automatically unlinks the temporary file without touching `raft.snap`.
+        if done.snap_index <= self.core.snapshot_index() {
+            let _ = in_flight.reply.send(Ok(()));
+            return;
+        }
+
+        let prev_effects_len = effects.len();
+        match self.core.compact(done.snap_index, payload.data, effects) {
+            Ok(false) => {
+                let _ = in_flight.reply.send(Ok(()));
+            }
+            Ok(true) => {
+                let snap_persist_id =
+                    effects[prev_effects_len..]
+                        .iter()
+                        .rev()
+                        .find_map(|eff| match eff {
+                            RaftEffect::Persist(req) if req.snapshot.is_some() => {
+                                Some(req.persist_id)
+                            }
+                            _ => None,
+                        });
+                if let Some(pid) = snap_persist_id {
+                    if let Some(prewritten) = payload.prewritten {
+                        self.prewritten_snapshots.insert(pid, prewritten);
+                    }
+                    self.compact_waiters.push(CompactWaiter {
+                        persist_id: pid,
+                        reply: in_flight.reply,
+                    });
+                } else {
+                    let _ = in_flight.reply.send(Ok(()));
+                }
+            }
+            Err(err) => {
+                let _ = in_flight.reply.send(Err(err));
             }
         }
     }
@@ -1393,8 +1602,17 @@ impl<S: StateMachine> RaftActor<S> {
                     }
                     RaftEffect::Persist(req) => {
                         let pid = req.persist_id;
+                        let prewritten = self.prewritten_snapshots.remove(&pid);
                         if let Some(writer) = &self.wal_writer {
-                            if let Err(err) = writer.enqueue(req) {
+                            let res = match prewritten {
+                                Some(pw) => writer.enqueue_prewritten_snapshot(
+                                    req,
+                                    pw.tmp_file,
+                                    pw.bytes_written,
+                                ),
+                                None => writer.enqueue(req),
+                            };
+                            if let Err(err) = res {
                                 self.fatal_error = Some(err);
                                 effects.clear();
                                 return;
