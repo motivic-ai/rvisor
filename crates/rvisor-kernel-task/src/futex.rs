@@ -42,6 +42,9 @@ pub const FUTEX_WAKE: u32 = 1;
 pub const FUTEX_REQUEUE: u32 = 3;
 pub const FUTEX_CMP_REQUEUE: u32 = 4;
 pub const FUTEX_WAKE_OP: u32 = 5;
+pub const FUTEX_LOCK_PI: u32 = 6;
+pub const FUTEX_UNLOCK_PI: u32 = 7;
+pub const FUTEX_TRYLOCK_PI: u32 = 8;
 pub const FUTEX_WAIT_BITSET: u32 = 9;
 pub const FUTEX_WAKE_BITSET: u32 = 10;
 
@@ -96,6 +99,12 @@ pub const DEFAULT_FUTEX_BUCKETS: usize = 256;
 
 const KEY_KIND_PRIVATE: u32 = 0;
 const KEY_KIND_SHARED: u32 = 1;
+const KEY_KIND_SHARED_PRIVATE: u32 = 2;
+const KEY_KIND_SHARED_ANON: u32 = 3;
+const KEY_KIND_MASK: u32 = 0x7fff_ffff;
+const KEY_FLAG_PI: u32 = 0x8000_0000;
+/// Linux `EDEADLK` (35 on both arm64 and x86_64).
+const ERRNO_EDEADLK: Errno = Errno(35);
 
 // ============================================================================
 // Internal Table Kinds & Plain Row Types
@@ -152,30 +161,59 @@ impl FutexWaiterState {
     }
 
     #[inline]
+    fn from_pi_key(key: FutexKey, waiter_tid: u32, task: Handle<Task>) -> Self {
+        let (key_kind, key_id, key_addr) = key.encode();
+        Self {
+            key_kind: key_kind | KEY_FLAG_PI,
+            bitset: waiter_tid & FUTEX_TID_MASK,
+            key_id,
+            key_addr,
+            task,
+        }
+    }
+
+    #[inline]
+    const fn is_pi(&self) -> bool {
+        (self.key_kind & KEY_FLAG_PI) != 0
+    }
+
+    #[inline]
+    const fn pi_waiter_tid(&self) -> u32 {
+        self.bitset & FUTEX_TID_MASK
+    }
+
+    #[inline]
     fn key(&self) -> FutexKey {
-        if self.key_kind == KEY_KIND_PRIVATE {
-            FutexKey::Private {
+        match self.key_kind & KEY_KIND_MASK {
+            KEY_KIND_PRIVATE => FutexKey::Private {
                 address_space: Handle::from_u64(self.key_id),
                 uaddr: self.key_addr,
-            }
-        } else {
-            FutexKey::Shared {
+            },
+            KEY_KIND_SHARED_PRIVATE => FutexKey::SharedPrivate {
+                address_space: Handle::from_u64(self.key_id),
+                uaddr: self.key_addr,
+            },
+            KEY_KIND_SHARED_ANON => FutexKey::SharedAnon {
+                extent_id: self.key_id,
+                offset: self.key_addr,
+            },
+            _ => FutexKey::Shared {
                 backing_id: self.key_id,
                 offset: self.key_addr,
-            }
+            },
         }
     }
 
     #[inline]
     fn matches_key(&self, key: FutexKey) -> bool {
         let (kind, id, addr) = key.encode();
-        self.key_kind == kind && self.key_id == id && self.key_addr == addr
+        (self.key_kind & KEY_KIND_MASK) == kind && self.key_id == id && self.key_addr == addr
     }
 
     #[inline]
     fn set_key(&mut self, key: FutexKey) {
         let (kind, id, addr) = key.encode();
-        self.key_kind = kind;
+        self.key_kind = (self.key_kind & KEY_FLAG_PI) | kind;
         self.key_id = id;
         self.key_addr = addr;
     }
@@ -193,8 +231,17 @@ pub enum FutexKey {
         address_space: Handle<AddressSpace>,
         uaddr: u64,
     },
+    /// Non-private futex (`!FUTEX_PRIVATE_FLAG`) on a `MAP_PRIVATE` mapping:
+    /// scoped to `(address_space, uaddr)` (survives CoW, does not cross `fork()`),
+    /// distinct from [`Self::Private`] so mismatched `FUTEX_PRIVATE_FLAG` never wakes.
+    SharedPrivate {
+        address_space: Handle<AddressSpace>,
+        uaddr: u64,
+    },
     /// Shared-memory / file-backed futex, keyed by stable backing identity + aligned byte offset.
     Shared { backing_id: u64, offset: u64 },
+    /// Anonymous `MAP_SHARED` futex, keyed by materialized `ExtentId` + aligned byte offset.
+    SharedAnon { extent_id: u64, offset: u64 },
 }
 
 impl FutexKey {
@@ -202,17 +249,20 @@ impl FutexKey {
     #[inline]
     pub const fn addr(self) -> u64 {
         match self {
-            Self::Private { uaddr, .. } => uaddr,
-            Self::Shared { offset, .. } => offset,
+            Self::Private { uaddr, .. } | Self::SharedPrivate { uaddr, .. } => uaddr,
+            Self::Shared { offset, .. } | Self::SharedAnon { offset, .. } => offset,
         }
     }
 
-    /// Return the identity component (`address_space.to_u64()` or `backing_id`).
+    /// Return the identity component (`address_space.to_u64()`, `backing_id`, or `extent_id`).
     #[inline]
     pub const fn id(self) -> u64 {
         match self {
-            Self::Private { address_space, .. } => address_space.to_u64(),
+            Self::Private { address_space, .. } | Self::SharedPrivate { address_space, .. } => {
+                address_space.to_u64()
+            }
             Self::Shared { backing_id, .. } => backing_id,
+            Self::SharedAnon { extent_id, .. } => extent_id,
         }
     }
 
@@ -223,7 +273,12 @@ impl FutexKey {
                 address_space,
                 uaddr,
             } => (KEY_KIND_PRIVATE, address_space.to_u64(), uaddr),
+            Self::SharedPrivate {
+                address_space,
+                uaddr,
+            } => (KEY_KIND_SHARED_PRIVATE, address_space.to_u64(), uaddr),
             Self::Shared { backing_id, offset } => (KEY_KIND_SHARED, backing_id, offset),
+            Self::SharedAnon { extent_id, offset } => (KEY_KIND_SHARED_ANON, extent_id, offset),
         }
     }
 
@@ -377,6 +432,22 @@ impl RobustListState {
     pub const fn is_active(self) -> bool {
         self.head != 0 && self.len == ROBUST_LIST_HEAD_SIZE
     }
+}
+
+/// Outcome of phase 1 of `FUTEX_LOCK_PI` (atomic check/CAS + optional PI waiter enqueue).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PiLockBegin {
+    /// Lock was unowned and has been acquired atomically by the caller.
+    Acquired,
+    /// Lock is contended; `FUTEX_WAITERS` was set and the caller is queued as a PI waiter.
+    Queued(Handle<FutexWaiterKind>),
+}
+
+#[derive(Copy, Clone)]
+struct PiWaiterEntry {
+    waiter: Handle<FutexWaiterKind>,
+    tid: u32,
+    task: Handle<Task>,
 }
 
 /// Summary of work performed by [`FutexTable::exit_robust_list`].
@@ -533,6 +604,39 @@ impl FutexTable {
             .is_some_and(|w| w.load(Ordering::Acquire) != 0)
     }
 
+    /// Inspect waiters matching `key` in a locked bucket, returning `(has_ordinary, has_pi)`.
+    fn bucket_key_waiter_kinds(
+        &self,
+        guard: &RowWriteGuard<'_, FutexBucketKind>,
+        key: FutexKey,
+    ) -> (bool, bool) {
+        let mut cur = guard.read(&self.bucket_head).head;
+        let mut has_ordinary = false;
+        let mut has_pi = false;
+        while cur.is_valid() {
+            let next = self
+                .waiter_links
+                .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            if let Ok(st) =
+                self.waiter_state
+                    .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
+                && st.matches_key(key)
+            {
+                if st.is_pi() {
+                    has_pi = true;
+                } else {
+                    has_ordinary = true;
+                }
+                if has_ordinary && has_pi {
+                    break;
+                }
+            }
+            cur = next;
+        }
+        (has_ordinary, has_pi)
+    }
+
     /// `FUTEX_WAIT`: wait on `key` while `*uaddr == expected_val`, matching any
     /// wake bitset ([`FUTEX_BITSET_MATCH_ANY`]).
     #[allow(clippy::too_many_arguments)]
@@ -656,6 +760,13 @@ impl FutexTable {
                 return Err(FutexError::Errno(Errno::EAGAIN));
             }
 
+            let (_, has_pi) = self.bucket_key_waiter_kinds(&guard, key);
+            if has_pi {
+                drop(guard);
+                drop(draft);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
+
             let h = draft.publish();
             let mut list = *guard.read(&self.bucket_head);
             list.push_back_container(
@@ -742,9 +853,12 @@ impl FutexTable {
                 rec.args[0] = match k {
                     FutexKey::Private {
                         uaddr: final_uaddr, ..
+                    }
+                    | FutexKey::SharedPrivate {
+                        uaddr: final_uaddr, ..
                     } => final_uaddr,
-                    FutexKey::Shared { .. } if k == key => uaddr,
-                    FutexKey::Shared { offset, .. } => offset,
+                    FutexKey::Shared { .. } | FutexKey::SharedAnon { .. } if k == key => uaddr,
+                    FutexKey::Shared { offset, .. } | FutexKey::SharedAnon { offset, .. } => offset,
                 };
                 rec.args[1] = k.addr();
                 rec.args[3] = bitset as u64;
@@ -848,6 +962,10 @@ impl FutexTable {
         let mut to_wake = Vec::new();
         let woken = {
             let mut guard = self.lock_bucket(bucket_idx);
+            let (_, has_pi) = self.bucket_key_waiter_kinds(&guard, key);
+            if has_pi {
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
             self.wake_in_locked_bucket(&mut guard, key, max_wake, bitset, &mut to_wake)
         };
 
@@ -879,6 +997,7 @@ impl FutexTable {
                 self.waiter_state
                     .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
                 && st.matches_key(key)
+                && !st.is_pi()
                 && (st.bitset & bitset) != 0
             {
                 let task = st.task;
@@ -1057,6 +1176,13 @@ impl FutexTable {
                 }
             }
 
+            let (_, has_pi1) = self.bucket_key_waiter_kinds(&guard, key1);
+            let (_, has_pi2) = self.bucket_key_waiter_kinds(&guard, key2);
+            if has_pi1 || has_pi2 {
+                drop(guard);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
+
             let mut list = *guard.read(&self.bucket_head);
             let mut remaining = list.len();
             let mut cur = list.head;
@@ -1166,6 +1292,14 @@ impl FutexTable {
             };
             debug_assert_eq!(g_src.handle(), b1);
             debug_assert_eq!(g_dst.handle(), b2);
+
+            let (_, has_pi1) = self.bucket_key_waiter_kinds(g_src, key1);
+            let (_, has_pi2) = self.bucket_key_waiter_kinds(g_dst, key2);
+            if has_pi1 || has_pi2 {
+                drop(g_hi);
+                drop(g_lo);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
 
             let mut src_list = *g_src.read(&self.bucket_head);
             let mut dst_list = *g_dst.read(&self.bucket_head);
@@ -1315,6 +1449,12 @@ impl FutexTable {
 
         let woken_total = if idx1 == idx2 {
             let mut guard = self.lock_bucket(idx1);
+            if self.bucket_key_waiter_kinds(&guard, key1).1
+                || self.bucket_key_waiter_kinds(&guard, key2).1
+            {
+                drop(guard);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
             let oldval = match apply_futex_wake_op_atomic(mem, uaddr2, op, oparg_u32) {
                 Ok(v) => v,
                 Err(FutexMemError::WouldFault) => {
@@ -1359,6 +1499,22 @@ impl FutexTable {
                 .try_write_pair_checked(&self.buckets, b1, b2)
                 .expect("ascending bucket pair lock must follow LockLevel::FutexBucket order")
                 .expect("pre-allocated futex buckets must stay live");
+            let (has_pi_1, has_pi_2) = if b1.index < b2.index {
+                (
+                    self.bucket_key_waiter_kinds(&g_lo, key1).1,
+                    self.bucket_key_waiter_kinds(&g_hi, key2).1,
+                )
+            } else {
+                (
+                    self.bucket_key_waiter_kinds(&g_hi, key1).1,
+                    self.bucket_key_waiter_kinds(&g_lo, key2).1,
+                )
+            };
+            if has_pi_1 || has_pi_2 {
+                drop(g_hi);
+                drop(g_lo);
+                return Err(FutexError::Errno(Errno::EINVAL));
+            }
 
             let oldval = match apply_futex_wake_op_atomic(mem, uaddr2, op, oparg_u32) {
                 Ok(v) => v,
@@ -1413,6 +1569,634 @@ impl FutexTable {
             let _ = tasks.wake_task(task);
         }
         Ok(woken_total)
+    }
+
+    // =========================================================================
+    // Priority-Inheritance Futex Operations (`FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`)
+    // =========================================================================
+
+    /// Phase 1 of `FUTEX_LOCK_PI`: atomically inspect/CAS `*uaddr` under
+    /// `LockLevel::FutexBucket`, either acquiring immediately or setting
+    /// `FUTEX_WAITERS` and enqueueing a PI waiter.
+    ///
+    /// Caller may hold `LockLevel::AddressSpaceActive` shared (100 < 140) so
+    /// `mem` can perform lock-free atomic loads/CAS without CoW races. Never
+    /// blocks; if `PiLockBegin::Queued(h)` is returned, drop all locks and call
+    /// [`Self::futex_lock_pi_wait`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn futex_lock_pi_begin(
+        &self,
+        owner: &PrivateOwner<Task>,
+        key: FutexKey,
+        uaddr: u64,
+        caller_tid: u32,
+        mem: &impl GuestFutexMemory,
+        thread: &mut RegisteredThread,
+    ) -> Result<PiLockBegin, FutexError> {
+        let tid = caller_tid & FUTEX_TID_MASK;
+        if (key.addr() & 3) != 0 || (uaddr & 3) != 0 || tid == 0 {
+            return Err(FutexError::Errno(Errno::EINVAL));
+        }
+
+        let entry_locks = held_lock_count();
+        let task = owner.handle();
+        let bucket_idx = self.bucket_index(key);
+
+        let mut draft = self
+            .waiters
+            .alloc_draft(thread)
+            .map_err(|_| FutexError::Errno(Errno::ENOMEM))?;
+        self.waiter_state
+            .init(&mut draft, FutexWaiterState::from_pi_key(key, tid, task));
+        self.waiter_links.init(&mut draft, ListLinks::unlinked());
+        self.waiter_woken
+            .init(&draft, |w| w.store(0, Ordering::Relaxed));
+
+        let mut guard = self.lock_bucket(bucket_idx);
+        let (has_ordinary, has_pi) = self.bucket_key_waiter_kinds(&guard, key);
+        if has_ordinary {
+            drop(guard);
+            drop(draft);
+            return Err(FutexError::Errno(Errno::EINVAL));
+        }
+
+        loop {
+            let uval = match mem.load_u32_nonfaulting(uaddr) {
+                Ok(v) => v,
+                Err(FutexMemError::WouldFault) => {
+                    drop(guard);
+                    drop(draft);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(guard);
+                    drop(draft);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(guard);
+                    drop(draft);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            };
+
+            let owner_tid = uval & FUTEX_TID_MASK;
+            if owner_tid == tid {
+                drop(guard);
+                drop(draft);
+                return Err(FutexError::Errno(ERRNO_EDEADLK));
+            }
+
+            if owner_tid == 0 {
+                let new_val =
+                    tid | (uval & FUTEX_OWNER_DIED) | if has_pi { FUTEX_WAITERS } else { 0 };
+                match mem.cmpxchg_u32_nonfaulting(uaddr, uval, new_val) {
+                    Ok(Ok(_)) => {
+                        drop(guard);
+                        drop(draft);
+                        return Ok(PiLockBegin::Acquired);
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(FutexMemError::WouldFault) => {
+                        drop(guard);
+                        drop(draft);
+                        debug_assert_eq!(held_lock_count(), entry_locks);
+                        return Err(FutexError::WouldFault(uaddr));
+                    }
+                    Err(FutexMemError::Fault) => {
+                        drop(guard);
+                        drop(draft);
+                        return Err(FutexError::Errno(Errno::EFAULT));
+                    }
+                    Err(FutexMemError::Unaligned) => {
+                        drop(guard);
+                        drop(draft);
+                        return Err(FutexError::Errno(Errno::EINVAL));
+                    }
+                }
+            }
+
+            if (uval & FUTEX_WAITERS) == 0 {
+                match mem.cmpxchg_u32_nonfaulting(uaddr, uval, uval | FUTEX_WAITERS) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => continue,
+                    Err(FutexMemError::WouldFault) => {
+                        drop(guard);
+                        drop(draft);
+                        debug_assert_eq!(held_lock_count(), entry_locks);
+                        return Err(FutexError::WouldFault(uaddr));
+                    }
+                    Err(FutexMemError::Fault) => {
+                        drop(guard);
+                        drop(draft);
+                        return Err(FutexError::Errno(Errno::EFAULT));
+                    }
+                    Err(FutexMemError::Unaligned) => {
+                        drop(guard);
+                        drop(draft);
+                        return Err(FutexError::Errno(Errno::EINVAL));
+                    }
+                }
+            }
+
+            let h = draft.publish();
+            let mut list = *guard.read(&self.bucket_head);
+            list.push_back_container(
+                &mut guard,
+                &self.waiter_owner,
+                &self.waiters,
+                &self.waiter_links,
+                h,
+            );
+            *guard.write(&self.bucket_head) = list;
+            drop(guard);
+            return Ok(PiLockBegin::Queued(h));
+        }
+    }
+
+    /// Phase 2 of `FUTEX_LOCK_PI`: block with zero kernel locks held until
+    /// `FUTEX_UNLOCK_PI` transfers ownership, the deadline expires, or a
+    /// signal/stop interrupts the wait.
+    #[allow(clippy::too_many_arguments)]
+    pub fn futex_lock_pi_wait(
+        &self,
+        tasks: &TaskTables,
+        owner: &mut PrivateOwner<Task>,
+        waiter_handle: Handle<FutexWaiterKind>,
+        key: FutexKey,
+        uaddr: u64,
+        deadline: Option<Deadline>,
+        thread: &mut RegisteredThread,
+    ) -> Result<(), FutexError> {
+        debug_assert_eq!(held_lock_count(), 0);
+        let task = owner.handle();
+
+        if let Some(dl) = deadline {
+            tasks.restart_record_mut(owner).set_deadline(dl);
+        }
+
+        let wait_res = loop {
+            if self.is_waiter_woken(waiter_handle) {
+                break WaitResult::Woken;
+            }
+            let ticket = tasks.prepare_wait(task);
+            if self.is_waiter_woken(waiter_handle) {
+                break WaitResult::Woken;
+            }
+            match tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline) {
+                WaitResult::Woken => {
+                    if self.is_waiter_woken(waiter_handle) {
+                        break WaitResult::Woken;
+                    }
+                }
+                other => break other,
+            }
+        };
+
+        let (was_woken, final_key) = self.unqueue_waiter(waiter_handle, thread);
+
+        if was_woken {
+            if deadline.is_some() {
+                tasks.restart_record_mut(owner).clear_deadline();
+            }
+            return Ok(());
+        }
+
+        match wait_res {
+            WaitResult::Woken => {
+                if deadline.is_some() {
+                    tasks.restart_record_mut(owner).clear_deadline();
+                }
+                Ok(())
+            }
+            WaitResult::TimedOut => {
+                if deadline.is_some() {
+                    tasks.restart_record_mut(owner).clear_deadline();
+                }
+                Err(FutexError::Errno(Errno::ETIMEDOUT))
+            }
+            WaitResult::InterruptedBySignal => Err(FutexError::Errno(Errno::EINTR)),
+            WaitResult::InterruptedByStop => {
+                let rec = tasks.restart_record_mut(owner);
+                rec.flags |= RESTART_FLAG_ACTIVE;
+                rec.restart_kind = RestartKind::StopTheWorld.to_u32();
+                rec.set_bypass_seccomp(true);
+                if let Some(dl) = deadline {
+                    rec.set_deadline(dl);
+                }
+                let k = final_key.unwrap_or(key);
+                rec.args[0] = match k {
+                    FutexKey::Private {
+                        uaddr: final_uaddr, ..
+                    }
+                    | FutexKey::SharedPrivate {
+                        uaddr: final_uaddr, ..
+                    } => final_uaddr,
+                    FutexKey::Shared { .. } | FutexKey::SharedAnon { .. } if k == key => uaddr,
+                    FutexKey::Shared { offset, .. } | FutexKey::SharedAnon { offset, .. } => offset,
+                };
+                rec.args[1] = k.addr();
+                rec.pinned_aux = k.id();
+                Err(FutexError::InterruptedForStop)
+            }
+        }
+    }
+
+    /// `FUTEX_TRYLOCK_PI`: non-blocking PI acquire under `LockLevel::FutexBucket`.
+    /// Caller may hold `LockLevel::AddressSpaceActive` shared (100 < 140).
+    pub fn futex_trylock_pi_at(
+        &self,
+        key: FutexKey,
+        uaddr: u64,
+        caller_tid: u32,
+        mem: &impl GuestFutexMemory,
+    ) -> Result<(), FutexError> {
+        let tid = caller_tid & FUTEX_TID_MASK;
+        if (key.addr() & 3) != 0 || (uaddr & 3) != 0 || tid == 0 {
+            return Err(FutexError::Errno(Errno::EINVAL));
+        }
+
+        let entry_locks = held_lock_count();
+        let bucket_idx = self.bucket_index(key);
+        let guard = self.lock_bucket(bucket_idx);
+        let (has_ordinary, has_pi) = self.bucket_key_waiter_kinds(&guard, key);
+        if has_ordinary {
+            drop(guard);
+            return Err(FutexError::Errno(Errno::EINVAL));
+        }
+
+        loop {
+            let uval = match mem.load_u32_nonfaulting(uaddr) {
+                Ok(v) => v,
+                Err(FutexMemError::WouldFault) => {
+                    drop(guard);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            };
+
+            let owner_tid = uval & FUTEX_TID_MASK;
+            if owner_tid == tid {
+                drop(guard);
+                return Err(FutexError::Errno(ERRNO_EDEADLK));
+            }
+            if owner_tid != 0 {
+                drop(guard);
+                return Err(FutexError::Errno(Errno::EAGAIN));
+            }
+
+            let new_val = tid | (uval & FUTEX_OWNER_DIED) | if has_pi { FUTEX_WAITERS } else { 0 };
+            match mem.cmpxchg_u32_nonfaulting(uaddr, uval, new_val) {
+                Ok(Ok(_)) => {
+                    drop(guard);
+                    return Ok(());
+                }
+                Ok(Err(_)) => continue,
+                Err(FutexMemError::WouldFault) => {
+                    drop(guard);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            }
+        }
+    }
+
+    /// `FUTEX_UNLOCK_PI`: release PI futex owned by `caller_tid`, handing off
+    /// ownership to the next queued PI waiter (if any) and returning its task
+    /// handle so the caller can wake it after dropping `AddressSpaceActive`.
+    pub fn futex_unlock_pi_at(
+        &self,
+        key: FutexKey,
+        uaddr: u64,
+        caller_tid: u32,
+        mem: &impl GuestFutexMemory,
+    ) -> Result<Option<Handle<Task>>, FutexError> {
+        let tid = caller_tid & FUTEX_TID_MASK;
+        if (key.addr() & 3) != 0 || (uaddr & 3) != 0 || tid == 0 {
+            return Err(FutexError::Errno(Errno::EINVAL));
+        }
+
+        let entry_locks = held_lock_count();
+        let bucket_idx = self.bucket_index(key);
+        let mut guard = self.lock_bucket(bucket_idx);
+
+        // Scan waiters on `key`: reject if any ordinary waiter exists; find first
+        // PI waiter and whether another PI waiter follows it.
+        let mut first_pi: Option<(Handle<FutexWaiterKind>, u32, Handle<Task>)> = None;
+        let mut has_more_pi = false;
+        {
+            let mut cur = guard.read(&self.bucket_head).head;
+            while cur.is_valid() {
+                let next = self
+                    .waiter_links
+                    .try_read_from_write(&guard, &self.waiter_owner, &self.waiters, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+                if let Ok(st) = self.waiter_state.try_read_from_write(
+                    &guard,
+                    &self.waiter_owner,
+                    &self.waiters,
+                    cur,
+                ) && st.matches_key(key)
+                {
+                    if !st.is_pi() {
+                        drop(guard);
+                        return Err(FutexError::Errno(Errno::EINVAL));
+                    }
+                    if first_pi.is_none() {
+                        first_pi = Some((cur, st.pi_waiter_tid(), st.task));
+                    } else {
+                        has_more_pi = true;
+                    }
+                }
+                cur = next;
+            }
+        }
+
+        loop {
+            let uval = match mem.load_u32_nonfaulting(uaddr) {
+                Ok(v) => v,
+                Err(FutexMemError::WouldFault) => {
+                    drop(guard);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            };
+
+            if (uval & FUTEX_TID_MASK) != tid {
+                drop(guard);
+                return Err(FutexError::Errno(Errno::EPERM));
+            }
+
+            let new_val = match first_pi {
+                Some((_, next_tid, _)) => next_tid | if has_more_pi { FUTEX_WAITERS } else { 0 },
+                None => 0,
+            };
+
+            match mem.cmpxchg_u32_nonfaulting(uaddr, uval, new_val) {
+                Ok(Ok(_)) => {
+                    if let Some((waiter_h, _, waiter_task)) = first_pi {
+                        let mut list = *guard.read(&self.bucket_head);
+                        list.remove_container(
+                            &mut guard,
+                            &self.waiter_owner,
+                            &self.waiters,
+                            &self.waiter_links,
+                            waiter_h,
+                        );
+                        *guard.write(&self.bucket_head) = list;
+                        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, waiter_h) {
+                            flag.store(1, Ordering::Release);
+                        }
+                        drop(guard);
+                        return Ok(Some(waiter_task));
+                    }
+                    drop(guard);
+                    return Ok(None);
+                }
+                Ok(Err(_)) => continue,
+                Err(FutexMemError::WouldFault) => {
+                    drop(guard);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            }
+        }
+    }
+
+    fn find_first_pi_waiter_in_bucket(
+        &self,
+        guard: &RowWriteGuard<'_, FutexBucketKind>,
+        key: FutexKey,
+    ) -> (Option<PiWaiterEntry>, bool) {
+        let mut first_pi: Option<PiWaiterEntry> = None;
+        let mut has_more_pi = false;
+        let mut cur = guard.read(&self.bucket_head).head;
+        while cur.is_valid() {
+            let next = self
+                .waiter_links
+                .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            if let Ok(st) =
+                self.waiter_state
+                    .try_read_from_write(guard, &self.waiter_owner, &self.waiters, cur)
+                && st.matches_key(key)
+                && st.is_pi()
+            {
+                if first_pi.is_none() {
+                    first_pi = Some(PiWaiterEntry {
+                        waiter: cur,
+                        tid: st.pi_waiter_tid(),
+                        task: st.task,
+                    });
+                } else {
+                    has_more_pi = true;
+                }
+            }
+            cur = next;
+        }
+        (first_pi, has_more_pi)
+    }
+
+    fn dequeue_pi_waiter_in_bucket(
+        &self,
+        guard: &mut RowWriteGuard<'_, FutexBucketKind>,
+        waiter_h: Handle<FutexWaiterKind>,
+    ) {
+        let mut list = *guard.read(&self.bucket_head);
+        list.remove_container(
+            guard,
+            &self.waiter_owner,
+            &self.waiters,
+            &self.waiter_links,
+            waiter_h,
+        );
+        *guard.write(&self.bucket_head) = list;
+        if let Some(flag) = self.waiter_woken.get_guarded(&self.waiters, waiter_h) {
+            flag.store(1, Ordering::Release);
+        }
+    }
+
+    /// Mark a single robust futex word as `FUTEX_OWNER_DIED` if currently owned
+    /// by `tid`, and dequeue up to one waiter on `key` (or `alt_key`, e.g.
+    /// `FutexKey::Private` for `MAP_PRIVATE` robust futexes), returning it for
+    /// the caller to wake after releasing `AddressSpaceActive`.
+    ///
+    /// Handles both ordinary robust futexes and PI robust futexes: when a PI
+    /// waiter is queued on `key` or `alt_key`, atomically hands ownership to
+    /// `next_tid | FUTEX_OWNER_DIED | (FUTEX_WAITERS if more PI waiters)` and
+    /// dequeues that PI waiter.
+    ///
+    /// Safe to call while holding `LockLevel::AddressSpaceActive` shared (100 < 140).
+    pub fn mark_robust_futex_died_locked(
+        &self,
+        tid: u32,
+        key: FutexKey,
+        alt_key: Option<FutexKey>,
+        is_pi: bool,
+        uaddr: u64,
+        mem: &impl GuestFutexMemory,
+    ) -> Result<(bool, Option<Handle<Task>>), FutexError> {
+        let target_tid = tid & FUTEX_TID_MASK;
+        if (key.addr() & 3) != 0 || (uaddr & 3) != 0 || target_tid == 0 {
+            return Ok((false, None));
+        }
+
+        let entry_locks = held_lock_count();
+        let idx1 = self.bucket_index(key);
+        let alt = alt_key.filter(|k| *k != key);
+        let idx2 = alt.map(|k| self.bucket_index(k));
+
+        let run_cas = |g1: &mut RowWriteGuard<'_, FutexBucketKind>,
+                       g2: Option<&mut RowWriteGuard<'_, FutexBucketKind>>|
+         -> Result<(bool, Option<Handle<Task>>), FutexError> {
+            let (pi_from_primary, first_pi, has_more_pi) = {
+                let (fp1, more1) = self.find_first_pi_waiter_in_bucket(g1, key);
+                if fp1.is_some() {
+                    (true, fp1, more1)
+                } else if let Some(ak) = alt {
+                    let (fp2, more2) = match g2.as_deref() {
+                        Some(g_alt) => self.find_first_pi_waiter_in_bucket(g_alt, ak),
+                        None => self.find_first_pi_waiter_in_bucket(g1, ak),
+                    };
+                    (false, fp2, more2)
+                } else {
+                    (true, None, false)
+                }
+            };
+
+            loop {
+                let uval = match mem.load_u32_nonfaulting(uaddr) {
+                    Ok(v) => v,
+                    Err(FutexMemError::WouldFault) => {
+                        return Err(FutexError::WouldFault(uaddr));
+                    }
+                    Err(_) => return Ok((false, None)),
+                };
+                if (uval & FUTEX_TID_MASK) != target_tid {
+                    return Ok((false, None));
+                }
+                let nval = if let Some(pi) = first_pi {
+                    pi.tid | FUTEX_OWNER_DIED | if has_more_pi { FUTEX_WAITERS } else { 0 }
+                } else if is_pi {
+                    FUTEX_OWNER_DIED
+                } else {
+                    (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED
+                };
+                match mem.cmpxchg_u32_nonfaulting(uaddr, uval, nval) {
+                    Ok(Ok(_)) => {
+                        if let Some(pi) = first_pi {
+                            if pi_from_primary {
+                                self.dequeue_pi_waiter_in_bucket(g1, pi.waiter);
+                            } else if let Some(g_alt) = g2 {
+                                self.dequeue_pi_waiter_in_bucket(g_alt, pi.waiter);
+                            } else {
+                                self.dequeue_pi_waiter_in_bucket(g1, pi.waiter);
+                            }
+                            return Ok((true, Some(pi.task)));
+                        }
+                        if is_pi {
+                            return Ok((true, None));
+                        }
+                        let mut to_wake = Vec::new();
+                        let _ = self.wake_in_locked_bucket(
+                            g1,
+                            key,
+                            1,
+                            FUTEX_BITSET_MATCH_ANY,
+                            &mut to_wake,
+                        );
+                        if to_wake.is_empty()
+                            && let Some(ak) = alt
+                        {
+                            if let Some(g_alt) = g2 {
+                                let _ = self.wake_in_locked_bucket(
+                                    g_alt,
+                                    ak,
+                                    1,
+                                    FUTEX_BITSET_MATCH_ANY,
+                                    &mut to_wake,
+                                );
+                            } else {
+                                let _ = self.wake_in_locked_bucket(
+                                    g1,
+                                    ak,
+                                    1,
+                                    FUTEX_BITSET_MATCH_ANY,
+                                    &mut to_wake,
+                                );
+                            }
+                        }
+                        return Ok((true, to_wake.pop()));
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(FutexMemError::WouldFault) => {
+                        return Err(FutexError::WouldFault(uaddr));
+                    }
+                    Err(_) => return Ok((false, None)),
+                }
+            }
+        };
+
+        let result = match idx2 {
+            Some(i2) if i2 != idx1 => {
+                let b1 = self.bucket_handles[idx1];
+                let b2 = self.bucket_handles[i2];
+                let (mut g_lo, mut g_hi) = self
+                    .bucket_lock
+                    .try_write_pair_checked(&self.buckets, b1, b2)
+                    .expect("ascending bucket pair lock must follow LockLevel::FutexBucket order")
+                    .expect("pre-allocated futex buckets must stay live");
+                let r = if b1.index < b2.index {
+                    run_cas(&mut g_lo, Some(&mut g_hi))
+                } else {
+                    run_cas(&mut g_hi, Some(&mut g_lo))
+                };
+                drop(g_hi);
+                drop(g_lo);
+                r
+            }
+            _ => {
+                let mut guard = self.lock_bucket(idx1);
+                let r = run_cas(&mut guard, None);
+                drop(guard);
+                r
+            }
+        };
+        debug_assert_eq!(held_lock_count(), entry_locks);
+        result
     }
 
     // =========================================================================
