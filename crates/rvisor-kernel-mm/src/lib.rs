@@ -39,6 +39,7 @@ pub mod error;
 pub mod file_content;
 mod file_mm;
 mod guest_word;
+mod pinned;
 mod platform_ops;
 pub mod space;
 pub mod trampoline;
@@ -49,6 +50,7 @@ pub use device::{DeviceIo, DeviceMapping, DeviceRunInfo};
 pub use error::{FaultError, FaultResolution, MmError};
 pub use file_content::{FileBacking, FileContentInfo, FileExtentInit, PageInExtent, RmapEntry};
 pub use guest_word::ResolvedGuestWord;
+pub use pinned::PinnedGuestBacking;
 pub use space::{MmConfig, MmManager, VdsoConfig};
 pub use trampoline::{ARM64_SIGRETURN_TRAMPOLINE, TrampolineConfig, X86_64_SIGRETURN_TRAMPOLINE};
 pub use types::{

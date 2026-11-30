@@ -16,7 +16,7 @@ use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, ProcMemory, Vfs};
 use rvisor_kernel_mm::{
     DeviceMapping, FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager,
-    ResolvedGuestWord, VmaInfo, prot_from_abi,
+    PinnedGuestBacking, ResolvedGuestWord, VmaInfo, prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -256,6 +256,17 @@ pub trait GuestMm: Send + Sync {
     fn list_vmas(&self, _as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
         Err(MmError::Unsupported)
     }
+
+    /// Materialize and pin `[addr, addr + len)` as a single contiguous backing extent.
+    fn pin_backing(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _write: bool,
+    ) -> Result<PinnedGuestBacking, MmError> {
+        Err(MmError::Unsupported)
+    }
 }
 
 /// [`ProcMemory`] over a [`GuestMm`], for [`Vfs::set_proc_memory`]. Weak, so the
@@ -445,6 +456,17 @@ impl<P: Platform> GuestMm for MmManager<P> {
         len: usize,
     ) -> Result<(), MmError> {
         MmManager::zero_user(self, as_handle, guest_addr, len)
+    }
+
+    #[inline]
+    fn pin_backing(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        write: bool,
+    ) -> Result<PinnedGuestBacking, MmError> {
+        MmManager::pin_backing(self, as_handle, addr, len, write)
     }
 
     #[inline]
