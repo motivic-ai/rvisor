@@ -3403,3 +3403,230 @@ fn add_streaming_archive_extraction_budgets_and_collisions() {
         b"plain-other-file"
     );
 }
+
+#[test]
+fn add_archive_rejects_symlink_traversal_and_hardlink_escape() {
+    let mem = MemoryStore::new();
+    let opts = IngestOptions::default();
+
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .write_file("/etc/passwd", b"root:x:0:0::/root:/bin/sh\n".to_vec())
+        .unwrap();
+    base_ov.symlink("/out/pre_escape", "/etc").unwrap();
+    let base_id = apply_overlay_to_image(&mem, None, &base_ov, &opts)
+        .unwrap()
+        .image_id;
+
+    let run_add = |tar_data: &[u8]| {
+        let mut ctx_ov = ImageOverlay::new();
+        ctx_ov
+            .write_file("/Dockerfile", b"FROM base:1\nADD evil.tar /out/\n")
+            .unwrap();
+        ctx_ov.write_file("/evil.tar", tar_data.to_vec()).unwrap();
+        let ctx_id = apply_overlay_to_image(&mem, None, &ctx_ov, &opts)
+            .unwrap()
+            .image_id;
+        let spec = ImageBuildSpec::new(ctx_id).with_stage_base_blob("base:1", base_id);
+        ImageBuildExecutor::new(&mem).execute_spec(&spec)
+    };
+
+    // (a) Archive symlink `escape -> /etc` followed by regular file `escape/pwned`.
+    let sym_then_file = {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h_sym = tar::Header::new_gnu();
+        h_sym.set_entry_type(tar::EntryType::Symlink);
+        h_sym.set_size(0);
+        h_sym.set_cksum();
+        b.append_link(&mut h_sym, "escape", "/etc").unwrap();
+
+        let mut h_file = tar::Header::new_gnu();
+        h_file.set_size(3);
+        h_file.set_mode(0o644);
+        h_file.set_cksum();
+        b.append_data(&mut h_file, "escape/pwned", &b"pwn"[..])
+            .unwrap();
+        b.into_inner().unwrap()
+    };
+    let err = run_add(&sym_then_file)
+        .expect_err("tar writing through archive-created symlink must be rejected");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    // (b) Archive symlink `escape -> /etc` followed by hardlink targeting `escape/passwd`.
+    let sym_then_hardlink = {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h_sym = tar::Header::new_gnu();
+        h_sym.set_entry_type(tar::EntryType::Symlink);
+        h_sym.set_size(0);
+        h_sym.set_cksum();
+        b.append_link(&mut h_sym, "escape", "/etc").unwrap();
+
+        let mut h_link = tar::Header::new_gnu();
+        h_link.set_entry_type(tar::EntryType::Link);
+        h_link.set_size(0);
+        h_link.set_cksum();
+        b.append_link(&mut h_link, "stolen", "escape/passwd")
+            .unwrap();
+        b.into_inner().unwrap()
+    };
+    let err = run_add(&sym_then_hardlink)
+        .expect_err("tar hardlinking through archive-created symlink must be rejected");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    // (c) Hardlink-to-symlink chain: `escape -> /etc`, hardlink `alias -> escape`, then `alias/pwned`.
+    let hardlink_symlink_chain = {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h_sym = tar::Header::new_gnu();
+        h_sym.set_entry_type(tar::EntryType::Symlink);
+        h_sym.set_size(0);
+        h_sym.set_cksum();
+        b.append_link(&mut h_sym, "escape", "/etc").unwrap();
+
+        let mut h_link = tar::Header::new_gnu();
+        h_link.set_entry_type(tar::EntryType::Link);
+        h_link.set_size(0);
+        h_link.set_cksum();
+        b.append_link(&mut h_link, "alias", "escape").unwrap();
+
+        let mut h_file = tar::Header::new_gnu();
+        h_file.set_size(3);
+        h_file.set_mode(0o644);
+        h_file.set_cksum();
+        b.append_data(&mut h_file, "alias/pwned", &b"pwn"[..])
+            .unwrap();
+        b.into_inner().unwrap()
+    };
+    let err = run_add(&hardlink_symlink_chain)
+        .expect_err("tar traversing hardlinked symlink alias must be rejected");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    // (d) Traversing a pre-existing symlink under `dest_root` in the base image.
+    let pre_existing_escape = tar_bytes(&[("pre_escape/pwned", b"pwn")]);
+    let err = run_add(&pre_existing_escape)
+        .expect_err("tar writing through pre-existing symlink below dest_root must be rejected");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+}
+
+#[test]
+fn purged_step_build_index_falls_back_to_cold_cache_miss() {
+    let tmp = TempDir::new("purged-step-cache-index");
+    let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
+    let shared: Arc<LocalDirStore> = arena.shared_store();
+    let family_id = FamilyId(0xB01D_0099);
+    let step_overlay1 = arena.overlay_store(family_id).expect("overlay store 1");
+    let opts = IngestOptions::default().with_blob_cap(2 * 1024 * 1024);
+
+    let base_img = ingest_single_binary(
+        shared.as_ref(),
+        "/bin/sh",
+        b"sh",
+        ImageConfig::default(),
+        &opts,
+    )
+    .expect("base img");
+
+    let ctx_dir = tmp.path().join("ctx");
+    fs::create_dir_all(ctx_dir.join("src")).unwrap();
+    let df = "\
+FROM base:1 AS builder
+WORKDIR /src
+COPY src/input.txt /src/input.txt
+RUN heavy-build
+
+FROM scratch
+COPY --from=builder /out/app /bin/app
+";
+    fs::write(ctx_dir.join("Dockerfile"), df).unwrap();
+    fs::write(ctx_dir.join("src/input.txt"), b"seed-input").unwrap();
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &opts).expect("ctx");
+
+    // Build 1: populates `step_build_index_id` in the ephemeral family store.
+    let runner1 = MockBuildRunner::new();
+    let spec1 = ImageBuildSpec::new(ctx.image_id).with_stage_base_blob("base:1", base_img.image_id);
+    let res1 = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_store(step_overlay1.as_ref())
+        .with_step_runner(&runner1)
+        .with_ingest_options(opts.clone())
+        .execute_spec(&spec1)
+        .expect("build 1");
+    assert_eq!(runner1.count(), 1);
+    let step_idx1 = res1
+        .step_build_index_id
+        .expect("step_store build must emit step_build_index_id");
+
+    // Purge the family prefix, removing `step_idx1` and all family-only step snapshots.
+    arena.delete_family_prefix(family_id).expect("purge family");
+    assert!(shared.head(&step_idx1).unwrap().is_none());
+
+    // Build 2 with the now-purged `step_idx1`: must degrade cleanly to a cold cache miss rather
+    // than failing with `BlobError::NotFound`.
+    let step_overlay2 = arena.overlay_store(family_id).expect("overlay store 2");
+    let runner2 = MockBuildRunner::new();
+    let spec2 = ImageBuildSpec::new(ctx.image_id)
+        .with_stage_base_blob("base:1", base_img.image_id)
+        .with_cache_index(step_idx1);
+    let res2 = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_store(step_overlay2.as_ref())
+        .with_step_runner(&runner2)
+        .with_ingest_options(opts)
+        .execute_spec(&spec2)
+        .expect("rebuild after family purge must succeed via cache miss");
+    assert_eq!(runner2.count(), 1, "purged cache must re-execute RUN step");
+    assert_eq!(res2.cache_hits, 0);
+    assert_eq!(res2.final_image_id, res1.final_image_id);
+}
+
+#[test]
+fn workdir_rejects_dangling_symlink_without_clobbering() {
+    let mem = MemoryStore::new();
+    let opts = IngestOptions::default();
+
+    let mut base_ov = ImageOverlay::new();
+    base_ov.symlink("/app", "/nonexistent").unwrap();
+    base_ov
+        .mkdir("/real_dir", OverlayNodeMeta::default_dir())
+        .unwrap();
+    base_ov.symlink("/good", "/real_dir").unwrap();
+    let base_id = apply_overlay_to_image(&mem, None, &base_ov, &opts)
+        .unwrap()
+        .image_id;
+
+    // 1. `WORKDIR /app/sub` and `WORKDIR /app` must error instead of clobbering `/app -> /nonexistent`.
+    for df in [
+        "FROM base:1\nWORKDIR /app/sub\n",
+        "FROM base:1\nWORKDIR /app\n",
+    ] {
+        let mut ctx_ov = ImageOverlay::new();
+        ctx_ov.write_file("/Dockerfile", df.as_bytes()).unwrap();
+        let ctx_id = apply_overlay_to_image(&mem, None, &ctx_ov, &opts)
+            .unwrap()
+            .image_id;
+        let spec = ImageBuildSpec::new(ctx_id).with_stage_base_blob("base:1", base_id);
+        let err = ImageBuildExecutor::new(&mem)
+            .execute_spec(&spec)
+            .expect_err("WORKDIR through dangling symlink must fail");
+        assert!(matches!(err, ImageError::BuildPlan(_)), "{err:?}");
+    }
+
+    // 2. `WORKDIR /good/sub` through a symlink pointing to an existing directory succeeds and
+    //    preserves the symlink `/good -> /real_dir`.
+    let mut ctx_ok = ImageOverlay::new();
+    ctx_ok
+        .write_file(
+            "/Dockerfile",
+            b"FROM base:1\nUSER 1000:1001\nWORKDIR /good/sub\n",
+        )
+        .unwrap();
+    let ctx_ok_id = apply_overlay_to_image(&mem, None, &ctx_ok, &opts)
+        .unwrap()
+        .image_id;
+    let res = ImageBuildExecutor::new(&mem)
+        .execute_spec(&ImageBuildSpec::new(ctx_ok_id).with_stage_base_blob("base:1", base_id))
+        .expect("WORKDIR through valid dir symlink should succeed");
+    let r = ImageReader::load(&mem, &res.final_image_id).unwrap();
+    let good_ino = r.resolve_path_follow("/good", false).unwrap().unwrap();
+    assert_eq!(r.getattr(good_ino).unwrap().kind, InodeKind::Symlink);
+    assert_eq!(r.readlink(good_ino).unwrap(), b"/real_dir");
+    let sub_attr = attr(&r, "/real_dir/sub");
+    assert_eq!((sub_attr.uid, sub_attr.gid), (1000, 1001));
+}

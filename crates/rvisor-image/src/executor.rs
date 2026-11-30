@@ -297,6 +297,13 @@ pub struct ImageBuildResult {
     /// when configured, retaining every builder-stage and intermediate step snapshot resident in
     /// `step_store` for warm rebuilds within the same build family. `None` when no `step_store`
     /// is configured (in which case [`Self::build_index_id`] already holds every step).
+    ///
+    /// **Important:** Callers must **not** persist an [`ImageBuildSpec`] (`RVBS`) in
+    /// `shared_store` with `cache_index_blob = Some(step_build_index_id)`, because
+    /// [`ImageBuildSpec::to_envelope`] interns `cache_index_blob` into `IndexEnvelope::refs` and
+    /// `step_build_index_id` is only resident in the ephemeral `step_store`. Pass it only to an
+    /// in-memory `ImageBuildSpec` executed via [`ImageBuildExecutor::execute_spec`] (or use
+    /// [`Self::build_index_id`] when persisting a spec in `shared_store`).
     pub step_build_index_id: Option<BlobId>,
     /// Ordered execution record for every step across all reachable stages.
     pub step_records: Vec<ExecutedStepRecord>,
@@ -435,9 +442,15 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
         };
 
         // 1. Load build context (`RVIM`) and optional warm `BuildIndex` (`RVBI`).
+        //    If the cache index blob is missing (for example, an ephemeral `step_store` family
+        //    prefix was purged), treat it as a cold cache miss rather than failing the build.
         let context_reader = ImageReader::load(&active_store, &spec.context_blob)?;
         let warm_index = match spec.cache_index_blob {
-            Some(ref id) if !spec.no_cache => BuildIndex::load(&active_store, id)?,
+            Some(ref id) if !spec.no_cache => match BuildIndex::load(&active_store, id) {
+                Ok(idx) => idx,
+                Err(ImageError::Blob(BlobError::NotFound(_))) => BuildIndex::new(),
+                Err(err) => return Err(err),
+            },
             _ => BuildIndex::new(),
         };
 
@@ -908,14 +921,18 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                         for comp in wd.split('/').filter(|c| !c.is_empty()) {
                             prefix.push('/');
                             prefix.push_str(comp);
-                            match base_reader.and_then(|r| kind_at(r, &prefix)) {
-                                Some(kind) if kind.is_dir() => {}
-                                Some(_) => {
+                            let status = match base_reader {
+                                Some(r) => workdir_prefix_status(r, &prefix)?,
+                                None => WorkdirPrefixStatus::Missing,
+                            };
+                            match status {
+                                WorkdirPrefixStatus::ExistingDir => {}
+                                WorkdirPrefixStatus::NotADir => {
                                     return Err(ImageError::BuildPlan(format!(
                                         "WORKDIR {wd:?} exists and is not a directory"
                                     )));
                                 }
-                                None => {
+                                WorkdirPrefixStatus::Missing => {
                                     let meta = match dir_meta {
                                         Some(m) => m,
                                         None => {
@@ -1033,6 +1050,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
 
         let mut extra_data_blobs = 0usize;
         let mut extra_data_bytes = 0u64;
+        let mut staged_symlinks: HashSet<String> = HashSet::new();
 
         for (dest_path, entry) in &copy_plan.entries {
             let (ino, named, link_to) = match entry {
@@ -1090,11 +1108,13 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 let (blobs, bytes) = extract_add_archive(
                     active_store,
                     src_reader,
+                    base_reader,
                     ino,
                     is_gzip,
                     &copy_plan.abs_dest,
                     (chown_override, chmod_override),
                     &mut overlay,
+                    &mut staged_symlinks,
                     &self.ingest_options,
                     &self.add_archive_budgets,
                 )?;
@@ -1103,8 +1123,14 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 continue;
             }
             if let Some(first) = link_to {
+                if staged_symlinks.contains(first) {
+                    staged_symlinks.insert(dest_path.clone());
+                }
                 overlay.link(dest_path, first)?;
                 continue;
+            }
+            if inode.kind.is_symlink() {
+                staged_symlinks.insert(dest_path.clone());
             }
             copy_inode(
                 &mut overlay,
@@ -1219,7 +1245,7 @@ impl<S: BlobStore + ?Sized> Read for ImageFileReader<'_, S> {
         }
 
         if self.ext_idx >= self.extents.len() {
-            let n = ((self.file_size - self.pos) as usize).min(out.len());
+            let n = (self.file_size - self.pos).min(out.len() as u64) as usize;
             out[..n].fill(0);
             self.pos += n as u64;
             return Ok(n);
@@ -1227,7 +1253,7 @@ impl<S: BlobStore + ?Sized> Read for ImageFileReader<'_, S> {
 
         let ext = &self.extents[self.ext_idx];
         if self.pos < ext.file_offset {
-            let n = ((ext.file_offset - self.pos) as usize).min(out.len());
+            let n = (ext.file_offset - self.pos).min(out.len() as u64) as usize;
             out[..n].fill(0);
             self.pos += n as u64;
             return Ok(n);
@@ -1265,7 +1291,7 @@ impl<S: BlobStore + ?Sized> Read for ImageFileReader<'_, S> {
 
 enum TarStream<R: Read> {
     Raw(R),
-    Gzip(Box<GzDecoder<R>>),
+    Gzip(Box<GzDecoder<BoundedStreamReader<R>>>),
 }
 
 impl<R: Read> Read for TarStream<R> {
@@ -1424,25 +1450,86 @@ fn normalize_tar_dest_path(
     Ok(Some(full))
 }
 
+fn is_symlink_in_base(base_reader: Option<&ImageReader>, path: &str) -> Result<bool, ImageError> {
+    let Some(base) = base_reader else {
+        return Ok(false);
+    };
+    match base.resolve_path_follow(path, false) {
+        Ok(Some(ino)) => Ok(base.getattr(ino)?.kind.is_symlink()),
+        Ok(None) | Err(ImageError::NotADirectory(_)) => Ok(false),
+        Err(ImageError::SymlinkLoop) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+/// Reject any archive entry path or hardlink target whose strict parent prefix below `dest_root`
+/// traverses a symlink (either staged by this `ADD` step/archive or already present in
+/// `base_reader`), preventing symlink-traversal escapes outside `dest_root`.
+fn check_no_symlink_parent_traversal(
+    full_path: &str,
+    dest_root: &str,
+    staged_symlinks: &HashSet<String>,
+    base_reader: Option<&ImageReader>,
+    label: &str,
+) -> Result<(), ImageError> {
+    let dest_prefix = if dest_root == "/" {
+        ""
+    } else {
+        dest_root.trim_end_matches('/')
+    };
+    let rel = full_path
+        .strip_prefix(dest_prefix)
+        .and_then(|s| s.strip_prefix('/'))
+        .unwrap_or("");
+    let mut prefix = dest_prefix.to_owned();
+    let mut comps = rel.split('/').peekable();
+    while let Some(comp) = comps.next() {
+        if comps.peek().is_none() {
+            break;
+        }
+        prefix.push('/');
+        prefix.push_str(comp);
+        if staged_symlinks.contains(&prefix) {
+            return Err(ImageError::InvalidArchive(format!(
+                "ADD archive {label} {full_path:?} traverses symlink {prefix:?}"
+            )));
+        }
+        if is_symlink_in_base(base_reader, &prefix)? {
+            return Err(ImageError::InvalidArchive(format!(
+                "ADD archive {label} {full_path:?} traverses existing symlink {prefix:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_add_archive<S: BlobStore + ?Sized>(
     store: &S,
     src_reader: &ImageReader,
+    base_reader: Option<&ImageReader>,
     archive_ino: ImageInodeId,
     is_gzip: bool,
     dest_root: &str,
     (chown, chmod): CopyOverrides<'_>,
     overlay: &mut ImageOverlay,
+    staged_symlinks: &mut HashSet<String>,
     ingest_options: &IngestOptions,
     budgets: &AddArchiveBudgets,
 ) -> Result<(usize, u64), ImageError> {
     let file_reader = ImageFileReader::new(store, src_reader, archive_ino)?;
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
     let stream = if is_gzip {
-        TarStream::Gzip(Box::new(GzDecoder::new(file_reader)))
+        let bounded_compressed = BoundedStreamReader {
+            inner: file_reader,
+            max_bytes: budgets.max_decompressed_bytes,
+            read_bytes: 0,
+            limit_exceeded: Arc::clone(&limit_exceeded),
+        };
+        TarStream::Gzip(Box::new(GzDecoder::new(bounded_compressed)))
     } else {
         TarStream::Raw(file_reader)
     };
-    let limit_exceeded = Arc::new(AtomicBool::new(false));
     let bounded = BoundedStreamReader {
         inner: stream,
         max_bytes: budgets.max_decompressed_bytes,
@@ -1504,6 +1591,13 @@ fn extract_add_archive<S: BlobStore + ?Sized>(
                 "ADD archive contains non-directory entry at root path".into(),
             ));
         };
+        check_no_symlink_parent_traversal(
+            &full_dest,
+            dest_root,
+            staged_symlinks,
+            base_reader,
+            "entry path",
+        )?;
 
         let is_dir = entry_type == EntryType::Directory;
         let header = entry.header();
@@ -1571,7 +1665,7 @@ fn extract_add_archive<S: BlobStore + ?Sized>(
                     let mut extents = Vec::new();
                     let mut file_offset = 0u64;
                     let mut remaining = size;
-                    let mut chunk = vec![0u8; ingest_options.blob_cap.min(size as usize)];
+                    let mut chunk = vec![0u8; (ingest_options.blob_cap as u64).min(size) as usize];
                     while remaining > 0 {
                         let want = remaining.min(chunk.len() as u64) as usize;
                         entry.read_exact(&mut chunk[..want]).map_err(map_io)?;
@@ -1622,6 +1716,7 @@ fn extract_add_archive<S: BlobStore + ?Sized>(
                         "ADD archive symlink {full_dest:?} target contains NUL byte"
                     )));
                 }
+                staged_symlinks.insert(full_dest.clone());
                 ops.push(ExtractedOp::Symlink {
                     path: full_dest,
                     meta,
@@ -1644,6 +1739,18 @@ fn extract_add_archive<S: BlobStore + ?Sized>(
                         "ADD archive hardlink {full_dest:?} targets root"
                     )));
                 };
+                check_no_symlink_parent_traversal(
+                    &full_target,
+                    dest_root,
+                    staged_symlinks,
+                    base_reader,
+                    "hardlink target",
+                )?;
+                if staged_symlinks.contains(&full_target)
+                    || is_symlink_in_base(base_reader, &full_target)?
+                {
+                    staged_symlinks.insert(full_dest.clone());
+                }
                 ops.push(ExtractedOp::Hardlink {
                     path: full_dest,
                     target: full_target,
@@ -1963,6 +2070,47 @@ fn effective_step(step: &BuildStep, base_workdir: &str, base: Option<&ImageReade
         _ => {}
     }
     step
+}
+
+enum WorkdirPrefixStatus {
+    Missing,
+    ExistingDir,
+    NotADir,
+}
+
+/// Inspect a `WORKDIR` prefix without clobbering existing dangling symlinks:
+/// - `Missing` only when no directory entry exists at `prefix` (nofollow);
+/// - `ExistingDir` when `prefix` is a directory or a symlink resolving to an existing directory;
+/// - `NotADir` when `prefix` is a non-directory, a dangling symlink, a symlink to a non-directory,
+///   or a symlink loop.
+fn workdir_prefix_status(
+    reader: &ImageReader,
+    prefix: &str,
+) -> Result<WorkdirPrefixStatus, ImageError> {
+    let ino = match reader.resolve_path_follow(prefix, false) {
+        Ok(Some(ino)) => ino,
+        Ok(None) => return Ok(WorkdirPrefixStatus::Missing),
+        Err(ImageError::NotADirectory(_) | ImageError::SymlinkLoop) => {
+            return Ok(WorkdirPrefixStatus::NotADir);
+        }
+        Err(err) => return Err(err),
+    };
+    let kind = reader.getattr(ino)?.kind;
+    if kind.is_dir() {
+        return Ok(WorkdirPrefixStatus::ExistingDir);
+    }
+    if kind.is_symlink() {
+        return match reader.resolve_path_follow(prefix, true) {
+            Ok(Some(target_ino)) if reader.getattr(target_ino)?.kind.is_dir() => {
+                Ok(WorkdirPrefixStatus::ExistingDir)
+            }
+            Ok(_) | Err(ImageError::NotADirectory(_) | ImageError::SymlinkLoop) => {
+                Ok(WorkdirPrefixStatus::NotADir)
+            }
+            Err(err) => Err(err),
+        };
+    }
+    Ok(WorkdirPrefixStatus::NotADir)
 }
 
 fn kind_at(reader: &ImageReader, path: &str) -> Option<InodeKind> {
