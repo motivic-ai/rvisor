@@ -5,7 +5,7 @@ pub mod linux;
 pub mod portable;
 
 #[cfg(target_os = "linux")]
-pub use linux::LinuxHost;
+pub use linux::{ExportedRegion, LinuxHost};
 pub use portable::PortableHost;
 
 use std::collections::HashMap;
@@ -127,6 +127,14 @@ impl BackingRegistry {
     #[inline]
     pub fn next_id() -> u64 {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Ensure all subsequent [`Self::next_id`] allocations return values strictly
+    /// greater than `id` (used when importing exact `RegionId`s during live handover).
+    #[inline]
+    pub fn reserve_id_up_to(id: u64) {
+        let next = id.saturating_add(1);
+        NEXT_ID.fetch_max(next, Ordering::Relaxed);
     }
 
     /// Register a backing descriptor under `id`.
@@ -251,6 +259,49 @@ impl BackingRegistry {
     pub(crate) fn device(&self, device_id: u32) -> Option<Arc<OwnedFd>> {
         let table = self.devices.read().unwrap_or_else(|e| e.into_inner());
         table.fds.get(&device_id).cloned()
+    }
+
+    /// Duplicate every registered host device descriptor with `F_DUPFD_CLOEXEC` for
+    /// live Blue -> Green handover, sorted by `device_id`.
+    #[cfg(target_os = "linux")]
+    pub fn export_devices(&self) -> std::io::Result<Vec<(u32, std::os::fd::OwnedFd)>> {
+        use std::os::fd::FromRawFd;
+
+        let table = self.devices.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(table.fds.len());
+        for (&id, fd) in &table.fds {
+            let dup = crate::sys::fcntl_dupfd_cloexec(fd.as_raw_fd())
+                .map_err(std::io::Error::from_raw_os_error)?;
+            // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a fresh owned file descriptor.
+            out.push((id, unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) }));
+        }
+        out.sort_unstable_by_key(|(id, _)| *id);
+        Ok(out)
+    }
+
+    /// Import a host device descriptor under an exact `device_id` during live handover.
+    ///
+    /// Fails closed with [`std::io::ErrorKind::InvalidInput`] if `device_id == 0` or
+    /// [`std::io::ErrorKind::AlreadyExists`] if `device_id` is already registered, and
+    /// advances `last_id` so future [`Self::register_device`] calls never collide.
+    #[cfg(target_os = "linux")]
+    pub fn import_device(&self, device_id: u32, fd: std::os::fd::OwnedFd) -> std::io::Result<()> {
+        use std::os::fd::IntoRawFd;
+
+        if device_id == 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut table = self.devices.write().unwrap_or_else(|e| e.into_inner());
+        if table.fds.contains_key(&device_id) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        table
+            .fds
+            .insert(device_id, Arc::new(OwnedFd::new(fd.into_raw_fd())));
+        if device_id > table.last_id {
+            table.last_id = device_id;
+        }
+        Ok(())
     }
 
     /// Return the number of currently registered backings.

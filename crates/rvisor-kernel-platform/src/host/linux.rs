@@ -73,9 +73,26 @@ struct OwnedRegion {
     base: usize,
     len: usize,
     kind: RegionKind,
+    fd_offset: u64,
+    source_id: Option<u64>,
     /// Keeps the backing file descriptor open for the lifetime of fd-backed regions
     /// (`SharedMemfd` and `PrivateFile`). `None` for fd-free `PrivateAnon` regions.
     fd: Option<Arc<OwnedFd>>,
+}
+
+/// Exported fd-backed [`LinuxHost`] region for Blue -> Green live handover.
+///
+/// Covers `RegionKind::SharedMemfd` and `RegionKind::PrivateFile` regions.
+/// `RegionKind::PrivateAnon` regions are not fd-backed and cannot be mapped into a
+/// stub process, so they are skipped by [`LinuxHost::export_regions`].
+#[derive(Debug)]
+pub struct ExportedRegion {
+    pub region_id: RegionId,
+    pub kind: RegionKind,
+    pub fd_offset: u64,
+    pub len: u64,
+    pub source_id: Option<u64>,
+    pub fd: std::os::fd::OwnedFd,
 }
 
 struct ReadonlySource {
@@ -224,6 +241,141 @@ impl LinuxHost {
         Ok(())
     }
 
+    /// Export all fd-backed regions (`SharedMemfd` and `PrivateFile`) by duplicating
+    /// their descriptors with `F_DUPFD_CLOEXEC`, sorted by `region_id`.
+    ///
+    /// `PrivateAnon` regions have no underlying descriptor and are never mappable into
+    /// a stub, so they are omitted.
+    pub fn export_regions(&self) -> Result<Vec<ExportedRegion>, HostError> {
+        use std::os::fd::FromRawFd;
+
+        let regions = self.regions.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (&region_id, owned) in &*regions {
+            if owned.kind == RegionKind::PrivateAnon {
+                continue;
+            }
+            let Some(ref fd_arc) = owned.fd else {
+                continue;
+            };
+            let dup = sys::fcntl_dupfd_cloexec(fd_arc.as_raw_fd()).map_err(errno_to_host)?;
+            // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a fresh owned file descriptor.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
+            out.push(ExportedRegion {
+                region_id,
+                kind: owned.kind,
+                fd_offset: owned.fd_offset,
+                len: owned.len as u64,
+                source_id: owned.source_id,
+                fd,
+            });
+        }
+        out.sort_unstable_by_key(|r| r.region_id.0);
+        Ok(out)
+    }
+
+    /// Import an [`ExportedRegion`] into this [`LinuxHost`] and its [`BackingRegistry`]
+    /// under its exact `region_id`.
+    ///
+    /// Maps `MAP_SHARED` for `RegionKind::SharedMemfd` and `MAP_PRIVATE` for
+    /// `RegionKind::PrivateFile`, fails closed with `HostError::Io(EEXIST)` on
+    /// `RegionId` collision, and advances the global ID generator past `region_id` so
+    /// subsequent allocations never collide.
+    pub fn import_region(&self, exported: ExportedRegion) -> Result<HostRegion, HostError> {
+        let len = usize::try_from(exported.len).map_err(|_| HostError::InvalidArgument)?;
+        if exported.region_id.0 == 0
+            || len == 0
+            || !len.is_multiple_of(self.page_size)
+            || !exported.fd_offset.is_multiple_of(self.page_size as u64)
+        {
+            return Err(HostError::InvalidArgument);
+        }
+        let end_off = exported
+            .fd_offset
+            .checked_add(exported.len)
+            .ok_or(HostError::InvalidArgument)?;
+        if i64::try_from(end_off).is_err() {
+            return Err(HostError::InvalidArgument);
+        }
+        let map_flags = match exported.kind {
+            RegionKind::SharedMemfd => MAP_SHARED as usize,
+            RegionKind::PrivateFile => MAP_PRIVATE as usize,
+            RegionKind::PrivateAnon => return Err(HostError::InvalidArgument),
+        };
+
+        // Fail fast on collision before creating a host mapping.
+        {
+            let regions = self.regions.read().unwrap_or_else(|e| e.into_inner());
+            if regions.contains_key(&exported.region_id)
+                || self.registry.get(exported.region_id).is_some()
+            {
+                return Err(HostError::Io(Errno::EEXIST.raw()));
+            }
+        }
+
+        let raw_fd = exported.fd.as_raw_fd();
+        // SAFETY: `addr == 0` requests a fresh kernel-chosen mapping of the transferred fd.
+        let base = unsafe {
+            sys::mmap(
+                0,
+                len,
+                (PROT_READ | PROT_WRITE) as usize,
+                map_flags,
+                raw_fd,
+                exported.fd_offset,
+            )
+        }
+        .map_err(errno_to_host)?;
+
+        if exported.kind == RegionKind::PrivateFile {
+            // SAFETY: `[base, base + len)` was just mapped above.
+            let _ = unsafe { sys::madvise(base, len, sys::MADV_NOHUGEPAGE) };
+        }
+
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
+        if regions.contains_key(&exported.region_id)
+            || self.registry.get(exported.region_id).is_some()
+        {
+            // SAFETY: Unmap the mapping we just created on race collision.
+            let _ = unsafe { sys::munmap(base, len) };
+            return Err(HostError::Io(Errno::EEXIST.raw()));
+        }
+
+        let owned_fd = Arc::new(OwnedFd::new(exported.fd.into_raw_fd()));
+        self.registry.register_owned(
+            exported.region_id,
+            BackingEntry {
+                fd: owned_fd.as_raw_fd(),
+                fd_offset: exported.fd_offset,
+                base,
+                len,
+                kind: exported.kind,
+            },
+            Some(Arc::clone(&owned_fd)),
+        );
+        regions.insert(
+            exported.region_id,
+            OwnedRegion {
+                base,
+                len,
+                kind: exported.kind,
+                fd_offset: exported.fd_offset,
+                source_id: exported.source_id,
+                fd: Some(owned_fd),
+            },
+        );
+        BackingRegistry::reserve_id_up_to(exported.region_id.0);
+        if let Some(sid) = exported.source_id {
+            BackingRegistry::reserve_id_up_to(sid);
+        }
+
+        Ok(HostRegion {
+            id: exported.region_id,
+            base,
+            len,
+        })
+    }
+
     /// Return (opening lazily on first call) the `/proc/self/pagemap` fd.
     fn get_pagemap_fd(&self) -> Result<i32, HostError> {
         let existing = self.pagemap_fd.load(Ordering::Acquire);
@@ -325,6 +477,8 @@ impl Host for LinuxHost {
                     base,
                     len: aligned_len,
                     kind: RegionKind::PrivateAnon,
+                    fd_offset: 0,
+                    source_id: None,
                     fd: None,
                 },
             );
@@ -383,6 +537,8 @@ impl Host for LinuxHost {
                 base,
                 len: aligned_len,
                 kind: RegionKind::SharedMemfd,
+                fd_offset: 0,
+                source_id: None,
                 fd: Some(owned_fd),
             },
         );
@@ -458,6 +614,8 @@ impl Host for LinuxHost {
                 base,
                 len: aligned_len,
                 kind: RegionKind::PrivateFile,
+                fd_offset: offset,
+                source_id: Some(source_id),
                 fd: Some(fd_arc),
             },
         );
