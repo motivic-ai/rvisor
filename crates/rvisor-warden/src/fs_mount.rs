@@ -18,13 +18,14 @@ use rvisor_kernel_fs::{
     CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
     ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, FsContextState,
     MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
-    Stat, SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
+    Stat, SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
 use rvisor_warden_data::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile};
+use rvisor_warden_gpu::sandbox::SandboxGpus;
 use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs, GuestFsConfig};
 use rvisor_warden_snapshot::SnapshotError;
 
@@ -38,7 +39,8 @@ pub enum RootSource {
     #[default]
     Empty,
     /// In-memory `tmpfs` populated from a host directory (`--rootfs <dir>`):
-    /// regular files, directories and symlinks with their permission bits.
+    /// regular files, directories and symlinks with their permission bits, mtimes
+    /// and owners, the owner of `<dir>` itself shown as root.
     HostDir(PathBuf),
     /// `ExtentFs` copy-up overlay over a read-only base image, e.g. storage's
     /// `RvimExtentImageSource` over an `RVIM` image (issue 221).
@@ -65,6 +67,8 @@ pub struct SandboxFsConfig {
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`; `eth0` derives from its job id.
     pub guest: GuestFsConfig,
+    /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
+    pub gpus: Option<SandboxGpus>,
     /// Unix socket to receive the switch's shared-memory NIC from (`eth0`).
     pub nic_socket: Option<PathBuf>,
     /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
@@ -82,6 +86,7 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+            gpus: None,
             nic_socket: None,
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
@@ -110,7 +115,8 @@ const CONSOLE_KIND: FileKind = FileKind::CONSOLE;
 const STDIN: u64 = 0;
 const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
-const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+/// Directories the warden creates on the root (when missing) for its own mounts.
+pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
 
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
 /// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
@@ -128,9 +134,6 @@ pub struct SandboxFs {
     data_file: Option<Arc<DataFile>>,
     live: bool,
 }
-
-/// Largest boot program [`SandboxFs::prepare_boot`] reads from the root into memory.
-const MAX_BOOT_ELF_BYTES: usize = 256 << 20;
 
 impl SandboxFs {
     /// Build the VFS for one sandbox. `content_host` backs `ExtentFs` file pages
@@ -207,7 +210,12 @@ impl SandboxFs {
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
-        sandbox.mount_standard(thread, config.arm64_hwcap, config.arm64_hwcap2)?;
+        sandbox.mount_standard(
+            thread,
+            config.gpus.as_ref(),
+            config.arm64_hwcap,
+            config.arm64_hwcap2,
+        )?;
         if let Some(ref sock) = config.data_socket {
             let file =
                 DataFile::new(&sandbox.vfs, sock.clone()).map_err(|source| WardenError::Io {
@@ -238,6 +246,7 @@ impl SandboxFs {
     fn mount_standard(
         &mut self,
         thread: &RegisteredThread,
+        gpus: Option<&SandboxGpus>,
         arm64_hwcap: u64,
         arm64_hwcap2: u64,
     ) -> Result<(), WardenError> {
@@ -261,6 +270,9 @@ impl SandboxFs {
             false,
         )
         .map_err(fs_err("create /dev/shm"))?;
+        if let Some(gpus) = gpus {
+            gpus.install(vfs, thread, &dev).map_err(WardenError::Gpu)?;
+        }
         vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
         let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
@@ -359,7 +371,11 @@ impl SandboxFs {
             context: "failed to read --rootfs directory",
             source,
         };
+        let root_owner = file_owner(&fs::metadata(dir).map_err(io_err)?);
         let mut chmods = Vec::new();
+        let mut chowns = Vec::new();
+        let mut times = Vec::new();
+        let mut skipped = Vec::new();
         let mut stack = vec![(dir.to_path_buf(), b"/".to_vec())];
         while let Some((host_dir, guest_dir)) = stack.pop() {
             for entry in fs::read_dir(&host_dir).map_err(io_err)? {
@@ -372,6 +388,18 @@ impl SandboxFs {
                 guest.extend_from_slice(&os_bytes(&entry.file_name()));
                 let mode = file_mode(&meta);
                 let kind = meta.file_type();
+                if !(kind.is_dir() || kind.is_symlink() || kind.is_file()) {
+                    skipped.push(guest);
+                    continue;
+                }
+                times.push((guest.clone(), mtime_ns(&meta)));
+                let owner = guest_owner(file_owner(&meta), root_owner);
+                if owner != (0, 0) {
+                    chowns.push((guest.clone(), owner));
+                    if !kind.is_symlink() {
+                        chmods.push((guest.clone(), mode));
+                    }
+                }
                 if kind.is_dir() {
                     self.vfs
                         .mkdir(thread, self.fs_ctx, &guest, mode | 0o700)
@@ -395,10 +423,28 @@ impl SandboxFs {
                 }
             }
         }
+        if let Some(first) = skipped.first() {
+            eprintln!(
+                "rvisor-warden: --rootfs: left out {} special file(s) (no mknod in the sandbox), first {}",
+                skipped.len(),
+                show(first)
+            );
+        }
+        for (guest, (uid, gid)) in &chowns {
+            self.vfs
+                .chown(thread, self.fs_ctx, guest, Some(*uid), Some(*gid), false)
+                .map_err(|e| fs_error(format!("chown {}", show(guest)), e))?;
+        }
         for (guest, mode) in chmods.iter().rev() {
             self.vfs
                 .chmod(thread, self.fs_ctx, guest, *mode)
                 .map_err(|e| fs_error(format!("chmod {}", show(guest)), e))?;
+        }
+        for (guest, mtime) in times.iter().rev() {
+            let at = UtimeSpec::Set(*mtime);
+            self.vfs
+                .utimens(thread, self.fs_ctx, guest, at, at, false)
+                .map_err(|e| fs_error(format!("utimens {}", show(guest)), e))?;
         }
         Ok(())
     }
@@ -434,33 +480,9 @@ impl SandboxFs {
         res
     }
 
-    fn read_file(
-        &self,
-        thread: &RegisteredThread,
-        path: &[u8],
-        limit: usize,
-    ) -> Result<Vec<u8>, Errno> {
-        let fds = FdTable::new(4);
-        let fd = self
-            .vfs
-            .open(thread, self.fs_ctx, &fds, path, OpenFlags::RDONLY, 0)?;
-        let mut out = Vec::new();
-        let mut chunk = vec![0u8; 256 * 1024];
-        let res = loop {
-            match self.vfs.read(thread, &fds, fd, &mut chunk) {
-                Ok(0) => break Ok(()),
-                Ok(n) if out.len() + n > limit => break Err(Errno::EFBIG),
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) => break Err(e),
-            }
-        };
-        let _ = self.vfs.close(thread, &fds, fd);
-        res.map(|()| out)
-    }
-
     /// Reconcile the boot image with the root: an empty `boot.elf_bytes` means
-    /// "load `execfn` from the root"; otherwise the ELF is copied into the root at
-    /// `execfn` (best effort, so `/proc/self/exe`-style re-reads find it).
+    /// "the launcher loads `execfn` from the root"; otherwise the ELF is copied into
+    /// the root at `execfn` (best effort, so `/proc/self/exe`-style re-reads find it).
     pub fn prepare_boot(
         &self,
         thread: &RegisteredThread,
@@ -468,28 +490,7 @@ impl SandboxFs {
     ) -> Result<(), WardenError> {
         let path = absolute(&boot.execfn);
         if boot.elf_bytes.is_empty() {
-            boot.elf_bytes = self
-                .read_file(thread, &path, MAX_BOOT_ELF_BYTES)
-                .map_err(|errno| {
-                    WardenError::ImageResolve(if errno == Errno::EFBIG {
-                        format!(
-                            "`{}` in the sandbox root is larger than the {} MiB a boot program may be",
-                            show(&path),
-                            MAX_BOOT_ELF_BYTES >> 20
-                        )
-                    } else {
-                        format!(
-                            "cannot load `{}` from the sandbox root: {errno:?}",
-                            show(&path)
-                        )
-                    })
-                })?;
-            if boot.elf_bytes.is_empty() {
-                return Err(WardenError::ImageResolve(format!(
-                    "`{}` in the sandbox root is empty",
-                    show(&path)
-                )));
-            }
+            boot.execfn = path;
             return Ok(());
         }
         if let Some(slash) = path.iter().rposition(|&b| b == b'/')
@@ -510,10 +511,11 @@ impl SandboxFs {
         let _ = self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755);
     }
 
-    /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd}`.
-    pub fn register_init_process(&self, tgid: u32, boot: Option<&ResolvedColdBoot>) {
+    /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd,auxv}`.
+    pub fn register_init_process(&self, tgid: u32, boot: Option<&ResolvedColdBoot>, auxv: Vec<u8>) {
         let mut info = ProcProcessInfo {
             fd_table: Some(Arc::clone(&self.fd_table)),
+            auxv,
             ..ProcProcessInfo::default()
         };
         if let Some(boot) = boot {
@@ -782,6 +784,32 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
     if meta.is_dir() { 0o755 } else { 0o644 }
 }
 
+#[cfg(unix)]
+fn file_owner(meta: &fs::Metadata) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid(), meta.gid())
+}
+
+#[cfg(not(unix))]
+fn file_owner(_meta: &fs::Metadata) -> (u32, u32) {
+    (0, 0)
+}
+
+/// Whoever owns the `--rootfs` directory (the user who unpacked it) maps to root.
+fn guest_owner((uid, gid): (u32, u32), (root_uid, root_gid): (u32, u32)) -> (u32, u32) {
+    (
+        if uid == root_uid { 0 } else { uid },
+        if gid == root_gid { 0 } else { gid },
+    )
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
 /// [`FileContentHost`] over a sandbox's `MmManager` that does not keep it alive,
 /// so the runner still holds the last strong reference at teardown.
 pub struct WeakMmHost<P: Platform + 'static>(pub Weak<MmManager<P>>);
@@ -831,6 +859,10 @@ impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
     fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
         self.mm()
             .is_ok_and(|mm| FileContentHost::has_dirty_pages(&*mm, fc))
+    }
+
+    fn resident_page_runs(&self, fc: Handle<FileContent>) -> Result<Vec<(u64, u64, bool)>, Errno> {
+        FileContentHost::resident_page_runs(&*self.mm()?, fc)
     }
 
     fn destroy_file_content(

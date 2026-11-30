@@ -1371,6 +1371,7 @@ mod tests {
             service_tokens: crate::service_auth::ServiceTokenStore::new(),
             router_tokens: crate::router_tokens::RouterTokenStore::new(),
             functions: Arc::new(crate::functions::FunctionPoolStore::default()),
+            workflows: crate::workflows::WorkflowStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
