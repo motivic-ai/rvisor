@@ -878,3 +878,434 @@ fn bounded_queue_drops_excess_and_drop_exits_promptly() {
         start.elapsed()
     );
 }
+
+#[test]
+fn framed_index_blob_rejected_and_falls_back_to_healthy_peer() {
+    let topo = ReplicationTopology::new();
+    let local_mem = Arc::new(MemoryStore::new());
+    let malicious_peer = Arc::new(MemoryStore::new());
+    let healthy_peer = Arc::new(MemoryStore::new());
+
+    let (leaf_id, _) = healthy_peer.put_data(b"index-leaf-data").unwrap();
+    let envelope = IndexEnvelope::new(IndexKind::ImageIndex, vec![leaf_id], b"meta".to_vec());
+    let raw_index_bytes = envelope.encode().unwrap();
+
+    // Encode the index payload with RVFB framing under BlobClass::Index.
+    // Its BlobId matches the raw index BlobId, but RVFB framing is forbidden for Index blobs.
+    let (framed_idx_id, _manifest, framed_index_bytes) = encode_framed(
+        BlobClass::Index,
+        &raw_index_bytes,
+        DEFAULT_LEAF_SIZE,
+        Codec::None,
+    )
+    .unwrap();
+    let (raw_idx_id, _) = healthy_peer.put_index(&envelope).unwrap();
+    assert_eq!(framed_idx_id, raw_idx_id);
+    malicious_peer
+        .put(&framed_idx_id, &framed_index_bytes)
+        .unwrap();
+
+    // 1. With only the malicious peer configured, eager fetch must reject RVFB Index bytes
+    //    with BlobIdMismatch and MUST NOT poison local_store.
+    let isolated_region = ReplicatedRegionStore::new(
+        "eu-west",
+        Arc::clone(&local_mem) as Arc<dyn BlobStore>,
+        topo.clone(),
+        BTreeMap::from([(
+            "malicious-peer".to_owned(),
+            Arc::clone(&malicious_peer) as Arc<dyn BlobStore>,
+        )]),
+        ReplicationConfig::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        isolated_region.get(&raw_idx_id),
+        Err(BlobError::BlobIdMismatch { .. })
+    ));
+    assert!(local_mem.head(&raw_idx_id).unwrap().is_none());
+
+    // 2. With both peers configured and origin_region pointing at malicious-peer first,
+    //    the framed Index blob must be rejected and the read must fall back to healthy-peer.
+    let region = ReplicatedRegionStore::new(
+        "eu-west",
+        Arc::clone(&local_mem) as Arc<dyn BlobStore>,
+        topo,
+        BTreeMap::from([
+            (
+                "malicious-peer".to_owned(),
+                Arc::clone(&malicious_peer) as Arc<dyn BlobStore>,
+            ),
+            (
+                "healthy-peer".to_owned(),
+                Arc::clone(&healthy_peer) as Arc<dyn BlobStore>,
+            ),
+        ]),
+        ReplicationConfig::default(),
+    )
+    .unwrap();
+
+    let fetched = region
+        .get_with_origin(&raw_idx_id, Some("malicious-peer"))
+        .unwrap();
+    assert_eq!(fetched, raw_index_bytes);
+    let (_kind, refs) = IndexEnvelope::parse_refs(&fetched).unwrap();
+    assert_eq!(refs, vec![leaf_id]);
+    assert_eq!(local_mem.get(&raw_idx_id).unwrap(), raw_index_bytes);
+}
+
+/// Store wrapper that delays `BlobClass::Data` puts and records exact start/finish events
+/// so multi-worker dependency ordering can be asserted without race conditions.
+struct DelayedDataTrackingStore {
+    inner: Arc<MemoryStore>,
+    data_delay: Duration,
+    fail_id: Option<BlobId>,
+    events: Mutex<Vec<(&'static str, BlobId)>>,
+}
+
+impl DelayedDataTrackingStore {
+    fn new(inner: Arc<MemoryStore>, data_delay: Duration, fail_id: Option<BlobId>) -> Self {
+        Self {
+            inner,
+            data_delay,
+            fail_id,
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn events(&self) -> Vec<(&'static str, BlobId)> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl BlobStore for DelayedDataTrackingStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.events.lock().unwrap().push(("start", *id));
+        if id.tag.class() == BlobClass::Data && !self.data_delay.is_zero() {
+            std::thread::sleep(self.data_delay);
+        }
+        if self.fail_id == Some(*id) {
+            return Err(BlobError::InvalidFormat("permanent peer failure".into()));
+        }
+        let meta = self.inner.put(id, data)?;
+        self.events.lock().unwrap().push(("finish", *id));
+        Ok(meta)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn multi_worker_enqueue_closure_enforces_strict_data_before_index_ordering() {
+    let mut topo = ReplicationTopology::new();
+    topo.add_group("us", ["us-west", "us-east"]).unwrap();
+
+    let local_mem = Arc::new(MemoryStore::new());
+    let peer_mem = Arc::new(MemoryStore::new());
+    let peer_tracker = Arc::new(DelayedDataTrackingStore::new(
+        Arc::clone(&peer_mem),
+        Duration::from_millis(40),
+        None,
+    ));
+
+    let (d1, _) = local_mem.put_data(b"mw-data-1").unwrap();
+    let (d2, _) = local_mem.put_data(b"mw-data-2").unwrap();
+    let (d3, _) = local_mem.put_data(b"mw-data-3").unwrap();
+    let (mid_a, _) = local_mem
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ExtentTreeNode,
+            vec![d1, d2],
+            b"mw-mid-a".to_vec(),
+        ))
+        .unwrap();
+    let (mid_b, _) = local_mem
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ExtentTreeNode,
+            vec![d2, d3],
+            b"mw-mid-b".to_vec(),
+        ))
+        .unwrap();
+    let (root, _) = local_mem
+        .put_index(&IndexEnvelope::new(
+            IndexKind::Manifest,
+            vec![mid_a, mid_b],
+            b"mw-root".to_vec(),
+        ))
+        .unwrap();
+
+    let store = ReplicatedRegionStore::new(
+        "us-west",
+        local_mem,
+        topo,
+        BTreeMap::from([(
+            "us-east".to_owned(),
+            Arc::clone(&peer_tracker) as Arc<dyn BlobStore>,
+        )]),
+        ReplicationConfig {
+            worker_threads: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let enqueued = store.enqueue_closure(&root).unwrap();
+    assert_eq!(enqueued, 6);
+    let report = store.flush_replication(Duration::from_secs(5)).unwrap();
+    assert!(report.drained);
+    assert_eq!(report.remaining, 0);
+    assert_eq!(report.stats.pending, 0);
+    assert_eq!(report.stats.replicated, 6);
+    assert_eq!(report.stats.failed, 0);
+
+    let events = peer_tracker.events();
+    let start_pos = |target: BlobId| {
+        events
+            .iter()
+            .position(|&(ev, id)| ev == "start" && id == target)
+            .expect("start event recorded")
+    };
+    let finish_pos = |target: BlobId| {
+        events
+            .iter()
+            .position(|&(ev, id)| ev == "finish" && id == target)
+            .expect("finish event recorded")
+    };
+
+    // Every prerequisite Data blob must FINISH strictly BEFORE its parent Index blob STARTS.
+    assert!(finish_pos(d1) < start_pos(mid_a));
+    assert!(finish_pos(d2) < start_pos(mid_a));
+    assert!(finish_pos(d2) < start_pos(mid_b));
+    assert!(finish_pos(d3) < start_pos(mid_b));
+    // Child Index blobs must FINISH strictly BEFORE root Index blob STARTS.
+    assert!(finish_pos(mid_a) < start_pos(root));
+    assert!(finish_pos(mid_b) < start_pos(root));
+}
+
+#[test]
+fn enqueue_closure_prevents_dangling_index_on_queue_full_or_dep_failure() {
+    // Part A: Queue-full drop of a child data blob prevents parent index from being enqueued.
+    {
+        let mut topo = ReplicationTopology::new();
+        topo.add_group("us", ["us-west", "us-east"]).unwrap();
+
+        let local_mem = Arc::new(MemoryStore::new());
+        let (gated_peer, gate) = GatedPutStore::new();
+        let peer_inner = Arc::clone(&gated_peer.inner);
+
+        let (d1, _) = local_mem.put_data(b"qf-d1").unwrap();
+        let (d2, _) = local_mem.put_data(b"qf-d2").unwrap();
+        let (d3, _) = local_mem.put_data(b"qf-d3").unwrap();
+        let (root, _) = local_mem
+            .put_index(&IndexEnvelope::new(
+                IndexKind::Manifest,
+                vec![d1, d2, d3],
+                b"qf-root".to_vec(),
+            ))
+            .unwrap();
+
+        let store = ReplicatedRegionStore::new(
+            "us-west",
+            local_mem,
+            topo,
+            BTreeMap::from([(
+                "us-east".to_owned(),
+                Arc::new(gated_peer) as Arc<dyn BlobStore>,
+            )]),
+            ReplicationConfig {
+                worker_threads: 1,
+                max_queue_len: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let enqueued = store.enqueue_closure(&root).unwrap();
+        assert_eq!(enqueued, 2, "only 2 of 3 data blobs fit in max_queue_len=2");
+        assert!(store.stats().dropped_queue_full >= 2);
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let report = store.flush_replication(Duration::from_secs(5)).unwrap();
+        assert!(report.drained);
+        assert!(
+            peer_inner.head(&root).unwrap().is_none(),
+            "dangling parent index must not be replicated when a child data blob was dropped"
+        );
+    }
+
+    // Part B: Permanent child failure on one peer skips parent index on that peer only.
+    {
+        let mut topo = ReplicationTopology::new();
+        topo.add_group("us", ["us-west", "us-east", "us-central"])
+            .unwrap();
+
+        let local_mem = Arc::new(MemoryStore::new());
+        let (d1, _) = local_mem.put_data(b"fail-d1").unwrap();
+        let (root, _) = local_mem
+            .put_index(&IndexEnvelope::new(
+                IndexKind::Manifest,
+                vec![d1],
+                b"fail-root".to_vec(),
+            ))
+            .unwrap();
+
+        let bad_peer_mem = Arc::new(MemoryStore::new());
+        let bad_peer = Arc::new(DelayedDataTrackingStore::new(
+            Arc::clone(&bad_peer_mem),
+            Duration::ZERO,
+            Some(d1),
+        ));
+        let good_peer_mem = Arc::new(MemoryStore::new());
+
+        let store = ReplicatedRegionStore::new(
+            "us-west",
+            local_mem,
+            topo,
+            BTreeMap::from([
+                (
+                    "us-east".to_owned(),
+                    Arc::clone(&bad_peer) as Arc<dyn BlobStore>,
+                ),
+                (
+                    "us-central".to_owned(),
+                    Arc::clone(&good_peer_mem) as Arc<dyn BlobStore>,
+                ),
+            ]),
+            ReplicationConfig {
+                worker_threads: 2,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(store.enqueue_closure(&root).unwrap(), 2);
+        let report = store.flush_replication(Duration::from_secs(5)).unwrap();
+        assert!(report.drained);
+        assert!(bad_peer_mem.head(&d1).unwrap().is_none());
+        assert!(
+            bad_peer_mem.head(&root).unwrap().is_none(),
+            "dangling parent index must not be pushed to peer where child failed"
+        );
+        assert!(good_peer_mem.head(&d1).unwrap().is_some());
+        assert!(good_peer_mem.head(&root).unwrap().is_some());
+    }
+}
+
+/// Faulty peer store whose `get_range` returns a truncated slice shorter than requested `len`.
+struct ShortRangePeerStore {
+    inner: Arc<MemoryStore>,
+}
+
+impl BlobStore for ShortRangePeerStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let mut bytes = self.inner.get_range(id, offset, len)?;
+        if !bytes.is_empty() {
+            bytes.pop();
+        }
+        Ok(bytes)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn flush_duration_max_and_mismatched_peer_get_range_do_not_panic() {
+    let mut topo = ReplicationTopology::new();
+    topo.add_group("us", ["us-west", "us-east"]).unwrap();
+
+    let local_mem = Arc::new(MemoryStore::new());
+    let peer_mem = Arc::new(MemoryStore::new());
+    let short_peer = Arc::new(ShortRangePeerStore {
+        inner: Arc::clone(&peer_mem),
+    });
+
+    let (remote_id, _) = peer_mem.put_data(b"0123456789abcdef").unwrap();
+
+    let store = ReplicatedRegionStore::new(
+        "us-west",
+        local_mem,
+        topo,
+        BTreeMap::from([(
+            "us-east".to_owned(),
+            Arc::clone(&short_peer) as Arc<dyn BlobStore>,
+        )]),
+        ReplicationConfig {
+            verify_eager_fetch: false,
+            populate_local_on_eager_fetch: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Duration::MAX in flush_replication must never panic on Instant overflow.
+    let (_local_id, _) = store.put_data(b"flush-max-duration").unwrap();
+    let report = store.flush_replication(Duration::MAX).unwrap();
+    assert!(report.drained);
+    assert_eq!(report.remaining, 0);
+    assert_eq!(report.remaining, report.stats.pending);
+
+    // 2. Mismatched peer get_range length with verify/populate disabled must return Err
+    //    (LengthMismatch), never panic on copy_from_slice.
+    let err = store.get_range(&remote_id, 2, 8).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BlobError::LengthMismatch {
+                expected: 8,
+                actual: 7
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    let mut buf = [0u8; 8];
+    let err_into = store.get_range_into(&remote_id, 2, &mut buf).unwrap_err();
+    assert!(
+        matches!(
+            err_into,
+            BlobError::LengthMismatch {
+                expected: 8,
+                actual: 7
+            }
+        ),
+        "unexpected error: {err_into:?}"
+    );
+}

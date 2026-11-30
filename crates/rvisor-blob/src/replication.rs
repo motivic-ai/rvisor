@@ -241,10 +241,17 @@ struct AtomicCounters {
     blackout_skips: AtomicU64,
 }
 
+struct QueuedEntry {
+    peers: BTreeSet<String>,
+    deps: Vec<BlobId>,
+}
+
 struct QueueState {
     order: VecDeque<BlobId>,
-    pending_peers: HashMap<BlobId, BTreeSet<String>>,
+    pending: HashMap<BlobId, QueuedEntry>,
+    in_flight_ids: HashMap<BlobId, usize>,
     in_flight: usize,
+    failed_deps: HashSet<(BlobId, String)>,
     shutdown: bool,
 }
 
@@ -252,8 +259,10 @@ impl QueueState {
     fn new() -> Self {
         Self {
             order: VecDeque::new(),
-            pending_peers: HashMap::new(),
+            pending: HashMap::new(),
+            in_flight_ids: HashMap::new(),
             in_flight: 0,
+            failed_deps: HashSet::new(),
             shutdown: false,
         }
     }
@@ -273,6 +282,7 @@ struct SharedState {
     blackout_regions: RwLock<BTreeSet<String>>,
     queue: Mutex<QueueState>,
     work_cv: Condvar,
+    shutdown_cv: Condvar,
     drained_cv: Condvar,
     counters: AtomicCounters,
 }
@@ -359,6 +369,7 @@ impl ReplicatedRegionStore {
             blackout_regions: RwLock::new(BTreeSet::new()),
             queue: Mutex::new(QueueState::new()),
             work_cv: Condvar::new(),
+            shutdown_cv: Condvar::new(),
             drained_cv: Condvar::new(),
             counters: AtomicCounters::default(),
         });
@@ -494,7 +505,8 @@ impl ReplicatedRegionStore {
 
         let mut visited = HashSet::new();
         let mut data_blobs = Vec::new();
-        let mut index_blobs = Vec::new();
+        let mut index_blobs: Vec<(BlobId, Vec<BlobId>)> = Vec::new();
+        let mut index_refs: HashMap<BlobId, Vec<BlobId>> = HashMap::new();
         let mut stack: Vec<(BlobId, bool)> = Vec::new();
 
         visited.insert(*root_id);
@@ -502,7 +514,8 @@ impl ReplicatedRegionStore {
 
         while let Some((id, expanded)) = stack.pop() {
             if expanded {
-                index_blobs.push(id);
+                let refs = index_refs.remove(&id).unwrap_or_default();
+                index_blobs.push((id, refs));
                 continue;
             }
             validate_blob_id(&id)?;
@@ -516,9 +529,16 @@ impl ReplicatedRegionStore {
                 BlobClass::Index => {
                     let bytes = self.shared.local_store.get(&id)?;
                     let (_kind, refs) = IndexEnvelope::parse_refs(&bytes)?;
+                    let mut deduped_refs = Vec::with_capacity(refs.len());
+                    for child in &refs {
+                        validate_blob_id(child)?;
+                        if *child != id && !deduped_refs.contains(child) {
+                            deduped_refs.push(*child);
+                        }
+                    }
+                    index_refs.insert(id, deduped_refs);
                     stack.push((id, true));
                     for child in refs.into_iter().rev() {
-                        validate_blob_id(&child)?;
                         if visited.insert(child) {
                             stack.push((child, false));
                         }
@@ -527,11 +547,57 @@ impl ReplicatedRegionStore {
             }
         }
 
+        // Only keep dependencies that appear earlier in the emitted order so cycles in
+        // malformed graphs can never deadlock workers while every DAG edge is preserved.
+        let mut emitted = HashSet::with_capacity(data_blobs.len() + index_blobs.len());
+        let mut ordered: Vec<(BlobId, Vec<BlobId>)> =
+            Vec::with_capacity(data_blobs.len() + index_blobs.len());
+        for id in data_blobs {
+            emitted.insert(id);
+            ordered.push((id, Vec::new()));
+        }
+        for (id, refs) in index_blobs {
+            let deps: Vec<BlobId> = refs
+                .into_iter()
+                .filter(|child| emitted.contains(child))
+                .collect();
+            emitted.insert(id);
+            ordered.push((id, deps));
+        }
+
         let mut enqueued = 0usize;
-        for id in data_blobs.into_iter().chain(index_blobs) {
-            if enqueue_for_peers(&self.shared, id, &self.shared.same_group_peers) {
-                enqueued += 1;
+        let mut dropped_ids = HashSet::new();
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            return Ok(0);
+        }
+        for (id, deps) in ordered {
+            if deps.iter().any(|dep| dropped_ids.contains(dep)) {
+                self.shared
+                    .counters
+                    .dropped_queue_full
+                    .fetch_add(1, Ordering::Relaxed);
+                dropped_ids.insert(id);
+                continue;
             }
+            match enqueue_entry_locked(
+                &mut guard,
+                &self.shared,
+                id,
+                &self.shared.same_group_peers,
+                &deps,
+            ) {
+                EnqueueOutcome::Enqueued => {
+                    enqueued += 1;
+                }
+                EnqueueOutcome::AlreadyQueued => {}
+                EnqueueOutcome::DroppedQueueFull => {
+                    dropped_ids.insert(id);
+                }
+            }
+        }
+        if enqueued > 0 {
+            self.shared.work_cv.notify_all();
         }
         Ok(enqueued)
     }
@@ -567,6 +633,12 @@ impl ReplicatedRegionStore {
         buf: &mut [u8],
     ) -> Result<(), BlobError> {
         let bytes = self.get_range(id, offset, buf.len())?;
+        if bytes.len() != buf.len() {
+            return Err(BlobError::LengthMismatch {
+                expected: buf.len() as u64,
+                actual: bytes.len() as u64,
+            });
+        }
         buf.copy_from_slice(&bytes);
         Ok(())
     }
@@ -625,6 +697,10 @@ impl ReplicatedRegionStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending_count();
+        self.stats_with_pending(pending)
+    }
+
+    fn stats_with_pending(&self, pending: usize) -> ReplicationStats {
         let c = &self.shared.counters;
         ReplicationStats {
             enqueued: c.enqueued.load(Ordering::Relaxed),
@@ -646,34 +722,56 @@ impl ReplicatedRegionStore {
         &self,
         timeout: Duration,
     ) -> Result<ReplicationFlushReport, BlobError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let remaining = guard.pending_count();
             if remaining == 0 {
+                let stats = self.stats_with_pending(0);
                 drop(guard);
                 return Ok(ReplicationFlushReport {
                     drained: true,
                     remaining: 0,
-                    stats: self.stats(),
+                    stats,
                 });
             }
-            let now = Instant::now();
-            if now >= deadline {
-                drop(guard);
-                return Ok(ReplicationFlushReport {
-                    drained: false,
-                    remaining,
-                    stats: self.stats(),
-                });
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let stats = self.stats_with_pending(remaining);
+                        drop(guard);
+                        return Ok(ReplicationFlushReport {
+                            drained: false,
+                            remaining,
+                            stats,
+                        });
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let (next_guard, _) = self
+                        .shared
+                        .drained_cv
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
+                None => {
+                    if guard.shutdown {
+                        let stats = self.stats_with_pending(remaining);
+                        drop(guard);
+                        return Ok(ReplicationFlushReport {
+                            drained: false,
+                            remaining,
+                            stats,
+                        });
+                    }
+                    guard = self
+                        .shared
+                        .drained_cv
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
             }
-            let wait = deadline.saturating_duration_since(now);
-            let (next_guard, _) = self
-                .shared
-                .drained_cv
-                .wait_timeout(guard, wait)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
         }
     }
 
@@ -795,6 +893,13 @@ impl BlobStore for ReplicatedRegionStore {
                         };
                         match peer_store.get_range(id, offset, len) {
                             Ok(bytes) => {
+                                if bytes.len() != len {
+                                    last_err = Some(BlobError::LengthMismatch {
+                                        expected: len as u64,
+                                        actual: bytes.len() as u64,
+                                    });
+                                    continue;
+                                }
                                 self.shared
                                     .counters
                                     .eager_fetch_hits
@@ -864,6 +969,7 @@ impl Drop for ReplicatedRegionStore {
             let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
             self.shared.work_cv.notify_all();
+            self.shared.shutdown_cv.notify_all();
             self.shared.drained_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
@@ -880,16 +986,17 @@ fn validate_blob_id(id: &BlobId) -> Result<(), BlobError> {
     Ok(())
 }
 
-/// Verify that `bytes` cryptographically match `id`, supporting both raw blobs under
-/// [`DEFAULT_LEAF_SIZE`] and per-leaf framed (`RVFB`) blobs (verifying both the embedded
-/// [`LeafManifest`](crate::LeafManifest) and every frame's decoded leaf digest).
+/// Verify that `bytes` cryptographically match `id`, supporting raw blobs under
+/// [`DEFAULT_LEAF_SIZE`] for all classes and per-leaf framed (`RVFB`) blobs strictly for
+/// [`BlobClass::Data`] (verifying both the embedded [`LeafManifest`](crate::LeafManifest)
+/// and every frame's decoded leaf digest).
 fn verify_blob_bytes(id: &BlobId, bytes: &[u8]) -> Result<(), BlobError> {
     validate_blob_id(id)?;
     let actual = hash_blob_with_leaf_size(id.tag.class(), bytes, DEFAULT_LEAF_SIZE)?;
     if actual == *id {
         return Ok(());
     }
-    if bytes.starts_with(&FRAMED_MAGIC) {
+    if id.tag.class() == BlobClass::Data && bytes.starts_with(&FRAMED_MAGIC) {
         let _raw = decode_framed_all(id, bytes)?;
         return Ok(());
     }
@@ -943,6 +1050,66 @@ fn is_shutdown(shared: &SharedState) -> bool {
         .shutdown
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EnqueueOutcome {
+    Enqueued,
+    AlreadyQueued,
+    DroppedQueueFull,
+}
+
+fn enqueue_entry_locked(
+    guard: &mut QueueState,
+    shared: &SharedState,
+    id: BlobId,
+    target_peers: &[String],
+    deps: &[BlobId],
+) -> EnqueueOutcome {
+    if target_peers.is_empty() || guard.shutdown {
+        return EnqueueOutcome::AlreadyQueued;
+    }
+    if let Some(existing) = guard.pending.get_mut(&id) {
+        let before = existing.peers.len();
+        for peer in target_peers {
+            existing.peers.insert(peer.clone());
+        }
+        for &dep in deps {
+            if dep != id && !existing.deps.contains(&dep) {
+                existing.deps.push(dep);
+            }
+        }
+        return if existing.peers.len() > before {
+            EnqueueOutcome::Enqueued
+        } else {
+            EnqueueOutcome::AlreadyQueued
+        };
+    }
+    if guard.order.len() >= shared.config.max_queue_len {
+        shared
+            .counters
+            .dropped_queue_full
+            .fetch_add(1, Ordering::Relaxed);
+        return EnqueueOutcome::DroppedQueueFull;
+    }
+
+    let peer_set: BTreeSet<String> = target_peers.iter().cloned().collect();
+    let mut dep_list = Vec::with_capacity(deps.len());
+    for &dep in deps {
+        if dep != id && !dep_list.contains(&dep) {
+            dep_list.push(dep);
+        }
+    }
+    guard.order.push_back(id);
+    guard.pending.insert(
+        id,
+        QueuedEntry {
+            peers: peer_set,
+            deps: dep_list,
+        },
+    );
+    shared.counters.enqueued.fetch_add(1, Ordering::Relaxed);
+    EnqueueOutcome::Enqueued
+}
+
 fn enqueue_for_peers(shared: &SharedState, id: BlobId, target_peers: &[String]) -> bool {
     if target_peers.is_empty() {
         return false;
@@ -951,27 +1118,13 @@ fn enqueue_for_peers(shared: &SharedState, id: BlobId, target_peers: &[String]) 
     if guard.shutdown {
         return false;
     }
-    if let Some(existing_peers) = guard.pending_peers.get_mut(&id) {
-        let before = existing_peers.len();
-        for peer in target_peers {
-            existing_peers.insert(peer.clone());
+    match enqueue_entry_locked(&mut guard, shared, id, target_peers, &[]) {
+        EnqueueOutcome::Enqueued => {
+            shared.work_cv.notify_one();
+            true
         }
-        return existing_peers.len() > before;
+        EnqueueOutcome::AlreadyQueued | EnqueueOutcome::DroppedQueueFull => false,
     }
-    if guard.order.len() >= shared.config.max_queue_len {
-        shared
-            .counters
-            .dropped_queue_full
-            .fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-
-    let peer_set: BTreeSet<String> = target_peers.iter().cloned().collect();
-    guard.order.push_back(id);
-    guard.pending_peers.insert(id, peer_set);
-    shared.counters.enqueued.fetch_add(1, Ordering::Relaxed);
-    shared.work_cv.notify_one();
-    true
 }
 
 fn is_retryable_error(err: &BlobError) -> bool {
@@ -992,59 +1145,142 @@ fn retry_backoff(config: &ReplicationConfig, attempt: usize) -> Duration {
 }
 
 /// Sleep for `delay` unless `shared` enters shutdown, in which case return `true` immediately.
+///
+/// Waits on `shutdown_cv` (never `work_cv`) so new-work notifications are never stolen by a
+/// worker sleeping in retry backoff.
 fn sleep_or_shutdown(shared: &SharedState, delay: Duration) -> bool {
     if delay.is_zero() {
         return is_shutdown(shared);
     }
-    let deadline = Instant::now() + delay;
+    let deadline = Instant::now().checked_add(delay);
     let mut guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
     while !guard.shutdown {
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
+        match deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let wait = deadline.saturating_duration_since(now);
+                let (next_guard, _) = shared
+                    .shutdown_cv
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+            None => {
+                guard = shared
+                    .shutdown_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
-        let wait = deadline.saturating_duration_since(now);
-        let (next_guard, _) = shared
-            .work_cv
-            .wait_timeout(guard, wait)
-            .unwrap_or_else(|e| e.into_inner());
-        guard = next_guard;
     }
     true
+}
+
+fn pop_runnable(guard: &mut QueueState) -> Option<(BlobId, QueuedEntry)> {
+    let idx = guard.order.iter().position(|id| {
+        guard.pending.get(id).is_none_or(|entry| {
+            entry.deps.iter().all(|dep| {
+                !guard.pending.contains_key(dep) && !guard.in_flight_ids.contains_key(dep)
+            })
+        })
+    });
+    let idx = match idx {
+        Some(i) => i,
+        None if guard.in_flight == 0 && !guard.order.is_empty() => 0,
+        None => return None,
+    };
+    let id = guard.order.remove(idx)?;
+    let entry = guard.pending.remove(&id).unwrap_or_else(|| QueuedEntry {
+        peers: BTreeSet::new(),
+        deps: Vec::new(),
+    });
+    guard.in_flight += 1;
+    *guard.in_flight_ids.entry(id).or_insert(0) += 1;
+    Some((id, entry))
+}
+
+fn finish_in_flight(
+    guard: &mut QueueState,
+    shared: &SharedState,
+    id: BlobId,
+    failed_peers: Vec<String>,
+) {
+    guard.in_flight = guard.in_flight.saturating_sub(1);
+    let mut cleared_id = false;
+    if let Some(count) = guard.in_flight_ids.get_mut(&id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            guard.in_flight_ids.remove(&id);
+            cleared_id = true;
+        }
+    }
+    for peer in failed_peers {
+        guard.failed_deps.insert((id, peer));
+    }
+    if cleared_id && !guard.order.is_empty() {
+        shared.work_cv.notify_all();
+    }
+    if guard.pending_count() == 0 {
+        guard.failed_deps.clear();
+        shared.drained_cv.notify_all();
+    }
 }
 
 fn worker_loop(shared: Arc<SharedState>) {
     loop {
         let (id, peers) = {
             let mut guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.order.is_empty() && !guard.shutdown {
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if let Some((id, entry)) = pop_runnable(&mut guard) {
+                    let mut runnable_peers = BTreeSet::new();
+                    let mut dep_failed_peers = Vec::new();
+                    for peer in entry.peers {
+                        let dep_failed = entry
+                            .deps
+                            .iter()
+                            .any(|dep| guard.failed_deps.contains(&(*dep, peer.clone())));
+                        if dep_failed {
+                            dep_failed_peers.push(peer);
+                        } else {
+                            runnable_peers.insert(peer);
+                        }
+                    }
+                    if !dep_failed_peers.is_empty() {
+                        shared
+                            .counters
+                            .failed
+                            .fetch_add(dep_failed_peers.len() as u64, Ordering::Relaxed);
+                        for peer in dep_failed_peers {
+                            guard.failed_deps.insert((id, peer));
+                        }
+                    }
+                    if runnable_peers.is_empty() {
+                        finish_in_flight(&mut guard, &shared, id, Vec::new());
+                        continue;
+                    }
+                    break (id, runnable_peers);
+                }
                 guard = shared
                     .work_cv
                     .wait(guard)
                     .unwrap_or_else(|e| e.into_inner());
             }
-            if guard.shutdown {
-                return;
-            }
-            let Some(id) = guard.order.pop_front() else {
-                continue;
-            };
-            let peers = guard.pending_peers.remove(&id).unwrap_or_default();
-            guard.in_flight += 1;
-            (id, peers)
         };
 
-        replicate_one(&shared, id, &peers);
+        let failed_peers = replicate_one(&shared, id, &peers);
 
         let mut guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight = guard.in_flight.saturating_sub(1);
-        if guard.pending_count() == 0 {
-            shared.drained_cv.notify_all();
-        }
+        finish_in_flight(&mut guard, &shared, id, failed_peers);
     }
 }
 
-fn replicate_one(shared: &SharedState, id: BlobId, peers: &BTreeSet<String>) {
+fn replicate_one(shared: &SharedState, id: BlobId, peers: &BTreeSet<String>) -> Vec<String> {
     let mut active_peers = Vec::with_capacity(peers.len());
     for peer in peers {
         if is_blackout(shared, peer) {
@@ -1057,21 +1293,22 @@ fn replicate_one(shared: &SharedState, id: BlobId, peers: &BTreeSet<String>) {
         }
     }
     if active_peers.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let data = match shared.local_store.get(&id) {
         Ok(bytes) => bytes,
-        Err(BlobError::NotFound(_)) => return,
+        Err(BlobError::NotFound(_)) => return Vec::new(),
         Err(_) => {
             shared.counters.failed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return active_peers.into_iter().map(str::to_owned).collect();
         }
     };
 
+    let mut failed_peers = Vec::new();
     for peer_name in active_peers {
         if is_shutdown(shared) {
-            return;
+            return failed_peers;
         }
         if is_blackout(shared, peer_name) {
             shared
@@ -1082,6 +1319,7 @@ fn replicate_one(shared: &SharedState, id: BlobId, peers: &BTreeSet<String>) {
         }
         let Some(peer_store) = shared.peer_stores.get(peer_name) else {
             shared.counters.failed.fetch_add(1, Ordering::Relaxed);
+            failed_peers.push(peer_name.to_owned());
             continue;
         };
 
@@ -1096,7 +1334,7 @@ fn replicate_one(shared: &SharedState, id: BlobId, peers: &BTreeSet<String>) {
         let mut attempt = 0usize;
         loop {
             if is_shutdown(shared) {
-                return;
+                return failed_peers;
             }
             if is_blackout(shared, peer_name) {
                 shared
@@ -1116,14 +1354,16 @@ fn replicate_one(shared: &SharedState, id: BlobId, peers: &BTreeSet<String>) {
                         let delay = retry_backoff(&shared.config, attempt);
                         attempt += 1;
                         if sleep_or_shutdown(shared, delay) {
-                            return;
+                            return failed_peers;
                         }
                     } else {
                         shared.counters.failed.fetch_add(1, Ordering::Relaxed);
+                        failed_peers.push(peer_name.to_owned());
                         break;
                     }
                 }
             }
         }
     }
+    failed_peers
 }
