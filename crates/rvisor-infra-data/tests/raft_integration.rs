@@ -2695,7 +2695,7 @@ fn raft_auto_compaction_skips_oversized_state_without_churn_and_resumes_when_shr
     // Now delete the oversized ring so live state shrinks well below MAX_SNAPSHOT_BYTES.
     assert!(cli.delete_object(ring.object_id).unwrap());
 
-    // Write enough small dict entries to exceed the 100-entry compaction trigger after the
+    // Write enough small dict entries to exceed the 600-entry compaction trigger after the
     // oversized pre-check backoff (2s) elapses.
     for i in 0..120u32 {
         cli.dict_put(

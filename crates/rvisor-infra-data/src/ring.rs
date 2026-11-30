@@ -934,11 +934,9 @@ impl RingObject {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entries_bytes = (g.entries.len().saturating_mul(13))
             .saturating_add(usize::try_from(g.total_bytes).unwrap_or(usize::MAX));
-        let cursors_bytes: usize = g
-            .cursors
-            .keys()
-            .map(|k| 12usize.saturating_add(k.len()))
-            .sum();
+        let cursors_bytes: usize = g.cursors.keys().fold(0usize, |acc, k| {
+            acc.saturating_add(12usize.saturating_add(k.len()))
+        });
         24usize
             .saturating_add(entries_bytes)
             .saturating_add(cursors_bytes)

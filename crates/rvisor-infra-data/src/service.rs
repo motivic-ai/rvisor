@@ -871,17 +871,11 @@ impl DataService {
         let uncompacted_bytes = applied_bytes.saturating_sub(tracker.bytes_at_last_snapshot);
 
         let max_snapshot_bytes = rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES as u64;
-        let effective_compact_bytes = if self.cfg.raft_compact_bytes
-            >= RAFT_COMPACT_ADAPTIVE_MIN_CFG_BYTES
-            && tracker.last_snapshot_bytes > 0
-        {
-            self.cfg
-                .raft_compact_bytes
-                .max(tracker.last_snapshot_bytes.saturating_mul(2))
-                .min(max_snapshot_bytes.saturating_mul(2))
-        } else {
-            self.cfg.raft_compact_bytes
-        };
+        let effective_compact_bytes = effective_raft_compact_bytes(
+            self.cfg.raft_compact_bytes,
+            tracker.last_snapshot_bytes,
+            max_snapshot_bytes,
+        );
 
         let bytes_exceeded = uncompacted_bytes >= effective_compact_bytes;
         let entries_exceeded = self.cfg.raft_compact_entries > 0
@@ -4940,8 +4934,8 @@ impl DataService {
         };
         entries.sort_unstable_by_key(|e| e.meta.object_id);
 
-        // Pre-size output buffer from the exact/tight per-entry estimate to avoid doubling
-        // reallocations and eliminate the intermediate `body_w` copy buffer.
+        // Pre-size output buffer from the exact/tight per-entry + sessions estimate to avoid
+        // doubling reallocations and eliminate the intermediate `body_w` copy buffer.
         let mut est_cap = 52usize; // header(36) + sessions header(12) + crc32c(4)
         for entry in &entries {
             let body_est = match &entry.body {
@@ -4956,6 +4950,12 @@ impl DataService {
                 .saturating_add(28)
                 .saturating_add(entry.create_params.encoded_len())
                 .saturating_add(body_est);
+        }
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for s in sessions.entries() {
+                est_cap = est_cap.saturating_add(28).saturating_add(s.label.len());
+            }
         }
         let mut w = BinWriter::with_capacity(est_cap);
         w.write_raw(&DATA_SNAPSHOT_MAGIC);
@@ -5726,6 +5726,27 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
     )
 }
 
+/// Compute the effective applied-bytes trigger for automatic Raft compaction.
+///
+/// Only the adaptive `2 * last_snapshot_bytes` term is capped at `2 * max_snapshot_bytes`;
+/// the configured `cfg_compact_bytes` floor (e.g. default `64 MiB` or higher operator values)
+/// is never clamped downward.
+#[inline]
+fn effective_raft_compact_bytes(
+    cfg_compact_bytes: u64,
+    last_snapshot_bytes: u64,
+    max_snapshot_bytes: u64,
+) -> u64 {
+    if cfg_compact_bytes >= RAFT_COMPACT_ADAPTIVE_MIN_CFG_BYTES && last_snapshot_bytes > 0 {
+        let adaptive = last_snapshot_bytes
+            .saturating_mul(2)
+            .min(max_snapshot_bytes.saturating_mul(2));
+        cfg_compact_bytes.max(adaptive)
+    } else {
+        cfg_compact_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5887,5 +5908,34 @@ mod tests {
 
             assert_eq!(node.counter_after_restart(&dir.0), after_restart);
         }
+    }
+
+    #[test]
+    fn effective_raft_compact_bytes_never_clamps_configured_threshold_down() {
+        let max_snap = rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES as u64; // 31.75 MiB
+        // Default 64 MiB exceeds 2 * 31.75 MiB (63.5 MiB) and must never be clamped downward.
+        assert_eq!(
+            effective_raft_compact_bytes(DEFAULT_RAFT_COMPACT_BYTES, 16 * 1024 * 1024, max_snap),
+            DEFAULT_RAFT_COMPACT_BYTES
+        );
+        // Larger operator threshold (128 MiB) must also stay intact.
+        assert_eq!(
+            effective_raft_compact_bytes(128 * 1024 * 1024, 30 * 1024 * 1024, max_snap),
+            128 * 1024 * 1024
+        );
+        // Smaller >= 1 MiB threshold scales up to 2 * last_snapshot_bytes, capped at 2 * max_snap.
+        assert_eq!(
+            effective_raft_compact_bytes(4 * 1024 * 1024, 10 * 1024 * 1024, max_snap),
+            20 * 1024 * 1024
+        );
+        assert_eq!(
+            effective_raft_compact_bytes(4 * 1024 * 1024, 40 * 1024 * 1024, max_snap),
+            max_snap.saturating_mul(2)
+        );
+        // Sub-1 MiB test thresholds remain exact.
+        assert_eq!(
+            effective_raft_compact_bytes(64 * 1024, 10 * 1024 * 1024, max_snap),
+            64 * 1024
+        );
     }
 }
