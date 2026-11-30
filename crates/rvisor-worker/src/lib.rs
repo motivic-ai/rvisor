@@ -16,6 +16,7 @@
 use rvisor_ring as _;
 
 pub mod bare;
+pub mod cgroup;
 pub mod cli;
 pub mod console;
 pub mod exposure;
@@ -31,6 +32,10 @@ pub mod telemetry;
 pub mod wire;
 pub mod worker;
 
+pub use cgroup::{
+    CgroupPolicy, CgroupV2Hook, EnabledControllers, detect_delegated_cgroup_root,
+    job_cgroup_dir_name,
+};
 pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
@@ -39,8 +44,8 @@ pub use exposure::{
 };
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
-    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
-    MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
+    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC, JobLifecycleHook,
+    JobSpawnContext, MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
     SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
     TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
     is_image_build_spec_envelope, validate_tls13_server_verify_payload,

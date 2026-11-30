@@ -30,14 +30,15 @@ use rvisor_protocol::{
 };
 
 use crate::bare;
+use crate::cgroup::{CgroupPolicy, CgroupV2Hook, detect_delegated_cgroup_root};
 use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
 };
 use crate::hooks::{
-    GpuCleanupReason, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent, SnapshotCommittedHook,
-    SpecValidatorHook, WorkerHooks,
+    GpuCleanupReason, JobLifecycleHook, JobSpawnContext, ReadOnlyLocalDirSpecValidator,
+    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::journal::{
@@ -456,6 +457,7 @@ pub struct WorkerShared {
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
+    job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
     outbox_cv: Condvar,
@@ -477,6 +479,25 @@ impl WorkerShared {
     /// The console thread, absent when wardens inherit the worker's stdout.
     pub(crate) fn consoles(&self) -> Option<&Arc<ConsoleHub>> {
         self.consoles.as_ref()
+    }
+
+    pub(crate) fn run_after_spawn_hooks(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+        for hook in &self.job_lifecycle_hooks {
+            hook.after_spawn(ctx)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_on_exit_committed_hooks(&self, job_id: JobId) {
+        for hook in self.job_lifecycle_hooks.iter().rev() {
+            if catch_unwind(AssertUnwindSafe(|| hook.on_exit_committed(job_id))).is_err() {
+                eprintln!(
+                    "rvisor-worker: job lifecycle hook panicked in on_exit_committed \
+                     for job {}/{}",
+                    job_id.shard, job_id.sequence
+                );
+            }
+        }
     }
 
     fn console_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
@@ -708,6 +729,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(job_id, GpuCleanupReason::StartupFailed);
+        self.run_on_exit_committed_hooks(job_id);
     }
 
     pub(crate) fn rollback_reattached_in_memory(&self, job_id: JobId) {
@@ -780,6 +802,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(record.job_id, gpu_reason);
+        self.run_on_exit_committed_hooks(record.job_id);
 
         match persisted {
             Ok(()) => {
@@ -838,13 +861,34 @@ impl WorkerShared {
 }
 
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
-pub fn run(config: WorkerConfig) -> io::Result<()> {
+pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let total_start = Instant::now();
     let peer_key = config
         .peer_key_file
         .as_deref()
         .map(PeerKey::read)
         .transpose()?;
+    let mut job_lifecycle_hooks = std::mem::take(&mut config.job_lifecycle_hooks);
+    if let Some(ref cgroup_root) = config.cgroup_root {
+        let cgroup_hook = CgroupV2Hook::open(cgroup_root, CgroupPolicy::default())?;
+        // Install cgroup v2 first so `after_spawn` applies limits before downstream
+        // hooks run, and `on_exit_committed` tears down the cgroup last (LIFO).
+        job_lifecycle_hooks.insert(0, Arc::new(cgroup_hook));
+    } else if let Some(detected_root) = detect_delegated_cgroup_root() {
+        if let Ok(cgroup_hook) = CgroupV2Hook::open(&detected_root, CgroupPolicy::default()) {
+            job_lifecycle_hooks.insert(0, Arc::new(cgroup_hook));
+        } else {
+            eprintln!(
+                "rvisor-worker: cgroup v2 limits disabled (detected subtree `{}` is unusable)",
+                detected_root.display()
+            );
+        }
+    } else {
+        eprintln!(
+            "rvisor-worker: cgroup v2 limits disabled \
+             (no --cgroup-root configured and no delegated cgroup v2 subtree detected)"
+        );
+    }
     fs::create_dir_all(&config.blob_dir)?;
     let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
@@ -928,6 +972,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let mut recovered_sandboxes: HashMap<JobId, ActiveSandboxEntry> = HashMap::new();
     let mut reattached_wardens: Vec<ReattachedWarden> = Vec::new();
     let mut consumed_exit_journals: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    let mut recovered_exit_job_ids: Vec<JobId> = Vec::new();
     let mut used_cpu_millis: u32 = 0;
     let mut used_memory_mib: u32 = 0;
 
@@ -988,6 +1033,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                         }
                     }
                 }
+                recovered_exit_job_ids.push(record.job_id);
                 exit_outbox.insert((record.job_id, record.attempt, record.epoch), record);
                 consumed_exit_journals.push((
                     active.control_socket_path,
@@ -1205,6 +1251,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
         snapshot_committed_hook,
+        job_lifecycle_hooks,
         hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
@@ -1221,6 +1268,10 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         next_corr_id: AtomicU64::new(1_000_000),
         next_snapshot_id: AtomicU64::new(1),
     });
+
+    for job_id in recovered_exit_job_ids {
+        shared.run_on_exit_committed_hooks(job_id);
+    }
 
     let cp_writer = Arc::new(FrameWriter::with_protocol_version(
         cp_stream.try_clone()?,
@@ -3579,6 +3630,7 @@ mod tests {
             snapshot_backend: backend,
             spec_validator: None,
             snapshot_committed_hook,
+            job_lifecycle_hooks: Vec::new(),
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
             outbox_cv: Condvar::new(),

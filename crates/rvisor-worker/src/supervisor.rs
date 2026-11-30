@@ -25,6 +25,7 @@ use rvisor_warden_control::{
 };
 
 use crate::console::{self, Console};
+use crate::hooks::{JobSpawnContext, current_process_uid};
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
 use crate::pool::PrestartedWarden;
 use crate::stage_trace;
@@ -815,62 +816,63 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         return;
     }
 
-    let (mut child, mut stream) = if let Some(prestarted) = spec.prestarted.take() {
-        let (child, stream, _sock, _ej) = prestarted.into_parts();
-        (child, stream)
-    } else {
-        let _ = fs::remove_file(&spec.socket_path);
-        let _ = fs::remove_file(&spec.exit_journal_path);
+    let (mut child, mut stream, is_prestarted_pool) =
+        if let Some(prestarted) = spec.prestarted.take() {
+            let (child, stream, _sock, _ej) = prestarted.into_parts();
+            (child, stream, true)
+        } else {
+            let _ = fs::remove_file(&spec.socket_path);
+            let _ = fs::remove_file(&spec.exit_journal_path);
 
-        let mut cmd = Command::new(&spec.warden_bin);
-        if let Some(ref dir) = spec.bare_job_dir {
-            cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
-        }
-        let mut child = match cmd
-            .arg("--control-socket")
-            .arg(&spec.socket_path)
-            .arg("--blob-dir")
-            .arg(&spec.blob_dir)
-            .arg("--exit-journal")
-            .arg(&spec.exit_journal_path)
-            .stdin(console::warden_stdin(shared.consoles()))
-            .stdout(console::warden_stdout(
-                shared.consoles(),
-                spec.inherit_warden_stdout,
-            ))
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(mut c) => {
-                if let (Some(hub), Some(console)) = (shared.consoles(), &spec.console) {
-                    hub.adopt(&mut c, console);
+            let mut cmd = Command::new(&spec.warden_bin);
+            if let Some(ref dir) = spec.bare_job_dir {
+                cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
+            }
+            let mut child = match cmd
+                .arg("--control-socket")
+                .arg(&spec.socket_path)
+                .arg("--blob-dir")
+                .arg(&spec.blob_dir)
+                .arg("--exit-journal")
+                .arg(&spec.exit_journal_path)
+                .stdin(console::warden_stdin(shared.consoles()))
+                .stdout(console::warden_stdout(
+                    shared.consoles(),
+                    spec.inherit_warden_stdout,
+                ))
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(mut c) => {
+                    if let (Some(hub), Some(console)) = (shared.consoles(), &spec.console) {
+                        hub.adopt(&mut c, console);
+                    }
+                    c
                 }
-                c
-            }
-            Err(err) => {
-                fail_startup(
-                    &shared,
-                    &spec,
-                    None,
-                    -1,
-                    format!(
-                        "failed to spawn warden `{}`: {err}",
-                        spec.warden_bin.display()
-                    ),
-                );
-                return;
-            }
-        };
+                Err(err) => {
+                    fail_startup(
+                        &shared,
+                        &spec,
+                        None,
+                        -1,
+                        format!(
+                            "failed to spawn warden `{}`: {err}",
+                            spec.warden_bin.display()
+                        ),
+                    );
+                    return;
+                }
+            };
 
-        let stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
-            Ok(s) => s,
-            Err((code, msg)) => {
-                fail_startup(&shared, &spec, Some(child), code, msg);
-                return;
-            }
+            let stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    fail_startup(&shared, &spec, Some(child), code, msg);
+                    return;
+                }
+            };
+            (child, stream, false)
         };
-        (child, stream)
-    };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
     // Fence check #2: abort before sending the start message, and read the worker's lease
@@ -893,6 +895,38 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             Some(child),
             -1,
             "lease fence expired before StartColdBoot".into(),
+        );
+        return;
+    }
+
+    // Run composable per-job lifecycle hooks (cgroup v2, pager registration, gpuio)
+    // strictly after the process exists with a known PID/UID and BEFORE sending
+    // `StartColdBoot` / `StartFromManifest`. Any hook error aborts startup cleanly so
+    // an uncapped or unregistered warden never starts guest code.
+    let runtime = if spec.bare_job_dir.is_some() {
+        JobRuntime::Bare
+    } else {
+        JobRuntime::Rvisor
+    };
+    let spawn_ctx = JobSpawnContext {
+        job_id: spec.item.job_id,
+        tenant_id: spec.item.tenant_id,
+        attempt: spec.item.attempt,
+        epoch: spec.item.epoch,
+        pid: child.id(),
+        uid: current_process_uid(),
+        cpu_millis: spec.item.limits.cpu_millis,
+        memory_mib: spec.item.limits.memory_mib,
+        runtime,
+        is_prestarted_pool,
+    };
+    if let Err(err) = shared.run_after_spawn_hooks(&spawn_ctx) {
+        fail_startup(
+            &shared,
+            &spec,
+            Some(child),
+            -1,
+            format!("job lifecycle hook after_spawn failed: {err}"),
         );
         return;
     }

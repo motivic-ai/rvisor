@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::hooks::{SnapshotCommittedHook, SpecValidatorHook};
+use crate::hooks::{JobLifecycleHook, SnapshotCommittedHook, SpecValidatorHook};
 
 /// Execution personalities bundled inside the single static `rvisor-worker` binary.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -89,6 +89,7 @@ impl Personality {
                    --pass-interval-ms <ms>       Optional background pass snapshot interval (0 = disabled)\n\
                    --inherit-warden-stdout       Forward guest console output to the worker's stdout\n\
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
+                   --cgroup-root <path>          Writable cgroup v2 directory for per-job limits and kill\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -143,6 +144,13 @@ fn opt_arc_ptr_eq<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     }
 }
 
+fn vec_arc_ptr_eq<T: ?Sized>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            std::ptr::addr_eq(Arc::as_ptr(x) as *const (), Arc::as_ptr(y) as *const ())
+        })
+}
+
 /// Validated runtime configuration for the `worker` personality.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -170,6 +178,11 @@ pub struct WorkerConfig {
     /// (`rvisor_protocol::peer_auth`). Without one, console requests are served to loopback
     /// peers only.
     pub peer_key_file: Option<PathBuf>,
+    /// Optional writable cgroup v2 root directory (`--cgroup-root`). When `Some`,
+    /// `worker::run` validates it at startup and installs a [`crate::CgroupV2Hook`].
+    /// When `None`, `worker::run` auto-detects a delegated cgroup v2 subtree if
+    /// available, or logs a startup notice and runs without cgroup limits.
+    pub cgroup_root: Option<PathBuf>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -178,6 +191,9 @@ pub struct WorkerConfig {
     /// Optional off-loop callback invoked strictly when a snapshot commits with
     /// `SnapshotStatus::Committed`.
     pub snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
+    /// Composable per-job lifecycle hooks invoked after process spawn (before
+    /// `StartColdBoot` / `StartFromManifest`) and on every job-ending path.
+    pub job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -203,6 +219,7 @@ impl fmt::Debug for WorkerConfig {
             .field("pass_interval_ms", &self.pass_interval_ms)
             .field("inherit_warden_stdout", &self.inherit_warden_stdout)
             .field("peer_key_file", &self.peer_key_file)
+            .field("cgroup_root", &self.cgroup_root)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -214,6 +231,7 @@ impl fmt::Debug for WorkerConfig {
                     .as_ref()
                     .map(|_| CustomHookDebug),
             )
+            .field("job_lifecycle_hooks", &self.job_lifecycle_hooks.len())
             .finish()
     }
 }
@@ -240,11 +258,13 @@ impl PartialEq for WorkerConfig {
             && self.pass_interval_ms == other.pass_interval_ms
             && self.inherit_warden_stdout == other.inherit_warden_stdout
             && self.peer_key_file == other.peer_key_file
+            && self.cgroup_root == other.cgroup_root
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
                 &other.snapshot_committed_hook,
             )
+            && vec_arc_ptr_eq(&self.job_lifecycle_hooks, &other.job_lifecycle_hooks)
     }
 }
 
@@ -261,6 +281,19 @@ impl WorkerConfig {
     /// whenever a snapshot commits cleanly.
     pub fn with_snapshot_committed_hook(mut self, hook: Arc<dyn SnapshotCommittedHook>) -> Self {
         self.snapshot_committed_hook = Some(hook);
+        self
+    }
+
+    /// Configure the per-job cgroup v2 root directory (`--cgroup-root`).
+    pub fn with_cgroup_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.cgroup_root = Some(root.into());
+        self
+    }
+
+    /// Append a composable per-job [`JobLifecycleHook`] invoked after process spawn
+    /// (before `StartColdBoot` / `StartFromManifest`) and on every job-ending path.
+    pub fn with_job_lifecycle_hook(mut self, hook: Arc<dyn JobLifecycleHook>) -> Self {
+        self.job_lifecycle_hooks.push(hook);
         self
     }
 
@@ -378,6 +411,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut pass_interval_ms: u64 = 0;
     let mut inherit_warden_stdout = false;
     let mut peer_key_file: Option<PathBuf> = None;
+    let mut cgroup_root: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -425,6 +459,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             "--addr-file" => addr_file = Some(PathBuf::from(next_val("--addr-file")?)),
             "--peer-key-file" => {
                 peer_key_file = Some(PathBuf::from(next_val("--peer-key-file")?));
+            }
+            "--cgroup-root" => {
+                cgroup_root = Some(PathBuf::from(next_val("--cgroup-root")?));
             }
             "--region-id" => {
                 let raw = next_val("--region-id")?;
@@ -515,8 +552,10 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         pass_interval_ms,
         inherit_warden_stdout,
         peer_key_file,
+        cgroup_root,
         spec_validator: None,
         snapshot_committed_hook: None,
+        job_lifecycle_hooks: Vec::new(),
     })
 }
 
@@ -690,8 +729,10 @@ mod tests {
                 pass_interval_ms: 0,
                 inherit_warden_stdout: false,
                 peer_key_file: None,
+                cgroup_root: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
+                job_lifecycle_hooks: Vec::new(),
             })
         );
     }
@@ -727,6 +768,8 @@ mod tests {
                 "52428800",
                 "--pass-interval-ms",
                 "10000",
+                "--cgroup-root",
+                "/sys/fs/cgroup/rvisor.slice",
             ],
         )
         .unwrap();
@@ -753,8 +796,10 @@ mod tests {
                 pass_interval_ms: 10_000,
                 inherit_warden_stdout: false,
                 peer_key_file: None,
+                cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/rvisor.slice")),
                 spec_validator: None,
                 snapshot_committed_hook: None,
+                job_lifecycle_hooks: Vec::new(),
             })
         );
     }
