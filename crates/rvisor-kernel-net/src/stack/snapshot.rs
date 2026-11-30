@@ -752,6 +752,7 @@ fn decode_tcp_engine(r: &mut Reader<'_>) -> Result<TcpEngineSnapshot, SnapshotEr
             syn_children,
             sockopts,
             quickack,
+            linger2: 60,
             cc_algo,
             defer_accept_secs,
             syn_retries,
