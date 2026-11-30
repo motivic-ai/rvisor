@@ -711,16 +711,23 @@ mod arm64_ptrace_tests {
 
         // 2. Drive `vcpu` from a scoped worker thread (which exits after scope!),
         //    kick it from the main thread, then verify it keeps working on main thread.
+        //    Under heavy parallel test load on 4-vCPU CI hosts, 10 ms may fire before the
+        //    worker thread finishes entering the guest loop; retry with increasing delays.
         regs.pt.pc = code_addr;
         regs.pt.x[0] = 0;
 
-        thread::scope(|s| {
-            let worker = s.spawn(|| platform.run(vcpu, space, &mut regs));
-            thread::sleep(Duration::from_millis(10));
-            platform.kick(vcpu).expect("kick worker");
-            let res = worker.join().expect("worker join").expect("worker run");
-            assert_eq!(res, Exit::Kicked);
-        });
+        for delay_ms in [20u64, 50, 100, 200, 400] {
+            thread::scope(|s| {
+                let worker = s.spawn(|| platform.run(vcpu, space, &mut regs));
+                thread::sleep(Duration::from_millis(delay_ms));
+                platform.kick(vcpu).expect("kick worker");
+                let res = worker.join().expect("worker join").expect("worker run");
+                assert_eq!(res, Exit::Kicked);
+            });
+            if regs.pt.x[0] > 0 {
+                break;
+            }
+        }
         assert!(
             regs.pt.x[0] > 0,
             "guest loop must have made progress before kick"
