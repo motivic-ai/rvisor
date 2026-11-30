@@ -75,6 +75,7 @@ impl CapabilityMask {
     pub const GRAPHICS: Self = Self(1 << 2);
     pub const VIDEO: Self = Self(1 << 3);
     pub const MIG: Self = Self(1 << 4);
+    pub const PROFILING: Self = Self(1 << 5);
 
     /// Default capability set enabled for compute GPU sandboxes.
     pub const DEFAULT_COMPUTE: Self = Self(Self::COMPUTE.0 | Self::UTILITY.0);
