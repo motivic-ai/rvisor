@@ -176,9 +176,12 @@ impl From<FunctionDiscoveryError> for AutoscalerError {
     fn from(err: FunctionDiscoveryError) -> Self {
         match err {
             FunctionDiscoveryError::InvalidConfig(msg) => AutoscalerError::InvalidInput(msg),
-            FunctionDiscoveryError::Transport(msg)
-            | FunctionDiscoveryError::HttpProtocol(msg)
-            | FunctionDiscoveryError::InvalidPoolConfig { message: msg, .. } => {
+            FunctionDiscoveryError::InvalidPoolConfig { pool_id, message } => {
+                AutoscalerError::InvalidInput(format!(
+                    "invalid pool config for `{pool_id}`: {message}"
+                ))
+            }
+            FunctionDiscoveryError::Transport(msg) | FunctionDiscoveryError::HttpProtocol(msg) => {
                 AutoscalerError::Transport(msg)
             }
             FunctionDiscoveryError::UnexpectedStatus {
@@ -589,6 +592,11 @@ fn parse_response_headers(
         let name = name.trim();
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(FunctionDiscoveryError::HttpProtocol(format!(
+                    "invalid Content-Length header `{value}`"
+                )));
+            }
             let parsed = value.parse::<usize>().map_err(|_| {
                 FunctionDiscoveryError::HttpProtocol(format!(
                     "invalid Content-Length header `{value}`"
@@ -603,21 +611,18 @@ fn parse_response_headers(
             }
             content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if saw_transfer_encoding {
+                return Err(FunctionDiscoveryError::HttpProtocol(
+                    "duplicate Transfer-Encoding header".to_owned(),
+                ));
+            }
             saw_transfer_encoding = true;
-            let tokens: Vec<&str> = value
-                .split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .collect();
-            if tokens.is_empty() {
+            if value.is_empty() {
                 return Err(FunctionDiscoveryError::HttpProtocol(
                     "empty Transfer-Encoding header".to_owned(),
                 ));
             }
-            if tokens
-                .last()
-                .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
-            {
+            if value.eq_ignore_ascii_case("chunked") {
                 transfer_encoding_chunked = true;
             } else {
                 return Err(FunctionDiscoveryError::HttpProtocol(format!(
@@ -759,13 +764,15 @@ fn read_chunked_body(
         buf.drain(..line_end + 2);
 
         if chunk_size == 0 {
-            // Consume trailing headers until empty CRLF line.
+            // Consume trailing headers until empty CRLF line, enforcing a cumulative
+            // byte cap across all trailer lines.
+            let mut total_trailer_bytes: usize = 0;
             loop {
                 let trailer_end = loop {
                     if let Some(pos) = find_crlf(&buf) {
                         break pos;
                     }
-                    if buf.len() > MAX_HEADER_BYTES {
+                    if total_trailer_bytes.saturating_add(buf.len()) > MAX_HEADER_BYTES {
                         return Err(FunctionDiscoveryError::HttpProtocol(
                             "chunked trailers exceeded limit".to_owned(),
                         ));
@@ -778,6 +785,12 @@ fn read_chunked_body(
                     }
                     buf.extend_from_slice(&scratch[..n]);
                 };
+                total_trailer_bytes = total_trailer_bytes.saturating_add(trailer_end + 2);
+                if total_trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(FunctionDiscoveryError::HttpProtocol(
+                        "chunked trailers exceeded limit".to_owned(),
+                    ));
+                }
                 buf.drain(..trailer_end + 2);
                 if trailer_end == 0 {
                     return Ok(out);
@@ -870,10 +883,10 @@ fn parse_discovered_function(
     let image = opt_string(obj, "image", index)?;
     let spec_digest = opt_string(obj, "spec_digest", index)?;
     if let Some(digest) = &spec_digest
-        && (digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        && digest.trim().is_empty()
     {
         return Err(FunctionDiscoveryError::Parse(format!(
-            "functions[{index}].spec_digest must be a 64-character hex string"
+            "functions[{index}].spec_digest must not be empty or whitespace-only"
         )));
     }
 
