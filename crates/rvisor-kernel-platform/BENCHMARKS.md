@@ -4042,3 +4042,113 @@ ceiling saving at the platform layer, spin (F1 - P1)          724.9
 2. **The filters and the FP state are not where the time goes:** the vCPU-shaped filter costs about 14 ns on a native `svc` and a second one about 2 ns, both inside the spread; the frame carries one 528-byte `fpsimd` record whether or not the guest has just written `v0`-`v31` (no SVE here, so no `sve` record), and writing them changes the trap by 10 ns, inside the spread. The stub handler's own register copying is about 22 ns, also inside the spread.
 3. **The ceiling:** a patched site that keeps the same hand-off measures 282 ns (P1) against 950 ns for the whole trap (F1), 3.4× less and 668 ns saved per syscall at the platform layer. That is the loose bound: P1 has no `Platform::run` bookkeeping, which stays with patching, so by this section's own accounting the ceiling is 950 / (282 + 120) ≈ 2.4×. P1 is indistinguishable from the bare hand-off (H1), so the trampoline's register save, `x8` check and trylock cost nothing measurable here. P1 also leaves out the per-thread lookup that multi-threaded guests need (design note section 2); with one extra filtered `svc` for it (`gettid`, about K2 = 159 ns) a real patched site would be about 560 ns, 41 % under F1. These are ceilings on a Docker VM, not a prediction of the warden's number.
 4. **Open:** all of it on native hardware (the rented Neoverse-V1 machine of the section "Native arm64 Linux" above measured `trap_cost` at 2.36 µs p50 there, with a 0.23 µs native `svc`, so the split may differ a lot); whether an SVE CPU puts an `sve` record with register payload in the `SIGSYS` frame when the guest has just used SVE (K0s / K3s, SVE hosts only); and the futex rows (22 to 36 µs, wake-up latency of a busy VM; the spread swallows every difference between them, so nothing is decided by them).
+
+---
+
+# LinuxHost Clock Reads: Raw `clock_gettime` Syscall vs Host vDSO (`host_clock`)
+
+Measures `LinuxHost::monotonic_nanos`, `LinuxHost::boottime_nanos`, and `LinuxHost::realtime_nanos` after switching `sys::clock_gettime` from a raw Linux `clock_gettime(2)` syscall to `libc::clock_gettime(3)` (host vDSO, with raw syscall fallback only on error; issue #479). Every round runs all 8 rows in rotated order inside one process through the same `dyn Fn` harness.
+
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench host_clock` (5 back-to-back invocations)
+- **Commit:** `abe6b8b5` (`platform-x86-host-vdso-clock`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile), `target_env = "gnu"`
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, clocksource `tsc`), shared busy host (1-min load average `24.22–25.38` across the 5 runs).
+- **Not measured here:** static `musl` target, arm64 Linux (cross-compiled with clippy only; arm64 runtime covered by CI tests, not benchmarked here), non-TSC clocksources.
+
+## Summary (median of 5 runs, and min–max across the 5 run medians; ns per call)
+
+| Row | Median (ns) | Range across 5 runs (ns) | Speedup vs raw syscall (range) |
+|---|---:|---:|---:|
+| `raw syscall CLOCK_MONOTONIC` | `163.08` | `140.80–167.39` | — |
+| `raw syscall CLOCK_BOOTTIME` | `171.53` | `149.12–174.96` | — |
+| `raw syscall CLOCK_REALTIME` | `153.15` | `132.87–155.33` | — |
+| `LinuxHost::monotonic_nanos` (vDSO) | `19.10` | `18.28–20.33` | `8.2×` (`7.7×–8.7×`) |
+| `LinuxHost::boottime_nanos` (vDSO) | `20.00` | `18.54–21.04` | `8.4×` (`8.0×–8.7×`) |
+| `LinuxHost::realtime_nanos` (vDSO) | `20.02` | `18.37–21.16` | `7.7×` (`7.2×–7.7×`) |
+| `std::time::Instant::now` (reference) | `20.43` | `18.53–20.54` | — |
+| `std::time::SystemTime::now` (reference) | `20.38` | `18.43–20.42` | — |
+
+## Decision
+
+Keep `sys::clock_gettime` calling `libc::clock_gettime(3)` (with raw `clock_gettime_syscall` fallback on error) for all three `LinuxHost` clocks. Across all 5 runs (105 interleaved rounds of 200,000 reads each), `LinuxHost` matches `std::time::Instant::now` / `SystemTime::now` at `18–21 ns` per read and is `7.2×–8.7×` faster than the previous raw syscall path (`133–175 ns`), with zero overlapping runs and zero new external crate dependencies.
+
+<details><summary>Raw output (all 5 runs at abe6b8b5)</summary>
+
+```text
+=== RUN 1 (load: 25.38 22.91 10.54) ===
+host_clock: kernel 6.18.58.1-microsoft-standard-WSL2, clocksource tsc, target_env "gnu", 21 rounds x 200000 reads per row
+row (ns per call)                    median        min        max
+raw syscall   CLOCK_MONOTONIC        159.96     139.69     197.59
+raw syscall   CLOCK_BOOTTIME         173.64     148.46     193.30
+raw syscall   CLOCK_REALTIME         153.70     131.54     170.47
+LinuxHost     monotonic_nanos         20.13      18.56      22.99
+LinuxHost     boottime_nanos          20.00      18.49      22.50
+LinuxHost     realtime_nanos          20.02      18.53      22.38
+std           Instant::now            20.54      18.68      25.27
+std           SystemTime::now         20.42      18.69      25.12
+speedup CLOCK_MONOTONIC  raw / LinuxHost = 7.9x
+speedup CLOCK_BOOTTIME   raw / LinuxHost = 8.7x
+speedup CLOCK_REALTIME   raw / LinuxHost = 7.7x
+
+=== RUN 2 (load: 25.38 22.91 10.54) ===
+host_clock: kernel 6.18.58.1-microsoft-standard-WSL2, clocksource tsc, target_env "gnu", 21 rounds x 200000 reads per row
+row (ns per call)                    median        min        max
+raw syscall   CLOCK_MONOTONIC        163.08     137.43     179.96
+raw syscall   CLOCK_BOOTTIME         166.62     146.11     180.94
+raw syscall   CLOCK_REALTIME         150.81     135.39     160.77
+LinuxHost     monotonic_nanos         19.10      18.28      21.84
+LinuxHost     boottime_nanos          19.95      18.19      20.80
+LinuxHost     realtime_nanos          19.70      18.17      21.20
+std           Instant::now            19.47      18.37      20.93
+std           SystemTime::now         19.98      18.40      26.61
+speedup CLOCK_MONOTONIC  raw / LinuxHost = 8.5x
+speedup CLOCK_BOOTTIME   raw / LinuxHost = 8.4x
+speedup CLOCK_REALTIME   raw / LinuxHost = 7.7x
+
+=== RUN 3 (load: 24.22 22.71 10.54) ===
+host_clock: kernel 6.18.58.1-microsoft-standard-WSL2, clocksource tsc, target_env "gnu", 21 rounds x 200000 reads per row
+row (ns per call)                    median        min        max
+raw syscall   CLOCK_MONOTONIC        167.39     138.96     177.41
+raw syscall   CLOCK_BOOTTIME         174.96     147.28     186.78
+raw syscall   CLOCK_REALTIME         155.33     130.47     167.33
+LinuxHost     monotonic_nanos         20.33      18.02      21.98
+LinuxHost     boottime_nanos          20.17      17.80      21.71
+LinuxHost     realtime_nanos          20.23      18.02      23.03
+std           Instant::now            20.43      18.12      22.65
+std           SystemTime::now         20.41      18.38      22.75
+speedup CLOCK_MONOTONIC  raw / LinuxHost = 8.2x
+speedup CLOCK_BOOTTIME   raw / LinuxHost = 8.7x
+speedup CLOCK_REALTIME   raw / LinuxHost = 7.7x
+
+=== RUN 4 (load: 24.22 22.71 10.54) ===
+host_clock: kernel 6.18.58.1-microsoft-standard-WSL2, clocksource tsc, target_env "gnu", 21 rounds x 200000 reads per row
+row (ns per call)                    median        min        max
+raw syscall   CLOCK_MONOTONIC        164.58     136.25     176.84
+raw syscall   CLOCK_BOOTTIME         171.53     144.13     179.09
+raw syscall   CLOCK_REALTIME         153.15     127.26     167.61
+LinuxHost     monotonic_nanos         18.94      18.21      29.46
+LinuxHost     boottime_nanos          21.04      17.96      22.62
+LinuxHost     realtime_nanos          21.16      17.99      23.45
+std           Instant::now            20.54      18.18      22.09
+std           SystemTime::now         20.38      18.35      23.15
+speedup CLOCK_MONOTONIC  raw / LinuxHost = 8.7x
+speedup CLOCK_BOOTTIME   raw / LinuxHost = 8.2x
+speedup CLOCK_REALTIME   raw / LinuxHost = 7.2x
+
+=== RUN 5 (load: 25.25 22.95 10.68) ===
+host_clock: kernel 6.18.58.1-microsoft-standard-WSL2, clocksource tsc, target_env "gnu", 21 rounds x 200000 reads per row
+row (ns per call)                    median        min        max
+raw syscall   CLOCK_MONOTONIC        140.80     136.41     176.35
+raw syscall   CLOCK_BOOTTIME         149.12     145.08     187.31
+raw syscall   CLOCK_REALTIME         132.87     128.85     164.81
+LinuxHost     monotonic_nanos         18.28      17.81      22.29
+LinuxHost     boottime_nanos          18.54      17.77      22.37
+LinuxHost     realtime_nanos          18.37      17.81      21.73
+std           Instant::now            18.53      18.04      21.85
+std           SystemTime::now         18.43      18.06      23.71
+speedup CLOCK_MONOTONIC  raw / LinuxHost = 7.7x
+speedup CLOCK_BOOTTIME   raw / LinuxHost = 8.0x
+speedup CLOCK_REALTIME   raw / LinuxHost = 7.2x
+```
+
+</details>
