@@ -759,8 +759,9 @@ fn live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload() 
 
     let stats_3 = restored_3.backing_stats();
     assert!(
-        stats_3.warm_cache_hits >= NUM_PAGES,
-        "expected >= {NUM_PAGES} warm cache hits, got {stats_3:?}"
+        info_3.preload_report.pages_bulk_mapped + stats_3.warm_cache_hits >= NUM_PAGES,
+        "expected >= {NUM_PAGES} warm bulk-mapped or cache-hit pages, got preload={:?} stats={stats_3:?}",
+        info_3.preload_report
     );
     assert_eq!(
         stats_3.blob_reads, 0,
@@ -1452,4 +1453,230 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
         manifest.len() == 64 && manifest.bytes().all(|b| b.is_ascii_hexdigit()),
         "manifest={manifest}"
     );
+}
+
+#[test]
+fn live_x86_64_warm_bulk_map_resume_clone_cow_sparse_and_delta() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-warm-bulk-map");
+    let blob_dir = dir.path().join("blobs");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(&blob_dir).expect("open LocalDirStore"));
+
+    let mut backends = vec![PlatformBackend::SeccompTrap, PlatformBackend::Ptrace];
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+    {
+        backends.push(PlatformBackend::Kvm);
+    }
+
+    const NUM_PAGES: u64 = 64;
+    let elf_single = build_single_phase_guest_elf(NUM_PAGES, 250);
+
+    for (b_idx, &backend) in backends.iter().enumerate() {
+        // 1. Launch, snapshot Full, record BlobProfile via cold restore.
+        console.capture.clear();
+        let mut orig =
+            RunningSandbox::launch_on_backend(backend, boot_from_elf(elf_single.clone()))
+                .unwrap_or_else(|e| panic!("launch {backend:?}: {e}"));
+        assert!(
+            console.capture.wait_for("READY\n", Duration::from_secs(5)),
+            "{backend:?} missing READY"
+        );
+        let snap = orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(
+                    JobId::new(70, b_idx as u64 * 10 + 1),
+                    HostArch::X86_64,
+                ),
+            )
+            .expect("live Full snapshot");
+        let _ = orig.send_sigkill();
+        let orig_comp = orig
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("orig exit");
+        assert_eq!(orig_comp.live_frames_after_teardown, 0);
+        drop(orig);
+
+        console.capture.clear();
+        let mut cold_opts = RestoreOptions::resume(1);
+        cold_opts.record_profile_key = Some(format!("bulk-map-{backend:?}"));
+        let (mut cold_sb, _) =
+            RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, cold_opts)
+                .expect("cold restore");
+        let cold_comp = cold_sb
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("cold exit");
+        assert_eq!(cold_comp.result, Ok(TaskExit::GroupExited(0)));
+        assert_eq!(cold_comp.live_frames_after_teardown, 0);
+        let full_profile = cold_sb.finish_blob_profile().expect("BlobProfile");
+        drop(cold_sb);
+
+        // 2. Warm bulk-map Resume: expect >= 64 bulk-mapped pages, 0 page_in_calls, 0 blob_reads!
+        console.capture.clear();
+        let mut warm_opts = RestoreOptions::resume(1);
+        warm_opts.preload_profile = Some(full_profile.clone());
+        warm_opts.bulk_map_preloaded = true;
+        let (mut warm_sb, warm_info) =
+            RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, warm_opts)
+                .expect("warm bulk-map resume");
+        assert!(
+            warm_info.preload_report.pages_bulk_mapped >= NUM_PAGES,
+            "{backend:?} expected >= {NUM_PAGES} bulk-mapped pages, got {:?}",
+            warm_info.preload_report
+        );
+        let warm_comp = warm_sb
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("warm bulk-map exit");
+        assert_eq!(
+            warm_comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "{backend:?} warm bulk-map failed: {:?}",
+            console.capture.text()
+        );
+        assert!(console.capture.text().contains("VERIFIED_OK\n"));
+        assert_eq!(warm_comp.live_frames_after_teardown, 0);
+        let wstats = warm_sb.backing_stats();
+        assert_eq!(
+            wstats.page_in_calls, 0,
+            "{backend:?} warm bulk-map full profile should incur 0 page_in_calls, got {wstats:?}"
+        );
+        assert_eq!(wstats.blob_reads, 0);
+        drop(warm_sb);
+
+        // 3. Warm bulk-map Clone: verify epoch bump, RNG reseed, 0 page_in_calls, 0 leaks.
+        console.capture.clear();
+        let mut clone_opts = RestoreOptions::clone_sandbox(
+            1,
+            JobId::new(70, b_idx as u64 * 10 + 2),
+            Some("10.70.0.2/32".into()),
+        );
+        clone_opts.preload_profile = Some(full_profile.clone());
+        clone_opts.bulk_map_preloaded = true;
+        let (mut clone_sb, clone_info) =
+            RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, clone_opts)
+                .expect("warm bulk-map clone");
+        assert!(clone_info.preload_report.pages_bulk_mapped >= NUM_PAGES);
+        assert!(clone_info.reseeded_rng_seed.is_some());
+        let clone_comp = clone_sb
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("clone exit");
+        assert_eq!(clone_comp.result, Ok(TaskExit::GroupExited(0)));
+        assert!(console.capture.text().contains("VERIFIED_OK\n"));
+        assert_eq!(clone_comp.live_frames_after_teardown, 0);
+        assert_eq!(clone_sb.backing_stats().page_in_calls, 0);
+        drop(clone_sb);
+
+        // 4. Partial/sparse BlobProfile budget (only 32 pages preloaded): preloaded subset
+        //    bulk-maps, remaining pages still demand-fault accurately!
+        console.capture.clear();
+        let mut partial_opts = RestoreOptions::resume(1);
+        partial_opts.preload_profile = Some(full_profile);
+        partial_opts.preload_budget_bytes = 32 * PAGE_SIZE;
+        partial_opts.bulk_map_preloaded = true;
+        let (mut partial_sb, partial_info) =
+            RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, partial_opts)
+                .expect("partial warm bulk-map restore");
+        assert!(partial_info.preload_report.pages_bulk_mapped > 0);
+        assert!(partial_info.preload_report.pages_bulk_mapped <= 32);
+        let partial_comp = partial_sb
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("partial exit");
+        assert_eq!(partial_comp.result, Ok(TaskExit::GroupExited(0)));
+        assert!(console.capture.text().contains("VERIFIED_OK\n"));
+        assert_eq!(partial_comp.live_frames_after_teardown, 0);
+        assert!(
+            partial_sb.backing_stats().page_in_calls > 0,
+            "{backend:?} non-preloaded pages must demand-fault"
+        );
+        drop(partial_sb);
+    }
+
+    // 5. Post-restore CoW writes + subsequent live Delta snapshot on a warm bulk-mapped guest!
+    let delta_elf = build_delta_chain_guest_elf(250);
+    console.capture.clear();
+    let mut orig_d =
+        RunningSandbox::launch_native(boot_from_elf(delta_elf)).expect("launch delta-chain guest");
+    assert!(console.capture.wait_for("P0\n", Duration::from_secs(5)));
+    let snap0 = orig_d
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(71, 1), HostArch::X86_64),
+        )
+        .expect("snap0");
+    let _ = orig_d.send_sigkill();
+    let comp0 = orig_d
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("orig_d exit");
+    assert_eq!(comp0.live_frames_after_teardown, 0);
+    drop(orig_d);
+
+    // Record BlobProfile for snap0.
+    console.capture.clear();
+    let mut rec_opts = RestoreOptions::resume(1);
+    rec_opts.record_profile_key = Some("delta-cow-bulk".into());
+    let (mut rec_sb, _) =
+        RunningSandbox::restore_native(&store, &snap0.manifest_id, rec_opts).expect("rec restore");
+    let rec_comp = rec_sb
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("rec exit");
+    assert_eq!(rec_comp.result, Ok(TaskExit::GroupExited(0)));
+    let delta_profile = rec_sb.finish_blob_profile().expect("delta BlobProfile");
+    drop(rec_sb);
+
+    // Warm bulk-map restore snap0 -> guest wakes up, CoW-writes pages 0..8 with SALT_V1 -> P1!
+    console.capture.clear();
+    let mut warm_d_opts = RestoreOptions::resume(1);
+    warm_d_opts.preload_profile = Some(delta_profile.clone());
+    warm_d_opts.bulk_map_preloaded = true;
+    let (mut warm_d_sb, warm_d_info) =
+        RunningSandbox::restore_native(&store, &snap0.manifest_id, warm_d_opts)
+            .expect("warm bulk-map delta restore");
+    assert!(warm_d_info.preload_report.pages_bulk_mapped >= 64);
+    assert!(
+        console.capture.wait_for("P1\n", Duration::from_secs(5)),
+        "warm bulk-map guest missing P1 after CoW writes"
+    );
+    let snap1 = warm_d_sb
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_delta(JobId::new(71, 1), HostArch::X86_64),
+        )
+        .expect("subsequent live Delta after warm bulk-map");
+    assert!(
+        snap1.stats.dirty_pages_committed >= 8 && snap1.stats.dirty_pages_committed < 32,
+        "subsequent Delta should commit CoW-written pages without re-uploading all 64 pages: {:?}",
+        snap1.stats
+    );
+    let _ = warm_d_sb.send_sigkill();
+    let warm_d_comp = warm_d_sb
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("warm_d exit");
+    assert_eq!(warm_d_comp.live_frames_after_teardown, 0);
+    drop(warm_d_sb);
+
+    // Restore snap1 with warm bulk-map Clone -> guest mutates 8..16 to SALT_V2 and verifies ALL 64 pages!
+    console.capture.clear();
+    let mut clone_d_opts =
+        RestoreOptions::clone_sandbox(1, JobId::new(71, 2), Some("10.71.0.2/32".into()));
+    clone_d_opts.preload_profile = Some(delta_profile);
+    clone_d_opts.bulk_map_preloaded = true;
+    let (mut clone_d_sb, _) =
+        RunningSandbox::restore_native(&store, &snap1.manifest_id, clone_d_opts)
+            .expect("clone from post-bulk-map Delta");
+    let clone_d_comp = clone_d_sb
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("clone_d exit");
+    assert_eq!(
+        clone_d_comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "post-bulk-map Delta clone failed: {:?}",
+        console.capture.text()
+    );
+    assert!(console.capture.text().contains("DELTA_OK\n"));
+    assert_eq!(clone_d_comp.live_frames_after_teardown, 0);
 }
