@@ -755,9 +755,16 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = match rp {
+            Ok(rp) => rp,
+            Err(Errno::EBUSY) => return Err(Errno::EISDIR),
+            Err(e) => return Err(e),
+        };
 
         let res = (|| {
+            if rp.name == b"." || rp.name == b".." {
+                return Err(Errno::EISDIR);
+            }
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
@@ -1524,6 +1531,7 @@ impl Vfs {
         match self.files.alloc(thread, spec) {
             Ok(file_h) => {
                 if kind == FileKind::ATTR
+                    && !flags.contains(OpenFlags::PATH)
                     && let Err(e) = self.attr_store.notify_open(
                         file_h,
                         target.inode,
@@ -2136,6 +2144,9 @@ impl Vfs {
         fd: u32,
     ) -> Result<usize, Errno> {
         self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
             if ctx.kind != FileKind::PIPE {
                 return Err(Errno::EINVAL);
             }
@@ -2152,6 +2163,9 @@ impl Vfs {
         requested: usize,
     ) -> Result<usize, Errno> {
         self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
             if ctx.kind != FileKind::PIPE {
                 return Err(Errno::EINVAL);
             }
@@ -2453,7 +2467,15 @@ impl Vfs {
             (meta, flags, fs)
         };
         let kind = FileKind::from_raw(meta.kind);
-        let ops = self.ops.get(kind).ok_or(Errno::ENOSYS)?;
+        let ops_arc;
+        let ops: &dyn FileOps = if flags.contains(OpenFlags::PATH) {
+            // `O_PATH` descriptors never open the underlying device/FIFO/socket;
+            // they only support path-level metadata (`fstat`) and reject I/O with `EBADF`.
+            &SymlinkFileOps
+        } else {
+            ops_arc = self.ops.get(kind).ok_or(Errno::ENOSYS)?;
+            ops_arc.as_ref()
+        };
         let pin = thread.pin();
         let offset = self.files.offset_atomic(&pin, file).ok_or(Errno::EBADF)?;
         let ctx = FileOpContext {
@@ -2469,7 +2491,7 @@ impl Vfs {
             offset,
             fs: fs.as_ref(),
         };
-        f(ops.as_ref(), &ctx)
+        f(ops, &ctx)
     }
 
     pub fn read(
