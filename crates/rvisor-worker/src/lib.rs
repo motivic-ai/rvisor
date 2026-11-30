@@ -30,6 +30,7 @@ pub mod journal;
 pub mod live_upgrade;
 pub mod mtls;
 pub mod net;
+pub mod pager_hook;
 pub mod peer_auth;
 pub mod pool;
 pub mod probe;
@@ -88,6 +89,7 @@ pub use live_upgrade::{
     scan_job_run_dirs,
 };
 pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
+pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{
