@@ -1391,6 +1391,7 @@ dependencies = [
  "rvisor-kernel-task",
  "rvisor-lease",
  "rvisor-ring",
+ "rvisor-worker-data",
 ]
 
 [[package]]

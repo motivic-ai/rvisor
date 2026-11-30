@@ -1,0 +1,1929 @@
+//! Guest-visible `/run/rvisor/data` character-device file bridged over `rvisor_ring::RingPair`
+//! shared memory to a local `WorkerDataDaemon`.
+//!
+//! [`WorkerRelayDataFile`] implements [`rvisor_kernel_fs::FileOps`] at the same guest path
+//! (`/run/rvisor/data`, [`DATA_FILE_KIND`], [`DATA_FILE_RDEV`]) as [`crate::DataFile`] and speaks
+//! standard **`RVDT` v1** on guest `write(2)` / `read(2)`. Each open file description connects a
+//! [`WardenDataClient`] session over `SCM_RIGHTS` + `rvisor_ring::RingPair`, executing same-worker
+//! `Ring` and `Queue` RPCs directly over shared memory with zero TCP/network hops and zero wake
+//! thread hops.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::{FsContext, WaitQueue};
+use rvisor_kernel_fs::{
+    CreateInodeSpec, EpollRegistry, FileOpContext, FileOps, LookupFlags, OpenFlags, PollEvents,
+    Stat, Vfs,
+};
+use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::TaskTables;
+
+use super::client::WardenDataClient;
+use super::error::WardenDataError;
+use super::guest_file::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, MAX_CONNS};
+use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, SeekTarget};
+
+/// Fixed `RVDT` v1 frame header size in bytes.
+const FRAME_HEADER_LEN: usize = 24;
+const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
+const DATA_PROTO_VERSION: u16 = 1;
+/// Maximum permitted `RVDT` v1 frame payload length (16 MiB), checked before allocation.
+const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
+/// Maximum queued unread reply bytes per connection before `write(2)` returns `EAGAIN`.
+const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum tracked `(object_id -> kind)` or `(reader_name -> u64)` entries per sandbox file.
+const MAX_TRACKED_ENTRIES: usize = 65_536;
+
+// `RVDT` v1 header flags.
+const FLAG_RESPONSE: u16 = 0x0001;
+const FLAG_DURABLE: u16 = 0x0002;
+const FLAG_STREAM_END: u16 = 0x0008;
+const KNOWN_FLAGS_MASK: u16 = 0x001F;
+
+// `RVDT` v1 status codes (`WIRE_PROTOCOL.md` Section 3).
+const STATUS_OK: u16 = 0;
+const STATUS_INVALID_FRAME: u16 = 1;
+const STATUS_INVALID_ARGUMENT: u16 = 2;
+const STATUS_NOT_FOUND: u16 = 3;
+const STATUS_KIND_MISMATCH: u16 = 4;
+const STATUS_RING_LAGGED: u16 = 6;
+const STATUS_UNAUTHORIZED: u16 = 12;
+const STATUS_TIMEOUT: u16 = 16;
+const STATUS_INTERNAL_ERROR: u16 = 19;
+
+// `RVDT` v1 opcodes (`WIRE_PROTOCOL.md` Section 5).
+const OP_HELLO: u16 = 0x0001;
+const OP_PING: u16 = 0x0002;
+const OP_CREATE_OR_OPEN: u16 = 0x0006;
+const OP_RING_APPEND: u16 = 0x0101;
+const OP_RING_FETCH: u16 = 0x0102;
+const OP_RING_SEEK: u16 = 0x0103;
+const OP_QUEUE_PUT: u16 = 0x0201;
+const OP_QUEUE_GET: u16 = 0x0202;
+const OP_QUEUE_ACK: u16 = 0x0203;
+const OP_QUEUE_NACK: u16 = 0x0204;
+
+// `RVDT` v1 `ObjectKind` discriminants.
+const OBJECT_KIND_RING: u8 = 1;
+const OBJECT_KIND_QUEUE: u8 = 2;
+
+/// Linux `ECONNRESET` (104), returned on the first `read` after clone detachment.
+const ECONNRESET: Errno = Errno(104);
+/// Linux `ETIMEDOUT` (110).
+const ETIMEDOUT: Errno = Errno(110);
+
+const DETACHED: PollEvents = PollEvents(
+    PollEvents::IN.0
+        | PollEvents::OUT.0
+        | PollEvents::ERR.0
+        | PollEvents::HUP.0
+        | PollEvents::RDHUP.0,
+);
+const FAILED: PollEvents =
+    PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum LocalObjectKind {
+    Ring,
+    Queue,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ParsedHeader {
+    flags: u16,
+    opcode: u16,
+    stream_id: u64,
+}
+
+enum TxPhase {
+    Header {
+        buf: [u8; FRAME_HEADER_LEN],
+        len: usize,
+    },
+    Body {
+        hdr: ParsedHeader,
+        buf: Vec<u8>,
+        target: usize,
+    },
+    Discard {
+        remaining: usize,
+        reply: Option<Vec<u8>>,
+    },
+    Poisoned,
+}
+
+struct RelayConnState {
+    client: Option<WardenDataClient>,
+    tx: TxPhase,
+    rx: Vec<u8>,
+    rx_start: usize,
+    write_backpressure: bool,
+    eof: bool,
+    rx_err: Option<Errno>,
+    detached: bool,
+}
+
+impl RelayConnState {
+    fn new(client: WardenDataClient) -> Self {
+        Self {
+            client: Some(client),
+            tx: TxPhase::Header {
+                buf: [0u8; FRAME_HEADER_LEN],
+                len: 0,
+            },
+            rx: Vec::with_capacity(4096),
+            rx_start: 0,
+            write_backpressure: false,
+            eof: false,
+            rx_err: None,
+            detached: false,
+        }
+    }
+
+    #[inline]
+    fn rx_pending(&self) -> usize {
+        self.rx.len().saturating_sub(self.rx_start)
+    }
+
+    #[inline]
+    fn readable(&self) -> bool {
+        self.rx_start < self.rx.len() || self.eof || self.rx_err.is_some()
+    }
+
+    fn events(&self) -> PollEvents {
+        if self.detached {
+            return DETACHED;
+        }
+        let mut ev = PollEvents::EMPTY;
+        if self.readable() {
+            ev |= PollEvents::IN;
+        }
+        if self.client.is_some()
+            && !matches!(self.tx, TxPhase::Poisoned)
+            && self.rx_pending() < MAX_RX_QUEUE_BYTES
+        {
+            ev |= PollEvents::OUT;
+        }
+        ev
+    }
+
+    fn compact_rx_if_needed(&mut self) {
+        if self.rx_start == self.rx.len() {
+            self.rx.clear();
+            self.rx_start = 0;
+        } else if self.rx_start >= 64 * 1024 && self.rx_start * 2 >= self.rx.len() {
+            self.rx.drain(..self.rx_start);
+            self.rx_start = 0;
+        }
+    }
+
+    fn push_error_frame(&mut self, opcode: u16, stream_id: u64, status: u16, msg: &str) {
+        append_error_frame(&mut self.rx, opcode, stream_id, status, msg);
+    }
+
+    fn push_ring_lagged_frame(
+        &mut self,
+        opcode: u16,
+        stream_id: u64,
+        requested_seq: u64,
+        earliest_seq: u64,
+        tail_seq: u64,
+    ) {
+        let msg = format!(
+            "ring lagged: requested_seq={requested_seq} < earliest_seq={earliest_seq} (tail_seq={tail_seq})"
+        );
+        let msg_bytes = msg.as_bytes();
+        let body_len = 8 + 8 + 8 + 4 + msg_bytes.len();
+        append_rvdt_header(
+            &mut self.rx,
+            opcode,
+            STATUS_RING_LAGGED,
+            stream_id,
+            body_len as u32,
+        );
+        self.rx.extend_from_slice(&requested_seq.to_le_bytes());
+        self.rx.extend_from_slice(&earliest_seq.to_le_bytes());
+        self.rx.extend_from_slice(&tail_seq.to_le_bytes());
+        self.rx
+            .extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
+        self.rx.extend_from_slice(msg_bytes);
+    }
+}
+
+struct RelayConn {
+    queue: Handle<WaitQueue>,
+    state: Mutex<RelayConnState>,
+}
+
+impl RelayConn {
+    fn state(&self) -> MutexGuard<'_, RelayConnState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read(
+        &self,
+        buf: &mut [u8],
+        shared: &RelayShared,
+        thread: &RegisteredThread,
+    ) -> Result<usize, Errno> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut notify_out = false;
+        let res = {
+            let mut st = self.state();
+            if st.rx_start < st.rx.len() {
+                let avail = st.rx.len() - st.rx_start;
+                let n = buf.len().min(avail);
+                buf[..n].copy_from_slice(&st.rx[st.rx_start..st.rx_start + n]);
+                st.rx_start += n;
+                st.compact_rx_if_needed();
+                if st.write_backpressure && st.rx_pending() < MAX_RX_QUEUE_BYTES {
+                    st.write_backpressure = false;
+                    notify_out = true;
+                }
+                Ok(n)
+            } else if let Some(err) = st.rx_err.take() {
+                st.eof = true;
+                Err(err)
+            } else if st.eof {
+                Ok(0)
+            } else {
+                Err(Errno::EAGAIN)
+            }
+        };
+        if notify_out {
+            shared.notify(self, PollEvents::OUT, thread);
+        }
+        res
+    }
+
+    fn write(
+        &self,
+        data: &[u8],
+        shared: &RelayShared,
+        thread: &RegisteredThread,
+    ) -> Result<usize, Errno> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut notify_in = false;
+        let res = {
+            let mut st = self.state();
+            if st.client.is_none() || matches!(st.tx, TxPhase::Poisoned) {
+                return Err(Errno::EPIPE);
+            }
+            let mut consumed = 0usize;
+            while consumed < data.len() {
+                if st.rx_pending() >= MAX_RX_QUEUE_BYTES {
+                    st.write_backpressure = true;
+                    return if consumed > 0 {
+                        if notify_in {
+                            drop(st);
+                            shared.notify(self, PollEvents::IN, thread);
+                        }
+                        Ok(consumed)
+                    } else {
+                        Err(Errno::EAGAIN)
+                    };
+                }
+                let slice = &data[consumed..];
+                match &mut st.tx {
+                    TxPhase::Poisoned => {
+                        return if consumed > 0 {
+                            if notify_in {
+                                drop(st);
+                                shared.notify(self, PollEvents::IN, thread);
+                            }
+                            Ok(consumed)
+                        } else {
+                            Err(Errno::EPIPE)
+                        };
+                    }
+                    TxPhase::Header { buf, len } => {
+                        let take = slice.len().min(FRAME_HEADER_LEN - *len);
+                        buf[*len..*len + take].copy_from_slice(&slice[..take]);
+                        *len += take;
+                        consumed += take;
+                        if *len < FRAME_HEADER_LEN {
+                            continue;
+                        }
+                        let raw_hdr = *buf;
+                        *len = 0;
+
+                        let magic = [raw_hdr[0], raw_hdr[1], raw_hdr[2], raw_hdr[3]];
+                        let version = u16::from_le_bytes([raw_hdr[4], raw_hdr[5]]);
+                        let flags = u16::from_le_bytes([raw_hdr[6], raw_hdr[7]]);
+                        let opcode = u16::from_le_bytes([raw_hdr[8], raw_hdr[9]]);
+                        let status = u16::from_le_bytes([raw_hdr[10], raw_hdr[11]]);
+                        let stream_id = u64::from_le_bytes([
+                            raw_hdr[12],
+                            raw_hdr[13],
+                            raw_hdr[14],
+                            raw_hdr[15],
+                            raw_hdr[16],
+                            raw_hdr[17],
+                            raw_hdr[18],
+                            raw_hdr[19],
+                        ]);
+                        let payload_len = u32::from_le_bytes([
+                            raw_hdr[20],
+                            raw_hdr[21],
+                            raw_hdr[22],
+                            raw_hdr[23],
+                        ]);
+
+                        // Check magic and payload_len BEFORE allocating any payload buffer.
+                        if magic != DATA_FRAME_MAGIC {
+                            st.push_error_frame(
+                                opcode,
+                                stream_id,
+                                STATUS_INVALID_FRAME,
+                                "invalid RVDT frame magic",
+                            );
+                            st.tx = TxPhase::Poisoned;
+                            notify_in = true;
+                            break;
+                        }
+                        if payload_len > MAX_DATA_FRAME_LEN {
+                            st.push_error_frame(
+                                opcode,
+                                stream_id,
+                                STATUS_INVALID_FRAME,
+                                "RVDT payload length exceeds maximum 16 MiB",
+                            );
+                            st.tx = TxPhase::Poisoned;
+                            notify_in = true;
+                            break;
+                        }
+                        let payload_len = payload_len as usize;
+
+                        // Semantic header validation: framing is still intact, so we can discard
+                        // the body without allocating and reply with InvalidFrame.
+                        let bad_header_msg = if version != DATA_PROTO_VERSION {
+                            Some(format!("unsupported RVDT protocol version {version}"))
+                        } else if (flags & !KNOWN_FLAGS_MASK) != 0 {
+                            Some(format!(
+                                "unknown RVDT frame flags 0x{:04x}",
+                                flags & !KNOWN_FLAGS_MASK
+                            ))
+                        } else if (flags & FLAG_RESPONSE) != 0 {
+                            Some("unexpected FLAG_RESPONSE on guest request".to_owned())
+                        } else if status != STATUS_OK {
+                            Some(format!("non-zero status {status} on guest request"))
+                        } else {
+                            None
+                        };
+                        if let Some(msg) = bad_header_msg {
+                            let mut reply = Vec::new();
+                            append_error_frame(
+                                &mut reply,
+                                opcode,
+                                stream_id,
+                                STATUS_INVALID_FRAME,
+                                &msg,
+                            );
+                            if payload_len == 0 {
+                                st.rx.extend_from_slice(&reply);
+                                notify_in = true;
+                            } else {
+                                st.tx = TxPhase::Discard {
+                                    remaining: payload_len,
+                                    reply: Some(reply),
+                                };
+                            }
+                            continue;
+                        }
+
+                        // Reject unsupported/admin opcodes before allocating payload memory.
+                        if !is_supported_relay_opcode(opcode) {
+                            let mut reply = Vec::new();
+                            append_error_frame(
+                                &mut reply,
+                                opcode,
+                                stream_id,
+                                STATUS_UNAUTHORIZED,
+                                "opcode is not permitted on worker-local shared-memory data path",
+                            );
+                            if payload_len == 0 {
+                                st.rx.extend_from_slice(&reply);
+                                notify_in = true;
+                            } else {
+                                st.tx = TxPhase::Discard {
+                                    remaining: payload_len,
+                                    reply: Some(reply),
+                                };
+                            }
+                            continue;
+                        }
+
+                        let hdr = ParsedHeader {
+                            flags,
+                            opcode,
+                            stream_id,
+                        };
+                        if payload_len == 0 {
+                            dispatch_frame(&mut st, shared, hdr, &[]);
+                            notify_in = true;
+                        } else {
+                            st.tx = TxPhase::Body {
+                                hdr,
+                                buf: Vec::with_capacity(payload_len.min(64 * 1024)),
+                                target: payload_len,
+                            };
+                        }
+                    }
+                    TxPhase::Body { hdr, buf, target } => {
+                        let need = *target - buf.len();
+                        let take = slice.len().min(need);
+                        buf.extend_from_slice(&slice[..take]);
+                        consumed += take;
+                        if buf.len() == *target {
+                            let hdr = *hdr;
+                            let payload = std::mem::take(buf);
+                            st.tx = TxPhase::Header {
+                                buf: [0u8; FRAME_HEADER_LEN],
+                                len: 0,
+                            };
+                            dispatch_frame(&mut st, shared, hdr, &payload);
+                            notify_in = true;
+                        }
+                    }
+                    TxPhase::Discard { remaining, reply } => {
+                        let take = slice.len().min(*remaining);
+                        *remaining -= take;
+                        consumed += take;
+                        if *remaining == 0 {
+                            if let Some(reply_bytes) = reply.take() {
+                                st.rx.extend_from_slice(&reply_bytes);
+                                notify_in = true;
+                            }
+                            st.tx = TxPhase::Header {
+                                buf: [0u8; FRAME_HEADER_LEN],
+                                len: 0,
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(consumed)
+        };
+        if notify_in {
+            shared.notify(self, PollEvents::IN, thread);
+        }
+        res
+    }
+
+    fn readiness(&self) -> PollEvents {
+        self.state().events()
+    }
+}
+
+const fn is_supported_relay_opcode(op: u16) -> bool {
+    matches!(
+        op,
+        OP_HELLO
+            | OP_PING
+            | OP_CREATE_OR_OPEN
+            | OP_RING_APPEND
+            | OP_RING_FETCH
+            | OP_RING_SEEK
+            | OP_QUEUE_PUT
+            | OP_QUEUE_GET
+            | OP_QUEUE_ACK
+            | OP_QUEUE_NACK
+    )
+}
+
+struct RelayShared {
+    tasks: Arc<TaskTables>,
+    epoll: Arc<EpollRegistry>,
+    sandbox_id: u64,
+    namespace: Option<String>,
+    conns: RwLock<HashMap<u64, Arc<RelayConn>>>,
+    active_conns: AtomicUsize,
+    next_conn_id: AtomicU64,
+    /// Sandbox-wide authorized `(object_id -> LocalObjectKind)` opened via `CreateOrOpenObject`.
+    opened_objects: RwLock<HashMap<u64, LocalObjectKind>>,
+    /// Deterministic string -> `u64` mapping for `reader_id` and `consumer_id` strings.
+    actor_ids: RwLock<HashMap<String, u64>>,
+    next_actor_id: AtomicU64,
+}
+
+impl RelayShared {
+    fn conn(&self, id: u64) -> Option<Arc<RelayConn>> {
+        self.conns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn remove(&self, id: u64, thread: &RegisteredThread) {
+        let conn = self
+            .conns
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        if let Some(conn) = conn {
+            let had_client = {
+                let mut st = conn.state();
+                if let Some(mut client) = st.client.take() {
+                    client.close();
+                    true
+                } else {
+                    false
+                }
+            };
+            if had_client {
+                self.active_conns.fetch_sub(1, Ordering::AcqRel);
+            }
+            self.tasks.wait_table().destroy_queue(conn.queue, thread);
+        }
+    }
+
+    fn notify(&self, conn: &RelayConn, ev: PollEvents, thread: &RegisteredThread) {
+        let mut deferred = DeferredList::new();
+        let _ = self
+            .tasks
+            .wait_table()
+            .notify(conn.queue, ev.bits(), thread, &mut deferred);
+        if !deferred.is_empty() {
+            self.epoll.drain_deferred(thread, &mut deferred);
+        }
+    }
+
+    /// Record an opened object and return `true` if this sandbox hadn't seen `object_id` yet.
+    fn record_object(&self, object_id: u64, kind: LocalObjectKind) -> Result<bool, &'static str> {
+        let mut map = self
+            .opened_objects
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = map.get(&object_id) {
+            if existing != kind {
+                return Err("object kind mismatch");
+            }
+            return Ok(false);
+        }
+        if map.len() >= MAX_TRACKED_ENTRIES {
+            return Err("sandbox tracked object limit reached");
+        }
+        map.insert(object_id, kind);
+        Ok(true)
+    }
+
+    fn check_object(&self, object_id: u64, expected: LocalObjectKind) -> Result<(), (u16, String)> {
+        let map = self
+            .opened_objects
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&object_id) {
+            None => Err((
+                STATUS_UNAUTHORIZED,
+                format!("object_id {object_id} is not authorized for this sandbox"),
+            )),
+            Some(&actual) if actual != expected => Err((
+                STATUS_KIND_MISMATCH,
+                format!("object_id {object_id} has kind {actual:?}, expected {expected:?}"),
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn resolve_actor_id(&self, name: &str) -> Result<u64, (u16, String)> {
+        {
+            let map = self.actor_ids.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&id) = map.get(name) {
+                return Ok(id);
+            }
+        }
+        let mut map = self.actor_ids.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = map.get(name) {
+            return Ok(id);
+        }
+        if map.len() >= MAX_TRACKED_ENTRIES {
+            return Err((
+                STATUS_INVALID_ARGUMENT,
+                "sandbox tracked reader/consumer ID limit reached".into(),
+            ));
+        }
+        let id = self.next_actor_id.fetch_add(1, Ordering::Relaxed);
+        map.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    fn clear_grants(&self) {
+        self.opened_objects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.actor_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Guest-visible `/run/rvisor/data` [`FileOps`] backed by `rvisor_ring::RingPair` shared memory
+/// to a local `WorkerDataDaemon`.
+pub struct WorkerRelayDataFile {
+    relay_sock: PathBuf,
+    domain: Arc<QuiescenceDomain>,
+    shared: Arc<RelayShared>,
+}
+
+impl WorkerRelayDataFile {
+    /// Create and install `/run/rvisor/data` (or `<dir>/data`) in `vfs`, backed by the
+    /// `WorkerDataDaemon` Unix handshake socket at `relay_sock`.
+    pub fn install(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        dir: &[u8],
+        relay_sock: impl Into<PathBuf>,
+        sandbox_id: u64,
+        namespace: Option<String>,
+    ) -> Result<Arc<Self>, Errno> {
+        let file = Self::new(vfs, relay_sock, sandbox_id, namespace);
+        vfs.register_file_ops(DATA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
+
+        let mut prefix = Vec::with_capacity(dir.len());
+        for comp in dir.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            prefix.push(b'/');
+            prefix.extend_from_slice(comp);
+            match vfs.mkdir(thread, fs_ctx, &prefix, 0o755) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let at = vfs.lookup_path(thread, fs_ctx, dir, LookupFlags::MUST_BE_DIR)?;
+        let spec = CreateInodeSpec::char_dev(0o666, DATA_FILE_RDEV, DATA_FILE_KIND, 0);
+        let created = vfs
+            .mounts()
+            .get_fs_for_thread(thread, at.mount)
+            .ok_or(Errno::ENOENT)
+            .and_then(|fs| fs.create_entry(thread, at.dentry, DATA_FILE_NAME, &spec, false));
+        vfs.unpin_path(thread, at);
+        created?;
+        Ok(file)
+    }
+
+    /// Construct a [`WorkerRelayDataFile`] without creating a VFS directory entry.
+    pub fn new(
+        vfs: &Vfs,
+        relay_sock: impl Into<PathBuf>,
+        sandbox_id: u64,
+        namespace: Option<String>,
+    ) -> Arc<Self> {
+        let shared = Arc::new(RelayShared {
+            tasks: Arc::clone(vfs.tasks()),
+            epoll: Arc::clone(vfs.epoll_registry()),
+            sandbox_id,
+            namespace,
+            conns: RwLock::new(HashMap::new()),
+            active_conns: AtomicUsize::new(0),
+            next_conn_id: AtomicU64::new(1),
+            opened_objects: RwLock::new(HashMap::new()),
+            actor_ids: RwLock::new(HashMap::new()),
+            next_actor_id: AtomicU64::new(1),
+        });
+        Arc::new(Self {
+            relay_sock: relay_sock.into(),
+            domain: Arc::clone(vfs.quiescence()),
+            shared,
+        })
+    }
+
+    /// Number of open file descriptions currently holding a live `WardenDataClient` session.
+    pub fn open_count(&self) -> usize {
+        self.shared.active_conns.load(Ordering::Acquire)
+    }
+
+    /// Number of open file description entries tracked in the connection table (including
+    /// detached descriptions not yet closed by the guest).
+    pub fn tracked_fd_count(&self) -> usize {
+        self.shared
+            .conns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Path to the local `WorkerDataDaemon` Unix handshake socket.
+    pub fn relay_socket_path(&self) -> &Path {
+        &self.relay_sock
+    }
+
+    /// Sandbox identifier passed to `WorkerDataDaemon` during `RVDR` `Hello`.
+    pub fn sandbox_id(&self) -> u64 {
+        self.shared.sandbox_id
+    }
+
+    /// Pinned namespace, if configured.
+    pub fn namespace(&self) -> Option<&str> {
+        self.shared.namespace.as_deref()
+    }
+
+    /// Detach every open `/run/rvisor/data` shared-memory session and wipe all tracked object
+    /// grants and per-connection buffers for snapshot/clone hygiene.
+    ///
+    /// Returns the number of live `WardenDataClient` sessions detached.
+    pub fn detach_for_clone(&self) -> usize {
+        let thread = self.domain.register();
+        self.detach_for_clone_with_thread(&thread)
+    }
+
+    /// Same as [`Self::detach_for_clone`], reusing the caller's [`RegisteredThread`].
+    pub fn detach_for_clone_with_thread(&self, thread: &RegisteredThread) -> usize {
+        let mut detached = 0usize;
+        let to_notify: Vec<Arc<RelayConn>> = {
+            let conns_guard = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
+            let conns: Vec<Arc<RelayConn>> = conns_guard.values().cloned().collect();
+
+            for conn in &conns {
+                let mut st = conn.state();
+                let had = if let Some(mut client) = st.client.take() {
+                    client.close();
+                    self.shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    detached += 1;
+                    true
+                } else {
+                    false
+                };
+                st.tx = TxPhase::Poisoned;
+                st.rx.clear();
+                st.rx.shrink_to_fit();
+                st.rx_start = 0;
+                st.write_backpressure = false;
+                st.eof = true;
+                st.detached = true;
+                if had {
+                    st.rx_err = Some(ECONNRESET);
+                }
+            }
+
+            self.shared.clear_grants();
+            conns
+        };
+
+        for conn in to_notify {
+            self.shared.notify(&conn, DETACHED, thread);
+        }
+
+        detached
+    }
+
+    fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<RelayConn>, Errno> {
+        self.shared.conn(ctx.backend_aux).ok_or(Errno::EBADF)
+    }
+}
+
+impl FileOps for WorkerRelayDataFile {
+    fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        self.conn(ctx)?.read(buf, &self.shared, ctx.thread)
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
+        self.conn(ctx)?.write(data, &self.shared, ctx.thread)
+    }
+
+    fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
+        self.conn(ctx).map_or(FAILED, |c| c.readiness())
+    }
+
+    fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
+        self.shared
+            .conn(ctx.backend_aux)
+            .map_or_else(Vec::new, |c| vec![c.queue])
+    }
+
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        true
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        ctx.fs.ok_or(Errno::EBADF)?.stat_inode(ctx.inode)
+    }
+
+    fn on_open(
+        &self,
+        thread: &RegisteredThread,
+        inode_backend_id: u64,
+        _flags: OpenFlags,
+    ) -> Result<(u64, u64), Errno> {
+        let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
+        if self.shared.active_conns.load(Ordering::Acquire) >= MAX_CONNS {
+            return Err(Errno::ENFILE);
+        }
+        let client = WardenDataClient::connect_unix(&self.relay_sock, self.shared.sandbox_id)
+            .map_err(warden_err_to_errno)?;
+        let waits = self.shared.tasks.wait_table();
+        let queue = waits.create_queue(thread).map_err(|_| Errno::ENOMEM)?;
+        let id = self.shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let conn = Arc::new(RelayConn {
+            queue,
+            state: Mutex::new(RelayConnState::new(client)),
+        });
+        conns.insert(id, conn);
+        self.shared.active_conns.fetch_add(1, Ordering::AcqRel);
+        Ok((inode_backend_id, id))
+    }
+
+    fn abort_open(&self, thread: &RegisteredThread, _backend_id: u64, backend_aux: u64) {
+        self.shared.remove(backend_aux, thread);
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        self.shared.remove(ctx.backend_aux, ctx.thread);
+    }
+}
+
+fn warden_err_to_errno(err: WardenDataError) -> Errno {
+    match err {
+        WardenDataError::Io(e) => e.raw_os_error().map_or(Errno::EIO, Errno),
+        WardenDataError::TimedOut => ETIMEDOUT,
+        WardenDataError::Closed => ECONNRESET,
+        _ => Errno::EIO,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RVDT v1 Frame Dispatch -> WardenDataClient (RingPair shared memory)
+// ---------------------------------------------------------------------------
+
+fn dispatch_frame(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    let op = hdr.opcode;
+    let sid = hdr.stream_id;
+
+    match op {
+        OP_HELLO => handle_hello(st, shared, hdr, payload),
+        OP_PING => handle_ping(st, hdr, payload),
+        OP_CREATE_OR_OPEN => handle_create_or_open(st, shared, hdr, payload),
+        OP_RING_APPEND => handle_ring_append(st, shared, hdr, payload),
+        OP_RING_FETCH => handle_ring_fetch(st, shared, hdr, payload),
+        OP_RING_SEEK => handle_ring_seek(st, shared, hdr, payload),
+        OP_QUEUE_PUT => handle_queue_put(st, shared, hdr, payload),
+        OP_QUEUE_GET => handle_queue_get(st, shared, hdr, payload),
+        OP_QUEUE_ACK => handle_queue_ack(st, shared, hdr, payload),
+        OP_QUEUE_NACK => handle_queue_nack(st, shared, hdr, payload),
+        _ => st.push_error_frame(
+            op,
+            sid,
+            STATUS_UNAUTHORIZED,
+            "opcode is not permitted on worker-local shared-memory data path",
+        ),
+    }
+}
+
+fn handle_hello(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader, payload: &[u8]) {
+    let mut r = RvdtReader::new(payload);
+    let parsed = (|| -> Result<(u16, u16), (u16, String)> {
+        let min_ver = r.get_u16()?;
+        let max_ver = r.get_u16()?;
+        let _client_name = r.get_str()?;
+        r.expect_eof()?;
+        Ok((min_ver, max_ver))
+    })();
+    let (min_ver, max_ver) = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+    if min_ver > max_ver || DATA_PROTO_VERSION < min_ver || DATA_PROTO_VERSION > max_ver {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            &format!("no mutually supported RVDT version in {min_ver}..={max_ver}"),
+        );
+        return;
+    }
+    let max_frame_bytes = st.client.as_ref().map_or(MAX_DATA_FRAME_LEN, |c| {
+        let w = c.worker_max_msg_len();
+        if w == 0 {
+            MAX_DATA_FRAME_LEN
+        } else {
+            w.min(MAX_DATA_FRAME_LEN)
+        }
+    });
+    let region_name = b"local-shm";
+    // negotiated_ver: u16 + region_id: u32 + region_name: str + server_id: u64 + max_frame_bytes: u32
+    let body_len = 2 + 4 + (4 + region_name.len()) + 8 + 4;
+    append_rvdt_header(
+        &mut st.rx,
+        hdr.opcode,
+        STATUS_OK,
+        hdr.stream_id,
+        body_len as u32,
+    );
+    st.rx.extend_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+    st.rx.extend_from_slice(&0u32.to_le_bytes());
+    st.rx
+        .extend_from_slice(&(region_name.len() as u32).to_le_bytes());
+    st.rx.extend_from_slice(region_name);
+    st.rx.extend_from_slice(&shared.sandbox_id.to_le_bytes());
+    st.rx.extend_from_slice(&max_frame_bytes.to_le_bytes());
+}
+
+fn handle_ping(st: &mut RelayConnState, hdr: ParsedHeader, payload: &[u8]) {
+    let mut r = RvdtReader::new(payload);
+    let nonce = match (|| -> Result<u64, (u16, String)> {
+        let n = r.get_u64()?;
+        r.expect_eof()?;
+        Ok(n)
+    })() {
+        Ok(n) => n,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+    if let Err(err) = client.ping() {
+        push_warden_error(st, hdr, err);
+        return;
+    }
+    let now_ms = unix_now_ms();
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 16);
+    st.rx.extend_from_slice(&nonce.to_le_bytes());
+    st.rx.extend_from_slice(&now_ms.to_le_bytes());
+}
+
+type WireResult<T> = Result<T, (u16, String)>;
+
+struct CreateOrOpenParsed<'a> {
+    kind: u8,
+    namespace: &'a str,
+    name: &'a str,
+    consistency: u8,
+    durable_default: bool,
+    capacity: u64,
+    ttl_ms: u64,
+}
+
+struct RingFetchParsed<'a> {
+    object_id: u64,
+    reader_id: &'a str,
+    from_seq: u64,
+    max_items: u32,
+    max_bytes: u32,
+}
+
+struct QueueGetParsed<'a> {
+    object_id: u64,
+    consumer_id: &'a str,
+    max_items: u32,
+    visibility_timeout_ms: u64,
+    auto_ack: bool,
+}
+
+fn handle_create_or_open(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    if (hdr.flags & FLAG_DURABLE) != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    let mut r = RvdtReader::new(payload);
+    let parsed: WireResult<CreateOrOpenParsed<'_>> = (|| {
+        let kind = r.get_u8()?;
+        let namespace = r.get_str()?;
+        let name = r.get_str()?;
+        let _session_id = r.get_u64()?;
+        let consistency = r.get_u8()?;
+        let durable_default = r.get_bool_u8("durable_default")?;
+        let capacity = r.get_u64()?;
+        let _max_bytes = r.get_u64()?;
+        let ttl_ms = r.get_u64()?;
+        let _obj_flags = r.get_u32()?;
+        let _min_val = r.get_opt_i64()?;
+        let _max_val = r.get_opt_i64()?;
+        let _home_region = r.get_str()?;
+        r.expect_eof()?;
+        Ok(CreateOrOpenParsed {
+            kind,
+            namespace,
+            name,
+            consistency,
+            durable_default,
+            capacity,
+            ttl_ms,
+        })
+    })();
+
+    let CreateOrOpenParsed {
+        kind,
+        namespace,
+        name,
+        consistency,
+        durable_default,
+        capacity,
+        ttl_ms,
+    } = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Some(ref pinned_ns) = shared.namespace
+        && namespace != pinned_ns
+    {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_UNAUTHORIZED,
+            &format!("namespace '{namespace}' is not authorized for this sandbox"),
+        );
+        return;
+    }
+
+    if durable_default {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "durable_default=true is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    if consistency != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "only Regional (0) consistency is supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    if name.is_empty() {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "unnamed/ephemeral objects are not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    let Ok(cap_u32) = u32::try_from(capacity) else {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "capacity exceeds u32::MAX",
+        );
+        return;
+    };
+
+    // Length-prefixed canonical key so `("a:b", "c")` -> `"3:a:b:c"` and
+    // `("a", "b:c")` -> `"1:a:b:c"` can never collide.
+    let canonical_key = canonical_object_key(namespace, name);
+    if canonical_key.len() > MAX_NAME_LEN {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "qualified object name exceeds maximum length",
+        );
+        return;
+    }
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let (object_id, local_kind) = match kind {
+        OBJECT_KIND_RING => match client.ring_create_or_open(&canonical_key, cap_u32) {
+            Ok(info) => (info.ring_id, LocalObjectKind::Ring),
+            Err(err) => {
+                push_warden_error(st, hdr, err);
+                return;
+            }
+        },
+        OBJECT_KIND_QUEUE => {
+            let vis = Duration::from_millis(ttl_ms);
+            match client.queue_create_or_open(&canonical_key, cap_u32, vis) {
+                Ok(info) => (info.queue_id, LocalObjectKind::Queue),
+                Err(err) => {
+                    push_warden_error(st, hdr, err);
+                    return;
+                }
+            }
+        }
+        other => {
+            st.push_error_frame(
+                hdr.opcode,
+                hdr.stream_id,
+                STATUS_INVALID_ARGUMENT,
+                &format!(
+                    "object kind {other} is not supported on worker-local shared-memory fast path (supported: Ring=1, Queue=2)"
+                ),
+            );
+            return;
+        }
+    };
+
+    let created = match shared.record_object(object_id, local_kind) {
+        Ok(c) => c,
+        Err(msg) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, msg);
+            return;
+        }
+    };
+
+    // object_id: u64 + created: u8 + kind: u8 + consistency: u8 + read_token: u128 + write_token: u128
+    const RESP_LEN: u32 = 8 + 1 + 1 + 1 + 16 + 16;
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, RESP_LEN);
+    st.rx.extend_from_slice(&object_id.to_le_bytes());
+    st.rx.push(u8::from(created));
+    st.rx.push(kind);
+    st.rx.push(0); // Consistency::Regional
+    st.rx.extend_from_slice(&0u128.to_le_bytes());
+    st.rx.extend_from_slice(&0u128.to_le_bytes());
+}
+
+fn handle_ring_append(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    if (hdr.flags & FLAG_DURABLE) != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    let mut r = RvdtReader::new(payload);
+    let parsed: WireResult<(u64, Vec<&[u8]>)> = (|| {
+        let object_id = r.get_u64()?;
+        let count = r.get_checked_count(4)?;
+        if count > MAX_BATCH_ITEMS {
+            return Err((
+                STATUS_INVALID_ARGUMENT,
+                format!("batch count {count} exceeds maximum {MAX_BATCH_ITEMS}"),
+            ));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(r.get_bytes()?);
+        }
+        r.expect_eof()?;
+        Ok((object_id, items))
+    })();
+
+    let (object_id, items) = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Ring) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let ack = match client.ring_append_batch(object_id, &items) {
+        Ok(a) => a,
+        Err(err) => {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+    };
+
+    // first_seq: u64, last_seq: u64, tail_seq: u64
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 24);
+    st.rx.extend_from_slice(&ack.first_seq.to_le_bytes());
+    st.rx.extend_from_slice(&ack.last_seq.to_le_bytes());
+    st.rx.extend_from_slice(&ack.tail_seq.to_le_bytes());
+}
+
+fn handle_ring_fetch(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    let mut r = RvdtReader::new(payload);
+    let parsed: WireResult<RingFetchParsed<'_>> = (|| {
+        let object_id = r.get_u64()?;
+        let reader_id = r.get_str()?;
+        let from_seq = r.get_u64()?;
+        let max_items = r.get_u32()?;
+        let max_bytes = r.get_u32()?;
+        let _wait_ms = r.get_u32()?;
+        r.expect_eof()?;
+        Ok(RingFetchParsed {
+            object_id,
+            reader_id,
+            from_seq,
+            max_items,
+            max_bytes,
+        })
+    })();
+
+    let RingFetchParsed {
+        object_id,
+        reader_id,
+        from_seq,
+        max_items,
+        max_bytes,
+    } = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Ring) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let reader_u64 = match shared.resolve_actor_id(reader_id) {
+        Ok(id) => id,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    if from_seq != u64::MAX
+        && let Err(err) = client.ring_seek(object_id, reader_u64, SeekTarget::Exact(from_seq))
+    {
+        push_warden_error(st, hdr, err);
+        return;
+    }
+
+    let frame_start = st.rx.len();
+    // Reserve 24-byte RVDT header + next_seq(8) + tail_seq(8) + count(4) = 44 bytes.
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 0);
+    let body_start = st.rx.len();
+    st.rx.extend_from_slice(&[0u8; 20]);
+
+    let rx = &mut st.rx;
+    let fetch_res = client.ring_fetch_slices(
+        object_id,
+        reader_u64,
+        max_items,
+        max_bytes,
+        |seq, item_bytes| {
+            rx.extend_from_slice(&seq.to_le_bytes());
+            rx.extend_from_slice(&(item_bytes.len() as u32).to_le_bytes());
+            rx.extend_from_slice(item_bytes);
+        },
+    );
+
+    match fetch_res {
+        Ok(meta) => {
+            let body_len = (st.rx.len() - body_start) as u32;
+            st.rx[frame_start + 20..frame_start + 24].copy_from_slice(&body_len.to_le_bytes());
+            st.rx[body_start..body_start + 8].copy_from_slice(&meta.next_seq.to_le_bytes());
+            st.rx[body_start + 8..body_start + 16].copy_from_slice(&meta.tail_seq.to_le_bytes());
+            st.rx[body_start + 16..body_start + 20]
+                .copy_from_slice(&(meta.count as u32).to_le_bytes());
+        }
+        Err(err) => {
+            st.rx.truncate(frame_start);
+            push_warden_error(st, hdr, err);
+        }
+    }
+}
+
+fn handle_ring_seek(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    let mut r = RvdtReader::new(payload);
+    let parsed = (|| -> Result<(u64, &str, u64), (u16, String)> {
+        let object_id = r.get_u64()?;
+        let reader_id = r.get_str()?;
+        let target_seq = r.get_u64()?;
+        r.expect_eof()?;
+        Ok((object_id, reader_id, target_seq))
+    })();
+
+    let (object_id, reader_id, target_seq) = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Ring) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let reader_u64 = match shared.resolve_actor_id(reader_id) {
+        Ok(id) => id,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let target = match target_seq {
+        u64::MAX => SeekTarget::Tail,
+        v if v == u64::MAX - 1 => SeekTarget::Earliest,
+        seq => SeekTarget::Exact(seq),
+    };
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let ack = match client.ring_seek(object_id, reader_u64, target) {
+        Ok(a) => a,
+        Err(err) => {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+    };
+
+    // new_cursor: u64, earliest_seq: u64, tail_seq: u64
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 24);
+    st.rx.extend_from_slice(&ack.cursor.to_le_bytes());
+    st.rx.extend_from_slice(&ack.earliest_seq.to_le_bytes());
+    st.rx.extend_from_slice(&ack.tail_seq.to_le_bytes());
+}
+
+fn handle_queue_put(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    if (hdr.flags & FLAG_DURABLE) != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    let mut r = RvdtReader::new(payload);
+    let parsed: WireResult<(u64, Vec<&[u8]>)> = (|| {
+        let object_id = r.get_u64()?;
+        let count = r.get_checked_count(4)?;
+        if count > MAX_BATCH_ITEMS {
+            return Err((
+                STATUS_INVALID_ARGUMENT,
+                format!("batch count {count} exceeds maximum {MAX_BATCH_ITEMS}"),
+            ));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(r.get_bytes()?);
+        }
+        r.expect_eof()?;
+        Ok((object_id, items))
+    })();
+
+    let (object_id, items) = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let ack = match client.queue_put_batch(object_id, &items) {
+        Ok(a) => a,
+        Err(err) => {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+    };
+
+    let last_seq = if ack.count == 0 {
+        ack.first_seq
+    } else {
+        ack.first_seq.saturating_add((ack.count as u64) - 1)
+    };
+    let backlog = ack.depth as u64;
+
+    // first_seq: u64, last_seq: u64, backlog: u64
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 24);
+    st.rx.extend_from_slice(&ack.first_seq.to_le_bytes());
+    st.rx.extend_from_slice(&last_seq.to_le_bytes());
+    st.rx.extend_from_slice(&backlog.to_le_bytes());
+}
+
+fn handle_queue_get(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    if (hdr.flags & FLAG_DURABLE) != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    let mut r = RvdtReader::new(payload);
+    let parsed: WireResult<QueueGetParsed<'_>> = (|| {
+        let object_id = r.get_u64()?;
+        let consumer_id = r.get_str()?;
+        let max_items = r.get_u32()?;
+        let _wait_ms = r.get_u32()?;
+        let visibility_timeout_ms = r.get_u64()?;
+        let auto_ack = r.get_bool_u8("auto_ack")?;
+        r.expect_eof()?;
+        Ok(QueueGetParsed {
+            object_id,
+            consumer_id,
+            max_items,
+            visibility_timeout_ms,
+            auto_ack,
+        })
+    })();
+
+    let QueueGetParsed {
+        object_id,
+        consumer_id,
+        max_items,
+        visibility_timeout_ms,
+        auto_ack,
+    } = match parsed {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let consumer_u64 = match shared.resolve_actor_id(consumer_id) {
+        Ok(id) => id,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let mut deliveries = match client.queue_get(
+        object_id,
+        consumer_u64,
+        max_items,
+        Duration::from_millis(visibility_timeout_ms),
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+    };
+
+    if auto_ack && !deliveries.is_empty() {
+        let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
+        if let Err(err) = client.queue_ack(object_id, &ids) {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+        for d in &mut deliveries {
+            d.delivery_id = 0;
+        }
+    }
+
+    // count: u32 + count * (delivery_id: u64, seq: u64, attempts: u32, payload: bytes)
+    let mut body_len = 4usize;
+    for d in &deliveries {
+        body_len += 8 + 8 + 4 + 4 + d.payload.len();
+    }
+    append_rvdt_header(
+        &mut st.rx,
+        hdr.opcode,
+        STATUS_OK,
+        hdr.stream_id,
+        body_len as u32,
+    );
+    st.rx
+        .extend_from_slice(&(deliveries.len() as u32).to_le_bytes());
+    for d in &deliveries {
+        st.rx.extend_from_slice(&d.delivery_id.to_le_bytes());
+        st.rx.extend_from_slice(&d.seq.to_le_bytes());
+        st.rx.extend_from_slice(&d.attempts.to_le_bytes());
+        st.rx
+            .extend_from_slice(&(d.payload.len() as u32).to_le_bytes());
+        st.rx.extend_from_slice(&d.payload);
+    }
+}
+
+fn handle_queue_ack(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    if (hdr.flags & FLAG_DURABLE) != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
+
+    let (object_id, ids) = match parse_delivery_id_req(payload) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let acked = match client.queue_ack(object_id, &ids) {
+        Ok(n) => n,
+        Err(err) => {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+    };
+
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 4);
+    st.rx.extend_from_slice(&acked.to_le_bytes());
+}
+
+fn handle_queue_nack(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    let (object_id, ids) = match parse_delivery_id_req(payload) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+            return;
+        }
+    };
+
+    if let Err((code, msg)) = shared.check_object(object_id, LocalObjectKind::Queue) {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
+        return;
+    }
+
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let requeued = match client.queue_nack(object_id, &ids) {
+        Ok(n) => n,
+        Err(err) => {
+            push_warden_error(st, hdr, err);
+            return;
+        }
+    };
+
+    append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 4);
+    st.rx.extend_from_slice(&requeued.to_le_bytes());
+}
+
+fn parse_delivery_id_req(payload: &[u8]) -> Result<(u64, Vec<u64>), (u16, String)> {
+    let mut r = RvdtReader::new(payload);
+    let object_id = r.get_u64()?;
+    let count = r.get_checked_count(8)?;
+    if count > MAX_BATCH_ITEMS {
+        return Err((
+            STATUS_INVALID_ARGUMENT,
+            format!("delivery_id count {count} exceeds maximum {MAX_BATCH_ITEMS}"),
+        ));
+    }
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        ids.push(r.get_u64()?);
+    }
+    r.expect_eof()?;
+    Ok((object_id, ids))
+}
+
+fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenDataError) {
+    match err {
+        WardenDataError::RingLagged {
+            requested_seq,
+            earliest_seq,
+            tail_seq,
+        } => {
+            st.push_ring_lagged_frame(
+                hdr.opcode,
+                hdr.stream_id,
+                requested_seq,
+                earliest_seq,
+                tail_seq,
+            );
+        }
+        WardenDataError::InvalidRequest(msg) | WardenDataError::Protocol(msg) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INVALID_ARGUMENT, &msg);
+        }
+        WardenDataError::NotFound(msg) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_NOT_FOUND, &msg);
+        }
+        WardenDataError::Unauthorized(msg) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_UNAUTHORIZED, &msg);
+        }
+        WardenDataError::QueueFull => {
+            st.push_error_frame(
+                hdr.opcode,
+                hdr.stream_id,
+                STATUS_INVALID_ARGUMENT,
+                "queue is full",
+            );
+        }
+        WardenDataError::MessageTooLarge { len, max } => {
+            st.push_error_frame(
+                hdr.opcode,
+                hdr.stream_id,
+                STATUS_INVALID_ARGUMENT,
+                &format!("message length {len} exceeds shared-memory ring max {max}"),
+            );
+        }
+        WardenDataError::TimedOut => {
+            st.push_error_frame(
+                hdr.opcode,
+                hdr.stream_id,
+                STATUS_TIMEOUT,
+                "worker data relay timed out",
+            );
+        }
+        other => {
+            st.push_error_frame(
+                hdr.opcode,
+                hdr.stream_id,
+                STATUS_INTERNAL_ERROR,
+                &other.to_string(),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: canonical key, RVDT header/error encoding, zero-panic reader
+// ---------------------------------------------------------------------------
+
+/// Length-prefixed canonical key so `("a:b", "c")` (`"3:a:b:c"`) and `("a", "b:c")` (`"1:a:b:c"`)
+/// can never collide.
+fn canonical_object_key(namespace: &str, name: &str) -> String {
+    format!("{}:{namespace}:{name}", namespace.len())
+}
+
+#[inline]
+fn append_rvdt_header(
+    out: &mut Vec<u8>,
+    opcode: u16,
+    status: u16,
+    stream_id: u64,
+    payload_len: u32,
+) {
+    out.extend_from_slice(&DATA_FRAME_MAGIC);
+    out.extend_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+    out.extend_from_slice(&(FLAG_RESPONSE | FLAG_STREAM_END).to_le_bytes());
+    out.extend_from_slice(&opcode.to_le_bytes());
+    out.extend_from_slice(&status.to_le_bytes());
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+}
+
+fn append_error_frame(out: &mut Vec<u8>, opcode: u16, stream_id: u64, status: u16, msg: &str) {
+    let msg_bytes = msg.as_bytes();
+    let payload_len = (4 + msg_bytes.len()) as u32;
+    append_rvdt_header(out, opcode, status, stream_id, payload_len);
+    out.extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(msg_bytes);
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+struct RvdtReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RvdtReader<'a> {
+    #[inline]
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], (u16, String)> {
+        if self.remaining() < n {
+            return Err((
+                STATUS_INVALID_FRAME,
+                format!(
+                    "truncated RVDT payload: needed {n} bytes, {} remaining",
+                    self.remaining()
+                ),
+            ));
+        }
+        let start = self.pos;
+        self.pos += n;
+        Ok(&self.buf[start..start + n])
+    }
+
+    #[inline]
+    fn get_u8(&mut self) -> Result<u8, (u16, String)> {
+        Ok(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn get_bool_u8(&mut self, field: &str) -> Result<bool, (u16, String)> {
+        match self.get_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err((
+                STATUS_INVALID_FRAME,
+                format!("invalid boolean byte {other} for {field}"),
+            )),
+        }
+    }
+
+    #[inline]
+    fn get_u16(&mut self) -> Result<u16, (u16, String)> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[inline]
+    fn get_u32(&mut self) -> Result<u32, (u16, String)> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn get_u64(&mut self) -> Result<u64, (u16, String)> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    #[inline]
+    fn get_i64(&mut self) -> Result<i64, (u16, String)> {
+        let b = self.take(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    #[inline]
+    fn get_opt_i64(&mut self) -> Result<Option<i64>, (u16, String)> {
+        match self.get_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.get_i64()?)),
+            other => Err((STATUS_INVALID_FRAME, format!("invalid opt_i64 tag {other}"))),
+        }
+    }
+
+    #[inline]
+    fn get_bytes(&mut self) -> Result<&'a [u8], (u16, String)> {
+        let len = self.get_u32()? as usize;
+        self.take(len)
+    }
+
+    #[inline]
+    fn get_str(&mut self) -> Result<&'a str, (u16, String)> {
+        let bytes = self.get_bytes()?;
+        std::str::from_utf8(bytes).map_err(|_| {
+            (
+                STATUS_INVALID_FRAME,
+                "invalid UTF-8 string in RVDT frame".into(),
+            )
+        })
+    }
+
+    #[inline]
+    fn get_checked_count(&mut self, min_item_bytes: usize) -> Result<usize, (u16, String)> {
+        let count = self.get_u32()? as usize;
+        let min_total = count.checked_mul(min_item_bytes).ok_or_else(|| {
+            (
+                STATUS_INVALID_FRAME,
+                format!("collection count {count} overflows frame bounds"),
+            )
+        })?;
+        if min_total > self.remaining() {
+            return Err((
+                STATUS_INVALID_FRAME,
+                format!(
+                    "collection count {count} requires at least {min_total} bytes, {} remaining",
+                    self.remaining()
+                ),
+            ));
+        }
+        Ok(count)
+    }
+
+    #[inline]
+    fn expect_eof(&self) -> Result<(), (u16, String)> {
+        if self.remaining() != 0 {
+            return Err((
+                STATUS_INVALID_FRAME,
+                format!("{} trailing bytes in RVDT payload", self.remaining()),
+            ));
+        }
+        Ok(())
+    }
+}
