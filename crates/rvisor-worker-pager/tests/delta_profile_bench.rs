@@ -22,15 +22,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, EXTENT_PAGE_SIZE,
-    ExtentSource, ExtentTree, FamilyArenaStore, FamilyId, HttpRequest, HttpResponse, HttpTransport,
+    BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_BLOB_CAP, EXTENT_PAGE_SIZE, ExtentSource,
+    ExtentTree, FamilyArenaStore, FamilyId, HttpRequest, HttpResponse, HttpTransport,
     IndexEnvelope, IndexKind, LocalDirStore, MockS3Server, PlainHttpTransport, S3Config, S3Store,
     SnapshotKind, SnapshotManifest, SnapshotMode, SnapshotParts,
 };
 use rvisor_protocol::JobId;
 use rvisor_worker_pager::{
     BlobProfile, BlobProfileKey, BlobProfileRecorder, CacheConfig, HotSetHintIndex, PagerBlobStore,
-    PagerCache, PlainBlobStore, PrefetchPool, ProfileTrigger, VerifyMode,
+    PagerCache, PlainBlobStore, PrefetchPool, ProfileTrigger,
 };
 
 struct TempDir(PathBuf);
@@ -272,13 +272,8 @@ fn blob_profile_survives_repack_inherits_to_child_and_isolates_tenants() {
 
     let worker2_cache = PagerCache::open(
         CacheConfig {
-            cache_dir: tmp.path().join("worker2-cache"),
             max_cache_bytes: 32 * 1024 * 1024,
-            max_job_bytes: None,
-            fetch_unit_bytes: DEFAULT_FETCH_UNIT,
-            verify_mode: VerifyMode::Eager,
-            boot_id_override: None,
-            lazy_verify_failure_hook: None,
+            ..CacheConfig::new(tmp.path().join("worker2-cache"))
         },
         store.clone(),
     )
@@ -687,13 +682,8 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                 let warm_cache = Arc::new(
                     PagerCache::open(
                         CacheConfig {
-                            cache_dir: warm_dir.path().to_path_buf(),
                             max_cache_bytes: 64 * 1024 * 1024,
-                            max_job_bytes: None,
-                            fetch_unit_bytes: DEFAULT_FETCH_UNIT,
-                            verify_mode: VerifyMode::Eager,
-                            boot_id_override: None,
-                            lazy_verify_failure_hook: None,
+                            ..CacheConfig::new(warm_dir.path())
                         },
                         warm_store,
                     )
@@ -757,13 +747,8 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                         let c = Arc::new(
                             PagerCache::open(
                                 CacheConfig {
-                                    cache_dir: cdir.path().to_path_buf(),
                                     max_cache_bytes: 64 * 1024 * 1024,
-                                    max_job_bytes: None,
-                                    fetch_unit_bytes: DEFAULT_FETCH_UNIT,
-                                    verify_mode: VerifyMode::Eager,
-                                    boot_id_override: None,
-                                    lazy_verify_failure_hook: None,
+                                    ..CacheConfig::new(cdir.path())
                                 },
                                 store_arc,
                             )
@@ -951,13 +936,8 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
             let cache = Arc::new(
                 PagerCache::open(
                     CacheConfig {
-                        cache_dir: w2_dir.path().to_path_buf(),
                         max_cache_bytes: 64 * 1024 * 1024,
-                        max_job_bytes: None,
-                        fetch_unit_bytes: DEFAULT_FETCH_UNIT,
-                        verify_mode: VerifyMode::Eager,
-                        boot_id_override: None,
-                        lazy_verify_failure_hook: None,
+                        ..CacheConfig::new(w2_dir.path())
                     },
                     Arc::clone(&counting_arc) as Arc<dyn PagerBlobStore>,
                 )

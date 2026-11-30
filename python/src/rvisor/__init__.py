@@ -92,6 +92,7 @@ from .errors import (
     TxConflictError,
     UnsupportedOperationError,
 )
+from .registry import RegistryClient
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
 from .types import (
     AcmeChallenge,
@@ -151,6 +152,7 @@ __all__ = [
     "Snapshot",
     "ExecResult",
     "Client",
+    "RegistryClient",
     "ConsoleExit",
     "ConsoleSession",
     "ConsoleStart",

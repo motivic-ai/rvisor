@@ -194,9 +194,23 @@ pub struct BackingMetaExtra {
     pub evictable: Option<bool>,
 }
 
+/// Capacity and use of a filesystem as `statfs(2)` reports it; all zero for a
+/// filesystem with no limits (Linux `tmpfs` mounted with `size=0` reports the same).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FsUsage {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub total_inodes: u64,
+    pub free_inodes: u64,
+}
+
 /// Optional read-through backing store / inode-cleanup hook (used by `F2`
 /// extentfs / image mounts, `MemFs`, `AttrTree`, `ProcFs`, and evictable-cache tests).
 pub trait FsBacking: Send + Sync {
+    fn usage(&self) -> FsUsage {
+        FsUsage::default()
+    }
+
     /// Returns `true` if [`Self::lookup`] can materialize entries absent from the
     /// in-memory dentry cache (e.g., lazy read-through image / extent filesystems).
     ///
@@ -983,6 +997,10 @@ impl Filesystem {
     #[inline]
     pub fn alloc_next_ino(&self) -> u64 {
         self.next_ino.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn usage(&self) -> FsUsage {
+        self.backing.as_ref().map(|b| b.usage()).unwrap_or_default()
     }
 
     #[inline]

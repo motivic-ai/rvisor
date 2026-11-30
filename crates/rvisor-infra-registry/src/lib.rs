@@ -66,9 +66,9 @@ pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_
 pub use http::{HttpRequest, HttpResponse, RegistryHttpHandler, RegistryHttpServer};
 pub use registry::{ManifestRegistry, MarkLease};
 pub use roots::{
-    CompositeLiveRootSource, DataServiceLiveRootSource, InMemoryLiveRootSource,
-    InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource, ShardLogLiveRootSource,
-    VolumeRootSource, VolumeRoots,
+    CompositeLiveRootSource, CompositeVolumeRootSource, DataServiceLiveRootSource,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
+    ShardLogLiveRootSource, VolumeRootSource, VolumeRoots, VolumeServiceRootSource,
 };
 pub use staging::{
     BlobCollector, CollectionSummary, CondemnOutcome, CondemnPhaseResult, LocalStagingTier,

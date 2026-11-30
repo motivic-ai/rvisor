@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_guest::json::JsonValue;
 use rvisor_guest::{
-    ForkRequest, GuestError, GuestInterface, HoldRequest, MaintenanceEvent, SnapshotRequest,
-    TransactionResult,
+    ForkRequest, GuestError, GuestInterface, HoldRequest, MaintenanceEvent, SignalEvent,
+    SnapshotRequest, TransactionResult, validate_signal_spec,
 };
 
 const DEFAULT_WATCH_INTERVAL_MS: u64 = 50;
@@ -83,6 +83,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "meta" => cmd_meta(&guest, &sub_args, global.json),
         "events" => cmd_events(&guest, &sub_args, global.json),
         "maintenance" => cmd_maintenance(&guest, &sub_args, global.json),
+        "signal" => cmd_signal(&guest, &sub_args, global.json),
         "hold" => cmd_hold(&guest, &sub_args, global.json),
         "snapshot" => cmd_snapshot(&guest, &sub_args, global.json),
         "fork" => cmd_fork(&guest, &sub_args, global.json),
@@ -434,6 +435,89 @@ fn cmd_maintenance(guest: &GuestInterface, args: &[String], json: bool) -> Resul
     Ok(())
 }
 
+fn cmd_signal(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), CliError> {
+    let mut positional = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            return Err(CliError::Usage(format!("unknown `signal` option `{arg}`")));
+        }
+        positional.push(arg.as_str());
+    }
+
+    match positional.as_slice() {
+        [] | ["get"] => {
+            let table = guest.read_signals()?;
+            if json {
+                println!("{}", table.to_json().to_pretty_string());
+            } else {
+                for (event, signo) in table.registrations() {
+                    println!("{} {signo}", event.as_str());
+                }
+            }
+            Ok(())
+        }
+        ["set", raw_event, raw_signal] => {
+            let event = parse_signal_event(raw_event)?;
+            let signo = validate_signal_spec(raw_signal)?;
+            guest.set_signal(event, raw_signal)?;
+            if json {
+                let obj = JsonValue::Object(vec![
+                    ("event".into(), JsonValue::str(event.as_str())),
+                    ("signal".into(), JsonValue::str(*raw_signal)),
+                    (
+                        "signo".into(),
+                        JsonValue::Number(u64::try_from(signo).unwrap_or(0)),
+                    ),
+                    ("updated".into(), JsonValue::Bool(true)),
+                ]);
+                println!("{}", obj.to_pretty_string());
+            } else if signo == 0 {
+                println!("{} cleared", event.as_str());
+            } else {
+                println!("{} {signo}", event.as_str());
+            }
+            Ok(())
+        }
+        ["set", ..] => Err(CliError::Usage(
+            "usage: rvisor-guest signal set <event> <signal>".into(),
+        )),
+        ["clear", raw_event] => {
+            let event = parse_signal_event(raw_event)?;
+            guest.clear_signal(event)?;
+            if json {
+                let obj = JsonValue::Object(vec![
+                    ("event".into(), JsonValue::str(event.as_str())),
+                    ("signo".into(), JsonValue::Number(0)),
+                    ("cleared".into(), JsonValue::Bool(true)),
+                ]);
+                println!("{}", obj.to_pretty_string());
+            } else {
+                println!("{} cleared", event.as_str());
+            }
+            Ok(())
+        }
+        ["clear", ..] => Err(CliError::Usage(
+            "usage: rvisor-guest signal clear <event>".into(),
+        )),
+        _ => Err(CliError::Usage(
+            "`signal` expects `[get | set <event> <signal> | clear <event>]`".into(),
+        )),
+    }
+}
+
+fn parse_signal_event(raw: &str) -> Result<SignalEvent, CliError> {
+    SignalEvent::parse(raw).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid signal event `{raw}` (expected `cloned`, `resumed`, or `maintenance`)"
+        ))
+    })
+}
+
 fn cmd_hold(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), CliError> {
     let mut positional: Vec<String> = Vec::new();
     let mut wait_ms: Option<u64> = None;
@@ -779,6 +863,8 @@ Subcommands:
   events [--watch] [--interval-ms N] [--timeout-ms N] [--count N]
                                           Read or watch monotonic event counters
   maintenance                             List active maintenance and preemption notices
+  signal [get | set <event> <signal> | clear <event>]
+                                          Read, register, or clear event signals (/run/rvisor/signal)
   hold <kind> <max-ms> [--wait-ms N] [--ack <event-id>]
                                           Acquire an open-file-scoped hold guard
   snapshot [--mode <mode>] [--option k=v] Trigger a snapshot transaction
