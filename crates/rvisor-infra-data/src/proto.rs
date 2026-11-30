@@ -1103,6 +1103,15 @@ impl CreateOrOpenReq {
         }
     }
 
+    pub fn encoded_len(&self) -> usize {
+        53usize
+            .saturating_add(self.namespace.len())
+            .saturating_add(self.name.len())
+            .saturating_add(self.home_region.len())
+            .saturating_add(if self.min_val.is_some() { 8 } else { 0 })
+            .saturating_add(if self.max_val.is_some() { 8 } else { 0 })
+    }
+
     pub fn encode(&self, w: &mut BinWriter) {
         w.write_u8(self.kind as u8);
         w.write_str(&self.namespace);

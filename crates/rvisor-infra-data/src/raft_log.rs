@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMachine};
@@ -25,6 +26,7 @@ use crate::util::ManualClock;
 
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
 type CompactionStatusProvider = Box<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
+type EstimatedSnapshotBytesProvider = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-data`.
 ///
@@ -168,6 +170,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
     compaction_status_provider: Option<CompactionStatusProvider>,
+    estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -191,6 +194,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: None,
             compaction_status_provider: None,
+            estimated_snapshot_bytes_provider: None,
         }
     }
 
@@ -338,6 +342,37 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
     }
 }
 
+impl<S: StateMachine> RaftDataLog<RaftNode<S>> {
+    /// Perform a Raft §3.10 planned leadership transfer to `target` (or the most caught-up voter
+    /// when `None`), bounded by `timeout`.
+    ///
+    /// Returns `Ok(new_leader_id)` once this node observes another leader, or a mapped
+    /// [`DataError`] (e.g., `NotLeader`, `Timeout`, `InvalidArgument`, or `Draining`).
+    pub fn transfer_leadership(
+        &self,
+        target: Option<NodeId>,
+        timeout: Duration,
+    ) -> Result<NodeId, DataError> {
+        self.log
+            .transfer_leadership(target, timeout)
+            .map_err(|e| self.map_raft_error(e))
+    }
+
+    /// Attempt a bounded planned leadership transfer if this replica is currently leader and
+    /// `transfer_budget > Duration::ZERO`, then unconditionally stop the Raft node.
+    ///
+    /// Returns `Some(new_leader_id)` when leadership transferred cleanly before stopping.
+    pub fn graceful_shutdown(&self, transfer_budget: Duration) -> Option<NodeId> {
+        let transferred = if !transfer_budget.is_zero() && self.is_leader() {
+            self.transfer_leadership(None, transfer_budget).ok()
+        } else {
+            None
+        };
+        self.shutdown();
+        transferred
+    }
+}
+
 impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
     /// Wrap a stateful [`RaftNode<DataRaftStateMachine>`] as a snapshot-capable [`RaftDataLog`].
     ///
@@ -369,11 +404,18 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 .map_or(0, |c| c.load(Ordering::Relaxed));
             (applied_index, snapshot_index, bytes)
         });
+        let est_node = Arc::clone(&node);
+        let est_provider: EstimatedSnapshotBytesProvider = Box::new(move || {
+            est_node
+                .query_state(|sm| sm.service().estimated_snapshot_bytes() as u64)
+                .ok()
+        });
         Self {
             log: node,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
             compaction_status_provider: Some(status_provider),
+            estimated_snapshot_bytes_provider: Some(est_provider),
         }
     }
 }
@@ -470,6 +512,12 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
 
     fn compaction_status(&self) -> Option<(u64, u64, u64)> {
         self.compaction_status_provider.as_ref().map(|p| p())
+    }
+
+    fn estimated_snapshot_bytes(&self) -> Option<u64> {
+        self.estimated_snapshot_bytes_provider
+            .as_ref()
+            .and_then(|p| p())
     }
 }
 
