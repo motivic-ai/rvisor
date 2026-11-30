@@ -90,6 +90,7 @@ fn main() {
         blob_dir: blob_dir.clone(),
         socket_dir: pool_dir.clone(),
         inherit_stdout: false,
+        nic_socket: false,
     })
     .expect("start WardenPool");
     assert!(
