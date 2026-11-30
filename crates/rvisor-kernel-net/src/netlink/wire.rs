@@ -7,11 +7,15 @@ use rvisor_kernel_abi::errno::Errno;
 pub const NETLINK_ROUTE: i32 = 0;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 
+// Multicast group bitmasks (`include/uapi/linux/rtnetlink.h`).
+pub const RTMGRP_LINK: u32 = 1;
+
 // Standard netlink control message types.
 pub const NLMSG_NOOP: u16 = 1;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
 pub const NLMSG_OVERRUN: u16 = 4;
+pub const NLMSG_MIN_TYPE: u16 = 16;
 
 // Netlink header flags.
 pub const NLM_F_REQUEST: u16 = 0x0001;
@@ -37,6 +41,17 @@ pub const RTM_GETADDR: u16 = 22;
 pub const RTM_NEWROUTE: u16 = 24;
 pub const RTM_DELROUTE: u16 = 25;
 pub const RTM_GETROUTE: u16 = 26;
+pub const RTM_NEWRULE: u16 = 32;
+pub const RTM_DELRULE: u16 = 33;
+pub const RTM_GETRULE: u16 = 34;
+
+// Route message flags (`include/uapi/linux/rtnetlink.h`).
+pub const RTM_F_CLONED: u32 = 0x200;
+
+// FIB rule actions and attributes (`include/uapi/linux/fib_rules.h`).
+pub const FR_ACT_TO_TBL: u8 = 1;
+pub const FRA_PRIORITY: u16 = 6;
+pub const FRA_TABLE: u16 = 15;
 
 // Link attributes (`include/uapi/linux/if_link.h`).
 pub const IFLA_UNSPEC: u16 = 0;
