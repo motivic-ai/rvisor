@@ -2092,7 +2092,7 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
     .map(|off| layout.mm_req_addr + off)
     .into_iter()
     .chain([0x00u64, 0x08, 0x10, 0x18, 0x20].map(|off| slot_ro(0) + off))
-    .chain([slot_ro(1), slot_ro(1023) + 0x18])
+    .chain([slot_ro(1), slot_ro(1023) + 0x18, slot_ro(1023) + 0x20])
     {
         let mut r = Arm64::init_user_regs(code_va + 0x0c0, stack_va + PAGE_SIZE);
         r.pt.x[0] = addr;

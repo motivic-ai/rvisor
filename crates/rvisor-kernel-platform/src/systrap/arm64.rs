@@ -48,8 +48,9 @@
 //!   affect the guest's own vCPUs in that space; confirming either from the kernel costs a
 //!   syscall or more per trap. Likewise the MM wake hints (`mm_ack_seq`,
 //!   `mm_warden_sleeping`) are RW: a guest that rewrites them can make its own space's MM
-//!   RPCs wait out the 50 ms futex poll once the warden's spin phase has ended (every RPC
-//!   with `spin_ns = 0`), never complete one early.
+//!   RPCs wait out the 50 ms futex poll whenever the warden skips or finishes its spin
+//!   (every RPC with `spin_ns = 0`, and up to 1,023 skipped RPCs in a row after timed-out
+//!   spins under `adaptive`), never complete one early.
 //! - With `SeccompTrapConfig::adaptive` the warden decides every spin from warden memory
 //!   ([`SpinBackoff`]) and tells each stub thread per request, in stub-RO memory
 //!   (`spin_hint` / `mm_spin_hint`), whether to spin on its next wait, so a guest can
@@ -572,10 +573,10 @@ struct RLimit {
 /// in the stub process at `stub_base + MM_REQ_OFFSET`, followed in the same memfd
 /// by one [`SlotRo`] per vCPU slot.
 ///
-/// Holding MM RPC inputs (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..4`), spawn
-/// requests (`spawn_seq`, `spawn_slot`), the no-clone filter, AND every slot's
-/// `USER_NOTIF` handoff state on stub-RO memory guarantees an untrusted guest can
-/// never forge an MM RPC or spawn, tamper with spin timeouts, or spoof
+/// Holding MM RPC inputs (`mm_seq`, `mm_cmd`, `mm_spin_hint`, `spin_ticks`, `mm_arg0..5`),
+/// spawn requests (`spawn_seq`, `spawn_slot`), the no-clone filter, AND every slot's
+/// `USER_NOTIF` handoff state and `spin_hint` on stub-RO memory guarantees an untrusted guest
+/// can never forge an MM RPC or spawn, tamper with spin hints or timeouts, or spoof
 /// `notif_gen == run_gen`.
 /// Accessed exclusively through raw pointers — never `&MmReqPage` / `&mut MmReqPage`.
 #[repr(C, align(4096))]
@@ -607,7 +608,7 @@ struct MmReqPage {
     _pad_tail: [u8; MM_REQ_SIZE - 0x190],
 }
 
-/// Per-slot stub-RO `USER_NOTIF` handoff (warden + `NotifWatcher` RW).
+/// Per-slot stub-RO `USER_NOTIF` handoff and `spin_hint` (warden + `NotifWatcher` RW).
 #[repr(C, align(128))]
 struct SlotRo {
     run_gen: AtomicU64,
@@ -3950,7 +3951,9 @@ impl SpinBackoff {
     }
 
     fn hit(&self) {
-        self.level.store(0, Ordering::Relaxed);
+        if self.level.load(Ordering::Relaxed) != 0 {
+            self.level.store(0, Ordering::Relaxed);
+        }
     }
 
     fn miss(&self) {
@@ -4710,7 +4713,9 @@ impl StubProcess {
         self.mm_reply().store(0, Ordering::SeqCst);
         self.signal_mm_to_stub(next_seq);
         let reply = self.wait_for_mm_reply();
-        self.mm_backoff.done();
+        if self.spin_adaptive {
+            self.mm_backoff.done();
+        }
         match reply? {
             0 => Ok(()),
             errno => Err(errno_to_platform_error(i32::from(errno))),
@@ -4918,7 +4923,9 @@ impl StubProcess {
             Some(INTERNAL_RPC_TIMEOUT_NS),
             s.as_deref(),
         );
-        if let Some(s) = &s {
+        if self.spin_adaptive
+            && let Some(s) = &s
+        {
             s.backoff.done();
         }
         r?;
@@ -5071,7 +5078,7 @@ impl StubProcess {
             self.slot_hdr(index),
             STATE_STUB_READY,
             Some(INTERNAL_RPC_TIMEOUT_NS),
-            Some(&slot),
+            None,
         )?;
         Ok(slot)
     }
@@ -5993,7 +6000,9 @@ impl SeccompTrapPlatform {
         stub.write_resume_cmd(slot.index, regs);
         stub.signal_cmd_to_stub(slot.index, Some(slot));
         let wait_res = stub.wait_for_state_inner(hdr, STATE_STUB_EXIT, None, Some(slot));
-        slot.backoff.done();
+        if stub.spin_adaptive {
+            slot.backoff.done();
+        }
         slot.kicked_at.store(0, Ordering::Release);
 
         // Transition `run_gen` to even under `notif_mu` so `NotifWatcher` cannot send a late

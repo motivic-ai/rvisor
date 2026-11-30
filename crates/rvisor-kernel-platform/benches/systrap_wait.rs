@@ -183,6 +183,8 @@ mod bench {
 
         /// `.s: mov w1, compute; .c: subs x1, x1, 1; b.ne .c; mov w2, burst;
         /// .b: mov x8, 172; svc 0; subs x2, x2, 1; b.ne .b; b .s`
+        ///
+        /// Both `compute` and `burst` must be `>= 1` (`subs` decrements before testing).
         pub fn syscall_loop(compute: u32, burst: u32) -> Vec<u8> {
             let movz = |rd: u32, v: u32| 0x5280_0000 | ((v & 0xffff) << 5) | rd;
             let movk = |rd: u32, v: u32| 0x72a0_0000 | ((v >> 16) << 5) | rd;
@@ -884,6 +886,7 @@ mod bench {
             "runsc: {}",
             runsc.as_deref().unwrap_or("not found (rows skipped)")
         );
+        #[cfg(target_arch = "x86_64")]
         println!(
             "rvisor syscall path: {}",
             if sigsys() {
@@ -895,6 +898,8 @@ mod bench {
                 )
             }
         );
+        #[cfg(target_arch = "aarch64")]
+        println!("rvisor syscall path: SIGSYS trap only (arm64 does not patch syscall sites)");
 
         let exe = std::env::current_exe().expect("current_exe");
         let mut sizes = match args.iter().position(|a| a == "--cpus") {
