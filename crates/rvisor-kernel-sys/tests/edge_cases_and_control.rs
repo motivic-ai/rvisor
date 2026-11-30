@@ -1149,7 +1149,10 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
             .unwrap();
 
         // Arm outer RestartRecord with a 60 ms deadline and sentinel arg.
-        let outer_deadline = ClockId::Monotonic.deadline_after(60_000_000);
+        let outer_deadline = env
+            .tasks
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, 60_000_000);
         {
             let mut r = Regs::default();
             r.pt.sp = ARM64_LAYOUT.default_stack_top - 64;

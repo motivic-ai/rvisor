@@ -761,7 +761,11 @@ fn unit_wait_on_queue_exclusive_filter_and_task_deferred() {
             0x1,
             0,
             WaitKind::Interruptible,
-            Some(ClockId::Monotonic.deadline_after(2_000_000_000)),
+            Some(
+                tasks
+                    .clock_rebase()
+                    .deadline_after(ClockId::Monotonic, 2_000_000_000),
+            ),
             || ready.load(Ordering::Acquire),
         )
         .unwrap();
