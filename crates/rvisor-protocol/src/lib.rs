@@ -8,11 +8,20 @@
 //! evolves.
 
 pub mod console;
+pub mod constraints;
 pub mod ids;
 pub mod peer_auth;
 pub mod records;
 pub mod warden;
 pub mod worker;
+
+pub use constraints::{
+    ATTACH_SESSION_ID_HEX_LEN, ATTACH_TICKET_QUERY_PARAM, AttachKind, AttachTargetKind,
+    AttachTicketRequest, AttachTicketResponse, ConstraintError, GpuRequirement, GuestArch, GuestOs,
+    JobSchedulingConstraints, LogicalRegion, MAX_CPU_CAPS, MAX_CPU_TOKEN_LEN, MAX_REGION_NAME_LEN,
+    ResourceRange, SANDBOXES_PATH_PREFIX, VERSION_ENDPOINT_PATH, VersionInfo,
+    X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
+};
 
 pub use ids::{
     Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,

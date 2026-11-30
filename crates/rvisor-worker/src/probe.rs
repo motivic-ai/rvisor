@@ -28,11 +28,22 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
     let total_cpu_millis = detect_cpu_millis();
     let total_memory_mib = detect_memory_mib();
     let (kernel_major, kernel_minor) = detect_kernel_version();
-    let page_size_bytes = detect_page_size_bytes();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (page_size_bytes, cpu_feature_fingerprint) = {
+        let info = rvisor_kernel_platform::arm64_host_info();
+        (
+            info.page_size_bytes,
+            fingerprint_arm64_guest_view(&info.guest_view),
+        )
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (page_size_bytes, cpu_feature_fingerprint) = (
+        detect_page_size_bytes(),
+        detect_cpu_feature_fingerprint(arch),
+    );
     let user_va_bits = detect_user_va_bits(arch);
     let has_kvm = detect_kvm_available();
     let gpu_count = detect_gpu_count();
-    let cpu_feature_fingerprint = detect_cpu_feature_fingerprint(arch);
     let warden_build_digest = compute_warden_build_fingerprint(&opts.warden_bin);
 
     HostProbe {
@@ -51,6 +62,38 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
         warden_build_digest,
         gpu_classes: Vec::new(),
     }
+}
+
+/// Collect [`rvisor_infra_ami::HostHardwareFacts`] for worker `Hello` verification against the
+/// offline [`rvisor_infra_ami::MachineRegistry`].
+///
+/// On Linux arm64, `observed_cpu_caps_mask` is populated directly from
+/// [`rvisor_kernel_platform::arm64_host_info`] (`AT_HWCAP` / `AT_HWCAP2`) instead of parsing
+/// `/proc/cpuinfo`.
+pub fn probe_host_ami_facts(
+    machine_type: impl Into<String>,
+    binary_version: rvisor_infra_ami::BinaryVersion,
+) -> Result<rvisor_infra_ami::HostHardwareFacts, rvisor_infra_ami::ProbeError> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut facts = rvisor_infra_ami::collect_linux_host_facts(machine_type, binary_version)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let facts = rvisor_infra_ami::collect_linux_host_facts(machine_type, binary_version)?;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        facts.observed_cpu_caps_mask = rvisor_kernel_platform::arm64_host_info().ami_cpu_caps_mask;
+    }
+    Ok(facts)
+}
+
+/// Compute the [`rvisor_infra_ami::cpu_caps`] bitmask (`ARM64_*`, bits `32..=38`) from a raw
+/// [`Arm64CpuFeatures`] probe via [`rvisor_kernel_platform::arm64_ami_cpu_caps_mask`].
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub const fn ami_cpu_caps_from_arm64_features(features: &Arm64CpuFeatures) -> u64 {
+    rvisor_kernel_platform::arm64_ami_cpu_caps_mask(features)
 }
 
 /// Derive a default local worker identity without performing DNS resolution.
@@ -180,6 +223,7 @@ fn detect_kvm_available() -> bool {
     }
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn detect_page_size_bytes() -> u32 {
     #[cfg(target_os = "linux")]
     {
@@ -274,16 +318,6 @@ fn detect_gpu_count() -> u16 {
     {
         0
     }
-}
-
-/// On Linux arm64: the fingerprint of what a guest on this host is shown
-/// ([`Arm64CpuFeatures::guest_view`] of the host probe), so hosts that differ only in features
-/// hidden from guests (SVE, PAC, BTI, RNG, ...) match, and hosts whose `DCZID_EL0` / `CTR_EL0`
-/// differ (which glibc and libgcc cache, and `/proc/cpuinfo` does not show) do not. Issue #519.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
-    debug_assert_eq!(arch, HostArch::Arm64);
-    fingerprint_arm64_guest_view(&rvisor_kernel_platform::host_cpu_features())
 }
 
 /// On Linux x86-64: the fingerprint of what a guest on this host is shown
@@ -838,15 +872,16 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn arm64_probe_reports_the_guest_view_fingerprint() {
-        let host = rvisor_kernel_platform::host_cpu_features();
+        let info = rvisor_kernel_platform::arm64_host_info();
         let probe = probe_host(&ProbeOptions {
             reclaimable: false,
             reclaim_notice_ms: 0,
             warden_bin: PathBuf::from("/nonexistent/rvisor-warden"),
         });
+        assert_eq!(probe.page_size_bytes, info.page_size_bytes);
         assert_eq!(
             probe.cpu_feature_fingerprint,
-            fingerprint_arm64_guest_view(&host)
+            fingerprint_arm64_guest_view(&info.guest_view)
         );
     }
 

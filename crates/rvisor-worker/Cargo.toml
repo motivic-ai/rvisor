@@ -12,6 +12,7 @@ rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
 rvisor-infra-registry = { workspace = true }
+rvisor-infra-ami = { workspace = true }
 rvisor-infra-svid = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-worker-pager = { workspace = true }
