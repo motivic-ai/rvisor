@@ -893,8 +893,8 @@ impl Vfs {
                 }
                 let backend_id = self.mem_store.alloc_buffer();
                 let spec = CreateInodeSpec::regular(perms, backend_id);
-                match fs.create_entry(thread, parent, &rp.name, &spec, false) {
-                    Ok((_, child_inode)) => {
+                match fs.create_entry(thread, parent, &rp.name, &spec, true) {
+                    Ok((child_dentry, child_inode)) => {
                         if fs.has_backing_mutations()
                             && let Ok(meta) = fs.read_inode_meta(child_inode)
                             && (meta.file_kind != FileKind::REGULAR.raw()
@@ -902,6 +902,7 @@ impl Vfs {
                         {
                             self.mem_store.remove_buffer(thread, backend_id);
                         }
+                        fs.unpin_dentry(thread, child_dentry);
                     }
                     Err(e) => {
                         self.mem_store.remove_buffer(thread, backend_id);
@@ -1949,6 +1950,12 @@ impl Vfs {
             }
             let kind = FileKind::from_raw(meta.file_kind);
             if fs.has_backing_mutations() {
+                let truncatable_kind = kind == FileKind::REGULAR
+                    || kind == FileKind::EXTENT_FILE
+                    || kind.raw() >= FileKind::CUSTOM_BASE;
+                if !truncatable_kind {
+                    return Err(Errno::EINVAL);
+                }
                 fs.setattr_in_backing(
                     thread,
                     target.inode,
@@ -2003,7 +2010,16 @@ impl Vfs {
             }
             let fs = fs.ok_or(Errno::EINVAL)?;
             let kind = FileKind::from_raw(meta.kind);
+            if !is_reg(fs.read_inode_meta(meta.inode)?.mode) {
+                return Err(Errno::EINVAL);
+            }
             if fs.has_backing_mutations() {
+                let truncatable_kind = kind == FileKind::REGULAR
+                    || kind == FileKind::EXTENT_FILE
+                    || kind.raw() >= FileKind::CUSTOM_BASE;
+                if !truncatable_kind {
+                    return Err(Errno::EINVAL);
+                }
                 fs.setattr_in_backing(
                     thread,
                     meta.inode,

@@ -16,8 +16,9 @@ use rvisor_kernel_core::kind::FsContext;
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
     BackingEntry, BackingSetattr, CreateInodeSpec, FdTable, FileKind, FileOpContext, FileOps,
-    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_NOREPLACE, S_ALLPERMS,
-    S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs, TmpFsConfig, UtimeSpec, Vfs,
+    Filesystem, FilesystemConfig, FsBacking, MountFlags, OpenFlags, RENAME_EXCHANGE,
+    RENAME_NOREPLACE, S_ALLPERMS, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, TmpFs,
+    TmpFsConfig, UtimeSpec, Vfs,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -468,6 +469,9 @@ struct MockVolumeBacking {
     rename_err: Mutex<Option<Errno>>,
     setattr_err: Mutex<Option<Errno>>,
     custom_file_kind: FileKind,
+    custom_chr_kind: Option<FileKind>,
+    supports_lookup_miss: bool,
+    non_empty_remote_dirs: Mutex<Vec<u64>>,
 }
 
 impl MockVolumeBacking {
@@ -480,6 +484,27 @@ impl MockVolumeBacking {
             rename_err: Mutex::new(None),
             setattr_err: Mutex::new(None),
             custom_file_kind,
+            custom_chr_kind: None,
+            supports_lookup_miss: false,
+            non_empty_remote_dirs: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn with_lookup_miss_and_chr(
+        custom_file_kind: FileKind,
+        custom_chr_kind: FileKind,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            next_ino: AtomicU64::new(5000),
+            ops: Mutex::new(Vec::new()),
+            create_err: Mutex::new(None),
+            remove_err: Mutex::new(None),
+            rename_err: Mutex::new(None),
+            setattr_err: Mutex::new(None),
+            custom_file_kind,
+            custom_chr_kind: Some(custom_chr_kind),
+            supports_lookup_miss: true,
+            non_empty_remote_dirs: Mutex::new(Vec::new()),
         })
     }
 
@@ -489,6 +514,18 @@ impl MockVolumeBacking {
 }
 
 impl FsBacking for MockVolumeBacking {
+    fn supports_lookup_miss(&self) -> bool {
+        self.supports_lookup_miss
+    }
+
+    fn dir_has_live_backing_children(&self, dir_ino: u64) -> Result<bool, Errno> {
+        Ok(self
+            .non_empty_remote_dirs
+            .lock()
+            .unwrap()
+            .contains(&dir_ino))
+    }
+
     fn has_backing_mutations(&self) -> bool {
         true
     }
@@ -519,8 +556,11 @@ impl FsBacking for MockVolumeBacking {
         });
         let is_reg = (spec.mode & S_IFMT) == S_IFREG;
         let is_dir = (spec.mode & S_IFMT) == S_IFDIR;
+        let is_chr = (spec.mode & S_IFMT) == S_IFCHR;
         let file_kind = if is_reg {
             self.custom_file_kind
+        } else if is_chr && let Some(chr_kind) = self.custom_chr_kind {
+            chr_kind
         } else {
             spec.file_kind
         };
@@ -1024,5 +1064,181 @@ fn backing_mutation_hooks_errors_leave_local_cache_clean() {
     assert_eq!(after.ctime_ns, before.ctime_ns);
 
     vfs.close(&thread, &fd_table, fd).unwrap();
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn rename_preconditions_and_noop_skip_backing_mutation() {
+    let (vfs, thread, fs_ctx) = new_vfs_with_root_tmpfs();
+    let fd_table = FdTable::new(1024);
+
+    let sync_ops = RecordingSyncFileOps::new();
+    vfs.register_file_ops(CUSTOM_SYNC_KIND, sync_ops);
+
+    let backing = MockVolumeBacking::with_lookup_miss_and_chr(CUSTOM_SYNC_KIND, CUSTOM_SYNC_KIND);
+    mount_mock_volume(&vfs, &thread, fs_ctx, backing.clone());
+
+    // Create regular files, directories, and a nested mountpoint inside /vol.
+    vfs.mknod(&thread, fs_ctx, b"/vol/a.txt", S_IFREG | 0o644, 0)
+        .unwrap();
+    vfs.mknod(&thread, fs_ctx, b"/vol/b.txt", S_IFREG | 0o644, 0)
+        .unwrap();
+    vfs.mkdir(&thread, fs_ctx, b"/vol/mp", 0o755).unwrap();
+    vfs.mkdir(&thread, fs_ctx, b"/vol/remotedir", 0o755)
+        .unwrap();
+    let remote_dir_ino = vfs.stat(&thread, fs_ctx, b"/vol/remotedir").unwrap().ino;
+    backing
+        .non_empty_remote_dirs
+        .lock()
+        .unwrap()
+        .push(remote_dir_ino);
+
+    // Mount a tmpfs onto /vol/mp so /vol/mp has mount_refcount > 0.
+    let sub_tmpfs = TmpFs::new(
+        Arc::clone(vfs.quiescence()),
+        &thread,
+        TmpFsConfig::default(),
+        Arc::clone(vfs.mem_store()),
+    )
+    .unwrap();
+    vfs.mount_at(
+        &thread,
+        fs_ctx,
+        b"/vol/mp",
+        sub_tmpfs.filesystem(),
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+
+    // Clear setup ops before running precondition tests.
+    let _ = backing.take_ops();
+
+    // 1. Trailing slash on a regular file -> ENOTDIR, no backing rename RPC.
+    assert_eq!(
+        vfs.rename(&thread, fs_ctx, b"/vol/a.txt/", b"/vol/c.txt", 0),
+        Err(Errno::ENOTDIR)
+    );
+    assert_eq!(
+        vfs.rename(&thread, fs_ctx, b"/vol/a.txt", b"/vol/c.txt/", 0),
+        Err(Errno::ENOTDIR)
+    );
+    assert!(backing.take_ops().is_empty());
+
+    // 2. Rename on a mountpoint -> EBUSY, no backing rename RPC.
+    assert_eq!(
+        vfs.rename(&thread, fs_ctx, b"/vol/mp", b"/vol/mp2", 0),
+        Err(Errno::EBUSY)
+    );
+    assert!(backing.take_ops().is_empty());
+
+    // 3. RENAME_NOREPLACE when target exists -> EEXIST, no backing rename RPC.
+    assert_eq!(
+        vfs.rename(
+            &thread,
+            fs_ctx,
+            b"/vol/a.txt",
+            b"/vol/b.txt",
+            RENAME_NOREPLACE
+        ),
+        Err(Errno::EEXIST)
+    );
+    assert!(backing.take_ops().is_empty());
+
+    // 4. RENAME_EXCHANGE on lookup-miss FS -> EINVAL, no backing rename RPC.
+    assert_eq!(
+        vfs.rename(
+            &thread,
+            fs_ctx,
+            b"/vol/a.txt",
+            b"/vol/missing.txt",
+            RENAME_EXCHANGE
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert!(backing.take_ops().is_empty());
+
+    // 4b. RENAME_EXCHANGE with missing target on non-lookup-miss backing FS -> ENOENT, no backing rename RPC.
+    let backing_no_miss = MockVolumeBacking::new(CUSTOM_SYNC_KIND);
+    vfs.mkdir(&thread, fs_ctx, b"/vol2", 0o755).unwrap();
+    let vol2_fs = Filesystem::new(
+        Arc::clone(vfs.quiescence()),
+        &thread,
+        FilesystemConfig {
+            fs_type: "volumefs",
+            ..FilesystemConfig::default()
+        },
+        Some(backing_no_miss.clone()),
+    )
+    .unwrap();
+    vfs.mount_at(&thread, fs_ctx, b"/vol2", vol2_fs, MountFlags::EMPTY)
+        .unwrap();
+    vfs.mknod(&thread, fs_ctx, b"/vol2/x.txt", S_IFREG | 0o644, 0)
+        .unwrap();
+    let _ = backing_no_miss.take_ops();
+    assert_eq!(
+        vfs.rename(
+            &thread,
+            fs_ctx,
+            b"/vol2/x.txt",
+            b"/vol2/missing.txt",
+            RENAME_EXCHANGE
+        ),
+        Err(Errno::ENOENT)
+    );
+    assert!(backing_no_miss.take_ops().is_empty());
+
+    // 5. POSIX self-rename no-op -> Ok(()), no backing rename RPC.
+    assert_eq!(
+        vfs.rename(&thread, fs_ctx, b"/vol/a.txt", b"/vol/a.txt", 0),
+        Ok(())
+    );
+    assert!(backing.take_ops().is_empty());
+
+    // 6. rmdir on a remote non-empty directory -> ENOTEMPTY, no backing remove RPC.
+    assert_eq!(
+        vfs.rmdir(&thread, fs_ctx, b"/vol/remotedir"),
+        Err(Errno::ENOTEMPTY)
+    );
+    assert!(backing.take_ops().is_empty());
+
+    // 7. ftruncate on non-regular files (FIFO and custom S_IFCHR) -> EINVAL, no setattr RPC.
+    vfs.mknod(&thread, fs_ctx, b"/vol/fifo", S_IFIFO | 0o666, 0)
+        .unwrap();
+    vfs.mknod(&thread, fs_ctx, b"/vol/chrdev", S_IFCHR | 0o666, 0)
+        .unwrap();
+    let fifo_fd = vfs
+        .open(
+            &thread,
+            fs_ctx,
+            &fd_table,
+            b"/vol/fifo",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let chr_fd = vfs
+        .open(
+            &thread,
+            fs_ctx,
+            &fd_table,
+            b"/vol/chrdev",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let _ = backing.take_ops();
+
+    assert_eq!(
+        vfs.ftruncate(&thread, &fd_table, fifo_fd, 0),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        vfs.ftruncate(&thread, &fd_table, chr_fd, 0),
+        Err(Errno::EINVAL)
+    );
+    assert!(backing.take_ops().is_empty());
+
+    vfs.close(&thread, &fd_table, fifo_fd).unwrap();
+    vfs.close(&thread, &fd_table, chr_fd).unwrap();
     assert_eq!(held_lock_count(), 0);
 }
