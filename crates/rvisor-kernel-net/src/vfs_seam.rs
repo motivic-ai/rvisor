@@ -988,6 +988,17 @@ impl NetSubsystem {
         n
     }
 
+    /// Move queued outbound external NIC TX frames into `out` in O(1) without copying payloads,
+    /// delivering any deferred wakes.
+    pub fn drain_nic_tx_frames(
+        &self,
+        out: &mut std::collections::VecDeque<crate::wire::nic::CapturedFrame>,
+    ) -> usize {
+        let (n, actions) = self.stack.drain_tx_frames(out, self.now_us());
+        self.execute_deferred(actions, None, None);
+        n
+    }
+
     /// Advance network stack timers (TCP RTO/delack/keepalive/TIME_WAIT and IPv4 reassembly).
     pub fn poll_timers(&self) {
         let actions = self.stack.poll_timers(self.now_us());

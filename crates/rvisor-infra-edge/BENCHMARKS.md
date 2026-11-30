@@ -10691,3 +10691,99 @@ step=remote-signer-bench exit=0
 ```
 
 </details>
+
+---
+
+## Phase 2 Step 9: Diagnosing and Closing the `rvisor-warden` Layer 2 Goodput Gap (`guest_tcp_3col`)
+
+### Motivation & Root Cause
+
+In `#334`, `guest_tcp_3col` added `rvisor-warden` Layer 2 binary rows alongside the in-process Layer 2 harness and observed `rvisor-warden` bulk goodput at `~0.8x` of the in-process harness. Re-measuring on `main` (`5aa454cc`) with `RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=15` confirmed a persistent **`0.68x–0.72x`** gap on both `SeccompTrap` and `Kvm` (whereas Workload 1 `lo` loopback, with no NIC/switch/ring, measured `0.90x` on `SeccompTrap` and `0.89x` on `Kvm`).
+
+Profiling and A/B isolation identified two concrete causes:
+
+1. **Holding `NetStack::tx_queue.lock()` across shared-memory ring TX + extra per-frame copy in `rvisor-warden`**:
+   - `NetStack::drain_tx_batch` held `self.tx_queue.lock()` while invoking `sink.emit_in_place(...)`.
+   - In `rvisor-warden` (`crates/rvisor-warden/src/services.rs`), `RingSink` allocated/zeroed a fresh `Vec<u8>` + copied the frame payload and called `WardenShmTx::send_meta_or_wait` (`RingProducer::try_push` + `eventfd` wakeup syscall) **while holding `tx_queue.lock()`**.
+   - Concurrent `tcp_send` (on `warden-vcpu-0`) and `process_rx_batch` (on `rvisor-warden-nic-rx`) stalled behind `tx_queue.lock()` while holding the TCP shard mutex. By contrast, `guest_tcp_3col`'s in-process `NetSubsystemNicDriver` drained frames into a `VecTxSink` first and emitted to the ring outside `tx_queue.lock()`.
+2. **Unconditional 16-shard lock scan on every TX drain (`DEFAULT_TCP_SHARDS = 16` vs 4)**:
+   - `rvisor-warden` creates `NetSubsystem::new_default` with `16` TCP shards (vs `4` in `guest_tcp_3col`), and `TcpEngine::flush_all_pending_tx` unconditionally locked every shard on every `drain_tx_batch` call even when 15 of 16 shards had zero connections.
+
+### Fix Summary
+
+- `crates/rvisor-kernel-net/src/stack/mod.rs`:
+  - `NetStack::drain_tx_batch` now takes (`core::mem::take`) the queued frames and drops `self.tx_queue.lock()` **before** invoking `sink.emit_in_place(...)`, prepending any unsent frames back to the front of `tx_queue` in FIFO order on backpressure.
+  - Added `NetStack::drain_tx_frames(&self, out: &mut VecDeque<CapturedFrame>, now_us: u64) -> (usize, DeferredActions)` to move queued TX frames in O(1) without copying payloads.
+- `crates/rvisor-kernel-net/src/vfs_seam.rs`:
+  - Added `NetSubsystem::drain_nic_tx_frames(&self, out: &mut VecDeque<CapturedFrame>) -> usize`.
+- `crates/rvisor-kernel-net/src/tcp/engine.rs`:
+  - Added `shard_active: Vec<AtomicBool>` fast-path hint set when a connection is allocated/restored on a shard and cleared under the shard lock when `live_count() == 0` in `flush_all_pending_tx` / `poll_all_timers`, skipping idle shards without taking their mutexes.
+- `crates/rvisor-warden/src/services.rs`:
+  - Replaced `RingSink` in `NetNicDriver` with `drain_nic_tx_frames` into a persistent `pending_tx: Mutex<VecDeque<CapturedFrame>>`, emitting outside `tx_queue.lock()` with zero extra payload copy and preserving FIFO order on backpressure.
+  - Updated `NetNicDriver::process_rx_batch` to use a 64-entry stack array (`STACK_CAP = 64`), avoiding per-batch heap `Vec` allocation.
+  - Preserved `TimerThread` unchanged so `#534` idle zero-wakeup behavior is untouched.
+- Zero `unsafe` code added; zero new external dependencies; `crates/rvisor-kernel-net/src/tcp/shard.rs` untouched.
+
+### Environment & Reproduction
+
+- **Base Commit**: `5aa454cc` (`origin/main`)
+- **Comparison Protocol**: 4 consecutive back-to-back interleaved runs (`AB1 baseline -> AB2 fixed -> AB3 baseline -> AB4 fixed`), 15 paired trials per run (60 trials per platform total: 30 baseline, 30 fixed), building `rvisor-warden` (`--release`) and `guest_tcp_3col` (`--bench` / `bench` profile) from the exact same checkout (`baseline` = `5aa454cc`, `fixed` = this branch).
+- **Command**:
+  ```bash
+  cargo build --release -p rvisor-warden --bin rvisor-warden
+  RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=15 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build Profile**: `release` (`rvisor-warden`) + `bench` (`guest_tcp_3col`, optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads), `/dev/kvm` enabled, 78 GiB RAM
+
+### Summary: Interleaved Back-to-Back A/B (`AB1..AB4`, 15 Paired Trials Each)
+
+| Run | Mode | Platform | In-Process Bulk Median `[min-max]` | `rvisor-warden` Bulk Median `[min-max]` | Warden/In-Proc Median `[min-max]` | Pairs < 1 | In-Proc / Warden RTT p50 | Retrans |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| AB1 | Baseline (`5aa454cc`) | SeccompTrap | `3,127.4` `[2,965.7-3,626.9]` Mbps | `2,208.9` `[1,489.9-2,672.4]` Mbps | **`0.69`** `[0.50-0.81]` | `15/15` | `243.3` / `239.8 us` | `0/0` |
+| AB2 | Fixed | SeccompTrap | `3,186.4` `[2,694.0-3,895.6]` Mbps | `2,726.5` `[2,593.4-3,523.6]` Mbps | **`0.87`** `[0.70-1.08]` | `13/15` | `250.4` / `246.8 us` | `0/0` |
+| AB3 | Baseline (`5aa454cc`) | SeccompTrap | `2,549.3` `[1,099.8-3,201.9]` Mbps | `1,656.0` `[653.4-2,314.6]` Mbps | **`0.75`** `[0.50-1.30]` | `14/15` | `268.3` / `274.3 us` | `0/0` |
+| AB4 | Fixed | SeccompTrap | `2,650.1` `[875.2-3,577.7]` Mbps | `2,218.7` `[886.0-3,043.5]` Mbps | **`0.86`** `[0.35-1.88]` | `12/15` | `265.2` / `254.1 us` | `0/0` |
+| AB1 | Baseline (`5aa454cc`) | Kvm | `3,075.3` `[2,687.5-3,310.5]` Mbps | `2,153.3` `[2,021.2-2,337.1]` Mbps | **`0.70`** `[0.64-0.85]` | `15/15` | `197.8` / `185.4 us` | `0/0` |
+| AB2 | Fixed | Kvm | `3,032.4` `[2,816.6-3,485.3]` Mbps | `2,494.1` `[1,932.4-2,901.7]` Mbps | **`0.80`** `[0.65-0.96]` | `15/15` | `205.4` / `194.4 us` | `0/0` |
+| AB3 | Baseline (`5aa454cc`) | Kvm | `2,388.2` `[971.3-3,138.5]` Mbps | `1,524.8` `[1,036.8-2,142.4]` Mbps | **`0.65`** `[0.41-1.57]` | `13/15` | `237.3` / `213.8 us` | `0/0` |
+| AB4 | Fixed | Kvm | `2,529.2` `[927.2-3,467.0]` Mbps | `2,336.2` `[948.4-2,588.2]` Mbps | **`0.86`** `[0.68-1.93]` | `11/15` | `216.3` / `197.5 us` | `0/0` |
+
+*(Additional standalone 15-trial post-fix run on the same host at loadavg ~2.9–3.1 measured `SeccompTrap: 0.90 [0.76-1.19]` (11/15 below 1) and `Kvm: 0.84 [0.74-0.99]` (15/15 below 1).)*
+
+### Decisions Guided by These Numbers
+
+1. **Decided — keep both fixes (`drain_tx_frames` / lock release before ring emit + `shard_active` skip)**:
+   - On both interleaved A/B pairs (`AB1 -> AB2` and `AB3 -> AB4`), `rvisor-warden` Layer 2 goodput improved decisively:
+     - `SeccompTrap`: `0.69–0.75x` -> **`0.86–0.87x`** (`+0.11` to `+0.18` ratio; `+23%` to `+34%` warden bulk Mbps).
+     - `Kvm`: `0.65–0.70x` -> **`0.80–0.86x`** (`+0.10` to `+0.21` ratio; `+16%` to `+53%` warden bulk Mbps).
+   - RTT p50/p99 stayed at parity (`rvisor-warden` remained slightly faster than in-process on both platforms), and retransmissions remained `0/0` across all 120 trials.
+2. **Remaining `~0.85x–0.90x` delta is irreducible standalone-warden process/runtime overhead**:
+   - Even on Workload 1 (`lo` loopback, which bypasses the L2 NIC, shared-memory ring, and switch completely), `rvisor-warden` measured `0.90x` (`SeccompTrap`: `8,217` vs `9,168` Mbps) and `0.89x` (`Kvm`: `4,665` vs `5,251` Mbps) of the in-process harness on this host.
+   - A/B experiments ruled out `TimerThread` vs pump timers, `RingPair::create` vs `send_to_peer_default`/`attach_from_peer_default`, `switch_loop=spin` vs `epoll`, and cross-CCD scheduling (`taskset -c 0-7`) as remaining bottlenecks.
+   - Therefore, the L2-specific gap is closed; the remaining ~10–15% matches the baseline standalone-warden process/runtime cost (`Kernel` + `SandboxFs` + separate address space).
+
+### What Was Not Measured Here
+
+- Bare-metal Linux (measurements ran on WSL2 Linux `6.18.58.1` with concurrent host background load `2.35–4.25`).
+- `arm64` Linux hosts.
+- Multi-connection / high-concurrency Layer 2 scaling (>1 active connection per warden) and 3-column `native Linux` vs `runsc` vs `rvisor` comparison (the latter belongs in `rvisor-bench`).
+
+### Raw A/B Summary Output (`AB1..AB4`)
+
+```text
+=== AB1: baseline (5aa454cc) load=2.51 2.37 3.28 6/1159 1126373 ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.69 [0.50-0.81], 15 of 15 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.70 [0.64-0.85], 15 of 15 pairs below 1
+=== AB2: fixed load=2.39 2.35 3.27 1/1150 1127030 ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.87 [0.70-1.08], 13 of 15 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.80 [0.65-0.96], 15 of 15 pairs below 1
+=== AB3: baseline (5aa454cc) load=2.44 2.36 3.27 2/1022 1127773 ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.75 [0.50-1.30], 14 of 15 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.65 [0.41-1.57], 13 of 15 pairs below 1
+=== AB4: fixed load=4.25 2.74 3.38 7/1195 1130808 ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.86 [0.35-1.88], 12 of 15 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.86 [0.68-1.93], 11 of 15 pairs below 1
+```

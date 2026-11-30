@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -332,6 +332,10 @@ pub struct TcpEngineSnapshot {
 /// Sharded multi-core TCP engine.
 pub struct TcpEngine {
     shards: Vec<CacheAligned<Mutex<TcpShard>>>,
+    /// Per-shard fast-path hint set to `true` whenever a connection is allocated/restored in the
+    /// shard and cleared under the shard lock once `live_count() == 0`. Avoids locking idle shards
+    /// during `flush_all_pending_tx`, `poll_all_timers`, and `next_timer_deadline_us`.
+    shard_active: Vec<AtomicBool>,
     shard_mask: usize,
     control: RwLock<ControlTable>,
     config: TcpConfig,
@@ -353,13 +357,16 @@ impl TcpEngine {
         let count = num_shards.next_power_of_two().max(1);
         let timer_armed = std::sync::Arc::new(AtomicU64::new(u64::MAX));
         let mut shards = Vec::with_capacity(count);
+        let mut shard_active = Vec::with_capacity(count);
         for id in 0..count {
             let mut shard = TcpShard::with_capacity(id as u16, cap_per_shard, config);
             shard.timer_armed = std::sync::Arc::clone(&timer_armed);
             shards.push(CacheAligned::new(Mutex::new(shard)));
+            shard_active.push(AtomicBool::new(false));
         }
         Self {
             shards,
+            shard_active,
             shard_mask: count - 1,
             control: RwLock::new(ControlTable::new((32_768, 60_999))),
             config,
@@ -447,7 +454,8 @@ impl TcpEngine {
     ) -> ConnHandle {
         let shard_idx = self.shard_for_tuple(&local_ip, local_port, &remote_ip, remote_port);
         let epoch = self.sandbox_epoch();
-        self.lock_shard(shard_idx).insert_established(
+        let mut shard = self.lock_shard(shard_idx);
+        let h = shard.insert_established(
             local_ip,
             local_port,
             remote_ip,
@@ -456,7 +464,9 @@ impl TcpEngine {
             irs,
             epoch,
             now_us,
-        )
+        );
+        self.shard_active[shard_idx].store(true, Ordering::Release);
+        h
     }
 
     // ========================================================================
@@ -797,6 +807,7 @@ impl TcpEngine {
                 now_us,
                 sink,
             )?;
+            self.shard_active[shard_idx].store(true, Ordering::Release);
             h
         };
 
@@ -1529,7 +1540,7 @@ impl TcpEngine {
             let epoch = self.sandbox_epoch();
             let child = {
                 let mut shard = self.lock_shard(shard_idx);
-                shard.accept_passive_syn(
+                let child = shard.accept_passive_syn(
                     lid,
                     domain,
                     seg,
@@ -1541,7 +1552,9 @@ impl TcpEngine {
                     epoch,
                     now_us,
                     sink,
-                )
+                );
+                self.shard_active[shard_idx].store(true, Ordering::Release);
+                child
             };
             let mut ctrl = self.control.write().unwrap();
             if let Some(l) = ctrl.sockets.get_mut(&lid) {
@@ -1571,7 +1584,7 @@ impl TcpEngine {
                 let epoch = self.sandbox_epoch();
                 let child = {
                     let mut shard = self.lock_shard(shard_idx);
-                    shard.accept_syn_cookie_ack(
+                    let child = shard.accept_syn_cookie_ack(
                         lid,
                         domain,
                         seg,
@@ -1588,7 +1601,9 @@ impl TcpEngine {
                         now_us,
                         sink,
                         actions,
-                    )
+                    );
+                    self.shard_active[shard_idx].store(true, Ordering::Release);
+                    child
                 };
                 let mut ctrl = self.control.write().unwrap();
                 if let Some(l) = ctrl.sockets.get_mut(&lid) {
@@ -1716,7 +1731,14 @@ impl TcpEngine {
     pub fn flush_all_pending_tx(&self, now_us: u64, sink: &mut impl TxFrameSink) -> usize {
         let mut total = 0;
         for i in 0..self.shards.len() {
-            total += self.lock_shard(i).flush_pending_tx(now_us, sink);
+            if !self.shard_active[i].load(Ordering::Acquire) {
+                continue;
+            }
+            let mut shard = self.lock_shard(i);
+            total += shard.flush_pending_tx(now_us, sink);
+            if shard.live_count() == 0 {
+                self.shard_active[i].store(false, Ordering::Release);
+            }
         }
         total
     }
@@ -1729,7 +1751,14 @@ impl TcpEngine {
     ) -> usize {
         let mut total = 0;
         for i in 0..self.shards.len() {
-            total += self.lock_shard(i).poll_timers(now_us, sink, actions);
+            if !self.shard_active[i].load(Ordering::Acquire) {
+                continue;
+            }
+            let mut shard = self.lock_shard(i);
+            total += shard.poll_timers(now_us, sink, actions);
+            if shard.live_count() == 0 {
+                self.shard_active[i].store(false, Ordering::Release);
+            }
         }
         total
     }
@@ -1737,6 +1766,9 @@ impl TcpEngine {
     pub fn next_timer_deadline_us(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
         for i in 0..self.shards.len() {
+            if !self.shard_active[i].load(Ordering::Acquire) {
+                continue;
+            }
             if let Some(d) = self.lock_shard(i).next_timer_deadline_us() {
                 best = Some(match best {
                     Some(prev) => prev.min(d),
@@ -1872,10 +1904,13 @@ impl TcpEngine {
         }
         let timer_armed = std::sync::Arc::new(AtomicU64::new(u64::MAX));
         let mut shards = Vec::with_capacity(snap.num_shards);
+        let mut shard_active = Vec::with_capacity(snap.num_shards);
         for ss in &snap.shards {
             let mut shard = TcpShard::restore_from_snapshot(ss, config)?;
             shard.timer_armed = std::sync::Arc::clone(&timer_armed);
+            let active = shard.live_count() > 0;
             shards.push(CacheAligned::new(Mutex::new(shard)));
+            shard_active.push(AtomicBool::new(active));
         }
 
         let mut ctrl = ControlTable::new(snap.port_range);
@@ -1895,6 +1930,7 @@ impl TcpEngine {
 
         Ok(Self {
             shards,
+            shard_active,
             shard_mask: snap.num_shards - 1,
             control: RwLock::new(ctrl),
             config,

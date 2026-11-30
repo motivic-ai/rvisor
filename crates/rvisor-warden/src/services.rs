@@ -2,6 +2,7 @@
 //! `NetSubsystem` with `lo`, `/proc/net`, and an optional `eth0` backed by a
 //! `rvisor-worker-switch` shared-memory NIC received over a Unix socket.
 
+use std::collections::VecDeque;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use std::time::Duration;
 use rvisor_kernel_fs::attr::AttrTree;
 use rvisor_kernel_net::addr::JobId as NetJobId;
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
-use rvisor_kernel_net::wire::nic::{NicFrameMeta as NetMeta, TxFrameSink};
+use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetMeta};
 use rvisor_kernel_table::RegisteredThread;
 use rvisor_protocol::JobId;
 use rvisor_ring::NicFrameMeta as RingMeta;
@@ -114,6 +115,7 @@ impl NetServices {
                 let driver = Arc::new(NetNicDriver {
                     net: Arc::clone(&net),
                     closed: AtomicBool::new(false),
+                    pending_tx: Mutex::new(VecDeque::new()),
                 });
                 let pump = WardenShmNicPump::spawn(handle, driver, WardenNicPumpConfig::default())
                     .map_err(shm)?;
@@ -155,64 +157,61 @@ fn shm(e: ShmNicError) -> WardenError {
     WardenError::Internal(format!("guest network: shared-memory NIC: {e}"))
 }
 
-/// Bridges `NetSubsystem` to `WardenShmNicPump`. Frames the ring refuses stay on the
-/// stack's TX queue. Timers run on [`TimerThread`], so the pump's TX thread only wakes for TX.
+/// Bridges `NetSubsystem` to `WardenShmNicPump`. Frames are moved out of `NetStack`'s TX queue
+/// in O(1) without holding `tx_queue` across shared-memory ring writes or `eventfd` wakeups; any
+/// frames the ring refuses stay at the front of `pending_tx` for the next wakeup. Timers run on
+/// [`TimerThread`], so the pump's TX thread only wakes for TX backpressure.
 struct NetNicDriver {
     net: Arc<NetSubsystem>,
     closed: AtomicBool,
-}
-
-type RingEmit<'a> = dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError> + 'a;
-
-struct RingSink<'a> {
-    emit: &'a mut RingEmit<'a>,
-    scratch: Vec<u8>,
-    closed: &'a AtomicBool,
-}
-
-impl TxFrameSink for RingSink<'_> {
-    fn emit_in_place<F: FnOnce(&mut [u8])>(
-        &mut self,
-        meta: NetMeta,
-        len: usize,
-        writer: F,
-    ) -> bool {
-        self.scratch.resize(len, 0);
-        writer(&mut self.scratch);
-        let meta = RingMeta::new(meta.flags, meta.gso_mss, meta.payload_len);
-        match (self.emit)(meta, &self.scratch) {
-            Ok(()) => true,
-            Err(e) => {
-                if e.is_closed() && !self.closed.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "rvisor-warden: the switch closed eth0's NIC rings; eth0 sends nothing from now on"
-                    );
-                }
-                false
-            }
-        }
-    }
+    pending_tx: Mutex<VecDeque<CapturedFrame>>,
 }
 
 impl WardenNicDriver for NetNicDriver {
     fn process_rx_batch(&self, frames: &[(RingMeta, &[u8])]) {
-        let batch: Vec<(NetMeta, &[u8])> = frames
-            .iter()
-            .map(|&(m, b)| (NetMeta::new(m.flags, m.gso_mss, m.payload_len), b))
-            .collect();
-        self.net.process_nic_rx(&batch);
+        if frames.is_empty() {
+            return;
+        }
+        const STACK_CAP: usize = 64;
+        if frames.len() <= STACK_CAP {
+            let mut batch = [(NetMeta::new(0, 0, 0), &[][..]); STACK_CAP];
+            for (dst, &(m, b)) in batch.iter_mut().zip(frames.iter()) {
+                *dst = (NetMeta::new(m.flags, m.gso_mss, m.payload_len), b);
+            }
+            self.net.process_nic_rx(&batch[..frames.len()]);
+        } else {
+            let batch: Vec<(NetMeta, &[u8])> = frames
+                .iter()
+                .map(|&(m, b)| (NetMeta::new(m.flags, m.gso_mss, m.payload_len), b))
+                .collect();
+            self.net.process_nic_rx(&batch);
+        }
     }
 
     fn drain_tx_batch(
         &self,
         emit: &mut dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
-        let mut sink = RingSink {
-            emit,
-            scratch: Vec::new(),
-            closed: &self.closed,
-        };
-        self.net.drain_nic_tx(&mut sink)
+        let mut pending = self.pending_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.net.drain_nic_tx_frames(&mut pending);
+
+        let mut emitted = 0usize;
+        while let Some(frame) = pending.pop_front() {
+            let meta = RingMeta::new(frame.meta.flags, frame.meta.gso_mss, frame.meta.payload_len);
+            match emit(meta, &frame.bytes) {
+                Ok(()) => emitted += 1,
+                Err(e) => {
+                    if e.is_closed() && !self.closed.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "rvisor-warden: the switch closed eth0's NIC rings; eth0 sends nothing from now on"
+                        );
+                    }
+                    pending.push_front(frame);
+                    break;
+                }
+            }
+        }
+        emitted
     }
 
     fn poll_timers(&self) {}
@@ -298,5 +297,72 @@ impl TimerThread {
 impl Drop for TimerThread {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_net::abi::{AF_INET, IPPROTO_TCP};
+    use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpConfig};
+    use rvisor_kernel_net::wire::ip::IpAddrBytes;
+    use rvisor_ring::RingError;
+
+    #[test]
+    fn net_nic_driver_retains_tx_frames_in_fifo_order_across_backpressure() {
+        let net = NetSubsystem::new_default(NetJobId::new(1, 42));
+        let stack = net.stack();
+        let sock = stack.tcp_socket(AF_INET).expect("tcp_socket");
+        let _ = stack.tcp_connect(
+            sock,
+            NetSocketAddr::new(IpAddrBytes::v4(198, 51, 100, 10), 80),
+            1_000_000,
+        );
+        // Second SYN-producing connection so at least 2 frames are queued.
+        let sock2 = stack.tcp_socket(AF_INET).expect("tcp_socket 2");
+        let _ = stack.tcp_connect(
+            sock2,
+            NetSocketAddr::new(IpAddrBytes::v4(198, 51, 100, 11), 81),
+            1_000_001,
+        );
+        let _ = (IPPROTO_TCP, TcpConfig::default());
+
+        let driver = NetNicDriver {
+            net: Arc::clone(&net),
+            closed: AtomicBool::new(false),
+            pending_tx: Mutex::new(VecDeque::new()),
+        };
+
+        // First drain accepts 1 frame and simulates ring backpressure (`RingError::Full`) on the 2nd.
+        let mut first_batch = Vec::new();
+        let n1 = driver.drain_tx_batch(&mut |meta, bytes| {
+            if first_batch.is_empty() {
+                first_batch.push((meta.payload_len, bytes.to_vec()));
+                Ok(())
+            } else {
+                Err(ShmNicError::Ring(RingError::Full))
+            }
+        });
+        assert_eq!(n1, 1);
+        assert_eq!(first_batch.len(), 1);
+
+        // Second drain must emit the retained 2nd frame without losing it.
+        let mut second_batch = Vec::new();
+        let n2 = driver.drain_tx_batch(&mut |meta, bytes| {
+            second_batch.push((meta.payload_len, bytes.to_vec()));
+            Ok(())
+        });
+        assert_eq!(n2, 1);
+        assert_eq!(second_batch.len(), 1);
+        assert_ne!(first_batch[0].1, second_batch[0].1);
+
+        // Process empty and small RX batches cleanly without panicking.
+        driver.process_rx_batch(&[]);
+        let dummy = [0u8; 20];
+        let meta = RingMeta::new(0, 0, dummy.len() as u32);
+        let small = [(meta, &dummy[..]); 4];
+        driver.process_rx_batch(&small);
+        let large = vec![(meta, &dummy[..]); 70];
+        driver.process_rx_batch(&large);
     }
 }
