@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
-    ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest,
-    StoreCertificateRequest, UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str,
-    format_job_id, job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
+    ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, ServiceAuthMode,
+    ServiceTokenScope, SnapshotMode, SnapshotRequest, StoreCertificateRequest,
+    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
+    job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
@@ -246,6 +247,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "alias" | "aliases" => cmd_alias(&mut global, rest),
         "tenant" | "tenants" => cmd_tenant(&mut global, rest),
         "ingress" => cmd_ingress(&mut global, rest),
+        "token" | "tokens" => cmd_token(&mut global, rest),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
         other => Err(CliExit::usage(format!(
@@ -1762,6 +1764,7 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             let mut exposure_mode = "shared_proxy".to_owned();
             let mut tls_mode = "terminate".to_owned();
             let mut cert_id: Option<u64> = None;
+            let mut auth_mode: Option<ServiceAuthMode> = None;
             let mut i = 0;
             while i < rest.len() {
                 if matches!(rest[i].as_str(), "-h" | "--help") {
@@ -1792,6 +1795,10 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                         let raw = next_value(rest, &mut i, "--cert-id")?;
                         cert_id = Some(parse_u64(&raw, "--cert-id")?);
                     }
+                    "--auth-mode" => {
+                        let raw = next_value(rest, &mut i, "--auth-mode")?;
+                        auth_mode = Some(ServiceAuthMode::parse(&raw).map_err(CliExit::from_sdk)?);
+                    }
                     arg if !arg.starts_with('-') && hostname.is_none() => {
                         hostname = Some(arg.to_owned());
                     }
@@ -1814,6 +1821,7 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             req.exposure_mode = exposure_mode;
             req.tls_mode = tls_mode;
             req.cert_id = cert_id;
+            req.auth_mode = auth_mode;
             let client = global.build_client()?;
             let rec = client
                 .upsert_ingress_route(&req)
@@ -2312,6 +2320,188 @@ fn parse_single_str_arg(
         .ok_or_else(|| CliExit::usage(format!("`{label}` requires <HOSTNAME>")))
 }
 
+fn cmd_token(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("token");
+        return Ok(EXIT_USAGE);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("token");
+            Ok(EXIT_OK)
+        }
+        "issue" => {
+            let mut service: Option<String> = None;
+            let mut label: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("token");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--service" => service = Some(next_value(rest, &mut i, "--service")?),
+                    "--label" => label = Some(next_value(rest, &mut i, "--label")?),
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `token issue`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let issued = match service.as_deref() {
+                Some(sid) => client
+                    .issue_service_token(sid, label.as_deref(), tenant_id)
+                    .map_err(CliExit::from_sdk)?,
+                None => client
+                    .issue_workspace_service_token(label.as_deref(), tenant_id)
+                    .map_err(CliExit::from_sdk)?,
+            };
+            if global.json {
+                println!("{}", issued.to_json_value().to_json_string());
+            } else {
+                println!("token_id: {}", issued.metadata.token_id);
+                println!("tenant_id: {}", issued.metadata.tenant_id);
+                println!("scope: {}", issued.metadata.scope.as_str());
+                if let ServiceTokenScope::Service(ref sid) = issued.metadata.scope {
+                    println!("service_id: {sid}");
+                }
+                if !issued.metadata.label.is_empty() {
+                    println!("label: {}", issued.metadata.label);
+                }
+                println!("token: {}", issued.token);
+            }
+            Ok(EXIT_OK)
+        }
+        "list" | "ls" => {
+            let mut service: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("token");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--service" => service = Some(next_value(rest, &mut i, "--service")?),
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `token list`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let list = match service.as_deref() {
+                Some(sid) => client
+                    .list_service_tokens(sid, tenant_id)
+                    .map_err(CliExit::from_sdk)?,
+                None => client
+                    .list_workspace_service_tokens(tenant_id)
+                    .map_err(CliExit::from_sdk)?,
+            };
+            if global.json {
+                println!("{}", list.to_json_value().to_json_string());
+            } else if list.tokens.is_empty() {
+                println!("(no tokens)");
+            } else {
+                println!(
+                    "{:<26} {:<10} {:<10} {:<16} {:<16}",
+                    "TOKEN_ID", "TENANT", "SCOPE", "SERVICE", "LABEL"
+                );
+                for tok in &list.tokens {
+                    println!(
+                        "{:<26} {:<10} {:<10} {:<16} {:<16}",
+                        tok.token_id,
+                        tok.tenant_id,
+                        tok.scope.as_str(),
+                        tok.scope.service_id().unwrap_or("-"),
+                        if tok.label.is_empty() {
+                            "-"
+                        } else {
+                            tok.label.as_str()
+                        }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "revoke" => {
+            let mut token_id: Option<String> = None;
+            let mut service: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("token");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--service" => service = Some(next_value(rest, &mut i, "--service")?),
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && token_id.is_none() => {
+                        token_id = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `token revoke`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let tid =
+                token_id.ok_or_else(|| CliExit::usage("`token revoke` requires <TOKEN_ID>"))?;
+            let client = global.build_client()?;
+            let resp = match service.as_deref() {
+                Some(sid) => client
+                    .revoke_service_token(sid, &tid, tenant_id)
+                    .map_err(CliExit::from_sdk)?,
+                None => client
+                    .revoke_workspace_service_token(&tid, tenant_id)
+                    .map_err(CliExit::from_sdk)?,
+            };
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else {
+                println!("revoked token {}", resp.token_id);
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(CliExit::usage(format!(
+            "unknown `token` subcommand `{other}` (expected `issue`, `list`, or `revoke`)"
+        ))),
+    }
+}
+
 fn cmd_local(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_subcommand_help("local");
@@ -2628,6 +2818,7 @@ fn print_root_help() {
          \x20 alias <SUBCMD>               Manage sandbox aliases (list|get|set|delete)\n\
          \x20 tenant <SUBCMD>              Manage tenants, API keys, and quotas (list|create|get|keys|issue-key|quotas)\n\
          \x20 ingress <SUBCMD>             Manage ingress routes and custom domains\n\
+         \x20 token <SUBCMD>               Manage service and workspace bearer tokens (issue|list|revoke)\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\
@@ -2745,7 +2936,7 @@ fn print_subcommand_help(cmd: &str) {
         ),
         "ingress" => println!(
             "Usage:\n\
-             \x20 rvisor ingress route-set <HOSTNAME> --job-id <SHARD:SEQ> [--port 8080] [--network-id ID] [--exposure shared_proxy|public_ipv6|dedicated_url] [--tls-mode terminate|passthrough] [--cert-id ID] [--json]\n\
+             \x20 rvisor ingress route-set <HOSTNAME> --job-id <SHARD:SEQ> [--port 8080] [--network-id ID] [--exposure shared_proxy|public_ipv6|dedicated_url] [--tls-mode terminate|passthrough] [--auth-mode public|bearer_token] [--cert-id ID] [--json]\n\
              \x20 rvisor ingress route-delete <HOSTNAME> [--json]\n\
              \x20 rvisor ingress lookup <HOSTNAME> [--json]\n\
              \x20 rvisor ingress domain-register <HOSTNAME> [--json]\n\
@@ -2757,6 +2948,12 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor ingress cert-store <CERT_ID> --cert-file <PATH> --key-file <PATH> [--hostname <HOST>] [--wildcard] [--tenant <ID>] [--expires-at-unix-ms <MS>] [--json]\n\
              \x20 rvisor ingress cert-list [--tenant <ID>] [--json]\n\
              \x20 rvisor ingress cert-get <CERT_ID> [--tenant <ID>] [--json]"
+        ),
+        "token" | "tokens" => println!(
+            "Usage:\n\
+             \x20 rvisor token issue [--service <SERVICE_ID>] [--label <LABEL>] [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor token list [--service <SERVICE_ID>] [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor token revoke <TOKEN_ID> [--service <SERVICE_ID>] [--tenant-id <ID>] [--json]"
         ),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
