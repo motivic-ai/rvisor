@@ -12,10 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rvisor_protocol::BlobId;
+
 use crate::error::VolumeError;
 use crate::proto::{
-    MIN_VOLUME_PROTO_VERSION, SessionId, VOLUME_PROTO_VERSION, VolumeMessage, VolumeRequest,
-    VolumeRequestEnvelope, VolumeResponse, WireVolumeError, negotiate_volume_version,
+    MAX_GC_ROOTS_PAGE, MIN_VOLUME_PROTO_VERSION, SessionId, VOLUME_PROTO_VERSION, VolumeMessage,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, WireVolumeError,
+    negotiate_volume_version,
 };
 use crate::service::VolumeService;
 
@@ -489,5 +492,101 @@ impl VolumeClient {
                 "unexpected reply frame: {other:?}"
             ))),
         }
+    }
+
+    /// Set the underlying socket read timeout.
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<(), VolumeError> {
+        self.stream.set_read_timeout(dur)?;
+        Ok(())
+    }
+
+    /// Set the underlying socket write timeout.
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> Result<(), VolumeError> {
+        self.stream.set_write_timeout(dur)?;
+        Ok(())
+    }
+
+    /// Request one validated page of live GC root [`BlobId`]s across all volumes on the server,
+    /// strictly greater than `cursor` and bounded by `limit` (`1..=MAX_GC_ROOTS_PAGE`).
+    ///
+    /// Rejects any server response whose length exceeds `limit`, whose IDs are not strictly
+    /// ascending above `cursor`, or that reports `has_more == true` with an empty page.
+    pub fn query_all_gc_roots_page(
+        &mut self,
+        cursor: Option<BlobId>,
+        limit: u32,
+    ) -> Result<(Vec<BlobId>, bool), VolumeError> {
+        if limit == 0 || limit > MAX_GC_ROOTS_PAGE {
+            return Err(VolumeError::InvalidArgument(format!(
+                "QueryAllGcRoots limit {limit} out of range 1..={MAX_GC_ROOTS_PAGE}"
+            )));
+        }
+        let resp = self.call(0, 0, VolumeRequest::QueryAllGcRoots { cursor, limit })?;
+        let VolumeResponse::AllGcRoots { roots, has_more } = resp else {
+            return Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to QueryAllGcRoots: {resp:?}"
+            )));
+        };
+        if roots.len() > limit as usize {
+            return Err(VolumeError::InvalidArgument(format!(
+                "QueryAllGcRoots page len {} exceeds requested limit {limit}",
+                roots.len()
+            )));
+        }
+        let mut prev = cursor;
+        for &id in &roots {
+            if let Some(p) = prev
+                && id <= p
+            {
+                return Err(VolumeError::InvalidArgument(
+                    "QueryAllGcRoots page is not strictly ascending above cursor".into(),
+                ));
+            }
+            prev = Some(id);
+        }
+        if has_more && roots.is_empty() {
+            return Err(VolumeError::InvalidArgument(
+                "QueryAllGcRoots page is empty with has_more=true".into(),
+            ));
+        }
+        Ok((roots, has_more))
+    }
+
+    /// Paginate through all live GC root [`BlobId`]s across every volume hosted by the server
+    /// using `page_limit` (`1..=MAX_GC_ROOTS_PAGE`) per RPC, enforcing `max_total` as an upper
+    /// bound on total collected IDs.
+    pub fn query_all_gc_roots_with_page_limit(
+        &mut self,
+        page_limit: u32,
+        max_total: usize,
+    ) -> Result<Vec<BlobId>, VolumeError> {
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (roots, has_more) = self.query_all_gc_roots_page(cursor, page_limit)?;
+            if all.len().saturating_add(roots.len()) > max_total {
+                return Err(VolumeError::InvalidArgument(format!(
+                    "QueryAllGcRoots walk exceeds max_total {max_total}"
+                )));
+            }
+            if !has_more {
+                all.extend(roots);
+                return Ok(all);
+            }
+            let Some(&last) = roots.last() else {
+                return Err(VolumeError::InvalidArgument(
+                    "QueryAllGcRoots page is empty with has_more=true".into(),
+                ));
+            };
+            cursor = Some(last);
+            all.extend(roots);
+        }
+    }
+
+    /// Paginate through all live GC root [`BlobId`]s across every volume hosted by the server
+    /// using [`MAX_GC_ROOTS_PAGE`] per RPC, enforcing `max_total` (see
+    /// [`crate::DEFAULT_MAX_VOLUME_GC_ROOTS`]).
+    pub fn query_all_gc_roots(&mut self, max_total: usize) -> Result<Vec<BlobId>, VolumeError> {
+        self.query_all_gc_roots_with_page_limit(MAX_GC_ROOTS_PAGE, max_total)
     }
 }

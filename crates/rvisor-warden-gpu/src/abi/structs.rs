@@ -5039,6 +5039,480 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list) == 4);
 };
 
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (verified from `550.54.15`, size=48, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdGetGpuFabricProbeInfoParams {
+    pub state: u8,
+    pub status: u32,
+    pub cluster_uuid: [u8; 16],
+    pub fabric_partition_id: u16,
+    pub fabric_caps: u64,
+    pub fabric_clique_id: u32,
+    pub fabric_health_mask: u32,
+}
+
+impl Default for Nv2080CtrlCmdGetGpuFabricProbeInfoParams {
+    fn default() -> Self {
+        Self {
+            state: 0u8,
+            status: 0u32,
+            cluster_uuid: [0u8; 16],
+            fabric_partition_id: 0u16,
+            fabric_caps: 0u64,
+            fabric_clique_id: 0u32,
+            fabric_health_mask: 0u32,
+        }
+    }
+}
+
+impl Nv2080CtrlCmdGetGpuFabricProbeInfoParams {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS";
+    pub const SIZE: usize = 48;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.state = read_u8(bytes, 0);
+        out.status = read_u32(bytes, 4);
+        out.cluster_uuid.copy_from_slice(&bytes[8..8 + 16]);
+        out.fabric_partition_id = read_u16(bytes, 24);
+        out.fabric_caps = read_u64(bytes, 32);
+        out.fabric_clique_id = read_u32(bytes, 40);
+        out.fabric_health_mask = read_u32(bytes, 44);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u8(dst, 0, self.state);
+        write_u32(dst, 4, self.status);
+        dst[8..8 + 16].copy_from_slice(&self.cluster_uuid);
+        write_u16(dst, 24, self.fabric_partition_id);
+        write_u64(dst, 32, self.fabric_caps);
+        write_u32(dst, 40, self.fabric_clique_id);
+        write_u32(dst, 44, self.fabric_health_mask);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParams>() == 48);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParams>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, state) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, status) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, cluster_uuid) == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParams,
+            fabric_partition_id
+        ) == 24
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, fabric_caps) == 32);
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, fabric_clique_id) == 40
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, fabric_health_mask) == 44
+    );
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (verified from `580.196.11`, size=56, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580 {
+    pub state: u8,
+    pub status: u32,
+    pub cluster_uuid: [u8; 16],
+    pub fabric_partition_id: u16,
+    pub fabric_caps: u64,
+    pub fabric_clique_id: u32,
+    pub fabric_health_mask: u32,
+    pub fabric_health_summary: u8,
+}
+
+impl Default for Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580 {
+    fn default() -> Self {
+        Self {
+            state: 0u8,
+            status: 0u32,
+            cluster_uuid: [0u8; 16],
+            fabric_partition_id: 0u16,
+            fabric_caps: 0u64,
+            fabric_clique_id: 0u32,
+            fabric_health_mask: 0u32,
+            fabric_health_summary: 0u8,
+        }
+    }
+}
+
+impl Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS";
+    pub const SIZE: usize = 56;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.state = read_u8(bytes, 0);
+        out.status = read_u32(bytes, 4);
+        out.cluster_uuid.copy_from_slice(&bytes[8..8 + 16]);
+        out.fabric_partition_id = read_u16(bytes, 24);
+        out.fabric_caps = read_u64(bytes, 32);
+        out.fabric_clique_id = read_u32(bytes, 40);
+        out.fabric_health_mask = read_u32(bytes, 44);
+        out.fabric_health_summary = read_u8(bytes, 48);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u8(dst, 0, self.state);
+        write_u32(dst, 4, self.status);
+        dst[8..8 + 16].copy_from_slice(&self.cluster_uuid);
+        write_u16(dst, 24, self.fabric_partition_id);
+        write_u64(dst, 32, self.fabric_caps);
+        write_u32(dst, 40, self.fabric_clique_id);
+        write_u32(dst, 44, self.fabric_health_mask);
+        write_u8(dst, 48, self.fabric_health_summary);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580>() == 56);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580, state) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580, status) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580, cluster_uuid) == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+            fabric_partition_id
+        ) == 24
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580, fabric_caps) == 32);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+            fabric_clique_id
+        ) == 40
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+            fabric_health_mask
+        ) == 44
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+            fabric_health_summary
+        ) == 48
+    );
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_GPU_FABRIC_CLIQUE` (verified from `615.78.08`, size=8, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlGpuFabricClique {
+    pub type_: u8,
+    pub id: u32,
+}
+
+impl Default for Nv2080CtrlGpuFabricClique {
+    fn default() -> Self {
+        Self {
+            type_: 0u8,
+            id: 0u32,
+        }
+    }
+}
+
+impl Nv2080CtrlGpuFabricClique {
+    pub const C_NAME: &'static str = "NV2080_CTRL_GPU_FABRIC_CLIQUE";
+    pub const SIZE: usize = 8;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.type_ = read_u8(bytes, 0);
+        out.id = read_u32(bytes, 4);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u8(dst, 0, self.type_);
+        write_u32(dst, 4, self.id);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlGpuFabricClique>() == 8);
+    assert!(core::mem::align_of::<Nv2080CtrlGpuFabricClique>() == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlGpuFabricClique, type_) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlGpuFabricClique, id) == 4);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (verified from `615.78.08`, size=320, align=8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615 {
+    pub state: u8,
+    pub status: u32,
+    pub cluster_uuid: [u8; 16],
+    pub fabric_partition_id: u16,
+    pub fabric_caps: u64,
+    pub fabric_clique_id: u32,
+    pub fabric_cliques: [Nv2080CtrlGpuFabricClique; 32],
+    pub fabric_num_cliques: u8,
+    pub fabric_health_mask: u32,
+    pub fabric_health_summary: u8,
+    pub num_probe_reqs: u64,
+}
+
+impl Default for Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615 {
+    fn default() -> Self {
+        Self {
+            state: 0u8,
+            status: 0u32,
+            cluster_uuid: [0u8; 16],
+            fabric_partition_id: 0u16,
+            fabric_caps: 0u64,
+            fabric_clique_id: 0u32,
+            fabric_cliques: [Nv2080CtrlGpuFabricClique::default(); 32],
+            fabric_num_cliques: 0u8,
+            fabric_health_mask: 0u32,
+            fabric_health_summary: 0u8,
+            num_probe_reqs: 0u64,
+        }
+    }
+}
+
+impl Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615 {
+    pub const C_NAME: &'static str = "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS";
+    pub const SIZE: usize = 320;
+    pub const ALIGN: usize = 8;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.state = read_u8(bytes, 0);
+        out.status = read_u32(bytes, 4);
+        out.cluster_uuid.copy_from_slice(&bytes[8..8 + 16]);
+        out.fabric_partition_id = read_u16(bytes, 24);
+        out.fabric_caps = read_u64(bytes, 32);
+        out.fabric_clique_id = read_u32(bytes, 40);
+        for i1 in 0..32 {
+            out.fabric_cliques[i1] = Nv2080CtrlGpuFabricClique::from_bytes(&bytes[44 + i1 * 8..])?;
+        }
+        out.fabric_num_cliques = read_u8(bytes, 300);
+        out.fabric_health_mask = read_u32(bytes, 304);
+        out.fabric_health_summary = read_u8(bytes, 308);
+        out.num_probe_reqs = read_u64(bytes, 312);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u8(dst, 0, self.state);
+        write_u32(dst, 4, self.status);
+        dst[8..8 + 16].copy_from_slice(&self.cluster_uuid);
+        write_u16(dst, 24, self.fabric_partition_id);
+        write_u64(dst, 32, self.fabric_caps);
+        write_u32(dst, 40, self.fabric_clique_id);
+        for i1 in 0..32 {
+            self.fabric_cliques[i1].write_bytes(&mut dst[44 + i1 * 8..])?;
+        }
+        write_u8(dst, 300, self.fabric_num_cliques);
+        write_u32(dst, 304, self.fabric_health_mask);
+        write_u8(dst, 308, self.fabric_health_summary);
+        write_u64(dst, 312, self.num_probe_reqs);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615>() == 320);
+    assert!(core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615>() == 8);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, state) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, status) == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, cluster_uuid) == 8);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+            fabric_partition_id
+        ) == 24
+    );
+    assert!(core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, fabric_caps) == 32);
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+            fabric_clique_id
+        ) == 40
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, fabric_cliques) == 44
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+            fabric_num_cliques
+        ) == 300
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+            fabric_health_mask
+        ) == 304
+    );
+    assert!(
+        core::mem::offset_of!(
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+            fabric_health_summary
+        ) == 308
+    );
+    assert!(
+        core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, num_probe_reqs) == 312
+    );
+};
+
 /// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_DEVICE_INFO` (verified from `550.54.15`, size=48, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20212,6 +20686,242 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                 c_name: "busInfoList",
                 rust_name: "bus_info_list",
                 offset: core::mem::offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdGetGpuFabricProbeInfoParams",
+        c_name: "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS",
+        tags: &["550.54.15", "570.133.07"],
+        size: core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParams>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParams>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "state",
+                rust_name: "state",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, state),
+            },
+            FieldLayoutMeta {
+                c_name: "status",
+                rust_name: "status",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParams, status),
+            },
+            FieldLayoutMeta {
+                c_name: "clusterUuid",
+                rust_name: "cluster_uuid",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParams,
+                    cluster_uuid
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricPartitionId",
+                rust_name: "fabric_partition_id",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParams,
+                    fabric_partition_id
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCaps",
+                rust_name: "fabric_caps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParams,
+                    fabric_caps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCliqueId",
+                rust_name: "fabric_clique_id",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParams,
+                    fabric_clique_id
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricHealthMask",
+                rust_name: "fabric_health_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParams,
+                    fabric_health_mask
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580",
+        c_name: "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS",
+        tags: &["580.196.11", "595.112.13"],
+        size: core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "state",
+                rust_name: "state",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580, state),
+            },
+            FieldLayoutMeta {
+                c_name: "status",
+                rust_name: "status",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580, status),
+            },
+            FieldLayoutMeta {
+                c_name: "clusterUuid",
+                rust_name: "cluster_uuid",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+                    cluster_uuid
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricPartitionId",
+                rust_name: "fabric_partition_id",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+                    fabric_partition_id
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCaps",
+                rust_name: "fabric_caps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+                    fabric_caps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCliqueId",
+                rust_name: "fabric_clique_id",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+                    fabric_clique_id
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricHealthMask",
+                rust_name: "fabric_health_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+                    fabric_health_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricHealthSummary",
+                rust_name: "fabric_health_summary",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580,
+                    fabric_health_summary
+                ),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlGpuFabricClique",
+        c_name: "NV2080_CTRL_GPU_FABRIC_CLIQUE",
+        tags: &["615.78.08", "620.70.10"],
+        size: core::mem::size_of::<Nv2080CtrlGpuFabricClique>(),
+        align: core::mem::align_of::<Nv2080CtrlGpuFabricClique>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "type",
+                rust_name: "type_",
+                offset: core::mem::offset_of!(Nv2080CtrlGpuFabricClique, type_),
+            },
+            FieldLayoutMeta {
+                c_name: "id",
+                rust_name: "id",
+                offset: core::mem::offset_of!(Nv2080CtrlGpuFabricClique, id),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615",
+        c_name: "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS",
+        tags: &["615.78.08", "620.70.10"],
+        size: core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615>(),
+        align: core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "state",
+                rust_name: "state",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, state),
+            },
+            FieldLayoutMeta {
+                c_name: "status",
+                rust_name: "status",
+                offset: core::mem::offset_of!(Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615, status),
+            },
+            FieldLayoutMeta {
+                c_name: "clusterUuid",
+                rust_name: "cluster_uuid",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    cluster_uuid
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricPartitionId",
+                rust_name: "fabric_partition_id",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_partition_id
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCaps",
+                rust_name: "fabric_caps",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_caps
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCliqueId",
+                rust_name: "fabric_clique_id",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_clique_id
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricCliques",
+                rust_name: "fabric_cliques",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_cliques
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricNumCliques",
+                rust_name: "fabric_num_cliques",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_num_cliques
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricHealthMask",
+                rust_name: "fabric_health_mask",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_health_mask
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "fabricHealthSummary",
+                rust_name: "fabric_health_summary",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    fabric_health_summary
+                ),
+            },
+            FieldLayoutMeta {
+                c_name: "numProbeReqs",
+                rust_name: "num_probe_reqs",
+                offset: core::mem::offset_of!(
+                    Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615,
+                    num_probe_reqs
+                ),
             },
         ],
     },

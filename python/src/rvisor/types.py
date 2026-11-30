@@ -287,6 +287,8 @@ class SandboxInfo:
     spec_digest: str | None = None
     image_digest: str | None = None
     exit: SandboxExit | None = None
+    batch_start_deadline_unix_ms: int | None = None
+    region: str | None = None
 
     @property
     def id(self) -> str:
@@ -306,6 +308,22 @@ class SandboxInfo:
             "stopped",
             "failed",
         )
+
+    @property
+    def is_region_blackout(self) -> bool:
+        return self.state.lower() == "region_blackout"
+
+    @property
+    def is_missing(self) -> bool:
+        return self.state.lower() == "missing"
+
+    @property
+    def is_unavailable(self) -> bool:
+        return self.is_region_blackout or self.is_missing
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.is_exited or self.is_missing
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
@@ -347,6 +365,8 @@ class SandboxInfo:
             spec_digest=_opt_str(data, "spec_digest"),
             image_digest=_opt_str(data, "image_digest"),
             exit=exit_info,
+            batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
+            region=_opt_str(data, "region"),
         )
 
     @classmethod
@@ -370,6 +390,8 @@ class SandboxInfo:
             out["control_endpoint"] = self.control_endpoint
         if self.tier is not None:
             out["tier"] = self.tier.value
+        if self.batch_start_deadline_unix_ms is not None:
+            out["batch_start_deadline_unix_ms"] = self.batch_start_deadline_unix_ms
         if self.preemption_outcome is not None:
             out["preemption_outcome"] = self.preemption_outcome.value
         if self.image is not None:
@@ -380,6 +402,8 @@ class SandboxInfo:
             out["spec_digest"] = self.spec_digest
         if self.image_digest is not None:
             out["image_digest"] = self.image_digest
+        if self.region is not None:
+            out["region"] = self.region
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
         return out
@@ -541,6 +565,8 @@ class FrontendSandboxesSummary:
     running: int
     exited: int
     shard_count: int = 1
+    region_blackout: int = 0
+    missing: int = 0
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesSummary:
@@ -552,6 +578,8 @@ class FrontendSandboxesSummary:
             running=_opt_int(data, "running") or 0,
             exited=_opt_int(data, "exited") or 0,
             shard_count=1 if sc is None else sc,
+            region_blackout=_opt_int(data, "region_blackout") or 0,
+            missing=_opt_int(data, "missing") or 0,
         )
 
 
@@ -1114,4 +1142,148 @@ class CustomDomainRecord:
             owner_since_unix_ms=_opt_int(data, "owner_since_unix_ms"),
             directory_version=_opt_int(data, "directory_version") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+        )
+
+
+def validate_ingress_segment(value: str, field_name: str = "segment") -> str:
+    """Strictly validate an ingress URL path segment (hostname or ACME token).
+
+    Rejects empty strings, leading/trailing/embedded whitespace, control
+    characters, path separators, query/fragment delimiters, and `..` traversal.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a str, got {type(value).__name__}")
+    if not value:
+        raise ValueError(f"{field_name} must not be empty")
+    if value in (".", "..") or ".." in value:
+        raise ValueError(f"{field_name} must not contain '.' or '..' path traversal")
+    for ch in value:
+        code = ord(ch)
+        if code <= 0x20 or code >= 0x7F or ch in "/\\?#%&":
+            raise ValueError(
+                f"{field_name} contains forbidden URL, whitespace, or control characters"
+            )
+    return value
+
+
+@dataclass(frozen=True)
+class AcmeChallenge:
+    """ACME HTTP-01 challenge record from `PUT` / `GET /v1/ingress/acme/<host>/<token>`."""
+
+    hostname: str
+    token: str
+    key_authorization: str
+    directory_version: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AcmeChallenge:
+        host = _opt_str(data, "hostname")
+        token = _opt_str(data, "token")
+        key_auth = _opt_str(data, "key_authorization")
+        if not host or not token or not key_auth:
+            raise ValueError(
+                "ACME challenge record missing 'hostname', 'token', or 'key_authorization'"
+            )
+        return cls(
+            hostname=host,
+            token=token,
+            key_authorization=key_auth,
+            directory_version=_opt_int(data, "directory_version") or 0,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hostname": self.hostname,
+            "token": self.token,
+            "key_authorization": self.key_authorization,
+            "directory_version": self.directory_version,
+        }
+
+
+@dataclass(frozen=True)
+class StoreCertificateRequest:
+    """Request payload for `POST /v1/ingress/certs` with redacted `private_key` in `repr()`."""
+
+    cert_id: int
+    cert_chain_pem: str
+    private_key: str
+    hostname: str | None = None
+    is_wildcard: bool = False
+    tenant_id: int | None = None
+    expires_at_unix_ms: int | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"StoreCertificateRequest(cert_id={self.cert_id!r}, "
+            f"cert_chain_pem={self.cert_chain_pem!r}, "
+            f"private_key='<redacted>', "
+            f"hostname={self.hostname!r}, "
+            f"is_wildcard={self.is_wildcard!r}, "
+            f"tenant_id={self.tenant_id!r}, "
+            f"expires_at_unix_ms={self.expires_at_unix_ms!r})"
+        )
+
+
+@dataclass(frozen=True)
+class CertificateMetadata:
+    """Non-secret metadata for a stored ingress TLS certificate."""
+
+    tenant_id: int
+    cert_id: int
+    hostname: str | None
+    is_wildcard: bool
+    cert_chain_pem: str
+    created_at_unix_ms: int = 0
+    expires_at_unix_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CertificateMetadata:
+        tid = _opt_int(data, "tenant_id")
+        cid = _opt_int(data, "cert_id")
+        pem = _opt_str(data, "cert_chain_pem")
+        if tid is None or cid is None or pem is None:
+            raise ValueError(
+                "certificate metadata missing 'tenant_id', 'cert_id', or 'cert_chain_pem'"
+            )
+        return cls(
+            tenant_id=tid,
+            cert_id=cid,
+            hostname=_opt_str(data, "hostname"),
+            is_wildcard=bool(_opt_bool(data, "is_wildcard")),
+            cert_chain_pem=pem,
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+            expires_at_unix_ms=_opt_int(data, "expires_at_unix_ms"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "tenant_id": self.tenant_id,
+            "cert_id": self.cert_id,
+            "is_wildcard": self.is_wildcard,
+            "cert_chain_pem": self.cert_chain_pem,
+            "created_at_unix_ms": self.created_at_unix_ms,
+        }
+        if self.hostname is not None:
+            out["hostname"] = self.hostname
+        if self.expires_at_unix_ms is not None:
+            out["expires_at_unix_ms"] = self.expires_at_unix_ms
+        return out
+
+
+@dataclass(frozen=True)
+class CertificateList:
+    """Response from `GET /v1/ingress/certs`."""
+
+    tenant_id: int
+    certificates: tuple[CertificateMetadata, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CertificateList:
+        raw_items = data.get("certificates")
+        if not isinstance(raw_items, list):
+            raise ValueError("certificate list response missing 'certificates' array")
+        tid = _opt_int(data, "tenant_id")
+        return cls(
+            tenant_id=1 if tid is None else tid,
+            certificates=tuple(CertificateMetadata.from_dict(item) for item in raw_items),
         )

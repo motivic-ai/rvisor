@@ -70,6 +70,14 @@ pub const ROOT_INODE_ID: ImageInodeId = ImageInodeId(1);
 
 const MAX_NSEC: u32 = 999_999_999;
 
+/// Longest entry name an image may hold, in bytes (Linux `NAME_MAX`).
+pub const MAX_NAME_LEN: usize = 255;
+
+/// Longest absolute path or symlink target an archive entry may name at ingest, in bytes (Linux
+/// `PATH_MAX` less its NUL). A stored image may be deeper: a guest can build such a tree with
+/// relative operations, so [`ImageIndex::validate`] does not bound depth.
+pub const MAX_PATH_LEN: usize = 4095;
+
 /// Image-local inode identifier (`1..=N`, with `ImageInodeId(1)` always the root directory).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
@@ -458,6 +466,12 @@ impl ImageIndex {
                     inode.id, inode.mode
                 )));
             }
+            if inode.size > i64::MAX as u64 {
+                return Err(ImageError::InvalidFormat(format!(
+                    "inode {} size {} exceeds i64::MAX",
+                    inode.id, inode.size
+                )));
+            }
             if inode.mtime_nsec > MAX_NSEC {
                 return Err(ImageError::InvalidFormat(format!(
                     "inode {} mtime_nsec {} exceeds {MAX_NSEC}",
@@ -538,7 +552,12 @@ impl ImageIndex {
                 )));
             }
             let name = &self.string_pool[start..end];
-            if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
+            if name == b"."
+                || name == b".."
+                || name.len() > MAX_NAME_LEN
+                || name.contains(&b'/')
+                || name.contains(&0)
+            {
                 return Err(ImageError::InvalidFormat(format!(
                     "dirents[{idx}] contains invalid entry name"
                 )));
@@ -584,8 +603,11 @@ impl ImageIndex {
             }
         }
 
-        // Validate per-directory strict sorting (required for binary search & uniqueness)
-        // and per-file sorted non-overlapping extents within inode.size.
+        // Validate per-directory strict sorting (required for binary search & uniqueness),
+        // directories linked at most once and never to the root (so reachable directories form a
+        // tree), and per-file sorted non-overlapping extents within inode.size.
+        let mut dir_linked = vec![false; inode_count];
+        dir_linked[0] = true;
         for inode in &self.inodes {
             let start = inode.data_start as usize;
             let end = start + inode.data_len as usize;
@@ -595,6 +617,16 @@ impl ImageIndex {
                     for d in &self.dirents[start..end] {
                         let ns = d.name_offset as usize;
                         let name = &self.string_pool[ns..ns + d.name_len as usize];
+                        if d.kind == InodeKind::Directory {
+                            let linked = &mut dir_linked[(d.child.0 - 1) as usize];
+                            if *linked {
+                                return Err(ImageError::InvalidFormat(format!(
+                                    "directory inode {} is linked more than once or is the root",
+                                    d.child
+                                )));
+                            }
+                            *linked = true;
+                        }
                         if let Some(prev) = prev_name
                             && prev >= name
                         {
@@ -629,7 +661,39 @@ impl ImageIndex {
             }
         }
 
-        Ok(())
+        self.validate_tree()
+    }
+
+    /// Every directory is reached from the root by exactly one dirent and every inode by at least
+    /// one, so a walk from the root ends. Linear time; the depth of the tree is not bounded.
+    fn validate_tree(&self) -> Result<(), ImageError> {
+        let mut reached = vec![false; self.inodes.len()];
+        reached[0] = true;
+        let mut dirs = vec![0usize];
+        while let Some(dir) = dirs.pop() {
+            let inode = &self.inodes[dir];
+            let start = inode.data_start as usize;
+            for d in &self.dirents[start..start + inode.data_len as usize] {
+                let child = (d.child.0 - 1) as usize;
+                if d.kind == InodeKind::Directory {
+                    if reached[child] {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "directory inode {} is reached more than once (a cycle or an alias)",
+                            d.child
+                        )));
+                    }
+                    dirs.push(child);
+                }
+                reached[child] = true;
+            }
+        }
+        match reached.iter().position(|r| !r) {
+            Some(idx) => Err(ImageError::InvalidFormat(format!(
+                "inode {} is not reachable from the root",
+                idx + 1
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Encode this image index into its binary `RVIM` payload (excluding the `RVIX` envelope).
@@ -937,4 +1001,80 @@ fn decode_string_list(
         items.push(decode_string(bytes, cursor, field)?);
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(id: u32, data_start: u32, data_len: u32) -> ImageInode {
+        ImageInode {
+            id: ImageInodeId(id),
+            kind: InodeKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            nlink: 2,
+            rdev_major: 0,
+            rdev_minor: 0,
+            data_start,
+            data_len,
+        }
+    }
+
+    fn entry(name_offset: u32, child: u32, kind: InodeKind) -> ImageDirent {
+        ImageDirent {
+            name_offset,
+            name_len: 1,
+            child: ImageInodeId(child),
+            kind,
+        }
+    }
+
+    /// `/a` (dir 2) and `/b` (empty regular file 3).
+    fn index() -> ImageIndex {
+        let mut file = dir(3, 0, 0);
+        file.kind = InodeKind::Regular;
+        ImageIndex {
+            config: ImageConfig::default(),
+            refs: Vec::new(),
+            inodes: vec![dir(1, 0, 2), dir(2, 2, 0), file],
+            dirents: vec![
+                entry(0, 2, InodeKind::Directory),
+                entry(1, 3, InodeKind::Regular),
+            ],
+            extents: Vec::new(),
+            string_pool: b"abc".to_vec(),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_sizes_above_i64_max() {
+        let mut idx = index();
+        idx.validate().unwrap();
+        idx.inodes[2].size = i64::MAX as u64;
+        idx.validate().unwrap();
+        idx.inodes[2].size = i64::MAX as u64 + 1;
+        assert!(idx.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_directory_aliases() {
+        let mut twice = index();
+        twice.dirents.push(entry(2, 2, InodeKind::Directory));
+        twice.inodes[0].data_len = 3;
+        assert!(twice.validate().is_err());
+
+        let mut root_alias = index();
+        root_alias.dirents.push(entry(2, 1, InodeKind::Directory));
+        root_alias.inodes[1].data_len = 1;
+        assert!(root_alias.validate().is_err());
+
+        let mut shared_slice = index();
+        shared_slice.inodes[1] = dir(2, 0, 1);
+        assert!(shared_slice.validate().is_err());
+    }
 }

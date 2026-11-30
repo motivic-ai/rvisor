@@ -44,7 +44,7 @@ use rvisor_protocol::TenantId;
 
 use crate::clock::Clock;
 use crate::error::RegistryError;
-use crate::gc::trace_roots;
+use crate::gc::{ClosureScope, trace_roots, trace_roots_with_skip};
 use crate::roots::LiveRootSource;
 use crate::staging::{CondemnOutcome, StagingTier};
 use crate::state::{validate_blob_id, write_atomic_synced};
@@ -64,6 +64,69 @@ pub const MAX_LEASE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Longest accepted `ProfileHintKey::workload_key`, in bytes.
 pub const MAX_WORKLOAD_KEY_BYTES: usize = 4096;
+
+/// Maximum number of verified-live index blob IDs retained in [`FamilyRegistry`]'s in-memory
+/// closure short-circuit cache.
+const MAX_VERIFIED_INDEX_CACHE: usize = 262_144;
+
+/// A live GC root that vouches for the transitive index closure of a cached index blob.
+///
+/// While the voucher remains continuously live in [`FamilyRegistryState`], neither global
+/// [`crate::GarbageCollector`] nor [`FamilyCollector`] can sweep any blob reachable from it
+/// within its recorded [`ClosureScope`], so new registrations that reference a cached index blob
+/// with a compatible scope can stop BFS at that node and re-check voucher liveness under the
+/// write lock before committing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum RootVoucher {
+    /// A snapshot lease identified by its `BlobId`, monotonic in-memory `lease_gen` (assigned on
+    /// fresh insert and preserved across renewals/pins of the same continuous live lease), and
+    /// owning `family_id` (required to prove [`FamilyCollector`] protection for arena-scoped
+    /// closures).
+    Snapshot {
+        id: BlobId,
+        lease_gen: u64,
+        family_id: Option<FamilyId>,
+    },
+    /// A family's pinned `base_image` (protects `shared_store` closures only; does not protect
+    /// family arenas in [`FamilyCollector`]).
+    BaseImage {
+        family_id: FamilyId,
+        base_id: BlobId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CachedIndex {
+    voucher: RootVoucher,
+    scope: ClosureScope,
+}
+
+impl CachedIndex {
+    fn allows_skip(self, is_snapshot: bool, registering_family: Option<FamilyId>) -> bool {
+        match self.scope {
+            ClosureScope::SharedOnly => true,
+            ClosureScope::SingleFamilyArena(fid) => {
+                is_snapshot
+                    && registering_family == Some(fid)
+                    && matches!(
+                        self.voucher,
+                        RootVoucher::Snapshot {
+                            family_id: Some(vfid),
+                            ..
+                        } if vfid == fid
+                    )
+            }
+            ClosureScope::ForeignOrMixed => false,
+        }
+    }
+}
+
+struct ClosureCheckOutcome {
+    closure_checked: bool,
+    vouchers_used: HashSet<RootVoucher>,
+    newly_verified: Vec<(BlobId, ClosureScope)>,
+    root_scope: ClosureScope,
+}
 
 const FAMILY_STATE_HEADER_LEN: usize = 8; // magic(4) + version(2) + flags(2)
 const FAMILY_STATE_CHECKSUM_LEN: usize = 32; // SHA-256 leaf digest over header + body
@@ -169,6 +232,11 @@ pub struct LeasedProfileHint {
 struct FamilyRegistryState {
     next_family_id: u64,
     snapshots: HashMap<BlobId, SnapshotLease>,
+    /// In-memory monotonic generation per active snapshot lease (not persisted). Incremented on
+    /// every fresh insert and preserved across renewals/pins so a [`RootVoucher::Snapshot`] proves
+    /// continuous liveness without an unobserved lapse-and-reinsert gap.
+    lease_gens: HashMap<BlobId, u64>,
+    next_lease_gen: u64,
     families: BTreeMap<FamilyId, FamilyRecord>,
     profiles: BTreeMap<ProfileHintKey, LeasedProfileHint>,
     registry_writes: u64,
@@ -179,6 +247,8 @@ impl Default for FamilyRegistryState {
         Self {
             next_family_id: 1,
             snapshots: HashMap::new(),
+            lease_gens: HashMap::new(),
+            next_lease_gen: 1,
             families: BTreeMap::new(),
             profiles: BTreeMap::new(),
             registry_writes: 0,
@@ -515,16 +585,52 @@ impl FamilyRegistryState {
             )));
         }
 
+        let mut lease_gens = HashMap::with_capacity(snapshots.len());
+        let mut next_lease_gen = 1u64;
+        for &sid in snapshots.keys() {
+            lease_gens.insert(sid, next_lease_gen);
+            next_lease_gen += 1;
+        }
+
         Ok(Self {
             next_family_id,
             snapshots,
+            lease_gens,
+            next_lease_gen,
             families,
             profiles,
             registry_writes,
         })
     }
 
+    fn alloc_lease_gen(&mut self) -> u64 {
+        let lease_gen = self.next_lease_gen;
+        self.next_lease_gen = self.next_lease_gen.wrapping_add(1).max(1);
+        lease_gen
+    }
+
+    fn is_voucher_live(&self, voucher: RootVoucher, now: u64) -> bool {
+        match voucher {
+            RootVoucher::Snapshot {
+                id,
+                lease_gen,
+                family_id,
+            } => {
+                self.lease_gens.get(&id).copied() == Some(lease_gen)
+                    && self
+                        .snapshots
+                        .get(&id)
+                        .is_some_and(|l| l.family_id == family_id && l.is_live_at(now))
+            }
+            RootVoucher::BaseImage { family_id, base_id } => self
+                .families
+                .get(&family_id)
+                .is_some_and(|f| f.base_image == Some(base_id)),
+        }
+    }
+
     fn expire_snapshot(&mut self, id: &BlobId, now: u64) {
+        self.lease_gens.remove(id);
         if let Some(entry) = self.snapshots.remove(id)
             && let Some(fid) = entry.family_id
             && let Some(fam) = self.families.get_mut(&fid)
@@ -573,6 +679,8 @@ pub struct FamilyRegistry {
     state: RwLock<FamilyRegistryState>,
     clock: Arc<dyn Clock>,
     root_stores: Option<(Arc<dyn BlobStore>, Arc<FamilyArenaStore>)>,
+    closure_cache_enabled: bool,
+    verified_index_cache: RwLock<HashMap<BlobId, CachedIndex>>,
 }
 
 impl std::fmt::Debug for FamilyRegistry {
@@ -597,6 +705,8 @@ impl FamilyRegistry {
             state: RwLock::new(FamilyRegistryState::default()),
             clock,
             root_stores: None,
+            closure_cache_enabled: true,
+            verified_index_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -614,6 +724,8 @@ impl FamilyRegistry {
             state: RwLock::new(loaded),
             clock,
             root_stores: None,
+            closure_cache_enabled: true,
+            verified_index_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -630,34 +742,203 @@ impl FamilyRegistry {
         self
     }
 
-    /// Returns whether the whole closure was checked: only a snapshot that has been a root since
-    /// it was checked skips that. A lapsed one is left for the registration to refuse with
-    /// [`RegistryError::LeaseLapsed`], under the write lock.
+    /// Enable or disable incremental verified-live-closure short-circuiting during registration
+    /// closure checks (enabled by default). When disabled, every new registration traces its
+    /// entire reachable index closure from scratch.
+    pub fn with_closure_cache(mut self, enabled: bool) -> Self {
+        self.closure_cache_enabled = enabled;
+        self
+    }
+
+    fn record_verified_indices(
+        &self,
+        indices: Vec<(BlobId, ClosureScope)>,
+        root_scope: ClosureScope,
+        voucher: RootVoucher,
+        now: u64,
+    ) {
+        if !self.closure_cache_enabled || indices.is_empty() {
+            return;
+        }
+        // Only cache entries when `voucher` protects the root's entire transitive closure:
+        // - `SharedOnly` roots are protected by any live voucher (`Snapshot` or `BaseImage`).
+        // - `SingleFamilyArena(fid)` roots are protected ONLY by a `Snapshot` voucher in the
+        //   same family `Some(fid)` (`FamilyCollector` protects `fid`'s arena solely via `fid`'s
+        //   live snapshots, never via another family's snapshot or a `BaseImage`).
+        let voucher_protects_scope = |scope: ClosureScope| -> bool {
+            match scope {
+                ClosureScope::SharedOnly => true,
+                ClosureScope::SingleFamilyArena(fid) => matches!(
+                    voucher,
+                    RootVoucher::Snapshot {
+                        family_id: Some(vfid),
+                        ..
+                    } if vfid == fid
+                ),
+                ClosureScope::ForeignOrMixed => false,
+            }
+        };
+        if !voucher_protects_scope(root_scope) {
+            return;
+        }
+        let mut cache = self
+            .verified_index_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len().saturating_add(indices.len()) > MAX_VERIFIED_INDEX_CACHE {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, entry| st.is_voucher_live(entry.voucher, now));
+        }
+        for (id, scope) in indices {
+            if !voucher_protects_scope(scope) {
+                continue;
+            }
+            if cache.len() >= MAX_VERIFIED_INDEX_CACHE && !cache.contains_key(&id) {
+                break;
+            }
+            cache.insert(id, CachedIndex { voucher, scope });
+        }
+    }
+
+    /// Returns whether the whole closure was checked, plus any live vouchers relied on to
+    /// short-circuit and newly verified index blobs to cache upon commit.
+    ///
+    /// A snapshot that is currently live under a lease has been a global and family GC root
+    /// continuously since its initial closure-checked registration, so neither global GC nor
+    /// family GC could have swept its closure while it remained live; re-registering or pinning
+    /// it therefore checks only the root here and re-checks liveness under the write lock via
+    /// [`FamilyRegistryState::refuse_lapsed`]. A lapsed snapshot is left for the write lock to
+    /// refuse with [`RegistryError::LeaseLapsed`].
     fn require_snapshot_uploaded(
         &self,
         snapshot_id: BlobId,
         family_id: Option<FamilyId>,
         now: u64,
-    ) -> Result<bool, RegistryError> {
+        use_cache: bool,
+    ) -> Result<ClosureCheckOutcome, RegistryError> {
         if let Some(fid) = family_id
             && self.get_family(fid).is_none()
         {
             return Err(unknown_family(snapshot_id, fid));
         }
         match self.get_snapshot_lease(&snapshot_id) {
-            None => self
-                .require_uploaded([snapshot_id], family_id)
-                .map(|()| true),
-            Some(lease) if lease.is_live_at(now) => self
-                .require_present([snapshot_id], family_id)
-                .map(|()| false),
-            Some(_) => Ok(false),
+            None => {
+                self.require_uploaded_incremental([snapshot_id], family_id, now, use_cache, true)
+            }
+            Some(lease) if lease.is_live_at(now) => {
+                self.require_present([snapshot_id], family_id)?;
+                Ok(ClosureCheckOutcome {
+                    closure_checked: false,
+                    vouchers_used: HashSet::new(),
+                    newly_verified: Vec::new(),
+                    root_scope: ClosureScope::SharedOnly,
+                })
+            }
+            Some(_) => Ok(ClosureCheckOutcome {
+                closure_checked: false,
+                vouchers_used: HashSet::new(),
+                newly_verified: Vec::new(),
+                root_scope: ClosureScope::SharedOnly,
+            }),
         }
     }
 
     /// Every index blob global mark would read from `ids` must be there, not only the roots: a
     /// root whose closure was swept aborts every mark just as a missing root does.
-    fn require_uploaded(
+    ///
+    /// When `use_cache` is `true`, traversal stops at any child `BlobClass::Index` blob vouched
+    /// for by a currently live root with a compatible [`ClosureScope`]; callers MUST verify every
+    /// returned `vouchers_used` entry is still live under the write lock before committing
+    /// (retrying with `use_cache = false` if a voucher lapsed concurrently).
+    fn require_uploaded_incremental(
+        &self,
+        ids: impl IntoIterator<Item = BlobId> + Clone,
+        family_id: Option<FamilyId>,
+        now: u64,
+        use_cache: bool,
+        is_snapshot: bool,
+    ) -> Result<ClosureCheckOutcome, RegistryError> {
+        self.require_present(ids.clone(), family_id)?;
+        let Some((store, arena)) = &self.root_stores else {
+            return Ok(ClosureCheckOutcome {
+                closure_checked: true,
+                vouchers_used: HashSet::new(),
+                newly_verified: Vec::new(),
+                root_scope: ClosureScope::SharedOnly,
+            });
+        };
+        let root_ids: Vec<BlobId> = ids.into_iter().collect();
+        let mut vouchers_used = HashSet::new();
+        let traced = trace_roots_with_skip(
+            store.as_ref(),
+            Some((self, arena)),
+            false,
+            root_ids.clone(),
+            family_id,
+            self.closure_cache_enabled,
+            |id| {
+                if use_cache {
+                    let cached = {
+                        let cache = self
+                            .verified_index_cache
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.get(&id).copied()
+                    };
+                    if let Some(entry) = cached
+                        && entry.allows_skip(is_snapshot, family_id)
+                    {
+                        if vouchers_used.contains(&entry.voucher) {
+                            return Some(entry.scope);
+                        }
+                        let live = {
+                            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                            st.is_voucher_live(entry.voucher, now)
+                        };
+                        if live {
+                            vouchers_used.insert(entry.voucher);
+                            return Some(entry.scope);
+                        }
+                    }
+                }
+                None
+            },
+        )?;
+        match traced.dangling_refs.first() {
+            Some(dangling) => Err(RegistryError::BlobNotUploaded(dangling.missing)),
+            None => {
+                let root_scope = root_ids.iter().fold(ClosureScope::SharedOnly, |acc, id| {
+                    traced
+                        .index_scopes
+                        .get(id)
+                        .copied()
+                        .map_or(acc, |s| acc.merge(s))
+                });
+                let newly_verified = if self.closure_cache_enabled {
+                    traced
+                        .index_scopes
+                        .into_iter()
+                        .filter(|(id, scope)| {
+                            *scope != ClosureScope::ForeignOrMixed
+                                && !traced.skipped_indices.contains(id)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(ClosureCheckOutcome {
+                    closure_checked: true,
+                    vouchers_used,
+                    newly_verified,
+                    root_scope,
+                })
+            }
+        }
+    }
+
+    /// Full uncached closure check (used by loss-detection paths such as `try_clear_base_image`
+    /// and flat profile hints).
+    fn require_uploaded_uncached(
         &self,
         ids: impl IntoIterator<Item = BlobId> + Clone,
         family_id: Option<FamilyId>,
@@ -749,29 +1030,69 @@ impl FamilyRegistry {
         if let Some(base) = &base_image {
             validate_blob_id(base)?;
         }
-        self.require_uploaded(base_image, None)?;
-        let now = self.clock.now_unix_ms();
-        self.mutate_and_persist(|st| {
-            let fid = FamilyId(st.next_family_id);
-            st.next_family_id = st.next_family_id.checked_add(1).ok_or_else(|| {
-                RegistryError::StateFormat("family_id sequence exhausted u64".into())
+        let mut use_cache = self.closure_cache_enabled;
+        loop {
+            let checked_at = self.clock.now_unix_ms();
+            let outcome = if let Some(base) = base_image {
+                self.require_uploaded_incremental([base], None, checked_at, use_cache, false)?
+            } else {
+                ClosureCheckOutcome {
+                    closure_checked: true,
+                    vouchers_used: HashSet::new(),
+                    newly_verified: Vec::new(),
+                    root_scope: ClosureScope::SharedOnly,
+                }
+            };
+            let committed = self.mutate_and_persist(|st| {
+                let now = self.clock.now_unix_ms();
+                if !outcome
+                    .vouchers_used
+                    .iter()
+                    .all(|&v| st.is_voucher_live(v, now))
+                {
+                    return Ok((None, false));
+                }
+                let fid = FamilyId(st.next_family_id);
+                st.next_family_id = st.next_family_id.checked_add(1).ok_or_else(|| {
+                    RegistryError::StateFormat("family_id sequence exhausted u64".into())
+                })?;
+                st.families.insert(
+                    fid,
+                    FamilyRecord {
+                        family_id: fid,
+                        base_image,
+                        live_snapshots: HashSet::new(),
+                        total_written_bytes: 0,
+                        dead_snapshot_bytes: 0,
+                        created_unix_ms: now,
+                        earliest_death_ms: None,
+                        last_death_ms: None,
+                    },
+                );
+                st.registry_writes += 1;
+                Ok((Some((fid, now)), true))
             })?;
-            st.families.insert(
-                fid,
-                FamilyRecord {
-                    family_id: fid,
-                    base_image,
-                    live_snapshots: HashSet::new(),
-                    total_written_bytes: 0,
-                    dead_snapshot_bytes: 0,
-                    created_unix_ms: now,
-                    earliest_death_ms: None,
-                    last_death_ms: None,
-                },
-            );
-            st.registry_writes += 1;
-            Ok((fid, true))
-        })
+            match committed {
+                Some((fid, now)) => {
+                    if let Some(base_id) = base_image {
+                        self.record_verified_indices(
+                            outcome.newly_verified,
+                            outcome.root_scope,
+                            RootVoucher::BaseImage {
+                                family_id: fid,
+                                base_id,
+                            },
+                            now,
+                        );
+                    }
+                    return Ok(fid);
+                }
+                None => {
+                    debug_assert!(use_cache);
+                    use_cache = false;
+                }
+            }
+        }
     }
 
     /// Allocate a new [`FamilyId`] pinning `base_image` with a single family-level reference.
@@ -795,7 +1116,7 @@ impl FamilyRegistry {
         let Some(base) = fam.base_image else {
             return Ok(true);
         };
-        match self.require_uploaded([base], None) {
+        match self.require_uploaded_uncached([base], None) {
             Ok(()) => return Err(RegistryError::BaseImageInUse(family_id)),
             Err(RegistryError::BlobNotUploaded(_)) => {}
             Err(err) => return Err(err),
@@ -825,54 +1146,89 @@ impl FamilyRegistry {
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
         validate_ttl_ms("snapshot lease", ttl_ms)?;
-        let checked_at = self.clock.now_unix_ms();
-        let closure_checked = self.require_snapshot_uploaded(snapshot_id, family_id, checked_at)?;
-        self.mutate_and_persist(|st| {
-            let now = self.clock.now_unix_ms();
-            let new_expiry = now.saturating_add(ttl_ms);
-            if let Some(fid) = family_id
-                && !st.families.contains_key(&fid)
-            {
-                return Err(unknown_family(snapshot_id, fid));
-            }
-            if let Some(pruned) = st.refuse_lapsed(snapshot_id, now, closure_checked) {
-                return Ok((Err(RegistryError::LeaseLapsed(snapshot_id)), pruned));
-            }
-
-            if let Some(existing) = st.snapshots.get_mut(&snapshot_id) {
-                if existing.family_id != family_id {
-                    return Err(RegistryError::InvalidInput(format!(
-                        "snapshot {snapshot_id:?} already belongs to family {:?}, cannot re-register in {:?}",
-                        existing.family_id, family_id
-                    )));
+        let mut use_cache = self.closure_cache_enabled;
+        loop {
+            let checked_at = self.clock.now_unix_ms();
+            let outcome =
+                self.require_snapshot_uploaded(snapshot_id, family_id, checked_at, use_cache)?;
+            let step = self.mutate_and_persist(|st| {
+                let now = self.clock.now_unix_ms();
+                let new_expiry = now.saturating_add(ttl_ms);
+                if let Some(fid) = family_id
+                    && !st.families.contains_key(&fid)
+                {
+                    return Err(unknown_family(snapshot_id, fid));
                 }
-                if !existing.pinned {
-                    existing.lease_expires_ms = existing.lease_expires_ms.max(new_expiry);
+                if let Some(pruned) = st.refuse_lapsed(snapshot_id, now, outcome.closure_checked) {
+                    return Ok((Some(Err(RegistryError::LeaseLapsed(snapshot_id))), pruned));
+                }
+                if !outcome
+                    .vouchers_used
+                    .iter()
+                    .all(|&v| st.is_voucher_live(v, now))
+                {
+                    return Ok((None, false));
+                }
+
+                if let Some(existing) = st.snapshots.get_mut(&snapshot_id) {
+                    if existing.family_id != family_id {
+                        return Err(RegistryError::InvalidInput(format!(
+                            "snapshot {snapshot_id:?} already belongs to family {:?}, cannot re-register in {:?}",
+                            existing.family_id, family_id
+                        )));
+                    }
+                    if !existing.pinned {
+                        existing.lease_expires_ms = existing.lease_expires_ms.max(new_expiry);
+                    }
+                    st.registry_writes += 1;
+                    return Ok((Some(Ok(None)), true));
+                }
+
+                let lease_gen = st.alloc_lease_gen();
+                st.lease_gens.insert(snapshot_id, lease_gen);
+                st.snapshots.insert(
+                    snapshot_id,
+                    SnapshotLease {
+                        snapshot_id,
+                        family_id,
+                        pinned: false,
+                        pin_count: 0,
+                        lease_expires_ms: new_expiry,
+                        added_delta_bytes,
+                    },
+                );
+                if let Some(fid) = family_id
+                    && let Some(fam) = st.families.get_mut(&fid)
+                {
+                    fam.live_snapshots.insert(snapshot_id);
+                    fam.total_written_bytes =
+                        fam.total_written_bytes.saturating_add(added_delta_bytes);
                 }
                 st.registry_writes += 1;
-                return Ok((Ok(()), true));
+                Ok((Some(Ok(Some((lease_gen, now)))), true))
+            })?;
+            match step {
+                Some(Ok(Some((lease_gen, now)))) => {
+                    self.record_verified_indices(
+                        outcome.newly_verified,
+                        outcome.root_scope,
+                        RootVoucher::Snapshot {
+                            id: snapshot_id,
+                            lease_gen,
+                            family_id,
+                        },
+                        now,
+                    );
+                    return Ok(());
+                }
+                Some(Ok(None)) => return Ok(()),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    debug_assert!(use_cache);
+                    use_cache = false;
+                }
             }
-
-            st.snapshots.insert(
-                snapshot_id,
-                SnapshotLease {
-                    snapshot_id,
-                    family_id,
-                    pinned: false,
-                    pin_count: 0,
-                    lease_expires_ms: new_expiry,
-                    added_delta_bytes,
-                },
-            );
-            if let Some(fid) = family_id
-                && let Some(fam) = st.families.get_mut(&fid)
-            {
-                fam.live_snapshots.insert(snapshot_id);
-                fam.total_written_bytes = fam.total_written_bytes.saturating_add(added_delta_bytes);
-            }
-            st.registry_writes += 1;
-            Ok((Ok(()), true))
-        })?
+        }
     }
 
     /// Register or add a pin holder to a permanently pinned snapshot (e.g. final full image or
@@ -887,53 +1243,88 @@ impl FamilyRegistry {
         added_delta_bytes: u64,
     ) -> Result<(), RegistryError> {
         validate_blob_id(&snapshot_id)?;
-        let checked_at = self.clock.now_unix_ms();
-        let closure_checked = self.require_snapshot_uploaded(snapshot_id, family_id, checked_at)?;
-        self.mutate_and_persist(|st| {
-            let now = self.clock.now_unix_ms();
-            if let Some(fid) = family_id
-                && !st.families.contains_key(&fid)
-            {
-                return Err(unknown_family(snapshot_id, fid));
-            }
-            if let Some(pruned) = st.refuse_lapsed(snapshot_id, now, closure_checked) {
-                return Ok((Err(RegistryError::LeaseLapsed(snapshot_id)), pruned));
-            }
-
-            if let Some(existing) = st.snapshots.get_mut(&snapshot_id) {
-                if existing.family_id != family_id {
-                    return Err(RegistryError::InvalidInput(format!(
-                        "snapshot {snapshot_id:?} already belongs to family {:?}, cannot pin in {:?}",
-                        existing.family_id, family_id
-                    )));
+        let mut use_cache = self.closure_cache_enabled;
+        loop {
+            let checked_at = self.clock.now_unix_ms();
+            let outcome =
+                self.require_snapshot_uploaded(snapshot_id, family_id, checked_at, use_cache)?;
+            let step = self.mutate_and_persist(|st| {
+                let now = self.clock.now_unix_ms();
+                if let Some(fid) = family_id
+                    && !st.families.contains_key(&fid)
+                {
+                    return Err(unknown_family(snapshot_id, fid));
                 }
-                existing.pin_count = existing.pin_count.saturating_add(1);
-                existing.pinned = true;
-                existing.lease_expires_ms = u64::MAX;
-                st.registry_writes += 1;
-                return Ok((Ok(()), true));
-            }
+                if let Some(pruned) = st.refuse_lapsed(snapshot_id, now, outcome.closure_checked) {
+                    return Ok((Some(Err(RegistryError::LeaseLapsed(snapshot_id))), pruned));
+                }
+                if !outcome
+                    .vouchers_used
+                    .iter()
+                    .all(|&v| st.is_voucher_live(v, now))
+                {
+                    return Ok((None, false));
+                }
 
-            st.snapshots.insert(
-                snapshot_id,
-                SnapshotLease {
+                if let Some(existing) = st.snapshots.get_mut(&snapshot_id) {
+                    if existing.family_id != family_id {
+                        return Err(RegistryError::InvalidInput(format!(
+                            "snapshot {snapshot_id:?} already belongs to family {:?}, cannot pin in {:?}",
+                            existing.family_id, family_id
+                        )));
+                    }
+                    existing.pin_count = existing.pin_count.saturating_add(1);
+                    existing.pinned = true;
+                    existing.lease_expires_ms = u64::MAX;
+                    st.registry_writes += 1;
+                    return Ok((Some(Ok(None)), true));
+                }
+
+                let lease_gen = st.alloc_lease_gen();
+                st.lease_gens.insert(snapshot_id, lease_gen);
+                st.snapshots.insert(
                     snapshot_id,
-                    family_id,
-                    pinned: true,
-                    pin_count: 1,
-                    lease_expires_ms: u64::MAX,
-                    added_delta_bytes,
-                },
-            );
-            if let Some(fid) = family_id
-                && let Some(fam) = st.families.get_mut(&fid)
-            {
-                fam.live_snapshots.insert(snapshot_id);
-                fam.total_written_bytes = fam.total_written_bytes.saturating_add(added_delta_bytes);
+                    SnapshotLease {
+                        snapshot_id,
+                        family_id,
+                        pinned: true,
+                        pin_count: 1,
+                        lease_expires_ms: u64::MAX,
+                        added_delta_bytes,
+                    },
+                );
+                if let Some(fid) = family_id
+                    && let Some(fam) = st.families.get_mut(&fid)
+                {
+                    fam.live_snapshots.insert(snapshot_id);
+                    fam.total_written_bytes =
+                        fam.total_written_bytes.saturating_add(added_delta_bytes);
+                }
+                st.registry_writes += 1;
+                Ok((Some(Ok(Some((lease_gen, now)))), true))
+            })?;
+            match step {
+                Some(Ok(Some((lease_gen, now)))) => {
+                    self.record_verified_indices(
+                        outcome.newly_verified,
+                        outcome.root_scope,
+                        RootVoucher::Snapshot {
+                            id: snapshot_id,
+                            lease_gen,
+                            family_id,
+                        },
+                        now,
+                    );
+                    return Ok(());
+                }
+                Some(Ok(None)) => return Ok(()),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    debug_assert!(use_cache);
+                    use_cache = false;
+                }
             }
-            st.registry_writes += 1;
-            Ok((Ok(()), true))
-        })?
+        }
     }
 
     /// Fallible version of [`Self::renew_snapshot_lease`] returning persistence errors.
@@ -981,6 +1372,7 @@ impl FamilyRegistry {
                 st.registry_writes += 1;
                 return Ok((true, true));
             }
+            st.lease_gens.remove(snapshot_id);
             let entry = st.snapshots.remove(snapshot_id).expect("checked present");
             if let Some(fid) = entry.family_id
                 && let Some(fam) = st.families.get_mut(&fid)
@@ -1019,6 +1411,7 @@ impl FamilyRegistry {
                 st.registry_writes += 1;
                 return Ok((true, true));
             }
+            st.lease_gens.remove(snapshot_id);
             let entry = st.snapshots.remove(snapshot_id).expect("checked present");
             if let Some(fam) = st.families.get_mut(&family_id) {
                 fam.live_snapshots.remove(snapshot_id);
@@ -1342,7 +1735,7 @@ impl FamilyRegistry {
                 )));
             }
         }
-        self.require_uploaded(
+        self.require_uploaded_uncached(
             std::iter::once(profile_blob_id).chain(hot_set_hint_blob_id),
             None,
         )?;

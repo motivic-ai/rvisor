@@ -219,3 +219,932 @@ Three more invocations at `304b718` did not finish. The host volume hit ENOSPC, 
 ### Decision
 
 Nothing is decided. Clone p50 is 55–71 ms and cold boot p50 is 62–83 ms; the spread between trials is wider than the gap, and p99 is dominated by host load. Both paths share the same fixed cost: spawning a warden process, the worker's connect backoff, and host init. The restore step does not stand out at this size. The comparison against `runsc` restore belongs in the e2e bench in `rvisor-bench`, on a quiet host.
+
+---
+
+## RVIM rootfs `pread` through `ExtentFs` (`rootfs_extentfs_seam`)
+
+Measures the M2 rootfs read path (`rvisor_warden::rootfs::RvimExtentImageSource` under `ExtentFs`) on a 16 MiB file ingested into a `LocalDirStore`:
+- `adapter read_blob_range 64 KiB`: one ExtentFs read-ahead window (16 pages) fetched straight through the adapter (`BlobStore::get_range` + copy).
+- `extentfs cold`: first `pread` after a fresh mount (page-in from the store); `extentfs warm`: the same `pread` again (page cache hit); `host file`: `pread` of the same bytes from the host file (host page cache, warm).
+- 16 iterations per row, a fresh `SandboxFs` with `RootSource::Image` per iteration, offsets stepping by 2 MiB. Page cache host is `StandaloneFileContentHost` over an `ExtentPool` with 512-page slabs (the warden's slab size); the warden itself uses `MmManager` as the content host, which this does not measure.
+
+- **Command:** `cargo test --release -p rvisor-warden --test rootfs_extentfs_seam -- --ignored --nocapture bench`
+- **Commit:** `bdb6756`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `test --release`
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), Linux `6.18.58.1-microsoft-standard-WSL2`, shared with other builds (spread reported)
+- **Exit status:** `0` (3 trials)
+
+### Raw Output (median, min, max in microseconds)
+
+Table columns: `| read | extentfs cold (us) | extentfs warm (us) | host file (us) |` (header lines elided).
+
+```text
+--- trial 1
+adapter read_blob_range 64 KiB (us): 5.2 (min 4.9, max 14.2)
+| 4 KiB | 96.2 (min 77.7, max 180.7) | 0.6 (min 0.5, max 2.7) | 2.6 (min 1.5, max 4.8) |
+| 1024 KiB | 908.5 (min 742.5, max 1147.8) | 46.6 (min 39.3, max 65.2) | 42.6 (min 39.8, max 109.2) |
+--- trial 2
+adapter read_blob_range 64 KiB (us): 5.9 (min 5.7, max 20.2)
+| 4 KiB | 83.7 (min 65.9, max 167.1) | 0.6 (min 0.5, max 1.5) | 2.3 (min 1.2, max 4.3) |
+| 1024 KiB | 922.2 (min 808.4, max 1725.7) | 59.2 (min 41.8, max 140.5) | 42.7 (min 36.5, max 48.8) |
+--- trial 3
+adapter read_blob_range 64 KiB (us): 6.4 (min 6.0, max 19.7)
+| 4 KiB | 111.7 (min 68.8, max 360.1) | 0.6 (min 0.5, max 1.9) | 2.6 (min 1.1, max 5.7) |
+| 1024 KiB | 996.0 (min 840.2, max 1505.3) | 55.8 (min 45.0, max 76.2) | 43.4 (min 38.4, max 61.0) |
+```
+
+### Findings
+
+- Warm reads track the host page cache (1 MiB: 47-59 us vs ~43 us host; 4 KiB: 0.6 us vs 2.3-2.6 us host, since the host column pays a syscall).
+- The adapter's share of a cold page-in is 5-6 us per 64 KiB window (open + fstat + pread + one copy in `LocalDirStore`). A cold 4 KiB read costs 84-112 us and a cold 1 MiB (16 windows) 0.91-1.0 ms, so over 90% of cold cost sits in the ExtentFs page-in / content-host path, not in the image adapter. That path (and its `MmManager` counterpart) is where cold-read work should go; nothing in the adapter is worth changing for it.
+- Spread is wide (shared host with other builds running); the ordering above held in all 3 trials.
+- Each page-in also allocates a fresh `Vec` in `BlobStore::get_range` and copies it into ExtentFs's scratch buffer; a `get_range_into(&id, off, &mut [u8])` with a default impl would drop one allocation and one copy for every store (follow-up, not worth it at this share of the cost).
+- Not measured: `PagerClientBlobStore` (pager IPC + fetch-unit cache), the `MmManager` content host, arm64.
+- Superseded for guest reads by the next section: the guest-level numbers put far more of the cold cost in fresh `ExtentPool` frames, and reads of unmodified files now skip them.
+
+## Guest reads from an `RVIM` root: page-in path vs direct reads (`bench_guest_image_read_path`)
+
+`fixtures/read_bench.rs` (musl-static) runs as the guest with the image as `/` and times, inside the guest, a first
+and a second sequential pass over a 4 MiB file in 64 KiB `read`s (`image_seq1_us`, `image_seq2_us`, whole pass), then
+2,000 random 4 KiB `pread`s over it (`image_rand4k_us`, per call), 2,000 `pread`s of page 0 (`image_page0_us`), the
+same over a copy written to `/tmp` (`tmp_*`, a tmpfs in rvisor: same syscall and copy-out cost, no ExtentFs), 4 KiB
+reads of `/dev/zero` and `getppid` (per-syscall cost). Columns, interleaved within each run: `native` and
+`runsc` (`release-20261123.2`, `runsc --rootless --network=none --overlay2=none do -force-overlay=false`,
+`--platform=systrap`) read the host file the image was ingested from; `systrap` and `ptrace` are `RunningSandbox`
+over `RootSource::Image` in the test process; `warden-cli` is `rvisor-warden --platform systrap --image <id>
+--blob-dir <dir>`. Each invocation does 5 runs; cells are median (min..max) over them. `warden_syscalls` and
+`warden_faults` are the run loop's counts (identical on every side: the change adds no exits). The same
+invocation also runs `bench_rootfs_pread_cold_warm_vs_host` (section above).
+
+- **Command (one side):** `cargo test --release -p rvisor-warden --test rootfs_extentfs_seam -- --ignored --nocapture --test-threads=1 bench_` (`RVISOR_WARDEN_BIN` selects the `warden-cli` binary; default: the one built with the test).
+- **Sides and commits:** `before` = `e46ca9c7` (the benchmark alone); `fdcache` = `5c9cb6e9` (`LocalDirStore` open-file cache + `get_range_into`); `direct` = `3eeab03e` (plus ExtentFs direct reads of unmodified base files, opted in by the `RVIM` adapter over a `LocalDirStore`). The test binary and `rvisor-warden` of each side were built at that commit and run from copies. Those commits sat on the pre-merge `storage-rootfs-seam` branch (`6331db2`); on `main` the same changes are `b3f18eec`, `585974a8` and `3f53400a`, over a base that also has #372 and #354, which is why the re-run below exists.
+- **Order:** six passes, one invocation per side per pass, order rotated (`before fdcache direct`, `fdcache direct before`, `direct before fdcache`, twice); so 6 invocations x 5 runs per side, all in one session.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `test --release`.
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), Linux `6.18.58.1-microsoft-standard-WSL2`, shared with other agents' builds and tests; 1-minute load average 29.6 to 40.9 during the session (per pass below).
+- **Exit status:** `0` for all 18 invocations.
+
+### Summary: range of the 6 per-invocation medians per side (microseconds)
+
+| metric | side | runsc | rvisor systrap | rvisor ptrace | rvisor warden-cli |
+|---|---|---|---|---|---|
+| `image_seq1_us` (first 4 MiB pass) | before | 1,870..6,182 | 7,447..9,986 | 7,166..8,967 | 7,567..9,837 |
+| | fdcache | 2,551..5,576 | 5,866..10,483 | 7,038..8,530 | 6,069..9,869 |
+| | direct | 2,402..6,078 | **967..1,701** | 3,435..4,077 | 1,006..7,836 |
+| `image_seq2_us` (second pass) | before | 1,063..4,407 | 818..1,404 | 3,101..3,982 | 894..1,330 |
+| | fdcache | 1,294..5,832 | 889..8,090 | 2,274..3,874 | 893..1,654 |
+| | direct | 1,558..3,923 | 727..1,415 | 2,955..3,742 | 718..7,676 |
+| `image_rand4k_us` | before | 5.8..14.3 | 2.4..4.2 | 32.1..37.1 | 2.6..4.1 |
+| | fdcache | 6.3..21.3 | 3.3..9.8 | 17.2..35.3 | 3.1..4.0 |
+| | direct | 8.2..30.2 | 3.3..5.5 | 22.9..37.8 | 3.2..8.3 |
+| `image_page0_us` | before | 6.2..9.7 | 2.4..4.0 | 32.0..35.0 | 2.3..3.9 |
+| | direct | 6.4..26.2 | 3.9..5.5 | 17.7..37.5 | 3.0..4.9 |
+| `getppid_us` | all sides | 0.5..12.8 | 1.9..2.9 | 13.8..32.5 | 2.0..2.9 |
+
+Native over the same sides: `image_seq1_us` 418..613, `image_seq2_us` 351..572, `image_rand4k_us` 0.4..0.7.
+`bench_rootfs_pread_cold_warm_vs_host` (ExtentFs over `StandaloneFileContentHost`, no guest), per-invocation medians:
+adapter `read_blob_range` 64 KiB before 5.1..7.1 us, fdcache 1.0..3.7 us, direct 1.5..3.1 us; first `pread` of 1 MiB
+after mount before 873..1,258 us, fdcache 711..1,125 us, direct 83..135 us; repeated 4 KiB `pread` before 0.6..1.2 us,
+direct 1.3..1.5 us. With direct reads both of that bench's `extentfs` columns measure direct reads.
+
+### Where the time went (diagnostic, uncommitted timers)
+
+Before the change, with `Instant` timers summed in `ExtentFileBacking::page_in`, `ExtentFileStore::pread` and
+`sys/read.rs` (not committed; the decision rests on the committed numbers above, these only explain them):
+
+- Re-reads were page-cache hits in every run: 138 page-ins per sandbox (64 for the payload, 73 for the guest binary
+  read by `prepare_boot`, 1 small), the same count whatever the second pass and the `pread`s did. A warm 64 KiB `read`
+  spent 0.3-1.7 us allocating the syscall buffer, 1.6-6.5 us in `Vfs::read` and 2-11 us in `copy_out` (means over 64 reads). The slow warm
+  runs (a second pass of 5-9 ms instead of about 1 ms, `pread`s at 13-64 us in some runs) did not show in those
+  in-warden times or in the fault count (5 per run), so they are time outside the warden's handlers on a loaded
+  host, not cache misses.
+- A first read cost 58-85 us per 64 KiB read-ahead window inside `page_in` (means per sandbox): copying the window into the freshly
+  allocated `ExtentPool` frames 44-61 us (repeating the same copy into the now-resident frames: 2.7 us, so nearly all of
+  it is first-touch faults on new `memfd` pages), the blob read 12-21 us (open, fstat, a fresh `Vec`, pread, close),
+  frame allocation about 1 us, the scratch buffer about 1 us. A plain C probe on the same host put first touch of 16
+  fresh shared-`memfd` pages at 40-115 us through the mapping (22-42 us when written with `pwrite` on the fd, 23-30 us
+  of minor faults even when the pages were allocated beforehand, and no gain from `MADV_POPULATE_WRITE` or
+  `MAP_POPULATE`), so that cost is the host's, not the copy loop's.
+- `runsc` reads the host file into the application buffer without filling a sandbox page cache, so its first and
+  second passes cost the same; rvisor filled a second, per-sandbox copy of every page it read.
+
+### Decision
+
+- Keep `LocalDirStore`'s open-file cache and `get_range_into`: the adapter's 64 KiB fetch drops from 5.1..7.1 us to
+  1.0..3.7 us. On its own it does not move the guest's first pass outside the spread in this session (an earlier
+  same-day session showed 3.7..5.6 ms against 6.7..7.9 ms; not recorded here because its binaries were not built at the
+  committed revisions).
+- Take the direct reads: over a `LocalDirStore`, guest `read`/`pread` of an unmodified image file read the blob file
+  straight into the caller's buffer, and no sandbox frames are filled. The first 4 MiB pass drops from 7.4..10.0 ms to
+  1.0..1.7 ms on systrap, against 1.9..6.2 ms for `runsc` (ranges do not overlap with `before`); the second pass is
+  unchanged within the spread (0.7..1.4 ms, `runsc` 1.1..4.4 ms); random 4 KiB `pread`s stay below `runsc` (3.3..5.5 us
+  against 5.8..30.2 us). The cost: a repeated 4 KiB `pread` of a page the guest already read is about 0.5-1.5 us more
+  than a page-cache hit (one host `pread` instead of a copy from the pool), seen in both the guest (`image_page0_us`
+  2.4..4.0 to 3.9..5.5) and the standalone bench (0.6..1.2 to 1.3..1.5).
+- `mmap` of image files still pages into `ExtentPool` frames at the cost above (about 60 us per 64 KiB window on this
+  host); that, and the per-sandbox page cache for stores whose ranges are not local (`PagerClientBlobStore`), are what
+  is left.
+- Not measured: arm64, KVM, a `PagerClientBlobStore` root (direct reads stay off there), images whose blobs are not in
+  the host page cache, and memory per sandbox (direct reads should lower it by the pages read; not measured).
+
+<details><summary>Raw output: per invocation, the two benches' tables (per-run lines elided)</summary>
+
+```text
+--- before (pass 1, load average 35.70 30.33 44.04)
+adapter read_blob_range 64 KiB (us): 6.3 (min 6.1, max 18.2)
+| 4 KiB | 134.0 (min 100.8, max 199.8) | 1.0 (min 0.7, max 2.6) | 4.5 (min 2.3, max 5.9) |
+| 1024 KiB | 1257.9 (min 1034.0, max 1777.5) | 89.9 (min 57.1, max 161.5) | 67.4 (min 49.6, max 89.7) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.2) | 3.2 (2.8..5.4) | 2.1 (2.0..3.4) | 29.9 (25.4..31.8) | 2.8 (2.5..2.9) |
+| getppid_us | 0.1 (0.1..0.2) | 0.7 (0.5..1.4) | 1.9 (1.7..2.9) | 27.8 (13.6..28.9) | 2.3 (2.1..2.8) |
+| image_page0_us | 0.4 (0.4..0.5) | 6.2 (5.0..21.3) | 2.4 (2.2..3.1) | 32.0 (31.1..33.9) | 2.9 (2.2..3.2) |
+| image_rand4k_us | 0.4 (0.4..0.4) | 5.8 (5.5..21.2) | 2.4 (2.3..3.6) | 32.4 (30.9..35.2) | 3.0 (2.6..4.9) |
+| image_seq1_us | 418.3 (401.6..466.5) | 3043.5 (2591.1..5111.8) | 8166.1 (7281.7..9714.5) | 8124.4 (6802.5..8823.7) | 7566.9 (6664.9..8650.0) |
+| image_seq2_us | 358.8 (344.1..372.8) | 1063.1 (903.2..11782.7) | 817.7 (747.9..1434.2) | 3308.8 (3237.5..3686.1) | 894.2 (761.0..1463.8) |
+| tmp_page0_us | 0.4 (0.4..0.4) | 5.5 (4.8..11.8) | 2.3 (2.1..3.7) | 31.8 (29.6..34.0) | 2.9 (2.8..3.2) |
+| tmp_rand4k_us | 0.4 (0.4..0.4) | 5.6 (5.4..51.4) | 2.9 (2.2..4.1) | 32.1 (28.4..33.5) | 2.8 (2.7..3.7) |
+| tmp_seq1_us | 389.4 (334.4..420.0) | 1745.5 (796.0..3983.1) | 815.1 (602.2..1156.8) | 3320.7 (3151.5..3615.3) | 1082.4 (714.3..1386.8) |
+| tmp_seq2_us | 360.8 (321.3..485.5) | 1380.8 (723.4..2797.4) | 1099.4 (552.2..1339.9) | 3295.7 (3021.4..3465.6) | 977.9 (695.8..1147.6) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- fdcache (pass 1, load average 34.52 30.17 43.91)
+adapter read_blob_range 64 KiB (us): 2.5 (min 1.5, max 16.3)
+| 4 KiB | 100.1 (min 79.4, max 174.0) | 1.3 (min 0.6, max 2.5) | 4.0 (min 1.8, max 5.9) |
+| 1024 KiB | 1058.7 (min 789.9, max 1157.8) | 70.0 (min 47.2, max 91.5) | 51.0 (min 42.0, max 66.5) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.4) | 6.3 (5.1..17.8) | 3.7 (3.4..5.9) | 22.4 (14.4..31.5) | 3.1 (2.5..3.5) |
+| getppid_us | 0.1 (0.1..0.1) | 1.5 (1.0..13.7) | 2.9 (2.4..4.6) | 16.6 (13.4..31.1) | 2.5 (1.7..2.8) |
+| image_page0_us | 0.5 (0.4..0.5) | 11.8 (9.2..19.8) | 3.8 (3.6..4.9) | 15.9 (15.0..35.1) | 3.1 (2.5..5.6) |
+| image_rand4k_us | 0.5 (0.4..0.7) | 21.3 (9.0..33.3) | 5.0 (4.0..12.0) | 17.2 (14.8..26.7) | 4.0 (2.6..63.4) |
+| image_seq1_us | 545.6 (432.3..565.9) | 3648.9 (2640.4..5209.2) | 9337.1 (8206.1..10648.9) | 7037.8 (6091.9..7380.9) | 9868.8 (5779.9..12250.0) |
+| image_seq2_us | 416.3 (334.7..461.5) | 3488.5 (1555.4..8883.1) | 1555.5 (807.0..8474.6) | 2273.5 (1841.8..3913.3) | 1653.5 (771.6..8017.1) |
+| tmp_page0_us | 0.5 (0.4..0.6) | 12.3 (8.3..23.0) | 3.8 (3.5..7.4) | 17.9 (15.2..30.0) | 3.3 (2.5..3.7) |
+| tmp_rand4k_us | 0.6 (0.4..0.8) | 21.0 (9.4..40.6) | 4.8 (3.3..32.6) | 28.3 (14.8..34.6) | 3.7 (2.7..3.9) |
+| tmp_seq1_us | 427.3 (359.3..502.4) | 2860.3 (2369.3..3910.1) | 1259.9 (991.8..8100.8) | 3615.2 (1422.6..3797.8) | 918.4 (601.7..1332.5) |
+| tmp_seq2_us | 413.4 (317.9..484.1) | 3120.6 (2228.3..41487.9) | 1125.5 (872.9..7709.3) | 3401.3 (1516.3..3578.2) | 902.7 (612.1..1312.9) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- direct (pass 1, load average 37.60 30.88 44.07)
+adapter read_blob_range 64 KiB (us): 1.5 (min 1.4, max 13.7)
+| 4 KiB | 11.1 (min 6.4, max 15.7) | 1.5 (min 1.2, max 3.5) | 2.9 (min 1.6, max 8.0) |
+| 1024 KiB | 112.2 (min 70.9, max 135.6) | 42.5 (min 31.9, max 67.9) | 56.0 (min 41.1, max 79.3) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.3 (0.2..0.3) | 16.7 (4.5..21.7) | 3.5 (2.8..3.9) | 15.0 (14.0..29.8) | 3.4 (2.3..5.8) |
+| getppid_us | 0.1 (0.1..0.2) | 12.8 (0.6..20.0) | 2.4 (2.1..2.9) | 14.5 (13.0..28.1) | 2.9 (2.0..43.0) |
+| image_page0_us | 0.5 (0.5..2.5) | 26.2 (9.1..30.9) | 5.5 (3.9..10.6) | 17.7 (15.0..33.7) | 4.9 (3.1..119.4) |
+| image_rand4k_us | 0.7 (0.6..0.8) | 30.2 (19.2..43.6) | 5.5 (4.7..22.1) | 22.9 (15.2..35.2) | 8.3 (3.6..122.7) |
+| image_seq1_us | 574.0 (485.3..597.6) | 3332.3 (1751.8..12857.1) | 1701.0 (1235.8..2071.8) | 3435.1 (1885.8..4505.6) | 7836.1 (1696.8..8155.4) |
+| image_seq2_us | 572.4 (408.6..763.0) | 2784.1 (2628.7..35888.0) | 1414.6 (857.7..10752.5) | 2954.8 (1773.9..3572.8) | 7675.6 (1148.0..13461.0) |
+| tmp_page0_us | 0.5 (0.5..0.5) | 22.4 (9.3..28.0) | 3.8 (3.3..5.5) | 17.8 (14.3..31.8) | 3.8 (3.1..13.1) |
+| tmp_rand4k_us | 0.6 (0.6..0.7) | 24.0 (7.1..26.9) | 4.4 (3.2..113.7) | 21.1 (14.3..32.0) | 5.6 (3.3..113.0) |
+| tmp_seq1_us | 562.8 (458.4..631.5) | 2231.3 (2024.5..2747.3) | 1526.7 (914.9..7644.6) | 1756.5 (1461.7..3250.3) | 1111.6 (622.2..8135.9) |
+| tmp_seq2_us | 501.0 (425.4..652.8) | 2045.3 (2021.3..7372.0) | 1417.7 (735.4..8073.2) | 1664.7 (1420.4..3187.2) | 3078.6 (550.7..7811.9) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- fdcache (pass 2, load average 40.92 31.68 44.26)
+adapter read_blob_range 64 KiB (us): 3.7 (min 2.2, max 11.9)
+| 4 KiB | 79.5 (min 61.6, max 160.7) | 0.8 (min 0.5, max 3.1) | 2.8 (min 1.3, max 5.2) |
+| 1024 KiB | 914.2 (min 729.5, max 1178.7) | 53.9 (min 44.2, max 83.4) | 43.8 (min 34.5, max 52.6) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.3 (0.2..0.3) | 9.6 (4.7..35.5) | 3.7 (3.0..5.9) | 21.8 (14.1..32.2) | 3.1 (2.8..4.0) |
+| getppid_us | 0.1 (0.1..0.1) | 1.1 (1.0..7.1) | 2.6 (2.4..3.0) | 15.3 (13.3..29.1) | 2.3 (2.1..3.7) |
+| image_page0_us | 0.5 (0.4..0.5) | 12.1 (6.3..24.7) | 3.4 (3.2..5.6) | 32.4 (14.2..37.5) | 3.4 (2.6..3.6) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 20.8 (6.5..44.0) | 9.8 (3.7..81.1) | 24.4 (15.0..37.6) | 4.0 (2.4..54.8) |
+| image_seq1_us | 489.5 (433.3..592.0) | 4951.6 (3009.7..9416.2) | 9677.6 (7245.9..11114.5) | 7037.5 (5953.0..7980.7) | 9561.6 (4479.7..12345.2) |
+| image_seq2_us | 397.9 (369.9..427.5) | 3464.2 (1025.7..7786.8) | 8090.4 (1496.1..8323.6) | 2299.9 (1475.6..3888.4) | 1326.2 (640.8..12988.1) |
+| tmp_page0_us | 0.5 (0.4..0.6) | 16.3 (8.4..26.9) | 3.6 (3.3..10.9) | 19.2 (14.6..36.3) | 3.1 (2.9..3.6) |
+| tmp_rand4k_us | 0.6 (0.5..1.0) | 9.9 (6.2..24.1) | 4.1 (3.5..4.7) | 28.6 (15.2..34.5) | 3.4 (3.2..5.1) |
+| tmp_seq1_us | 457.4 (402.0..811.8) | 5133.2 (2033.4..6694.4) | 1179.8 (759.5..1391.7) | 2790.8 (1497.2..3544.9) | 950.9 (676.9..1609.0) |
+| tmp_seq2_us | 433.3 (397.0..816.2) | 6154.2 (999.9..8473.0) | 1113.3 (786.1..1545.0) | 3509.4 (1446.9..4209.9) | 775.9 (597.6..1332.4) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- direct (pass 2, load average 39.48 31.54 44.14)
+adapter read_blob_range 64 KiB (us): 1.7 (min 1.4, max 12.8)
+| 4 KiB | 9.9 (min 7.9, max 14.4) | 1.3 (min 1.1, max 2.0) | 2.7 (min 1.2, max 5.3) |
+| 1024 KiB | 82.5 (min 53.1, max 120.3) | 28.6 (min 23.8, max 52.5) | 44.0 (min 38.6, max 60.3) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 4.8 (4.5..17.8) | 3.0 (2.3..3.5) | 22.8 (14.1..32.0) | 2.9 (2.7..2.9) |
+| getppid_us | 0.1 (0.1..0.2) | 1.5 (0.5..11.4) | 2.2 (1.8..3.3) | 26.2 (24.5..29.3) | 2.4 (2.2..2.6) |
+| image_page0_us | 0.4 (0.4..0.6) | 7.9 (6.6..22.7) | 4.0 (3.7..4.3) | 32.9 (21.4..36.4) | 3.7 (3.2..4.3) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 8.2 (7.5..27.4) | 4.1 (3.5..42.2) | 36.0 (18.9..37.4) | 4.3 (4.0..4.5) |
+| image_seq1_us | 584.1 (439.5..674.2) | 4322.1 (2482.9..10202.8) | 1277.9 (986.5..8015.0) | 3743.0 (3094.8..3878.3) | 1607.5 (1177.2..2211.1) |
+| image_seq2_us | 433.3 (409.7..531.3) | 1557.8 (709.2..5495.2) | 1115.0 (661.7..7746.6) | 3414.5 (1674.7..3970.6) | 1430.4 (965.7..1663.4) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 8.1 (6.8..23.3) | 3.0 (2.4..3.9) | 32.8 (14.8..33.8) | 3.2 (2.9..3.9) |
+| tmp_rand4k_us | 0.5 (0.4..0.9) | 9.7 (5.9..21.6) | 3.4 (3.1..4.7) | 33.5 (17.3..35.2) | 3.1 (2.9..4.9) |
+| tmp_seq1_us | 492.1 (346.6..631.2) | 2009.0 (1030.8..2618.7) | 1030.4 (841.5..1369.7) | 3330.8 (1275.0..3716.9) | 739.6 (738.7..1534.2) |
+| tmp_seq2_us | 448.0 (346.1..7349.5) | 969.1 (564.8..5753.9) | 1079.8 (809.6..1421.2) | 3323.0 (1777.8..3834.9) | 683.9 (654.3..1481.7) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- before (pass 2, load average 37.84 31.33 44.01)
+adapter read_blob_range 64 KiB (us): 7.1 (min 6.8, max 12.5)
+| 4 KiB | 108.4 (min 80.6, max 138.6) | 0.9 (min 0.6, max 1.5) | 2.9 (min 1.6, max 5.6) |
+| 1024 KiB | 1140.9 (min 808.3, max 1581.5) | 57.7 (min 43.9, max 112.8) | 49.8 (min 41.0, max 92.0) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 8.3 (3.2..43.1) | 2.9 (2.5..3.4) | 16.3 (15.0..31.5) | 3.2 (2.6..3.7) |
+| getppid_us | 0.1 (0.1..0.1) | 1.7 (0.5..10.4) | 2.3 (2.1..3.1) | 13.8 (12.9..31.4) | 2.4 (2.2..2.6) |
+| image_page0_us | 0.5 (0.4..0.5) | 9.7 (8.1..19.8) | 3.5 (2.6..4.4) | 32.5 (20.3..35.0) | 3.7 (3.1..68.2) |
+| image_rand4k_us | 0.6 (0.4..0.7) | 14.3 (7.1..23.0) | 4.2 (2.6..4.3) | 32.1 (18.9..36.1) | 3.8 (3.1..96.0) |
+| image_seq1_us | 524.6 (428.8..587.3) | 1869.7 (1808.4..10284.7) | 9533.3 (7029.9..10372.2) | 7555.7 (7098.4..8656.3) | 9837.2 (8012.0..10169.7) |
+| image_seq2_us | 426.8 (316.6..562.0) | 2486.4 (1672.8..4675.1) | 1403.8 (894.7..1732.1) | 3101.4 (1730.6..3917.2) | 1329.9 (889.3..8444.4) |
+| tmp_page0_us | 0.4 (0.4..0.5) | 18.3 (6.9..28.9) | 2.9 (2.6..3.8) | 28.0 (16.8..31.6) | 3.4 (2.8..30.2) |
+| tmp_rand4k_us | 0.4 (0.4..0.7) | 18.1 (5.4..29.3) | 3.8 (2.5..4.1) | 32.1 (16.7..36.6) | 3.9 (2.9..90.5) |
+| tmp_seq1_us | 437.4 (388.9..513.4) | 2864.2 (1919.2..5927.3) | 857.7 (731.8..1536.5) | 3332.1 (1763.4..3793.9) | 1139.9 (859.1..7989.7) |
+| tmp_seq2_us | 397.9 (335.5..560.9) | 2629.0 (977.6..5649.7) | 733.3 (708.6..1271.3) | 3383.3 (2144.7..4067.1) | 1252.9 (783.3..7745.4) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- direct (pass 3, load average 36.17 31.09 43.86)
+adapter read_blob_range 64 KiB (us): 1.5 (min 1.4, max 13.8)
+| 4 KiB | 11.1 (min 7.0, max 14.6) | 1.5 (min 1.5, max 2.0) | 3.2 (min 1.8, max 5.7) |
+| 1024 KiB | 97.0 (min 75.1, max 198.6) | 38.3 (min 32.6, max 85.5) | 51.1 (min 36.9, max 63.0) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 5.1 (4.3..8.0) | 2.9 (2.1..3.4) | 27.9 (13.5..32.4) | 2.6 (2.1..3.1) |
+| getppid_us | 0.1 (0.1..0.1) | 1.4 (0.5..2.5) | 2.1 (1.7..3.2) | 20.8 (12.5..30.0) | 2.0 (1.8..2.3) |
+| image_page0_us | 0.5 (0.4..0.5) | 7.8 (6.1..13.5) | 4.3 (4.0..5.2) | 32.7 (20.9..36.6) | 3.6 (3.5..4.8) |
+| image_rand4k_us | 0.6 (0.5..0.6) | 16.2 (8.2..58.0) | 4.5 (4.0..5.1) | 33.5 (28.3..35.1) | 4.2 (3.8..4.9) |
+| image_seq1_us | 495.1 (483.9..565.9) | 2401.9 (1221.2..3203.8) | 1593.1 (935.4..1735.9) | 3900.2 (3491.5..4873.8) | 1309.8 (883.4..1696.2) |
+| image_seq2_us | 436.5 (432.3..479.3) | 2672.2 (1369.2..5411.3) | 1291.7 (871.9..1406.1) | 3488.4 (2686.3..3748.7) | 1127.3 (810.5..1570.3) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 10.3 (5.5..12.5) | 3.3 (2.1..4.4) | 28.2 (16.5..34.8) | 2.4 (2.2..6.2) |
+| tmp_rand4k_us | 0.6 (0.5..0.7) | 10.9 (8.5..12.1) | 3.5 (2.6..4.4) | 31.7 (29.3..36.1) | 2.6 (2.4..3.9) |
+| tmp_seq1_us | 507.4 (480.8..604.6) | 3215.3 (1757.5..3478.9) | 1278.1 (846.4..1642.5) | 3782.1 (1573.4..4469.6) | 844.7 (664.9..1170.6) |
+| tmp_seq2_us | 471.6 (423.2..516.3) | 2904.9 (1684.0..7357.0) | 1024.9 (751.6..1165.6) | 3250.4 (1424.7..4003.8) | 725.2 (664.7..1361.4) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- before (pass 3, load average 35.36 31.01 43.77)
+adapter read_blob_range 64 KiB (us): 6.5 (min 5.1, max 14.4)
+| 4 KiB | 91.7 (min 71.8, max 164.6) | 0.7 (min 0.5, max 1.2) | 2.3 (min 1.1, max 5.2) |
+| 1024 KiB | 890.3 (min 803.4, max 1208.1) | 54.3 (min 42.4, max 78.3) | 41.5 (min 37.7, max 57.7) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.2) | 4.4 (3.4..6.0) | 2.7 (2.6..2.7) | 31.6 (31.0..32.5) | 2.2 (2.1..3.1) |
+| getppid_us | 0.1 (0.1..0.1) | 0.5 (0.5..1.3) | 2.2 (2.0..2.2) | 28.4 (28.2..28.8) | 2.0 (1.7..2.6) |
+| image_page0_us | 0.4 (0.4..0.4) | 6.4 (5.8..9.5) | 3.0 (2.7..3.3) | 32.4 (31.2..32.9) | 2.3 (2.2..2.5) |
+| image_rand4k_us | 0.4 (0.4..0.5) | 9.3 (6.0..12.4) | 3.2 (2.6..3.4) | 32.6 (31.7..34.8) | 2.6 (2.4..3.0) |
+| image_seq1_us | 454.3 (405.0..473.7) | 1967.7 (1702.1..5365.5) | 8777.7 (7685.2..9459.7) | 7904.3 (7673.3..8350.1) | 8042.7 (6805.3..9173.4) |
+| image_seq2_us | 350.5 (332.0..393.0) | 2338.8 (665.0..4123.6) | 918.3 (670.7..1255.0) | 3495.3 (3455.3..3841.1) | 895.1 (732.5..1122.9) |
+| tmp_page0_us | 0.4 (0.4..0.5) | 7.7 (4.8..8.9) | 2.8 (2.7..3.0) | 32.1 (31.0..33.8) | 2.2 (2.1..3.0) |
+| tmp_rand4k_us | 0.5 (0.4..0.5) | 7.4 (6.7..9.8) | 3.1 (2.6..3.4) | 32.4 (31.0..32.7) | 2.7 (2.1..3.6) |
+| tmp_seq1_us | 372.5 (336.6..427.4) | 2174.2 (969.8..7423.8) | 1130.7 (718.1..1475.5) | 3565.9 (3082.3..3704.6) | 957.9 (641.0..1097.7) |
+| tmp_seq2_us | 361.4 (322.5..403.3) | 2562.4 (562.3..7227.2) | 1095.3 (619.3..1215.9) | 3470.3 (3177.7..3789.9) | 865.6 (625.7..1078.2) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- fdcache (pass 3, load average 33.89 30.77 43.62)
+adapter read_blob_range 64 KiB (us): 1.8 (min 1.0, max 16.5)
+| 4 KiB | 72.5 (min 58.1, max 145.5) | 0.7 (min 0.5, max 1.7) | 2.4 (min 1.1, max 4.8) |
+| 1024 KiB | 873.2 (min 692.5, max 1245.9) | 55.4 (min 42.4, max 75.0) | 40.6 (min 34.1, max 52.0) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.2) | 4.3 (3.7..5.5) | 2.5 (2.2..3.3) | 34.1 (31.7..35.8) | 2.6 (2.1..3.2) |
+| getppid_us | 0.1 (0.1..0.1) | 1.6 (0.5..1.9) | 2.6 (1.9..2.8) | 31.8 (30.2..35.2) | 2.3 (1.7..2.6) |
+| image_page0_us | 0.4 (0.4..0.5) | 8.2 (7.6..11.9) | 2.9 (2.6..4.1) | 34.2 (32.9..36.3) | 3.0 (2.4..3.6) |
+| image_rand4k_us | 0.4 (0.4..0.5) | 7.9 (6.8..11.9) | 3.3 (2.5..3.4) | 34.7 (20.3..36.8) | 3.1 (2.4..4.0) |
+| image_seq1_us | 452.2 (426.6..584.0) | 2551.3 (2141.1..7250.9) | 8919.5 (4626.7..9443.9) | 7211.0 (4608.9..9545.8) | 6069.3 (5748.4..7731.6) |
+| image_seq2_us | 398.5 (371.2..459.9) | 1661.7 (1390.5..5597.2) | 889.3 (695.0..1206.8) | 3659.2 (1827.8..4782.5) | 1028.5 (770.8..1447.3) |
+| tmp_page0_us | 0.4 (0.4..0.5) | 9.0 (5.9..16.4) | 2.7 (2.1..3.6) | 35.3 (32.0..38.9) | 2.7 (2.2..3.4) |
+| tmp_rand4k_us | 0.4 (0.4..0.5) | 10.2 (6.8..14.3) | 2.9 (2.1..3.6) | 33.8 (32.4..37.0) | 3.1 (2.5..3.4) |
+| tmp_seq1_us | 396.8 (372.4..515.9) | 1840.0 (1046.1..2257.9) | 785.4 (661.2..1203.9) | 3602.7 (3319.3..4823.0) | 1112.8 (661.3..1421.7) |
+| tmp_seq2_us | 394.1 (328.6..488.6) | 2357.2 (826.5..6803.0) | 683.9 (596.0..1190.8) | 3563.8 (3231.2..4123.4) | 1016.9 (718.8..1263.6) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- before (pass 4, load average 33.25 30.69 43.53)
+adapter read_blob_range 64 KiB (us): 6.6 (min 5.4, max 14.9)
+| 4 KiB | 106.3 (min 89.7, max 161.4) | 0.9 (min 0.5, max 2.6) | 3.0 (min 2.0, max 4.5) |
+| 1024 KiB | 1158.9 (min 918.2, max 1422.5) | 65.6 (min 48.2, max 218.5) | 47.4 (min 39.7, max 81.9) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.3 (0.2..0.3) | 5.4 (4.7..9.8) | 3.4 (3.3..3.8) | 35.5 (18.8..40.3) | 3.1 (2.7..3.9) |
+| getppid_us | 0.1 (0.1..0.2) | 1.1 (0.7..2.4) | 2.7 (2.2..3.0) | 31.9 (19.0..34.5) | 2.5 (2.1..2.8) |
+| image_page0_us | 0.5 (0.4..0.5) | 9.5 (7.7..23.9) | 4.0 (3.5..4.8) | 34.9 (20.6..38.8) | 3.9 (3.4..4.8) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 13.6 (8.9..22.1) | 3.8 (3.4..4.6) | 37.1 (29.1..39.5) | 4.1 (3.5..4.6) |
+| image_seq1_us | 613.0 (447.4..6009.0) | 6182.2 (5602.1..8171.5) | 9986.3 (8042.9..18643.9) | 8967.4 (8087.1..10238.2) | 9806.6 (9249.5..11189.9) |
+| image_seq2_us | 409.1 (323.4..495.9) | 3338.2 (2370.4..4083.0) | 1262.4 (1181.4..8083.2) | 3981.5 (1985.7..4835.2) | 1283.2 (975.9..1343.0) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 11.2 (8.4..25.1) | 3.8 (3.4..5.1) | 34.3 (19.6..37.9) | 3.5 (3.1..3.9) |
+| tmp_rand4k_us | 0.6 (0.4..0.6) | 12.4 (10.0..35.8) | 4.1 (3.6..14.9) | 28.8 (18.1..37.6) | 3.8 (3.5..4.9) |
+| tmp_seq1_us | 504.0 (358.4..525.7) | 4557.1 (1534.6..6356.9) | 1405.5 (1177.2..1677.6) | 4174.9 (3255.9..4716.6) | 1308.2 (762.7..1549.0) |
+| tmp_seq2_us | 439.9 (348.3..491.9) | 3906.7 (3015.7..6489.0) | 1416.7 (1181.9..1746.9) | 4133.3 (3446.2..4643.0) | 1315.4 (707.7..1774.7) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- fdcache (pass 4, load average 34.12 30.92 43.53)
+adapter read_blob_range 64 KiB (us): 1.5 (min 1.3, max 12.1)
+| 4 KiB | 96.0 (min 69.5, max 236.7) | 1.2 (min 0.5, max 5.6) | 4.2 (min 1.4, max 11.5) |
+| 1024 KiB | 1090.0 (min 803.2, max 1340.9) | 65.9 (min 51.1, max 99.5) | 49.7 (min 35.3, max 58.5) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 5.2 (4.3..11.4) | 3.0 (2.3..3.6) | 28.7 (14.3..35.0) | 3.1 (3.0..3.4) |
+| getppid_us | 0.1 (0.1..0.1) | 0.6 (0.5..6.3) | 2.4 (2.2..2.9) | 32.5 (13.6..32.8) | 2.7 (2.4..2.9) |
+| image_page0_us | 0.5 (0.4..0.5) | 10.9 (7.5..20.9) | 3.7 (3.0..3.9) | 36.2 (13.9..37.5) | 3.0 (2.4..4.3) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 10.1 (7.8..28.1) | 4.0 (2.6..4.5) | 35.3 (14.3..37.4) | 3.8 (2.6..12.1) |
+| image_seq1_us | 533.7 (497.3..619.7) | 5576.3 (3308.1..8078.9) | 9383.6 (7423.4..9833.2) | 8203.2 (6453.9..8423.0) | 8540.2 (6217.4..10395.6) |
+| image_seq2_us | 449.4 (361.3..515.3) | 5831.7 (2897.1..7025.8) | 1301.9 (930.7..1641.7) | 3874.1 (1700.8..4216.5) | 893.0 (821.2..7689.9) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 13.6 (7.4..18.1) | 3.0 (2.4..3.9) | 32.1 (13.6..37.6) | 3.1 (2.8..3.8) |
+| tmp_rand4k_us | 0.5 (0.5..0.6) | 11.5 (10.6..27.4) | 3.8 (2.9..4.7) | 36.8 (14.4..38.8) | 3.5 (2.6..4.1) |
+| tmp_seq1_us | 472.7 (378.2..701.7) | 3200.1 (839.1..4818.3) | 902.7 (782.8..1365.5) | 3600.1 (1347.3..4095.5) | 967.0 (667.9..1514.9) |
+| tmp_seq2_us | 440.3 (359.8..480.0) | 3583.0 (996.2..7611.2) | 794.3 (673.0..1358.7) | 3570.7 (1368.6..4019.1) | 953.7 (687.8..1640.5) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- direct (pass 4, load average 34.11 30.97 43.48)
+adapter read_blob_range 64 KiB (us): 1.9 (min 1.4, max 22.9)
+| 4 KiB | 12.3 (min 9.5, max 16.2) | 1.4 (min 1.3, max 2.6) | 3.5 (min 1.4, max 4.9) |
+| 1024 KiB | 134.8 (min 73.6, max 344.6) | 40.1 (min 33.0, max 101.9) | 59.1 (min 46.3, max 212.3) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 6.6 (5.1..44.5) | 3.0 (2.3..3.7) | 35.1 (15.6..36.0) | 3.5 (2.4..4.1) |
+| getppid_us | 0.1 (0.1..0.1) | 0.6 (0.6..0.9) | 2.4 (1.9..2.9) | 31.9 (15.5..34.0) | 2.9 (1.9..11.1) |
+| image_page0_us | 0.5 (0.4..0.6) | 11.0 (5.2..22.5) | 4.2 (3.6..4.6) | 37.5 (16.5..38.2) | 4.2 (3.3..4.8) |
+| image_rand4k_us | 0.6 (0.4..0.8) | 11.0 (8.9..22.6) | 4.7 (3.6..6.9) | 37.8 (17.3..38.3) | 4.3 (3.2..5.4) |
+| image_seq1_us | 573.0 (429.1..666.1) | 6078.1 (1739.7..8516.0) | 1543.6 (1022.9..1554.9) | 4076.8 (2051.9..4145.9) | 1782.3 (1527.5..4290.8) |
+| image_seq2_us | 475.7 (401.3..509.5) | 3922.9 (1620.9..5566.5) | 1150.2 (688.5..1530.1) | 3742.3 (1870.6..4420.7) | 1188.5 (745.8..2317.4) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 12.1 (9.5..95.1) | 3.1 (2.3..28.7) | 35.5 (15.5..36.5) | 3.6 (3.2..4.4) |
+| tmp_rand4k_us | 0.5 (0.5..0.6) | 10.6 (9.5..59.6) | 2.9 (2.4..4.7) | 35.1 (15.9..38.0) | 4.0 (3.2..4.8) |
+| tmp_seq1_us | 473.3 (433.0..583.9) | 5567.1 (4778.4..8437.2) | 777.2 (692.2..8160.0) | 3996.6 (1773.3..7652.9) | 1255.5 (919.1..1589.6) |
+| tmp_seq2_us | 468.7 (419.8..637.5) | 4756.9 (1930.2..7518.6) | 729.3 (679.4..1931.9) | 3671.6 (1609.8..4113.2) | 1350.9 (808.0..1683.6) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- fdcache (pass 5, load average 33.30 30.85 43.37)
+adapter read_blob_range 64 KiB (us): 1.1 (min 1.0, max 12.3)
+| 4 KiB | 99.6 (min 67.5, max 132.9) | 1.2 (min 0.6, max 1.9) | 4.1 (min 1.6, max 16.0) |
+| 1024 KiB | 1124.9 (min 862.4, max 1560.8) | 65.8 (min 52.3, max 93.1) | 53.9 (min 44.0, max 74.5) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.3 (0.2..0.3) | 14.7 (4.3..24.7) | 3.3 (2.7..4.3) | 16.6 (15.5..37.2) | 3.0 (2.5..3.6) |
+| getppid_us | 0.1 (0.1..0.2) | 1.3 (0.6..12.6) | 2.7 (1.8..3.1) | 29.5 (14.1..30.7) | 2.7 (1.9..3.0) |
+| image_page0_us | 0.5 (0.4..0.5) | 14.4 (8.0..32.8) | 3.9 (3.2..5.1) | 29.0 (14.9..36.4) | 3.5 (2.7..4.0) |
+| image_rand4k_us | 0.5 (0.4..0.7) | 19.4 (7.3..30.6) | 4.5 (3.3..16.2) | 27.7 (19.5..33.0) | 3.7 (2.4..3.9) |
+| image_seq1_us | 506.1 (437.9..771.2) | 4702.6 (1702.3..5302.5) | 10483.1 (5649.9..12211.9) | 8530.0 (6967.4..9137.6) | 9032.6 (4911.8..12279.4) |
+| image_seq2_us | 401.1 (337.4..526.0) | 2899.1 (2178.9..7303.3) | 1327.3 (976.4..7981.0) | 3719.7 (3024.5..4402.0) | 1485.5 (880.4..2465.6) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 20.3 (7.5..71.3) | 3.5 (3.1..4.4) | 16.6 (16.0..33.8) | 3.3 (2.5..3.9) |
+| tmp_rand4k_us | 0.6 (0.5..0.7) | 24.6 (7.0..36.8) | 3.9 (3.2..4.2) | 32.2 (15.7..37.6) | 3.7 (3.2..4.3) |
+| tmp_seq1_us | 433.3 (362.7..500.4) | 3307.1 (2115.9..5919.2) | 1164.8 (937.3..2536.9) | 3343.3 (1838.2..4208.8) | 1187.1 (788.7..1523.1) |
+| tmp_seq2_us | 445.0 (344.3..517.7) | 3094.3 (1698.0..6447.0) | 1117.5 (936.2..1557.7) | 3152.8 (1466.0..4827.1) | 1310.1 (709.9..1497.7) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- direct (pass 5, load average 34.15 31.07 43.38)
+adapter read_blob_range 64 KiB (us): 1.7 (min 1.5, max 13.6)
+| 4 KiB | 9.9 (min 6.9, max 13.2) | 1.3 (min 1.1, max 2.3) | 2.7 (min 1.4, max 14.6) |
+| 1024 KiB | 84.7 (min 51.6, max 141.8) | 31.7 (min 25.1, max 63.5) | 50.1 (min 41.6, max 67.6) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 4.6 (4.3..5.8) | 2.7 (2.4..2.9) | 33.8 (32.4..35.9) | 2.6 (2.1..3.2) |
+| getppid_us | 0.1 (0.1..0.2) | 1.0 (0.8..1.5) | 2.2 (1.9..2.7) | 30.5 (29.4..33.0) | 2.5 (1.9..2.6) |
+| image_page0_us | 0.4 (0.4..0.4) | 8.1 (7.0..70.0) | 3.9 (3.6..4.2) | 35.1 (30.4..35.8) | 3.5 (3.1..4.3) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 8.3 (6.0..24.1) | 4.2 (3.2..5.0) | 35.8 (35.4..43.6) | 4.0 (3.1..5.3) |
+| image_seq1_us | 469.5 (436.4..520.8) | 5348.2 (1544.4..5620.0) | 1474.3 (928.3..1588.5) | 3713.7 (3522.6..3893.7) | 1525.0 (973.7..2044.0) |
+| image_seq2_us | 353.4 (326.7..455.8) | 2334.9 (1132.4..3347.7) | 1312.0 (660.4..1385.4) | 3506.7 (3388.4..5171.4) | 1213.3 (650.9..1468.7) |
+| tmp_page0_us | 0.4 (0.4..0.5) | 8.2 (6.8..10.7) | 2.8 (2.5..3.3) | 33.2 (32.5..34.9) | 2.4 (2.2..3.5) |
+| tmp_rand4k_us | 0.4 (0.4..0.5) | 7.5 (7.2..72.9) | 3.0 (2.4..3.6) | 32.6 (22.4..35.8) | 2.5 (2.3..3.7) |
+| tmp_seq1_us | 375.1 (338.4..620.7) | 1406.8 (1214.1..7333.9) | 1091.4 (659.3..1344.4) | 3299.7 (1388.4..3542.5) | 736.6 (708.4..1166.1) |
+| tmp_seq2_us | 365.7 (346.3..409.1) | 2746.4 (676.6..7003.8) | 1085.3 (698.5..1202.3) | 3179.4 (1222.2..4017.3) | 643.6 (578.7..1189.5) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- before (pass 5, load average 32.38 30.75 43.21)
+adapter read_blob_range 64 KiB (us): 5.1 (min 4.9, max 12.8)
+| 4 KiB | 83.7 (min 76.3, max 144.4) | 0.6 (min 0.5, max 1.0) | 2.1 (min 1.2, max 4.2) |
+| 1024 KiB | 872.9 (min 769.2, max 1210.5) | 48.1 (min 41.3, max 75.1) | 43.9 (min 37.5, max 54.7) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 4.9 (4.5..5.5) | 2.8 (2.8..3.5) | 34.5 (32.5..36.2) | 2.8 (2.8..2.9) |
+| getppid_us | 0.1 (0.1..0.1) | 0.9 (0.5..1.4) | 2.5 (2.2..2.7) | 32.1 (29.1..33.9) | 2.2 (2.1..2.4) |
+| image_page0_us | 0.4 (0.4..0.4) | 9.5 (6.6..12.3) | 3.4 (2.9..3.8) | 35.0 (32.8..37.0) | 3.2 (2.3..3.5) |
+| image_rand4k_us | 0.4 (0.4..0.5) | 9.3 (6.0..11.8) | 3.5 (3.2..4.1) | 36.2 (34.9..37.9) | 3.5 (2.4..3.7) |
+| image_seq1_us | 473.5 (406.7..498.8) | 5031.3 (3421.7..6016.0) | 9440.6 (9362.7..9908.3) | 7813.4 (7725.4..9524.3) | 8541.7 (7995.1..10488.2) |
+| image_seq2_us | 357.8 (305.9..393.8) | 4407.4 (1892.1..5857.2) | 1344.9 (1112.9..1401.7) | 3786.8 (3009.5..4067.9) | 1277.1 (723.9..1347.2) |
+| tmp_page0_us | 0.4 (0.4..0.5) | 11.6 (7.6..13.2) | 3.1 (2.8..4.0) | 34.1 (31.0..36.7) | 3.0 (2.2..3.5) |
+| tmp_rand4k_us | 0.5 (0.4..0.7) | 10.4 (7.1..12.5) | 3.3 (3.1..3.9) | 34.2 (32.2..37.5) | 3.1 (2.2..3.4) |
+| tmp_seq1_us | 369.2 (338.0..471.5) | 4767.0 (2816.8..6839.2) | 948.3 (864.3..1226.6) | 3777.1 (3289.1..4635.4) | 1120.2 (601.7..1151.3) |
+| tmp_seq2_us | 350.1 (330.0..511.6) | 3881.3 (758.2..5426.3) | 1063.8 (803.5..1242.1) | 3603.2 (2998.1..4505.5) | 917.1 (739.6..1198.2) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- direct (pass 6, load average 32.38 30.75 43.21)
+adapter read_blob_range 64 KiB (us): 3.1 (min 1.9, max 19.8)
+| 4 KiB | 8.8 (min 6.6, max 30.6) | 1.3 (min 1.1, max 2.5) | 2.5 (min 1.3, max 4.7) |
+| 1024 KiB | 85.1 (min 51.1, max 116.2) | 30.0 (min 24.3, max 40.2) | 45.8 (min 40.1, max 58.5) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 3.5 (3.3..4.9) | 2.4 (2.0..2.7) | 31.1 (18.6..33.3) | 2.6 (2.1..2.7) |
+| getppid_us | 0.1 (0.1..0.1) | 0.9 (0.6..1.6) | 2.1 (1.7..2.2) | 28.8 (25.0..29.9) | 2.1 (1.7..2.2) |
+| image_page0_us | 0.4 (0.4..0.6) | 6.4 (5.7..17.9) | 3.9 (2.8..4.2) | 34.5 (33.3..36.0) | 3.0 (2.8..4.0) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 10.4 (5.2..12.2) | 3.3 (2.9..4.3) | 35.6 (32.1..37.1) | 3.2 (2.8..3.9) |
+| image_seq1_us | 485.6 (406.2..622.4) | 4139.3 (2416.8..5836.8) | 967.1 (911.6..1492.5) | 3676.5 (3331.0..4186.4) | 1006.0 (893.1..1406.4) |
+| image_seq2_us | 372.9 (337.8..520.5) | 2227.1 (1772.9..4896.6) | 726.8 (645.1..1259.0) | 3438.7 (3244.7..3711.7) | 718.3 (659.4..1113.1) |
+| tmp_page0_us | 0.4 (0.3..0.5) | 7.4 (5.4..8.3) | 2.6 (2.4..2.8) | 33.0 (31.1..34.6) | 2.3 (2.1..2.8) |
+| tmp_rand4k_us | 0.5 (0.4..0.6) | 7.4 (5.2..8.5) | 2.8 (2.7..2.9) | 32.9 (30.2..34.5) | 2.5 (2.2..3.1) |
+| tmp_seq1_us | 442.8 (373.2..550.0) | 2324.0 (1013.2..6972.3) | 1069.7 (787.1..1193.1) | 3350.7 (3017.4..3894.2) | 829.1 (642.8..1125.5) |
+| tmp_seq2_us | 402.7 (335.7..500.8) | 1215.2 (589.3..4821.7) | 1050.8 (797.5..1117.2) | 3289.8 (2792.7..4195.1) | 677.2 (604.7..1085.7) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- before (pass 6, load average 31.47 30.59 43.09)
+adapter read_blob_range 64 KiB (us): 5.1 (min 4.9, max 19.5)
+| 4 KiB | 142.0 (min 91.1, max 201.1) | 1.2 (min 0.6, max 1.9) | 4.8 (min 2.0, max 7.5) |
+| 1024 KiB | 936.1 (min 750.5, max 1454.5) | 52.6 (min 43.2, max 78.9) | 43.5 (min 35.9, max 53.1) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 3.8 (3.2..6.1) | 2.6 (2.0..3.0) | 32.2 (30.5..32.9) | 2.7 (2.5..3.5) |
+| getppid_us | 0.1 (0.1..0.1) | 0.6 (0.5..1.2) | 2.0 (1.7..2.4) | 29.9 (27.4..32.0) | 2.2 (1.8..2.8) |
+| image_page0_us | 0.4 (0.4..0.5) | 8.5 (5.1..8.6) | 2.8 (2.3..4.1) | 32.3 (30.4..35.6) | 2.9 (2.5..3.1) |
+| image_rand4k_us | 0.5 (0.4..0.6) | 8.2 (5.4..11.2) | 3.1 (2.8..4.5) | 32.8 (31.1..37.4) | 2.9 (2.5..3.5) |
+| image_seq1_us | 452.9 (416.8..592.8) | 2768.7 (1543.1..8274.3) | 7446.9 (6789.5..9839.7) | 7166.2 (6651.6..8578.6) | 8148.3 (7691.0..9676.9) |
+| image_seq2_us | 385.3 (373.3..491.0) | 2039.3 (1202.8..6626.5) | 1165.7 (740.7..1526.1) | 3723.1 (3090.2..4479.6) | 1029.3 (833.0..1187.2) |
+| tmp_page0_us | 0.5 (0.4..0.6) | 7.8 (6.2..10.1) | 3.0 (2.1..3.3) | 32.1 (28.9..33.2) | 2.8 (2.2..3.6) |
+| tmp_rand4k_us | 0.5 (0.4..0.6) | 6.2 (5.0..16.0) | 3.2 (2.1..3.5) | 31.6 (31.2..33.3) | 3.2 (2.1..4.0) |
+| tmp_seq1_us | 395.7 (344.4..507.1) | 2644.7 (1153.1..4913.8) | 1016.4 (908.1..1531.6) | 3291.9 (2950.6..3516.5) | 1129.4 (651.2..1414.8) |
+| tmp_seq2_us | 400.0 (360.0..489.3) | 2109.5 (582.9..2775.0) | 1017.0 (954.0..1404.6) | 3219.7 (2951.4..3487.4) | 1008.7 (653.4..1319.7) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+--- fdcache (pass 6, load average 29.59 30.22 42.90)
+adapter read_blob_range 64 KiB (us): 1.0 (min 1.0, max 13.3)
+| 4 KiB | 68.1 (min 62.1, max 183.1) | 0.6 (min 0.5, max 1.3) | 2.1 (min 1.4, max 4.0) |
+| 1024 KiB | 711.4 (min 648.9, max 1090.1) | 48.9 (min 40.6, max 69.8) | 37.4 (min 34.2, max 40.9) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 3.9 (3.3..5.8) | 2.8 (2.0..3.0) | 30.0 (22.8..34.3) | 2.5 (2.3..3.0) |
+| getppid_us | 0.1 (0.1..0.2) | 1.3 (0.5..1.6) | 2.3 (1.8..2.7) | 31.3 (18.4..32.9) | 2.2 (1.7..3.0) |
+| image_page0_us | 0.4 (0.4..0.5) | 5.9 (4.6..7.7) | 3.0 (2.3..3.8) | 32.9 (30.7..35.3) | 3.0 (2.8..12.8) |
+| image_rand4k_us | 0.5 (0.4..0.8) | 6.3 (4.3..8.0) | 3.3 (2.5..3.8) | 31.6 (28.5..33.5) | 3.3 (2.9..5.9) |
+| image_seq1_us | 474.3 (399.8..565.0) | 4814.0 (1867.3..6190.2) | 5866.1 (3959.1..8526.1) | 7050.2 (6164.0..7260.2) | 7556.2 (4777.0..11135.0) |
+| image_seq2_us | 375.8 (360.9..519.3) | 1294.2 (626.3..3345.2) | 1176.8 (762.7..1488.6) | 3218.6 (3055.3..3657.5) | 1097.9 (792.2..6490.0) |
+| tmp_page0_us | 0.4 (0.3..0.5) | 5.8 (4.6..9.2) | 2.4 (2.1..3.2) | 31.6 (21.4..33.9) | 2.9 (2.5..3.6) |
+| tmp_rand4k_us | 0.4 (0.4..0.6) | 6.2 (5.1..10.7) | 3.1 (2.1..3.2) | 33.7 (29.7..35.0) | 3.2 (2.7..13.9) |
+| tmp_seq1_us | 387.3 (341.1..564.1) | 2241.0 (1589.9..4790.9) | 677.6 (639.2..1261.2) | 3076.5 (2692.4..3599.3) | 1027.8 (761.5..1437.4) |
+| tmp_seq2_us | 348.7 (329.8..525.5) | 1694.4 (583.0..4659.7) | 707.3 (585.6..1071.0) | 3126.6 (2809.0..3402.0) | 950.6 (666.7..1299.9) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+```
+
+</details>
+
+### Re-run on `main` after #273 merged (direction check, not the measurement)
+
+Same command, two interleaved pairs (`before`, `direct`, then `direct`, `before`), binaries built at `b3f18eec`
+(`before`) and at the code of `3f53400a` (`direct`; built from the commit that first added this record, which
+changes only this file) on top of `main` at `71412487`.
+The 1-minute load average was 43.6 to 48.5 (5-minute 58-60), heavier than the six-pass session, and the first `direct`
+invocation ran during a contention burst (`getppid` 3.7 us against 1.1-1.2 us in the other three). The direction holds:
+first 4 MiB pass on systrap `before` 13,569 and 11,500 us against `direct` 4,213 and 3,224 us (warden CLI 13,272 and
+14,529 against 6,284 and 1,848; ptrace 8,258 and 9,210 against 2,531 and 3,938); adapter 64 KiB fetch 9.8 and 6.5 us
+against 1.6 and 1.6 us; first 1 MiB `pread` through ExtentFs 1,414 and 1,354 us against 117 and 125 us. Warm and per-call
+numbers are inside the contention noise in this re-run (they moved the same way for `/tmp`, which the change does not
+touch) and decide nothing.
+
+<details><summary>Raw output of the re-run (per-run lines elided)</summary>
+
+```text
+=== before 22:48:22 loadavg 44.58 59.78 51.77 42/1285 485424
+adapter read_blob_range 64 KiB (us): 9.8 (min 6.6, max 94.2)
+| 4 KiB | 131.6 (min 107.7, max 862.4) | 1.2 (min 0.7, max 2.7) | 4.4 (min 2.4, max 7.0) |
+| 1024 KiB | 1414.1 (min 1148.0, max 3889.1) | 118.5 (min 67.0, max 264.2) | 92.9 (min 59.8, max 152.7) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 9.6 (5.9..222.5) | 3.9 (3.4..9.9) | 35.3 (16.2..55.8) | 4.3 (2.7..133.9) |
+| getppid_us | 0.1 (0.1..4.2) | 1.6 (1.1..142.3) | 1.2 (0.5..2.8) | 32.6 (14.7..39.4) | 0.9 (0.8..1.1) |
+| image_page0_us | 0.6 (0.4..7.4) | 19.4 (11.9..566.7) | 4.1 (3.5..181.0) | 27.4 (18.7..43.7) | 4.1 (3.8..90.8) |
+| image_rand4k_us | 0.8 (0.5..1.7) | 19.9 (12.4..482.7) | 5.6 (4.1..168.4) | 34.1 (25.1..39.9) | 6.8 (4.9..160.7) |
+| image_seq1_us | 563.5 (527.2..677.3) | 7384.5 (1954.8..50964.3) | 13569.0 (9879.7..19663.7) | 8258.0 (7162.0..10060.8) | 13271.7 (11251.9..39256.7) |
+| image_seq2_us | 502.6 (415.5..608.0) | 6522.1 (2284.7..21956.4) | 1795.7 (856.3..11576.7) | 3865.7 (1873.0..4864.4) | 2180.1 (1183.4..15792.0) |
+| tmp_page0_us | 0.4 (0.4..0.5) | 28.7 (15.4..72.7) | 5.8 (3.3..16.6) | 26.6 (19.0..39.6) | 5.3 (3.8..90.8) |
+| tmp_rand4k_us | 0.6 (0.5..6.0) | 18.4 (15.2..494.1) | 6.1 (4.4..85.1) | 34.0 (19.0..39.6) | 5.3 (3.8..118.3) |
+| tmp_seq1_us | 577.8 (449.5..611.3) | 8883.6 (5787.0..44653.6) | 1707.2 (670.8..15925.1) | 5158.1 (1950.0..12484.3) | 1749.6 (1321.7..8427.1) |
+| tmp_seq2_us | 527.4 (389.3..627.3) | 3849.8 (2973.3..33349.5) | 1563.8 (702.4..17455.4) | 2277.8 (1573.9..4299.9) | 1436.0 (990.6..9662.5) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+=== direct 22:48:35 loadavg 48.50 60.16 51.98 21/1131 492828
+adapter read_blob_range 64 KiB (us): 1.6 (min 1.4, max 15.1)
+| 4 KiB | 11.9 (min 8.3, max 60.1) | 1.5 (min 1.2, max 10.4) | 3.4 (min 2.6, max 5.4) |
+| 1024 KiB | 116.9 (min 76.2, max 188.8) | 41.0 (min 32.4, max 70.0) | 62.8 (min 53.4, max 172.1) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.3 (0.3..0.8) | 24.5 (18.0..27.1) | 8.9 (5.0..213.9) | 18.2 (15.0..26.5) | 6.3 (3.3..139.0) |
+| getppid_us | 0.1 (0.1..0.2) | 15.3 (2.5..33.4) | 3.7 (1.8..153.8) | 15.4 (12.9..20.6) | 2.7 (1.2..19.2) |
+| image_page0_us | 0.5 (0.4..1.1) | 29.6 (14.7..41.2) | 57.4 (9.7..124.2) | 20.1 (17.7..25.6) | 10.2 (5.9..41.4) |
+| image_rand4k_us | 0.6 (0.5..0.6) | 31.0 (29.4..42.1) | 52.3 (13.7..178.9) | 23.2 (19.8..27.9) | 19.2 (6.2..78.9) |
+| image_seq1_us | 673.0 (622.1..1044.6) | 3731.0 (1940.0..5442.3) | 4213.2 (2287.2..8972.1) | 2530.8 (1928.3..5813.7) | 6284.0 (3529.8..14811.1) |
+| image_seq2_us | 533.3 (436.5..640.4) | 3482.3 (1700.6..5925.2) | 2858.9 (1269.0..12267.4) | 2205.4 (1745.0..2790.6) | 3024.1 (960.5..8774.1) |
+| tmp_page0_us | 0.6 (0.4..1.0) | 29.8 (26.3..57.8) | 22.2 (5.3..235.5) | 18.3 (14.8..27.5) | 7.5 (4.2..122.0) |
+| tmp_rand4k_us | 0.7 (0.7..3.0) | 33.9 (24.4..37.6) | 63.6 (8.2..178.5) | 20.2 (19.3..28.9) | 9.1 (5.1..53.6) |
+| tmp_seq1_us | 592.4 (487.6..1200.6) | 3143.6 (1888.1..4019.2) | 7722.1 (2511.6..8524.8) | 2326.1 (1710.8..8163.6) | 1904.4 (1017.4..9305.0) |
+| tmp_seq2_us | 578.5 (428.9..693.4) | 2199.2 (2014.6..3361.4) | 7807.4 (971.0..10462.1) | 4370.9 (1812.2..5580.5) | 1652.0 (1161.9..2242.1) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+=== direct 22:48:56 loadavg 44.45 58.53 51.63 55/1205 500981
+adapter read_blob_range 64 KiB (us): 1.6 (min 1.5, max 14.7)
+| 4 KiB | 12.7 (min 9.5, max 18.1) | 1.4 (min 1.2, max 1.8) | 3.5 (min 2.0, max 6.5) |
+| 1024 KiB | 124.8 (min 74.4, max 322.9) | 40.3 (min 33.1, max 110.2) | 74.5 (min 49.4, max 195.9) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.2 (0.2..0.3) | 6.9 (4.5..23.9) | 4.1 (2.8..5.6) | 33.2 (15.8..34.1) | 3.6 (3.4..4.4) |
+| getppid_us | 0.1 (0.1..0.2) | 1.0 (0.6..4.1) | 1.1 (0.5..2.2) | 29.9 (17.6..32.9) | 1.1 (0.6..1.7) |
+| image_page0_us | 0.5 (0.4..0.5) | 11.0 (8.7..23.5) | 5.9 (3.6..37.9) | 37.0 (36.1..41.3) | 5.6 (3.7..5.9) |
+| image_rand4k_us | 0.5 (0.5..0.7) | 12.9 (9.5..40.5) | 5.3 (4.5..110.5) | 38.2 (27.7..40.8) | 5.4 (4.2..6.4) |
+| image_seq1_us | 612.3 (485.7..938.2) | 3158.6 (2320.8..5767.8) | 3224.1 (1078.5..9150.8) | 3938.1 (3811.1..5241.4) | 1847.5 (1309.5..4244.1) |
+| image_seq2_us | 450.4 (331.6..526.2) | 3887.2 (1191.8..6872.1) | 957.7 (765.8..10975.7) | 3566.0 (2026.5..3877.9) | 1019.2 (804.6..1794.5) |
+| tmp_page0_us | 0.5 (0.4..0.5) | 13.5 (11.7..19.6) | 3.7 (3.5..6.1) | 35.3 (18.1..36.0) | 3.7 (3.5..4.6) |
+| tmp_rand4k_us | 0.6 (0.4..0.9) | 15.3 (10.5..20.2) | 5.3 (2.9..5.6) | 34.3 (17.8..36.5) | 4.0 (3.5..6.6) |
+| tmp_seq1_us | 458.5 (428.9..662.6) | 6154.3 (1702.3..7802.9) | 1256.3 (834.6..1766.0) | 3532.2 (3452.1..3892.2) | 1000.2 (829.7..1582.7) |
+| tmp_seq2_us | 428.7 (393.0..564.2) | 4718.1 (2670.9..7844.1) | 911.5 (757.3..1678.2) | 3769.8 (3288.1..4619.2) | 1035.6 (683.0..1488.6) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+=== before 22:49:01 loadavg 43.64 57.90 51.50 19/1155 503453
+adapter read_blob_range 64 KiB (us): 6.5 (min 6.2, max 101.9)
+| 4 KiB | 130.4 (min 105.5, max 167.7) | 1.2 (min 0.5, max 2.8) | 3.6 (min 2.8, max 5.9) |
+| 1024 KiB | 1353.6 (min 1116.0, max 4224.4) | 97.3 (min 64.8, max 202.5) | 74.4 (min 57.9, max 80.8) |
+| metric | native | runsc | systrap | ptrace | warden-cli |
+| devzero_read4k_us | 0.3 (0.2..0.4) | 19.8 (6.6..44.3) | 5.0 (3.0..14.9) | 27.4 (17.7..37.1) | 5.2 (3.2..16.0) |
+| getppid_us | 0.2 (0.1..0.4) | 8.6 (0.7..15.9) | 1.1 (0.5..1.4) | 23.3 (17.5..31.8) | 0.9 (0.6..3.7) |
+| image_page0_us | 0.5 (0.4..2.6) | 23.5 (10.3..24.9) | 4.8 (2.7..30.2) | 21.7 (15.9..38.0) | 3.7 (3.1..7.7) |
+| image_rand4k_us | 0.6 (0.5..0.9) | 28.1 (16.8..58.3) | 4.5 (3.1..41.1) | 20.4 (16.6..38.2) | 7.0 (3.8..121.9) |
+| image_seq1_us | 609.9 (534.8..682.8) | 7399.5 (4152.4..11180.0) | 11500.0 (9418.3..25793.4) | 9209.8 (8228.9..12252.0) | 14528.9 (9041.3..15119.4) |
+| image_seq2_us | 463.1 (433.0..923.6) | 4294.4 (1797.9..7150.5) | 1420.7 (960.4..12931.7) | 2221.6 (1812.2..3799.3) | 1735.3 (1227.5..8574.1) |
+| tmp_page0_us | 0.5 (0.4..3.4) | 26.4 (13.1..45.5) | 3.7 (3.1..8.7) | 27.2 (18.7..37.4) | 6.0 (3.6..9.0) |
+| tmp_rand4k_us | 0.8 (0.6..2.9) | 28.3 (11.0..57.2) | 4.6 (3.0..6.3) | 27.3 (16.7..36.7) | 4.0 (3.7..59.6) |
+| tmp_seq1_us | 593.0 (476.2..694.9) | 6367.6 (1025.1..10016.2) | 1875.2 (647.9..10711.9) | 1882.8 (1786.4..4239.5) | 2527.9 (1013.9..12409.3) |
+| tmp_seq2_us | 509.2 (466.7..625.0) | 4339.4 (1931.9..7172.4) | 1297.5 (849.2..9974.2) | 2038.4 (1841.0..3750.0) | 1207.2 (805.1..9362.2) |
+| warden_faults | - | - | 5.0 (5.0..5.0) | 5.0 (5.0..5.0) | - |
+| warden_syscalls | - | - | 12443.0 (12443.0..12443.0) | 12443.0 (12443.0..12443.0) | - |
+```
+
+</details>
+
+---
+
+## Pre-started Warden Pool vs Fresh Spawn (M3 Decision 2)
+
+Head-to-head comparison of **fresh `rvisor-warden` process spawn** vs **pre-started idle `rvisor-warden` pool** (process already spawned, `--control-socket` listening, `Hello`/`HelloAck` negotiated, `QueryStatus -> Idle` verified) over the real `--control-socket` wire v2 protocol (`rvisor-warden-control` / `rvisor-protocol`), interleaved in the same invocation across 20 trials per mode (after 2 discarded warm-up trials per mode) for both:
+- **Scenario A — Cold boot (`StartColdBoot -> Ready -> Exited`):** minimal static x86-64 ELF64 guest that writes 1 byte (`"!"`) to stdout and calls `exit_group(0)`. Fresh trials also break out `(a)` process spawn + socket bind (`100 us` connect poll), `(b)` wire `Hello`/`HelloAck` handshake, and `(c)` `StartColdBoot -> Ready`.
+- **Scenario B — Clone restore (`StartFromManifest(Clone) -> Ready -> Exited`):** live `Fork` (`FS_AND_MEMORY`) snapshot of a 4 MiB (1,024 touched anonymous pages, `4,208,500 B` = `4.01 MiB` committed) static x86-64 guest stored in a local `LocalDirStore` (`--blob-dir`). After restore, the guest exits its `CLOCK_REALTIME` wait loop immediately, verifies page 0's canary, and calls `exit_group(0)`.
+- **Scenario C — Idle pool memory cost:** `/proc/<pid>/smaps_rollup` (`Rss`, `Pss`, `Pss_Anon`, `Private_Dirty`) sampled across 10 simultaneously alive idle pre-started `rvisor-warden` processes.
+
+- **Command:** `cargo build --release --bin rvisor-warden && timeout 240 cargo bench -p rvisor-warden --bench warden_spawn_vs_pool` (run 3 times back-to-back)
+- **Commit:** `a51b8051f27ee8ccb32c9feff48ada0243ee5ed3` (`a51b8051`, all 3 runs, zero code diff)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`rvisor-warden`) + `bench` profile (`opt-level = 3`)
+- **Platform backend:** `auto` default on x86-64 (`SeccompTrapPlatform`)
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**
+- **Host load:** 1-minute load average `4.15 -> 3.52` (Run 1), `3.52 -> 3.23` (Run 2), `3.23 -> 2.97` (Run 3) on 32 hardware threads
+- **Exit status:** `0` for all 3 runs
+
+### Raw Output (Commit `a51b8051`, Run 1 of 3)
+
+```text
+=== rvisor-warden Pre-started Idle Pool vs Fresh Spawn Benchmark ===
+binary=rvisor-warden  platform=auto (default)  trials=20  warmup=2  connect_poll=100us
+
+=== Scenario A: Cold Boot (StartColdBoot -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.325 | 3.962 | 5.701 | 5.827 |
+|   (a) spawn + socket bind | 0.795 | 0.742 | 1.033 | 1.102 |
+|   (b) wire Hello handshake | 0.248 | 0.177 | 1.233 | 1.243 |
+|   (c) Start -> Ready | 3.216 | 2.948 | 3.676 | 3.689 |
+| Pooled (idle): Start -> Ready | 3.264 | 2.877 | 3.609 | 3.652 |
+| Fresh: total request -> Exited | 7.532 | 6.952 | 8.692 | 8.839 |
+| Pooled (idle): Start -> Exited | 6.388 | 5.675 | 6.909 | 7.361 |
+Delta (Fresh - Pooled) at p50: Ready = +1.061 ms (+24.5%), Exited = +1.144 ms (+15.2%)
+
+Scenario B template snapshot committed: bytes_written=4208500 (4.01 MiB)
+
+=== Scenario B: Clone Restore (4 MiB Snapshot, StartFromManifest(Clone) -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.110 | 3.957 | 5.277 | 5.472 |
+|   (a) spawn + socket bind | 0.773 | 0.699 | 1.012 | 1.031 |
+|   (b) wire Hello handshake | 0.281 | 0.166 | 1.221 | 1.266 |
+|   (c) Start -> Ready | 3.042 | 2.919 | 3.356 | 3.370 |
+| Pooled (idle): Start -> Ready | 3.123 | 2.923 | 3.412 | 4.906 |
+| Fresh: total request -> Exited | 8.003 | 7.536 | 9.463 | 10.913 |
+| Pooled (idle): Start -> Exited | 7.023 | 6.475 | 7.793 | 9.173 |
+Delta (Fresh - Pooled) at p50: Ready = +0.987 ms (+24.0%), Exited = +0.981 ms (+12.3%)
+
+=== Scenario C: Idle Pool Memory (10 simultaneous idle rvisor-warden processes, /proc/<pid>/smaps_rollup) ===
+| Metric | p50 (KiB) | min..max (KiB) | 10-warden total (MiB) |
+|---|---:|---:|---:|
+| Rss | 3540.0 | 3408..3604 | 34.43 (non-additive) |
+| Pss | 508.5 | 479..555 | 4.99 |
+| Pss_Anon | 304.0 | 300..304 | 2.96 |
+| Private_Dirty | 304.0 | 300..304 | 2.96 |
+```
+
+### Raw Output (Commit `a51b8051`, Run 2 of 3)
+
+```text
+=== rvisor-warden Pre-started Idle Pool vs Fresh Spawn Benchmark ===
+binary=rvisor-warden  platform=auto (default)  trials=20  warmup=2  connect_poll=100us
+
+=== Scenario A: Cold Boot (StartColdBoot -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.483 | 3.934 | 5.638 | 5.663 |
+|   (a) spawn + socket bind | 0.908 | 0.741 | 1.049 | 1.145 |
+|   (b) wire Hello handshake | 0.222 | 0.136 | 1.251 | 1.285 |
+|   (c) Start -> Ready | 3.235 | 3.009 | 3.464 | 3.540 |
+| Pooled (idle): Start -> Ready | 3.260 | 3.014 | 3.570 | 3.914 |
+| Fresh: total request -> Exited | 7.687 | 6.884 | 8.955 | 9.425 |
+| Pooled (idle): Start -> Exited | 6.450 | 6.020 | 7.207 | 7.245 |
+Delta (Fresh - Pooled) at p50: Ready = +1.222 ms (+27.3%), Exited = +1.237 ms (+16.1%)
+
+Scenario B template snapshot committed: bytes_written=4208500 (4.01 MiB)
+
+=== Scenario B: Clone Restore (4 MiB Snapshot, StartFromManifest(Clone) -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.400 | 3.975 | 5.453 | 5.888 |
+|   (a) spawn + socket bind | 0.979 | 0.748 | 1.051 | 1.095 |
+|   (b) wire Hello handshake | 0.254 | 0.147 | 1.228 | 1.239 |
+|   (c) Start -> Ready | 3.096 | 2.944 | 3.554 | 3.582 |
+| Pooled (idle): Start -> Ready | 3.184 | 2.864 | 3.402 | 3.792 |
+| Fresh: total request -> Exited | 8.369 | 7.455 | 8.907 | 9.413 |
+| Pooled (idle): Start -> Exited | 6.800 | 6.351 | 7.389 | 7.614 |
+Delta (Fresh - Pooled) at p50: Ready = +1.215 ms (+27.6%), Exited = +1.570 ms (+18.8%)
+
+=== Scenario C: Idle Pool Memory (10 simultaneous idle rvisor-warden processes, /proc/<pid>/smaps_rollup) ===
+| Metric | p50 (KiB) | min..max (KiB) | 10-warden total (MiB) |
+|---|---:|---:|---:|
+| Rss | 3540.0 | 3536..3604 | 34.74 (non-additive) |
+| Pss | 515.0 | 495..532 | 5.03 |
+| Pss_Anon | 304.0 | 300..304 | 2.96 |
+| Private_Dirty | 304.0 | 300..304 | 2.96 |
+```
+
+### Raw Output (Commit `a51b8051`, Run 3 of 3)
+
+```text
+=== rvisor-warden Pre-started Idle Pool vs Fresh Spawn Benchmark ===
+binary=rvisor-warden  platform=auto (default)  trials=20  warmup=2  connect_poll=100us
+
+=== Scenario A: Cold Boot (StartColdBoot -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.451 | 4.025 | 5.861 | 6.023 |
+|   (a) spawn + socket bind | 0.815 | 0.753 | 1.060 | 1.149 |
+|   (b) wire Hello handshake | 0.258 | 0.156 | 1.211 | 1.506 |
+|   (c) Start -> Ready | 3.244 | 2.967 | 3.563 | 5.051 |
+| Pooled (idle): Start -> Ready | 3.199 | 2.998 | 3.617 | 3.749 |
+| Fresh: total request -> Exited | 7.712 | 7.103 | 9.180 | 11.325 |
+| Pooled (idle): Start -> Exited | 6.499 | 5.979 | 7.214 | 40.497 |
+Delta (Fresh - Pooled) at p50: Ready = +1.252 ms (+28.1%), Exited = +1.213 ms (+15.7%)
+
+Scenario B template snapshot committed: bytes_written=4208500 (4.01 MiB)
+
+=== Scenario B: Clone Restore (4 MiB Snapshot, StartFromManifest(Clone) -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.373 | 3.900 | 5.471 | 5.560 |
+|   (a) spawn + socket bind | 0.918 | 0.744 | 1.230 | 1.369 |
+|   (b) wire Hello handshake | 0.263 | 0.148 | 1.214 | 1.236 |
+|   (c) Start -> Ready | 3.144 | 2.907 | 3.367 | 3.424 |
+| Pooled (idle): Start -> Ready | 3.034 | 2.893 | 3.278 | 3.567 |
+| Fresh: total request -> Exited | 8.099 | 7.333 | 9.305 | 11.894 |
+| Pooled (idle): Start -> Exited | 6.692 | 6.370 | 7.129 | 8.709 |
+Delta (Fresh - Pooled) at p50: Ready = +1.339 ms (+30.6%), Exited = +1.406 ms (+17.4%)
+
+=== Scenario C: Idle Pool Memory (10 simultaneous idle rvisor-warden processes, /proc/<pid>/smaps_rollup) ===
+| Metric | p50 (KiB) | min..max (KiB) | 10-warden total (MiB) |
+|---|---:|---:|---:|
+| Rss | 3582.0 | 3540..3604 | 34.90 (non-additive) |
+| Pss | 516.5 | 496..557 | 5.04 |
+| Pss_Anon | 304.0 | 300..304 | 2.96 |
+| Private_Dirty | 304.0 | 300..304 | 2.96 |
+```
+
+### Run-to-Run Spread Across the 3 Runs (`a51b8051`)
+
+| Metric | Run 1 | Run 2 | Run 3 | Spread (max - min) |
+|---|---:|---:|---:|---:|
+| Cold boot Fresh `request -> Ready` p50 | 4.325 ms | 4.483 ms | 4.451 ms | 0.158 ms |
+| Cold boot Pooled `Start -> Ready` p50 | 3.264 ms | 3.260 ms | 3.199 ms | 0.065 ms |
+| **Cold boot Delta (`Fresh - Pooled`) p50** | **+1.061 ms (+24.5%)** | **+1.222 ms (+27.3%)** | **+1.252 ms (+28.1%)** | **0.191 ms** |
+| Cold boot Fresh `request -> Ready` p95 | 5.701 ms | 5.638 ms | 5.861 ms | 0.223 ms |
+| Cold boot Pooled `Start -> Ready` p95 | 3.609 ms | 3.570 ms | 3.617 ms | 0.047 ms |
+| Clone (4 MiB) Fresh `request -> Ready` p50 | 4.110 ms | 4.400 ms | 4.373 ms | 0.290 ms |
+| Clone (4 MiB) Pooled `Start -> Ready` p50 | 3.123 ms | 3.184 ms | 3.034 ms | 0.150 ms |
+| **Clone (4 MiB) Delta (`Fresh - Pooled`) p50** | **+0.987 ms (+24.0%)** | **+1.215 ms (+27.6%)** | **+1.339 ms (+30.6%)** | **0.352 ms** |
+| Clone (4 MiB) Fresh `request -> Ready` p95 | 5.277 ms | 5.453 ms | 5.471 ms | 0.194 ms |
+| Clone (4 MiB) Pooled `Start -> Ready` p95 | 3.412 ms | 3.402 ms | 3.278 ms | 0.134 ms |
+| Idle warden `Pss` p50 (10-warden total) | 508.5 KiB (4.99 MiB) | 515.0 KiB (5.03 MiB) | 516.5 KiB (5.04 MiB) | 8.0 KiB (0.05 MiB) |
+| Idle warden `Private_Dirty` p50 (10-warden total) | 304.0 KiB (2.96 MiB) | 304.0 KiB (2.96 MiB) | 304.0 KiB (2.96 MiB) | 0.0 KiB |
+
+### Decision (M3 Decision 2)
+
+The gap is well outside run-to-run spread in all 3 runs (`+0.99 to +1.34 ms` p50 gap vs `0.07–0.29 ms` spread; `~2.0–2.1 ms` p95 gap with zero range overlap):
+
+1. **Adopt a small per-worker pre-started idle `rvisor-warden` pool (4–16 idle wardens per worker, replenished asynchronously after dispatch) for sub-5 ms clone / function-burst workloads:**
+   - Pre-starting eliminates process spawn + socket bind (`0.77–0.98 ms` p50) and the `Hello`/`HelloAck` wire handshake (`0.22–0.28 ms` p50, `1.21–1.25 ms` p95), cutting `StartFromManifest(Clone) -> Ready` by **`0.99–1.34 ms` (`24–31%`) at p50** (`4.11–4.40 ms -> 3.03–3.18 ms`) and **`~2.0 ms` (`~37–38%`) at p95** (`5.28–5.47 ms -> 3.28–3.41 ms`), with identical `1.06–1.25 ms` (`25–28%`) p50 savings on cold boot.
+   - Idle RAM cost is tiny: **`~512 KiB` PSS (`304 KiB` `Private_Dirty`) per idle warden** because text and libc pages are shared across the pool. A pool of **8–16 idle wardens** costs only **`~4–8 MiB` PSS (`~2.4–4.9 MiB` private dirty)** per worker (`<0.02%` of host RAM), and even 64 idle wardens costs `~32 MiB` PSS.
+   - Zero extra warden-side protocol complexity is needed: `rvisor-warden` already binds `--control-socket`, negotiates `Hello`/`HelloAck`, and waits in `WardenStatus::Idle` until `StartColdBoot` or `StartFromManifest` arrives.
+2. **Keep fresh spawn as the automatic fallback when the pool is drained (or disabled on memory-constrained nodes / multi-tens-of-ms cold-boot workloads):**
+   - Fresh spawn is already `4.1–4.5 ms` p50 to `Ready` when connect polling is tight (`100 us`); if the worker's fresh-spawn fallback uses coarse connect backoff (e.g., 5–15 ms), tightening that backoff recovers most of the avoidable fresh-spawn tail.
+3. **Not measured on this host:** bare-metal Linux (non-WSL2), `arm64`, `KvmPlatform` / `PtracePlatform` (`auto` used `SeccompTrapPlatform`), or concurrent burst-clone contention across 32+ parallel spawns.
+
+---
+
+## Post-Restore Warm Bulk-Mapping vs Demand Faulting (`snapshot_runsc_bench`)
+
+Head-to-head A/B comparison in the exact same binary and trial loop between:
+- **Warm demand-faulting (`RestoreOptions::bulk_map_preloaded = false`):** preloads `BlobProfile` hot pages into `WarmPageCache` in coalesced reads, then maps pages on first guest fault via `SnapshotExtentBacking::page_in` (64-page fetch-unit batches, 1-page `Platform::map` per fault).
+- **Warm bulk-mapping (`RestoreOptions::bulk_map_preloaded = true`):** preloads `BlobProfile` hot pages, copies contiguous runs directly into `ExtentPool` / `FileContent` (evicting the `WarmPageCache` staging buffers for anonymous/private VMAs immediately), and installs guest page tables via `MmManager::prefault_file_range` (read-only CoW-safe `Prot`, one `Platform::map` per contiguous run) before resuming the guest.
+
+Measured alongside cold lazy restore (`preload_profile = None`) and real unprivileged gVisor `runsc` OCI checkpoint/restore on the exact same 16 MiB (4,096-page) static x86-64 ELF64 guest binary.
+
+- **Command:** `timeout 300 cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` (3 back-to-back invocations, 3 trials per invocation)
+- **Commit:** `3e81daef` (all 3 runs, zero code diff)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
+- **Comparator:** gVisor `runsc version release-20261123.2`, `--platform=systrap --ignore-cgroups --network=none` inside `unshare -Urm` (`runsc --platform=kvm` was not measured)
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**, nested `/dev/kvm` enabled
+- **Host load:** 1-minute load average `5.80` -> `4.82` -> `3.98` -> `3.86` on 32 hardware threads across the 3 runs
+- **Exit status:** `0` for all 3 runs (`1 passed; 0 failed; 1 filtered out`)
+
+### Raw Output (Commit `3e81daef`, Run 1 of 3)
+
+```text
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 1.80 ms (1.74..1.86) | 42.44 ms (41.65..45.59) | 10.80 ms (9.68..11.97) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 7.74 ms (7.59..7.86) | 16.00 ms (15.68..16.55) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.41 ms (1.38..1.48) | 0.14 ms (0.14..0.16) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 16.48 ms (15.06..16.57) | 22.42 ms (19.92..65.61) | 10.97 ms (10.69..21.53) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.17 ms (0.15..0.17) | 0.03 ms (0.03..0.03) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.20 ms (1.04..1.26) | 0.96 ms (0.94..0.99) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 35.70 ms (34.07..36.87) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 34.65 ms (33.31..36.01) | 6.19 ms (5.19..8.15) | 5.47 ms (5.22..5.75) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 36.79 ms (35.41..37.75) | 531.90 ms (513.18..532.12) | 122.71 ms (117.22..127.34) |
+| Warm demand-fault restore (preload / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 33.25 ms (32.14..34.51) | 13.86 ms (12.82..15.54) | 6.61 ms (6.59..6.81) |
+| Warm demand-fault restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 33.50 ms (31.22..33.64) | 14.79 ms (13.48..16.24) | 7.20 ms (6.99..7.39) |
+| Warm demand-fault restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 35.07 ms (33.14..35.38) | 505.52 ms (486.09..513.69) | 92.63 ms (92.08..92.72) |
+| Warm bulk-map restore (preload+map / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 33.25 ms (32.14..34.51) | 23.70 ms (21.40..24.33) | 16.16 ms (15.40..18.73) |
+| Warm bulk-map restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 33.50 ms (31.22..33.64) | 24.14 ms (21.83..25.03) | 16.47 ms (16.07..19.28) |
+| Warm bulk-map restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 35.07 ms (33.14..35.38) | 30.11 ms (27.56..31.56) | 48.36 ms (47.09..52.74) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 5.59 ms (5.23..6.96) | 4.40 ms (4.15..4.62) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 483.07 ms (480.57..499.91) | 98.85 ms (95.02..99.91) |
+
+runsc_details:  ckpt_total=16840513 B (checkpoint.img=46549 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=40.43 ms (40.31..41.50)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=452 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=16848
+kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=1116 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=17528
+```
+
+### Raw Output (Commit `3e81daef`, Run 2 of 3)
+
+```text
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 1.70 ms (1.68..1.74) | 39.73 ms (39.30..39.93) | 9.12 ms (9.01..9.17) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 7.34 ms (7.08..7.60) | 14.69 ms (14.18..15.03) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.39 ms (1.29..1.51) | 0.15 ms (0.15..0.16) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 17.70 ms (16.35..25.15) | 22.19 ms (20.16..38.50) | 13.47 ms (10.64..16.83) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.17 ms (0.16..0.18) | 0.03 ms (0.03..0.04) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.18 ms (1.07..1.32) | 1.07 ms (0.95..1.17) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 37.50 ms (37.14..38.37) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 38.32 ms (36.62..38.42) | 6.45 ms (4.79..7.07) | 5.31 ms (5.20..5.57) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 40.07 ms (38.73..40.14) | 499.93 ms (497.85..507.83) | 123.52 ms (115.37..126.39) |
+| Warm demand-fault restore (preload / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 35.84 ms (34.94..38.57) | 12.25 ms (12.23..13.40) | 7.27 ms (6.86..7.56) |
+| Warm demand-fault restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 35.94 ms (35.22..38.49) | 12.94 ms (12.86..14.04) | 7.68 ms (7.22..7.96) |
+| Warm demand-fault restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 38.44 ms (36.78..40.73) | 478.38 ms (474.43..479.80) | 92.70 ms (91.63..99.39) |
+| Warm bulk-map restore (preload+map / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 35.84 ms (34.94..38.57) | 22.39 ms (21.41..22.76) | 15.93 ms (15.27..17.49) |
+| Warm bulk-map restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 35.94 ms (35.22..38.49) | 22.89 ms (21.89..23.15) | 16.26 ms (15.61..17.83) |
+| Warm bulk-map restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 38.44 ms (36.78..40.73) | 29.57 ms (28.10..29.74) | 47.64 ms (46.61..50.55) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 5.23 ms (4.80..5.74) | 4.37 ms (4.09..4.54) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 478.57 ms (468.76..482.55) | 95.12 ms (94.41..101.40) |
+
+runsc_details:  ckpt_total=16840435 B (checkpoint.img=46471 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=43.04 ms (40.94..46.03)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=496 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=16884
+kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=1116 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=17528
+```
+
+### Raw Output (Commit `3e81daef`, Run 3 of 3)
+
+```text
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 1.82 ms (1.70..1.86) | 42.60 ms (41.93..43.27) | 9.93 ms (9.87..10.01) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 7.62 ms (7.58..8.58) | 15.41 ms (15.12..16.02) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.42 ms (1.34..1.62) | 0.16 ms (0.15..0.17) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 24.50 ms (19.05..24.97) | 25.37 ms (22.21..39.02) | 13.90 ms (12.85..21.09) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.17 ms (0.17..0.18) | 0.03 ms (0.03..0.03) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.35 ms (1.16..1.60) | 1.17 ms (1.03..1.20) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 40.52 ms (38.58..42.06) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 39.50 ms (37.83..41.22) | 6.12 ms (5.46..9.38) | 5.53 ms (5.36..8.35) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 41.34 ms (39.57..44.07) | 566.72 ms (546.43..597.73) | 129.02 ms (128.35..140.95) |
+| Warm demand-fault restore (preload / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 39.44 ms (34.69..39.81) | 15.31 ms (13.71..26.98) | 7.81 ms (7.05..8.21) |
+| Warm demand-fault restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 38.80 ms (33.85..39.21) | 16.01 ms (14.40..29.43) | 8.23 ms (7.46..9.18) |
+| Warm demand-fault restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 41.00 ms (36.28..41.38) | 510.78 ms (375.23..542.69) | 97.19 ms (89.16..104.41) |
+| Warm bulk-map restore (preload+map / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 39.44 ms (34.69..39.81) | 23.15 ms (22.28..23.16) | 17.80 ms (16.43..23.15) |
+| Warm bulk-map restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 38.80 ms (33.85..39.21) | 23.61 ms (22.83..23.62) | 18.73 ms (16.76..23.69) |
+| Warm bulk-map restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 41.00 ms (36.28..41.38) | 29.95 ms (29.50..30.63) | 59.47 ms (49.55..65.86) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 6.48 ms (6.31..6.60) | 4.55 ms (4.32..5.16) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 505.41 ms (503.98..520.56) | 102.34 ms (92.64..106.60) |
+
+runsc_details:  ckpt_total=16840430 B (checkpoint.img=46466 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=49.17 ms (41.64..49.23)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=476 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=16972
+kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=1116 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=17528
+```
+
+### Spread Across the 3 Runs & Decision (`3e81daef`)
+
+| Metric (per-run medians across 3 runs) | `runsc (systrap)` | `rvisor (Ptrace)` demand | `rvisor (Ptrace)` bulk-map | `rvisor (KVM)` demand | `rvisor (KVM)` bulk-map |
+|---|---|---|---|---|---|
+| Time to `RESUMED` | `33.50 / 35.94 / 38.80 ms` | `14.79 / 12.94 / 16.01 ms` | `24.14 / 22.89 / 23.61 ms` | `7.20 / 7.68 / 8.23 ms` | `16.47 / 16.26 / 18.73 ms` |
+| Full 16 MiB verify | `35.07 / 38.44 / 41.00 ms` | `505.52 / 478.38 / 510.78 ms` | **`30.11 / 29.57 / 29.95 ms`** | `92.63 / 92.70 / 97.19 ms` | **`48.36 / 47.64 / 59.47 ms`** |
+| `page_in_calls` / `pages_faulted` | — | `66 / 4098` | **`0 / 0`** (`4098` bulk-mapped) | `66 / 4098` | **`0 / 0`** (`4098` bulk-mapped) |
+| RSS delta at restore return | — | `452 / 496 / 476 KiB` | `16848 / 16884 / 16972 KiB` | `1116 / 1116 / 1116 KiB` | `17528 / 17528 / 17528 KiB` |
+
+**Decision (settles Open Decision #2 in `docs/roadmap/kernel.md`):** Enable **warm bulk-mapping by default (`RestoreOptions::bulk_map_preloaded = true`)** whenever a `BlobProfile` is supplied.
+- **Full 16 MiB verify (decided, non-overlapping in every run):**
+  - `rvisor (Ptrace)`: `478.38–510.78 ms` -> **`29.57–30.11 ms`** (**`16.2×–17.1×` faster**), beating `runsc (systrap)` (`35.07–41.00 ms`) in all 3 runs (`max 31.56 ms` vs `runsc min 33.14 ms`)!
+  - `rvisor (KVM)`: `92.63–97.19 ms` -> **`47.64–59.47 ms`** (**`1.63×–1.95×` faster**), cutting userspace fault exits and `page_in_calls` from `66` (`4,098` faulted pages) to **`0`**.
+- **Time to `RESUMED` trade-off:** Bulk-mapping adds `+7.6` to `+10.5 ms` upfront (`12.94–16.01 -> 22.89–24.14 ms` on `Ptrace`; `7.20–8.23 -> 16.26–18.73 ms` on `KVM`), while still reaching `RESUMED` **`1.4×–2.2×` faster** than `runsc` (`33.50–38.80 ms`). Cold lazy restore (`preload_profile: None`) is completely untouched (`5.31–5.53 ms` to `RESUMED` on `KVM`), and callers that want `WarmPageCache` preloading without eager PTE installation can set `RestoreOptions::bulk_map_preloaded = false`.
+- **Memory/RSS:** Bulk-mapping commits the preloaded 16 MiB into `ExtentPool` upfront (`+16.4–17.1 MiB` RSS at restore return) and immediately evicts the `WarmPageCache` staging buffers for bulk-mapped anonymous/private VMAs so steady-state memory is not doubled.
+- **Caveats / not verified on this host:** Nested AMD-V `/dev/kvm` under WSL2 (the remaining `~31–41 ms` after `RESUMED` on `KVM` vs `~6–7 ms` on `Ptrace` reflects nested-EPT first-touch faults in WSL2, not bare-metal KVM), `x86_64` only (`arm64` not measured here), and `runsc --platform=kvm` was not measured.
+
+---
+
+## Signal round trip with live vector registers (`signal_cost`, issue 384, PR 466)
+
+`fixtures/xsave_signals.rs bench 10000` sends 10,000 `tgkill(SIGUSR1)` to itself from an inline site, with the widest vector registers live (`zmm0-31`, `k0-7` and MXCSR on this host). Each signal goes to an empty handler and returns through `rt_sigreturn`. The guest reports the mean nanoseconds per round trip from `CLOCK_MONOTONIC`. Each run measures, in this order:
+- native;
+- this tree's warden in process (systrap, ptrace);
+- `before`: a release `rvisor-warden` built at `4b76af24` (the tip of PR 350's branch, i.e. main + syscall-site patching, without this change);
+- `after`: a release `rvisor-warden` built at `959f2cfa` (this change on top of `4b76af24`).
+
+- **Command:** `cargo build --release --bin rvisor-warden` at each of the two commits (copy each binary aside), then `cargo bench -p rvisor-warden --bench signal_cost -- --signals 10000 --runs <R> --warden before=<4b76af24 binary> --warden after=<959f2cfa binary>`
+- **Commit of the bench:** `959f2cfa` (`a3ee3d7b` plus a merge of PR 350's branch)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`; `bench` profile in process, `release` for both `--warden` binaries
+- **Machine:** AMD Ryzen 9 9950X3D (Zen 5, 16C/32T, AVX-512F/BW, no PKU), 80 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared with seven other leads' builds: load average was 49–72 during run A, 72–118 during run B and 125–168 during run C.
+
+### Raw output, run A (7 runs, load 49–72)
+
+```
+run 0: native 2366 | in-process systrap 14682 | in-process ptrace 53281 | before systrap 5178 | before ptrace 51821 | after systrap 65877 | after ptrace 49209
+run 1: native 2050 | in-process systrap 5695 | in-process ptrace 47056 | before systrap 4844 | before ptrace 37758 | after systrap 6608 | after ptrace 42809
+run 2: native 2055 | in-process systrap 13955 | in-process ptrace 61379 | before systrap 4851 | before ptrace 72026 | after systrap 5664 | after ptrace 71033
+run 3: native 1680 | in-process systrap 6098 | in-process ptrace 77010 | before systrap 4996 | before ptrace 69831 | after systrap 6740 | after ptrace 80484
+run 4: native 1644 | in-process systrap 4721 | in-process ptrace 78372 | before systrap 11425 | before ptrace 68782 | after systrap 4124 | after ptrace 81303
+run 5: native 1527 | in-process systrap 4178 | in-process ptrace 71025 | before systrap 4255 | before ptrace 62229 | after systrap 7740 | after ptrace 84375
+run 6: native 1833 | in-process systrap 5415 | in-process ptrace 61207 | before systrap 5937 | before ptrace 38000 | after systrap 9954 | after ptrace 46977
+signal round trip, ns per signal (10000 signals, 7 runs): median (min-max)
+                after ptrace:      71033 (42809-84375)
+               after systrap:       6740 (4124-65877)
+               before ptrace:      62229 (37758-72026)
+              before systrap:       4996 (4255-11425)
+           in-process ptrace:      61379 (47056-78372)
+          in-process systrap:       5695 (4178-14682)
+                      native:       1833 (1527-2366)
+```
+
+### Raw output, run B (15 runs, load 72–118)
+
+```
+run 0: native 3024 | in-process systrap 10385 | in-process ptrace 51540 | before systrap 61693 | before ptrace 38611 | after systrap 9670 | after ptrace 48367
+run 1: native 2211 | in-process systrap 17279 | in-process ptrace 45072 | before systrap 5038 | before ptrace 55764 | after systrap 5021 | after ptrace 78846
+run 2: native 1920 | in-process systrap 6960 | in-process ptrace 74204 | before systrap 4788 | before ptrace 65596 | after systrap 7443 | after ptrace 76737
+run 3: native 2092 | in-process systrap 5929 | in-process ptrace 64449 | before systrap 5746 | before ptrace 54050 | after systrap 5979 | after ptrace 82648
+run 4: native 1965 | in-process systrap 6272 | in-process ptrace 78458 | before systrap 4587 | before ptrace 51583 | after systrap 168303 | after ptrace 48885
+run 5: native 5837 | in-process systrap 329304 | in-process ptrace 53144 | before systrap 138153 | before ptrace 34142 | after systrap 74647 | after ptrace 56279
+run 6: native 5674 | in-process systrap 264050 | in-process ptrace 90852 | before systrap 140678 | before ptrace 38375 | after systrap 82091 | after ptrace 45687
+run 7: native 2342 | in-process systrap 544890 | in-process ptrace 69843 | before systrap 15674 | before ptrace 47904 | after systrap 214350 | after ptrace 51448
+run 8: native 2060 | in-process systrap 5814 | in-process ptrace 69508 | before systrap 18316 | before ptrace 42220 | after systrap 13448 | after ptrace 50784
+run 9: native 2561 | in-process systrap 17509 | in-process ptrace 59936 | before systrap 5221 | before ptrace 54004 | after systrap 8070 | after ptrace 55571
+run 10: native 4500 | in-process systrap 7467 | in-process ptrace 51573 | before systrap 68439 | before ptrace 38179 | after systrap 50548 | after ptrace 54255
+run 11: native 2304 | in-process systrap 125941 | in-process ptrace 47700 | before systrap 5254 | before ptrace 33045 | after systrap 115892 | after ptrace 48413
+run 12: native 2685 | in-process systrap 77036 | in-process ptrace 107067 | before systrap 461855 | before ptrace 52793 | after systrap 218209 | after ptrace 71028
+run 13: native 12293 | in-process systrap 219489 | in-process ptrace 103493 | before systrap 550719 | before ptrace 63136 | after systrap 738763 | after ptrace 111309
+run 14: native 4984 | in-process systrap 506830 | in-process ptrace 103178 | before systrap 1600127 | before ptrace 58096 | after systrap 212791 | after ptrace 50008
+signal round trip, ns per signal (10000 signals, 15 runs): median (min-max)
+                after ptrace:      54255 (45687-111309)
+               after systrap:      74647 (5021-738763)
+               before ptrace:      51583 (33045-65596)
+              before systrap:      18316 (4587-1600127)
+           in-process ptrace:      69508 (45072-107067)
+          in-process systrap:      17509 (5814-544890)
+                      native:       2561 (1920-12293)
+```
+
+### Raw output, run C (11 runs, load 125–168)
+
+```
+run 0: native 4531 | in-process systrap 59663 | in-process ptrace 41760 | before systrap 272984 | before ptrace 33325 | after systrap 50430 | after ptrace 42296
+run 1: native 2678 | in-process systrap 79810 | in-process ptrace 47234 | before systrap 43500 | before ptrace 40557 | after systrap 87974 | after ptrace 43638
+run 2: native 2376 | in-process systrap 162478 | in-process ptrace 43558 | before systrap 10065 | before ptrace 34992 | after systrap 47864 | after ptrace 47005
+run 3: native 2812 | in-process systrap 348847 | in-process ptrace 48896 | before systrap 171315 | before ptrace 35604 | after systrap 122703 | after ptrace 54585
+run 4: native 2439 | in-process systrap 118608 | in-process ptrace 42370 | before systrap 107721 | before ptrace 35799 | after systrap 173163 | after ptrace 48646
+run 5: native 2865 | in-process systrap 89671 | in-process ptrace 48706 | before systrap 144951 | before ptrace 115513 | after systrap 1452221 | after ptrace 54311
+run 6: native 33079 | in-process systrap 1817508 | in-process ptrace 57354 | before systrap 11608 | before ptrace 33846 | after systrap 21456 | after ptrace 48238
+run 7: native 2369 | in-process systrap 80354 | in-process ptrace 61716 | before systrap 2073631 | before ptrace 76558 | after systrap 209150 | after ptrace 46560
+run 8: native 2697 | in-process systrap 569680 | in-process ptrace 60242 | before systrap 149432 | before ptrace 50298 | after systrap 597947 | after ptrace 52997
+run 9: native 5700 | in-process systrap 249914 | in-process ptrace 79824 | before systrap 259257 | before ptrace 41940 | after systrap 141509 | after ptrace 48483
+run 10: native 3614 | in-process systrap 10729 | in-process ptrace 45287 | before systrap 85655 | before ptrace 36171 | after systrap 92520 | after ptrace 55108
+signal round trip, ns per signal (10000 signals, 11 runs): median (min-max)
+                after ptrace:      48483 (42296-55108)
+               after systrap:     122703 (21456-1452221)
+               before ptrace:      36171 (33325-115513)
+              before systrap:     144951 (10065-2073631)
+           in-process ptrace:      48706 (41760-79824)
+          in-process systrap:     118608 (10729-1817508)
+                      native:       2812 (2369-33079)
+```
+
+### Decision
+
+- **systrap:** nothing is decided. In the quietest run (A) the medians are 5.0 µs before and 6.7 µs after, and the minima are 4.3 and 4.1 µs. One wake that falls back from spin to `futex` turns a run into hundreds of µs, so the spread in every run is wider than the gap. By construction the change adds no RPC and no syscall: FP state still moves only at delivery, handler entry and `rt_sigreturn`, as before. Each of those now copies the host image (2432 bytes here) instead of 512 bytes. This needs a quiet host to settle.
+- **ptrace:** the change costs about 10 µs per round trip (roughly 15–25 %). In run C every `after` run (42–55 µs) sits above the `before` median (36 µs) and above 8 of the 11 `before` runs. Runs A and B show the same direction, with more overlap. Probable cause, not measured: `NT_X86_XSTATE` `PTRACE_SETREGSET` stages the caller's buffer in a kernel allocation (`vmalloc` in Linux's `xstateregs_set`, recalled from the kernel source, not checked or traced here), whereas the old `NT_PRFPREG` path did not. There are two such sets per signal. This is accepted: without them the guest's vector state is wrong, and ptrace is not the default backend.

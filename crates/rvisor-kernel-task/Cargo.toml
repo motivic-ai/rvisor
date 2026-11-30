@@ -22,3 +22,7 @@ workspace = true
 [[bench]]
 name = "signal_lock"
 harness = false
+
+[[bench]]
+name = "task_model"
+harness = false

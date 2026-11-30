@@ -8,15 +8,17 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use rvisor_blob::BlobId;
+
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
     FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
-    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MIN_DATA_PROTO_VERSION, ObjectKind,
-    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, RingAppendResp,
-    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, decode_error_payload,
-    read_raw_frame, write_frame,
+    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
+    MIN_DATA_PROTO_VERSION, ObjectKind, ObjectSummary, Opcode, QueueDelivery, QueuePutResp,
+    QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
+    decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 
@@ -363,6 +365,72 @@ impl DataClient {
         Ok(items)
     }
 
+    /// One `BlobRoots` page: the server's live spilled blob ids above `after`, ascending, and
+    /// whether none remain past them. `limit == 0` asks for the server maximum.
+    pub fn blob_roots_page(
+        &mut self,
+        after: BlobId,
+        limit: u32,
+    ) -> Result<(Vec<BlobId>, bool), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_raw(&after.to_bytes());
+        self.req_buf.write_u32(limit);
+        self.call_unary(Opcode::BlobRoots, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let count = r.read_checked_count(BlobId::WIRE_LEN)?;
+        let max = match limit as usize {
+            0 => MAX_BLOB_ROOTS_PAGE,
+            n => n.min(MAX_BLOB_ROOTS_PAGE),
+        };
+        if count > max {
+            return Err(DataError::InvalidFrame(format!(
+                "BlobRoots page of {count} ids exceeds {max}"
+            )));
+        }
+        let mut ids = Vec::with_capacity(count);
+        let mut prev = after;
+        for _ in 0..count {
+            let id = r.read_blob_id()?;
+            if id <= prev {
+                return Err(DataError::InvalidFrame(
+                    "BlobRoots page is not strictly ascending above the cursor".into(),
+                ));
+            }
+            ids.push(id);
+            prev = id;
+        }
+        r.finish()?;
+        Ok((ids, done))
+    }
+
+    /// Every spilled blob id the server's state references, read page by page on this connection.
+    /// Fails with `InvalidFrame` past `max_total` ids (see
+    /// [`crate::proto::DEFAULT_MAX_BLOB_ROOTS_TOTAL`]).
+    pub fn blob_roots(&mut self, max_total: usize) -> Result<Vec<BlobId>, DataError> {
+        let mut all = Vec::new();
+        let mut after = BlobId::ZERO;
+        loop {
+            let (ids, done) = self.blob_roots_page(after, 0)?;
+            if all.len() + ids.len() > max_total {
+                return Err(DataError::InvalidFrame(format!(
+                    "BlobRoots walk exceeds {max_total} ids"
+                )));
+            }
+            if done {
+                all.extend(ids);
+                return Ok(all);
+            }
+            let Some(&last) = ids.last() else {
+                return Err(DataError::InvalidFrame(
+                    "BlobRoots page is empty but not done".into(),
+                ));
+            };
+            after = last;
+            all.extend(ids);
+        }
+    }
+
     pub fn cancel_stream(&mut self, target_stream_id: u64) -> Result<bool, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(target_stream_id);
@@ -674,7 +742,7 @@ impl DataClient {
     pub fn queue_stats(&mut self, object_id: u64) -> Result<QueueStatsResp, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
-        self.call_unary(Opcode::QueueStats, 0)?;
+        self.call_unary(Opcode::QueueStatsV2, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
         let resp = QueueStatsResp {
             queued: r.read_u64()?,
@@ -683,6 +751,7 @@ impl DataClient {
             total_acked: r.read_u64()?,
             total_redelivered: r.read_u64()?,
             single_reader: r.read_bool_u8("single_reader")?,
+            oldest_queued_age: r.read_opt_u64()?.map(Duration::from_millis),
         };
         r.finish()?;
         Ok(resp)

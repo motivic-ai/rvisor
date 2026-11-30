@@ -5,6 +5,11 @@
 //! gVisor (`frontend.go` `ctrlGpuGetIDInfo`, `ctrlClientSystemGetBuildVersion`)
 //! forwards the enumeration controls unexamined (`rmControlSimple`) and lets the
 //! sandbox see every host GPU; this proxy is stricter and filters them.
+//!
+//! The extractor fails generation for a Simple control whose struct names a UUID, GPU id
+//! or client handle (by type or field name) unless its `IDENTITY_FIELDS_HANDLED` entry
+//! says which handler here takes it; identities in fields it cannot recognise (opaque
+//! GSS/BINAPI blobs) are covered only by this handler list.
 
 use core::mem::{offset_of, size_of_val};
 
@@ -147,6 +152,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => self.active_devices(&call, mem),
             c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX => self.p2p_matrix(&call, mem),
             c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS => self.nvlink_status(&call, mem),
+            c::NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO => self.fabric_probe(&call, mem),
             // The subdevice's GPU id, shown virtual.
             c::NV2080_CTRL_CMD_GPU_GET_ID => {
                 type P = Nv2080CtrlGpuGetIdParams;
@@ -816,6 +822,27 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let max = (P::SIZE - list) / INFO;
             let n = (u32_at(out, offset_of!(P, bus_info_list_size)) as usize).min(max);
             guest_bus_info(pci, &mut out[list..list + n * INFO]);
+            Ok(0)
+        })
+    }
+
+    /// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO`: the NVLink fabric's cluster UUID names
+    /// the host's fabric, so the guest sees it zero (gVisor forwards it).
+    fn fabric_probe<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        use crate::abi::structs::{
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParams as V550,
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580 as V580,
+            Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV615 as V615,
+        };
+        let (c_name, size, uuid) = match call.spec.max_payload as usize {
+            V550::SIZE => (V550::C_NAME, V550::SIZE, offset_of!(V550, cluster_uuid)),
+            V580::SIZE => (V580::C_NAME, V580::SIZE, offset_of!(V580, cluster_uuid)),
+            _ => (V615::C_NAME, V615::SIZE, offset_of!(V615, cluster_uuid)),
+        };
+        let len = size_of_val(&V550::default().cluster_uuid);
+        let guest = self.control_params(call, mem, c_name, size)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            out[uuid..uuid + len].fill(0);
             Ok(0)
         })
     }

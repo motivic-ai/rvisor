@@ -541,6 +541,45 @@ HEADER_LITERAL_CONSTS: List[Tuple[str, str]] = [
     ("RM_GSS_LEGACY_MASK", "src/nvidia/interface/deprecated/rmapi_deprecated.h"),
 ]
 
+# Simple commands whose struct has a field named like a UUID, an RM GPU id or a client
+# handle (`identity_fields` in the audit), with why forwarding is sound. Anything new
+# with such a field fails generation until it is handled or justified here. The gate
+# keys on types (`NvProcessorUuid`) and on these names; an identity in a field named
+# otherwise (an opaque blob such as a legacy GSS control's) passes it, and there the
+# guarantee rests on the proxy's handler list alone.
+IDENTITY_FIELDS_HANDLED: Dict[str, str] = {
+    "NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_GET_PROBED_IDS": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_ATTACH_IDS": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_DETACH_IDS": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_GET_PCI_INFO": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_GET_UUID_INFO": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO": "translated by nvidia/controls.rs",
+    "NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX": "translated by nvidia/controls.rs",
+    "NV2080_CTRL_CMD_GPU_GET_ID": "translated by nvidia/controls.rs",
+    "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS": "translated by nvidia/controls.rs (answered only with no enabled link)",
+    "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO": "translated by nvidia/controls.rs (cluster UUID zeroed)",
+    "GT200_DEBUGGER": "hAppClient checked by nvidia/rm_alloc.rs; hDebuggerClient_Obsolete is unused by the driver",
+    "NV_CONFIDENTIAL_COMPUTE": "hClient is unused by the driver (confComputeApiConstruct)",
+    "NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2": "refused by the proxy (is_untranslated_topology_or_isolation_rm_control)",
+    "NVC637_CTRL_CMD_GET_UUID": "MIG only; refused by the proxy (is_untranslated_topology_or_isolation_rm_control)",
+    "NVC638_CTRL_CMD_GET_UUID": "MIG only; refused by the proxy (is_untranslated_topology_or_isolation_rm_control)",
+    "NV_ESC_RM_SHARE": "refused by the proxy (not in is_safe_frontend_simple)",
+    "NV_ESC_RM_MAP_MEMORY_DMA": "graphics/video only; hClient not checked when those are granted",
+    "NV_ESC_RM_UNMAP_MEMORY_DMA": "graphics/video only; hClient not checked when those are granted",
+    "NV_MEMORY_EXPORT": "fabric/IMEX only, not granted",
+    "NV_MEMORY_FABRIC_IMPORTED_REF": "fabric/IMEX only, not granted",
+    "MAXWELL_PROFILER_DEVICE": "profiling only, not granted",
+    "NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND": "graphics only; hClient not checked when granted",
+    "NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER": "ugpuId is an SM's micro-GPU index inside this GPU, not an RM GPU id",
+}
+
 # `const NvProcessorUuid NAME = {{ 16 bytes }};` definitions, emitted as `[u8; 16]`:
 # (name, path in the driver tree).
 SOURCE_UUID_CONSTS: List[Tuple[str, str]] = [
@@ -667,6 +706,7 @@ CODEGEN_NON_UVM_STRUCTS: List[str] = [
     "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS",
     "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS",
     "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
+    "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS",
     "NV0000_CTRL_OS_UNIX_EXPORT_OBJECT",
     "NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS",
     "NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS",
@@ -1090,6 +1130,7 @@ class AstIndex:
                 "has_flexible_array": False,
                 "has_unresolved_record": False,
                 "has_gpu_uuid": False,
+                "identity_fields": [],
                 "flagged_fields": [],
                 "is_simple_safe": True,
             }
@@ -1101,6 +1142,7 @@ class AstIndex:
         has_flexible_array = False
         has_unresolved_record = False
         has_gpu_uuid = False
+        identity: List[str] = []
         flagged: List[Dict[str, str]] = []
 
         direct_inline_recs: List[Dict[str, Any]] = [
@@ -1114,6 +1156,7 @@ class AstIndex:
             nonlocal has_nvp64, has_pointer, has_fd_field, has_flexible_array, has_unresolved_record
             nonlocal has_gpu_uuid
             has_gpu_uuid = has_gpu_uuid or sub["has_gpu_uuid"]
+            identity.extend(sub["identity_fields"])
             has_nvp64 = has_nvp64 or sub["has_nvp64"]
             has_pointer = has_pointer or sub["has_pointer"]
             has_fd_field = has_fd_field or sub["has_fd_field"]
@@ -1160,6 +1203,15 @@ class AstIndex:
             # struct carrying one is not Simple, whatever else it holds.
             if base_qt == "NvProcessorUuid" or "nv_uuid" in self.resolve_typedef_canonical(base_dqt):
                 has_gpu_uuid = True
+            # 4c. By name, what a plain integer or byte array can carry: a UUID, an RM GPU
+            # id, a client handle. A Simple command with one needs a handler or a reason.
+            lname = fname.lower()
+            if (
+                "uuid" in lname
+                or "gpuid" in lname
+                or (base_qt == "NvHandle" and "client" in lname)
+            ):
+                identity.append(fpath)
 
             if base_qt not in ("NvProcessorUuid", "NvHandle", "NvP64"):
                 sub_rec = self.resolve_field_record(ch, rec)
@@ -1218,6 +1270,7 @@ class AstIndex:
             "has_flexible_array": has_flexible_array,
             "has_unresolved_record": has_unresolved_record,
             "has_gpu_uuid": has_gpu_uuid,
+            "identity_fields": identity,
             "flagged_fields": flagged,
             "is_simple_safe": not (
                 has_nvp64
@@ -1745,6 +1798,8 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
     cmd_struct_map = {**non_uvm["cmd_struct_map"], **uvm["cmd_struct_map"]}
 
     # Materialize per-category command specs and run HARD AUDIT GATES!
+    identity_violations: List[str] = []
+
     def build_table(cmds: List[CommandDef], cat_name: str) -> List[Dict[str, Any]]:
         entries: List[Dict[str, Any]] = []
         seen_nums: Dict[int, str] = {}
@@ -1780,6 +1835,10 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
                             f"SIMPLE-IOCTL AUDIT FAILURE [{tag}] {cmd.name} -> {struct_name}: "
                             f"classified as Simple but contains disallowed fields: {audit['flagged_fields']}"
                         )
+                    # HARD AUDIT GATE 1c: identity fields by name need a handler or a reason.
+                    ident = audit.get("identity_fields", [])
+                    if ident and cmd.name not in IDENTITY_FIELDS_HANDLED:
+                        identity_violations.append(f"{cmd.name} -> {struct_name}: {ident}")
                     # HARD AUDIT GATE 1b: a GPU UUID must be checked, so it is never Simple.
                     if audit["has_gpu_uuid"]:
                         raise RuntimeError(
@@ -1836,6 +1895,12 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
     rm_alloc_table = build_table(RM_ALLOC_COMMANDS, "rm_alloc")
     rm_control_table = build_table(RM_CONTROL_COMMANDS, "rm_control")
     uvm_table = build_table(UVM_COMMANDS, "uvm")
+    if identity_violations:
+        raise RuntimeError(
+            f"SIMPLE-IOCTL IDENTITY AUDIT FAILURE [{tag}]: Simple commands with UUID, GPU id "
+            f"or client-handle fields and no entry in IDENTITY_FIELDS_HANDLED:\n  "
+            + "\n  ".join(identity_violations)
+        )
 
     # HARD AUDIT GATE 3: Ensure denied unbounded debug controls are never in rm_control_table
     denied_nums = {all_consts[d] for d, _ in DENIED_UNBOUNDED_CONTROLS if d in all_consts}
@@ -3035,6 +3100,10 @@ typedef struct { unsigned char uuid[16]; } NvProcessorUuid;
 typedef struct { NvProcessorUuid gpuUuid; uint32_t flags; } PerGpu;
 typedef struct { uint64_t base; PerGpu perGpu[4]; uint32_t status; } NestedGpuUuid;
 
+/* 8. Identities by name: a client handle, an RM GPU id, a raw UUID array */
+typedef uint32_t NvHandle;
+typedef struct { NvHandle hParentClient; uint32_t gpuId; unsigned char clusterUuid[16]; } NamedIds;
+
 /* 6. Clean value-only struct with multiple same-line unnamed sub-structs */
 typedef struct {
     struct { uint32_t x; } a; struct { uint64_t y; } b;
@@ -3076,10 +3145,16 @@ typedef struct {
     a7 = audit("NestedGpuUuid")
     assert a7["has_gpu_uuid"], f"NestedGpuUuid missed: {a7}"
 
+    a8 = audit("NamedIds")
+    assert sorted(a8["identity_fields"]) == ["clusterUuid", "gpuId", "hParentClient"], (
+        f"NamedIds missed: {a8}"
+    )
+    assert not a6["identity_fields"], f"CleanSameLineSimple falsely flagged: {a6}"
+
     print(
         "SELF-TEST PASSED: Clang AST fail-closed audit caught MacroUnnamedNvP64, "
         "SameLineUnnamedFd, FlexArrayNvP64, FlexArrayScalar, NestedUnionRawPtr, "
-        "NestedGpuUuid and accepted CleanSameLineSimple."
+        "NestedGpuUuid, NamedIds and accepted CleanSameLineSimple."
     )
     return 0
 

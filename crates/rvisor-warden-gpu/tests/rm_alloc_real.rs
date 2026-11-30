@@ -414,3 +414,29 @@ fn a_mapping_fd_keeps_its_first_context_with_the_drivers_length() {
     );
     assert_eq!(rig.proxy.mmap_length(fd2.guest_fd), Some(0x2000));
 }
+
+#[test]
+fn an_os_event_hangs_only_on_this_guests_clients() {
+    use rvisor_warden_gpu::abi::structs::Nv0005AllocParameters;
+    let rig = Rig::new();
+    let client = client_with_device(&rig);
+    let event_fd = rig.proxy.open_ctl(2).unwrap();
+    let ev = |parent_client: u32| {
+        let p = Nv0005AllocParameters {
+            h_parent_client: NvHandle(parent_client),
+            data: NvP64(u64::from(event_fd.guest_fd.0)),
+            ..Default::default()
+        };
+        rig.alloc(
+            client,
+            DEVICE,
+            0xE1,
+            c::NV01_EVENT_OS_EVENT.raw(),
+            Some(&p.to_bytes()),
+        )
+    };
+    let before = rig.dispatched();
+    assert!(ev(0xBAD0).ret.is_err());
+    assert_eq!(rig.dispatched(), before);
+    assert_eq!(ev(client).handle(), 0xE1);
+}

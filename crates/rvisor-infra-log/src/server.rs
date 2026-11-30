@@ -18,13 +18,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementKind,
-    PlacementRecord, ShardId, WireError, WorkerId,
+    Attempt, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
+    PlacementKind, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
 use crate::error::LogError;
 use crate::log::{
-    CompactionStats, CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome, ShardLog,
+    CompactionStats, CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome,
+    ShardCapabilities, ShardLog, ShardStateMachineVersion,
 };
 use crate::rpc::{
     CONTROL_FRAME_MAGIC, ControlMessage, JobSummary, PendingCreate, RpcError, WorkerSummary,
@@ -429,6 +430,7 @@ impl SharedShardLog {
             summaries.push(JobSummary {
                 job_id: entry.job_id,
                 tenant_id: entry.create_request.tenant_id,
+                runtime: entry.create_request.runtime,
                 state,
                 worker_id,
                 attempt,
@@ -466,6 +468,31 @@ impl SharedShardLog {
         let mut roots = guard.log.live_job_roots();
         roots.sort_unstable_by_key(|r| r.job_id);
         roots
+    }
+
+    /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant (idempotent).
+    pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), LogError> {
+        let mut guard = self.lock_state();
+        let term = guard.log.leader_term();
+        guard
+            .log
+            .record_manifest_owner(term, job_id, manifest)
+            .map(|_| ())
+    }
+
+    /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: &Digest) -> bool {
+        self.lock_state().log.manifest_owned(tenant_id, manifest)
+    }
+
+    /// Return this shard's supported and effective state-machine capabilities.
+    pub fn capabilities(&self) -> ShardCapabilities {
+        self.lock_state().log.capabilities()
+    }
+
+    /// Update the shard's effective state-machine version.
+    pub fn set_state_machine_version(&self, version: ShardStateMachineVersion) {
+        self.lock_state().log.set_state_machine_version(version);
     }
 
     /// Dispatch one incoming [`ControlMessage`] request and construct its reply.
@@ -598,6 +625,27 @@ impl SharedShardLog {
             ControlMessage::LiveJobRoots => ControlMessage::LiveJobRootsReply {
                 roots: self.live_job_roots(),
             },
+            ControlMessage::RecordManifestOwner { job_id, manifest } => {
+                ControlMessage::RecordManifestOwnerReply {
+                    error: self
+                        .record_manifest_owner(job_id, manifest)
+                        .err()
+                        .map(|e| e.to_string()),
+                }
+            }
+            ControlMessage::ManifestOwned {
+                tenant_id,
+                manifest,
+            } => ControlMessage::ManifestOwnedReply {
+                owned: self.manifest_owned(tenant_id, &manifest),
+            },
+            ControlMessage::GetShardCapabilities => {
+                let caps = self.capabilities();
+                ControlMessage::ShardCapabilitiesReply {
+                    supported_version: caps.supported_version,
+                    effective_version: caps.effective_version,
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -608,7 +656,10 @@ impl SharedShardLog {
             | ControlMessage::QueryJobReply { .. }
             | ControlMessage::ListJobsReply { .. }
             | ControlMessage::ListWorkersReply { .. }
-            | ControlMessage::LiveJobRootsReply { .. } => {
+            | ControlMessage::LiveJobRootsReply { .. }
+            | ControlMessage::RecordManifestOwnerReply { .. }
+            | ControlMessage::ManifestOwnedReply { .. }
+            | ControlMessage::ShardCapabilitiesReply { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
                 )));
@@ -1253,4 +1304,63 @@ impl LogClient {
             ))),
         }
     }
+
+    /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant.
+    pub fn record_manifest_owner(
+        &mut self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, RpcError> {
+        match self.round_trip(&ControlMessage::RecordManifestOwner { job_id, manifest })? {
+            ControlMessage::RecordManifestOwnerReply { error } => Ok(error.map_or(Ok(()), Err)),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "record_manifest_owner_reply",
+            ))),
+        }
+    }
+
+    /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(
+        &mut self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, RpcError> {
+        match self.round_trip(&ControlMessage::ManifestOwned {
+            tenant_id,
+            manifest,
+        })? {
+            ControlMessage::ManifestOwnedReply { owned } => Ok(owned),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "manifest_owned_reply",
+            ))),
+        }
+    }
+
+    /// Query the shard server's supported and effective state-machine versions.
+    pub fn get_shard_capabilities(&mut self) -> Result<ShardCapabilities, RpcError> {
+        match self.round_trip(&ControlMessage::GetShardCapabilities)? {
+            ControlMessage::ShardCapabilitiesReply {
+                supported_version,
+                effective_version,
+            } => Ok(ShardCapabilities {
+                supported_version,
+                effective_version,
+            }),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "shard_capabilities_reply",
+            ))),
+        }
+    }
+}
+
+/// Probe a shard peer's `"RVSC"` endpoint for its [`ShardCapabilities`], failing closed to
+/// [`ShardCapabilities::V1`] if the peer is unreachable, closes the connection (as an N-1
+/// server does on unknown `GetShardCapabilities`), or returns a wire error.
+pub fn probe_shard_capabilities(addr: impl ToSocketAddrs, timeout: Duration) -> ShardCapabilities {
+    let Ok(mut client) = LogClient::connect(addr, timeout) else {
+        return ShardCapabilities::V1;
+    };
+    client
+        .get_shard_capabilities()
+        .unwrap_or(ShardCapabilities::V1)
 }

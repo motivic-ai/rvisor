@@ -27,17 +27,27 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 
+use crate::api_client::{
+    ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiIngressTarget,
+    ApiReplicaState, ApiReplicaWakeup, AsyncRemoteSignerConfig, AsyncRemoteSignerPool,
+    HttpRemoteSignBackend, ServiceAuthFeed, ServiceAuthFeedConfig, base64_decode,
+};
 use crate::packet::build_ipv4_tcp_packet;
 use crate::port_blocks::{
     BenchmarkProfile, Decision7BenchmarkReport, PoolConfig, PoolId, PortBlockAllocator,
     run_decision7_benchmark,
 };
-use crate::proxy_tier::{BalancingPolicy, HashKeySource, ServicePool};
+use crate::proxy_tier::{
+    BalancingPolicy, HashKeySource, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
+    ScaleFromZeroCoordinator, ServicePool, WakeupError,
+};
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
     SandboxLocation,
 };
-use crate::service_router::{ServiceAuthConfig, ServiceRouter, ServiceRouterConfig};
+use crate::service_router::{
+    ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, ServiceTlsConfig, TlsKeySource,
+};
 use crate::sni_proxy::{
     InMemorySniDirectory, ProxyV2Header, SniProxyConfig, SniProxyServer, SniTarget,
     build_tls_client_hello,
@@ -426,6 +436,137 @@ fn parse_all_str_flags<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     out
 }
 
+struct ParsedTlsCert {
+    hostname: String,
+    cert_id: u64,
+    cert_chain_der: Vec<Vec<u8>>,
+}
+
+fn decode_cert_chain_bytes(raw: &[u8], path: &str) -> Result<Vec<Vec<u8>>, String> {
+    if raw.is_empty() {
+        return Err(format!("certificate file `{path}` is empty"));
+    }
+    const BEGIN_MARKER: &str = "-----BEGIN CERTIFICATE-----";
+    const END_MARKER: &str = "-----END CERTIFICATE-----";
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.contains(BEGIN_MARKER)
+    {
+        let mut chain = Vec::new();
+        let mut rest = text;
+        while let Some(start_idx) = rest.find(BEGIN_MARKER) {
+            let after_begin = &rest[start_idx + BEGIN_MARKER.len()..];
+            let Some(end_idx) = after_begin.find(END_MARKER) else {
+                return Err(format!(
+                    "malformed PEM certificate in `{path}`: missing `{END_MARKER}`"
+                ));
+            };
+            let b64: String = after_begin[..end_idx]
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let der = base64_decode(&b64)
+                .map_err(|e| format!("invalid base64 in PEM cert `{path}`: {e}"))?;
+            if der.is_empty() {
+                return Err(format!("empty PEM certificate block in `{path}`"));
+            }
+            chain.push(der);
+            rest = &after_begin[end_idx + END_MARKER.len()..];
+        }
+        if chain.is_empty() {
+            return Err(format!("no PEM certificate blocks found in `{path}`"));
+        }
+        return Ok(chain);
+    }
+    Ok(vec![raw.to_vec()])
+}
+
+fn parse_tls_cert_arg(flag: &str, raw: &str) -> Result<ParsedTlsCert, String> {
+    let Some((host_raw, rest)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid {flag} `{raw}` (expected <hostname=cert_id:der_or_pem_path>)"
+        ));
+    };
+    let hostname = host_raw.trim().to_ascii_lowercase();
+    if hostname.is_empty() {
+        return Err(format!("invalid {flag} `{raw}`: empty hostname"));
+    }
+    let Some((cert_id_str, path_str)) = rest.split_once(':') else {
+        return Err(format!(
+            "invalid {flag} `{raw}` (expected <hostname=cert_id:der_or_pem_path>)"
+        ));
+    };
+    let cert_id: u64 = cert_id_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid cert_id in {flag} `{raw}`: {e}"))?;
+    let path = path_str.trim();
+    if path.is_empty() {
+        return Err(format!("invalid {flag} `{raw}`: empty certificate path"));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read certificate file `{path}` for {flag}: {e}"))?;
+    let cert_chain_der = decode_cert_chain_bytes(&bytes, path)?;
+    Ok(ParsedTlsCert {
+        hostname,
+        cert_id,
+        cert_chain_der,
+    })
+}
+
+/// Bridges [`ApiReplicaWakeup`] into the live [`ServicePool`] owned by `ServiceRouter` so that
+/// when `POST /v1/internal/ingress/wakeup` returns a ready replica, the router's pool immediately
+/// receives it and held requests resume without waiting for an external sync loop.
+struct PoolReconcilingWakeup {
+    inner: ApiReplicaWakeup,
+    directory: Arc<ApiIngressDirectory>,
+    pool: Arc<ServicePool>,
+}
+
+impl ReplicaWakeup for PoolReconcilingWakeup {
+    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+        let resp = self
+            .inner
+            .wakeup_service(service_id)
+            .map_err(|e| WakeupError(e.to_string()))?;
+
+        self.directory
+            .observe_directory_version(resp.directory_version);
+        let invalidated_hosts = self.directory.invalidate_service(service_id);
+        for host in &invalidated_hosts {
+            let _ = self.directory.resolve_hostname(host);
+            if let Some(lookup) = self.directory.cached_lookup(host)
+                && let ApiIngressTarget::ReplicaPool(target) = lookup.target
+            {
+                for rep in target.replicas {
+                    if rep.state == ApiReplicaState::Healthy {
+                        self.pool
+                            .upsert_replica_state(rep.job_id, rep.endpoint, true, None);
+                    }
+                }
+            }
+        }
+        // Always ensure the replica explicitly returned by `/v1/internal/ingress/wakeup` is
+        // active on the router's pool even if no hostname was previously cached in `directory`.
+        self.pool
+            .upsert_replica_state(resp.job_id, resp.endpoint, true, None);
+
+        Ok(())
+    }
+}
+
+fn configure_api_client_token(
+    mut client: ApiClientConfig,
+    token: &str,
+    force_bearer: bool,
+) -> ApiClientConfig {
+    if force_bearer || token.starts_with("rvrt_") {
+        client = client.with_bearer_token(token);
+    } else {
+        client = client.with_ingress_signer_token(token);
+    }
+    client
+}
+
 fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
         .unwrap_or("127.0.0.1:0")
@@ -441,6 +582,12 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let worker_threads = parse_u64_flag(args, "--worker-threads").unwrap_or(1) as usize;
     let expect_proxy_v2 = args.iter().any(|a| a == "--expect-proxy-v2");
     let upstream_h2 = args.iter().any(|a| a == "--upstream-h2");
+    let api_host_check = args.iter().any(|a| a == "--api-host-check");
+    let scale_from_zero = args.iter().any(|a| a == "--scale-from-zero");
+    let tls_remote_signer = args.iter().any(|a| a == "--tls-remote-signer");
+    let auth_poll_ms = parse_u64_flag(args, "--auth-poll-ms").unwrap_or(1_000);
+    let host_cache_ttl_ms = parse_u64_flag(args, "--host-cache-ttl-ms");
+    let cold_start_timeout_ms = parse_u64_flag(args, "--cold-start-timeout-ms").unwrap_or(10_000);
     let run_ms = parse_u64_flag(args, "--run-ms");
 
     let policy = match policy_str {
@@ -478,33 +625,237 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         backends.push(addr);
     }
 
+    let tenant_id = parse_u64_flag(args, "--tenant-id").unwrap_or(0);
+    let known_hosts: Vec<String> = parse_all_str_flags(args, "--known-host")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
         .into_iter()
         .map(|t| t.as_bytes().to_vec())
         .collect();
-    let auth = if tokens.is_empty() {
-        ServiceAuthConfig::Public
-    } else {
-        ServiceAuthConfig::BearerTokens(tokens)
+    let public = args.iter().any(|a| a == "--public");
+    let api_addr = parse_str_flag(args, "--api")
+        .map(|raw| {
+            raw.parse::<SocketAddr>()
+                .map_err(|e| format!("invalid --api addr: {e}"))
+        })
+        .transpose()?;
+    if api_addr.is_some() && (public || !tokens.is_empty()) {
+        return Err("--api takes auth from the API: drop --public and --bearer-token".to_owned());
+    }
+    if public && !tokens.is_empty() {
+        return Err("--public and --bearer-token contradict each other: pick one".to_owned());
+    }
+
+    let router_token_flag = parse_str_flag(args, "--router-token");
+    let api_token_flag = parse_str_flag(args, "--api-token");
+    let api_token_file_flag = parse_str_flag(args, "--api-token-file");
+    let token_sources = usize::from(router_token_flag.is_some())
+        + usize::from(api_token_flag.is_some())
+        + usize::from(api_token_file_flag.is_some());
+    if token_sources > 1 {
+        return Err(
+            "specify at most one of --router-token, --api-token, or --api-token-file".to_owned(),
+        );
+    }
+
+    let tls_cert_flags = parse_all_str_flags(args, "--tls-cert");
+    let tls_custom_cert_flags = parse_all_str_flags(args, "--tls-custom-cert");
+    let service_domain = parse_str_flag(args, "--service-domain");
+    if api_host_check && api_addr.is_none() {
+        return Err("--api-host-check requires --api ADDR".to_owned());
+    }
+    if scale_from_zero && api_addr.is_none() {
+        return Err("--scale-from-zero requires --api ADDR".to_owned());
+    }
+    if tls_remote_signer && api_addr.is_none() {
+        return Err("--tls-remote-signer requires --api ADDR".to_owned());
+    }
+    if !tls_remote_signer && (!tls_cert_flags.is_empty() || !tls_custom_cert_flags.is_empty()) {
+        return Err("--tls-cert / --tls-custom-cert require --tls-remote-signer".to_owned());
+    }
+    if tls_remote_signer && tls_cert_flags.is_empty() {
+        return Err(
+            "--tls-remote-signer requires at least one --tls-cert <hostname=cert_id:path>"
+                .to_owned(),
+        );
+    }
+
+    let api_client_cfg = match api_addr {
+        Some(addr) => {
+            let client = ApiClientConfig::new(addr);
+            let client = if let Some(tok) = router_token_flag {
+                configure_api_client_token(client, tok, true)
+            } else if let Some(tok) = api_token_flag {
+                configure_api_client_token(client, tok, false)
+            } else if let Some(path) = api_token_file_flag {
+                let raw = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read --api-token-file `{path}`: {e}"))?;
+                let tok = raw.trim();
+                if tok.is_empty() {
+                    return Err(format!("--api-token-file `{path}` is empty"));
+                }
+                configure_api_client_token(client, tok, false)
+            } else if let Ok(env_tok) = std::env::var("RVISOR_ROUTER_TOKEN")
+                && !env_tok.trim().is_empty()
+            {
+                configure_api_client_token(client, env_tok.trim(), true)
+            } else {
+                client
+            };
+            Some(client)
+        }
+        None => None,
     };
 
-    let pool = Arc::new(ServicePool::new(service_id.clone(), 0, 0, policy, false));
+    let auth_feed = match &api_client_cfg {
+        Some(client) => {
+            let mut cfg = ServiceAuthFeedConfig::new(client.clone(), &service_id, tenant_id);
+            cfg.poll_interval = Duration::from_millis(auth_poll_ms);
+            Some(ServiceAuthFeed::start(cfg).map_err(|e| format!("start service-auth feed: {e}"))?)
+        }
+        None => None,
+    };
+    let auth = match &auth_feed {
+        Some(feed) => feed.auth_config(),
+        None if public => ServiceAuthConfig::Public,
+        None => ServiceAuthConfig::default_for_service(tokens),
+    };
+
+    let pool = Arc::new(ServicePool::new(
+        service_id.clone(),
+        tenant_id,
+        0,
+        policy,
+        scale_from_zero,
+    ));
     for (idx, addr) in backends.iter().enumerate() {
         pool.add_replica(JobId::new(1, (idx as u64) + 1), *addr);
     }
 
+    let api_directory = if api_host_check || scale_from_zero {
+        let client = api_client_cfg
+            .clone()
+            .expect("validated --api required for --api-host-check / --scale-from-zero");
+        let mut dir_cfg = ApiIngressDirectoryConfig::new(client);
+        if let Some(ttl_ms) = host_cache_ttl_ms {
+            let ttl = Duration::from_millis(ttl_ms);
+            dir_cfg = dir_cfg.with_ttls(ttl, ttl);
+        }
+        Some(Arc::new(ApiIngressDirectory::new(dir_cfg)))
+    } else {
+        None
+    };
+
+    let service_hosts = if api_host_check {
+        api_directory
+            .as_ref()
+            .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>)
+    } else {
+        None
+    };
+
+    let scale_from_zero_cfg = if scale_from_zero {
+        let dir = Arc::clone(
+            api_directory
+                .as_ref()
+                .expect("api_directory created for --scale-from-zero"),
+        );
+        let addr = api_addr.expect("validated --api required for --scale-from-zero");
+        let wakeup_client = if let Some(wakeup_tok) = parse_str_flag(args, "--wakeup-token") {
+            ApiClientConfig::new(addr).with_bearer_token(wakeup_tok)
+        } else {
+            api_client_cfg
+                .clone()
+                .expect("api_client_cfg present with --api")
+        };
+        let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
+        let inner_wakeup =
+            ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir), cold_start_timeout);
+        let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(PoolReconcilingWakeup {
+            inner: inner_wakeup,
+            directory: dir,
+            pool: Arc::clone(&pool),
+        });
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout,
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup),
+        ));
+        Some((coord, wakeup))
+    } else {
+        None
+    };
+
+    let tls = if tls_remote_signer {
+        let client = api_client_cfg
+            .clone()
+            .expect("validated --api required for --tls-remote-signer");
+        let mut primary_certs = Vec::with_capacity(tls_cert_flags.len());
+        for raw in &tls_cert_flags {
+            primary_certs.push(parse_tls_cert_arg("--tls-cert", raw)?);
+        }
+        let mut custom_certs = Vec::with_capacity(tls_custom_cert_flags.len());
+        for raw in &tls_custom_cert_flags {
+            custom_certs.push(parse_tls_cert_arg("--tls-custom-cert", raw)?);
+        }
+
+        let backend = Arc::new(HttpRemoteSignBackend::new(client));
+        let signer_pool = Arc::new(
+            AsyncRemoteSignerPool::start(AsyncRemoteSignerConfig::default(), backend)
+                .map_err(|e| format!("start remote signer pool: {e}"))?,
+        );
+
+        let mut primary_iter = primary_certs.into_iter();
+        let primary = primary_iter
+            .next()
+            .expect("validated --tls-cert is non-empty");
+        let mut tls_cfg = ServiceTlsConfig::remote_signer(
+            primary.cert_chain_der,
+            Arc::clone(&signer_pool),
+            tenant_id,
+            primary.hostname,
+            primary.cert_id,
+        );
+        if let Some(domain) = service_domain {
+            tls_cfg = tls_cfg.with_service_domain(domain);
+        }
+        for extra in primary_iter.chain(custom_certs) {
+            let host = extra.hostname;
+            tls_cfg = tls_cfg.with_custom_domain_cert(
+                host.clone(),
+                TlsKeySource::RemoteSigner {
+                    cert_chain_der: extra.cert_chain_der,
+                    signer_pool: Arc::clone(&signer_pool),
+                    tenant_id,
+                    hostname: host,
+                    cert_id: extra.cert_id,
+                },
+            );
+        }
+        Some(tls_cfg)
+    } else {
+        None
+    };
+
     let drain_timeout = Duration::from_millis(drain_timeout_ms);
     let cfg = ServiceRouterConfig {
         service_id: service_id.clone(),
-        tenant_id: 0,
+        tenant_id,
         listen_addr,
         worker_threads: worker_threads.max(1),
-        tls: None,
+        tls,
         expect_proxy_v2,
         auth,
+        service_hosts,
         drain_timeout,
         upstream_h2_prior_knowledge: upstream_h2,
+        scale_from_zero: scale_from_zero_cfg,
         load_ttl: Duration::from_millis(load_ttl_ms),
+        known_hosts,
         ..ServiceRouterConfig::default()
     };
 
@@ -534,7 +885,7 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
-         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> --backend ADDR [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--bearer-token TOK] [--worker-threads N] [--run-ms MS]\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--api-host-check] [--host-cache-ttl-ms MS] [--auth-poll-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\

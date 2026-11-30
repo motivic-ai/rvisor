@@ -442,7 +442,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 None => Vec::new(),
             };
             let is_client = kind.is_none();
-            self.track_alloc(h.root, h.parent, new, kind, &dep_handles)?;
+            if let Err(e) = self.track_alloc(h.root, h.parent, new, kind, &dep_handles) {
+                self.free_untracked(fd, h.root, new);
+                return Err(e);
+            }
             if is_client {
                 let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
                 fds.insert(new, fd.broker_fd);
@@ -493,6 +496,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             None => read_guest(mem, h.params, SIZE)?,
         };
         let n = Nv0005AllocParameters::from_bytes(&nested).map_err(abi_err)?;
+        // The driver hangs the event on `hParentClient`'s `hSrcResource` without an
+        // ownership check (`eventConstruct`): that client must be this guest's.
+        if n.h_parent_client.0 != 0 {
+            self.require_client(n.h_parent_client.0)?;
+        }
         // `data` carries the event fd as a pointer-sized integer.
         let raw =
             i32::try_from(n.data.0).map_err(|_| invalid(format!("event fd {:#x}", n.data.0)))?;
@@ -514,7 +522,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         if read_u32(&staged.primary, h.status_off) == 0 {
             let new = read_u32(&staged.primary, h.new_off);
             let kind = RmObjectKind::EventOsDescriptor { broker_fd: event };
-            self.track_alloc(h.root, h.parent, new, Some(kind), &[])?;
+            if let Err(e) = self.track_alloc(h.root, h.parent, new, Some(kind), &[]) {
+                self.free_untracked(fd, h.root, new);
+                return Err(e);
+            }
         }
         if let Some((_, nested)) = &staged.nested {
             mem.write_bytes(h.params, nested)?;
@@ -561,6 +572,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         mem.write_bytes(addr, &block.bytes)?;
         Ok(ret)
+    }
+
+    /// Frees an object the driver created that the proxy could not record, so nothing
+    /// untracked outlives the call (best effort; the driver frees it with its client
+    /// otherwise).
+    pub(super) fn free_untracked(&self, fd: &PassthroughFd, client: u32, object: u32) {
+        let p = Nvos00Parameters {
+            h_root: crate::abi::NvHandle(client),
+            h_object_parent: crate::abi::NvHandle(0),
+            h_object_old: crate::abi::NvHandle(object),
+            status: 0,
+        };
+        let mut block = StagedBlock::new(p.to_bytes().to_vec());
+        let request = super::staged::nv_iowr(c::NV_ESC_RM_FREE, Nvos00Parameters::SIZE as u32);
+        let _ = self.passthrough.dispatch_block(fd, request, &mut block);
     }
 
     /// Host device instance of the assigned GPU the guest calls `virtual_index`, as the

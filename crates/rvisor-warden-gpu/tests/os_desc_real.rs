@@ -357,3 +357,61 @@ fn ranges_the_driver_or_the_proxy_refuses_leave_nothing_mapped() {
     assert_eq!(os.mem.live_pins(), 0);
     assert_eq!(os.rig.proxy.with_pinned_extents(|t| t.pin_count()), 0);
 }
+
+/// A duplicate in a client another descriptor owns keeps the driver's memory, and so the
+/// pin, after the descriptor of the allocating client closes.
+#[test]
+fn a_duplicate_under_another_descriptor_keeps_the_pin_when_the_first_closes() {
+    use rvisor_warden_gpu::abi::structs::{Nvos55Parameters, Nvos64Parameters};
+    let os = Os::new();
+    let rig = &os.rig;
+    assert_eq!(os.alloc(0x7101, RUN, 0xFFF), (Ok(0), 0));
+
+    // Client C2 on a second control descriptor.
+    let ctl2 = rig.proxy.open_ctl(2).unwrap();
+    rig.put(A, &Nvos64Parameters::default().to_bytes());
+    let req = nv_iowr(c::NV_ESC_RM_ALLOC, 48);
+    let ret = rig
+        .proxy
+        .ioctl(IoctlCaller::Guest, ctl2.guest_fd, req, A, 48, &rig.mem);
+    assert_eq!(ret, Ok(0));
+    let c2 = Nvos64Parameters::from_bytes(&rig.get(A, 48))
+        .unwrap()
+        .h_object_new
+        .0;
+
+    let dup = Nvos55Parameters {
+        h_client: NvHandle(c2),
+        h_parent: NvHandle(c2),
+        h_object: NvHandle(0x7202),
+        h_client_src: NvHandle(os.client),
+        h_object_src: NvHandle(0x7101),
+        ..Default::default()
+    };
+    rig.put(A, &dup.to_bytes());
+    let n = Nvos55Parameters::SIZE;
+    let req = nv_iowr(c::NV_ESC_RM_DUP_OBJECT, n);
+    assert_eq!(
+        rig.proxy
+            .ioctl(IoctlCaller::Guest, ctl2.guest_fd, req, A, n, &rig.mem),
+        Ok(0)
+    );
+
+    rig.proxy.close_fd(rig.ctl.guest_fd).unwrap();
+    assert_eq!(os.kind(0x7101), None);
+    let dup_kind = rig.proxy.with_object_tree(|t| {
+        t.get(RmClientHandle(c2), RmObjectHandle(0x7202))
+            .map(|n| n.kind)
+    });
+    assert!(matches!(
+        dup_kind,
+        Some(RmObjectKind::HostPinnedMemory { .. })
+    ));
+    assert_eq!((os.maps().len(), os.mem.live_pins()), (1, 1));
+    assert_eq!(rig.proxy.with_pinned_extents(|t| t.pin_count()), 1);
+
+    // The last handle goes with C2's descriptor.
+    rig.proxy.close_fd(ctl2.guest_fd).unwrap();
+    assert_eq!((os.maps().len(), os.mem.live_pins()), (0, 0));
+    assert_eq!(rig.proxy.with_pinned_extents(|t| t.pin_count()), 0);
+}

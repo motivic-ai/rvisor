@@ -140,13 +140,13 @@ impl BrokerTransport for ReplayBroker {
         Ok(r.ret as i32)
     }
     fn import_fd(&self, _: u32) -> Result<BrokerFdId, PassthroughError> {
-        Err(PassthroughError::InvalidArgument("replay".into()))
+        Err(PassthroughError::InvalidArgument(REPLAY_NO_FDS.into()))
     }
     fn export_fd(&self, _: BrokerFdId) -> Result<u32, PassthroughError> {
-        Err(PassthroughError::InvalidArgument("replay".into()))
+        Err(PassthroughError::InvalidArgument(REPLAY_NO_FDS.into()))
     }
     fn map_transient(&self, _: ExtentRun, _: Prot) -> Result<TransientMapping, PassthroughError> {
-        Err(PassthroughError::InvalidArgument("replay".into()))
+        Err(PassthroughError::InvalidArgument(REPLAY_NO_MAP.into()))
     }
     fn unmap_transient(&self, _: TransientMapId) -> Result<(), PassthroughError> {
         Ok(())
@@ -421,6 +421,17 @@ fn scrub(msg: &str) -> String {
     out
 }
 
+const REPLAY_NO_FDS: &str = "the replay passes no descriptors";
+const REPLAY_NO_MAP: &str = "the replay maps no guest memory";
+
+/// Errors the replay causes rather than the proxy's policy: what the replay broker and
+/// memory cannot do (the last is `GuestMemory::backing`'s default answer).
+const HARNESS: [&str; 3] = [
+    REPLAY_NO_FDS,
+    REPLAY_NO_MAP,
+    "guest memory has no region backing",
+];
+
 fn verdict_of(err: &PassthroughError, reached: bool, missed: bool) -> String {
     let stage = if reached {
         "after the driver"
@@ -439,9 +450,10 @@ fn verdict_of(err: &PassthroughError, reached: bool, missed: bool) -> String {
         PassthroughError::GuestMemoryFault { .. } if missed => {
             format!("NOT CAPTURED (proxy read memory the recorder did not follow, {stage})")
         }
-        PassthroughError::DeviceNotAssigned(_) => {
-            format!("REJECTED {stage}: DeviceNotAssigned (a native trace carries host ids)")
+        PassthroughError::InvalidArgument(m) if HARNESS.iter().any(|h| m.starts_with(h)) => {
+            format!("NOT JUDGED ({m}, {stage})")
         }
+        PassthroughError::DeviceNotAssigned(_) => format!("REJECTED {stage}: DeviceNotAssigned"),
         PassthroughError::ValidationFailed(m) => {
             format!("REJECTED {stage}: ValidationFailed: {}", scrub(m))
         }
@@ -567,6 +579,9 @@ impl Audit<'_> {
         };
         let (guest, verdict) = match opened {
             Some(Ok(f)) => (Some(f.guest_fd), "ok".to_string()),
+            Some(Err(_)) if matches!(node, Node::Caps(_)) => {
+                (None, "REJECTED: no MIG slice assigned".to_string())
+            }
             Some(Err(e)) => (None, verdict_of(&e, false, false)),
             None => (None, "NO PROXY DEVICE".to_string()),
         };
@@ -588,11 +603,14 @@ impl Audit<'_> {
         if let Some(freed) = d.freed
             && !verdict.0.starts_with("handled")
         {
-            verdict.0 += &match self.classes.get(&freed) {
-                Some(&u32::MAX) => " [object made by a dup or heap call]".to_string(),
-                Some(class) if freed.0 == freed.1 => format!(" [client, class {class:#06x}]"),
-                Some(class) => format!(" [object of class {class:#06x}]"),
-                None => " [object the trace never shows created]".to_string(),
+            verdict.0 = match self.classes.get(&freed) {
+                // The replay could not seed what it never saw made: not the proxy's refusal.
+                None => "NOT JUDGED (frees an object the trace never shows created)".to_string(),
+                Some(&u32::MAX) => verdict.0 + " [object made by a dup or heap call]",
+                Some(class) if freed.0 == freed.1 => {
+                    format!("{} [client, class {class:#06x}]", verdict.0)
+                }
+                Some(class) => format!("{} [object of class {class:#06x}]", verdict.0),
             };
         }
         let native_ok = ret >= 0 && d.status.is_none_or(|s| s == 0);
@@ -1080,7 +1098,6 @@ pub struct Row {
     pub sizes: String,
     pub params: String,
     pub verdicts: String,
-    pub handled: bool,
     gvisor: Option<(&'static str, u64)>,
     in_abi: bool,
 }
@@ -1205,6 +1222,8 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
                 a.parents.insert(pid, *parent);
                 a.procs.entry(pid).or_default();
             }
+            // A vfork child that ran a hook can make its parent look like its child.
+            Event::Fork { parent } if a.parents.get(parent) == Some(&pid) => {}
             Event::Fork { parent } => {
                 a.parents.insert(pid, *parent);
                 let inherited = a.procs.get(parent).cloned().unwrap_or_default();
@@ -1219,6 +1238,11 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
                     a.install(pid, *fd, node);
                 }
             }
+            Event::Adopt { fd, path }
+                if a.procs
+                    .get(&pid)
+                    .and_then(|t| t.get(fd))
+                    .is_some_and(|f| f.node == resolve(&cfg.aliases, path)) => {}
             Event::Adopt { fd, path } => {
                 let node = resolve(&cfg.aliases, path);
                 a.opens.entry(node.label()).or_default()[2] += 1;
@@ -1302,7 +1326,6 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
                 sizes: list(&s.sizes),
                 params: list(&s.nested_sizes),
                 verdicts: counts(&s.verdicts),
-                handled: s.verdicts.keys().all(|v| v.starts_with("handled")),
                 gvisor: key.gvisor(),
                 in_abi: a.in_abi(key),
             }
@@ -1386,8 +1409,13 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             .next()
             .expect("a call comes from some trace");
         // Not judged: the proxy read memory the recorder did not capture.
-        let is_unjudged = verdicts.iter().any(|v| v.starts_with("NOT CAPTURED"));
-        let is_denied = !is_unjudged && hits.iter().flatten().any(|r| !r.handled);
+        // Not judged: the replay, not the proxy, could not answer (memory the recorder did
+        // not capture, or what the replay broker cannot do). A refusal anywhere still counts.
+        let not_judged = |v: &&str| v.starts_with("NOT CAPTURED") || v.starts_with("NOT JUDGED");
+        let is_denied = verdicts
+            .iter()
+            .any(|v| !v.starts_with("handled") && !not_judged(v));
+        let is_unjudged = !is_denied && verdicts.iter().any(not_judged);
         denied += usize::from(is_denied);
         unjudged += usize::from(is_unjudged);
         let gv = match (gvisor, first.gvisor) {

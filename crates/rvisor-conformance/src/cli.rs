@@ -10,9 +10,13 @@ use std::time::Duration;
 use crate::builder::{BuildConfig, BuildStatus, build_suite, format_duration_ms};
 use crate::catalog::{Catalog, Category, Preset, Tier};
 use crate::elf::{Arch, verify_static_elf};
-use crate::matrix::{ComparisonMatrix, HostMetadata, MatrixDiff, PassMatrix, RunnerColumn};
+use crate::matrix::{
+    ComparisonDiff, ComparisonMatrix, HostMetadata, LoadedMatrix, PassMatrix, RunnerColumn,
+    RvisorPlatformColumn,
+};
 use crate::runner::{
-    RunConfig, RunnerKind, WardenMode, resolve_rvisor_platform, run_suite, validate_runner,
+    RunConfig, RunnerKind, WardenMode, parse_rvisor_platforms, resolve_rvisor_platform, run_suite,
+    validate_runner,
 };
 use crate::triage::{TriageConfig, run_triage};
 
@@ -48,7 +52,7 @@ pub fn print_usage() {
          \x20 rvisor-conformance catalog --gvisor-dir <path> [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--json] [--out <file>]\n\
          \x20 rvisor-conformance presets\n\
          \x20 rvisor-conformance build   --gvisor-dir <path> [--out-dir <dir>] [--cache-dir <dir>] [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--jobs <n>] [--cxx <compiler>] [--force] [--rebuild-deps]\n\
-         \x20 rvisor-conformance run     [--bins-dir <dir>] [--runner native|rvisor|runsc] [--compare-runners native,runsc,rvisor|all] [--warden-bin <path>] [--warden-mode direct|control-socket] [--rvisor-platform systrap|kvm|ptrace|auto] [--runsc-bin <path>] [--runsc-platform <plat>] [--jobs <n>] [--timeout <secs>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--gtest-filter <pat>] [--matrix-md <path>] [--matrix-json <path>] [--compare <baseline.json>] [--fail-on-regression] [--no-verify-static]\n\
+         \x20 rvisor-conformance run     [--bins-dir <dir>] [--runner native|rvisor|runsc] [--compare-runners native,runsc,rvisor|all] [--warden-bin <path>] [--warden-mode direct|control-socket] [--rvisor-platform systrap|kvm|ptrace|auto] [--rvisor-platforms <csv>] [--busybox <path>] [--runsc-bin <path>] [--runsc-platform <plat>] [--jobs <n>] [--timeout <secs>] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--gtest-filter <pat>] [--matrix-md <path>] [--matrix-json <path>] [--compare <baseline.json>] [--fail-on-regression] [--no-verify-static]\n\
          \x20 rvisor-conformance compare [--native <json>] [--runsc <json>] [--rvisor <json>] [--native-reason <str>] [--runsc-reason <str>] [--rvisor-reason <str>] [--out-md <path>] [--out-json <path>]\n\
          \x20 rvisor-conformance diff    <baseline.json> <current.json> [--fail-on-regression]\n\
          \x20 rvisor-conformance verify  <binary-or-dir> [--arch x86_64|aarch64]\n\
@@ -314,6 +318,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut warden_bin: Option<PathBuf> = None;
     let mut warden_mode = WardenMode::Direct;
     let mut rvisor_platform: Option<String> = None;
+    let mut rvisor_platforms: Option<String> = None;
+    let mut busybox = default_target_dir()
+        .join("fixtures")
+        .join(format!("{}-linux-musl", arch.as_str()))
+        .join("busybox");
+    let mut busybox_flag = false;
     let mut runsc_bin = PathBuf::from("runsc");
     let mut runsc_platform: Option<String> = None;
     let mut jobs = std::thread::available_parallelism()
@@ -351,6 +361,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
             "--rvisor-platform" => {
                 rvisor_platform = Some(next_arg(args, &mut i, "--rvisor-platform")?.to_string());
+            }
+            "--rvisor-platforms" => {
+                rvisor_platforms = Some(next_arg(args, &mut i, "--rvisor-platforms")?.to_string());
+            }
+            "--busybox" => {
+                busybox = PathBuf::from(next_arg(args, &mut i, "--busybox")?);
+                busybox_flag = true;
             }
             "--runsc-bin" => {
                 runsc_bin = PathBuf::from(next_arg(args, &mut i, "--runsc-bin")?);
@@ -408,15 +425,44 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
 
+    if rvisor_platform.is_some() && rvisor_platforms.is_some() {
+        return Err("cannot specify both `--rvisor-platform` and `--rvisor-platforms`".into());
+    }
+    let wants_rvisor = match &compare_runners {
+        Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
+        None => runner_name == "rvisor",
+    };
     if let Some(p) = &rvisor_platform {
-        let wants_rvisor = match &compare_runners {
-            Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
-            None => runner_name == "rvisor",
-        };
         if !wants_rvisor {
             return Err("`--rvisor-platform` only applies to the rvisor runner".into());
         }
         resolve_rvisor_platform(Some(p))?;
+    }
+    let parsed_rvisor_platforms: Option<Vec<String>> = if let Some(spec) = &rvisor_platforms {
+        if !wants_rvisor {
+            return Err("`--rvisor-platforms` only applies to the rvisor runner".into());
+        }
+        Some(parse_rvisor_platforms(spec)?)
+    } else {
+        None
+    };
+    if busybox_flag {
+        if !wants_rvisor || warden_mode != WardenMode::Direct {
+            return Err("`--busybox` only applies to the rvisor runner in direct mode".into());
+        }
+        if !busybox.is_file() {
+            return Err(format!("`--busybox`: no file at {}", busybox.display()));
+        }
+    }
+
+    if compare_runners.is_none()
+        && let Some(plats) = &parsed_rvisor_platforms
+    {
+        if plats.len() > 1 {
+            compare_runners = Some("rvisor".to_string());
+        } else if let Some(single) = plats.first() {
+            rvisor_platform = Some(single.clone());
+        }
     }
 
     if let Some(spec) = compare_runners {
@@ -465,47 +511,66 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 platform: runsc_platform.clone(),
             }),
         )?;
-        let rvisor_col = run_one_col(
-            "rvisor",
+
+        let make_rvisor_runner = |plat: Option<String>| -> Result<RunnerKind, String> {
             warden_bin.clone().map_or_else(
                 || Err("rvisor-warden not supplied (`--warden-bin` omitted)".into()),
                 |wb| {
                     Ok(RunnerKind::Rvisor {
                         warden_bin: wb,
                         mode: warden_mode,
-                        platform: rvisor_platform.clone(),
+                        platform: plat,
+                        busybox: Some(busybox.clone()),
                     })
                 },
-            ),
-        )?;
+            )
+        };
 
-        let cmp = ComparisonMatrix::new(native_col, runsc_col, rvisor_col);
+        let cmp = match parsed_rvisor_platforms {
+            Some(plats) if plats.len() > 1 => {
+                let mut rvisor_cols = Vec::with_capacity(plats.len());
+                for plat in plats {
+                    let col = run_one_col("rvisor", make_rvisor_runner(Some(plat.clone())))?;
+                    rvisor_cols.push(RvisorPlatformColumn {
+                        platform: plat,
+                        column: col,
+                    });
+                }
+                ComparisonMatrix::new_multi_platform(native_col, runsc_col, rvisor_cols)
+            }
+            other => {
+                let single_plat = other.and_then(|mut p| p.pop()).or(rvisor_platform);
+                let rvisor_col = run_one_col("rvisor", make_rvisor_runner(single_plat))?;
+                ComparisonMatrix::new(native_col, runsc_col, rvisor_col)
+            }
+        };
+
         println!("\n{}", cmp.format_text_summary());
 
+        let kind_label = if cmp.is_multi_platform() {
+            "multi-platform"
+        } else {
+            "3-column"
+        };
         if let Some(json_path) = &matrix_json {
             cmp.save_json(json_path)?;
             println!(
-                "  Wrote 3-column JSON comparison to {}",
+                "  Wrote {kind_label} JSON comparison to {}",
                 json_path.display()
             );
         }
         if let Some(md_path) = &matrix_md {
             cmp.save_markdown(md_path)?;
             println!(
-                "  Wrote 3-column Markdown comparison to {}",
+                "  Wrote {kind_label} Markdown comparison to {}",
                 md_path.display()
             );
         }
 
         if let Some(base_path) = &compare_path {
-            let baseline = PassMatrix::load_json(base_path)?;
-            let target_matrix = cmp
-                .rvisor
-                .matrix()
-                .or_else(|| cmp.native.matrix())
-                .or_else(|| cmp.runsc.matrix())
-                .ok_or("no measured runner column available to diff against baseline")?;
-            let diff = MatrixDiff::compare(&baseline, target_matrix);
+            let baseline = LoadedMatrix::load_json(base_path)?;
+            let current = LoadedMatrix::Comparison(Box::new(cmp));
+            let diff = ComparisonDiff::compare(&baseline, &current)?;
             println!("\n{}", diff.format_text());
             if fail_on_regression && diff.has_regressions() {
                 return Err("conformance regression detected against baseline".into());
@@ -524,6 +589,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 warden_bin: wb,
                 mode: warden_mode,
                 platform: rvisor_platform,
+                busybox: Some(busybox),
             }
         }
         "runsc" => RunnerKind::Runsc {
@@ -591,8 +657,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(base_path) = &compare_path {
-        let baseline = PassMatrix::load_json(base_path)?;
-        let diff = MatrixDiff::compare(&baseline, &matrix);
+        let baseline = LoadedMatrix::load_json(base_path)?;
+        let current = LoadedMatrix::Single(Box::new(matrix));
+        let diff = ComparisonDiff::compare(&baseline, &current)?;
         println!("\n{}", diff.format_text());
         if fail_on_regression && diff.has_regressions() {
             return Err("conformance regression detected against baseline".into());
@@ -727,9 +794,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
                 .into(),
         );
     }
-    let baseline = PassMatrix::load_json(&paths[0])?;
-    let current = PassMatrix::load_json(&paths[1])?;
-    let diff = MatrixDiff::compare(&baseline, &current);
+    let baseline = LoadedMatrix::load_json(&paths[0])?;
+    let current = LoadedMatrix::load_json(&paths[1])?;
+    let diff = ComparisonDiff::compare(&baseline, &current)?;
     print!("{}", diff.format_text());
     if fail_on_regression && diff.has_regressions() {
         return Err("conformance regression detected against baseline".into());

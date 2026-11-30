@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,10 @@ use rvisor_rpc::edge::{
 use crate::console::{AttachOptions, CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput};
 use crate::error::{Error, Result};
 use crate::http::{HttpResponse, HttpTransport, ParsedBaseUrl};
+use crate::ingress_certs::{
+    AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
+    validate_ingress_segment,
+};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::rpc::{
     RpcSettings, RpcTransport, info_from_create, info_from_record, is_rpc_url, proto_error,
@@ -18,14 +23,15 @@ use crate::rpc::{
 };
 use crate::types::{
     AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
-    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_URL,
-    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
-    ExecRequest, ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxResponse,
-    FrontendSandboxesResponse, FrontendWorkersResponse, HealthResponse, IngressLookupResponse,
-    IngressRouteRecord, IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse,
-    TenantQuotaSnapshot, TenantRecord, TerminateOutcome, TerminateResponse,
-    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, encode_hex, format_job_id,
-    generate_request_id, parse_kv_lines, validate_path_segment,
+    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY,
+    ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT,
+    ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
+    FrontendQuotasResponse, FrontendSandboxResponse, FrontendSandboxesResponse,
+    FrontendWorkersResponse, HealthResponse, IngressLookupResponse, IngressRouteRecord,
+    IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot,
+    TenantRecord, TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions,
+    WorkerInfo, encode_hex, format_job_id, generate_request_id, parse_kv_lines,
+    validate_path_segment,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,6 +70,24 @@ where
     get_var(key)
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+}
+
+/// Read an API key file: one key, surrounding whitespace trimmed.
+pub fn read_api_key_file(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        Error::InvalidConfig(format!(
+            "cannot read API key file `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    let key = text.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return Err(Error::InvalidConfig(format!(
+            "API key file `{}` must hold one key without whitespace",
+            path.display()
+        )));
+    }
+    Ok(key.to_owned())
 }
 
 /// Resolve the API base URL from the current process environment.
@@ -110,8 +134,8 @@ impl ClientConfig {
 
     /// Construct configuration from canonical environment variables:
     /// `RVISOR_API_URL` (fallback `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`),
-    /// optional `RVISOR_API_KEY`, and optional `RVISOR_RPC_URL` (+ `RVISOR_RPC_CA_CERT`,
-    /// `RVISOR_RPC_SERVER_NAME`).
+    /// optional `RVISOR_API_KEY` (or `RVISOR_API_KEY_FILE`), and optional `RVISOR_RPC_URL`
+    /// (+ `RVISOR_RPC_CA_CERT`, `RVISOR_RPC_SERVER_NAME`).
     pub fn from_env() -> Result<Self> {
         Self::from_env_with(|k| std::env::var(k).ok(), None, None)
     }
@@ -153,7 +177,13 @@ impl ClientConfig {
         };
         let api_key = match api_key_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(k) => Some(k.to_owned()),
-            None => resolve_api_key_with(&mut get_var),
+            None => match resolve_api_key_with(&mut get_var) {
+                Some(k) => Some(k),
+                None => get_var(ENV_API_KEY_FILE)
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| read_api_key_file(Path::new(p.trim())))
+                    .transpose()?,
+            },
         };
         Ok(Self {
             base_url,
@@ -531,7 +561,7 @@ impl Client {
             u8::from(options.kill_on_close)
         );
         match self.http()?.upgrade(&path, CONSOLE_PROTOCOL)? {
-            Ok(reader) => ConsoleSession::new(reader),
+            Ok(reader) => ConsoleSession::new(reader, options.heartbeat_timeout),
             Err(resp) => {
                 ensure_success(&path, &resp, &[])?;
                 Err(Error::Protocol(format!(
@@ -558,8 +588,9 @@ impl Client {
         })
     }
 
-    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state
-    /// or `options.timeout` expires.
+    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal state
+    /// (`exited`, `failed`, `missing`), enters `region_blackout` (unless
+    /// `options.wait_through_blackout` is `true`), or `options.timeout` expires.
     pub fn wait_for_exit(&self, id: JobId, options: WaitOptions) -> Result<SandboxInfo> {
         let deadline = options.timeout.map(|d| Instant::now() + d);
         let poll_interval = if options.poll_interval.is_zero() {
@@ -570,7 +601,7 @@ impl Client {
 
         loop {
             let info = self.get_sandbox(id)?;
-            if info.is_exited() {
+            if info.is_terminal() || (info.is_region_blackout() && !options.wait_through_blackout) {
                 return Ok(info);
             }
             if let Some(dl) = deadline {
@@ -930,16 +961,117 @@ impl Client {
         let val = parse_json(resp.body_str()?.trim())?;
         CustomDomainRecord::from_json_value(&val)
     }
+
+    // -----------------------------------------------------------------------
+    // M6 Ingress TLS Certificates & ACME HTTP-01 Challenges
+    // -----------------------------------------------------------------------
+
+    /// `PUT /v1/ingress/acme/<hostname>/<token>` — publish an ACME HTTP-01 challenge response.
+    pub fn set_acme_http01(
+        &self,
+        hostname: &str,
+        token: &str,
+        key_authorization: &str,
+    ) -> Result<AcmeChallengeRecord> {
+        let host = validate_ingress_segment(hostname, "hostname")?;
+        let tok = validate_ingress_segment(token, "token")?;
+        if key_authorization.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "key_authorization must not be empty".into(),
+            ));
+        }
+        let path = format!("/v1/ingress/acme/{host}/{tok}");
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "key_authorization".into(),
+            JsonValue::from(key_authorization),
+        );
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("PUT", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        AcmeChallengeRecord::from_json_value(&val)
+    }
+
+    /// `GET /v1/ingress/acme/<hostname>/<token>` — look up an ACME HTTP-01 challenge (admin/edge).
+    pub fn lookup_acme_http01(&self, hostname: &str, token: &str) -> Result<AcmeChallengeRecord> {
+        let host = validate_ingress_segment(hostname, "hostname")?;
+        let tok = validate_ingress_segment(token, "token")?;
+        let path = format!("/v1/ingress/acme/{host}/{tok}");
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        AcmeChallengeRecord::from_json_value(&val)
+    }
+
+    /// `POST /v1/ingress/certs` — store an ingress TLS certificate (custom domain or admin wildcard).
+    pub fn store_ingress_cert(&self, req: &StoreCertificateRequest) -> Result<CertificateMetadata> {
+        let path = "/v1/ingress/certs";
+        let payload = req.to_json_value()?.to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(path, &resp, &[200, 201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CertificateMetadata::from_json_value(&val)
+    }
+
+    /// `GET /v1/ingress/certs[?tenant_id=<id>]` — list stored ingress TLS certificate metadata.
+    ///
+    /// Pass `Some(0)` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to list platform wildcard
+    /// certificates.
+    pub fn list_ingress_certs(&self, tenant_id: Option<u64>) -> Result<CertificateList> {
+        let path = match tenant_id {
+            Some(tid) => format!("/v1/ingress/certs?tenant_id={tid}"),
+            None => "/v1/ingress/certs".to_owned(),
+        };
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CertificateList::from_json_value(&val)
+    }
+
+    /// `GET /v1/ingress/certs/<cert_id>[?tenant_id=<id>]` — fetch metadata for one certificate.
+    ///
+    /// Pass `Some(0)` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to fetch a platform wildcard
+    /// certificate.
+    pub fn get_ingress_cert(
+        &self,
+        cert_id: u64,
+        tenant_id: Option<u64>,
+    ) -> Result<CertificateMetadata> {
+        if cert_id == 0 {
+            return Err(Error::InvalidInput(
+                "cert_id must be a non-zero unsigned integer".into(),
+            ));
+        }
+        let path = match tenant_id {
+            Some(tid) => format!("/v1/ingress/certs/{cert_id}?tenant_id={tid}"),
+            None => format!("/v1/ingress/certs/{cert_id}"),
+        };
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CertificateMetadata::from_json_value(&val)
+    }
 }
 
-/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, or deadline;
-/// requests using those stay on HTTP.
+/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, deadline,
+/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
         && req.job_id.is_none()
         && req.manifest_digest.is_none()
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
+        && req.within_ms.is_none()
+        && req.argv.is_none()
+        && req.env.is_none()
+        && req.tty.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
