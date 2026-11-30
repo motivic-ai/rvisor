@@ -16,13 +16,16 @@
 use rvisor_ring as _;
 
 pub mod bare;
+pub mod cgroup;
 pub mod cli;
 pub mod console;
 pub mod exposure;
 pub mod family_hook;
 pub mod hooks;
+pub mod image_build;
 pub mod imds;
 pub mod journal;
+pub mod live_upgrade;
 pub mod net;
 pub mod peer_auth;
 pub mod pool;
@@ -33,6 +36,11 @@ pub mod telemetry;
 pub mod wire;
 pub mod worker;
 
+pub use cgroup::{
+    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, DEFAULT_WARDEN_MEMORY_RESERVE_MIB,
+    EnabledControllers, PsiLine, PsiMetrics, detect_delegated_cgroup_root, job_cgroup_dir_name,
+    parse_psi_pressure, read_cgroup_telemetry,
+};
 pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
@@ -42,16 +50,28 @@ pub use exposure::{
 pub use family_hook::{DEFAULT_SNAPSHOT_LEASE_TTL_MS, FamilyHookStats, FamilyRegistrySnapshotHook};
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
-    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
-    MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
+    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC, JobLifecycleHook,
+    JobSpawnContext, MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
     SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
     TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
     is_image_build_spec_envelope, validate_tls13_server_verify_payload,
+};
+pub use image_build::{
+    CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,
+    ImageBuildOutcome, ImageBuildStats, MAX_IMAGE_BUILD_SPEC_BYTES, exit_record_for_build,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
 };
+pub use live_upgrade::{
+    HANDOVER_ACK_MAGIC, HANDOVER_ENVELOPE_MAGIC, HANDOVER_FORMAT_VERSION, HandoverAck,
+    HandoverEnvelope, HandoverJobRecord, JobRunLayout, MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS,
+    MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver, WorkerUpgradeCoordinator,
+    WorkerUpgradeState, format_job_dir_name, parse_job_dir_name, scan_job_run_dirs,
+};
+#[cfg(unix)]
+pub use live_upgrade::{recv_handover, send_handover, send_handover_ack};
 pub use net::{EgressUplinkMode, NetConfig};
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};

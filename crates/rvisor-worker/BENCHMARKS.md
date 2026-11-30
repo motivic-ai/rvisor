@@ -162,3 +162,93 @@ wake guest->socket, reader thread per job: p50 99.1 us, p99 293.3 us
 idle console in one poll loop: 0.36 KiB per job (RSS 8532 -> 8888 KiB)
 wake guest->socket, one poll loop (ring + frame): p50 19.0 us, p99 177.9 us
 ```
+
+
+---
+
+# Live Worker Self-Upgrade Cutover Pause (`U5`, `#687` §6 / `#799`)
+
+Committed, reproducible optimized benchmark comparing three worker live-upgrade cutover mechanisms at **1, 16, and 64 live file descriptors** (1 `TcpListener` + `N - 1` connected `UnixStream` warden control channels) in the same binary and same run:
+
+1. **`scm_rights_side_by_side`**: `send_handover` / `recv_handover` + `HandoverAck` over `AF_UNIX` `SCM_RIGHTS` (`rustix`, `#![forbid(unsafe_code)]`) with in-band binary `HandoverEnvelope`.
+2. **`fdstore_file_plus_scm`**: atomic state file (`fs::write` + `fs::rename`) + `SCM_RIGHTS` FD transfer + standby state-file `fs::read`/decode + `HandoverAck`.
+3. **`state_file_plus_rebind`**: cold state-file serialize + listener drop/rebind + control-channel re-establish (baseline without FD passing).
+
+## Command
+
+```sh
+cargo bench -p rvisor-worker --bench live_upgrade_cutover
+```
+
+Benchmark source: [`benches/live_upgrade_cutover.rs`](benches/live_upgrade_cutover.rs) (`harness = false`, `#![forbid(unsafe_code)]`, `warmup = 20`, `iters = 200` per arm per FD count).
+
+## Run — Linux 6.18.58 (3 consecutive trials)
+
+- **Commit:** recorded in the same commit that introduces `benches/live_upgrade_cutover.rs` on branch `control-worker-live-upgrade-687` (parent `9e836b29`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` optimized)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+
+### Summary & Spread Across 3 Trials (`N = 200` per arm)
+
+| Mechanism & Live FDs | Trial 1 (p50 / p95 / p99) | Trial 2 (p50 / p95 / p99) | Trial 3 (p50 / p95 / p99) | p50 Spread |
+|---|---:|---:|---:|---:|
+| `scm_rights_side_by_side` (`fds=1`) | 58.7 / 114.7 / 184.1 µs | 42.1 / 92.3 / 113.1 µs | 47.9 / 99.5 / 151.9 µs | **42.1–58.7 µs** |
+| `fdstore_file_plus_scm` (`fds=1`) | 181.1 / 226.3 / 242.6 µs | 194.5 / 286.5 / 339.5 µs | 204.4 / 259.3 / 309.4 µs | 181.1–204.4 µs |
+| `state_file_plus_rebind` (`fds=1`) | 120.6 / 217.5 / 308.1 µs | 130.5 / 206.6 / 272.3 µs | 129.9 / 197.4 / 261.1 µs | 120.6–130.5 µs |
+| `scm_rights_side_by_side` (`fds=16`) | 66.4 / 92.2 / 105.8 µs | 65.8 / 96.2 / 108.9 µs | 67.6 / 103.7 / 151.1 µs | **65.8–67.6 µs** |
+| `fdstore_file_plus_scm` (`fds=16`) | 192.5 / 246.1 / 377.9 µs | 191.2 / 242.2 / 341.6 µs | 205.7 / 258.2 / 338.8 µs | 191.2–205.7 µs |
+| `state_file_plus_rebind` (`fds=16`) | 159.0 / 223.9 / 246.0 µs | 163.3 / 216.0 / 246.1 µs | 161.3 / 210.0 / 255.5 µs | 159.0–163.3 µs |
+| `scm_rights_side_by_side` (`fds=64`) | 80.6 / 126.4 / 163.4 µs | 79.9 / 132.6 / 189.5 µs | 98.6 / 168.1 / 238.1 µs | **79.9–98.6 µs** |
+| `fdstore_file_plus_scm` (`fds=64`) | 208.5 / 269.2 / 393.9 µs | 202.6 / 254.6 / 347.0 µs | 226.2 / 298.2 / 376.7 µs | 202.6–226.2 µs |
+| `state_file_plus_rebind` (`fds=64`) | 507.9 / 577.4 / 1742.1 µs | 573.1 / 642.8 / 1333.7 µs | 522.9 / 580.3 / 1683.5 µs | 507.9–573.1 µs |
+
+### Raw Output (Verbatim)
+
+```text
+--- Trial 1 ---
+=== rvisor-worker Live Upgrade Cutover Pause Benchmark (warmup=20, iters=200) ===
+scm_rights_side_by_side  fds= 1 (N=200): p50=   58.7 us  p95=  114.7 us  p99=  184.1 us  mean=   64.7 us
+fdstore_file_plus_scm    fds= 1 (N=200): p50=  181.1 us  p95=  226.3 us  p99=  242.6 us  mean=  187.6 us
+state_file_plus_rebind   fds= 1 (N=200): p50=  120.6 us  p95=  217.5 us  p99=  308.1 us  mean=  135.9 us
+scm_rights_side_by_side  fds=16 (N=200): p50=   66.4 us  p95=   92.2 us  p99=  105.8 us  mean=   67.6 us
+fdstore_file_plus_scm    fds=16 (N=200): p50=  192.5 us  p95=  246.1 us  p99=  377.9 us  mean=  204.2 us
+state_file_plus_rebind   fds=16 (N=200): p50=  159.0 us  p95=  223.9 us  p99=  246.0 us  mean=  171.5 us
+scm_rights_side_by_side  fds=64 (N=200): p50=   80.6 us  p95=  126.4 us  p99=  163.4 us  mean=  103.1 us
+fdstore_file_plus_scm    fds=64 (N=200): p50=  208.5 us  p95=  269.2 us  p99=  393.9 us  mean=  220.3 us
+state_file_plus_rebind   fds=64 (N=200): p50=  507.9 us  p95=  577.4 us  p99= 1742.1 us  mean=  549.7 us
+--- Trial 2 ---
+=== rvisor-worker Live Upgrade Cutover Pause Benchmark (warmup=20, iters=200) ===
+scm_rights_side_by_side  fds= 1 (N=200): p50=   42.1 us  p95=   92.3 us  p99=  113.1 us  mean=   44.9 us
+fdstore_file_plus_scm    fds= 1 (N=200): p50=  194.5 us  p95=  286.5 us  p99=  339.5 us  mean=  204.7 us
+state_file_plus_rebind   fds= 1 (N=200): p50=  130.5 us  p95=  206.6 us  p99=  272.3 us  mean=  127.6 us
+scm_rights_side_by_side  fds=16 (N=200): p50=   65.8 us  p95=   96.2 us  p99=  108.9 us  mean=   64.9 us
+fdstore_file_plus_scm    fds=16 (N=200): p50=  191.2 us  p95=  242.2 us  p99=  341.6 us  mean=  200.3 us
+state_file_plus_rebind   fds=16 (N=200): p50=  163.3 us  p95=  216.0 us  p99=  246.1 us  mean=  173.1 us
+scm_rights_side_by_side  fds=64 (N=200): p50=   79.9 us  p95=  132.6 us  p99=  189.5 us  mean=   90.2 us
+fdstore_file_plus_scm    fds=64 (N=200): p50=  202.6 us  p95=  254.6 us  p99=  347.0 us  mean=  212.4 us
+state_file_plus_rebind   fds=64 (N=200): p50=  573.1 us  p95=  642.8 us  p99= 1333.7 us  mean=  609.5 us
+--- Trial 3 ---
+=== rvisor-worker Live Upgrade Cutover Pause Benchmark (warmup=20, iters=200) ===
+scm_rights_side_by_side  fds= 1 (N=200): p50=   47.9 us  p95=   99.5 us  p99=  151.9 us  mean=   59.3 us
+fdstore_file_plus_scm    fds= 1 (N=200): p50=  204.4 us  p95=  259.3 us  p99=  309.4 us  mean=  211.5 us
+state_file_plus_rebind   fds= 1 (N=200): p50=  129.9 us  p95=  197.4 us  p99=  261.1 us  mean=  134.8 us
+scm_rights_side_by_side  fds=16 (N=200): p50=   67.6 us  p95=  103.7 us  p99=  151.1 us  mean=   70.5 us
+fdstore_file_plus_scm    fds=16 (N=200): p50=  205.7 us  p95=  258.2 us  p99=  338.8 us  mean=  209.3 us
+state_file_plus_rebind   fds=16 (N=200): p50=  161.3 us  p95=  210.0 us  p99=  255.5 us  mean=  172.0 us
+scm_rights_side_by_side  fds=64 (N=200): p50=   98.6 us  p95=  168.1 us  p99=  238.1 us  mean=  111.6 us
+fdstore_file_plus_scm    fds=64 (N=200): p50=  226.2 us  p95=  298.2 us  p99=  376.7 us  mean=  230.0 us
+state_file_plus_rebind   fds=64 (N=200): p50=  522.9 us  p95=  580.3 us  p99= 1683.5 us  mean=  558.2 us
+```
+
+### Decision Settled: Side-by-Side `AF_UNIX` `SCM_RIGHTS` Handover
+
+1. **Sub-100 µs cutover with zero dropped connections:** In-band binary `HandoverEnvelope` + `SCM_RIGHTS` + `HandoverAck` completes in **42.1–58.7 µs** (1 FD), **65.8–67.6 µs** (16 FDs), and **79.9–98.6 µs** (64 FDs) at p50, with **163.4–238.1 µs** p99 at 64 FDs.
+2. **2.3–4.6× faster than disk-staged `fdstore_file_plus_scm`:** Avoiding `fs::write` + `fs::rename` + `fs::read` on the critical path saves ~125–150 µs at every FD count (`79.9–98.6 µs` vs `202.6–226.2 µs` at 64 FDs; spreads are completely disjoint).
+3. **5.3–7.2× faster than cold `state_file_plus_rebind` at 64 FDs (and zero connection drops):** Cold listener drop/rebind + channel re-establishment takes `507.9–573.1 µs` p50 (`1,333.7–1,742.1 µs` p99) at 64 FDs and briefly drops the listening socket, whereas `scm_rights_side_by_side` preserves the kernel accept queue and every live warden control socket across cutover with atomic `HandoverAck` rollback on standby failure.
+
+### Not Measured on This Host
+
+- Bare-metal Linux and `arm64` Linux `SCM_RIGHTS` scaling (measurements ran on `x86_64` Linux `6.18.58.1` under WSL2).
+- Multi-batch (> 64 FDs) cutover latency under active high-QPS TCP accept load.

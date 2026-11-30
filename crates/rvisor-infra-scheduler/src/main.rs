@@ -246,16 +246,14 @@ fn run() -> Result<(), String> {
         }
     };
 
-    let cfg = SchedulerConfig {
-        listen: cli.listen,
-        log_mode,
-        lease_duration_ms: cli.lease_duration_ms,
-        fence_margin_ms: cli.fence_margin_ms,
-        telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
-        max_connections: DEFAULT_MAX_CONNECTIONS,
-        batch_room_shards: cli.batch_room_shards,
-        membership_addrs: cli.membership_addrs,
-    };
+    let mut cfg = SchedulerConfig::embedded_in_memory(cli.listen);
+    cfg.log_mode = log_mode;
+    cfg.lease_duration_ms = cli.lease_duration_ms;
+    cfg.fence_margin_ms = cli.fence_margin_ms;
+    cfg.telemetry_interval_ms = DEFAULT_TELEMETRY_INTERVAL_MS;
+    cfg.max_connections = DEFAULT_MAX_CONNECTIONS;
+    cfg.batch_room_shards = cli.batch_room_shards;
+    cfg.membership_addrs = cli.membership_addrs;
 
     let server =
         SchedulerServer::start(cfg).map_err(|e| format!("failed to start scheduler: {e}"))?;

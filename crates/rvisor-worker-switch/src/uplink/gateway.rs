@@ -509,11 +509,9 @@ impl Gateway {
         Token(self.next_token)
     }
 
-    /// Whether `job` may open one more flow, under [`admits`] with its tenant's holdings.
-    fn has_room(&self, job: JobId, udp: bool) -> bool {
-        let Some(sb) = self.sandboxes.get(&job) else {
-            return false;
-        };
+    /// Current flow holdings for `job` and its tenant, for [`admits`].
+    fn holdings(&self, job: JobId, udp: bool) -> Option<Holdings> {
+        let sb = self.sandboxes.get(&job)?;
         let mut tenants = HashSet::new();
         let mut tenant_held = 0;
         for other in self.sandboxes.values() {
@@ -522,16 +520,19 @@ impl Gateway {
                 tenant_held += other.tcp.len() + other.udp.len();
             }
         }
-        admits(
-            &self.config,
-            Holdings {
-                total: self.flows,
-                tenant: tenant_held,
-                tenants: tenants.len(),
-                sandbox: sb.tcp.len() + sb.udp.len(),
-                sandbox_udp: if udp { Some(sb.udp.len()) } else { None },
-            },
-        )
+        Some(Holdings {
+            total: self.flows,
+            tenant: tenant_held,
+            tenants: tenants.len(),
+            sandbox: sb.tcp.len() + sb.udp.len(),
+            sandbox_udp: if udp { Some(sb.udp.len()) } else { None },
+        })
+    }
+
+    /// Whether `job` may open one more flow, under [`admits`] with its tenant's holdings.
+    fn has_room(&self, job: JobId, udp: bool) -> bool {
+        self.holdings(job, udp)
+            .is_some_and(|h| admits(&self.config, h))
     }
 
     // ------------------------------------------------------------------------
@@ -773,16 +774,35 @@ impl Gateway {
             .sandboxes
             .get(&job)
             .is_some_and(|sb| sb.udp.contains_key(&src));
-        if !known {
-            let at_udp_cap = self
-                .sandboxes
-                .get(&job)
-                .is_some_and(|sb| sb.udp.len() >= self.config.max_udp_per_sandbox);
+        let target = if !known {
+            // Check destination and capacity admission BEFORE evicting any existing UDP socket.
+            let target = match self.admission.resolve(IpAddr::V4(*dst.ip())) {
+                Ok(ip) => SocketAddr::new(ip, dst.port()),
+                Err(_) => return self.count(|c| &c.refused_destination),
+            };
+            if self.config.max_udp_per_sandbox == 0 {
+                return self.count(|c| &c.refused_capacity);
+            }
+            let Some(mut h) = self.holdings(job, true) else {
+                return;
+            };
+            let at_udp_cap = h
+                .sandbox_udp
+                .is_some_and(|n| n >= self.config.max_udp_per_sandbox);
+            if at_udp_cap {
+                // Evicting the sandbox's idlest UDP socket frees one slot for this sandbox/tenant.
+                h.total = h.total.saturating_sub(1);
+                h.tenant = h.tenant.saturating_sub(1);
+                h.sandbox = h.sandbox.saturating_sub(1);
+                if let Some(n) = &mut h.sandbox_udp {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            if !admits(&self.config, h) {
+                return self.count(|c| &c.refused_capacity);
+            }
             if at_udp_cap {
                 self.evict_idlest_udp(job);
-            }
-            if !self.has_room(job, true) {
-                return self.count(|c| &c.refused_capacity);
             }
             let token = self.next_token();
             let sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).and_then(
@@ -805,29 +825,35 @@ impl Gateway {
                 UdpFlow {
                     sock,
                     token,
-                    peers: VecDeque::new(),
+                    peers: VecDeque::from([(dst, target)]),
                     last_active: now,
                 },
             );
-        }
+            Some(target)
+        } else {
+            None
+        };
         let admission = &self.admission;
         let flow = self
             .sandboxes
             .get_mut(&job)
             .and_then(|sb| sb.udp.get_mut(&src))
             .unwrap();
-        let target = match flow.peers.iter().find(|(dialled, _)| *dialled == dst) {
-            Some(&(_, target)) => target,
-            None => match admission.resolve(IpAddr::V4(*dst.ip())) {
-                Ok(ip) => {
-                    let target = SocketAddr::new(ip, dst.port());
-                    if flow.peers.len() == UDP_PEERS {
-                        flow.peers.pop_front();
+        let target = match target {
+            Some(t) => t,
+            None => match flow.peers.iter().find(|(dialled, _)| *dialled == dst) {
+                Some(&(_, target)) => target,
+                None => match admission.resolve(IpAddr::V4(*dst.ip())) {
+                    Ok(ip) => {
+                        let target = SocketAddr::new(ip, dst.port());
+                        if flow.peers.len() == UDP_PEERS {
+                            flow.peers.pop_front();
+                        }
+                        flow.peers.push_back((dst, target));
+                        target
                     }
-                    flow.peers.push_back((dst, target));
-                    target
-                }
-                Err(_) => return self.count(|c| &c.refused_destination),
+                    Err(_) => return self.count(|c| &c.refused_destination),
+                },
             },
         };
         flow.last_active = now;
@@ -1010,14 +1036,17 @@ impl Gateway {
     }
 
     fn remove_sandbox(&mut self, job: JobId) {
-        let Some(sb) = self.sandboxes.remove(&job) else {
+        let Some(mut sb) = self.sandboxes.remove(&job) else {
             return;
         };
-        for flow in sb.tcp.values() {
+        let registry = self.poll.registry();
+        for flow in sb.tcp.values_mut() {
             let _ = socket2::SockRef::from(&flow.host).set_linger(Some(Duration::ZERO));
+            let _ = registry.deregister(&mut flow.host);
             self.tokens.remove(&flow.token);
         }
-        for flow in sb.udp.values() {
+        for flow in sb.udp.values_mut() {
+            let _ = registry.deregister(&mut flow.sock);
             self.tokens.remove(&flow.token);
         }
         self.flows -= sb.tcp.len() + sb.udp.len();
@@ -1063,18 +1092,22 @@ struct Holdings {
 }
 
 /// The flow budget: the total, a cap per sandbox (and on its UDP sockets) inside a cap per
-/// tenant of at most half the total, and past three quarters of the total a fair share: a
-/// tenant holding a quarter of an even split among the tenants present gets no more. So no
-/// tenant, however many sandboxes it runs, can take the budget from another.
+/// tenant of at most half the total, past three quarters of the total a fair share (a tenant
+/// holding a quarter of an even split among the tenants present gets no more), and past seven
+/// eighths a small-tenant reserve: only tenants holding strictly fewer than `(max_flows / 64).max(1)`
+/// flows (capped by `per_tenant`) may open flows in the final eighth, so heavy cooperating tenants
+/// cannot starve a newcomer.
 fn admits(config: &HostUplinkConfig, h: Holdings) -> bool {
     let max = config.max_flows;
     let per_tenant = config.max_flows_per_tenant.min(max / 2).max(1);
     let share = (max / (4 * h.tenants.max(1))).max(1);
+    let small_cap = (max / 64).max(1).min(per_tenant);
     h.total < max
         && h.sandbox < config.max_flows_per_sandbox
         && h.sandbox_udp.is_none_or(|n| n < config.max_udp_per_sandbox)
         && h.tenant < per_tenant
         && !(h.total >= max - max / 4 && h.tenant >= share)
+        && !(h.total >= max - max / 8 && h.tenant >= small_cap)
 }
 
 fn stack_config(send_buffer: usize) -> TcpConfig {
@@ -1393,6 +1426,57 @@ mod tests {
         // Three tenants, one sandbox each: 32, then 16 to the three-quarter mark, then the
         // third gets its quarter of an even split.
         assert_eq!(grab(&config, &[0, 1, 2]), [32, 16, 5]);
+    }
+
+    #[test]
+    fn seven_cooperating_tenants_cannot_starve_an_eighth_newcomer() {
+        for max_flows in [64, 512, 4096] {
+            let config = HostUplinkConfig {
+                max_flows,
+                max_flows_per_sandbox: max_flows,
+                max_flows_per_tenant: max_flows,
+                ..HostUplinkConfig::default()
+            };
+            // Seven tenants each grab sequentially, then an 8th newcomer arrives.
+            let held = grab(&config, &[0, 1, 2, 3, 4, 5, 6, 7]);
+            let small_cap = (max_flows / 64).max(1);
+            assert!(
+                held[7] >= small_cap,
+                "max_flows={max_flows}: 8th newcomer got {} < {small_cap} ({held:?})",
+                held[7]
+            );
+
+            // Even if 7 heavy tenants already hold 7/8 of max_flows, none of them can take
+            // from the final eighth while an 8th newcomer still gets `small_cap` flows.
+            let seven_eighths = max_flows - max_flows / 8;
+            let heavy_each = seven_eighths / 7;
+            assert!(
+                !admits(
+                    &config,
+                    Holdings {
+                        total: seven_eighths,
+                        tenant: heavy_each,
+                        tenants: 7,
+                        sandbox: heavy_each,
+                        sandbox_udp: None,
+                    },
+                ),
+                "max_flows={max_flows}: heavy tenant admitted past 7/8"
+            );
+            assert!(
+                admits(
+                    &config,
+                    Holdings {
+                        total: seven_eighths,
+                        tenant: 0,
+                        tenants: 8,
+                        sandbox: 0,
+                        sandbox_udp: None,
+                    },
+                ),
+                "max_flows={max_flows}: newcomer refused in final 1/8 reserve"
+            );
+        }
     }
 
     #[test]
