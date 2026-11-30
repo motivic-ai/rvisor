@@ -4074,6 +4074,7 @@ impl StubProcess {
             sigsys_exits: AtomicU64::new(0),
             patched_exits: AtomicU64::new(0),
             ud_exits: AtomicU64::new(0),
+            backoff: SpinBackoff::default(),
         };
         stub.publish_thread(slot0);
         Ok(stub)
