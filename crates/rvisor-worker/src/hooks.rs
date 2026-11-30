@@ -1028,17 +1028,21 @@ pub trait JobLifecycleHook: Send + Sync {
     /// job (normal exit, startup failure after `after_spawn`, terminate,
     /// self-fence/kill, restart-recovered exit, or abandoned/reaped process).
     ///
+    /// Receives the exact `(job_id, attempt, epoch)` placement tuple so a delayed
+    /// or repeated teardown for an older placement can never affect a newer live
+    /// placement of the same `job_id`.
+    ///
     /// Implementations MUST be idempotent: this may be called more than once for
-    /// the same `job_id`, or for a `job_id` whose `after_spawn` failed or never ran.
-    fn on_exit_committed(&self, job_id: JobId);
+    /// the same placement, or for a placement whose `after_spawn` failed or never ran.
+    fn on_exit_committed(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch);
 }
 
 /// Return the effective UID of the current worker process (inherited by spawned
-/// child processes) without `unsafe`.
+/// child processes) without `unsafe`, matching Linux `SO_PEERCRED`.
 pub(crate) fn current_process_uid() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        rustix::process::getuid().as_raw()
+        rustix::process::geteuid().as_raw()
     }
     #[cfg(not(target_os = "linux"))]
     {

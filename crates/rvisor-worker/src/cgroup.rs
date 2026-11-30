@@ -3,14 +3,16 @@
 //! Per-job cgroup v2 resource isolation and atomic process-tree teardown (issue #464).
 //!
 //! [`CgroupV2Hook`] implements [`crate::hooks::JobLifecycleHook`]:
-//! - On [`JobLifecycleHook::after_spawn`], creates `<cgroup_root>/job-<shard>-<seq>-<epoch>`,
-//!   configures `pids.max`, `memory.max`, and `cpu.max` (for each controller enabled in
+//! - On [`JobLifecycleHook::after_spawn`], creates
+//!   `<cgroup_root>/job-<shard>-<seq>-<attempt>-<epoch>`, configures `pids.max`,
+//!   `memory.max`, and `cpu.max` (for each controller enabled in
 //!   `cgroup.subtree_control`), and moves the spawned warden or bare supervisor PID into
 //!   `cgroup.procs` via pure safe `std::fs::write`.
 //! - On [`JobLifecycleHook::on_exit_committed`], writes `"1"` to `cgroup.kill` (Linux 5.14+
 //!   atomic kill of the entire process tree, reaping all stubs and vCPU processes without a
-//!   subreaper), polls `cgroup.procs` briefly until empty, and removes the job cgroup
-//!   directory with `std::fs::remove_dir`.
+//!   subreaper) strictly for that exact `(job_id, attempt, epoch)` directory, polls
+//!   `cgroup.procs` briefly until empty, and removes the job cgroup directory with
+//!   `std::fs::remove_dir` (retrying transient `EBUSY` until the drain deadline).
 
 use std::collections::HashMap;
 use std::fs;
@@ -48,7 +50,7 @@ pub struct CgroupPolicy {
     /// `(cpu_millis / 1000).max(1) * 64 + 128`, clamped to `[128, 65_536]`.
     pub pids_max_override: Option<u32>,
     /// Maximum duration to poll `cgroup.procs` after writing `cgroup.kill`
-    /// before attempting `fs::remove_dir`.
+    /// and retry transient `EBUSY` on `fs::remove_dir`.
     pub kill_drain_timeout: Duration,
 }
 
@@ -104,28 +106,40 @@ impl EnabledControllers {
 
 /// Deterministic per-placement cgroup directory name under `cgroup_root`.
 ///
-/// Includes `epoch` so retries and re-placements of the same `JobId` never collide.
-pub fn job_cgroup_dir_name(job_id: JobId, epoch: PlacementEpoch) -> String {
-    format!("job-{}-{}-{}", job_id.shard, job_id.sequence, epoch.0)
+/// Includes both `attempt` and `epoch` so retries and re-placements of the same
+/// `JobId` never collide and delayed teardown for an older placement can never
+/// touch a newer live placement.
+pub fn job_cgroup_dir_name(job_id: JobId, attempt: u32, epoch: PlacementEpoch) -> String {
+    format!(
+        "job-{}-{}-{}-{}",
+        job_id.shard, job_id.sequence, attempt, epoch.0
+    )
 }
 
 /// Per-job cgroup v2 isolation hook (`pids.max`, `memory.max`, `cpu.max`, `cgroup.kill`).
+#[derive(Debug)]
 pub struct CgroupV2Hook {
     root: PathBuf,
     policy: CgroupPolicy,
     controllers: EnabledControllers,
-    active: Mutex<HashMap<JobId, PathBuf>>,
+    active: Mutex<HashMap<(JobId, u32, PlacementEpoch), PathBuf>>,
 }
 
 impl CgroupV2Hook {
-    /// Validate `root` as a writable cgroup v2 directory and construct a [`CgroupV2Hook`].
+    /// Validate `root` as a writable cgroup v2 directory with `pids` enabled in
+    /// `cgroup.subtree_control` and construct a [`CgroupV2Hook`].
     ///
     /// Verification checks:
     /// 1. `root` exists and is a directory.
     /// 2. `cgroup.controllers` or `cgroup.procs` exists inside `root`.
     /// 3. Creating and removing a probe subdirectory inside `root` succeeds.
+    /// 4. The `pids` controller is enabled in `cgroup.subtree_control` (after
+    ///    best-effort enabling on real `/sys/fs/cgroup/...`).
     pub fn open(root: impl Into<PathBuf>, policy: CgroupPolicy) -> io::Result<Self> {
-        let root = root.into();
+        Self::open_inner(root.into(), policy, true)
+    }
+
+    fn open_inner(root: PathBuf, policy: CgroupPolicy, require_pids: bool) -> io::Result<Self> {
         if !root.is_dir() {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
@@ -151,6 +165,16 @@ impl CgroupV2Hook {
         probe_writable_subdir(&root)?;
         try_enable_real_cgroup_controllers(&root);
         let controllers = read_enabled_controllers(&root);
+        if require_pids && !controllers.pids {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cgroup root `{}` does not have the `pids` controller enabled in \
+                     cgroup.subtree_control",
+                    root.display()
+                ),
+            ));
+        }
 
         Ok(Self {
             root,
@@ -180,12 +204,17 @@ impl CgroupV2Hook {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Return the currently tracked job cgroup directory path for `job_id`, if any.
-    pub fn job_dir_for(&self, job_id: JobId) -> Option<PathBuf> {
+    /// Return the currently tracked job cgroup directory path for `(job_id, attempt, epoch)`, if any.
+    pub fn job_dir_for(
+        &self,
+        job_id: JobId,
+        attempt: u32,
+        epoch: PlacementEpoch,
+    ) -> Option<PathBuf> {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&job_id)
+            .get(&(job_id, attempt, epoch))
             .cloned()
     }
 
@@ -207,30 +236,27 @@ impl CgroupV2Hook {
             }
         }
 
-        let _ = fs::remove_dir(job_dir);
-    }
-
-    fn find_stale_job_dirs(&self, job_id: JobId) -> Vec<PathBuf> {
-        let prefix = format!("job-{}-{}-", job_id.shard, job_id.sequence);
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
-        };
-        let mut matches = Vec::new();
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && name.starts_with(&prefix)
-                && entry.path().is_dir()
-            {
-                matches.push(entry.path());
+        // Retry transient `EBUSY` (`ResourceBusy`) until `deadline` while the kernel
+        // finishes reaping the last dying task from the cgroup.
+        loop {
+            match fs::remove_dir(job_dir) {
+                Ok(()) => break,
+                Err(err) if err.kind() == ErrorKind::NotFound => break,
+                Err(err) if err.kind() == ErrorKind::ResourceBusy && Instant::now() < deadline => {
+                    thread::sleep(KILL_DRAIN_POLL_STEP);
+                }
+                Err(_) => break,
             }
         }
-        matches
     }
 }
 
 impl JobLifecycleHook for CgroupV2Hook {
     fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()> {
-        let job_dir = self.root.join(job_cgroup_dir_name(ctx.job_id, ctx.epoch));
+        let key = (ctx.job_id, ctx.attempt.0, ctx.epoch);
+        let job_dir = self
+            .root
+            .join(job_cgroup_dir_name(ctx.job_id, ctx.attempt.0, ctx.epoch));
         match fs::create_dir(&job_dir) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists && job_dir.is_dir() => {}
@@ -247,7 +273,7 @@ impl JobLifecycleHook for CgroupV2Hook {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(ctx.job_id, job_dir.clone());
+            .insert(key, job_dir.clone());
 
         if self.controllers.pids {
             let pids_max = self.policy.pids_max_for(ctx.cpu_millis);
@@ -306,18 +332,17 @@ impl JobLifecycleHook for CgroupV2Hook {
         Ok(())
     }
 
-    fn on_exit_committed(&self, job_id: JobId) {
+    fn on_exit_committed(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch) {
+        let key = (job_id, attempt, epoch);
         let tracked = self
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&job_id);
-        if let Some(job_dir) = tracked {
+            .remove(&key);
+        let job_dir =
+            tracked.unwrap_or_else(|| self.root.join(job_cgroup_dir_name(job_id, attempt, epoch)));
+        if job_dir.is_dir() {
             self.cleanup_job_dir(&job_dir);
-        } else {
-            for stale_dir in self.find_stale_job_dirs(job_id) {
-                self.cleanup_job_dir(&stale_dir);
-            }
         }
     }
 }
@@ -381,29 +406,123 @@ fn try_enable_real_cgroup_controllers(root: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn try_enable_real_cgroup_controllers(_root: &Path) {}
 
+#[cfg(any(target_os = "linux", test))]
+fn is_writable_cgroup_v2_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if !dir.join("cgroup.controllers").exists() && !dir.join("cgroup.procs").exists() {
+        return false;
+    }
+    probe_writable_subdir(dir).is_ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn can_evacuate_self(candidate: &Path, self_pid: u32) -> bool {
+    let Ok(procs_raw) = fs::read_to_string(candidate.join("cgroup.procs")) else {
+        return false;
+    };
+    let mut saw_self = false;
+    for tok in procs_raw.split_whitespace() {
+        match tok.parse::<u32>() {
+            Ok(pid) if pid == self_pid => saw_self = true,
+            _ => return false,
+        }
+    }
+    saw_self
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_delegated_cgroup_root_with<F>(
+    cgroup_fs_root: &Path,
+    proc_self_cgroup: &str,
+    self_pid: u32,
+    try_enable: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path),
+{
+    let rel = parse_proc_self_cgroup_v2_path(proc_self_cgroup)?;
+    let trimmed = rel.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = cgroup_fs_root.join(trimmed);
+
+    // 1. Standard Linux cgroup v2 delegated layout: `<delegated>/worker` (containing
+    //    `rvisor-worker`) + sibling `<delegated>/job-*` sub-cgroups. Because Linux's
+    //    no-internal-processes rule forbids enabling `subtree_control` on a cgroup
+    //    that directly contains processes, check `candidate.parent()` first whenever
+    //    it is non-root (`parent != cgroup_fs_root`).
+    if let Some(parent) = candidate.parent()
+        && parent != cgroup_fs_root
+        && parent.starts_with(cgroup_fs_root)
+        && is_writable_cgroup_v2_dir(parent)
+    {
+        if !read_enabled_controllers(parent).pids {
+            try_enable(parent);
+        }
+        if read_enabled_controllers(parent).pids {
+            return Some(parent.to_path_buf());
+        }
+    }
+
+    // 2. Fallback: if `candidate` itself is writable (and non-root), check whether
+    //    `pids` is already enabled (or can be enabled). If `candidate` directly holds
+    //    only our own process, evacuate ourselves into `candidate/worker` so
+    //    `candidate/cgroup.subtree_control` can accept `+pids +memory +cpu`.
+    if !is_writable_cgroup_v2_dir(&candidate) {
+        return None;
+    }
+    if !read_enabled_controllers(&candidate).pids {
+        try_enable(&candidate);
+    }
+    if read_enabled_controllers(&candidate).pids {
+        return Some(candidate);
+    }
+
+    if can_evacuate_self(&candidate, self_pid) {
+        let worker_dir = candidate.join("worker");
+        let created_or_exists = match fs::create_dir(&worker_dir) {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists && worker_dir.is_dir() => true,
+            Err(_) => false,
+        };
+        if created_or_exists
+            && fs::write(worker_dir.join("cgroup.procs"), format!("{self_pid}\n")).is_ok()
+        {
+            try_enable(&candidate);
+            if read_enabled_controllers(&candidate).pids {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
 /// Auto-detect a writable delegated cgroup v2 subtree for the current process on Linux.
 ///
-/// Inspects `/proc/self/cgroup` for the unified v2 entry (`0::<path>`). To avoid
-/// cluttering the host root cgroup, only non-root subtrees (`<path>` != `"/"`) where
-/// `CgroupV2Hook::open` succeeds and `pids` is enabled in `cgroup.subtree_control` are
-/// auto-selected. Returns `None` on non-Linux hosts or when no delegated subtree is
-/// available.
+/// Inspects `/proc/self/cgroup` for the unified v2 entry (`0::<path>`):
+/// 1. First checks `candidate.parent()` (when non-root, i.e. `parent != /sys/fs/cgroup`)
+///    to support the standard `<delegated>/worker` + sibling `<delegated>/job-*` layout
+///    required by Linux's cgroup v2 no-internal-processes rule.
+/// 2. Otherwise, if `candidate` itself is writable and non-root and contains only our own
+///    PID in `cgroup.procs`, evacuates our PID into `candidate/worker/cgroup.procs` and
+///    enables `+pids +memory +cpu` in `candidate/cgroup.subtree_control`.
+///
+/// Returns `None` on non-Linux hosts or when no writable delegated subtree with `pids`
+/// enabled is available.
 pub fn detect_delegated_cgroup_root() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
-        let rel = parse_proc_self_cgroup_v2_path(&raw)?;
-        let trimmed = rel.trim_start_matches('/');
-        if trimmed.is_empty() {
-            return None;
-        }
-        let candidate = Path::new("/sys/fs/cgroup").join(trimmed);
-        let hook = CgroupV2Hook::open(&candidate, CgroupPolicy::default()).ok()?;
-        if hook.controllers().pids {
-            Some(candidate)
-        } else {
-            None
-        }
+        detect_delegated_cgroup_root_with(
+            Path::new("/sys/fs/cgroup"),
+            &raw,
+            std::process::id(),
+            try_enable_real_cgroup_controllers,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -423,7 +542,77 @@ fn parse_proc_self_cgroup_v2_path(contents: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // Restore write permissions before recursive cleanup in case a test made a dir read-only.
+            fn make_writable(dir: &Path) {
+                if let Ok(meta) = fs::metadata(dir) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = fs::set_permissions(dir, perms);
+                }
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().is_dir() {
+                            make_writable(&entry.path());
+                        }
+                    }
+                }
+            }
+            make_writable(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Simulates Linux cgroup v2 `subtree_control` enabling with the no-internal-processes
+    /// rule: refuses to enable controllers on `dir` if `dir/cgroup.procs` still lists any
+    /// PID that has not been moved into `dir/worker/cgroup.procs`.
+    fn mock_kernel_enable_controllers(dir: &Path) {
+        let Ok(avail) = fs::read_to_string(dir.join("cgroup.controllers")) else {
+            return;
+        };
+        let procs = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+        let evacuated =
+            fs::read_to_string(dir.join("worker").join("cgroup.procs")).unwrap_or_default();
+        let evacuated_pids: Vec<&str> = evacuated.split_whitespace().collect();
+        let has_internal_procs = procs
+            .split_whitespace()
+            .any(|pid| !evacuated_pids.contains(&pid));
+        if has_internal_procs {
+            return;
+        }
+        let parsed = EnabledControllers::parse(&avail);
+        let mut enabled = Vec::new();
+        if parsed.cpu {
+            enabled.push("cpu");
+        }
+        if parsed.memory {
+            enabled.push("memory");
+        }
+        if parsed.pids {
+            enabled.push("pids");
+        }
+        let _ = fs::write(
+            dir.join("cgroup.subtree_control"),
+            format!("{}\n", enabled.join(" ")),
+        );
+    }
 
     #[test]
     fn pids_max_policy_formula_and_override() {
@@ -459,8 +648,143 @@ mod tests {
     }
 
     #[test]
-    fn job_cgroup_dir_name_includes_shard_seq_epoch() {
-        let name = job_cgroup_dir_name(JobId::new(3, 42), PlacementEpoch(7));
-        assert_eq!(name, "job-3-42-7");
+    fn job_cgroup_dir_name_includes_shard_seq_attempt_epoch() {
+        let name = job_cgroup_dir_name(JobId::new(3, 42), 2, PlacementEpoch(7));
+        assert_eq!(name, "job-3-42-2-7");
+    }
+
+    #[test]
+    fn open_fails_when_pids_controller_not_enabled() {
+        let tmp = TempDir::new("rvisor-cg-nopids");
+        fs::write(tmp.0.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(tmp.0.join("cgroup.subtree_control"), "").unwrap();
+        fs::write(tmp.0.join("cgroup.procs"), "").unwrap();
+
+        let err = CgroupV2Hook::open(&tmp.0, CgroupPolicy::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("pids"),
+            "error should mention missing pids controller: {err}"
+        );
+    }
+
+    #[test]
+    fn detect_delegated_prefers_writable_parent_with_pids_and_skips_cgroup_root() {
+        let tmp = TempDir::new("rvisor-cg-detect-parent");
+        let fs_root = tmp.0.join("sys_fs_cgroup");
+        let parent = fs_root.join("user.slice").join("rvisor-delegated");
+        let candidate = parent.join("worker");
+        fs::create_dir_all(&candidate).unwrap();
+
+        fs::write(parent.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(parent.join("cgroup.subtree_control"), "pids memory cpu\n").unwrap();
+        fs::write(parent.join("cgroup.procs"), "").unwrap();
+
+        // Candidate holds the worker process and has empty subtree_control.
+        fs::write(candidate.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(candidate.join("cgroup.subtree_control"), "").unwrap();
+        fs::write(candidate.join("cgroup.procs"), "12345\n").unwrap();
+
+        let detected = detect_delegated_cgroup_root_with(
+            &fs_root,
+            "0::/user.slice/rvisor-delegated/worker\n",
+            12345,
+            mock_kernel_enable_controllers,
+        );
+        assert_eq!(detected, Some(parent));
+
+        // When candidate is a direct child of cgroup_fs_root (`0::/direct`), parent IS
+        // cgroup_fs_root and must NEVER be selected even if writable with pids enabled.
+        fs::write(fs_root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(fs_root.join("cgroup.subtree_control"), "pids\n").unwrap();
+        fs::write(fs_root.join("cgroup.procs"), "").unwrap();
+        let direct = fs_root.join("direct");
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(direct.join("cgroup.subtree_control"), "").unwrap();
+        // Another process blocks evacuation of `direct`, so only parent could have matched.
+        fs::write(direct.join("cgroup.procs"), "12345\n99999\n").unwrap();
+
+        let detected_direct = detect_delegated_cgroup_root_with(
+            &fs_root,
+            "0::/direct\n",
+            12345,
+            mock_kernel_enable_controllers,
+        );
+        assert_eq!(detected_direct, None);
+    }
+
+    #[test]
+    fn detect_delegated_evacuates_self_into_worker_subcgroup_and_enables_controllers() {
+        let tmp = TempDir::new("rvisor-cg-detect-evac");
+        let fs_root = tmp.0.join("sys_fs_cgroup");
+        let parent = fs_root.join("user.slice");
+        let candidate = parent.join("rvisor.scope");
+        fs::create_dir_all(&candidate).unwrap();
+
+        // Parent has no cgroup.controllers/procs (not delegated to us).
+        fs::write(candidate.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(candidate.join("cgroup.subtree_control"), "").unwrap();
+        fs::write(candidate.join("cgroup.procs"), "54321\n").unwrap();
+
+        let detected = detect_delegated_cgroup_root_with(
+            &fs_root,
+            "0::/user.slice/rvisor.scope\n",
+            54321,
+            mock_kernel_enable_controllers,
+        );
+        assert_eq!(detected, Some(candidate.clone()));
+        assert_eq!(
+            fs::read_to_string(candidate.join("worker").join("cgroup.procs")).unwrap(),
+            "54321\n"
+        );
+        let enabled = read_enabled_controllers(&candidate);
+        assert!(enabled.pids && enabled.memory && enabled.cpu);
+    }
+
+    #[test]
+    fn detect_delegated_returns_none_when_readonly_or_other_pids_block_evacuation() {
+        let tmp = TempDir::new("rvisor-cg-detect-ro");
+        let fs_root = tmp.0.join("sys_fs_cgroup");
+        let candidate = fs_root.join("user.slice").join("shared.scope");
+        fs::create_dir_all(&candidate).unwrap();
+
+        fs::write(candidate.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(candidate.join("cgroup.subtree_control"), "").unwrap();
+        // Another process shares this cgroup -> must not evacuate or return Some.
+        fs::write(candidate.join("cgroup.procs"), "11111\n22222\n").unwrap();
+        assert_eq!(
+            detect_delegated_cgroup_root_with(
+                &fs_root,
+                "0::/user.slice/shared.scope\n",
+                11111,
+                mock_kernel_enable_controllers,
+            ),
+            None
+        );
+        assert!(!candidate.join("worker").exists());
+
+        // Read-only candidate directory (when running as non-root) returns None cleanly.
+        let ro_candidate = fs_root.join("user.slice").join("readonly.scope");
+        fs::create_dir_all(&ro_candidate).unwrap();
+        fs::write(ro_candidate.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(ro_candidate.join("cgroup.subtree_control"), "pids\n").unwrap();
+        fs::write(ro_candidate.join("cgroup.procs"), "").unwrap();
+
+        let mut perms = fs::metadata(&ro_candidate).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&ro_candidate, perms).unwrap();
+
+        if crate::hooks::current_process_uid() != 0 {
+            assert_eq!(
+                detect_delegated_cgroup_root_with(
+                    &fs_root,
+                    "0::/user.slice/readonly.scope\n",
+                    11111,
+                    mock_kernel_enable_controllers,
+                ),
+                None
+            );
+        }
     }
 }

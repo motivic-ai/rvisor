@@ -348,6 +348,8 @@ enum HookEvent {
     OnExitCommitted {
         hook: &'static str,
         job_id: JobId,
+        attempt: u32,
+        epoch: PlacementEpoch,
     },
 }
 
@@ -409,13 +411,15 @@ impl JobLifecycleHook for RecordingHook {
         Ok(())
     }
 
-    fn on_exit_committed(&self, job_id: JobId) {
+    fn on_exit_committed(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch) {
         self.events
             .lock()
             .unwrap()
             .push(HookEvent::OnExitCommitted {
                 hook: self.name,
                 job_id,
+                attempt,
+                epoch,
             });
     }
 }
@@ -861,8 +865,8 @@ fn cgroup_v2_hook_mock_filesystem_writes_exact_limits_kill_and_cleans_up() {
     hook.after_spawn(&ctx).expect("after_spawn");
     assert_eq!(hook.active_count(), 1);
 
-    let job_dir = root.join(job_cgroup_dir_name(job_id, epoch));
-    assert_eq!(hook.job_dir_for(job_id), Some(job_dir.clone()));
+    let job_dir = root.join(job_cgroup_dir_name(job_id, 1, epoch));
+    assert_eq!(hook.job_dir_for(job_id, 1, epoch), Some(job_dir.clone()));
     assert!(job_dir.is_dir());
     assert_eq!(
         fs::read_to_string(job_dir.join("pids.max")).unwrap(),
@@ -881,16 +885,16 @@ fn cgroup_v2_hook_mock_filesystem_writes_exact_limits_kill_and_cleans_up() {
         "42424\n"
     );
 
-    hook.on_exit_committed(job_id);
+    hook.on_exit_committed(job_id, 1, epoch);
     assert_eq!(hook.active_count(), 0);
-    assert_eq!(hook.job_dir_for(job_id), None);
+    assert_eq!(hook.job_dir_for(job_id, 1, epoch), None);
     assert_eq!(
         fs::read_to_string(job_dir.join("cgroup.kill")).unwrap(),
         "1\n"
     );
 
     // Idempotent second call must not panic or fail.
-    hook.on_exit_committed(job_id);
+    hook.on_exit_committed(job_id, 1, epoch);
 
     // Clean up mock regular files and verify `remove_dir` removes an empty cgroup dir
     // (as happens on real Linux cgroupfs where virtual files don't block rmdir).
@@ -925,7 +929,7 @@ fn cgroup_v2_hook_mock_filesystem_writes_exact_limits_kill_and_cleans_up() {
     assert!(!partial_hook.controllers().cpu);
 
     partial_hook.after_spawn(&ctx).unwrap();
-    let partial_job_dir = partial_root.join("job-2-11-3");
+    let partial_job_dir = partial_root.join("job-2-11-1-3");
     assert_eq!(
         fs::read_to_string(partial_job_dir.join("pids.max")).unwrap(),
         "16\n"
@@ -969,6 +973,31 @@ fn worker_startup_rejects_unusable_explicit_cgroup_root_and_accepts_valid_mock_r
     let err = rvisor_worker::worker::run(plain_cfg).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
+    // 2b. Directory with empty `cgroup.subtree_control` (no `pids` controller enabled)
+    //     must fail explicit `--cgroup-root` startup cleanly.
+    let empty_sub_dir = tmp.0.join("empty-subtree");
+    fs::create_dir_all(&empty_sub_dir).unwrap();
+    fs::write(
+        empty_sub_dir.join("cgroup.controllers"),
+        "cpu memory pids\n",
+    )
+    .unwrap();
+    fs::write(empty_sub_dir.join("cgroup.subtree_control"), "").unwrap();
+    fs::write(empty_sub_dir.join("cgroup.procs"), "").unwrap();
+    let empty_sub_cfg = make_worker_config(
+        "127.0.0.1:1".parse().unwrap(),
+        &tmp.0.join("empty-sub-work"),
+        launcher.clone(),
+        0,
+    )
+    .with_cgroup_root(&empty_sub_dir);
+    let err = rvisor_worker::worker::run(empty_sub_cfg).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("pids"),
+        "expected error to mention missing pids controller: {err}"
+    );
+
     // 3. Valid mock cgroup root wired via `with_cgroup_root` into a real worker run.
     let mock_cg = tmp.0.join("mock-cg");
     fs::create_dir_all(&mock_cg).unwrap();
@@ -1002,7 +1031,7 @@ fn worker_startup_rejects_unusable_explicit_cgroup_root_and_accepts_valid_mock_r
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }));
     let _ = wait_for_exit_report(&mut cp, job_id);
 
-    let job_dir = mock_cg.join("job-6-606-4");
+    let job_dir = mock_cg.join("job-6-606-1-4");
     assert!(wait_until(Duration::from_secs(2), || {
         job_dir.join("cgroup.kill").exists()
     }));
@@ -1089,10 +1118,13 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
             child: Option<std::process::Child>,
             hook: Arc<CgroupV2Hook>,
             job_id: JobId,
+            attempt: u32,
+            epoch: PlacementEpoch,
         }
         impl Drop for LiveGuard {
             fn drop(&mut self) {
-                self.hook.on_exit_committed(self.job_id);
+                self.hook
+                    .on_exit_committed(self.job_id, self.attempt, self.epoch);
                 if let Some(mut c) = self.child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -1122,6 +1154,8 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
             child: Some(child),
             hook: Arc::clone(&hook),
             job_id,
+            attempt: 1,
+            epoch,
         };
 
         let ctx = JobSpawnContext {
@@ -1139,7 +1173,7 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
 
         hook.after_spawn(&ctx)
             .expect("move child into live cgroup v2");
-        let job_dir = hook.job_dir_for(job_id).expect("tracked job dir");
+        let job_dir = hook.job_dir_for(job_id, 1, epoch).expect("tracked job dir");
 
         // Give the fork-bomb loop time to hit pids.max.
         thread::sleep(Duration::from_millis(400));
@@ -1154,7 +1188,7 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
         );
 
         // Tear down via on_exit_committed -> cgroup.kill -> remove_dir.
-        hook.on_exit_committed(job_id);
+        hook.on_exit_committed(job_id, 1, epoch);
         if let Some(mut c) = guard.child.take() {
             let _ = c.wait();
         }
@@ -1165,4 +1199,349 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
             job_dir.display()
         );
     }
+}
+
+#[test]
+fn cgroup_v2_hook_on_exit_committed_prevents_aba_across_epochs_and_attempts() {
+    let tmp = TempDir::new("rvisor-cgroup-aba");
+    let root = tmp.0.join("cg-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+    fs::write(root.join("cgroup.procs"), "").unwrap();
+
+    let hook = CgroupV2Hook::open(
+        &root,
+        CgroupPolicy {
+            pids_max_override: Some(32),
+            kill_drain_timeout: Duration::from_millis(5),
+        },
+    )
+    .unwrap();
+
+    let job_id = JobId::new(7, 707);
+    let mk_ctx = |attempt: u32, epoch: u64, pid: u32| JobSpawnContext {
+        job_id,
+        tenant_id: 1,
+        attempt: Attempt(attempt),
+        epoch: PlacementEpoch(epoch),
+        pid,
+        uid: 1000,
+        cpu_millis: 1000,
+        memory_mib: 64,
+        runtime: JobRuntime::Rvisor,
+        is_prestarted_pool: false,
+    };
+
+    hook.after_spawn(&mk_ctx(1, 1, 1001)).unwrap();
+    hook.after_spawn(&mk_ctx(1, 2, 1002)).unwrap();
+    hook.after_spawn(&mk_ctx(2, 1, 1003)).unwrap();
+    assert_eq!(hook.active_count(), 3);
+
+    let dir_a1_e1 = root.join(job_cgroup_dir_name(job_id, 1, PlacementEpoch(1)));
+    let dir_a1_e2 = root.join(job_cgroup_dir_name(job_id, 1, PlacementEpoch(2)));
+    let dir_a2_e1 = root.join(job_cgroup_dir_name(job_id, 2, PlacementEpoch(1)));
+    assert!(dir_a1_e1.is_dir());
+    assert!(dir_a1_e2.is_dir());
+    assert!(dir_a2_e1.is_dir());
+
+    // Delayed exit for (attempt=1, epoch=1) MUST NOT touch (attempt=1, epoch=2) or (attempt=2, epoch=1).
+    hook.on_exit_committed(job_id, 1, PlacementEpoch(1));
+    assert_eq!(hook.active_count(), 2);
+    assert_eq!(hook.job_dir_for(job_id, 1, PlacementEpoch(1)), None);
+    assert_eq!(
+        hook.job_dir_for(job_id, 1, PlacementEpoch(2)),
+        Some(dir_a1_e2.clone())
+    );
+    assert_eq!(
+        hook.job_dir_for(job_id, 2, PlacementEpoch(1)),
+        Some(dir_a2_e1.clone())
+    );
+    assert_eq!(
+        fs::read_to_string(dir_a1_e1.join("cgroup.kill")).unwrap(),
+        "1\n"
+    );
+    assert!(
+        !dir_a1_e2.join("cgroup.kill").exists(),
+        "newer epoch placement must not be killed by older epoch teardown"
+    );
+    assert!(
+        !dir_a2_e1.join("cgroup.kill").exists(),
+        "newer attempt placement must not be killed by older attempt teardown"
+    );
+
+    // Even a repeated/untracked call for (1, PlacementEpoch(1)) must not scan or touch siblings.
+    hook.on_exit_committed(job_id, 1, PlacementEpoch(1));
+    assert!(!dir_a1_e2.join("cgroup.kill").exists());
+    assert!(!dir_a2_e1.join("cgroup.kill").exists());
+    assert_eq!(hook.active_count(), 2);
+}
+
+#[test]
+fn lifecycle_hook_commits_on_self_fence() {
+    let tmp = TempDir::new("rvisor-lc-self-fence");
+    let marker_dir = tmp.0.join("markers");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let launcher = write_warden_launcher(&tmp.0, "wait_terminate", &marker_dir);
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::new(RecordingHook::new(
+        "fence",
+        marker_dir.clone(),
+        Arc::clone(&events),
+    ));
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = make_worker_config(cp_listener.local_addr().unwrap(), &tmp.0, launcher, 0)
+        .with_job_lifecycle_hook(hook);
+
+    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
+
+    // Join with a short lease window and ignore LeaseRenewRequest so the worker self-fences.
+    cp_listener.set_nonblocking(false).unwrap();
+    let (mut cp, _) = cp_listener.accept().unwrap();
+    cp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (hdr, msg) = recv_worker_msg(&mut cp);
+    assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
+    send_worker_msg(
+        &mut cp,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            worker_id: 7,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 800,
+            fence_margin_ms: 200,
+            telemetry_interval_ms: 60_000,
+            tunnel_key: [0u8; 32],
+            negotiated_protocol_version: PROTOCOL_VERSION,
+        }),
+        hdr.correlation_id,
+    );
+
+    let job_id = JobId::new(8, 808);
+    send_worker_msg(
+        &mut cp,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![make_spawn_item(job_id, 21, 3)],
+        }),
+        80,
+    );
+    let outcome = wait_for_ready_or_fail(&mut cp, job_id);
+    assert!(matches!(outcome, ReadyOutcome::Ready { .. }));
+
+    // Wait for lease expiry -> self-fence -> kill -> on_exit_committed with exact (job_id, 1, 3).
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            events.lock().unwrap().iter().any(|e| {
+                matches!(
+                    e,
+                    HookEvent::OnExitCommitted {
+                        job_id: j,
+                        attempt: 1,
+                        epoch: PlacementEpoch(3),
+                        ..
+                    } if *j == job_id
+                )
+            })
+        }),
+        "expected self-fence to trigger on_exit_committed for active job"
+    );
+
+    drop(cp);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn lifecycle_hook_panic_in_on_exit_committed_is_isolated() {
+    let tmp = TempDir::new("rvisor-lc-panic-iso");
+    let marker_dir = tmp.0.join("markers");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let launcher = write_warden_launcher(&tmp.0, "exit_clean", &marker_dir);
+
+    struct PanickingHook;
+    impl JobLifecycleHook for PanickingHook {
+        fn after_spawn(&self, _ctx: &JobSpawnContext) -> io::Result<()> {
+            Ok(())
+        }
+        fn on_exit_committed(&self, _job_id: JobId, _attempt: u32, _epoch: PlacementEpoch) {
+            panic!("intentional test panic in on_exit_committed");
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let hook1 = Arc::new(RecordingHook::new(
+        "hook1",
+        marker_dir.clone(),
+        Arc::clone(&events),
+    ));
+    let hook3 = Arc::new(RecordingHook::new(
+        "hook3",
+        marker_dir.clone(),
+        Arc::clone(&events),
+    ));
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = make_worker_config(cp_listener.local_addr().unwrap(), &tmp.0, launcher, 0)
+        .with_job_lifecycle_hook(hook1)
+        .with_job_lifecycle_hook(Arc::new(PanickingHook))
+        .with_job_lifecycle_hook(hook3);
+
+    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
+    let mut cp = accept_and_join(&cp_listener);
+
+    let job_id = JobId::new(10, 1001);
+    send_worker_msg(
+        &mut cp,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![make_spawn_item(job_id, 3, 2)],
+        }),
+        90,
+    );
+    assert!(matches!(
+        wait_for_ready_or_fail(&mut cp, job_id),
+        ReadyOutcome::Ready { .. }
+    ));
+    let _ = wait_for_exit_report(&mut cp, job_id);
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, HookEvent::OnExitCommitted { .. }))
+            .count()
+            == 2
+    }));
+
+    drop(cp);
+    worker.join().unwrap().unwrap();
+
+    let exit_hooks: Vec<&'static str> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            HookEvent::OnExitCommitted {
+                hook,
+                job_id: j,
+                attempt: 1,
+                epoch: PlacementEpoch(2),
+            } if *j == job_id => Some(*hook),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exit_hooks, vec!["hook3", "hook1"]);
+}
+
+#[test]
+fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
+    use rvisor_worker::journal::{ActiveSandboxRecord, JournalData, JournalStore};
+
+    let tmp = TempDir::new("rvisor-lc-restart-cg");
+    let marker_dir = tmp.0.join("markers");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let launcher = write_warden_launcher(&tmp.0, "exit_clean", &marker_dir);
+
+    let mock_cg = tmp.0.join("mock-cg");
+    fs::create_dir_all(&mock_cg).unwrap();
+    fs::write(mock_cg.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(mock_cg.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+    fs::write(mock_cg.join("cgroup.procs"), "").unwrap();
+
+    let job_id = JobId::new(11, 1101);
+    let recovered_attempt = Attempt(2);
+    let recovered_epoch = PlacementEpoch(3);
+
+    // Pre-create stale cgroup dir for the exact recovered placement AND a sibling epoch dir
+    // that must remain untouched.
+    let stale_dir = mock_cg.join(job_cgroup_dir_name(
+        job_id,
+        recovered_attempt.0,
+        recovered_epoch,
+    ));
+    let sibling_dir = mock_cg.join(job_cgroup_dir_name(
+        job_id,
+        recovered_attempt.0,
+        PlacementEpoch(4),
+    ));
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("cgroup.procs"), "").unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(sibling_dir.join("cgroup.procs"), "").unwrap();
+
+    // Persist an active job in the worker journal whose socket & exit journal are gone
+    // (so restart recovery produces a RecoveredExit for (job_id, Attempt(2), PlacementEpoch(3))).
+    let journal_dir = tmp.0.join("journal");
+    let store = JournalStore::open(journal_dir.clone()).unwrap();
+    store
+        .save(&JournalData {
+            highest_leader_term: LeaderTerm(1),
+            tombstones: Vec::new(),
+            active_jobs: vec![ActiveSandboxRecord {
+                job_id,
+                request_id: [0x99; 16],
+                attempt: recovered_attempt,
+                epoch: recovered_epoch,
+                worker_id: 7,
+                limits: JobLimits {
+                    cpu_millis: 500,
+                    memory_mib: 64,
+                },
+                deadline_unix_ms: now_unix_ms() + 60_000,
+                control_socket_path: journal_dir.join("missing.sock"),
+                exit_journal_path: journal_dir.join("missing.exit"),
+                runtime: JobRuntime::Rvisor,
+            }],
+            completed_requests: Vec::new(),
+            exit_outbox: Vec::new(),
+        })
+        .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::new(RecordingHook::new(
+        "restart",
+        marker_dir.clone(),
+        Arc::clone(&events),
+    ));
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = make_worker_config(cp_listener.local_addr().unwrap(), &tmp.0, launcher, 0)
+        .with_cgroup_root(&mock_cg)
+        .with_job_lifecycle_hook(hook);
+
+    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
+    let mut cp = accept_and_join(&cp_listener);
+
+    let exit_rec = wait_for_exit_report(&mut cp, job_id);
+    assert_eq!(exit_rec.attempt, recovered_attempt);
+    assert_eq!(exit_rec.epoch, recovered_epoch);
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        stale_dir.join("cgroup.kill").exists()
+    }));
+    assert_eq!(
+        fs::read_to_string(stale_dir.join("cgroup.kill")).unwrap(),
+        "1\n"
+    );
+    assert!(
+        !sibling_dir.join("cgroup.kill").exists(),
+        "restart recovery must not touch sibling epoch cgroup directory"
+    );
+
+    drop(cp);
+    worker.join().unwrap().unwrap();
+
+    let recorded = events.lock().unwrap();
+    assert!(recorded.iter().any(|e| matches!(
+        e,
+        HookEvent::OnExitCommitted {
+            hook: "restart",
+            job_id: j,
+            attempt: 2,
+            epoch: PlacementEpoch(3),
+        } if *j == job_id
+    )));
 }
