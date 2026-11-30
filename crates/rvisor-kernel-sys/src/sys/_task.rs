@@ -169,7 +169,12 @@ pub(crate) fn do_prlimit(
     let Some(new) = new else {
         return ctx.tasks.rlimit(tg, resource);
     };
-    let old = ctx.tasks.set_rlimit(tg, resource, new)?;
+    let nr_open = ctx
+        .vfs
+        .map_or(rvisor_kernel_task::NR_OPEN_MAX, |v| v.nr_open());
+    let old = ctx
+        .tasks
+        .set_rlimit_with_nr_open(tg, resource, new, nr_open)?;
     if resource == RLIMIT_NOFILE
         && tg == ctx.thread_group
         && let Some(fd_table) = ctx.fd_table

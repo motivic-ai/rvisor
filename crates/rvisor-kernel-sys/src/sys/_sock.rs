@@ -739,7 +739,10 @@ fn open_for_task(
     flags: OpenFlags,
     perms: u32,
 ) -> SyscallOutcome {
-    match vfs.open_waiting(ctx.thread, ctx.owner, fs_ctx, fd_table, path, flags, perms) {
+    let cred = crate::sys::_fs::caller_cred(ctx);
+    match vfs.open_waiting_with_cred(
+        ctx.thread, ctx.owner, fs_ctx, fd_table, path, flags, perms, cred,
+    ) {
         Ok(fd) => SyscallOutcome::Return(u64::from(fd)),
         Err(Errno::EINTR) => SyscallOutcome::Restart(RestartKind::Sys),
         Err(Errno::ERESTARTNOINTR) => SyscallOutcome::Restart(RestartKind::StopTheWorld),

@@ -556,12 +556,23 @@ impl SandboxFs {
         // Mountpoints for the network's `/proc/net` and `/proc/sys/net`; ProcFs refuses mkdir.
         let proc = procfs.filesystem();
         let dir = CreateInodeSpec::directory(0o555);
-        let (sys, _) = proc
-            .create_entry(thread, proc.root_dentry(), b"sys", &dir, false)
-            .map_err(fs_err("create /proc/sys"))?;
-        proc.create_entry(thread, proc.root_dentry(), b"net", &dir, false)
-            .and_then(|_| proc.create_entry(thread, sys, b"net", &dir, false))
-            .map_err(fs_err("create /proc/net"))?;
+        let (sys, pinned_sys) =
+            match proc.create_entry(thread, proc.root_dentry(), b"sys", &dir, false) {
+                Ok((d, _)) => (d, false),
+                Err(Errno::EEXIST) => (
+                    proc.lookup_child_pinned(thread, proc.root_dentry(), b"sys")
+                        .map_err(fs_err("lookup /proc/sys"))?,
+                    true,
+                ),
+                Err(e) => return Err(fs_err("create /proc/sys")(e)),
+            };
+        let net_res = proc
+            .create_entry(thread, proc.root_dentry(), b"net", &dir, false)
+            .and_then(|_| proc.create_entry(thread, sys, b"net", &dir, false));
+        if pinned_sys {
+            proc.unpin_dentry(thread, sys);
+        }
+        net_res.map_err(fs_err("create /proc/net"))?;
         vfs.mount_sysfs(thread, ctx, b"/sys", SysFsConfig::default())
             .map_err(fs_err("mount /sys"))?;
         vfs.mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", CgroupConfig::default())

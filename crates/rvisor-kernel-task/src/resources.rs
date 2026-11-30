@@ -37,6 +37,9 @@ pub const RLIM_INFINITY: u64 = u64::MAX;
 /// Linux `fs.nr_open` default: the ceiling for `RLIMIT_NOFILE`.
 pub const NR_OPEN_MAX: u64 = 1 << 20;
 
+/// Absolute upper bound on `fs.nr_open` (`SparseRadixArray` 16M capacity).
+pub const NR_OPEN_HARD_MAX: u64 = 16_777_216;
+
 /// `SUID_DUMP_USER`, the initial `PR_GET_DUMPABLE` value.
 pub const SUID_DUMP_USER: u32 = 1;
 
@@ -135,11 +138,23 @@ impl TaskTables {
         resource: u32,
         new: RLimit,
     ) -> Result<RLimit, Errno> {
+        self.set_rlimit_with_nr_open(tg, resource, new, NR_OPEN_MAX)
+    }
+
+    /// Replace `resource`'s limit for `tg` using an explicit `fs.nr_open` ceiling for
+    /// `RLIMIT_NOFILE`, returning the previous value.
+    pub fn set_rlimit_with_nr_open(
+        &self,
+        tg: Handle<ThreadGroup>,
+        resource: u32,
+        new: RLimit,
+        nr_open: u64,
+    ) -> Result<RLimit, Errno> {
         let idx = resource_index(resource)?;
         if new.cur > new.max {
             return Err(Errno::EINVAL);
         }
-        if resource == RLIMIT_NOFILE && new.max > NR_OPEN_MAX {
+        if resource == RLIMIT_NOFILE && new.max > nr_open {
             return Err(Errno::EPERM);
         }
         let mut guard = self

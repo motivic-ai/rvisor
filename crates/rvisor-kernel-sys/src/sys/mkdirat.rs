@@ -3,7 +3,7 @@
 use rvisor_kernel_arch::arm64::syscall::SYS_MKDIRAT as SYS_MKDIRAT_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_MKDIRAT as SYS_MKDIRAT_X86_64;
 
-use crate::sys::_fs::{read_path, tri, with_at};
+use crate::sys::_fs::{caller_cred, read_path, tri, with_at};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "mkdirat";
@@ -18,8 +18,9 @@ pub(crate) fn mkdirat_impl(
     mode: u32,
 ) -> SyscallOutcome {
     let path = tri!(read_path(ctx, path_ptr));
+    let cred = caller_cred(ctx);
     with_at(ctx, dirfd, &path, |vfs, c| {
-        vfs.mkdir(ctx.thread, c, &path, mode & 0o1777)
+        vfs.mkdir_with_cred(ctx.thread, c, &path, mode & 0o1777, cred)
     })
     .map(|()| 0)
     .into()

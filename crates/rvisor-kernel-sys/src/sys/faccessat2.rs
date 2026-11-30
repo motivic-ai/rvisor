@@ -1,13 +1,13 @@
 //! `faccessat2(2)` — permission check for the (root) caller, honouring `AT_*` flags.
 
-use rvisor_kernel_arch::x86_64::syscall::SYS_FACCESSAT2 as SYS_FACCESSAT2_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_FDCWD;
-use rvisor_kernel_fs::{LookupFlags, MountFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use rvisor_kernel_arch::x86_64::syscall::SYS_FACCESSAT2 as SYS_FACCESSAT2_X86_64;
+use rvisor_kernel_fs::{DacCred, LookupFlags, MountFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 
 use crate::sys::_fs::{
-    ARM64_SYS_FACCESSAT2, AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, file_info, read_path_raw,
-    require_fs, tri, with_at,
+    ARM64_SYS_FACCESSAT2, AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, caller_cred, file_info,
+    read_path_raw, require_fs, tri, with_at,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -16,11 +16,17 @@ pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_FACCESSAT2);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_FACCESSAT2_X86_64 as usize);
 
 const W_OK: u32 = 2;
-const X_OK: u32 = 1;
 
-/// Linux `inode_permission` for uid 0: `EROFS` on writes to regular files, directories,
-/// and symlinks of a read-only mount; `EACCES` on exec of a non-directory without any `x` bit.
-fn check_access(st_mode: u32, mount: MountFlags, mode: u32) -> Result<u64, Errno> {
+/// Linux `inode_permission`: `EROFS` on writes to regular files, directories,
+/// and symlinks of a read-only mount; otherwise DAC check via `cred.check_inode`.
+fn check_access(
+    st_mode: u32,
+    st_uid: u32,
+    st_gid: u32,
+    mount: MountFlags,
+    mode: u32,
+    cred: DacCred,
+) -> Result<u64, Errno> {
     let fmt = st_mode & S_IFMT;
     if mode & W_OK != 0
         && mount.contains(MountFlags::RDONLY)
@@ -28,9 +34,7 @@ fn check_access(st_mode: u32, mount: MountFlags, mode: u32) -> Result<u64, Errno
     {
         return Err(Errno::EROFS);
     }
-    if mode & X_OK != 0 && fmt != S_IFDIR && st_mode & 0o111 == 0 {
-        return Err(Errno::EACCES);
-    }
+    cred.check_inode(st_mode, st_uid, st_gid, mode)?;
     Ok(0)
 }
 
@@ -45,6 +49,7 @@ pub(crate) fn faccessat_impl(
     if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Errno::EINVAL.into();
     }
+    let cred = caller_cred(ctx);
     let (vfs, fd_table, _) = tri!(require_fs(ctx));
     let thread = &*ctx.thread;
     let mut path = tri!(read_path_raw(ctx, path_ptr));
@@ -61,7 +66,7 @@ pub(crate) fn faccessat_impl(
                 vfs.mounts().meta_lockfree(&pin, info.meta.mount)
             };
             let mflags = mount.map_or(MountFlags::EMPTY, |m| MountFlags(m.flags));
-            return check_access(st.mode, mflags, mode).into();
+            return check_access(st.mode, st.uid, st.gid, mflags, mode, cred).into();
         }
         path = b".".to_vec();
     }
@@ -69,7 +74,7 @@ pub(crate) fn faccessat_impl(
         LookupFlags::EMPTY
     } else {
         LookupFlags::FOLLOW_LAST_SYMLINK
-    };
+    } | cred.lookup_flags();
     with_at(ctx, dirfd, &path, |vfs, c| {
         let target = vfs.lookup_path(thread, c, &path, lookup)?;
         let res = (|| {
@@ -83,7 +88,7 @@ pub(crate) fn faccessat_impl(
                 vfs.mounts().meta_lockfree(&pin, target.mount)
             };
             let mflags = mount.map_or(MountFlags::EMPTY, |m| MountFlags(m.flags));
-            check_access(st.mode, mflags, mode)
+            check_access(st.mode, st.uid, st.gid, mflags, mode, cred)
         })();
         vfs.unpin_path(thread, target);
         res
