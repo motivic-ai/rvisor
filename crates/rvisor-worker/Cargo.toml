@@ -28,8 +28,8 @@ rvisor-infra-log = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true }
 
-# `host_cpu_features()` (the arm64 host probe behind the CPU fingerprint) exists only here.
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+# `host_cpu_features()` (the Linux host probe behind the CPU fingerprint) exists on arm64 and x86_64.
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 rvisor-kernel-platform = { workspace = true }
 
 [lints]
