@@ -22,10 +22,11 @@ use crate::abi::{
 };
 use crate::sockopt::{self, SocketOptions, SockoptTarget, TcpInfo};
 use crate::tcp::columns::{
-    CongestionAlgo, ConnHandle, ConnTupleRow, NetSchemaVersion, OPT_FLAG_BOUND, OPT_FLAG_CORK,
-    OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
-    OPT_FLAG_REUSEADDR, OPT_FLAG_REUSEPORT, OPT_FLAG_SYN_COOKIES_FORCED, OPT_FLAG_V6ONLY,
-    SackCubicRackRow, TcpHotRow, TcpOptsRow, TcpState,
+    BufMetaRow, CongestionAlgo, ConnHandle, ConnTupleRow, NetSchemaVersion, OPT_FLAG_BOUND,
+    OPT_FLAG_CORK, OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
+    OPT_FLAG_RCVBUF_LOCK, OPT_FLAG_REUSEADDR, OPT_FLAG_REUSEPORT, OPT_FLAG_SNDBUF_LOCK,
+    OPT_FLAG_SYN_COOKIES_FORCED, OPT_FLAG_V6ONLY, SackCubicRackRow, TcpHotRow, TcpOptsRow,
+    TcpState,
 };
 use crate::tcp::flow_map::CacheAligned;
 use crate::tcp::shard::{
@@ -153,6 +154,12 @@ impl ControlSocketState {
         }
         if self.force_syn_cookies {
             opt_flags |= OPT_FLAG_SYN_COOKIES_FORCED;
+        }
+        if self.sockopts.sndbuf_locked {
+            opt_flags |= OPT_FLAG_SNDBUF_LOCK;
+        }
+        if self.sockopts.rcvbuf_locked {
+            opt_flags |= OPT_FLAG_RCVBUF_LOCK;
         }
         TcpOptsRow {
             opt_flags,
@@ -1187,8 +1194,9 @@ impl TcpEngine {
             let mut shard = self.lock_shard(h.shard as usize);
             let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
             let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
+            let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
             let mut adapter =
-                ConnSockoptAdapter::from_rows(&tuple, &o_row, shard.tcp_info(h, now_us));
+                ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, shard.tcp_info(h, now_us));
             sockopt::setsockopt(&mut adapter, level, optname, val)?;
             let new_row = adapter.to_opts_row(o_row);
             shard.set_opts_row(h, new_row, now_us, sink)?;
@@ -1283,8 +1291,9 @@ impl TcpEngine {
             let mut shard = self.lock_shard(h.shard as usize);
             let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
             let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
+            let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
             let info = shard.tcp_info(h, now_us);
-            let mut adapter = ConnSockoptAdapter::from_rows(&tuple, &o_row, info);
+            let mut adapter = ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, info);
             if level == crate::abi::SOL_SOCKET && optname == 4
             /* SO_ERROR */
             {
@@ -1607,7 +1616,7 @@ impl TcpEngine {
         let opts = TcpOptions {
             mss: Some(local_mss),
             window_scale: if wscale_neg {
-                Some(self.config.rcv_wscale(l_rcvbuf))
+                Some(self.config.rcv_wscale(l_rcvbuf, l_opts.opt_flags))
             } else {
                 None
             },
@@ -2014,8 +2023,17 @@ struct ConnSockoptAdapter {
 }
 
 impl ConnSockoptAdapter {
-    fn from_rows(tuple: &ConnTupleRow, row: &TcpOptsRow, info: Option<TcpInfo>) -> Self {
+    fn from_rows(
+        tuple: &ConnTupleRow,
+        row: &TcpOptsRow,
+        meta: &BufMetaRow,
+        info: Option<TcpInfo>,
+    ) -> Self {
         let mut opts = SocketOptions {
+            sndbuf: meta.tx_cap,
+            rcvbuf: meta.rx_cap,
+            sndbuf_locked: (row.opt_flags & OPT_FLAG_SNDBUF_LOCK) != 0,
+            rcvbuf_locked: (row.opt_flags & OPT_FLAG_RCVBUF_LOCK) != 0,
             tcp_nodelay: (row.opt_flags & OPT_FLAG_NODELAY) != 0,
             tcp_cork: (row.opt_flags & OPT_FLAG_CORK) != 0,
             keepalive: (row.opt_flags & OPT_FLAG_KEEPALIVE) != 0,
@@ -2066,6 +2084,16 @@ impl ConnSockoptAdapter {
             self.opts.reuse_port,
         );
         set_bit(&mut prev.opt_flags, OPT_FLAG_V6ONLY, self.opts.ipv6_v6only);
+        set_bit(
+            &mut prev.opt_flags,
+            OPT_FLAG_SNDBUF_LOCK,
+            self.opts.sndbuf_locked,
+        );
+        set_bit(
+            &mut prev.opt_flags,
+            OPT_FLAG_RCVBUF_LOCK,
+            self.opts.rcvbuf_locked,
+        );
         set_bit(
             &mut prev.opt_flags,
             OPT_FLAG_LINGER_ON,
