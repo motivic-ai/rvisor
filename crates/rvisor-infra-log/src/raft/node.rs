@@ -26,8 +26,8 @@ use crate::raft::core::{
 use crate::raft::transport::{PartitionControl, TcpTransport};
 use crate::raft::wal::{RaftWal, WalDurability, WalWriter};
 use crate::raft::wire::{
-    ClusterConfig, ConfChange, EntryKind, MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES, NodeId,
-    RaftRpc,
+    ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, MAX_APPEND_ENTRIES_BYTES,
+    MAX_PROPOSAL_BYTES, NodeId, RaftRpc,
 };
 
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -138,6 +138,8 @@ pub struct RaftConfig {
     pub lease_margin_ms: u64,
     pub default_timeout: Duration,
     pub rng_seed: Option<u64>,
+    /// Maximum payload bytes per `InstallSnapshot` RPC chunk (default: 4 MiB).
+    pub snapshot_chunk_bytes: usize,
 }
 
 impl RaftConfig {
@@ -162,6 +164,7 @@ impl RaftConfig {
             lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             default_timeout: DEFAULT_OP_TIMEOUT,
             rng_seed: None,
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
         }
     }
 }
@@ -340,6 +343,7 @@ impl<S: StateMachine> RaftNode<S> {
             lease_reads: config.lease_reads,
             lease_margin_ms: config.lease_margin_ms,
             rng_seed,
+            snapshot_chunk_bytes: config.snapshot_chunk_bytes,
         };
 
         let core = RaftCore::new(core_cfg, config.initial_config, recovered, 0);
