@@ -1,11 +1,12 @@
 //! [`BlobStore`] abstraction and atomic [`LocalDirStore`] implementation.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 #[cfg(not(unix))]
@@ -23,6 +24,7 @@ use crate::hash::{LeafManifest, hash_blob_with_leaf_size, hash_data, hash_index}
 use crate::key::{format_key, hex_decode_32, hex_encode};
 
 const LOCK_DIR: &str = "locks";
+const OPEN_FILES_CAP: usize = 128;
 
 /// Metadata reported for a stored blob.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,6 +51,29 @@ pub trait BlobStore: Send + Sync {
     /// Read `len` bytes starting at `offset` from `id`, failing with [`BlobError::OutOfBounds`]
     /// if `offset + len` exceeds the blob's size.
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError>;
+
+    /// [`Self::get_range`] of `dst.len()` bytes straight into `dst`.
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        let bytes = self.get_range(id, offset, dst.len())?;
+        if bytes.len() != dst.len() {
+            return Err(BlobError::Io(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                format!(
+                    "short range read: expected {} bytes, got {}",
+                    dst.len(),
+                    bytes.len()
+                ),
+            )));
+        }
+        dst.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// Whether range reads are reads of local files (the host page cache), cheap enough for
+    /// a caller to repeat instead of caching the bytes itself.
+    fn ranges_are_local(&self) -> bool {
+        false
+    }
 
     /// Query metadata for `id`, returning `Ok(None)` if absent.
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError>;
@@ -160,6 +185,14 @@ impl<S: BlobStore + ?Sized> BlobStore for Arc<S> {
         (**self).get_range(id, offset, len)
     }
 
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        (**self).get_range_into(id, offset, dst)
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        (**self).ranges_are_local()
+    }
+
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
         (**self).head(id)
     }
@@ -184,6 +217,14 @@ impl<S: BlobStore + ?Sized> BlobStore for Box<S> {
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
         (**self).get_range(id, offset, len)
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        (**self).get_range_into(id, offset, dst)
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        (**self).ranges_are_local()
     }
 
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
@@ -228,9 +269,16 @@ impl Drop for TempFileGuard {
 /// via atomic `rename(2)` so concurrent readers never observe truncated blobs. Per-stripe
 /// advisory file locks under `<root>/locks/<00..ff>` (256 stripes, keyed by `id.digest[0]`)
 /// serialize conditional deletes against rewrites of the same [`BlobId`] across threads,
-/// store instances, and processes with zero persistent open file descriptors.
+/// store instances, and processes with zero persistent lock file descriptors.
+/// Range reads keep up to `OPEN_FILES_CAP` blob files open (blobs are immutable once
+/// renamed in); `put` and `delete` through this store drop the cached file, while a file
+/// removed behind the store's back stays readable through it until evicted.
 pub struct LocalDirStore {
     root: PathBuf,
+    open_files: RwLock<HashMap<BlobId, Arc<(File, u64)>>>,
+    /// Bumped under `open_files.write()` after every `put`/`delete` so a concurrent
+    /// `range_file` miss that opened an older inode never inserts a stale entry.
+    open_files_gen: AtomicU64,
 }
 
 impl fmt::Debug for LocalDirStore {
@@ -249,7 +297,11 @@ impl LocalDirStore {
         fs::create_dir_all(root.join(BlobClass::Data.key_prefix()))?;
         fs::create_dir_all(root.join(BlobClass::Index.key_prefix()))?;
         fs::create_dir_all(root.join(LOCK_DIR))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            open_files: RwLock::default(),
+            open_files_gen: AtomicU64::new(0),
+        })
     }
 
     /// Return the store's root directory path.
@@ -329,6 +381,39 @@ impl LocalDirStore {
         Ok(self.root.join("lm").join(name))
     }
 
+    /// The open blob file for `id` and its length, from the cache when present.
+    fn range_file(&self, id: &BlobId) -> Result<Arc<(File, u64)>, BlobError> {
+        if cfg!(unix)
+            && let Some(f) = self.open_files_read().get(id)
+        {
+            return Ok(Arc::clone(f));
+        }
+        let epoch = self.open_files_gen.load(Ordering::Acquire);
+        let file = self.open_file(id)?;
+        let len = file.metadata()?.len();
+        let entry = Arc::new((file, len));
+        if cfg!(unix) {
+            let mut files = self.open_files.write().unwrap_or_else(|e| e.into_inner());
+            if self.open_files_gen.load(Ordering::Acquire) == epoch {
+                if files.len() >= OPEN_FILES_CAP {
+                    files.clear();
+                }
+                files.insert(*id, Arc::clone(&entry));
+            }
+        }
+        Ok(entry)
+    }
+
+    fn open_files_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<BlobId, Arc<(File, u64)>>> {
+        self.open_files.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn forget_open_file(&self, id: &BlobId) {
+        let mut files = self.open_files.write().unwrap_or_else(|e| e.into_inner());
+        self.open_files_gen.fetch_add(1, Ordering::AcqRel);
+        files.remove(id);
+    }
+
     fn stripe_lock_path(&self, id: &BlobId) -> PathBuf {
         self.root
             .join(LOCK_DIR)
@@ -362,7 +447,9 @@ impl BlobStore for LocalDirStore {
             .parent()
             .expect("blob_path always includes class subdirectory");
         let lock_path = self.stripe_lock_path(id);
-        write_atomic(parent, &final_path, data, Some(&lock_path))
+        let meta = write_atomic(parent, &final_path, data, Some(&lock_path));
+        self.forget_open_file(id);
+        meta
     }
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
@@ -371,15 +458,10 @@ impl BlobStore for LocalDirStore {
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
-        let file = self.open_file(id)?;
-        let total = file.metadata()?.len();
+        let file = self.range_file(id)?;
+        let (file, total) = (&file.0, file.1);
         let len_u64 = len as u64;
-        let end = offset.checked_add(len_u64).ok_or(BlobError::OutOfBounds {
-            offset,
-            len: len_u64,
-            total,
-        })?;
-        if end > total {
+        if offset.checked_add(len_u64).is_none_or(|end| end > total) {
             return Err(BlobError::OutOfBounds {
                 offset,
                 len: len_u64,
@@ -389,10 +471,27 @@ impl BlobStore for LocalDirStore {
         if len == 0 {
             return Ok(Vec::new());
         }
-
         let mut buf = vec![0u8; len];
-        read_exact_at_offset(&file, &mut buf, offset)?;
+        read_exact_at_offset(file, &mut buf, offset)?;
         Ok(buf)
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        let file = self.range_file(id)?;
+        let (file, total) = (&file.0, file.1);
+        let len = dst.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > total) {
+            return Err(BlobError::OutOfBounds { offset, len, total });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_exact_at_offset(file, dst, offset)?;
+        Ok(())
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        true
     }
 
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
@@ -428,10 +527,14 @@ impl BlobStore for LocalDirStore {
 
         match fs::remove_file(&final_path) {
             Ok(()) => {
+                self.forget_open_file(id);
                 let _ = fs::remove_file(&lm_path);
                 Ok(true)
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.forget_open_file(id);
+                Ok(false)
+            }
             Err(err) => Err(BlobError::Io(err)),
         }
     }

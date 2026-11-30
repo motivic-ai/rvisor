@@ -534,6 +534,13 @@ pub trait CustomStorageSink {
 }
 
 /// CUDA checkpoint/restore driver interface (`cuda-checkpoint` / CUDA 570+ driver API).
+///
+/// Note on PID/TID namespaces: real Linux drivers (`LibcudaCheckpointDriver` and
+/// `CudaCheckpointCliDriver`) invoke host `libcuda.so.1` / `cuda-checkpoint` and
+/// therefore expect `tgid` to be the **host Linux PID** of the stub process running
+/// `libcuda.so.1`, and return the **host TID** from [`Self::get_restore_thread_id`].
+/// The warden/worker integration layer is responsible for translating between guest
+/// and host PID/TID namespaces.
 pub trait CudaCheckpointDriver {
     /// When `true`, checkpoints CUDA processes strictly sequentially to avoid
     /// job-file IPC contention.
