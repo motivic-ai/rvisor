@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{
     ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
-    MIN_BATCH_WITHIN_MS, stage_trace,
+    MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
@@ -132,6 +132,13 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         && let Some(scope) = state.router_tokens.authenticate(token)
     {
         return routes_m5::dispatch_scoped_ingress_lookup(req, &scope, state);
+    }
+
+    if req.path == "/v1/internal/ingress/wakeup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return internal_ingress::dispatch_scoped_ingress_wakeup(req, &scope, state);
     }
 
     let auth = match authenticate_request(req, state, wants_json) {
@@ -1172,7 +1179,7 @@ fn handle_create_sandbox(
             );
         }
 
-        let (tier, preemption, batch_deadline) = if outcome.deduplicated {
+        let (runtime, tier, preemption, batch_deadline) = if outcome.deduplicated {
             let dedup_create_req = verified_dedup_status
                 .and_then(|q| q.create_request)
                 .or_else(|| {
@@ -1182,19 +1189,30 @@ fn handle_create_sandbox(
                         .ok()
                         .and_then(|q| q.create_request)
                 });
-            dedup_create_req.map_or((tier, preemption, 0), |r| {
+            dedup_create_req.map_or((parsed.runtime, tier, preemption, 0), |r| {
                 (
+                    r.runtime,
                     r.flags.tier().unwrap_or(tier),
                     r.flags.preemption_outcome().unwrap_or(preemption),
                     r.batch_start_deadline_unix_ms,
                 )
             })
         } else {
-            (tier, preemption, job_req.batch_start_deadline_unix_ms)
+            (
+                parsed.runtime,
+                tier,
+                preemption,
+                job_req.batch_start_deadline_unix_ms,
+            )
         };
 
-        let view = SandboxView::from_ready_status(&ready_status, Some(tier), Some(preemption))
-            .with_batch_start_deadline(batch_deadline);
+        let view = SandboxView::from_ready_status(
+            &ready_status,
+            Some(runtime),
+            Some(tier),
+            Some(preemption),
+        )
+        .with_batch_start_deadline(batch_deadline);
         return format_sandbox_response(&view, status_code, reason, wants_json, false);
     }
 
@@ -1204,12 +1222,12 @@ fn handle_create_sandbox(
         } else {
             match state.backend.query_job(outcome.job_id) {
                 Ok(q) if q.found => SandboxView::from_query_status(&q),
-                Ok(_) => SandboxView::pending(outcome.job_id, tier, preemption),
+                Ok(_) => SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption),
                 Err(err) => return backend_unavailable_response(&err, wants_json),
             }
         }
     } else {
-        SandboxView::pending(outcome.job_id, tier, preemption)
+        SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
             .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
     };
 
@@ -1413,12 +1431,21 @@ pub(crate) fn execute_snapshot(
             q.exit.map(|e| e.reason),
         )));
     };
-    // A log too old to record a manifest's owner (or a stop) fails this query: refuse
-    // before the worker touches the sandbox.
-    state
+    // A log too old to record a manifest's owner (or a stop), or a mixed-version shard whose
+    // effective state-machine version is below v2, fails this check: refuse before the worker
+    // touches the sandbox.
+    let caps = state
         .backend
-        .manifest_owned(0, [0u8; 32])
+        .shard_capabilities(job_id.shard)
         .map_err(SnapshotOpError::BackendUnavailable)?;
+    if caps.effective_version < SHARD_SM_VERSION_V2 {
+        return Err(SnapshotOpError::BackendUnavailable(BackendError::new(
+            format!(
+                "shard {} effective state-machine version v{} does not support snapshots/stops (requires v{})",
+                job_id.shard, caps.effective_version, SHARD_SM_VERSION_V2
+            ),
+        )));
+    }
     let worker = match resolve_worker(state, job_id, placement.worker_id) {
         Ok(Ok(w)) => w,
         Ok(Err(msg)) => return Err(SnapshotOpError::WorkerNotFound(msg)),
@@ -1736,9 +1763,10 @@ fn handle_list_sandboxes(auth: AuthIdentity, state: &ApiState, wants_json: bool)
         for job in &jobs {
             let _ = write!(
                 out,
-                "job_id={} state={}",
+                "job_id={} state={} runtime={}",
                 format_job_id(job.job_id),
-                sandbox_state_str(job.state, job.exit_reason)
+                sandbox_state_str(job.state, job.exit_reason),
+                job_runtime_str(job.runtime),
             );
             if job.worker_id != 0 {
                 let _ = write!(out, " worker_id={}", job.worker_id);
@@ -2468,6 +2496,7 @@ pub(crate) fn membership_unavailable_response(
 pub(crate) struct SandboxView {
     job_id: JobId,
     state: JobState,
+    runtime: Option<JobRuntime>,
     worker_id: Option<WorkerId>,
     attempt: Option<Attempt>,
     epoch: Option<PlacementEpoch>,
@@ -2485,10 +2514,16 @@ impl SandboxView {
         self
     }
 
-    fn pending(job_id: JobId, tier: JobTier, preemption_outcome: PreemptionOutcome) -> Self {
+    fn pending(
+        job_id: JobId,
+        runtime: JobRuntime,
+        tier: JobTier,
+        preemption_outcome: PreemptionOutcome,
+    ) -> Self {
         Self {
             job_id,
             state: JobState::Pending,
+            runtime: Some(runtime),
             worker_id: None,
             attempt: None,
             epoch: None,
@@ -2503,6 +2538,7 @@ impl SandboxView {
 
     fn from_ready_status(
         st: &JobReadyStatus,
+        runtime: Option<JobRuntime>,
         tier: Option<JobTier>,
         preemption_outcome: Option<PreemptionOutcome>,
     ) -> Self {
@@ -2512,6 +2548,7 @@ impl SandboxView {
         Self {
             job_id: st.job_id,
             state: st.state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -2528,6 +2565,7 @@ impl SandboxView {
         let (worker_id, attempt, epoch) = extract_placement_ids(st.placement, st.exit);
         let control_endpoint =
             (!st.control_endpoint.is_empty()).then(|| st.control_endpoint.clone());
+        let runtime = st.create_request.map(|r| r.runtime);
         let tier = st.create_request.and_then(|r| r.flags.tier().ok());
         let preemption_outcome = st
             .create_request
@@ -2535,6 +2573,7 @@ impl SandboxView {
         Self {
             job_id: st.job_id,
             state: st.state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -2556,6 +2595,9 @@ impl SandboxView {
             "state".into(),
             JsonValue::from(sandbox_state_str(self.state, self.exit.map(|e| e.reason))),
         );
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(w) = self.worker_id {
             obj.insert("worker_id".into(), JsonValue::from(w));
         }
@@ -2608,6 +2650,9 @@ impl SandboxView {
             "state={}",
             sandbox_state_str(self.state, self.exit.map(|e| e.reason))
         );
+        if let Some(rt) = self.runtime {
+            let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
+        }
         if let Some(w) = self.worker_id {
             let _ = writeln!(out, "worker_id={w}");
         }
@@ -2678,6 +2723,10 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
     obj.insert(
         "state".into(),
         JsonValue::from(sandbox_state_str(job.state, job.exit_reason)),
+    );
+    obj.insert(
+        "runtime".into(),
+        JsonValue::from(job_runtime_str(job.runtime)),
     );
     if job.worker_id != 0 {
         obj.insert("worker_id".into(), JsonValue::from(job.worker_id));
@@ -2933,6 +2982,13 @@ fn parse_preemption_outcome(s: &str) -> Result<PreemptionOutcome, String> {
         other => Err(format!(
             "invalid preemption_outcome `{other}`: expected `move`, `stop`, or `terminate`"
         )),
+    }
+}
+
+pub(crate) const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
+    match runtime {
+        JobRuntime::Rvisor => "rvisor",
+        JobRuntime::Bare => "bare",
     }
 }
 

@@ -189,3 +189,116 @@ fn bare_runtime_validates_its_shape_and_unknown_runtimes_are_refused() {
     );
     assert_eq!(status, 201, "body={body}");
 }
+
+#[test]
+fn get_and_list_sandboxes_expose_runtime_field() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (api, tenant_key) = start(&log, true);
+    let addr = api.local_addr();
+    let admin = Some("fleet-admin");
+    let tenant = tenant_key.as_deref();
+
+    let (status, rvisor_create) =
+        post_json(addr, tenant, r#"{"runtime":"rvisor","memory_mib":64}"#);
+    assert_eq!(status, 201, "body={rvisor_create}");
+    assert!(
+        rvisor_create.contains(r#""runtime":"rvisor""#),
+        "POST create response missing runtime=rvisor: {rvisor_create}"
+    );
+    let rvisor_job = job_id_of(&rvisor_create);
+
+    let (status, bare_create) = post_json(
+        addr,
+        admin,
+        &format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","memory_mib":64}}"#),
+    );
+    assert_eq!(status, 201, "body={bare_create}");
+    assert!(
+        bare_create.contains(r#""runtime":"bare""#),
+        "POST create response missing runtime=bare: {bare_create}"
+    );
+    let bare_job = job_id_of(&bare_create);
+
+    let rvisor_id = format!("{}:{}", rvisor_job.shard, rvisor_job.sequence);
+    let bare_id = format!("{}:{}", bare_job.shard, bare_job.sequence);
+
+    // GET /v1/sandboxes/<id> exposes "runtime":"rvisor" for sandboxes.
+    let (status, body) = send(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{rvisor_id}"),
+        admin,
+        "application/json",
+        "",
+    );
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains(r#""runtime":"rvisor""#),
+        "GET rvisor job missing runtime=rvisor: {body}"
+    );
+
+    let (status, body) = send(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{rvisor_id}"),
+        tenant,
+        "application/json",
+        "",
+    );
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains(r#""runtime":"rvisor""#),
+        "tenant GET rvisor job missing runtime=rvisor: {body}"
+    );
+
+    // GET /v1/sandboxes/<id> exposes "runtime":"bare" for bare jobs.
+    let (status, body) = send(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{bare_id}"),
+        admin,
+        "application/json",
+        "",
+    );
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains(r#""runtime":"bare""#),
+        "GET bare job missing runtime=bare: {body}"
+    );
+
+    // GET /v1/sandboxes as admin includes both with their respective runtimes.
+    let (status, list_body) = send(addr, "GET", "/v1/sandboxes", admin, "application/json", "");
+    assert_eq!(status, 200, "body={list_body}");
+    let array_start = list_body.find('[').expect("sandboxes array start") + 1;
+    let array_end = list_body.rfind(']').expect("sandboxes array end");
+    let entries: Vec<&str> = list_body[array_start..array_end].split("},{").collect();
+    assert_eq!(entries.len(), 2, "body={list_body}");
+    let rvisor_entry = entries
+        .iter()
+        .find(|e| e.contains(&format!(r#""job_id":"{rvisor_id}""#)))
+        .expect("rvisor entry in admin list");
+    assert!(
+        rvisor_entry.contains(r#""runtime":"rvisor""#),
+        "rvisor list entry missing runtime=rvisor: {rvisor_entry}"
+    );
+    let bare_entry = entries
+        .iter()
+        .find(|e| e.contains(&format!(r#""job_id":"{bare_id}""#)))
+        .expect("bare entry in admin list");
+    assert!(
+        bare_entry.contains(r#""runtime":"bare""#),
+        "bare list entry missing runtime=bare: {bare_entry}"
+    );
+
+    // GET /v1/sandboxes as tenant sees only its rvisor sandbox with "runtime":"rvisor".
+    let (status, tenant_list) = send(addr, "GET", "/v1/sandboxes", tenant, "application/json", "");
+    assert_eq!(status, 200, "body={tenant_list}");
+    assert!(
+        tenant_list.contains(r#""runtime":"rvisor""#),
+        "tenant list missing runtime=rvisor: {tenant_list}"
+    );
+    assert!(
+        !tenant_list.contains(r#""runtime":"bare""#),
+        "tenant list leaked bare job: {tenant_list}"
+    );
+}
