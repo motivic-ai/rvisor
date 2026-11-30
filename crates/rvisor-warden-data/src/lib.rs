@@ -21,6 +21,7 @@ pub mod error;
 pub mod guardian;
 pub mod guest_file;
 pub mod proto;
+pub mod scope;
 pub mod snapshot;
 
 pub use client::{
@@ -32,7 +33,10 @@ pub use guardian::{
     BreachCallback, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind,
     LeaseWatchdogHandle, LocalLeaseStatus,
 };
-pub use guest_file::{DATA_FILE_DIR, DATA_FILE_KIND, DATA_FILE_PATH, DataFile, MAX_CONNS, RX_BUF};
+pub use guest_file::{
+    DATA_FILE_DIR, DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_PATH, DATA_FILE_RDEV, DataFile,
+    MAX_CONNS, RX_BUF,
+};
 pub use proto::{
     DEFAULT_WARDEN_SPIN_ITERS, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN,
     MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,
@@ -40,6 +44,7 @@ pub use proto::{
 };
 pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
+pub use scope::DataScope;
 pub use snapshot::{
     DATA_SNAPSHOT_MAGIC, DataSessionSnapshot, MIN_WARDEN_DATA_SNAPSHOT_VERSION, RestoreMode,
     RestoredDataSession, SnapshotHeldLease, SnapshotQueueClaim, SnapshotRingCursor,
