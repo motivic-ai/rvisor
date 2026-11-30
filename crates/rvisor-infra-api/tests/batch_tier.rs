@@ -267,6 +267,95 @@ fn batch_has_its_own_tenant_quota_line() {
     assert!(get.body.contains(r#""batch":{"#), "{}", get.body);
 }
 
+#[test]
+fn batch_deadline_defaults_after_start_deadline_and_rejects_earlier_explicit() {
+    const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
+    const ONE_HOUR_MS: u64 = 3_600_000;
+
+    let (api, log) = start(true, None);
+    let addr = api.local_addr();
+
+    // Batch create without explicit `deadline_unix_ms` gets 300 s of start-up budget
+    // AFTER `batch_start_deadline_unix_ms`, not after `now_ms`.
+    let before = now_unix_ms();
+    let batch = create(
+        addr,
+        &[],
+        &format!(r#"{{"tier":"batch","within_ms":{ONE_HOUR_MS}}}"#),
+    );
+    let after = now_unix_ms();
+    assert_eq!(batch.status, 201, "{}", batch.body);
+    let batch_id = job_id(&batch.body);
+    let batch_rec = log.query_job(batch_id).create_request.expect("record");
+    assert!(
+        (before + ONE_HOUR_MS..=after + ONE_HOUR_MS)
+            .contains(&batch_rec.batch_start_deadline_unix_ms),
+        "unexpected batch_start_deadline_unix_ms: {}",
+        batch_rec.batch_start_deadline_unix_ms
+    );
+    assert_eq!(
+        batch_rec.deadline_unix_ms,
+        batch_rec
+            .batch_start_deadline_unix_ms
+            .saturating_add(DEFAULT_DEADLINE_OFFSET_MS),
+        "batch default deadline_unix_ms must be batch_start_deadline_unix_ms + 300s"
+    );
+    assert!(
+        batch_rec.deadline_unix_ms > after + DEFAULT_DEADLINE_OFFSET_MS,
+        "batch deadline_unix_ms must exceed now + 300s"
+    );
+
+    // Explicit `deadline_unix_ms` earlier than `batch_start_deadline_unix_ms` is rejected with 400.
+    let too_early = now_unix_ms() + 60_000;
+    let bad = create(
+        addr,
+        &[],
+        &format!(r#"{{"tier":"batch","within_ms":{ONE_HOUR_MS},"deadline_unix_ms":{too_early}}}"#),
+    );
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    assert!(
+        bad.body.contains("deadline_unix_ms") && bad.body.contains("batch_start_deadline_unix_ms"),
+        "{}",
+        bad.body
+    );
+
+    // Explicit `deadline_unix_ms` after `batch_start_deadline_unix_ms` is accepted verbatim.
+    let explicit_ok_deadline = now_unix_ms() + ONE_HOUR_MS + 600_000;
+    let explicit_ok = create(
+        addr,
+        &[],
+        &format!(
+            r#"{{"tier":"batch","within_ms":{ONE_HOUR_MS},"deadline_unix_ms":{explicit_ok_deadline}}}"#
+        ),
+    );
+    assert_eq!(explicit_ok.status, 201, "{}", explicit_ok.body);
+    let explicit_id = job_id(&explicit_ok.body);
+    assert_eq!(
+        explicit_id,
+        JobId::new(0, 2),
+        "rejected create must not spend a sequence"
+    );
+    let explicit_rec = log.query_job(explicit_id).create_request.expect("record");
+    assert_eq!(explicit_rec.deadline_unix_ms, explicit_ok_deadline);
+
+    // On-demand and spot creates keep the exact `now_ms + 300_000` default.
+    for tier in ["on-demand", "spot"] {
+        let t0 = now_unix_ms();
+        let resp = create(addr, &[], &format!(r#"{{"tier":"{tier}"}}"#));
+        let t1 = now_unix_ms();
+        assert_eq!(resp.status, 201, "{tier}: {}", resp.body);
+        let id = job_id(&resp.body);
+        let rec = log.query_job(id).create_request.expect("record");
+        assert_eq!(rec.batch_start_deadline_unix_ms, 0);
+        assert!(
+            (t0 + DEFAULT_DEADLINE_OFFSET_MS..=t1 + DEFAULT_DEADLINE_OFFSET_MS)
+                .contains(&rec.deadline_unix_ms),
+            "{tier}: deadline {} not within [{t0}, {t1}] + {DEFAULT_DEADLINE_OFFSET_MS}",
+            rec.deadline_unix_ms
+        );
+    }
+}
+
 fn create_tenant(addr: SocketAddr, admin: (&str, &str)) -> String {
     let r = http(
         addr,
