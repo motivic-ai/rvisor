@@ -7,12 +7,19 @@
 //! and **never** connects out; the worker connects to it and speaks framed
 //! [`WardenControlMessage`] frames using [`FrameHeader`].
 
+pub mod cgroup;
 pub mod error;
 pub mod frame;
 pub mod journal;
 pub mod lease;
 pub mod server;
 
+pub use cgroup::{
+    CgroupError, DEFAULT_CGROUP_V2_MOUNT, GUEST_SUBGROUP_NAME, HostCgroupLimit, HostCgroupSnapshot,
+    HostCpuMax, HostMemoryEvents, HostPsiMetrics, HostPsiWindow, MAX_CGROUP_FILE_BYTES,
+    NestedJobCgroupLayout, WARDEN_SUBGROUP_NAME, attach_pid_to_guest_cgroup, job_cgroup_dir_name,
+    parse_proc_self_cgroup_v2, read_bounded_cgroup_file, read_cgroup_pids,
+};
 pub use error::{ControlError, FrameError, error_codes};
 pub use frame::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
 pub use journal::ExitJournal;
