@@ -57,6 +57,7 @@ fn create_record_fixed_192_bytes_and_flags() {
         },
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     };
 
     let bytes = req.encode().unwrap();
@@ -206,6 +207,7 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     };
 
     // Bare + Terminate round-trips cleanly across tiers.
@@ -284,6 +286,7 @@ fn compute_request(
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms,
+        expected_incarnation: 0,
     }
 }
 
@@ -379,7 +382,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     );
 
     // The bytes around the field stay reserved.
-    for i in [147usize, 151, 160, 191] {
+    for i in [147usize, 151, 168, 191] {
         let mut b = bytes;
         b[i] = 1;
         assert_eq!(
@@ -925,6 +928,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     };
     assert!(matches!(
         bad_tag_req.encode(),
@@ -1740,11 +1744,11 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
         assert_eq!(decoded.flags.is_sensitive(), is_sensitive);
     }
 
-    // Reserved bits 3..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
+    // Reserved bits 4..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
     let valid_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
         .encode()
         .unwrap();
-    for bit in (3u32..=7).chain(20u32..=31) {
+    for bit in (4u32..=7).chain(20u32..=31) {
         let bad_flags = CreateFlags(sensitive.raw() | (1u32 << bit));
         assert_eq!(
             bad_flags.validate(),
