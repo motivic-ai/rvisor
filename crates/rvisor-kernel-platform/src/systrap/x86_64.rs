@@ -2789,7 +2789,14 @@ fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
     })
     .map_err(errno_to_platform_error)?;
 
-    let _ = CODE_FD.set(fd);
+    // Re-open `O_RDONLY | O_CLOEXEC` before caching so `MAP_SHARED | PROT_READ | PROT_EXEC`
+    // in the stub clears `VM_MAYWRITE` without hitting `shmem_mmap`'s `F_SEAL_WRITE` `-EPERM`
+    // check on Linux kernels before 6.12/6.13 (issue #581), while keeping both the seals and
+    // `!VM_MAYWRITE` (`mprotect(..., PROT_WRITE) == EACCES`) intact.
+    let ro_fd = open_readonly_memfd(fd.as_raw_fd())?;
+    drop(fd);
+
+    let _ = CODE_FD.set(ro_fd);
     Ok(CODE_FD.get().expect("stub code memfd initialized"))
 }
 
@@ -6406,5 +6413,61 @@ mod tests {
         for opt in [1u32, 38, 0x5967_7a00] {
             assert_eq!(eval_arg0(157, opt), SECCOMP_RET_TRAP);
         }
+    }
+
+    #[test]
+    fn stub_code_memfd_is_readonly_and_sealed_for_pre_6_13_map_shared() {
+        const F_GETFL: usize = 3;
+        const F_GET_SEALS: usize = 1034;
+        const O_ACCMODE: usize = 3;
+
+        let fd = stub_code_memfd().expect("stub_code_memfd").as_raw_fd();
+        // SAFETY: `fd` is the live cached stub-code memfd.
+        let fl = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GETFL, 0)
+        })
+        .expect("fcntl(F_GETFL)");
+        assert_eq!(
+            fl & O_ACCMODE,
+            sys::O_RDONLY,
+            "stub_code_memfd must be O_RDONLY so MAP_SHARED clears VM_MAYWRITE on Linux < 6.13 (#581)"
+        );
+
+        // SAFETY: `fd` is a sealed memfd.
+        let seals = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GET_SEALS, 0)
+        })
+        .expect("fcntl(F_GET_SEALS)");
+        let want_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+        assert_eq!(seals & want_seals, want_seals);
+
+        // SAFETY: `MAP_SHARED | PROT_READ | PROT_EXEC` of the O_RDONLY sealed memfd at an
+        // OS-chosen address; unmapped before returning.
+        let addr = unsafe {
+            sys::mmap(
+                0,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_EXEC) as usize,
+                MAP_SHARED as usize,
+                fd,
+                0,
+            )
+        }
+        .expect("MAP_SHARED PROT_READ|PROT_EXEC of O_RDONLY sealed stub_code_memfd");
+        // SAFETY: `addr` is our fresh shared mapping of `STUB_CODE_SIZE`.
+        let prot_res = unsafe {
+            sys::mprotect(
+                addr,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_WRITE) as usize,
+            )
+        };
+        // SAFETY: unmap the temporary test mapping.
+        let _ = unsafe { sys::munmap(addr, STUB_CODE_SIZE as usize) };
+        assert_eq!(
+            prot_res,
+            Err(Errno::EACCES.raw()),
+            "mprotect(PROT_WRITE) on stub_code VMA must fail with EACCES (!VM_MAYWRITE)"
+        );
     }
 }
