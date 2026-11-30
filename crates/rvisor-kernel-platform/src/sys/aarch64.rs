@@ -17,6 +17,7 @@ pub const SYS_FTRUNCATE: usize = 46;
 pub const SYS_FALLOCATE: usize = 47;
 pub const SYS_OPENAT: usize = 56;
 pub const SYS_CLOSE: usize = 57;
+pub const SYS_LSEEK: usize = 62;
 pub const SYS_READ: usize = 63;
 pub const SYS_WRITE: usize = 64;
 pub const SYS_PREAD64: usize = 67;
@@ -57,6 +58,7 @@ pub const SYS_MEMFD_CREATE: usize = 279;
 pub const SYS_PIDFD_SEND_SIGNAL: usize = 424;
 pub const SYS_PIDFD_OPEN: usize = 434;
 pub const SYS_CLOSE_RANGE: usize = 436;
+pub const SYS_CACHESTAT: usize = 451;
 
 /// Raw 0-argument Linux syscall on `aarch64`.
 ///

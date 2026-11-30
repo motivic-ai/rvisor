@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU, SIGUSR1, SIGUSR2,
-    SigInfo, SigSet,
+    KernelSigAction, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU, SIGUSR1,
+    SIGUSR2, SigInfo, SigSet,
 };
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
 use rvisor_kernel_task::{
-    FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError, GroupResources,
-    GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK, RLimit, TaskHandleSet,
-    TaskTables, ThreadCloneOptions,
+    ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError,
+    GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK,
+    RLimit, TaskHandleSet, TaskTables, ThreadCloneOptions,
 };
 
 fn handles() -> TaskHandleSet {
@@ -413,4 +413,156 @@ fn group_stop_reports_once_when_every_thread_stopped() {
         GroupStop::Cancelled
     );
     assert!(!tasks.is_group_stopped(tg));
+}
+
+/// Issue #554: when a parent exits and reparents a stopped child whose process
+/// group becomes newly orphaned, POSIX / Linux `kill_orphaned_pgrp` delivers
+/// `SIGHUP` followed by `SIGCONT` to every member of that group (and leaves
+/// non-stopped orphaned groups alone).
+#[test]
+fn kill_orphaned_pgrp_on_parent_exit() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+
+    // init (sid=1, pgid=1) -> leader (new session sid=2, pgid=2)
+    //   -> parent (sid=2, pgid=2) -> child (sid=2, pgid=child.tgid)
+    //                             -> running_child (sid=2, pgid=running_child.tgid)
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let leader = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tasks.set_sid(leader.thread_group).unwrap();
+
+    let parent = tasks
+        .fork_process(&leader.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let stopped_child = tasks
+        .fork_process(&parent.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let stopped_pgid = tasks.set_pgid(stopped_child.thread_group, 0).unwrap();
+
+    let running_child = tasks
+        .fork_process(&parent.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let running_pgid = tasks.set_pgid(running_child.thread_group, 0).unwrap();
+
+    // Neither child pgrp is orphaned while `parent` (in same session, different pgrp) is alive.
+    assert!(!tasks.is_orphaned_process_group(stopped_pgid));
+    assert!(!tasks.is_orphaned_process_group(running_pgid));
+
+    // Put `stopped_child` into a job-control stop.
+    tasks.notify_group_stopped(stopped_child.thread_group, SIGTSTP, &thread);
+    assert!(tasks.is_group_stopped(stopped_child.thread_group));
+
+    // Parent exits: both children are reparented to `init` (sid=1 != sid=2), so
+    // both pgrps become newly orphaned. Only `stopped_pgid` has a stopped member!
+    let res = tasks.exit_task_with_status(parent.owner, ExitStatus::Normal(0), &thread);
+    assert!(res.was_last_in_group);
+    assert!(res.orphaned_pgrp_signaled);
+    assert!(tasks.is_orphaned_process_group(stopped_pgid));
+    assert!(tasks.is_orphaned_process_group(running_pgid));
+
+    // `SIGCONT` continued `stopped_child` and `SIGHUP` is queued on it.
+    assert!(!tasks.is_group_stopped(stopped_child.thread_group));
+    let pending_stopped = tasks.pending_signals(&stopped_child.owner, &thread);
+    assert!(
+        pending_stopped.contains(SIGHUP),
+        "orphaned stopped child must receive SIGHUP"
+    );
+
+    // `running_child` had no stopped member in its pgrp -> no SIGHUP!
+    let pending_running = tasks.pending_signals(&running_child.owner, &thread);
+    assert!(
+        !pending_running.contains(SIGHUP),
+        "non-stopped orphaned pgrp must not receive SIGHUP"
+    );
+
+    tasks.exit_task(stopped_child.owner, 0, &thread);
+    tasks.exit_task(running_child.owner, 0, &thread);
+    tasks.exit_task(leader.owner, 0, &thread);
+    tasks.exit_task(init.owner, 0, &thread);
+}
+
+/// Issue #554: `set_pgid_with_orphan_check` detects when moving a process out of
+/// (or into) a process group newly orphans a group with stopped members and sends
+/// `SIGHUP` + `SIGCONT`.
+#[test]
+fn kill_orphaned_pgrp_on_setpgid() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let leader = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tasks.set_sid(leader.thread_group).unwrap();
+
+    // `mid` (sid=leader, pgid=mid) -> `child` (sid=leader, pgid=child).
+    // `child`'s pgrp is NOT orphaned because its parent `mid` is in the same session
+    // and a different pgrp (`mid` != `child`).
+    let mid = tasks
+        .fork_process(&leader.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tasks.set_pgid(mid.thread_group, 0).unwrap();
+    let child = tasks
+        .fork_process(&mid.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let child_pgid = tasks.set_pgid(child.thread_group, 0).unwrap();
+
+    tasks.notify_group_stopped(child.thread_group, SIGSTOP, &thread);
+    assert!(tasks.is_group_stopped(child.thread_group));
+    assert!(!tasks.is_orphaned_process_group(child_pgid));
+
+    // Move `mid` INTO `child_pgid`: now `child`'s parent `mid` is in the SAME pgrp,
+    // while `mid`'s parent `leader` is in `leader`'s pgrp (same session), so wait —
+    // `mid` still has parent `leader` in same session & different pgrp! Instead, test
+    // moving `mid` out of `child`'s session? No, `mid` can't change session.
+    // To newly orphan `old_pgid` via `setpgid`:
+    //   `init` (sid=1) -> `mid` (sid=2, pgid=2) -> `a` (sid=2, pgid=A) -> `b` (sid=2, pgid=A)
+    //   `a` has parent `mid` (sid=2, pgid=2 != A), so pgrp A is NOT orphaned.
+    //   `b` has parent `a` (sid=2, pgid=A), and `b` is stopped.
+    //   When `a` moves to `pgid=2` (`set_pgid_with_orphan_check(a, 2)`):
+    //     Now `b` is still in pgrp A, and its parent `a` is in pgid=2 != A -> STILL not orphaned!
+    //   Wait: how DOES `setpgid` orphan a pgrp?
+    //     `init` (sid=1) -> `leader` (sid=2, pgid=2) -> `a` (sid=2, pgid=A)
+    //     AND `b` (sid=2, pgid=A) is a child of `init` (reparented when its parent exited) or
+    //     a child of `c` in another session!
+    //     While `a` is in pgrp A, `a`'s parent `leader` is in sid=2, pgid=2 != A -> pgrp A is NOT orphaned.
+    //     When `a` moves out of pgrp A to pgid=2, only `b` remains in pgrp A, and `b`'s parent is `init` (sid=1 != 2)
+    //     -> pgrp A becomes NEWLY ORPHANED!
+    let orphan_parent = tasks
+        .fork_process(&leader.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let b = tasks
+        .fork_process(&orphan_parent.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tasks.set_pgid(b.thread_group, child_pgid).unwrap();
+    // `orphan_parent` exits -> `b` is reparented to `init` (sid=1), while `child` (same pgrp `child_pgid`)
+    // still has parent `mid` (sid=2, pgid=mid != child_pgid), so `child_pgid` is NOT orphaned yet!
+    let _ = tasks.exit_task_with_status(orphan_parent.owner, ExitStatus::Normal(0), &thread);
+    assert!(!tasks.is_orphaned_process_group(child_pgid));
+    tasks.notify_group_stopped(b.thread_group, SIGTSTP, &thread);
+    assert!(tasks.is_group_stopped(b.thread_group));
+
+    // Now move `child` out of `child_pgid` into `leader.tgid`: `b` is left alone in
+    // `child_pgid` with parent `init` (different session) -> `child_pgid` becomes
+    // newly orphaned with stopped member `b`!
+    let (new_pgid, signaled) = tasks
+        .set_pgid_with_orphan_check(child.thread_group, leader.tgid, &thread)
+        .unwrap();
+    assert_eq!(new_pgid, leader.tgid);
+    assert!(signaled);
+    assert!(tasks.is_orphaned_process_group(child_pgid));
+    assert!(!tasks.is_group_stopped(b.thread_group));
+    assert!(tasks.pending_signals(&b.owner, &thread).contains(SIGHUP));
+
+    tasks.exit_task(b.owner, 0, &thread);
+    tasks.exit_task(child.owner, 0, &thread);
+    tasks.exit_task(mid.owner, 0, &thread);
+    tasks.exit_task(leader.owner, 0, &thread);
+    tasks.exit_task(init.owner, 0, &thread);
 }

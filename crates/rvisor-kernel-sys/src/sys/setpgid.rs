@@ -56,8 +56,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     {
         return Errno::EPERM.into();
     }
-    match ctx.tasks.set_pgid(tg, new_pgid) {
-        Ok(_) => SyscallOutcome::Return(0),
+    match ctx.tasks.set_pgid_with_orphan_check(tg, new_pgid, ctx.thread) {
+        Ok((_, signaled)) => {
+            if signaled && let Some(kernel) = ctx.kernel {
+                kernel.vcpus().kick_all();
+            }
+            SyscallOutcome::Return(0)
+        }
         Err(err) => err.into(),
     }
 }

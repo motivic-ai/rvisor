@@ -28,6 +28,10 @@ pub const F_DUPFD_CLOEXEC: usize = 1030;
 pub const MFD_CLOEXEC: usize = 0x0001;
 pub const MADV_DONTNEED: usize = 4;
 pub const MADV_NOHUGEPAGE: usize = 15;
+pub const MADV_PAGEOUT: usize = 21;
+pub const MADV_COLLAPSE: usize = 25;
+pub const SEEK_DATA: usize = 3;
+pub const SEEK_HOLE: usize = 4;
 pub const FALLOC_FL_KEEP_SIZE: usize = 0x01;
 pub const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
 
@@ -72,6 +76,30 @@ pub struct IoVec {
     pub iov_base: *mut u8,
     pub iov_len: usize,
 }
+
+/// Linux 6.5+ `struct cachestat_range` (`include/uapi/linux/mman.h`).
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct CachestatRange {
+    pub off: u64,
+    pub len: u64,
+}
+
+/// Linux 6.5+ `struct cachestat` (`include/uapi/linux/mman.h`).
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct Cachestat {
+    pub nr_cache: u64,
+    pub nr_dirty: u64,
+    pub nr_writeback: u64,
+    pub nr_evicted: u64,
+    pub nr_recently_evicted: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CachestatRange>() == 16);
+    assert!(core::mem::size_of::<Cachestat>() == 40);
+};
 
 /// Decode a raw Linux syscall return value using Linux's `IS_ERR_VALUE` range `[-4095, -1]`.
 #[inline]
@@ -190,6 +218,40 @@ pub fn fallocate(fd: i32, mode: usize, offset: i64, len: i64) -> Result<(), i32>
         )
     })
     .map(|_| ())
+}
+
+/// Reposition file offset via `lseek(2)` (e.g. `SEEK_DATA` / `SEEK_HOLE`).
+pub fn lseek(fd: i32, offset: i64, whence: usize) -> Result<i64, i32> {
+    // SAFETY: `lseek(2)` takes integer arguments only.
+    decode_ret(unsafe { syscall3(SYS_LSEEK, fd as isize as usize, offset as usize, whence) })
+        .map(|pos| pos as i64)
+}
+
+/// Query page cache statistics via Linux 6.5+ `cachestat(2)`, retrying on `EINTR`.
+pub fn cachestat(
+    fd: i32,
+    range: &CachestatRange,
+    out: &mut Cachestat,
+    flags: usize,
+) -> Result<(), i32> {
+    loop {
+        // SAFETY: `range` and `out` are valid aligned pointers matching Linux UAPI
+        // `struct cachestat_range` and `struct cachestat`.
+        let res = decode_ret(unsafe {
+            syscall4(
+                SYS_CACHESTAT,
+                fd as isize as usize,
+                (range as *const CachestatRange) as usize,
+                (out as *mut Cachestat) as usize,
+                flags,
+            )
+        });
+        match res {
+            Ok(_) => return Ok(()),
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Invoke an `ioctl(2)` request, retrying on `EINTR`.
