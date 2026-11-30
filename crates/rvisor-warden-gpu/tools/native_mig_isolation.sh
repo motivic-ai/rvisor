@@ -20,22 +20,41 @@ die() {
     exit 1
 }
 
+SELF_TEST_TMP=""
+
+cleanup_self_test() {
+    if [[ -n "${SELF_TEST_TMP}" ]]; then
+        rm -rf -- "${SELF_TEST_TMP}"
+        SELF_TEST_TMP=""
+    fi
+}
+
 self_test() {
     bash -n "${BASH_SOURCE[0]}" || die "bash syntax check failed"
-    # Verify capability-file minor parser on synthetic procfs fixtures.
-    local tmp
-    tmp="$(mktemp -d)"
-    trap 'rm -rf -- "${tmp:-}"' EXIT
-    mkdir -p "${tmp}/gpu0/mig/gi1/ci0" "${tmp}/gpu0/mig/gi2/ci0"
-    printf 'DeviceFileMinor: 12\nDeviceFileModify: 0\n' > "${tmp}/gpu0/mig/gi1/access"
-    printf 'DeviceFileMinor: 13\nDeviceFileModify: 0\n' > "${tmp}/gpu0/mig/gi1/ci0/access"
-    printf 'DeviceFileMinor: 21\nDeviceFileModify: 0\n' > "${tmp}/gpu0/mig/gi2/access"
-    printf 'DeviceFileMinor: 22\nDeviceFileModify: 0\n' > "${tmp}/gpu0/mig/gi2/ci0/access"
+    # Verify capability-file minor parser and distinct-GI discovery on synthetic procfs fixtures.
+    SELF_TEST_TMP="$(mktemp -d)"
+    trap cleanup_self_test EXIT
+    mkdir -p "${SELF_TEST_TMP}/gpu0/mig/gi1/ci0" \
+        "${SELF_TEST_TMP}/gpu0/mig/gi1/ci1" \
+        "${SELF_TEST_TMP}/gpu0/mig/gi2/ci0"
+    printf 'DeviceFileMinor: 12\nDeviceFileModify: 0\n' > "${SELF_TEST_TMP}/gpu0/mig/gi1/access"
+    printf 'DeviceFileMinor: 13\nDeviceFileModify: 0\n' > "${SELF_TEST_TMP}/gpu0/mig/gi1/ci0/access"
+    printf 'DeviceFileMinor: 14\nDeviceFileModify: 0\n' > "${SELF_TEST_TMP}/gpu0/mig/gi1/ci1/access"
+    printf 'DeviceFileMinor: 21\nDeviceFileModify: 0\n' > "${SELF_TEST_TMP}/gpu0/mig/gi2/access"
+    printf 'DeviceFileMinor: 22\nDeviceFileModify: 0\n' > "${SELF_TEST_TMP}/gpu0/mig/gi2/ci0/access"
 
     local m1 m2
-    m1="$(parse_minor "${tmp}/gpu0/mig/gi1/access")"
-    m2="$(parse_minor "${tmp}/gpu0/mig/gi2/access")"
+    m1="$(parse_minor "${SELF_TEST_TMP}/gpu0/mig/gi1/access")"
+    m2="$(parse_minor "${SELF_TEST_TMP}/gpu0/mig/gi2/access")"
     [[ "${m1}" == "12" && "${m2}" == "21" ]] || die "unexpected parsed minors: ${m1}, ${m2}"
+
+    local slices=()
+    mapfile -t slices < <(discover_mig_slices "${SELF_TEST_TMP}")
+    [[ "${#slices[@]}" -eq 2 ]] || die "expected 2 discovered slices, got ${#slices[@]}"
+    [[ "${slices[0]}" == "gpu0:gi1:ci0:12:13" && "${slices[1]}" == "gpu0:gi2:ci0:21:22" ]] \
+        || die "unexpected distinct-GI slice selection: ${slices[*]}"
+
+    cleanup_self_test
     echo "native_mig_isolation: self-test OK (minors=${m1},${m2})"
 }
 
@@ -44,7 +63,7 @@ parse_minor() {
 }
 
 discover_mig_slices() {
-    local cap_root="/proc/driver/nvidia/capabilities"
+    local cap_root="${1:-/proc/driver/nvidia/capabilities}"
     [[ -d "${cap_root}" ]] || die "${cap_root} absent (NVIDIA driver not loaded)"
 
     local found=()
@@ -56,18 +75,21 @@ discover_mig_slices() {
             [[ -r "${gi_access}" ]] || continue
             gi_minor="$(parse_minor "${gi_access}")"
             [[ -n "${gi_minor}" ]] || continue
+            # Pick the first readable CI per distinct GI so multi-CI GIs do not
+            # collide with themselves when choosing two isolated GI/CI tenants.
             for ci_dir in "${gi_dir}"/ci*; do
                 ci_access="${ci_dir}/access"
                 [[ -r "${ci_access}" ]] || continue
                 ci_minor="$(parse_minor "${ci_access}")"
                 [[ -n "${ci_minor}" ]] || continue
                 found+=("$(basename "${gpu_dir}"):$(basename "${gi_dir}"):$(basename "${ci_dir}"):${gi_minor}:${ci_minor}")
+                break
             done
         done
     done
 
     if [[ "${#found[@]}" -lt 2 ]]; then
-        die "need at least 2 MIG GI/CI slices on this host (found ${#found[@]}; enable MIG with nvidia-smi -mig 1 and create two instances)"
+        die "need at least 2 MIG slices in distinct GIs on this host (found ${#found[@]}; enable MIG with nvidia-smi -mig 1 and create two instances)"
     fi
     printf '%s\n' "${found[0]}" "${found[1]}"
 }
