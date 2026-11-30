@@ -278,9 +278,15 @@ fn strict_tenant_isolation_and_zero_oracle() {
     // Admin sees all pools sorted by (tenant_id, name), and can filter/inspect by ?tenant_id=.
     let (st, admin_all) = send(addr, "GET", "/v1/functions", Some(ADMIN_KEY), None);
     assert_eq!(st, 200, "body={admin_all}");
-    let pos_101 = admin_all.find("101").expect("tenant 1 infer");
-    let pos_103 = admin_all.find("103").expect("tenant 1 only-a");
-    let pos_202 = admin_all.find("202").expect("tenant 2 infer");
+    let pos_101 = admin_all
+        .find(r#""queue_object_id":101"#)
+        .expect("tenant 1 infer");
+    let pos_103 = admin_all
+        .find(r#""queue_object_id":103"#)
+        .expect("tenant 1 only-a");
+    let pos_202 = admin_all
+        .find(r#""queue_object_id":202"#)
+        .expect("tenant 2 infer");
     assert!(
         pos_101 < pos_103 && pos_103 < pos_202,
         "expected sorted by (tenant_id, name): {admin_all}"
@@ -294,7 +300,11 @@ fn strict_tenant_isolation_and_zero_oracle() {
         None,
     );
     assert_eq!(st, 200, "body={admin_t2}");
-    assert!(admin_t2.contains("202") && !admin_t2.contains("101"));
+    assert!(
+        admin_t2.contains(r#""queue_object_id":202"#)
+            && !admin_t2.contains(r#""queue_object_id":101"#),
+        "body={admin_t2}"
+    );
 
     let (st, admin_get) = send(
         addr,
