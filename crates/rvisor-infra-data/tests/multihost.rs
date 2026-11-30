@@ -53,7 +53,8 @@ const NODES: u64 = 3;
 const BATCH: usize = 64;
 const FAILOVER_WRITERS: usize = 4;
 /// Ring payload one member holds at most in a cell, split evenly over the cell's rings, at most
-/// one item per 256 B of it. A ring that evicts counts an error. The NATS stream has no limit.
+/// one item per 256 B of it. A ring that evicts logs on stderr and adds 1 to `errors` (which does
+/// not fail a high-throughput cell under the 1% rule). The NATS stream has no limit.
 const RING_BUDGET: u64 = 1 << 30;
 /// A cell with more errors than this share of its calls fails the run.
 const MAX_ERROR_PERCENT: u64 = 1;

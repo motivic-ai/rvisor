@@ -45,11 +45,15 @@ same cells run and `CounterAdd` still has no NATS cell. A second run on 2.12 is 
   threads are not short of CPU in the read cells. 10 vCPU at once.
 - Why 16 GiB: a node's server memory grows with what a cell writes. Rings are capped at 1 GiB of
   payload per member per cell, split over the cell's rings (16 rings of 64 MiB at 16 clients), and
-  the Raft log holds entries in memory as well, which nothing here caps. In the loopback baseline
-  the busiest cell (`RingAppend` 1 KiB x 64 at 16 clients, 35378-65789 msgs/s) peaked at 1112 MiB
-  RSS in one server; no other cell passed 227 MiB. NVMe can write faster than that host, and node
-  1's `local` step runs three servers on one machine. Peak RSS was not measured on NVMe; the
-  output's `peak_rss_mib` column records it per cell.
+  the Raft log holds entries in memory as well, which nothing here caps. At NVMe rates, high-rate
+  ring cells may hit that ring cap and evict items (logged on stderr as `a ring evicted ...`; each
+  evicting ring adds 1 to `errors`, which does not fail the cell under the 1% error rule — unlike
+  NATS, whose ring stream keeps everything). In the loopback baseline the busiest cell (`RingAppend`
+  1 KiB x 64 at 16 clients, 35378-65789 msgs/s) peaked at 1112 MiB RSS in one server; no other cell
+  passed 227 MiB. NVMe can write faster than that host, and node 1's `local` step runs three servers
+  on one machine with no network cap, so the `local` step may exceed 16 GiB on a fast disk (failing
+  visibly as a `FAILED` cell in that last step without affecting the distributed run). Peak RSS was
+  not measured on NVMe; the output's `peak_rss_mib` column records it per cell.
 - Nodes 1, 2 and 3 each need a local NVMe disk (instance storage), ideally freshly formatted ext4
   and mounted `noatime`, with `DIR` on it. The driver needs no NVMe.
 - One zone, one private subnet, all TCP open between the four machines (the servers listen on
@@ -57,9 +61,9 @@ same cells run and `CounterAdd` still has no NATS cell. A second run on 2.12 is 
 - Time: with the defaults, the driver's run took 14 min 8 s on the loopback baseline host (a
   shared 32-thread host; see `BENCHMARKS.md`). Node 1 runs the benchmark a second time after that,
   on its own (the `local` step, 2 trials instead of 4); that step was not timed separately. Before
-  either comes the prelude: waiting for cloud-init, package and toolchain install and a release
-  build, not timed on 2 vCPU. The `local` step is last, so a rental that ends early loses only it.
-  Ask for 45 minutes per machine, and 60 for node 1 if that is possible.
+  either comes the prelude: package and toolchain install and a release build, not timed on 2 vCPU.
+  The `local` step is last, so a rental that ends early loses only it. Ask for 45 minutes per
+  machine, and 60 for node 1 if that is possible.
 
 ## The script
 
@@ -81,8 +85,9 @@ assumes:
 Every step has a timeout and prints `step=<name> exit=<code>` with the status of the step's own
 command (`PIPESTATUS`, not `tee`'s). The `commit` step prints the commit each machine built, and
 the build passes it to the harness (`RVISOR_BENCH_COMMIT`): the driver fails the run unless all
-four match. The `apt` step first waits for cloud-init's first-boot jobs, then retries the install
-every 30 s while another apt job holds a lock. A failed prelude step stops the script. A
+four match. The `apt` step retries the install every 30 s while another apt or first-boot job holds
+a lock (it does not call `cloud-init status --wait`, which deadlocks when the script itself runs
+under cloud-init). A failed prelude step stops the script. A
 benchmark step that exits 0 but did not print its end marker (`failures=0` for the driver and
 local steps, `bench node <n> done` for a node) is reported as exit 1, so a test filter that
 matched nothing cannot pass. The script exits 0 only if every step it ran did. Outputs go to
@@ -116,10 +121,9 @@ logged() {
 cd "$DIR" || { echo "step=cd exit=1"; exit 1; }
 
 step sudo timeout 30 sudo -n true || exit 1
-step cloudinit timeout 600 sh -c 'command -v cloud-init >/dev/null || exit 0; cloud-init status --wait >/dev/null'
-step apt timeout 900 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c '
+step apt timeout 1200 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c '
   L="-o DPkg::Lock::Timeout=60"
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     apt-get $L update && apt-get $L install -y build-essential git curl nats-server; rc=$?
     if [ $rc = 0 ]; then systemctl disable --now nats-server || true; exit 0; fi
     echo "apt attempt $i: exit $rc"; sleep 30
@@ -128,7 +132,7 @@ step apt timeout 900 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c '
 step rustup timeout 300 bash -o pipefail -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none" || exit 1
 . "$HOME/.cargo/env"
 export GIT_TERMINAL_PROMPT=0
-[ -d rvisor/.git ] || step fetch timeout 300 bash -c 'git init -q rvisor && git -C rvisor fetch -q --depth 1 https://github.com/motivic-ai/rvisor "$1" && git -C rvisor checkout -q FETCH_HEAD' _ "$REF" || exit 1
+git -C rvisor rev-parse -q --verify HEAD >/dev/null 2>&1 || step fetch timeout 300 bash -c 'rm -rf rvisor && git init -q rvisor && git -C rvisor fetch -q --depth 1 https://github.com/motivic-ai/rvisor "$1" && git -C rvisor checkout -q FETCH_HEAD' _ "$REF" || exit 1
 cd rvisor || { echo "step=cd exit=1"; exit 1; }
 C=$(git rev-parse HEAD); [ "$C" = "$REF" ]; rc=$?; echo "step=commit exit=$rc commit=$C"; [ $rc = 0 ] || exit 1
 export RVISOR_BENCH_COMMIT=$C
