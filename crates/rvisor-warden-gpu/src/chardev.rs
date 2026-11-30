@@ -48,7 +48,10 @@ use rvisor_kernel_table::RegisteredThread;
 
 use crate::dxg::{DxgError, DxgProxy};
 use crate::nvidia::{IoctlCaller, NvidiaProxy};
-use crate::passthrough::{BrokerTransport, GuestFd, GuestMemory, PassthroughError, PollNotifier};
+use crate::passthrough::{
+    BrokerTransport, GuestFd, GuestMemory, GuestPin, PassthroughError, PollNotifier,
+};
+use crate::pinned::AddressSpaceId;
 
 /// File kind of `/dev/nvidiactl`, `/dev/nvidia<N>`, and `/dev/nvidia-uvm`.
 pub const NVIDIA_FILE_KIND: FileKind = FileKind::GPU_NVIDIA;
@@ -636,6 +639,25 @@ impl GuestMemory for SeamMemory<'_> {
                 addr,
                 len: data.len(),
             })
+    }
+
+    fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, PassthroughError> {
+        let pinned = self.0.pin_backing(addr, len, write).map_err(|e| match e {
+            Errno::EFAULT | Errno::ENOMEM | Errno::EACCES => PassthroughError::GuestMemoryFault {
+                addr,
+                len: usize::try_from(len).unwrap_or(usize::MAX),
+            },
+            other => PassthroughError::InvalidArgument(format!(
+                "pin_backing failed at 0x{addr:x} (len {len}): errno {}",
+                other.0
+            )),
+        })?;
+        let hold = pinned.hold;
+        Ok(GuestPin::new(
+            pinned.extent,
+            AddressSpaceId(pinned.space_id),
+            move || drop(hold),
+        ))
     }
 }
 
