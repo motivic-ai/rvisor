@@ -1,76 +1,38 @@
 #![forbid(unsafe_code)]
 
 //! Per-connection mTLS 1.3 X.509-SVID issuance, verification, per-hyperscaler node attestation,
-//! and zero-downtime key rotation (`rvisor-infra-svid`).
+//! zero-downtime two-loop key rotation, and signed direct-attach tickets (`rvisor-infra-svid`).
 //!
 //! Covers all internal control-plane, worker, and cross-region links (`RVSC`, `RVSP`, `RVMB`,
-//! `RVDT`, Raft, worker-to-control). Owned by the `control` swath.
+//! `RVDT`, Raft, worker-to-control) as well as short-lived direct interactive attach tickets
+//! (`rvisor shell`). Owned by the `control` swath.
 
-/// SPIFFE-style workload identity parsed from an X.509-SVID URI SAN.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SvidId {
-    /// Trust domain (for example, a deployment or cluster identifier).
-    pub trust_domain: String,
-    /// Workload path inside the trust domain (for example, `region/us-west/worker/<id>`).
-    pub path: String,
-}
+pub mod attest;
+pub mod ca;
+pub mod identity;
+pub mod ticket;
+pub mod tls;
+pub mod x509;
 
-impl SvidId {
-    /// Constructs a new `SvidId` from its trust domain and workload path.
-    pub fn new(trust_domain: impl Into<String>, path: impl Into<String>) -> Self {
-        Self {
-            trust_domain: trust_domain.into(),
-            path: path.into(),
-        }
-    }
-
-    /// Formats the identity as a `spiffe://<trust_domain>/<path>` URI.
-    pub fn to_spiffe_uri(&self) -> String {
-        let trimmed = self.path.trim_start_matches('/');
-        format!("spiffe://{}/{}", self.trust_domain, trimmed)
-    }
-}
-
-/// Generic per-hyperscaler node attestation interface used during worker bootstrap
-/// (`Provisioning -> Attesting -> Joining`).
-pub trait NodeAttestor: Send + Sync {
-    /// Hyperscaler or environment identifier (for example, `"aws"`, `"gcp"`, `"bare-metal"`).
-    fn provider(&self) -> &str;
-
-    /// Verifies a node's attestation evidence and returns the attested `SvidId` on success.
-    fn attest(&self, evidence: &[u8]) -> Result<SvidId, AttestationError>;
-}
-
-/// Errors produced during node attestation or SVID issuance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttestationError {
-    /// The attestation evidence could not be parsed or failed cryptographic verification.
-    InvalidEvidence(String),
-    /// The underlying provider or attestor is not yet configured.
-    Unconfigured,
-}
-
-impl core::fmt::Display for AttestationError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidEvidence(msg) => write!(f, "invalid attestation evidence: {msg}"),
-            Self::Unconfigured => write!(f, "node attestor is not configured"),
-        }
-    }
-}
-
-impl std::error::Error for AttestationError {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_spiffe_uri() {
-        let id = SvidId::new("rvisor.internal", "/region/us-west/worker/w1");
-        assert_eq!(
-            id.to_spiffe_uri(),
-            "spiffe://rvisor.internal/region/us-west/worker/w1"
-        );
-    }
-}
+pub use attest::{
+    AttestationError, AttestorRegistry, AwsIidAttestor, AwsIidConfig, AwsIidEvidence,
+    AwsIidTrustKey, BareMetalEvidence, BareMetalKeyAttestor, NodeAttestor, StaticTokenAttestor,
+};
+pub use ca::{
+    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS,
+    Ed25519KeyMaterial, IntermediateCa, LeafSvid, RootCa, TrustBundle, TrustBundleStore,
+    TwoLoopAuthority, now_unix_secs,
+};
+pub use identity::{AllowedPeers, PeerPolicy, SvidError, SvidId, SvidRole, SvidRoleKind};
+pub use ticket::{
+    ATTACH_TICKET_HEADER, AttachTicketClaims, AttachTicketIssuer, AttachTicketKeyPair,
+    AttachTicketKind, AttachTicketPublicKey, AttachTicketVerifier, AttachTicketVerifyOptions,
+    DEFAULT_ATTACH_TICKET_TTL_MS, MAX_ATTACH_TICKET_LEN, TicketError,
+};
+pub use tls::{
+    RotatingSvidStore, SvidClientCertVerifier, SvidResolver, SvidServerCertVerifier,
+    build_mtls_client_config, build_mtls_client_config_with_verifier, build_mtls_server_config,
+    build_mtls_server_config_with_verifier, extract_peer_svid, peer_svid_from_client_conn,
+    peer_svid_from_server_conn,
+};
+pub use x509::ParsedCert;
