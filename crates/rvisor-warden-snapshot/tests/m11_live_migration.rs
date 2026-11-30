@@ -17,8 +17,8 @@ use rvisor_warden_snapshot::{
     MIGRATION_MANIFEST_MAGIC, MIGRATION_MANIFEST_VERSION, MIGRATION_WIRE_MAGIC,
     MIGRATION_WIRE_VERSION, MigrationCrashInjector, MigrationCrashPoint, MigrationError,
     MigrationFenceAuthority, MigrationLeaseFence, MigrationMessage, MigrationPhase,
-    PeerRangeDescriptor, PeerRangePusher, PeerResidueTracker, PreCopyPolicy, PreCopySession,
-    PreCopyStopReason, ReleasedPeer, SnapshotError, SourceMigrationCallbacks,
+    MigrationTransport, PeerRangeDescriptor, PeerRangePusher, PeerResidueTracker, PreCopyPolicy,
+    PreCopySession, PreCopyStopReason, ReleasedPeer, SnapshotError, SourceMigrationCallbacks,
     SourceMigrationDriver, TargetMigrationCallbacks, TargetMigrationDriver,
     TransientMigrationManifest, canonicalize_guest_ranges,
 };
@@ -1283,4 +1283,489 @@ fn l1_stress_commit_boundary_races_64_iterations_each() {
             }
         }
     }
+}
+
+// ===========================================================================
+// 5. Independent-Review Regression Tests (Fencing, CommitAck, Residue, Concurrency)
+// ===========================================================================
+
+#[test]
+fn l1_source_abort_frozen_fences_instead_of_thawing_when_lease_or_leader_invalidated() {
+    let _host = ensure_test_host();
+    let cpu = sample_x86_cpu(0x1, 64);
+    let job_id = sample_job_id(5001);
+    let from_epoch = PlacementEpoch(30);
+    let to_epoch = PlacementEpoch(31);
+
+    // Case A: Lease expires while Source is frozen waiting for `TargetReady`,
+    // and Target replies `Abort` (e.g. due to expired lease).
+    {
+        let move_id = 6001;
+        let manifest = TransientMigrationManifest {
+            job_id,
+            move_id,
+            placement_epoch: to_epoch,
+            base_manifest_id: None,
+            peer_ranges: vec![sample_peer_range(1, 0x1000, 0x2000, 1, move_id, 31)],
+            pinned_ranges: vec![],
+        };
+        let fence = MigrationFenceAuthority::new(from_epoch, LeaderTerm(5), LeaseTerm(2), u64::MAX);
+        let (mut src_tx, mut tgt_tx) = InMemoryMigrationTransport::pair();
+        let peer_fence = fence.clone();
+
+        let peer = thread::spawn(move || {
+            let _ = tgt_tx.recv_message().expect("PrepareIntent");
+            tgt_tx
+                .send_message(&MigrationMessage::PrepareAck { move_id, to_epoch })
+                .expect("PrepareAck");
+            let _ = tgt_tx.recv_message().expect("FreezeAndManifest");
+            // Expire lease while Source is frozen waiting for TargetReady!
+            peer_fence.expire_lease();
+            tgt_tx
+                .send_message(&MigrationMessage::Abort {
+                    move_id,
+                    reason: "lease expired".into(),
+                })
+                .expect("Abort");
+        });
+
+        let thaw_count = Arc::new(AtomicUsize::new(0));
+        let exit_count = Arc::new(AtomicUsize::new(0));
+        let mut src_cb = TestSourceCallbacks {
+            manifest,
+            thaw_count: Arc::clone(&thaw_count),
+            exit_count: Arc::clone(&exit_count),
+        };
+        let driver = SourceMigrationDriver::new(move_id, job_id, from_epoch, to_epoch, cpu);
+        let outcome = driver.run(
+            &mut src_tx,
+            &fence,
+            &MigrationCrashInjector::none(),
+            &mut src_cb,
+        );
+        peer.join().expect("peer thread must not panic");
+
+        assert_eq!(outcome.final_phase, MigrationPhase::Fenced);
+        assert!(!outcome.guest_owned_by_source);
+        assert!(!outcome.rolled_back);
+        assert!(outcome.fenced);
+        assert!(outcome.exited_without_thaw);
+        assert!(matches!(outcome.error, Some(MigrationError::LeaseExpired)));
+        assert_eq!(
+            thaw_count.load(Ordering::SeqCst),
+            0,
+            "fenced source MUST NEVER thaw"
+        );
+        assert_eq!(exit_count.load(Ordering::SeqCst), 1);
+    }
+
+    // Case B: Leader term changes while Source is frozen waiting for `CommitReceived`,
+    // and Target aborts (or disconnects) on `Commit`.
+    {
+        let move_id = 6002;
+        let manifest = TransientMigrationManifest {
+            job_id,
+            move_id,
+            placement_epoch: to_epoch,
+            base_manifest_id: None,
+            peer_ranges: vec![sample_peer_range(1, 0x1000, 0x2000, 1, move_id, 31)],
+            pinned_ranges: vec![],
+        };
+        let fence = MigrationFenceAuthority::new(from_epoch, LeaderTerm(5), LeaseTerm(2), u64::MAX);
+        let (mut src_tx, mut tgt_tx) = InMemoryMigrationTransport::pair();
+        let peer_fence = fence.clone();
+
+        let peer = thread::spawn(move || {
+            let _ = tgt_tx.recv_message().expect("PrepareIntent");
+            tgt_tx
+                .send_message(&MigrationMessage::PrepareAck { move_id, to_epoch })
+                .expect("PrepareAck");
+            let _ = tgt_tx.recv_message().expect("FreezeAndManifest");
+            tgt_tx
+                .send_message(&MigrationMessage::TargetReady { move_id, to_epoch })
+                .expect("TargetReady");
+            let _ = tgt_tx.recv_message().expect("Commit");
+            // Leader term advances while Source is waiting for CommitReceived!
+            let _ = peer_fence.advance_leader_term();
+            tgt_tx
+                .send_message(&MigrationMessage::Abort {
+                    move_id,
+                    reason: "leader changed".into(),
+                })
+                .expect("Abort");
+        });
+
+        let thaw_count = Arc::new(AtomicUsize::new(0));
+        let exit_count = Arc::new(AtomicUsize::new(0));
+        let mut src_cb = TestSourceCallbacks {
+            manifest,
+            thaw_count: Arc::clone(&thaw_count),
+            exit_count: Arc::clone(&exit_count),
+        };
+        let driver = SourceMigrationDriver::new(move_id, job_id, from_epoch, to_epoch, cpu);
+        let outcome = driver.run(
+            &mut src_tx,
+            &fence,
+            &MigrationCrashInjector::none(),
+            &mut src_cb,
+        );
+        peer.join().expect("peer thread must not panic");
+
+        assert_eq!(outcome.final_phase, MigrationPhase::Fenced);
+        assert!(!outcome.guest_owned_by_source);
+        assert!(!outcome.rolled_back);
+        assert!(outcome.fenced);
+        assert!(outcome.exited_without_thaw);
+        assert!(matches!(
+            outcome.error,
+            Some(MigrationError::LeaderChanged {
+                expected: LeaderTerm(6),
+                actual: LeaderTerm(5),
+            })
+        ));
+        assert_eq!(
+            thaw_count.load(Ordering::SeqCst),
+            0,
+            "fenced source MUST NEVER thaw"
+        );
+        assert_eq!(exit_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn l1_commit_ack_wrong_epoch_reports_stale_placement_epoch() {
+    let _host = ensure_test_host();
+    let cpu = sample_x86_cpu(0x1, 64);
+    let job_id = sample_job_id(5002);
+    let move_id = 6003;
+    let from_epoch = PlacementEpoch(40);
+    let to_epoch = PlacementEpoch(41);
+    let wrong_epoch = PlacementEpoch(99);
+
+    let manifest = TransientMigrationManifest {
+        job_id,
+        move_id,
+        placement_epoch: to_epoch,
+        base_manifest_id: None,
+        peer_ranges: vec![],
+        pinned_ranges: vec![],
+    };
+    let fence = MigrationFenceAuthority::new(from_epoch, LeaderTerm(1), LeaseTerm(1), u64::MAX);
+    let (mut src_tx, mut tgt_tx) = InMemoryMigrationTransport::pair();
+
+    let peer = thread::spawn(move || {
+        let _ = tgt_tx.recv_message().expect("PrepareIntent");
+        tgt_tx
+            .send_message(&MigrationMessage::PrepareAck { move_id, to_epoch })
+            .expect("PrepareAck");
+        let _ = tgt_tx.recv_message().expect("FreezeAndManifest");
+        tgt_tx
+            .send_message(&MigrationMessage::TargetReady { move_id, to_epoch })
+            .expect("TargetReady");
+        let _ = tgt_tx.recv_message().expect("Commit");
+        tgt_tx
+            .send_message(&MigrationMessage::CommitReceived { move_id, to_epoch })
+            .expect("CommitReceived");
+        // Matching move_id, wrong to_epoch!
+        tgt_tx
+            .send_message(&MigrationMessage::CommitAck {
+                move_id,
+                to_epoch: wrong_epoch,
+            })
+            .expect("CommitAck");
+    });
+
+    let thaw_count = Arc::new(AtomicUsize::new(0));
+    let exit_count = Arc::new(AtomicUsize::new(0));
+    let mut src_cb = TestSourceCallbacks {
+        manifest,
+        thaw_count: Arc::clone(&thaw_count),
+        exit_count: Arc::clone(&exit_count),
+    };
+    let driver = SourceMigrationDriver::new(move_id, job_id, from_epoch, to_epoch, cpu);
+    let outcome = driver.run(
+        &mut src_tx,
+        &fence,
+        &MigrationCrashInjector::none(),
+        &mut src_cb,
+    );
+    peer.join().expect("peer thread must not panic");
+
+    assert_eq!(outcome.final_phase, MigrationPhase::SourceExited);
+    assert!(outcome.commit_confirmed);
+    assert!(!outcome.ack_received);
+    assert!(outcome.exited_without_thaw);
+    assert_eq!(thaw_count.load(Ordering::SeqCst), 0);
+    assert_eq!(exit_count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        outcome.error,
+        Some(MigrationError::StalePlacementEpoch {
+            expected_min,
+            actual,
+        }) if expected_min == to_epoch && actual == wrong_epoch
+    ));
+}
+
+struct FailCommitReceivedSendTransport {
+    inner: InMemoryMigrationTransport,
+}
+
+impl MigrationTransport for FailCommitReceivedSendTransport {
+    fn send_frame(&mut self, payload: &[u8]) -> Result<(), MigrationError> {
+        self.inner.send_frame(payload)
+    }
+
+    fn recv_frame(&mut self) -> Result<Vec<u8>, MigrationError> {
+        self.inner.recv_frame()
+    }
+
+    fn send_message(&mut self, msg: &MigrationMessage) -> Result<(), MigrationError> {
+        if matches!(msg, MigrationMessage::CommitReceived { .. }) {
+            return Err(MigrationError::Transport(
+                "injected CommitReceived send failure".into(),
+            ));
+        }
+        self.inner.send_message(msg)
+    }
+
+    fn recv_message(&mut self) -> Result<MigrationMessage, MigrationError> {
+        self.inner.recv_message()
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+#[test]
+fn l1_target_abort_on_commit_received_send_failure_returns_empty_residue_tracker() {
+    let _host = ensure_test_host();
+    let cpu = sample_x86_cpu(0x1, 64);
+    let job_id = sample_job_id(5003);
+    let move_id = 6004;
+    let from_epoch = PlacementEpoch(50);
+    let to_epoch = PlacementEpoch(51);
+
+    let manifest = TransientMigrationManifest {
+        job_id,
+        move_id,
+        placement_epoch: to_epoch,
+        base_manifest_id: None,
+        peer_ranges: vec![
+            sample_peer_range(1, 0x10000, 0x4000, 7, move_id, 51),
+            sample_peer_range(1, 0x20000, 0x2000, 7, move_id, 51),
+        ],
+        pinned_ranges: vec![],
+    };
+    let fence = MigrationFenceAuthority::new(from_epoch, LeaderTerm(2), LeaseTerm(3), u64::MAX);
+    let (mut src_tx, raw_tgt_tx) = InMemoryMigrationTransport::pair();
+    let mut tgt_tx = FailCommitReceivedSendTransport { inner: raw_tgt_tx };
+
+    let tgt_fence = fence.clone();
+    let tgt_handle = thread::spawn(move || {
+        let mut tgt_cb = TestTargetCallbacks {
+            staged: Arc::new(AtomicBool::new(false)),
+            resumed: Arc::new(AtomicBool::new(false)),
+            aborted: Arc::new(AtomicBool::new(false)),
+            observed_residue_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        let target_driver = TargetMigrationDriver::new(cpu);
+        target_driver.run(
+            &mut tgt_tx,
+            &tgt_fence,
+            &MigrationCrashInjector::none(),
+            &mut tgt_cb,
+        )
+    });
+
+    let thaw_count = Arc::new(AtomicUsize::new(0));
+    let exit_count = Arc::new(AtomicUsize::new(0));
+    let mut src_cb = TestSourceCallbacks {
+        manifest,
+        thaw_count: Arc::clone(&thaw_count),
+        exit_count: Arc::clone(&exit_count),
+    };
+    let src_driver = SourceMigrationDriver::new(move_id, job_id, from_epoch, to_epoch, cpu);
+    let src_out = src_driver.run(
+        &mut src_tx,
+        &fence,
+        &MigrationCrashInjector::none(),
+        &mut src_cb,
+    );
+    let tgt_out = tgt_handle.join().expect("target thread must not panic");
+
+    // Target failed sending CommitReceived -> aborted cleanly with empty residue_tracker.
+    assert_eq!(tgt_out.final_phase, MigrationPhase::Aborted);
+    assert!(tgt_out.aborted);
+    assert!(!tgt_out.guest_owned_by_target);
+    assert!(!tgt_out.resumed);
+    assert!(matches!(tgt_out.error, Some(MigrationError::Transport(_))));
+    assert_eq!(
+        tgt_out.residue_tracker.pending_residue_bytes(),
+        0,
+        "aborted target outcome must return an empty PeerResidueTracker"
+    );
+
+    // Source never observed CommitReceived and fence is still valid -> rolled back and thawed.
+    assert_eq!(src_out.final_phase, MigrationPhase::Aborted);
+    assert!(src_out.guest_owned_by_source);
+    assert!(src_out.rolled_back);
+    assert_eq!(thaw_count.load(Ordering::SeqCst), 1);
+    assert_eq!(exit_count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn l1_concurrent_duplicate_move_against_already_advanced_epoch_fails_closed_before_commit_received()
+{
+    let _host = ensure_test_host();
+    let cpu = sample_x86_cpu(0x1, 64);
+    let job_id = sample_job_id(5004);
+    let from_epoch = PlacementEpoch(60);
+    let to_epoch = PlacementEpoch(61);
+    let move_a = 6010;
+    let move_b = 6011;
+
+    let shared_fence =
+        MigrationFenceAuthority::new(from_epoch, LeaderTerm(7), LeaseTerm(4), u64::MAX);
+    let lease_fence = shared_fence.current_fence();
+
+    let manifest_a = TransientMigrationManifest {
+        job_id,
+        move_id: move_a,
+        placement_epoch: to_epoch,
+        base_manifest_id: None,
+        peer_ranges: vec![sample_peer_range(1, 0x10000, 0x2000, 1, move_a, 61)],
+        pinned_ranges: vec![],
+    };
+    let manifest_b = TransientMigrationManifest {
+        job_id,
+        move_id: move_b,
+        placement_epoch: to_epoch,
+        base_manifest_id: None,
+        peer_ranges: vec![sample_peer_range(1, 0x10000, 0x2000, 1, move_b, 61)],
+        pinned_ranges: vec![],
+    };
+
+    let (mut src_a, mut tgt_a) = InMemoryMigrationTransport::pair();
+    let (mut src_b, mut tgt_b) = InMemoryMigrationTransport::pair();
+
+    let fence_a = shared_fence.clone();
+    let handle_a = thread::spawn(move || {
+        let mut cb = TestTargetCallbacks {
+            staged: Arc::new(AtomicBool::new(false)),
+            resumed: Arc::new(AtomicBool::new(false)),
+            aborted: Arc::new(AtomicBool::new(false)),
+            observed_residue_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        TargetMigrationDriver::new(cpu).run(
+            &mut tgt_a,
+            &fence_a,
+            &MigrationCrashInjector::none(),
+            &mut cb,
+        )
+    });
+
+    let fence_b = shared_fence.clone();
+    let handle_b = thread::spawn(move || {
+        let mut cb = TestTargetCallbacks {
+            staged: Arc::new(AtomicBool::new(false)),
+            resumed: Arc::new(AtomicBool::new(false)),
+            aborted: Arc::new(AtomicBool::new(false)),
+            observed_residue_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        TargetMigrationDriver::new(cpu).run(
+            &mut tgt_b,
+            &fence_b,
+            &MigrationCrashInjector::none(),
+            &mut cb,
+        )
+    });
+
+    // Both moves pass PrepareIntent + FreezeAndManifest + TargetReady concurrently
+    // before either commits (both are staged at from_epoch=60 -> to_epoch=61).
+    for (src, move_id, manifest) in [
+        (&mut src_a, move_a, manifest_a),
+        (&mut src_b, move_b, manifest_b),
+    ] {
+        src.send_message(&MigrationMessage::PrepareIntent {
+            move_id,
+            job_id,
+            from_epoch,
+            to_epoch,
+            cpu_fingerprint: cpu,
+        })
+        .expect("PrepareIntent");
+        assert!(matches!(
+            src.recv_message().expect("PrepareAck"),
+            MigrationMessage::PrepareAck { .. }
+        ));
+        src.send_message(&MigrationMessage::FreezeAndManifest {
+            transient_manifest: manifest,
+            lease_fence,
+        })
+        .expect("FreezeAndManifest");
+        assert!(matches!(
+            src.recv_message().expect("TargetReady"),
+            MigrationMessage::TargetReady { .. }
+        ));
+    }
+
+    // Move A commits first and advances min_placement_epoch to 61.
+    src_a
+        .send_message(&MigrationMessage::Commit {
+            move_id: move_a,
+            to_epoch,
+            lease_fence,
+        })
+        .expect("Commit A");
+    assert!(matches!(
+        src_a.recv_message().expect("CommitReceived A"),
+        MigrationMessage::CommitReceived {
+            move_id: id,
+            to_epoch: ep
+        } if id == move_a && ep == to_epoch
+    ));
+    assert!(matches!(
+        src_a.recv_message().expect("CommitAck A"),
+        MigrationMessage::CommitAck {
+            move_id: id,
+            to_epoch: ep
+        } if id == move_a && ep == to_epoch
+    ));
+
+    // Move B now attempts to commit the already-advanced 60 -> 61 transition:
+    // MUST fail closed BEFORE sending CommitReceived!
+    src_b
+        .send_message(&MigrationMessage::Commit {
+            move_id: move_b,
+            to_epoch,
+            lease_fence,
+        })
+        .expect("Commit B");
+    let reply_b = src_b.recv_message().expect("Abort B");
+    assert!(
+        matches!(reply_b, MigrationMessage::Abort { move_id: id, .. } if id == move_b),
+        "duplicate move must receive Abort, not CommitReceived: got {reply_b:?}"
+    );
+
+    let out_a = handle_a.join().expect("target A must not panic");
+    let out_b = handle_b.join().expect("target B must not panic");
+
+    assert_eq!(out_a.final_phase, MigrationPhase::Committed);
+    assert!(out_a.guest_owned_by_target);
+    assert!(out_a.resumed);
+    assert_eq!(out_a.residue_tracker.pending_residue_bytes(), 0x2000);
+
+    assert_eq!(out_b.final_phase, MigrationPhase::Aborted);
+    assert!(out_b.aborted);
+    assert!(!out_b.guest_owned_by_target);
+    assert!(!out_b.resumed);
+    assert_eq!(out_b.residue_tracker.pending_residue_bytes(), 0);
+    assert!(matches!(
+        out_b.error,
+        Some(MigrationError::StalePlacementEpoch {
+            expected_min,
+            actual,
+        }) if expected_min == to_epoch && actual == from_epoch
+    ));
 }

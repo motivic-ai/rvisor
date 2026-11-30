@@ -1628,6 +1628,58 @@ impl MigrationFenceAuthority {
             g.min_placement_epoch = committed_epoch;
         }
     }
+
+    /// Atomically verify `fence` and the strict monotonic epoch transition
+    /// (`to_epoch == from_epoch + 1`, `from_epoch >= min_placement_epoch`), and advance
+    /// `min_placement_epoch` to `to_epoch` under a single lock acquisition.
+    ///
+    /// Used at the target commit point before sending `CommitReceived` so concurrent
+    /// duplicate moves sharing a [`MigrationFenceAuthority`] are fenced cleanly.
+    pub fn try_commit_epoch(
+        &self,
+        from_epoch: PlacementEpoch,
+        to_epoch: PlacementEpoch,
+        fence: &MigrationLeaseFence,
+    ) -> Result<(), MigrationError> {
+        let expected_to = from_epoch.0.checked_add(1).map(PlacementEpoch).ok_or(
+            MigrationError::InvalidEpochTransition {
+                from_epoch,
+                to_epoch,
+            },
+        )?;
+        if to_epoch != expected_to {
+            return Err(MigrationError::InvalidEpochTransition {
+                from_epoch,
+                to_epoch,
+            });
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if fence.leader_term != g.current_leader_term {
+            return Err(MigrationError::LeaderChanged {
+                expected: g.current_leader_term,
+                actual: fence.leader_term,
+            });
+        }
+        let now_ns = host().monotonic_nanos();
+        if g.lease_revoked
+            || fence.revoked
+            || fence.lease_term < g.min_lease_term
+            || now_ns >= g.lease_expires_at_ns
+            || now_ns >= fence.expires_at_ns
+        {
+            return Err(MigrationError::LeaseExpired);
+        }
+        if from_epoch < g.min_placement_epoch {
+            return Err(MigrationError::StalePlacementEpoch {
+                expected_min: g.min_placement_epoch,
+                actual: from_epoch,
+            });
+        }
+        if to_epoch > g.min_placement_epoch {
+            g.min_placement_epoch = to_epoch;
+        }
+        Ok(())
+    }
 }
 
 /// Explicit lifecycle phases of an M11 L1 live migration.
@@ -2501,6 +2553,7 @@ impl SourceMigrationDriver {
         }
 
         // Helper for pre-commit rollback once guest is frozen.
+        // Re-checks the lease/leader fence before thawing so a fenced worker NEVER thaws.
         let abort_frozen = |transport: &mut T,
                             callbacks: &mut dyn SourceMigrationCallbacks,
                             send_abort: bool,
@@ -2513,6 +2566,19 @@ impl SourceMigrationDriver {
                 });
             }
             transport.close();
+            if let Err(fence_err) = fence_authority.verify_fence(&move_fence) {
+                callbacks.exit_without_thaw();
+                return SourceMigrationOutcome {
+                    final_phase: MigrationPhase::Fenced,
+                    guest_owned_by_source: false,
+                    commit_confirmed: false,
+                    ack_received: false,
+                    rolled_back: false,
+                    fenced: true,
+                    exited_without_thaw: true,
+                    error: Some(fence_err),
+                };
+            }
             callbacks.thaw_on_abort();
             SourceMigrationOutcome {
                 final_phase: MigrationPhase::Aborted,
@@ -2746,13 +2812,20 @@ impl SourceMigrationDriver {
             {
                 (true, None)
             }
-            Ok(MigrationMessage::CommitAck { move_id, .. }) => (
-                false,
-                Some(MigrationError::MoveIdMismatch {
-                    expected: self.move_id,
-                    actual: move_id,
-                }),
-            ),
+            Ok(MigrationMessage::CommitAck { move_id, to_epoch }) => {
+                let err = if move_id != self.move_id {
+                    MigrationError::MoveIdMismatch {
+                        expected: self.move_id,
+                        actual: move_id,
+                    }
+                } else {
+                    MigrationError::StalePlacementEpoch {
+                        expected_min: self.to_epoch,
+                        actual: to_epoch,
+                    }
+                };
+                (false, Some(err))
+            }
             Ok(other) => (
                 false,
                 Some(MigrationError::Protocol(format!(
@@ -2872,16 +2945,20 @@ impl TargetMigrationDriver {
             return abort_target(transport, callbacks, residue_tracker, Some(move_id), err);
         }
 
-        // Fail-closed on incompatible CPU fingerprint!
-        if let Err(SnapshotError::IncompatibleGuestCpu(reason)) =
-            cpu_fingerprint.is_compatible_with_host(&self.host_cpu)
-        {
+        // Fail-closed on incompatible CPU fingerprint (or any CPU validation error)!
+        if let Err(err) = cpu_fingerprint.is_compatible_with_host(&self.host_cpu) {
+            let mig_err = match err {
+                SnapshotError::IncompatibleGuestCpu(reason) => {
+                    MigrationError::IncompatibleCpu(reason)
+                }
+                other => MigrationError::Snapshot(other),
+            };
             return abort_target(
                 transport,
                 callbacks,
                 residue_tracker,
                 Some(move_id),
-                MigrationError::IncompatibleCpu(reason),
+                mig_err,
             );
         }
 
@@ -3055,8 +3132,12 @@ impl TargetMigrationDriver {
             }
         };
 
-        // Re-verify lease & leader fence on `Commit` before acknowledging.
+        // Re-verify lease, leader fence, and monotonic epoch transition on `Commit`
+        // before registering residue.
         if let Err(err) = fence_authority.verify_fence(&commit_fence) {
+            return abort_target(transport, callbacks, residue_tracker, Some(move_id), err);
+        }
+        if let Err(err) = fence_authority.verify_epoch_transition(from_epoch, to_epoch) {
             return abort_target(transport, callbacks, residue_tracker, Some(move_id), err);
         }
 
@@ -3066,22 +3147,33 @@ impl TargetMigrationDriver {
             return abort_target(
                 transport,
                 callbacks,
-                residue_tracker,
+                PeerResidueTracker::new(),
                 Some(move_id),
                 err.into(),
             );
         }
 
+        // Atomically re-check fence + epoch and advance `min_placement_epoch` right before
+        // sending `CommitReceived` so concurrent duplicate moves sharing `fence_authority`
+        // are fenced cleanly.
+        if let Err(err) = fence_authority.try_commit_epoch(from_epoch, to_epoch, &commit_fence) {
+            return abort_target(
+                transport,
+                callbacks,
+                PeerResidueTracker::new(),
+                Some(move_id),
+                err,
+            );
+        }
+
         // 6. Send `CommitReceived` strictly BEFORE resuming the sandbox!
         //    If sending fails, Source will not observe `CommitReceived` and will roll back,
-        //    so Target MUST NOT resume.
+        //    so Target MUST NOT resume, and aborted outcomes return an empty `residue_tracker`.
         if let Err(err) =
             transport.send_message(&MigrationMessage::CommitReceived { move_id, to_epoch })
         {
-            return abort_target(transport, callbacks, residue_tracker, None, err);
+            return abort_target(transport, callbacks, PeerResidueTracker::new(), None, err);
         }
-
-        fence_authority.advance_epoch(to_epoch);
 
         // 7. Resume the sandbox on Target!
         if let Err(err) = callbacks.resume_guest(&manifest, &residue_tracker) {
