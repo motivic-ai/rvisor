@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::console::CONSOLE_UPGRADE_PROTOCOL;
 use rvisor_protocol::peer_auth::PEER_AUTH_LEN;
 use rvisor_protocol::{
-    ConsoleAttachRequest, ConsoleReadRequest, ConsoleStatus, JobId, LeaderTerm, LeaseTerm,
-    PlacementEpoch,
+    ConsoleAttachRequest, ConsoleReadRequest, ConsoleStatus, ExitRecord, JobId, LeaderTerm,
+    LeaseTerm, PlacementEpoch, PlacementRecord,
 };
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -116,6 +116,20 @@ fn not_placed(wants_json: bool) -> HttpResponse {
     )
 }
 
+fn placement_from_exit(exit: ExitRecord) -> Option<PlacementRecord> {
+    if exit.worker_id == 0 || exit.epoch.0 == 0 {
+        return None;
+    }
+    Some(PlacementRecord::assigned(
+        exit.job_id,
+        exit.worker_id,
+        exit.attempt,
+        exit.epoch,
+        0,
+        0,
+    ))
+}
+
 /// Find the worker that holds `job_id`'s console, after the same ownership check as
 /// `GET /v1/sandboxes/<id>`.
 fn locate(
@@ -138,14 +152,24 @@ fn locate(
     }
     let placement = match status.placement {
         Some(p) => p,
-        None => match wait_for_placement_for_terminate(job_id, state, None)
-            .map_err(|err| backend_unavailable_response(&err, wants_json))?
-        {
-            TerminateWait::Placed(p, _) => p,
-            TerminateWait::NotFound => return Err(not_found(job_id, wants_json)),
-            TerminateWait::AlreadyExited(_)
-            | TerminateWait::TimedOut
-            | TerminateWait::DeadlineExceeded => return Err(not_placed(wants_json)),
+        None => match status.exit {
+            Some(exit) => match placement_from_exit(exit) {
+                Some(p) => p,
+                None => return Err(not_placed(wants_json)),
+            },
+            None => match wait_for_placement_for_terminate(job_id, state, None)
+                .map_err(|err| backend_unavailable_response(&err, wants_json))?
+            {
+                TerminateWait::Placed(p, _) => p,
+                TerminateWait::AlreadyExited(exit) => match exit.and_then(placement_from_exit) {
+                    Some(p) => p,
+                    None => return Err(not_placed(wants_json)),
+                },
+                TerminateWait::NotFound => return Err(not_found(job_id, wants_json)),
+                TerminateWait::TimedOut | TerminateWait::DeadlineExceeded => {
+                    return Err(not_placed(wants_json));
+                }
+            },
         },
     };
     let (_, leader_term, _) = state
@@ -500,4 +524,37 @@ fn copy_both_ways(client: &TcpStream, worker: &TcpStream, buffered: &[u8], stop:
     client_gone.store(true, Ordering::Release);
     let _ = worker.shutdown(Shutdown::Both);
     let _ = down.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use rvisor_protocol::{Attempt, ExitReason, RECORD_VERSION};
+
+    use super::*;
+
+    fn exit_record(worker_id: u64, epoch: u64) -> ExitRecord {
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: JobId::new(0, 1),
+            reason: ExitReason::Exited,
+            worker_id,
+            epoch: PlacementEpoch(epoch),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn placement_from_exit_rejects_zero_worker_or_epoch() {
+        assert!(placement_from_exit(exit_record(0, 2)).is_none());
+        assert!(placement_from_exit(exit_record(42, 0)).is_none());
+        assert!(placement_from_exit(exit_record(0, 0)).is_none());
+
+        let placement = placement_from_exit(exit_record(42, 2)).expect("valid exit placement");
+        assert_eq!(placement.job_id, JobId::new(0, 1));
+        assert_eq!(placement.worker_id, 42);
+        assert_eq!(placement.epoch, PlacementEpoch(2));
+        assert_eq!(placement.attempt, Attempt(1));
+    }
 }

@@ -1982,10 +1982,10 @@ pub(crate) fn execute_terminate(
             .map_err(TerminateOpError::BackendUnavailable)?
         {
             TerminateWait::Placed(p, ready) => (p, ready),
-            TerminateWait::AlreadyExited(exit_code) => {
+            TerminateWait::AlreadyExited(exit) => {
                 return Ok(TerminateOpSuccess {
                     status: TerminateStatus::AlreadyExited,
-                    exit_code,
+                    exit_code: exit.map_or(0, |e| e.exit_code),
                 });
             }
             TerminateWait::NotFound => return Err(TerminateOpError::NotFound),
@@ -2139,7 +2139,7 @@ fn cancel_stopped(
 
 pub(crate) enum TerminateWait {
     Placed(PlacementRecord, bool),
-    AlreadyExited(i32),
+    AlreadyExited(Option<ExitRecord>),
     NotFound,
     TimedOut,
     DeadlineExceeded,
@@ -2172,9 +2172,7 @@ pub(crate) fn wait_for_placement_for_terminate(
             return Ok(TerminateWait::NotFound);
         }
         if st.state == JobState::Exited {
-            return Ok(TerminateWait::AlreadyExited(
-                st.exit.map_or(0, |e| e.exit_code),
-            ));
+            return Ok(TerminateWait::AlreadyExited(st.exit));
         }
         if let Some(placement) = st.placement {
             return Ok(TerminateWait::Placed(
