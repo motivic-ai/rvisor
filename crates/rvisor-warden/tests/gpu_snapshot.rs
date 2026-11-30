@@ -14,6 +14,7 @@ use rvisor_warden::gpu_snapshot::{
     BlobStoreCustomStorageSink, GpuSnapshotBridgeError, capture_gpu_snapshot,
     decode_gpu_config_flags, load_gpu_extent_tree, pack_gpu_config_flags,
     restore_gpu_from_manifest, resume_gpu_snapshot, unpack_gpu_snapshot_meta,
+    validate_control_snapshot_request, validate_gpu_manifest_for_restore,
 };
 use rvisor_warden_gpu::nvidia::{
     GateState, GpuUuid, HostGpuConfig, MigSliceAssignment, MockNvidiaBroker, NvidiaProxy,
@@ -1074,5 +1075,977 @@ fn capture_pack_failure_resumes_source_or_surfaces_rollback_failed() {
             matches!(err, GpuSnapshotBridgeError::RollbackFailed { .. }),
             "expected RollbackFailed when resume_source fails after store error, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn validate_control_snapshot_request_enforces_step13_invariants() {
+    use rvisor_protocol::SnapshotParts as ProtoParts;
+
+    let proto_all = ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0);
+
+    // Non-GPU sandbox: refuses GPU part, accepts non-GPU parts.
+    assert!(
+        validate_control_snapshot_request(false, None, ProtoParts::GPU)
+            .unwrap_err()
+            .contains("GPU snapshot requested on a sandbox without GPUs")
+    );
+    assert!(
+        validate_control_snapshot_request(false, None, proto_all)
+            .unwrap_err()
+            .contains("GPU snapshot requested on a sandbox without GPUs")
+    );
+    assert_eq!(
+        validate_control_snapshot_request(false, None, ProtoParts::FS_AND_MEMORY),
+        Ok(())
+    );
+
+    // GPU sandbox: requires GPU part and MEMORY part.
+    assert!(
+        validate_control_snapshot_request(true, None, ProtoParts::FS_AND_MEMORY)
+            .unwrap_err()
+            .contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU")
+    );
+    assert!(
+        validate_control_snapshot_request(true, None, ProtoParts::GPU)
+            .unwrap_err()
+            .contains("GPU snapshot requires SnapshotParts::MEMORY")
+    );
+    assert!(
+        validate_control_snapshot_request(true, None, proto_all)
+            .unwrap_err()
+            .contains("GPU sandbox state is no longer live")
+    );
+}
+
+#[test]
+fn validate_gpu_manifest_for_restore_enforces_pairing_tamper_and_hardware() {
+    use rvisor_warden_gpu::sandbox::{SandboxDevices, SandboxGpus};
+
+    let store = MemoryStore::new();
+    let src_gpu = h100_gpu(0, 0x100, 0x31);
+    let src_uuid = src_gpu.uuid;
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xD100, 4096);
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+    let mut ctrl = MockSandboxProcessControl::new(64 * 1024 * 1024, 1024 * 1024);
+    ctrl.add_task(TaskInfo {
+        tid: 800,
+        tgid: 800,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let mut driver = MockCudaCheckpointDriver::new(true);
+    driver.register_process(800, src_uuid, vec![0x7A; 4096], Some(801));
+
+    let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+    let captured = capture_gpu_snapshot(
+        &orch,
+        &src_proxy,
+        &pinned,
+        &backing,
+        &mut ctrl,
+        &mut driver,
+        None,
+        &store,
+    )
+    .unwrap();
+
+    let non_gpu_manifest = build_manifest(SnapshotParts::MEMORY, None);
+    let gpu_manifest = build_manifest(SnapshotParts::ALL, Some(captured.meta.clone()));
+    let matching_target = SandboxGpus {
+        broker: PathBuf::from("/tmp/unused.sock"),
+        devices: SandboxDevices::Nvidia {
+            driver: src_gpu.driver_version.clone(),
+            dev_dir: "/dev".into(),
+            driver_layer: None,
+            gpus: vec![h100_gpu(1, 0x200, 0x99)],
+        },
+    };
+
+    // 1. Non-GPU + non-GPU -> Ok(None).
+    assert!(
+        validate_gpu_manifest_for_restore(&non_gpu_manifest, None, &store)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. GPU sandbox + non-GPU manifest -> refused.
+    let err = validate_gpu_manifest_for_restore(&non_gpu_manifest, Some(&matching_target), &store)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("manifest has no GPU snapshot metadata"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Non-GPU sandbox + GPU manifest -> refused.
+    let err = validate_gpu_manifest_for_restore(&gpu_manifest, None, &store)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("manifest contains GPU snapshot metadata"),
+        "unexpected error: {err}"
+    );
+
+    // 4. GPU sandbox + tampered GPU manifest -> refused.
+    let mut bad_meta = captured.meta.clone();
+    bad_meta.card_model = "NVIDIA A100".into();
+    let tampered_manifest = build_manifest(SnapshotParts::ALL, Some(bad_meta));
+    let err = validate_gpu_manifest_for_restore(&tampered_manifest, Some(&matching_target), &store)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("card_model mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // 5. GPU sandbox + hardware-mismatched target -> refused.
+    let mut wrong_gpu = h100_gpu(1, 0x200, 0x99);
+    wrong_gpu.model_name = "NVIDIA B200".into();
+    let mismatched_target = SandboxGpus {
+        broker: PathBuf::from("/tmp/unused.sock"),
+        devices: SandboxDevices::Nvidia {
+            driver: wrong_gpu.driver_version.clone(),
+            dev_dir: "/dev".into(),
+            driver_layer: None,
+            gpus: vec![wrong_gpu],
+        },
+    };
+    let err = validate_gpu_manifest_for_restore(&gpu_manifest, Some(&mismatched_target), &store)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("model mismatch"), "unexpected error: {err}");
+
+    // 6. GPU sandbox + matching target -> Ok(Some(image)).
+    let img = validate_gpu_manifest_for_restore(&gpu_manifest, Some(&matching_target), &store)
+        .unwrap()
+        .expect("expected decoded GPU image");
+    assert_eq!(img, captured.image);
+}
+
+#[cfg(target_os = "linux")]
+mod linux_fs_guard_tests {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rvisor_kernel_abi::errno::Errno;
+    use rvisor_kernel_core::kind::FileContent;
+    use rvisor_kernel_fs::{FileContentHost, OpenFlags};
+    use rvisor_kernel_mm::FileBacking;
+    use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+    use rvisor_kernel_task::TaskTables;
+    use rvisor_warden::fs_mount::{SandboxFs, SandboxFsConfig};
+    use rvisor_warden::runtime::ensure_host_initialized;
+    use rvisor_warden_gpu::sandbox::GpuFlags;
+    use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args};
+    use rvisor_warden_snapshot::SnapshotParts;
+
+    use super::UniqueTempDir;
+
+    const CARD_INFO_SIZE: usize = 72;
+    const ENOTTY: i32 = 25;
+
+    struct NoopContentHost;
+    impl FileContentHost for NoopContentHost {
+        fn create_file_content(
+            &self,
+            _thread: &RegisteredThread,
+            _size: u64,
+            _backing: Option<Arc<dyn FileBacking>>,
+        ) -> Result<Handle<FileContent>, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn read_file(
+            &self,
+            _fc: Handle<FileContent>,
+            _offset: u64,
+            _dst: &mut [u8],
+        ) -> Result<usize, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn write_file(
+            &self,
+            _fc: Handle<FileContent>,
+            _offset: u64,
+            _src: &[u8],
+        ) -> Result<usize, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn truncate_file(&self, _fc: Handle<FileContent>, _new_size: u64) -> Result<(), Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn file_size(&self, _fc: Handle<FileContent>) -> Result<u64, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn is_page_dirty_writable(&self, _fc: Handle<FileContent>, _file_page: u64) -> bool {
+            false
+        }
+        fn has_dirty_pages(&self, _fc: Handle<FileContent>) -> bool {
+            false
+        }
+        fn resident_page_runs(
+            &self,
+            _fc: Handle<FileContent>,
+        ) -> Result<Vec<(u64, u64, bool)>, Errno> {
+            Ok(Vec::new())
+        }
+        fn destroy_file_content(
+            &self,
+            _thread: &RegisteredThread,
+            _fc: Handle<FileContent>,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn release_file_content(&self, _thread: &RegisteredThread, _fc: Handle<FileContent>) {}
+    }
+
+    fn standin_card_info(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
+        let node = std::fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
+        let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
+        if !node.ends_with("nvidiactl")
+            || request != card_info
+            || block.len() != 32 * CARD_INFO_SIZE
+        {
+            return Err(ENOTTY);
+        }
+        block.fill(0);
+        let e = &mut block[0..CARD_INFO_SIZE];
+        e[0] = 1;
+        e[8] = 3;
+        e[12..14].copy_from_slice(&0x10DEu16.to_le_bytes());
+        e[14..16].copy_from_slice(&0x2330u16.to_le_bytes());
+        e[16..20].copy_from_slice(&0x300u32.to_le_bytes());
+        e[20..22].copy_from_slice(&43u16.to_le_bytes());
+        e[48..56].copy_from_slice(&(80u64 << 30).to_le_bytes());
+        e[56..60].copy_from_slice(&3u32.to_le_bytes());
+        e[60..65].copy_from_slice(b"nvhst");
+        Ok(0)
+    }
+
+    #[test]
+    fn fs_snapshot_guard_exempts_registered_gpu_device_fds_only_when_gpu_part_requested() {
+        let _ = ensure_host_initialized();
+        let tmp = UniqueTempDir::new("gpu-fs-guard");
+        let dev_dir = tmp.path.join("dev");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        for name in ["nvidiactl", "nvidia-uvm", "nvidia3"] {
+            let status = Command::new("mkfifo")
+                .arg(dev_dir.join(name))
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo {name}");
+        }
+        let sock = tmp.path.join("gpuio.sock");
+        let opts = parse_cli_args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--arena-size",
+            "4194304",
+            "--workers",
+            "2",
+            "--allow-prefix",
+            dev_dir.to_str().unwrap(),
+        ])
+        .unwrap()
+        .unwrap();
+        let server =
+            BrokerServer::bind_with_executor(opts.config, Arc::new(FnExecutor(standin_card_info)))
+                .expect("bind stand-in broker");
+        let broker_thread = thread::spawn(move || server.run());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "broker socket did not appear");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut flags = GpuFlags::default();
+        flags
+            .set("--gpu-broker", sock.to_str().unwrap().into())
+            .unwrap();
+        flags.set("--nvidia-driver", "580.196.11".into()).unwrap();
+        flags
+            .set("--nvidia-dev-dir", dev_dir.to_str().unwrap().into())
+            .unwrap();
+        flags
+            .set(
+                "--nvidia-gpu",
+                "minor=3,id=0x300,uuid=GPU-0a0b0c0d-0e0f-1011-1213-141516171819,pci=0000:03:00.0,pci-id=10de:2330".into(),
+            )
+            .unwrap();
+        let gpus = flags.resolve().unwrap().unwrap();
+
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+        let fs_cfg = SandboxFsConfig {
+            gpus: Some(gpus),
+            ..SandboxFsConfig::default()
+        };
+        let sandbox_fs =
+            SandboxFs::build(&thread, &tasks, Arc::new(NoopContentHost), fs_cfg).unwrap();
+        let guard = sandbox_fs.snapshot_guard();
+
+        let gpu_and_mem = SnapshotParts(SnapshotParts::GPU.0 | SnapshotParts::MEMORY.0);
+
+        // Baseline: both check() and check_for_parts(GPU | MEMORY) pass.
+        guard.check().unwrap();
+        guard.check_for_parts(gpu_and_mem).unwrap();
+
+        // Open registered GPU device nodes (/dev/nvidiactl and /dev/nvidia0).
+        let fd_ctl = sandbox_fs
+            .vfs()
+            .open(
+                &thread,
+                sandbox_fs.fs_ctx(),
+                sandbox_fs.fd_table(),
+                b"/dev/nvidiactl",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        let fd_gpu0 = sandbox_fs
+            .vfs()
+            .open(
+                &thread,
+                sandbox_fs.fs_ctx(),
+                sandbox_fs.fd_table(),
+                b"/dev/nvidia0",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+
+        // Non-GPU snapshot MUST still refuse open GPU device FDs.
+        assert!(guard.check().is_err());
+        assert!(guard.check_for_parts(SnapshotParts::MEMORY).is_err());
+
+        // GPU snapshot MUST allow open registered GPU device FDs.
+        guard.check_for_parts(gpu_and_mem).unwrap();
+
+        // Opening a regular file in /tmp MUST STILL be refused even with SnapshotParts::GPU!
+        let fd_tmp = sandbox_fs
+            .vfs()
+            .open(
+                &thread,
+                sandbox_fs.fs_ctx(),
+                sandbox_fs.fd_table(),
+                b"/tmp/foo",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644,
+            )
+            .unwrap();
+        assert!(
+            guard.check_for_parts(gpu_and_mem).is_err(),
+            "regular /tmp file must be refused even under SnapshotParts::GPU"
+        );
+        sandbox_fs
+            .vfs()
+            .close(&thread, sandbox_fs.fd_table(), fd_tmp)
+            .unwrap();
+        sandbox_fs
+            .vfs()
+            .unlink(&thread, sandbox_fs.fs_ctx(), b"/tmp/foo")
+            .unwrap();
+
+        // Opening a non-GPU device (/dev/null) MUST STILL be refused even with SnapshotParts::GPU!
+        let fd_null = sandbox_fs
+            .vfs()
+            .open(
+                &thread,
+                sandbox_fs.fs_ctx(),
+                sandbox_fs.fd_table(),
+                b"/dev/null",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        assert!(
+            guard.check_for_parts(gpu_and_mem).is_err(),
+            "non-GPU /dev/null must be refused even under SnapshotParts::GPU"
+        );
+        sandbox_fs
+            .vfs()
+            .close(&thread, sandbox_fs.fd_table(), fd_null)
+            .unwrap();
+
+        // Once only registered GPU device FDs remain open, GPU snapshot passes again.
+        guard.check_for_parts(gpu_and_mem).unwrap();
+
+        sandbox_fs
+            .vfs()
+            .close(&thread, sandbox_fs.fd_table(), fd_gpu0)
+            .unwrap();
+        sandbox_fs
+            .vfs()
+            .close(&thread, sandbox_fs.fd_table(), fd_ctl)
+            .unwrap();
+
+        // Also verify a non-GPU SandboxFs (gpu_file_kind == None) fails closed on
+        // /dev/null even when SnapshotParts::GPU is set.
+        let non_gpu_q = QuiescenceDomain::new();
+        let non_gpu_tasks = Arc::new(TaskTables::new(Arc::clone(&non_gpu_q)).unwrap());
+        let non_gpu_thread = non_gpu_q.register();
+        let non_gpu_fs = SandboxFs::build(
+            &non_gpu_thread,
+            &non_gpu_tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let non_gpu_guard = non_gpu_fs.snapshot_guard();
+        let non_gpu_null = non_gpu_fs
+            .vfs()
+            .open(
+                &non_gpu_thread,
+                non_gpu_fs.fs_ctx(),
+                non_gpu_fs.fd_table(),
+                b"/dev/null",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        assert!(
+            non_gpu_guard.check_for_parts(gpu_and_mem).is_err(),
+            "non-GPU SandboxFs must refuse open /dev/null even under SnapshotParts::GPU"
+        );
+        non_gpu_fs
+            .vfs()
+            .close(&non_gpu_thread, non_gpu_fs.fd_table(), non_gpu_null)
+            .unwrap();
+        non_gpu_fs.teardown(&non_gpu_thread);
+        drop(sandbox_fs);
+        drop(thread);
+        let _ = broker_thread.join();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux_x86_64_control_socket_tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+    use rvisor_protocol::{
+        Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode,
+        SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
+        WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    };
+    use rvisor_warden::gpu_snapshot::capture_gpu_snapshot;
+    use rvisor_warden_gpu::nvidia::{MockNvidiaBroker, NvidiaProxy};
+    use rvisor_warden_gpu::passthrough::CapabilityMask;
+    use rvisor_warden_gpu::pinned::{InMemoryExtentBacking, PinnedExtentTracker};
+    use rvisor_warden_gpu::snapshot::{
+        GpuSnapshotOrchestrator, MockCudaCheckpointDriver, MockSandboxProcessControl,
+        SnapshotConfig, TaskInfo,
+    };
+    use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args};
+    use rvisor_warden_snapshot::SnapshotParts;
+
+    use super::{UniqueTempDir, build_manifest, h100_gpu, seed_checkpointable_vram};
+
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    const BROKER_ENV: &str = "RVISOR_WARDEN_GPU_SNAP_BROKER";
+    const ARG_SEP: char = '\x1f';
+    const DRIVER: &str = "580.196.11";
+    const UUID: &str = "GPU-0a0b0c0d-0e0f-1011-1213-141516171819";
+    const CARD_INFO_SIZE: usize = 72;
+    const ENOTTY: i32 = 25;
+
+    struct ChildGuard(Option<Child>);
+
+    impl ChildGuard {
+        fn wait_timeout(&mut self, timeout: Duration) -> ExitStatus {
+            let deadline = Instant::now() + timeout;
+            let child = self.0.as_mut().expect("child running");
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    self.0 = None;
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child timed out after {timeout:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn subproc_gpu_snapshot_broker() {
+        let Ok(_kind) = std::env::var(BROKER_ENV) else {
+            return;
+        };
+        let args = std::env::var(format!("{BROKER_ENV}_ARGS")).unwrap();
+        let args: Vec<&str> = args.split(ARG_SEP).collect();
+        let opts = parse_cli_args(args).unwrap().unwrap();
+        let server =
+            BrokerServer::bind_with_executor(opts.config, Arc::new(FnExecutor(standin_driver)))
+                .expect("bind stand-in broker");
+        println!("READY stand-in");
+        server.run().expect("stand-in broker run");
+        std::process::exit(0);
+    }
+
+    fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
+        let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
+        let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
+        if !node.ends_with("nvidiactl")
+            || request != card_info
+            || block.len() != 32 * CARD_INFO_SIZE
+        {
+            return Err(ENOTTY);
+        }
+        block.fill(0);
+        let e = &mut block[0..CARD_INFO_SIZE];
+        e[0] = 1;
+        e[8] = 3;
+        e[12..14].copy_from_slice(&0x10DEu16.to_le_bytes());
+        e[14..16].copy_from_slice(&0x2330u16.to_le_bytes());
+        e[16..20].copy_from_slice(&0x300u32.to_le_bytes());
+        e[20..22].copy_from_slice(&43u16.to_le_bytes());
+        e[48..56].copy_from_slice(&(80u64 << 30).to_le_bytes());
+        e[56..60].copy_from_slice(&3u32.to_le_bytes());
+        e[60..65].copy_from_slice(b"nvhst");
+        Ok(0)
+    }
+
+    struct Broker {
+        child: ChildGuard,
+        socket: PathBuf,
+    }
+
+    impl Broker {
+        fn spawn(socket: PathBuf, allow: &Path) -> Self {
+            let args = [
+                "--socket",
+                socket.to_str().unwrap(),
+                "--arena-size",
+                "4194304",
+                "--workers",
+                "2",
+                "--allow-prefix",
+                allow.to_str().unwrap(),
+            ]
+            .join(&ARG_SEP.to_string());
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "linux_x86_64_control_socket_tests::subproc_gpu_snapshot_broker",
+                    "--nocapture",
+                    "--quiet",
+                ])
+                .env(BROKER_ENV, "standin")
+                .env(format!("{BROKER_ENV}_ARGS"), args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn broker");
+            let mut child = ChildGuard(Some(child));
+            let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.starts_with("READY") {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            rx.recv_timeout(TIMEOUT)
+                .expect("broker never printed READY");
+            Self { child, socket }
+        }
+
+        fn wait_exit(mut self) -> ExitStatus {
+            self.child.wait_timeout(Duration::from_secs(10))
+        }
+    }
+
+    fn guest_elf() -> &'static Path {
+        static ELF: OnceLock<PathBuf> = OnceLock::new();
+        ELF.get_or_init(|| {
+            static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let out = dir.join("gpu_probe_snap");
+            let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let build_dir = UniqueTempDir {
+                path: dir.join(format!("gpu_probe_snap_build.{}.{seq}", std::process::id())),
+            };
+            fs::create_dir_all(&build_dir.path).expect("create probe build dir");
+            let partial = build_dir.path.join("gpu_probe_snap");
+            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/gpu_probe.rs");
+            let child = Command::new("rustc")
+                .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
+                .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
+                .args(["-C", "relocation-model=static", "-O", "-o"])
+                .arg(&partial)
+                .arg(&src)
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn rustc for GPU probe guest");
+            let status = ChildGuard(Some(child)).wait_timeout(Duration::from_secs(120));
+            assert!(
+                status.success(),
+                "rustc failed building the probe: {status}"
+            );
+            if let Err(err) = fs::rename(&partial, &out)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                panic!("install the probe: {err}");
+            }
+            out
+        })
+    }
+
+    fn standin_dev(tmp: &UniqueTempDir) -> PathBuf {
+        let dev = tmp.path.join("dev");
+        fs::create_dir_all(&dev).unwrap();
+        for name in ["nvidiactl", "nvidia-uvm", "nvidia3"] {
+            let status = Command::new("mkfifo").arg(dev.join(name)).status().unwrap();
+            assert!(status.success(), "mkfifo {name}");
+        }
+        dev
+    }
+
+    fn control_warden(
+        tmp: &UniqueTempDir,
+        extra: &[&str],
+    ) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
+        let sock = tmp.path.join("control.sock");
+        let blobs = tmp.path.join("blobs");
+        let journal = tmp.path.join("exit.journal");
+        fs::create_dir_all(&blobs).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+        cmd.args([
+            "--control-socket",
+            sock.to_str().unwrap(),
+            "--blob-dir",
+            blobs.to_str().unwrap(),
+            "--exit-journal",
+            journal.to_str().unwrap(),
+        ])
+        .args(extra)
+        .env_remove("RVISOR_PLATFORM")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+        let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn control warden")));
+        let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = loop {
+            match UnixStream::connect(&sock) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(err) => panic!("connect to warden control socket: {err}"),
+            }
+        };
+        conn.set_read_timeout(Some(TIMEOUT)).unwrap();
+        (guard, conn, rx)
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr).expect("read frame header");
+        let len = FrameHeader::decode(&hdr)
+            .expect("decode frame header")
+            .payload_len as usize;
+        let mut full = hdr.to_vec();
+        full.resize(FrameHeader::WIRE_LEN + len, 0);
+        stream
+            .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+            .expect("read frame payload");
+        WardenControlMessage::decode_frame(&full)
+            .expect("decode control message")
+            .1
+    }
+
+    fn lines_until(rx: &mpsc::Receiver<String>, marker: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + TIMEOUT;
+        while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            let done = line == marker;
+            out.push(line);
+            if done {
+                return out;
+            }
+        }
+        panic!("guest never printed `{marker}`; saw {out:?}");
+    }
+
+    #[test]
+    fn control_socket_gpu_snapshot_policy_and_mig_pre_lock_refusal() {
+        let tmp = UniqueTempDir::new("ctrl-gpu-snap-mig");
+        let dev = standin_dev(&tmp);
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let store = LocalDirStore::open(tmp.path.join("blobs")).unwrap();
+        let (image, _) = store.put_data(&fs::read(guest_elf()).unwrap()).unwrap();
+        let (spec_blob, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
+                env: vec![],
+                tty: false,
+            })
+            .unwrap();
+
+        let mig_gpu = format!(
+            "minor=3,id=0x300,uuid={UUID},pci=0000:03:00.0,pci-id=10de:2330,vram=10737418240,model=NVIDIA H100 80GB HBM3,mig=1:0"
+        );
+        let flags = [
+            "--gpu-broker",
+            broker.socket.to_str().unwrap(),
+            "--nvidia-driver",
+            DRIVER,
+            "--nvidia-dev-dir",
+            dev.to_str().unwrap(),
+            "--nvidia-gpu",
+            &mig_gpu,
+        ];
+        let (mut guard, mut conn, lines) = control_warden(&tmp, &flags);
+
+        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id: JobId::new(9, 1),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 60_000,
+        });
+        conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+        assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+        let _ = lines_until(&lines, "held");
+
+        // 1. Snapshot without SnapshotParts::GPU -> refused.
+        let req1 = WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: ProtoParts::FS_AND_MEMORY,
+        });
+        conn.write_all(&req1.encode_frame(2).unwrap()).unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::Error { message, .. } => assert!(
+                message.contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU"),
+                "{message}"
+            ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // 2. Snapshot with GPU but without MEMORY -> refused at wire encoding (and by validate_control_snapshot_request).
+        let req2 = WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: ProtoParts(ProtoParts::FILESYSTEM.0 | ProtoParts::GPU.0),
+        });
+        assert!(
+            req2.encode_frame(3).is_err(),
+            "wire protocol must reject SnapshotParts::GPU without SnapshotParts::MEMORY"
+        );
+
+        // 3. Snapshot with GPU | MEMORY on MIG-configured sandbox -> pre-lock NotCheckpointable!
+        let req3 = WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
+        });
+        conn.write_all(&req3.encode_frame(3).unwrap()).unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::Error { message, .. } => {
+                assert!(message.contains("NotCheckpointable"), "{message}");
+                assert!(message.contains("MIG slice"), "{message}");
+            }
+            other => panic!("expected NotCheckpointable Error, got {other:?}"),
+        }
+
+        // Guest must still be running cleanly and respond to Terminate.
+        let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
+        let exit = loop {
+            if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+                break rec.reason;
+            }
+        };
+        assert_eq!(exit, ExitReason::Killed);
+        drop(conn);
+        assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker.wait_exit().success());
+    }
+
+    #[test]
+    fn control_socket_start_from_manifest_gpu_validation() {
+        let tmp = UniqueTempDir::new("ctrl-gpu-manifest-val");
+        let store = LocalDirStore::open(tmp.path.join("blobs")).unwrap();
+
+        // Build a valid GPU snapshot manifest + tampered GPU manifest + non-GPU manifest.
+        let mut src_gpu = h100_gpu(3, 0x300, 0x42);
+        src_gpu.driver_version = DRIVER.into();
+        let src_uuid = src_gpu.uuid;
+        let src_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![src_gpu.clone()]),
+            vec![src_gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = src_proxy.open_ctl(0).unwrap();
+        let gfd = src_proxy.open_gpu(0, 0).unwrap();
+        seed_checkpointable_vram(&src_proxy, 0xE100, 4096);
+        let backing = InMemoryExtentBacking::new();
+        let pinned = PinnedExtentTracker::new();
+        let mut ctrl = MockSandboxProcessControl::new(64 * 1024 * 1024, 1024 * 1024);
+        ctrl.add_task(TaskInfo {
+            tid: 900,
+            tgid: 900,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd, gfd.guest_fd],
+        });
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        driver.register_process(900, src_uuid, vec![0x55; 4096], Some(901));
+
+        let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+        let captured = capture_gpu_snapshot(
+            &orch,
+            &src_proxy,
+            &pinned,
+            &backing,
+            &mut ctrl,
+            &mut driver,
+            None,
+            &store,
+        )
+        .unwrap();
+
+        let (non_gpu_id, _) = build_manifest(SnapshotParts::MEMORY, None)
+            .commit(&store)
+            .unwrap();
+        let (valid_gpu_id, _) = build_manifest(SnapshotParts::ALL, Some(captured.meta.clone()))
+            .commit(&store)
+            .unwrap();
+        let mut bad_meta = captured.meta.clone();
+        bad_meta.card_model = "NVIDIA A100".into();
+        let (tampered_gpu_id, _) = build_manifest(SnapshotParts::ALL, Some(bad_meta))
+            .commit(&store)
+            .unwrap();
+
+        let send_manifest = |conn: &mut UnixStream, seq: u64, manifest: BlobId| {
+            let msg = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id: JobId::new(1, 13),
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                manifest,
+                spec_blob: BlobId::ZERO,
+                mode: SpawnMode::Resume,
+                lease_deadline_ms: 60_000,
+            });
+            conn.write_all(&msg.encode_frame(seq).unwrap()).unwrap();
+            match read_frame(conn) {
+                WardenControlMessage::Error { message, .. } => message,
+                other => panic!("expected Error, got {other:?}"),
+            }
+        };
+
+        // Case A: Non-GPU warden with GPU manifest -> refused.
+        {
+            let (mut guard, mut conn, _lines) = control_warden(&tmp, &[]);
+            let msg = send_manifest(&mut conn, 1, valid_gpu_id);
+            assert!(
+                msg.contains("manifest contains GPU snapshot metadata"),
+                "{msg}"
+            );
+            let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
+            assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        }
+
+        // Case B: GPU warden (mismatched model B200) -> tests non-GPU manifest, tampered manifest, and hardware mismatch.
+        {
+            let broker_path = tmp.path.join("unused.sock");
+            let wrong_model_spec = format!(
+                "minor=3,id=0x300,uuid={UUID},pci=0000:2b:00.0,pci-id=10de:2330,vram=85899345920,model=NVIDIA B200"
+            );
+            let flags = [
+                "--gpu-broker",
+                broker_path.to_str().unwrap(),
+                "--nvidia-driver",
+                DRIVER,
+                "--nvidia-gpu",
+                &wrong_model_spec,
+            ];
+            let (mut guard, mut conn, _lines) = control_warden(&tmp, &flags);
+
+            let msg1 = send_manifest(&mut conn, 1, non_gpu_id);
+            assert!(
+                msg1.contains("manifest has no GPU snapshot metadata"),
+                "{msg1}"
+            );
+
+            let msg2 = send_manifest(&mut conn, 2, tampered_gpu_id);
+            assert!(msg2.contains("card_model mismatch"), "{msg2}");
+
+            let msg3 = send_manifest(&mut conn, 3, valid_gpu_id);
+            assert!(msg3.contains("model mismatch"), "{msg3}");
+
+            let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
+            assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        }
+
+        // Case C: GPU warden (matching H100 580.65.06) + valid GPU manifest -> passes validation and reports driver unavailable.
+        {
+            let broker_path = tmp.path.join("unused.sock");
+            let matching_spec = format!(
+                "minor=3,id=0x300,uuid={UUID},pci=0000:2b:00.0,pci-id=10de:2330,vram=85899345920,model=NVIDIA H100 80GB HBM3"
+            );
+            let flags = [
+                "--gpu-broker",
+                broker_path.to_str().unwrap(),
+                "--nvidia-driver",
+                DRIVER,
+                "--nvidia-gpu",
+                &matching_spec,
+            ];
+            let (mut guard, mut conn, _lines) = control_warden(&tmp, &flags);
+
+            let msg = send_manifest(&mut conn, 1, valid_gpu_id);
+            assert!(
+                msg.contains("live GPU restore driver unavailable on this host"),
+                "{msg}"
+            );
+
+            let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
+            assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        }
     }
 }
