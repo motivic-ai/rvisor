@@ -103,6 +103,7 @@ fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCre
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 

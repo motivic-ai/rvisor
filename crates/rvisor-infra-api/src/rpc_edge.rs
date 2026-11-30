@@ -229,6 +229,7 @@ impl ApiRpcHandler {
             affinity_hint: AffinityHint::default(),
             job_id: req.job_id,
             batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
         };
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)
@@ -1295,6 +1296,8 @@ fn map_log_create_error_rpc(msg: &str) -> RpcError {
         RpcError::new(StatusCode::Internal, msg)
     } else if msg.starts_with("job ") && msg.ends_with(" not found") {
         RpcError::new(StatusCode::NotFound, msg)
+    } else if msg.starts_with("resume precondition failed") {
+        RpcError::new(StatusCode::FailedPrecondition, msg)
     } else if (msg.starts_with("job ") && msg.ends_with(" is already live"))
         || msg.starts_with("request_id conflict:")
     {

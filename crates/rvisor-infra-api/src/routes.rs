@@ -1110,6 +1110,7 @@ fn handle_create_sandbox(
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
         batch_start_deadline_unix_ms,
+        expected_incarnation: 0,
     };
     if let Some(t) = resumed {
         if let Err(msg) = t.resumable() {
@@ -1834,6 +1835,8 @@ fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
         )
     } else if msg.starts_with("job ") && msg.ends_with(" not found") {
         HttpResponse::error(wants_json, 404, "Not Found", "not_found", msg)
+    } else if msg.starts_with("resume precondition failed") {
+        HttpResponse::error(wants_json, 409, "Conflict", "resume_conflict", msg)
     } else if (msg.starts_with("job ") && msg.ends_with(" is already live"))
         || msg.starts_with("request_id conflict:")
     {
@@ -2616,6 +2619,9 @@ const RESUME_FLAG: CreateFlags = CreateFlags::new(
 pub(crate) struct ResumeTarget {
     prev: JobCreateRequest,
     remembered_worker: WorkerId,
+    /// Incarnation observed in the log when this resume was prepared (`0` if an older log did not
+    /// report it).
+    incarnation: u64,
     /// Its last exit is a stop: only a snapshot manifest brings its state back.
     pub(crate) stopped: bool,
 }
@@ -2633,6 +2639,8 @@ impl ResumeTarget {
     /// worker it last ran on first (then that worker's AZ, then its region).
     pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
         let prev = self.prev;
+        let flags = CreateFlags(prev.flags.raw() | RESUME_FLAG.raw())
+            .with_resume_require_stopped(self.stopped && self.incarnation > 0);
         JobCreateRequest {
             kind: prev.kind,
             shape_class: prev.shape_class,
@@ -2644,13 +2652,14 @@ impl ResumeTarget {
             },
             cpu_millis: prev.cpu_millis,
             memory_mib: prev.memory_mib,
-            flags: CreateFlags(prev.flags.raw() | RESUME_FLAG.raw()),
+            flags,
             policy_id: prev.policy_id,
             affinity_hint: AffinityHint {
                 worker_id: self.remembered_worker,
                 ..prev.affinity_hint
             },
             batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
+            expected_incarnation: self.incarnation,
             ..req
         }
     }
@@ -2677,6 +2686,7 @@ pub(crate) fn resume_target(
             .map(|p| p.worker_id)
             .or(q.exit.map(|e| e.worker_id))
             .unwrap_or(0),
+        incarnation: q.incarnation,
         stopped: q.state == JobState::Exited
             && q.exit.is_some_and(|e| e.reason == ExitReason::Moved),
     }))

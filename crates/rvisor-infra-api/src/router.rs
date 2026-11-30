@@ -1541,6 +1541,7 @@ fn not_found_query_status(job_id: JobId) -> JobQueryStatus {
         exit: None,
         exit_count: 0,
         last_snapshot: None,
+        incarnation: 0,
     }
 }
 
@@ -1596,6 +1597,7 @@ mod tests {
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
         }
     }
 
