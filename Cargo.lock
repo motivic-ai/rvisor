@@ -995,6 +995,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-infra-ami"
+version = "0.1.0"
+
+[[package]]
 name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
@@ -1094,6 +1098,10 @@ dependencies = [
  "rvisor-protocol",
  "wasmtime",
 ]
+
+[[package]]
+name = "rvisor-infra-svid"
+version = "0.1.0"
 
 [[package]]
 name = "rvisor-infra-volume"
