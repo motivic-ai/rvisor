@@ -264,6 +264,175 @@ adapter read_blob_range 64 KiB (us): 6.4 (min 6.0, max 19.7)
 
 ---
 
+## Pre-started Warden Pool vs Fresh Spawn (M3 Decision 2)
+
+Head-to-head comparison of **fresh `rvisor-warden` process spawn** vs **pre-started idle `rvisor-warden` pool** (process already spawned, `--control-socket` listening, `Hello`/`HelloAck` negotiated, `QueryStatus -> Idle` verified) over the real `--control-socket` wire v2 protocol (`rvisor-warden-control` / `rvisor-protocol`), interleaved in the same invocation across 20 trials per mode (after 2 discarded warm-up trials per mode) for both:
+- **Scenario A — Cold boot (`StartColdBoot -> Ready -> Exited`):** minimal static x86-64 ELF64 guest that writes 1 byte (`"!"`) to stdout and calls `exit_group(0)`. Fresh trials also break out `(a)` process spawn + socket bind (`100 us` connect poll), `(b)` wire `Hello`/`HelloAck` handshake, and `(c)` `StartColdBoot -> Ready`.
+- **Scenario B — Clone restore (`StartFromManifest(Clone) -> Ready -> Exited`):** live `Fork` (`FS_AND_MEMORY`) snapshot of a 4 MiB (1,024 touched anonymous pages, `4,208,500 B` = `4.01 MiB` committed) static x86-64 guest stored in a local `LocalDirStore` (`--blob-dir`). After restore, the guest exits its `CLOCK_REALTIME` wait loop immediately, verifies page 0's canary, and calls `exit_group(0)`.
+- **Scenario C — Idle pool memory cost:** `/proc/<pid>/smaps_rollup` (`Rss`, `Pss`, `Pss_Anon`, `Private_Dirty`) sampled across 10 simultaneously alive idle pre-started `rvisor-warden` processes.
+
+- **Command:** `cargo build --release --bin rvisor-warden && timeout 240 cargo bench -p rvisor-warden --bench warden_spawn_vs_pool` (run 3 times back-to-back)
+- **Commit:** `a51b8051f27ee8ccb32c9feff48ada0243ee5ed3` (`a51b8051`, all 3 runs, zero code diff)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`rvisor-warden`) + `bench` profile (`opt-level = 3`)
+- **Platform backend:** `auto` default on x86-64 (`SeccompTrapPlatform`)
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**
+- **Host load:** 1-minute load average `4.15 -> 3.52` (Run 1), `3.52 -> 3.23` (Run 2), `3.23 -> 2.97` (Run 3) on 32 hardware threads
+- **Exit status:** `0` for all 3 runs
+
+### Raw Output (Commit `a51b8051`, Run 1 of 3)
+
+```text
+=== rvisor-warden Pre-started Idle Pool vs Fresh Spawn Benchmark ===
+binary=rvisor-warden  platform=auto (default)  trials=20  warmup=2  connect_poll=100us
+
+=== Scenario A: Cold Boot (StartColdBoot -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.325 | 3.962 | 5.701 | 5.827 |
+|   (a) spawn + socket bind | 0.795 | 0.742 | 1.033 | 1.102 |
+|   (b) wire Hello handshake | 0.248 | 0.177 | 1.233 | 1.243 |
+|   (c) Start -> Ready | 3.216 | 2.948 | 3.676 | 3.689 |
+| Pooled (idle): Start -> Ready | 3.264 | 2.877 | 3.609 | 3.652 |
+| Fresh: total request -> Exited | 7.532 | 6.952 | 8.692 | 8.839 |
+| Pooled (idle): Start -> Exited | 6.388 | 5.675 | 6.909 | 7.361 |
+Delta (Fresh - Pooled) at p50: Ready = +1.061 ms (+24.5%), Exited = +1.144 ms (+15.2%)
+
+Scenario B template snapshot committed: bytes_written=4208500 (4.01 MiB)
+
+=== Scenario B: Clone Restore (4 MiB Snapshot, StartFromManifest(Clone) -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.110 | 3.957 | 5.277 | 5.472 |
+|   (a) spawn + socket bind | 0.773 | 0.699 | 1.012 | 1.031 |
+|   (b) wire Hello handshake | 0.281 | 0.166 | 1.221 | 1.266 |
+|   (c) Start -> Ready | 3.042 | 2.919 | 3.356 | 3.370 |
+| Pooled (idle): Start -> Ready | 3.123 | 2.923 | 3.412 | 4.906 |
+| Fresh: total request -> Exited | 8.003 | 7.536 | 9.463 | 10.913 |
+| Pooled (idle): Start -> Exited | 7.023 | 6.475 | 7.793 | 9.173 |
+Delta (Fresh - Pooled) at p50: Ready = +0.987 ms (+24.0%), Exited = +0.981 ms (+12.3%)
+
+=== Scenario C: Idle Pool Memory (10 simultaneous idle rvisor-warden processes, /proc/<pid>/smaps_rollup) ===
+| Metric | p50 (KiB) | min..max (KiB) | 10-warden total (MiB) |
+|---|---:|---:|---:|
+| Rss | 3540.0 | 3408..3604 | 34.43 (non-additive) |
+| Pss | 508.5 | 479..555 | 4.99 |
+| Pss_Anon | 304.0 | 300..304 | 2.96 |
+| Private_Dirty | 304.0 | 300..304 | 2.96 |
+```
+
+### Raw Output (Commit `a51b8051`, Run 2 of 3)
+
+```text
+=== rvisor-warden Pre-started Idle Pool vs Fresh Spawn Benchmark ===
+binary=rvisor-warden  platform=auto (default)  trials=20  warmup=2  connect_poll=100us
+
+=== Scenario A: Cold Boot (StartColdBoot -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.483 | 3.934 | 5.638 | 5.663 |
+|   (a) spawn + socket bind | 0.908 | 0.741 | 1.049 | 1.145 |
+|   (b) wire Hello handshake | 0.222 | 0.136 | 1.251 | 1.285 |
+|   (c) Start -> Ready | 3.235 | 3.009 | 3.464 | 3.540 |
+| Pooled (idle): Start -> Ready | 3.260 | 3.014 | 3.570 | 3.914 |
+| Fresh: total request -> Exited | 7.687 | 6.884 | 8.955 | 9.425 |
+| Pooled (idle): Start -> Exited | 6.450 | 6.020 | 7.207 | 7.245 |
+Delta (Fresh - Pooled) at p50: Ready = +1.222 ms (+27.3%), Exited = +1.237 ms (+16.1%)
+
+Scenario B template snapshot committed: bytes_written=4208500 (4.01 MiB)
+
+=== Scenario B: Clone Restore (4 MiB Snapshot, StartFromManifest(Clone) -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.400 | 3.975 | 5.453 | 5.888 |
+|   (a) spawn + socket bind | 0.979 | 0.748 | 1.051 | 1.095 |
+|   (b) wire Hello handshake | 0.254 | 0.147 | 1.228 | 1.239 |
+|   (c) Start -> Ready | 3.096 | 2.944 | 3.554 | 3.582 |
+| Pooled (idle): Start -> Ready | 3.184 | 2.864 | 3.402 | 3.792 |
+| Fresh: total request -> Exited | 8.369 | 7.455 | 8.907 | 9.413 |
+| Pooled (idle): Start -> Exited | 6.800 | 6.351 | 7.389 | 7.614 |
+Delta (Fresh - Pooled) at p50: Ready = +1.215 ms (+27.6%), Exited = +1.570 ms (+18.8%)
+
+=== Scenario C: Idle Pool Memory (10 simultaneous idle rvisor-warden processes, /proc/<pid>/smaps_rollup) ===
+| Metric | p50 (KiB) | min..max (KiB) | 10-warden total (MiB) |
+|---|---:|---:|---:|
+| Rss | 3540.0 | 3536..3604 | 34.74 (non-additive) |
+| Pss | 515.0 | 495..532 | 5.03 |
+| Pss_Anon | 304.0 | 300..304 | 2.96 |
+| Private_Dirty | 304.0 | 300..304 | 2.96 |
+```
+
+### Raw Output (Commit `a51b8051`, Run 3 of 3)
+
+```text
+=== rvisor-warden Pre-started Idle Pool vs Fresh Spawn Benchmark ===
+binary=rvisor-warden  platform=auto (default)  trials=20  warmup=2  connect_poll=100us
+
+=== Scenario A: Cold Boot (StartColdBoot -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.451 | 4.025 | 5.861 | 6.023 |
+|   (a) spawn + socket bind | 0.815 | 0.753 | 1.060 | 1.149 |
+|   (b) wire Hello handshake | 0.258 | 0.156 | 1.211 | 1.506 |
+|   (c) Start -> Ready | 3.244 | 2.967 | 3.563 | 5.051 |
+| Pooled (idle): Start -> Ready | 3.199 | 2.998 | 3.617 | 3.749 |
+| Fresh: total request -> Exited | 7.712 | 7.103 | 9.180 | 11.325 |
+| Pooled (idle): Start -> Exited | 6.499 | 5.979 | 7.214 | 40.497 |
+Delta (Fresh - Pooled) at p50: Ready = +1.252 ms (+28.1%), Exited = +1.213 ms (+15.7%)
+
+Scenario B template snapshot committed: bytes_written=4208500 (4.01 MiB)
+
+=== Scenario B: Clone Restore (4 MiB Snapshot, StartFromManifest(Clone) -> Ready -> Exited) (20 interleaved trials/mode) ===
+| Mode / Phase | p50 (ms) | min (ms) | p95 (ms) | max (ms) |
+|---|---:|---:|---:|---:|
+| Fresh: total request -> Ready | 4.373 | 3.900 | 5.471 | 5.560 |
+|   (a) spawn + socket bind | 0.918 | 0.744 | 1.230 | 1.369 |
+|   (b) wire Hello handshake | 0.263 | 0.148 | 1.214 | 1.236 |
+|   (c) Start -> Ready | 3.144 | 2.907 | 3.367 | 3.424 |
+| Pooled (idle): Start -> Ready | 3.034 | 2.893 | 3.278 | 3.567 |
+| Fresh: total request -> Exited | 8.099 | 7.333 | 9.305 | 11.894 |
+| Pooled (idle): Start -> Exited | 6.692 | 6.370 | 7.129 | 8.709 |
+Delta (Fresh - Pooled) at p50: Ready = +1.339 ms (+30.6%), Exited = +1.406 ms (+17.4%)
+
+=== Scenario C: Idle Pool Memory (10 simultaneous idle rvisor-warden processes, /proc/<pid>/smaps_rollup) ===
+| Metric | p50 (KiB) | min..max (KiB) | 10-warden total (MiB) |
+|---|---:|---:|---:|
+| Rss | 3582.0 | 3540..3604 | 34.90 (non-additive) |
+| Pss | 516.5 | 496..557 | 5.04 |
+| Pss_Anon | 304.0 | 300..304 | 2.96 |
+| Private_Dirty | 304.0 | 300..304 | 2.96 |
+```
+
+### Run-to-Run Spread Across the 3 Runs (`a51b8051`)
+
+| Metric | Run 1 | Run 2 | Run 3 | Spread (max - min) |
+|---|---:|---:|---:|---:|
+| Cold boot Fresh `request -> Ready` p50 | 4.325 ms | 4.483 ms | 4.451 ms | 0.158 ms |
+| Cold boot Pooled `Start -> Ready` p50 | 3.264 ms | 3.260 ms | 3.199 ms | 0.065 ms |
+| **Cold boot Delta (`Fresh - Pooled`) p50** | **+1.061 ms (+24.5%)** | **+1.222 ms (+27.3%)** | **+1.252 ms (+28.1%)** | **0.191 ms** |
+| Cold boot Fresh `request -> Ready` p95 | 5.701 ms | 5.638 ms | 5.861 ms | 0.223 ms |
+| Cold boot Pooled `Start -> Ready` p95 | 3.609 ms | 3.570 ms | 3.617 ms | 0.047 ms |
+| Clone (4 MiB) Fresh `request -> Ready` p50 | 4.110 ms | 4.400 ms | 4.373 ms | 0.290 ms |
+| Clone (4 MiB) Pooled `Start -> Ready` p50 | 3.123 ms | 3.184 ms | 3.034 ms | 0.150 ms |
+| **Clone (4 MiB) Delta (`Fresh - Pooled`) p50** | **+0.987 ms (+24.0%)** | **+1.215 ms (+27.6%)** | **+1.339 ms (+30.6%)** | **0.352 ms** |
+| Clone (4 MiB) Fresh `request -> Ready` p95 | 5.277 ms | 5.453 ms | 5.471 ms | 0.194 ms |
+| Clone (4 MiB) Pooled `Start -> Ready` p95 | 3.412 ms | 3.402 ms | 3.278 ms | 0.134 ms |
+| Idle warden `Pss` p50 (10-warden total) | 508.5 KiB (4.99 MiB) | 515.0 KiB (5.03 MiB) | 516.5 KiB (5.04 MiB) | 8.0 KiB (0.05 MiB) |
+| Idle warden `Private_Dirty` p50 (10-warden total) | 304.0 KiB (2.96 MiB) | 304.0 KiB (2.96 MiB) | 304.0 KiB (2.96 MiB) | 0.0 KiB |
+
+### Decision (M3 Decision 2)
+
+The gap is well outside run-to-run spread in all 3 runs (`+0.99 to +1.34 ms` p50 gap vs `0.07–0.29 ms` spread; `~2.0–2.1 ms` p95 gap with zero range overlap):
+
+1. **Adopt a small per-worker pre-started idle `rvisor-warden` pool (4–16 idle wardens per worker, replenished asynchronously after dispatch) for sub-5 ms clone / function-burst workloads:**
+   - Pre-starting eliminates process spawn + socket bind (`0.77–0.98 ms` p50) and the `Hello`/`HelloAck` wire handshake (`0.22–0.28 ms` p50, `1.21–1.25 ms` p95), cutting `StartFromManifest(Clone) -> Ready` by **`0.99–1.34 ms` (`24–31%`) at p50** (`4.11–4.40 ms -> 3.03–3.18 ms`) and **`~2.0 ms` (`~37–38%`) at p95** (`5.28–5.47 ms -> 3.28–3.41 ms`), with identical `1.06–1.25 ms` (`25–28%`) p50 savings on cold boot.
+   - Idle RAM cost is tiny: **`~512 KiB` PSS (`304 KiB` `Private_Dirty`) per idle warden** because text and libc pages are shared across the pool. A pool of **8–16 idle wardens** costs only **`~4–8 MiB` PSS (`~2.4–4.9 MiB` private dirty)** per worker (`<0.02%` of host RAM), and even 64 idle wardens costs `~32 MiB` PSS.
+   - Zero extra warden-side protocol complexity is needed: `rvisor-warden` already binds `--control-socket`, negotiates `Hello`/`HelloAck`, and waits in `WardenStatus::Idle` until `StartColdBoot` or `StartFromManifest` arrives.
+2. **Keep fresh spawn as the automatic fallback when the pool is drained (or disabled on memory-constrained nodes / multi-tens-of-ms cold-boot workloads):**
+   - Fresh spawn is already `4.1–4.5 ms` p50 to `Ready` when connect polling is tight (`100 us`); if the worker's fresh-spawn fallback uses coarse connect backoff (e.g., 5–15 ms), tightening that backoff recovers most of the avoidable fresh-spawn tail.
+3. **Not measured on this host:** bare-metal Linux (non-WSL2), `arm64`, `KvmPlatform` / `PtracePlatform` (`auto` used `SeccompTrapPlatform`), or concurrent burst-clone contention across 32+ parallel spawns.
+
+---
+
 ## Signal round trip with live vector registers (`signal_cost`, issue 384, PR 466)
 
 `fixtures/xsave_signals.rs bench 10000` sends 10,000 `tgkill(SIGUSR1)` to itself from an inline site, with the widest vector registers live (`zmm0-31`, `k0-7` and MXCSR on this host). Each signal goes to an empty handler and returns through `rt_sigreturn`. The guest reports the mean nanoseconds per round trip from `CLOCK_MONOTONIC`. Each run measures, in this order:
