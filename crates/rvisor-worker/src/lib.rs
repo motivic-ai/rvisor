@@ -19,6 +19,7 @@ pub mod bare;
 pub mod cli;
 pub mod exposure;
 pub mod hooks;
+pub mod image_build;
 pub mod imds;
 pub mod journal;
 pub mod pool;
@@ -42,6 +43,10 @@ pub use hooks::{
     SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
     TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
     is_image_build_spec_envelope, validate_tls13_server_verify_payload,
+};
+pub use image_build::{
+    CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,
+    ImageBuildOutcome, ImageBuildStats, MAX_IMAGE_BUILD_SPEC_BYTES, exit_record_for_build,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
