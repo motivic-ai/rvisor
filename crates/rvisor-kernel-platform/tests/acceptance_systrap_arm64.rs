@@ -4011,3 +4011,234 @@ fn systrap_arm64_dying_stubs_sweep_bounded_and_reap_cleanly_on_drop() {
     }
     host.release_region(mem.id).expect("release mem");
 }
+
+/// Set in the re-executed test binary that runs the isolated half of
+/// `systrap_arm64_pipelined_slot0_destroy_before_run_leaves_zero_leaks`.
+const PIPELINED_SLOT0_CHILD_ENV: &str = "RVISOR_SYSTRAP_ARM64_PIPELINED_SLOT0_CHILD";
+
+/// Slot 0 is spawned while `new_address_space` finishes and adopted only by the first
+/// `run()`. Destroying spaces (with and without maps) and dropping the platform before any
+/// `run()`, whether slot 0's clone is still in flight or already parked, must leave no vCPU
+/// process, zombie or fd behind. Runs in a re-executed copy of this test binary that is a
+/// child subreaper, so every orphaned vCPU process is reparented to it and must die there.
+#[test]
+fn systrap_arm64_pipelined_slot0_destroy_before_run_leaves_zero_leaks() {
+    const NAME: &str = "systrap_arm64_pipelined_slot0_destroy_before_run_leaves_zero_leaks";
+    if std::env::var_os(PIPELINED_SLOT0_CHILD_ENV).is_some() {
+        pipelined_slot0_isolated_child();
+        return;
+    }
+    let _fds = fd_shared();
+    let tmp = TempDir::new("pipelined-slot0");
+    let log_path = tmp.0.join("child.log");
+    let log = File::create(&log_path).expect("create child log");
+    let mut child = KillOnDrop(
+        std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", NAME, "--include-ignored", "--test-threads=1"])
+            .args(["--nocapture"])
+            .env(PIPELINED_SLOT0_CHILD_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().expect("clone log fd"))
+            .stderr(log)
+            .spawn()
+            .expect("re-execute test binary"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(st) = child.0.try_wait().expect("try_wait isolated child") {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "isolated child timed out:\n{}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let out = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(status.success(), "isolated child failed ({status}):\n{out}");
+    assert!(
+        out.contains("1 passed"),
+        "isolated child ran no test:\n{out}"
+    );
+}
+
+/// Every pid that is a child of `parent` per `/proc/<pid>/stat`.
+fn children_of(parent: i32) -> Vec<i32> {
+    fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let after_comm = stat.rsplit_once(')')?.1.to_owned();
+                    after_comm.split_whitespace().nth(1)?.parse::<i32>().ok()
+                })
+                == Some(parent)
+        })
+        .collect()
+}
+
+/// Reap every child of this (subreaper) process, failing if one is still alive after 5 s.
+fn reap_all_children() -> Vec<i32> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reaped = Vec::new();
+    loop {
+        let mut status: core::ffi::c_int = 0;
+        // SAFETY: `waitpid(-1, WNOHANG)` reaps any exited child of this process.
+        let rc = unsafe {
+            waitpid(-1, &raw mut status, 1 /* WNOHANG */)
+        };
+        if rc > 0 {
+            reaped.push(rc);
+            continue;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            assert_eq!(err, Errno::ECHILD.raw(), "waitpid(-1) failed");
+            return reaped;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "children still alive 5s after the platform was dropped: {:?}",
+            children_of(std::process::id() as i32)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn pipelined_slot0_isolated_child() {
+    const PR_SET_CHILD_SUBREAPER: core::ffi::c_int = 36;
+    unsafe extern "C" {
+        fn prctl(option: core::ffi::c_int, ...) -> core::ffi::c_int;
+    }
+    let on: core::ffi::c_ulong = 1;
+    // SAFETY: Plain `prctl` on this process; orphaned descendants reparent to it.
+    assert_eq!(unsafe { prctl(PR_SET_CHILD_SUBREAPER, on) }, 0);
+    let count_open_fds = || {
+        fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .count()
+    };
+    let host = LinuxHost::new();
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x00c0_0000u64;
+    let stack_va = 0x00c1_0000u64;
+    write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
+    let map_both = |plat: &SeccompTrapPlatform, s: SpaceId| {
+        map_backing(
+            plat,
+            s,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            plat,
+            s,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+    };
+
+    // Warm up the process-lifetime state (stub spawner thread, sealed code memfd) with one
+    // full cycle, including a run, so the fd baseline below is exact.
+    {
+        let plat = SeccompTrapPlatform::new().expect("warm-up platform");
+        let s = plat.new_address_space().expect("warm-up space");
+        map_both(&plat, s);
+        let v = plat.new_vcpu(&VcpuConfig::default()).expect("warm-up vcpu");
+        let mut r = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+        r.pt.x[0] = 7;
+        assert_eq!(plat.run(v, s, &mut r), Ok(Exit::Syscall));
+        assert_eq!(r.pt.x[0], 7);
+        plat.destroy_vcpu(v).expect("warm-up destroy_vcpu");
+        plat.destroy_address_space(s).expect("warm-up destroy");
+    }
+    reap_all_children();
+    let warm_deadline = Instant::now() + Duration::from_secs(2);
+    while open_fds()
+        .values()
+        .any(|t| t.contains("rvisor-arm64-systrap-shm") || t.contains("rvisor-arm64-systrap-reply"))
+        && Instant::now() < warm_deadline
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let fds_before = count_open_fds();
+
+    let plat = SeccompTrapPlatform::new().expect("platform");
+    let mut stubs = Vec::new();
+    let mut parked_slot0 = Vec::new();
+    for i in 0..32u32 {
+        let s = plat.new_address_space().expect("space");
+        let pid = plat.stub_pid(s).expect("stub pid");
+        stubs.push(pid);
+        if i % 2 == 1 {
+            map_both(&plat, s);
+        }
+        if i % 4 == 3 {
+            // Let slot 0's clone land first, so destroy kills a parked, never-adopted vCPU
+            // process; the other cycles destroy while the clone may still be in flight.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let tid = loop {
+                if let [tid] = children_of(pid)[..] {
+                    break tid;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "slot 0 of stub {pid} never spawned"
+                );
+                std::thread::sleep(Duration::from_micros(200));
+            };
+            parked_slot0.push(tid);
+        }
+        plat.destroy_address_space(s).expect("destroy before run");
+    }
+    // Live spaces whose slot 0 was never adopted, torn down by the platform's `Drop`.
+    for i in 0..4 {
+        let s = plat.new_address_space().expect("live space");
+        stubs.push(plat.stub_pid(s).expect("live stub pid"));
+        if i % 2 == 0 {
+            map_both(&plat, s);
+        }
+    }
+    drop(plat);
+
+    for &pid in &stubs {
+        assert_pid_fully_reaped(pid);
+    }
+    let reaped = reap_all_children();
+    for tid in &parked_slot0 {
+        assert!(
+            reaped.contains(tid),
+            "parked slot 0 process {tid} was not reparented to this subreaper and reaped"
+        );
+    }
+    assert!(
+        reaped.len() <= stubs.len(),
+        "more orphans ({}) than stubs ({})",
+        reaped.len(),
+        stubs.len()
+    );
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    let mut fds_after = count_open_fds();
+    while fds_after > fds_before && Instant::now() < settle_deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        fds_after = count_open_fds();
+    }
+    assert_eq!(
+        fds_after, fds_before,
+        "fd leak across 36 never-run spaces: before={fds_before}, after={fds_after}"
+    );
+    host.release_region(mem.id).expect("release mem");
+}
