@@ -585,6 +585,7 @@ fn build_delta_chain_guest_elf(sleep_ms: u64) -> Vec<u8> {
 
 fn boot_from_elf(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
     ResolvedColdBoot {
+        rootfs: None,
         elf_bytes,
         argv: vec![b"/guest".to_vec()],
         envp: Vec::new(),

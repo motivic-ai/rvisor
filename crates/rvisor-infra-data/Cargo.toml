@@ -17,5 +17,8 @@ rvisor-rpc = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }
 
+[dev-dependencies]
+rvisor-infra-registry = { workspace = true }
+
 [lints]
 workspace = true

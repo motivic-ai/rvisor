@@ -447,6 +447,11 @@ impl LockObject {
         }
     }
 
+    /// Callers parked in [`Self::acquire`] or [`Self::wait_until_retryable`].
+    pub fn waiters(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiters
+    }
+
     /// Suppress background reaper ticks while a WAL-before-mutate commit is in flight.
     pub fn begin_commit_guard(&self) -> LockCommitGuard<'_> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
