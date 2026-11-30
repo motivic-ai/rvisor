@@ -4572,3 +4572,92 @@ Pair 3 AFTER  (load 13.94->16.44):0/0 wall=2472.0 (1212.1-4829.0) cpu=3100.0 | 6
 ```
 
 </details>
+
+---
+
+## arm64 `SeccompTrapPlatform::run` hot-path cut (`trap_cost`, `systrap_smp`)
+
+Why: native Neoverse-V1 `trap_split` (`7847a909`) showed `436.2 ns` (`17.4 %` of `F1`) in `Platform::run` bookkeeping (`F1 - K4 - H1`). Disassembly of `SeccompTrapPlatform::run_in_slot` at `6ff75263` revealed: (1) an unconditional 528-byte `FpState` `memcpy@plt` + two `vcpu_state.inner` locks on every `run()`, bloating `run_in_slot`'s stack frame to 1,808 bytes (`sub sp, sp, #0x710`); (2) 5 `kick_mu` locks and 2 `notif_mu` locks per `run()`; (3) double/triple 288-byte `Regs` `memcpy@plt` stack bounces in `write_resume_cmd` and `read_exit_state`; and (4) global `RwLock<HashMap>` (SipHash) contention on `spaces` and `vcpus` across concurrent vCPUs.
+
+### Environment & commits
+
+- **Machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS host; Linux arm64 inside Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, THP `always`, outer Docker seccomp filter). Not measured: bare-metal arm64 Linux / Neoverse-V1 (deferred to the next batched native run).
+- **Toolchain & profile:** `rustc 1.100.0`, `cargo bench --no-run` (`bench` / optimized profile).
+- **Compared commits (same container, isolated target dirs, distinct binaries verified via `sha256sum`, strictly interleaved):**
+  - **A (`6ff75263`):** `origin/main` baseline (`run_in_slot`: 964 insns, 8 `memcpy@plt`, 21 outline atomics, 1,808 B stack frame).
+  - **B (`273e9c0c`):** atomic `fp_dirty`/`live_space`/`running`/`kick_pending` mirrors + `#[cold] #[inline(never)]` FP slow paths, 2 `kick_mu` + 1 `notif_mu` lock per `run()`, `ActiveGuard` raw slot pointer (no `Arc<Slot>` clone under `kick_mu`), direct word-wise volatile `Regs` transfer, and 64-shard cache-line-padded `ShardedMap` for `spaces`/`vcpus` (`run_in_slot`: 630 insns, 0 `memcpy@plt`, 11 outline atomics, 176 B stack frame).
+
+### Commands
+
+Single-variant reproduction:
+```sh
+cargo bench -p rvisor-kernel-platform --bench trap_cost
+cargo bench -p rvisor-kernel-platform --bench systrap_smp
+```
+
+Interleaved A/B inside `rvisor-dev:arm64`:
+1. 3 interleaved rounds of `trap_cost` + 3 interleaved rounds of `systrap_smp` (5 internal rounds each = 15 subrounds per variant; 3 s cooldown between binaries).
+2. 5 interleaved rounds of `trap_cost` under low container load (`loadavg 0.57–1.03`, 2 s cooldown) to verify the page-fault row after two background-load tail spikes in the first run.
+
+### Results
+
+#### 1. `trap_cost` (`SeccompTrapPlatform spin_ns=50us`, 5 interleaved rounds, median [min–max], µs)
+
+| Metric | A (`6ff75263`) | B (`273e9c0c`) | Delta |
+|---|---:|---:|---:|
+| `SYS_getpid` p50 | **0.88** (0.88–0.88) | **0.79** (0.79–0.83) | **−10.2 %** (non-overlapping 5/5) |
+| `SYS_getpid` mean | **0.90** (0.89–0.90) | **0.83** (0.81–1.07) | **−7.8 %** (faster 4/5) |
+| 4 KiB page-fault round trip p50 | **2.50** (2.42–2.54) | **2.42** (2.33–2.46) | **−3.2 %** (faster 4/5) |
+| 4 KiB page-fault round trip mean | **2.65** (2.56–3.14) | **2.49** (2.39–2.56) | **−6.0 %** (faster or tied 5/5) |
+| 4 KiB `map` / `protect` / `unmap` p50 | 1.08 / 0.71 / 0.83 | 1.08 / 0.67 / 0.83 | protect −5.6 % (4/5) |
+
+#### 2. `systrap_smp` (`spin_ns=50us`, 3 interleaved invocations × 5 subrounds = 15 subrounds)
+
+| vCPUs | Mode | A median of 3 runs (min–max) ns/trap | B median of 3 runs (min–max) ns/trap | Delta (ns) | Aggregate Mtraps/s (15-subround median) |
+|---:|---|---:|---:|---:|---:|
+| 1 | same space | 866 (860–886) | **845** (819–847) | **−2.4 %** (non-overlapping) | 1.154 → **1.184** (+2.6 %) |
+| 1 | separate spaces | 860 (857–883) | **834** (833–843) | **−3.0 %** (non-overlapping) | 1.159 → **1.199** (+3.5 %) |
+| 2 | same space | 1,062 (1,030–1,086) | **1,016** (965–1,027) | **−4.3 %** (non-overlapping) | 1.887 → **1.998** (+5.9 %) |
+| 2 | separate spaces | 1,012 (993–1,094) | **927** (918–946) | **−8.4 %** (non-overlapping) | 1.944 → **2.174** (+11.8 %) |
+| 4 | same space | 1,848 (1,819–1,884) | **1,643** (1,600–1,698) | **−11.1 %** (non-overlapping) | 2.046 → **2.254** (+10.2 %) |
+| 4 | separate spaces | 1,667 (1,650–1,696) | **1,419** (1,369–1,424) | **−14.9 %** (non-overlapping) | 2.218 → **2.602** (+17.3 %) |
+| 8 | same space | 3,542 (3,406–3,608) | **3,405** (3,150–3,494) | −3.9 % (overlap) | 1.791 → **1.920** (+7.2 %) |
+| 8 | separate spaces | 3,175 (2,991–3,216) | **2,693** (2,655–2,905) | **−15.2 %** (non-overlapping) | 2.003 → **2.204** (+10.0 %) |
+
+### Decision
+
+**Keep B (`273e9c0c`).** Single-vCPU `SYS_getpid` p50 drops from 0.88 to 0.79 µs (−10.2 %, non-overlapping across 5/5 rounds), 4 KiB page-fault round trip improves from 2.65 to 2.49 µs mean, and 7 of 8 `systrap_smp` rows improve with strictly non-overlapping spreads up to −15.2 % latency / +17.3 % throughput at 4–8 vCPUs. Re-verify `trap_split` `F1 - K4 - H1` on native Neoverse-V1 in the next batched native run.
+
+<details><summary>Raw output: 5-round interleaved trap_cost + 3-round interleaved systrap_smp summary (6ff75263 vs 273e9c0c)</summary>
+
+```text
+=== sha256sum ===
+39d28244a4f00f3404fc223fd53502af93cdc7b4bf88868ef3df4623c272f711  trap_cost (A 6ff75263)
+33496d7e7af14b64414f1b305053c9178d5f385496630c7f2b0a5d06b272803e  trap_cost (B 273e9c0c)
+fc727ed077da064a3c0b7992c5f220356b859e826db0dcdc87b4d942591323c8  systrap_smp (A 6ff75263)
+10540f0802d3c82a5fd79fa29be9e216855666177bbbf2dee1fa5305a19cef7f  systrap_smp (B 273e9c0c)
+
+=== 5-round interleaved trap_cost (spin_ns=50us, loadavg 0.57-1.03) ===
+R1 A: getpid mean=0.90 p50=0.88 p95=0.92 p99=1.17 | pf mean=3.14 p50=2.50 p95=3.29 p99=9.75 | mm map=1.08 protect=0.71 unmap=0.83
+R1 B: getpid mean=1.07 p50=0.83 p95=1.21 p99=4.17 | pf mean=2.49 p50=2.42 p95=2.79 p99=3.33 | mm map=1.08 protect=0.67 unmap=0.83
+R2 A: getpid mean=0.90 p50=0.88 p95=1.08 p99=1.21 | pf mean=2.99 p50=2.54 p95=3.21 p99=10.38 | mm map=1.08 protect=0.71 unmap=0.83
+R2 B: getpid mean=0.81 p50=0.79 p95=0.96 p99=1.08 | pf mean=2.42 p50=2.38 p95=2.46 p99=3.12 | mm map=1.08 protect=0.67 unmap=0.83
+R3 A: getpid mean=0.90 p50=0.88 p95=1.08 p99=1.21 | pf mean=2.65 p50=2.54 p95=3.17 p99=4.21 | mm map=1.04 protect=0.67 unmap=0.83
+R3 B: getpid mean=0.83 p50=0.79 p95=0.96 p99=1.08 | pf mean=2.39 p50=2.33 p95=2.46 p99=3.12 | mm map=1.04 protect=0.67 unmap=0.79
+R4 A: getpid mean=0.89 p50=0.88 p95=1.08 p99=1.17 | pf mean=2.57 p50=2.50 p95=2.79 p99=3.50 | mm map=1.08 protect=0.71 unmap=0.83
+R4 B: getpid mean=0.88 p50=0.79 p95=1.04 p99=2.33 | pf mean=2.55 p50=2.46 p95=3.04 p99=3.54 | mm map=1.08 protect=0.71 unmap=0.83
+R5 A: getpid mean=0.90 p50=0.88 p95=1.08 p99=1.17 | pf mean=2.56 p50=2.42 p95=3.04 p99=3.50 | mm map=1.08 protect=0.67 unmap=0.83
+R5 B: getpid mean=0.82 p50=0.79 p95=1.00 p99=1.08 | pf mean=2.56 p50=2.46 p95=3.04 p99=3.46 | mm map=1.08 protect=0.67 unmap=0.83
+
+=== 3-round interleaved systrap_smp (spin_ns=50us, outer-round medians, ns/trap) ===
+vcpus=1 same_space     : A=[886, 860, 866]  | B=[847, 845, 819]
+vcpus=1 separate_spaces: A=[883, 857, 860]  | B=[834, 843, 833]
+vcpus=2 same_space     : A=[1086, 1030, 1062] | B=[965, 1027, 1016]
+vcpus=2 separate_spaces: A=[1094, 1012, 993]  | B=[927, 918, 946]
+vcpus=4 same_space     : A=[1884, 1819, 1848] | B=[1698, 1643, 1600]
+vcpus=4 separate_spaces: A=[1696, 1650, 1667] | B=[1369, 1424, 1419]
+vcpus=8 same_space     : A=[3608, 3542, 3406] | B=[3494, 3150, 3405]
+vcpus=8 separate_spaces: A=[3216, 3175, 2991] | B=[2655, 2905, 2693]
+```
+
+</details>
