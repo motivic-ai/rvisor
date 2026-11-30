@@ -9,6 +9,7 @@
 pub mod capture;
 pub mod error;
 pub mod extent_tree;
+pub mod handover;
 pub mod manifest;
 pub mod passes;
 pub mod profile;
@@ -28,6 +29,16 @@ pub use extent_tree::{
     ExtentTreeReader, ExtentTreeWriteStats, ExtentTreeWriter, ExtentUpdate, InternalChild,
     MAX_TREE_DEPTH, OBJECT_NS_ADDRESS_SPACE, OBJECT_NS_FILE_CONTENT, OBJECT_NS_GPU_MEMORY,
     address_space_object_id, file_content_object_id, gpu_memory_object_id,
+};
+pub use handover::{
+    BlueHandoverCallbacks, BlueHandoverOutcome, CrashInjector, CrashPoint, ExtentPayloadDescriptor,
+    ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, GreenHandoverOutcome,
+    HANDOVER_MAGIC, HANDOVER_PROTOCOL_VERSION, HandoverEnvelope, HandoverError, HandoverMessage,
+    HandoverMetadata, HandoverPhase, HandoverStateMachine, HandoverTransport, InMemoryFd,
+    InMemoryHandoverTransport, LeaseFence, LoadedHandoverTable, MAX_EXTENT_DESCRIPTORS,
+    MAX_EXTERNAL_FDS, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS, MAX_INLINE_PAYLOAD_BYTES,
+    MAX_TABLE_DESCRIPTORS, TableImageDescriptor, load_handover_tables, run_blue_handover,
+    run_green_handover,
 };
 pub use manifest::{
     CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MAX_TABLE_IMAGE_BYTES,
