@@ -3312,18 +3312,57 @@ fn bench_5_trial() -> u64 {
         })
 }
 
-/// A shuffled order of `0..n` for row `row` of trial `trial`, the same on every run, so which
-/// server runs first and which precedes which both vary across rows and trials.
+/// Server order for trial `k`, row `row`: `(k + row + s*i) mod n` for `i` in `0..n`, where the
+/// stride `s` is the `k`-th (cyclically) of the strides in `1..n` coprime to `n`, so every order
+/// is a full cycle. For a prime `n` the strides are `1..n` and `s = 1 + k mod (n - 1)`: in any row,
+/// trials `0..n-1` put a different server first and no server directly before another twice. For
+/// other `n` only the coprime strides are used, so fewer trials vary the adjacencies.
 fn bench_5_order(n: usize, trial: u64, row: u64) -> Vec<usize> {
-    let mut x = (trial << 32 ^ row).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let mut order: Vec<usize> = (0..n).collect();
-    for i in (1..n).rev() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        order.swap(i, (x % (i as u64 + 1)) as usize);
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
     }
-    order
+    let strides: Vec<usize> = (1..n).filter(|&s| gcd(s, n) == 1).collect();
+    if strides.is_empty() {
+        return (0..n).collect();
+    }
+    let k = (trial % n as u64) as usize;
+    let shift = (row % n as u64) as usize;
+    let s = strides[(trial % strides.len() as u64) as usize];
+    (0..n).map(|i| (k + shift + s * i) % n).collect()
+}
+
+#[test]
+fn bench_5_order_for_7_servers_varies_first_place_and_adjacency_over_6_trials() {
+    for row in 0..20 {
+        let orders: Vec<Vec<usize>> = (0..6).map(|k| bench_5_order(7, k, row)).collect();
+        for o in &orders {
+            let mut sorted = o.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..7).collect::<Vec<_>>(), "row {row}: {o:?}");
+        }
+        let mut firsts: Vec<usize> = orders.iter().map(|o| o[0]).collect();
+        firsts.sort_unstable();
+        firsts.dedup();
+        assert_eq!(firsts.len(), 6, "row {row}: a server ran first twice");
+        let mut pairs: Vec<(usize, usize)> = orders
+            .iter()
+            .flat_map(|o| o.windows(2).map(|w| (w[0], w[1])))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        assert_eq!(pairs.len(), 6 * 6, "row {row}: an adjacency repeated");
+    }
+}
+
+#[test]
+fn bench_5_order_uses_only_full_cycles_when_strides_share_a_factor() {
+    for n in [1, 2, 4, 5, 6, 8, 9] {
+        for k in 0..12 {
+            let mut o = bench_5_order(n, k, k / 3);
+            o.sort_unstable();
+            assert_eq!(o, (0..n).collect::<Vec<_>>(), "n {n} trial {k}");
+        }
+    }
 }
 
 fn create_bench_5_objects(addr: SocketAddr) -> (u64, u64) {
@@ -3467,12 +3506,15 @@ fn bench_5_durable_writes() {
     println!(
         "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ==="
     );
-    println!("(server order shuffled per row from RVISOR_BENCH_TRIAL={trial})");
+    println!(
+        "(row r of trial k runs servers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL={trial})"
+    );
     for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
         for row in 0..BENCH_5_ROWS {
+            let order = bench_5_order(servers, trial, row_index);
             row_index += 1;
-            for i in bench_5_order(servers, trial, row_index) {
+            for i in order {
                 let (name, unit, res, lat, label) = match rvisor.get(i) {
                     Some((label, srv)) => {
                         let tag = format!("c5-{i}-{conns}c");
@@ -3539,15 +3581,18 @@ fn bench_5_commit_counters() {
     println!(
         "\n=== [5] Group-commit counters per committer (in-process servers, RVISOR_BENCH_SYNC_DELAY_US={extra_sync_us} after each fdatasync) ==="
     );
-    println!("(committer order shuffled per row from RVISOR_BENCH_TRIAL={trial})");
+    println!(
+        "(row r of trial k runs committers (k + r + s*i) mod n, stride s from k; RVISOR_BENCH_TRIAL={trial})"
+    );
     println!(
         "(syncs per second of the whole row, warm-up included; per sync: records, writers, write+fdatasync us; coalesce: share of syncs that waited, mean wait; gap: share of syncs that found records queued at the previous completion, mean time to start; wake: mean time from a sync's completion to each waiter it covered running)"
     );
     for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
         for row in 0..BENCH_5_ROWS {
+            let order = bench_5_order(servers.len(), trial, row_index);
             row_index += 1;
-            for i in bench_5_order(servers.len(), trial, row_index) {
+            for i in order {
                 let (c, log, _, addr, ids, _) = &servers[i];
                 let before = log.commit_stats().expect("group commit");
                 let t0 = Instant::now();
