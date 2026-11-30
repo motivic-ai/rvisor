@@ -1064,7 +1064,33 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         offset: u64,
         data: &[u8],
     ) -> Result<usize, VolumeClientError> {
-        let (inode, append, needs_lease) = {
+        let (written, _) = self.write_impl(handle, offset, false, data)?;
+        Ok(written)
+    }
+
+    /// Append `data` at the current local EOF of `handle`'s inode and return
+    /// `(bytes_written, new_file_end)`.
+    ///
+    /// Acquires a write lease first if needed so the EOF reflects the latest server size,
+    /// then writes at `local_size` and returns the post-write end offset. Callers wanting
+    /// concurrent `O_APPEND` atomicity across threads serialize calls per inode (for example
+    /// via `VolumeFsState::append_lock`) outside `self.cache` so no lock is held across RPCs.
+    pub fn write_append(
+        &self,
+        handle: OpenHandle,
+        data: &[u8],
+    ) -> Result<(usize, u64), VolumeClientError> {
+        self.write_impl(handle, 0, true, data)
+    }
+
+    fn write_impl(
+        &self,
+        handle: OpenHandle,
+        offset: u64,
+        force_append: bool,
+        data: &[u8],
+    ) -> Result<(usize, u64), VolumeClientError> {
+        let (inode, append, needs_lease, initial_size) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let open = cache
                 .handles
@@ -1080,11 +1106,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 .get(&open.inode)
                 .ok_or_else(|| VolumeClientError::NotFound(format!("inode {}", open.inode)))?;
             let needs_lease = entry.created_under_dir_lease.is_none() && !entry.has_active_lease();
-            (open.inode, open.flags.append, needs_lease)
+            (
+                open.inode,
+                force_append || open.flags.append,
+                needs_lease,
+                entry.local_size,
+            )
         };
 
         if data.is_empty() {
-            return Ok(0);
+            return Ok((0, if append { initial_size } else { offset }));
         }
 
         // If the lease was previously recalled or stripped (e.g. after a clone), acquire a
@@ -1190,7 +1221,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             cursor += step;
         }
 
-        Ok(data.len())
+        let new_end = start_offset.saturating_add(data.len() as u64);
+        Ok((data.len(), new_end))
     }
 
     /// Close an open file handle.

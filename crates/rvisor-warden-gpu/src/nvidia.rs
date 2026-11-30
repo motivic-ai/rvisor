@@ -958,6 +958,9 @@ pub const fn capability_mask_to_driver_caps(mask: CapabilityMask) -> DriverCapab
     if mask.contains(CapabilityMask::MIG) {
         caps = caps.union(DriverCapabilities::MIG);
     }
+    if mask.contains(CapabilityMask::PROFILING) {
+        caps = caps.union(DriverCapabilities::PROFILING);
+    }
     caps
 }
 
@@ -978,6 +981,9 @@ pub const fn driver_caps_to_capability_mask(caps: DriverCapabilities) -> Capabil
     }
     if caps.contains(DriverCapabilities::MIG) {
         mask = mask.union(CapabilityMask::MIG);
+    }
+    if caps.contains(DriverCapabilities::PROFILING) {
+        mask = mask.union(CapabilityMask::PROFILING);
     }
     mask
 }
@@ -1824,6 +1830,7 @@ fn is_state_creating_ioctl(request: u64, device_kind: Option<VirtualDeviceKind>)
             nr,
             c::NV_ESC_RM_ALLOC
                 | c::NV_ESC_RM_ALLOC_MEMORY
+                | c::NV_ESC_RM_ALLOC_CONTEXT_DMA2
                 | c::NV_ESC_RM_DUP_OBJECT
                 | c::NV_ESC_RM_MAP_MEMORY
                 | c::NV_ESC_RM_VID_HEAP_CONTROL

@@ -770,6 +770,7 @@ mod tests {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0xAA; 32],
+                gpu_classes: Vec::new(),
             },
         }
     }

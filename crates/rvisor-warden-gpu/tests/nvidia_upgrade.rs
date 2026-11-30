@@ -990,6 +990,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
     let mut s = base.clone();
     s.os_desc_pins.push(OsDescPinUpgradeEntry {
         pin_id: PinId(1),
+        extra_pin_ids: Vec::new(),
         mapping: TransientMapId(1),
         owners: Vec::new(),
     });
@@ -1019,6 +1020,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
     });
     s.os_desc_pins.push(OsDescPinUpgradeEntry {
         pin_id: PinId(1),
+        extra_pin_ids: Vec::new(),
         mapping: TransientMapId(5),
         owners: vec![(c1, 0x9001)],
     });

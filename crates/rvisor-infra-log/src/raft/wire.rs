@@ -461,12 +461,19 @@ pub enum RaftRpc {
         candidate_id: NodeId,
         last_log_index: u64,
         last_log_term: LeaderTerm,
+        /// `true` when triggered by `TimeoutNow` (Raft §3.10 leadership transfer): voters
+        /// bypass the CheckQuorum leader-lease guard. Encoded with `MSG_FORCE_REQUEST_VOTE`
+        /// so normal elections (`force == false`) stay byte-identical on the wire.
+        force: bool,
     },
     RequestVoteResp {
         term: LeaderTerm,
         from: NodeId,
         vote_granted: bool,
     },
+    /// Raft §3.10 leadership transfer trigger sent by the old leader once the target is
+    /// caught up and the old leader has ended its lease.
+    TimeoutNow { term: LeaderTerm, from: NodeId },
     AppendEntries {
         term: LeaderTerm,
         leader_id: NodeId,
@@ -509,6 +516,8 @@ const MSG_APPEND_ENTRIES: u16 = 5;
 const MSG_APPEND_ENTRIES_RESP: u16 = 6;
 const MSG_INSTALL_SNAPSHOT: u16 = 7;
 const MSG_INSTALL_SNAPSHOT_RESP: u16 = 8;
+const MSG_TIMEOUT_NOW: u16 = 9;
+const MSG_FORCE_REQUEST_VOTE: u16 = 10;
 
 /// Minimum wire size of one encoded [`LogEntry`]: `index(8) + term(8) + kind(1) + len(4) = 21`.
 const MIN_LOG_ENTRY_WIRE_LEN: usize = 21;
@@ -634,12 +643,17 @@ impl RaftRpc {
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                force,
             } => {
                 out.extend_from_slice(&term.0.to_le_bytes());
                 out.extend_from_slice(&candidate_id.to_le_bytes());
                 out.extend_from_slice(&last_log_index.to_le_bytes());
                 out.extend_from_slice(&last_log_term.0.to_le_bytes());
-                MSG_REQUEST_VOTE
+                if *force {
+                    MSG_FORCE_REQUEST_VOTE
+                } else {
+                    MSG_REQUEST_VOTE
+                }
             }
             Self::RequestVoteResp {
                 term,
@@ -650,6 +664,11 @@ impl RaftRpc {
                 out.extend_from_slice(&from.to_le_bytes());
                 out.push(u8::from(*vote_granted));
                 MSG_REQUEST_VOTE_RESP
+            }
+            Self::TimeoutNow { term, from } => {
+                out.extend_from_slice(&term.0.to_le_bytes());
+                out.extend_from_slice(&from.to_le_bytes());
+                MSG_TIMEOUT_NOW
             }
             Self::AppendEntries {
                 term,
@@ -774,16 +793,21 @@ impl RaftRpc {
                 from: cur.read_u64()?,
                 vote_granted: cur.read_bool("pre_vote_resp.vote_granted")?,
             },
-            MSG_REQUEST_VOTE => Self::RequestVote {
+            MSG_REQUEST_VOTE | MSG_FORCE_REQUEST_VOTE => Self::RequestVote {
                 term: LeaderTerm(cur.read_u64()?),
                 candidate_id: cur.read_u64()?,
                 last_log_index: cur.read_u64()?,
                 last_log_term: LeaderTerm(cur.read_u64()?),
+                force: msg_type == MSG_FORCE_REQUEST_VOTE,
             },
             MSG_REQUEST_VOTE_RESP => Self::RequestVoteResp {
                 term: LeaderTerm(cur.read_u64()?),
                 from: cur.read_u64()?,
                 vote_granted: cur.read_bool("request_vote_resp.vote_granted")?,
+            },
+            MSG_TIMEOUT_NOW => Self::TimeoutNow {
+                term: LeaderTerm(cur.read_u64()?),
+                from: cur.read_u64()?,
             },
             MSG_APPEND_ENTRIES => {
                 let term = LeaderTerm(cur.read_u64()?);
@@ -1010,6 +1034,18 @@ mod tests {
                 candidate_id: 3,
                 last_log_index: 100,
                 last_log_term: LeaderTerm(4),
+                force: false,
+            },
+            RaftRpc::RequestVote {
+                term: LeaderTerm(6),
+                candidate_id: 2,
+                last_log_index: 101,
+                last_log_term: LeaderTerm(5),
+                force: true,
+            },
+            RaftRpc::TimeoutNow {
+                term: LeaderTerm(5),
+                from: 1,
             },
             RaftRpc::RequestVoteResp {
                 term: LeaderTerm(5),

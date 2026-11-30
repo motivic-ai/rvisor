@@ -345,18 +345,18 @@ pub struct TcpEngine {
     pub syn_cookies_accepted: AtomicU64,
     pub syn_cookies_rejected: AtomicU64,
     somaxconn: AtomicU32,
+    timer_armed: std::sync::Arc<AtomicU64>,
 }
 
 impl TcpEngine {
     pub fn new(num_shards: usize, cap_per_shard: usize, config: TcpConfig) -> Self {
         let count = num_shards.next_power_of_two().max(1);
+        let timer_armed = std::sync::Arc::new(AtomicU64::new(u64::MAX));
         let mut shards = Vec::with_capacity(count);
         for id in 0..count {
-            shards.push(CacheAligned::new(Mutex::new(TcpShard::with_capacity(
-                id as u16,
-                cap_per_shard,
-                config,
-            ))));
+            let mut shard = TcpShard::with_capacity(id as u16, cap_per_shard, config);
+            shard.timer_armed = std::sync::Arc::clone(&timer_armed);
+            shards.push(CacheAligned::new(Mutex::new(shard)));
         }
         Self {
             shards,
@@ -372,7 +372,13 @@ impl TcpEngine {
             syn_cookies_accepted: AtomicU64::new(0),
             syn_cookies_rejected: AtomicU64::new(0),
             somaxconn: AtomicU32::new(4096),
+            timer_armed,
         }
+    }
+
+    #[inline]
+    pub fn timer_armed(&self) -> &std::sync::Arc<AtomicU64> {
+        &self.timer_armed
     }
 
     #[inline]
@@ -1864,11 +1870,12 @@ impl TcpEngine {
                 "invalid shard count in snapshot",
             ));
         }
+        let timer_armed = std::sync::Arc::new(AtomicU64::new(u64::MAX));
         let mut shards = Vec::with_capacity(snap.num_shards);
         for ss in &snap.shards {
-            shards.push(CacheAligned::new(Mutex::new(
-                TcpShard::restore_from_snapshot(ss, config)?,
-            )));
+            let mut shard = TcpShard::restore_from_snapshot(ss, config)?;
+            shard.timer_armed = std::sync::Arc::clone(&timer_armed);
+            shards.push(CacheAligned::new(Mutex::new(shard)));
         }
 
         let mut ctrl = ControlTable::new(snap.port_range);
@@ -1900,6 +1907,7 @@ impl TcpEngine {
             syn_cookies_accepted: AtomicU64::new(0),
             syn_cookies_rejected: AtomicU64::new(0),
             somaxconn: AtomicU32::new(4096),
+            timer_armed,
         })
     }
 

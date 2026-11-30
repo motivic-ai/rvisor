@@ -45,8 +45,10 @@ const MAX_UPGRADE_STR_BYTES: usize = 1024;
 /// Live OS-descriptor pin metadata handed over to a standby warden.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OsDescPinUpgradeEntry {
-    /// Pin ID in [`PinnedExtentSnapshot`] and [`RmObjectKind::HostPinnedMemory`].
+    /// Primary pin ID in [`PinnedExtentSnapshot`] and [`RmObjectKind::HostPinnedMemory`].
     pub pin_id: PinId,
+    /// Additional pin IDs for multi-extent OS-descriptor allocations (empty for single-extent).
+    pub extra_pin_ids: Vec<PinId>,
     /// Broker-side transient mirror mapping ID that outlives Warden A's detach.
     pub mapping: TransientMapId,
     /// Every live `(client, object)` handle that keeps this pin alive
@@ -155,6 +157,14 @@ impl NvidiaUpgradeState {
         enc.len(self.os_desc_pins.len(), MAX_UPGRADE_PINS, "os_desc_pins")?;
         for entry in &self.os_desc_pins {
             enc.u64(entry.pin_id.0);
+            enc.len(
+                entry.extra_pin_ids.len(),
+                MAX_UPGRADE_PINS,
+                "os_desc extra_pin_ids",
+            )?;
+            for &extra in &entry.extra_pin_ids {
+                enc.u64(extra.0);
+            }
             enc.u64(entry.mapping.0);
             enc.len(entry.owners.len(), MAX_UPGRADE_OWNERS, "os_desc owners")?;
             for &(client, obj) in &entry.owners {
@@ -262,10 +272,15 @@ impl NvidiaUpgradeState {
 
         let pinned_extents = decode_pinned_snapshot(&mut dec)?;
 
-        let os_pin_count = dec.len(MAX_UPGRADE_PINS, 20, "os_desc_pins")?;
+        let os_pin_count = dec.len(MAX_UPGRADE_PINS, 24, "os_desc_pins")?;
         let mut os_desc_pins = Vec::with_capacity(os_pin_count);
         for _ in 0..os_pin_count {
             let pin_id = PinId(dec.u64()?);
+            let extra_count = dec.len(MAX_UPGRADE_PINS, 8, "os_desc extra_pin_ids")?;
+            let mut extra_pin_ids = Vec::with_capacity(extra_count);
+            for _ in 0..extra_count {
+                extra_pin_ids.push(PinId(dec.u64()?));
+            }
             let mapping = TransientMapId(dec.u64()?);
             let owner_count = dec.len(MAX_UPGRADE_OWNERS, 8, "os_desc owners")?;
             let mut owners = Vec::with_capacity(owner_count);
@@ -274,6 +289,7 @@ impl NvidiaUpgradeState {
             }
             os_desc_pins.push(OsDescPinUpgradeEntry {
                 pin_id,
+                extra_pin_ids,
                 mapping,
                 owners,
             });
@@ -403,6 +419,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 .iter()
                 .map(|(&pin_id, pin)| OsDescPinUpgradeEntry {
                     pin_id,
+                    extra_pin_ids: pin.extra_pin_ids.clone(),
                     mapping: pin.mapping,
                     owners: pin.owners.iter().copied().collect(),
                 })
@@ -671,18 +688,34 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     entry.pin_id.0
                 )));
             }
+            for &extra_id in &entry.extra_pin_ids {
+                if !os_desc_pin_ids.insert(extra_id) {
+                    return Err(invalid_upgrade(format!(
+                        "duplicate os_desc pin_id {}",
+                        extra_id.0
+                    )));
+                }
+            }
             if !seen_mappings.insert(entry.mapping) {
                 return Err(invalid_upgrade(format!(
                     "duplicate os_desc transient mapping {}",
                     entry.mapping.0
                 )));
             }
-            let pe = pinned.get(entry.pin_id).ok_or_else(|| {
-                invalid_upgrade(format!(
-                    "os_desc pin {} missing from pinned_extents",
-                    entry.pin_id.0
-                ))
-            })?;
+            let mut pins = Vec::with_capacity(1 + entry.extra_pin_ids.len());
+            for pid in std::iter::once(entry.pin_id).chain(entry.extra_pin_ids.iter().copied()) {
+                let pe = pinned.get(pid).ok_or_else(|| {
+                    invalid_upgrade(format!("os_desc pin {} missing from pinned_extents", pid.0))
+                })?;
+                let pin = reattach_pin(&pe)?;
+                if pin.extent != pe.extent || pin.space != pe.address_space {
+                    return Err(invalid_upgrade(format!(
+                        "reattach_pin for pin {} returned mismatched extent or address space",
+                        pid.0
+                    )));
+                }
+                pins.push(pin);
+            }
             let mut owner_set = BTreeSet::new();
             for &(client, obj) in &entry.owners {
                 match object_tree.get(RmClientHandle(client), RmObjectHandle(obj)) {
@@ -710,18 +743,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     )));
                 }
             }
-            let pin = reattach_pin(&pe)?;
-            if pin.extent != pe.extent || pin.space != pe.address_space {
-                return Err(invalid_upgrade(format!(
-                    "reattach_pin for pin {} returned mismatched extent or address space",
-                    entry.pin_id.0
-                )));
-            }
             os_desc.pins.insert(
                 entry.pin_id,
                 OsDescPin {
                     mapping: entry.mapping,
-                    pin,
+                    extra_pin_ids: entry.extra_pin_ids,
+                    pins,
                     owners: owner_set,
                 },
             );
