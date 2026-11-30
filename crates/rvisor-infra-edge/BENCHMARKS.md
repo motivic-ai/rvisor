@@ -10627,7 +10627,7 @@ step=edge-cell-c exit=0
 - **Machine:** Two `c7i.xlarge` On-Demand AWS EC2 instances (4 vCPU Intel Xeon Platinum 8488C, 8 GiB RAM, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws x86_64`) in the same AZ/subnet (`us-east-1c`), inter-VM ICMP ping RTT `0.302 / 0.644 / 1.621 ms` (min / avg / max, 0% loss).
 - **Commands (3 back-to-back trials, 400 TLS 1.3 + H2 connections/trial, concurrency 16, 1 router thread, 40 hosts):**
   - Host 1: `rvisor-infra-api --listen 0.0.0.0:18080 --state-dir "$STATE_DIR" --api-key bench-admin-token --ingress-signer-token bench-remote-signer-token --apps-domain bench.rvisor.internal` (provisioned with an ECDSA P-256 CA + wildcard cert `cert_id=1` and 40 tenants/routes).
-  - Host 2: `RVISOR_BENCH_MODE=remote-signer RVISOR_BENCH_API_ADDR=<API_IP>:18080 RVISOR_BENCH_SIGNER_TOKEN=bench-remote-signer-token RVISOR_BENCH_CERT_PEM=... RVISOR_BENCH_CA_CERT_PEM=... cargo bench -p rvisor-infra-edge --bench service_router_bench`
+  - Host 2: `RVISOR_BENCH_MODE=remote-signer RVISOR_BENCH_API_ADDR=<API_IP>:18080 RVISOR_BENCH_API_TOKEN=bench-remote-signer-token RVISOR_BENCH_CERT_PEM=... RVISOR_BENCH_CA_CERT_PEM=... cargo bench -p rvisor-infra-edge --bench service_router_bench`
 
 ### Summary (3-Trial Median [Min–Max], 2× `c7i.xlarge` Real NIC)
 
