@@ -1247,10 +1247,13 @@ fn t3_multithreaded_concurrent_connect_send_recv_close_gc_stress() {
     let gc_thread = thread::spawn(move || {
         let mut d = DeferredActions::new();
         let mut cycles = 0usize;
-        while done_gc.load(Ordering::Acquire) < num_workers {
+        loop {
             let _ = table_gc.collect_garbage(&mut d);
             d.clear();
             cycles += 1;
+            if done_gc.load(Ordering::Acquire) >= num_workers {
+                break;
+            }
             thread::yield_now();
         }
         cycles
