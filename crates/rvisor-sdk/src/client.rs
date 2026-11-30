@@ -382,12 +382,13 @@ impl Client {
             && let Some(tier) = to_rpc_tier(req.tier)
         {
             if rpc_can_create(req) {
+                let preemption_outcome = req.preemption_outcome.unwrap_or_default();
                 let body = edge::CreateSandboxRequest {
                     request_id,
                     spec_digest: req.spec_digest.unwrap_or_default(),
                     image_digest: req.image_digest.unwrap_or_default(),
                     tier,
-                    preemption: to_rpc_preemption(req.preemption_outcome),
+                    preemption: to_rpc_preemption(preemption_outcome),
                     wait_ready: req.wait_ready.unwrap_or(false),
                     cpu_millis: req.cpu_millis.unwrap_or(0),
                     memory_mib: req.memory_mib.unwrap_or(0),
@@ -396,9 +397,10 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_CREATE_SANDBOX, &body, "CreateSandbox")?;
                 let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
             }
             if rpc_can_restore(req) {
+                let preemption_outcome = req.preemption_outcome.unwrap_or_default();
                 let (mode, job_id) = match req.mode {
                     CreateMode::Clone => (edge::RestoreMode::Clone, JobId::ZERO),
                     CreateMode::Resume => {
@@ -413,7 +415,7 @@ impl Client {
                     job_shard: job_id.shard,
                     job_seq: job_id.sequence,
                     tier,
-                    preemption: to_rpc_preemption(req.preemption_outcome),
+                    preemption: to_rpc_preemption(preemption_outcome),
                     wait_ready: req.wait_ready.unwrap_or(false),
                     cpu_millis: req.cpu_millis.unwrap_or(0),
                     memory_mib: req.memory_mib.unwrap_or(0),
@@ -422,7 +424,7 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
                 let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
             }
         }
         let idempotency_key = encode_hex(&request_id);

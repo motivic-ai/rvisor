@@ -310,7 +310,7 @@ pub struct CreateSandboxRequest {
     pub tty: Option<bool>,
     pub tier: JobTier,
     pub within_ms: Option<u64>,
-    pub preemption_outcome: PreemptionOutcome,
+    pub preemption_outcome: Option<PreemptionOutcome>,
     pub cpu_millis: Option<u32>,
     pub memory_mib: Option<u32>,
     pub shape_class: Option<ShapeClassId>,
@@ -361,9 +361,6 @@ impl CreateSandboxRequest {
 
     pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
         self.runtime = Some(runtime);
-        if runtime == JobRuntime::Bare && self.preemption_outcome == PreemptionOutcome::default() {
-            self.preemption_outcome = PreemptionOutcome::Terminate;
-        }
         self
     }
 
@@ -429,7 +426,7 @@ impl CreateSandboxRequest {
     }
 
     pub fn with_preemption_outcome(mut self, outcome: PreemptionOutcome) -> Self {
-        self.preemption_outcome = outcome;
+        self.preemption_outcome = Some(outcome);
         self
     }
 
@@ -545,10 +542,12 @@ impl CreateSandboxRequest {
         if let Some(v) = self.within_ms {
             obj.insert("within_ms".into(), JsonValue::from(v));
         }
-        obj.insert(
-            "preemption_outcome".into(),
-            JsonValue::from(preemption_outcome_str(self.preemption_outcome)),
-        );
+        if let Some(p) = self.preemption_outcome {
+            obj.insert(
+                "preemption_outcome".into(),
+                JsonValue::from(preemption_outcome_str(p)),
+            );
+        }
         if let Some(v) = self.cpu_millis {
             obj.insert("cpu_millis".into(), JsonValue::from(v));
         }
@@ -745,9 +744,16 @@ impl SandboxInfo {
             .and_then(JsonValue::as_str)
             .unwrap_or("unknown")
             .to_owned();
-        let runtime = match obj.get("runtime").and_then(JsonValue::as_str) {
-            Some(s) => Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?),
-            None => None,
+        let runtime = match obj.get("runtime") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => {
+                Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            Some(_) => {
+                return Err(Error::Protocol(
+                    "invalid `runtime` in sandbox response: expected string".into(),
+                ));
+            }
         };
         let worker_id = obj.get("worker_id").and_then(JsonValue::as_u64);
         let attempt = obj

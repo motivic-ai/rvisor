@@ -1749,6 +1749,15 @@ fn handle_create_sandbox(
             );
         };
         match parse_digest(raw_spec) {
+            Ok(d) if d == [0u8; 32] => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "a `bare` job needs `spec_digest` naming its cold-boot spec",
+                );
+            }
             Ok(d) => parsed_spec_digest = Some(d),
             Err(e) => {
                 return RawResponse::error(

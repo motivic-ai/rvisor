@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
-    ExecRequest, ForkRequest, JobRuntime, JsonObject, JsonValue, PreemptionOutcome, SandboxInfo,
-    ServiceAuthMode, ServiceTokenScope, SnapshotMode, SnapshotRequest, StoreCertificateRequest,
+    ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, ServiceAuthMode,
+    ServiceTokenScope, SnapshotMode, SnapshotRequest, StoreCertificateRequest,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
     job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
     parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
@@ -311,7 +311,6 @@ fn cmd_health(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
 
 fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut req = CreateSandboxRequest::new();
-    let mut explicit_preemption = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -362,8 +361,7 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
-                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
-                explicit_preemption = true;
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;
@@ -396,10 +394,6 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
         }
         i += 1;
-    }
-
-    if req.runtime == Some(JobRuntime::Bare) && !explicit_preemption {
-        req.preemption_outcome = PreemptionOutcome::Terminate;
     }
 
     let client = global.build_client()?;
@@ -1016,7 +1010,7 @@ fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
-                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;
@@ -1080,7 +1074,7 @@ fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
-                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;

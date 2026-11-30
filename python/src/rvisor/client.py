@@ -390,14 +390,11 @@ class Client:
                     f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor' or 'bare')"
                 )
         tier_enum = JobTier.coerce(tier)
-        if preemption_outcome is None:
-            po_enum = (
-                PreemptionOutcome.TERMINATE
-                if runtime_enum == JobRuntime.BARE
-                else PreemptionOutcome.MOVE
-            )
-        else:
-            po_enum = PreemptionOutcome.coerce(preemption_outcome)
+        po_enum: PreemptionOutcome | None = (
+            PreemptionOutcome.coerce(preemption_outcome)
+            if preemption_outcome is not None
+            else None
+        )
 
         if mode_enum == CreateMode.CLONE and not manifest_digest:
             raise ValueError("manifest_digest is required when mode='clone'")
@@ -446,7 +443,7 @@ class Client:
                 spec_digest=validate_digest(spec_digest, "spec_digest") if spec_digest else None,
                 image_digest=validate_digest(image_digest, "image_digest") if image_digest else None,
                 tier=tier_enum,
-                preemption_outcome=po_enum,
+                preemption_outcome=po_enum or PreemptionOutcome.MOVE,
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
                 wait_ready=wait_ready,
@@ -479,7 +476,7 @@ class Client:
                     mode=mode_enum,
                     job_id=validated_jid,
                     tier=tier_enum,
-                    preemption_outcome=po_enum,
+                    preemption_outcome=po_enum or PreemptionOutcome.MOVE,
                     cpu_millis=cpu_millis,
                     memory_mib=memory_mib,
                     wait_ready=wait_ready,
@@ -490,8 +487,9 @@ class Client:
             "request_id": req_id,
             "mode": mode_enum.value,
             "tier": tier_enum.value,
-            "preemption_outcome": po_enum.value,
         }
+        if po_enum is not None:
+            payload["preemption_outcome"] = po_enum.value
         if runtime_enum is not None:
             payload["runtime"] = runtime_enum.value
         if job_id is not None:

@@ -337,8 +337,13 @@ class SandboxInfo:
         job_id = validate_job_id(raw_id)
         state = _opt_str(data, "state") or "unknown"
 
-        runtime_raw = _opt_str(data, "runtime")
-        runtime = JobRuntime.coerce(runtime_raw) if runtime_raw else None
+        raw_runtime = data.get("runtime")
+        if raw_runtime is None:
+            runtime = None
+        elif not isinstance(raw_runtime, str):
+            raise ValueError(f"invalid runtime {raw_runtime!r} (expected string)")
+        else:
+            runtime = JobRuntime.coerce(raw_runtime)
 
         tier_raw = _opt_str(data, "tier")
         tier = JobTier.coerce(tier_raw) if tier_raw else None

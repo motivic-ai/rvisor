@@ -76,7 +76,9 @@ def _make_handler(state: _BareApiState):
                             },
                         )
                         return
-                    if not payload.get("spec_digest") or payload.get("preemption_outcome") != "terminate":
+                    spec = payload.get("spec_digest")
+                    po = payload.get("preemption_outcome")
+                    if not spec or spec == "00" * 32 or (po is not None and po != "terminate"):
                         self._send_json(
                             400,
                             {"error": "invalid_request", "message": "invalid bare request"},
@@ -84,12 +86,13 @@ def _make_handler(state: _BareApiState):
                         return
                 jid = f"0:{state.next_seq}"
                 state.next_seq += 1
+                default_po = "terminate" if runtime == "bare" else "move"
                 rec: dict[str, object] = {
                     "job_id": jid,
                     "state": "pending",
                     "runtime": runtime,
                     "tier": payload.get("tier", "on-demand"),
-                    "preemption_outcome": payload.get("preemption_outcome", "move"),
+                    "preemption_outcome": payload.get("preemption_outcome", default_po),
                 }
                 if payload.get("spec_digest"):
                     rec["spec_digest"] = payload["spec_digest"]
@@ -148,6 +151,13 @@ class BareRuntimeTests(unittest.TestCase):
         self.assertIsNone(info_none.runtime)
         self.assertNotIn("runtime", info_none.to_dict())
 
+        info_null = SandboxInfo.from_dict({"job_id": "0:30", "state": "pending", "runtime": None})
+        self.assertIsNone(info_null.runtime)
+
+        for bad_rt in ("", "docker", 123, True, [], {}):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for runtime={bad_rt!r}"):
+                SandboxInfo.from_dict({"job_id": "0:6", "state": "pending", "runtime": bad_rt})
+
         kv = SandboxInfo.from_kv_text("job_id=0:4\nstate=pending\nruntime=bare\n")
         self.assertEqual(kv.runtime, JobRuntime.BARE)
 
@@ -172,12 +182,12 @@ class BareRuntimeTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status, 403)
             self.assertEqual(ctx.exception.code, "forbidden_runtime")
 
-        # Admin creates bare job; preemption_outcome defaults to terminate.
+        # Admin creates bare job; preemption_outcome is omitted on the wire so server defaults to terminate.
         bare = admin.create_sandbox(runtime=JobRuntime.BARE, spec_digest=SPEC_HEX)
         self.assertEqual(bare.runtime, JobRuntime.BARE)
         self.assertEqual(bare.preemption_outcome, PreemptionOutcome.TERMINATE)
         self.assertEqual(self.state.last_create_payload["runtime"], "bare")  # type: ignore[index]
-        self.assertEqual(self.state.last_create_payload["preemption_outcome"], "terminate")  # type: ignore[index]
+        self.assertNotIn("preemption_outcome", self.state.last_create_payload)  # type: ignore[arg-type]
 
         fetched = admin.get_sandbox(bare.job_id)
         self.assertEqual(fetched.runtime, JobRuntime.BARE)

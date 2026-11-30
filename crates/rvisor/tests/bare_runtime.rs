@@ -184,3 +184,60 @@ fn cli_rejects_invalid_runtime_and_bare_without_admin_key() {
         "stderr={stderr}"
     );
 }
+
+#[test]
+fn cli_bare_runtime_rejects_zero_spec_digest_and_move_preemption() {
+    let srv = SimServer::start(SimConfig {
+        api_key: Some(ADMIN_KEY.to_owned()),
+        ..SimConfig::default()
+    })
+    .expect("start sim");
+    let url = srv.api_url();
+    let zero_spec = "00".repeat(32);
+
+    // All-zero spec_digest is rejected with 400 (matching rvisor-infra-api).
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "create",
+            "--runtime",
+            "bare",
+            "--spec-digest",
+            &zero_spec,
+        ])
+        .output()
+        .expect("run create --runtime bare --spec-digest <zeros>");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("400") || stderr.contains("spec_digest"),
+        "stderr={stderr}"
+    );
+
+    // Explicit --preemption-outcome move with --runtime bare is rejected with 400.
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "create",
+            "--runtime",
+            "bare",
+            "--spec-digest",
+            SPEC_HEX,
+            "--preemption-outcome",
+            "move",
+        ])
+        .output()
+        .expect("run create --runtime bare --preemption-outcome move");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("400") || stderr.contains("terminate"),
+        "stderr={stderr}"
+    );
+}

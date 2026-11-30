@@ -151,6 +151,10 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     let info = SandboxInfo::from_json_value(&json_omitted).unwrap();
     assert_eq!(info.runtime, None);
 
+    let json_null = parse_json(r#"{"job_id":"0:30","state":"pending","runtime":null}"#).unwrap();
+    let info = SandboxInfo::from_json_value(&json_null).unwrap();
+    assert_eq!(info.runtime, None);
+
     let kv_bare = "job_id=0:4\nstate=pending\nruntime=bare\n";
     let info = SandboxInfo::from_kv_text(kv_bare).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Bare));
@@ -159,21 +163,48 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     let info = SandboxInfo::from_kv_text(kv_omitted).unwrap();
     assert_eq!(info.runtime, None);
 
-    let bad_json = parse_json(r#"{"job_id":"0:6","state":"pending","runtime":"vm"}"#).unwrap();
-    assert!(SandboxInfo::from_json_value(&bad_json).is_err());
+    for bad_payload in [
+        r#"{"job_id":"0:6","state":"pending","runtime":"vm"}"#,
+        r#"{"job_id":"0:7","state":"pending","runtime":""}"#,
+        r#"{"job_id":"0:8","state":"pending","runtime":123}"#,
+        r#"{"job_id":"0:9","state":"pending","runtime":true}"#,
+        r#"{"job_id":"0:10","state":"pending","runtime":{}}"#,
+    ] {
+        let bad_json = parse_json(bad_payload).unwrap();
+        assert!(
+            SandboxInfo::from_json_value(&bad_json).is_err(),
+            "expected error for `{bad_payload}`"
+        );
+    }
 }
 
 #[test]
-fn with_runtime_bare_defaults_preemption_to_terminate() {
+fn with_runtime_does_not_clobber_preemption_outcome() {
     let req = CreateSandboxRequest::new().with_runtime(JobRuntime::Bare);
     assert_eq!(req.runtime, Some(JobRuntime::Bare));
-    assert_eq!(req.preemption_outcome, PreemptionOutcome::Terminate);
+    assert_eq!(req.preemption_outcome, None);
 
-    // Explicit non-default preemption_outcome is preserved so the server can reject it.
-    let explicit = CreateSandboxRequest::new()
+    // Both builder orders preserve explicit preemption_outcome so the server can reject it.
+    let runtime_first = CreateSandboxRequest::new()
         .with_runtime(JobRuntime::Bare)
         .with_preemption_outcome(PreemptionOutcome::Move);
-    assert_eq!(explicit.preemption_outcome, PreemptionOutcome::Move);
+    assert_eq!(
+        runtime_first.preemption_outcome,
+        Some(PreemptionOutcome::Move)
+    );
+
+    let preemption_first = CreateSandboxRequest::new()
+        .with_preemption_outcome(PreemptionOutcome::Move)
+        .with_runtime(JobRuntime::Bare);
+    assert_eq!(
+        preemption_first.preemption_outcome,
+        Some(PreemptionOutcome::Move)
+    );
+
+    // Direct struct mutation leaves preemption_outcome as None (omitted on the wire).
+    let mut direct = CreateSandboxRequest::new();
+    direct.runtime = Some(JobRuntime::Bare);
+    assert_eq!(direct.preemption_outcome, None);
 }
 
 #[test]
@@ -306,4 +337,55 @@ fn live_bare_runtime_falls_back_from_rvrp_to_http() {
     // Confirm on the server via HTTP GET that the persisted job really has runtime=bare.
     let fetched = http_client.get_sandbox(created.job_id).unwrap();
     assert_eq!(fetched.runtime, Some(JobRuntime::Bare));
+}
+
+#[test]
+fn live_bare_runtime_preemption_outcome_builder_orders_and_direct_mutation() {
+    let Some(api) = start_api(Some(ADMIN_KEY), false) else {
+        return;
+    };
+    let spec = parse_digest(SPEC_HEX).unwrap();
+    let admin = Client::new(ClientConfig::new(&api.http).with_api_key(ADMIN_KEY)).unwrap();
+
+    // 1. Both builder orders with explicit Move + Bare must be rejected 400 by the server.
+    let preemption_first = CreateSandboxRequest::new()
+        .with_preemption_outcome(PreemptionOutcome::Move)
+        .with_runtime(JobRuntime::Bare)
+        .with_spec_digest(spec)
+        .with_wait_ready(false);
+    let runtime_first = CreateSandboxRequest::new()
+        .with_runtime(JobRuntime::Bare)
+        .with_preemption_outcome(PreemptionOutcome::Move)
+        .with_spec_digest(spec)
+        .with_wait_ready(false);
+
+    for (label, req) in [
+        ("preemption_first", &preemption_first),
+        ("runtime_first", &runtime_first),
+    ] {
+        let err = admin
+            .create_sandbox(req)
+            .expect_err(&format!("{label}: bare + Move must be rejected"));
+        match &err {
+            Error::HttpStatus { status, .. } => {
+                assert_eq!(*status, 400, "{label}: expected 400, got {err:?}");
+            }
+            other => panic!("{label}: expected 400 HttpStatus, got {other:?}"),
+        }
+    }
+
+    // 2. Direct struct mutation omits preemption_outcome and succeeds (201) with server default Terminate.
+    let mut direct = CreateSandboxRequest::new();
+    direct.runtime = Some(JobRuntime::Bare);
+    direct.spec_digest = Some(spec);
+    direct.wait_ready = Some(false);
+    assert_eq!(direct.preemption_outcome, None);
+    let created = admin
+        .create_sandbox(&direct)
+        .expect("direct struct mutation bare create should succeed");
+    assert_eq!(created.runtime, Some(JobRuntime::Bare));
+    assert_eq!(
+        created.preemption_outcome,
+        Some(PreemptionOutcome::Terminate)
+    );
 }
