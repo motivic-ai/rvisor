@@ -270,7 +270,10 @@ impl From<RaftError> for MembershipError {
                 leader_hint,
                 current_term,
             },
-            RaftError::Timeout => Self::Timeout,
+            // A resent membership command is harmless: each is fenced by a lease term, sets a
+            // value, or (Join) supersedes the earlier lease. `Timeout` is the retryable code
+            // that N-1 peers already decode.
+            RaftError::Timeout | RaftError::OutcomeUnknown { .. } => Self::Timeout,
             RaftError::NodeStopped => Self::Stopped,
             other => Self::Raft(other),
         }

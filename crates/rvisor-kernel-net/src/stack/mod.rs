@@ -46,8 +46,8 @@ use crate::wire::tcp::parse_tcp_from_ip;
 use crate::wire::udp::parse_udp_from_ip;
 
 pub use harness::{
-    LinkFault, PeerConnState, TEST_PEER_IPV4, TEST_PEER_IPV6, TcpHeaderSnapshot, TestNet,
-    TwoNodeLink,
+    BulkRun, EmulatedPath, LinkFault, PathSpec, PeerConnState, TEST_PEER_IPV4, TEST_PEER_IPV6,
+    TcpHeaderSnapshot, TestNet, TwoNodeLink,
 };
 pub use snapshot::{NetStackSnapshot, SnapshotMode};
 
