@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod control;
+pub mod cpu_snapshot;
 pub mod direct;
 pub mod error;
 pub mod fs_mount;

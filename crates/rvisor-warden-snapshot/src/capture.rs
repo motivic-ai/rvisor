@@ -722,6 +722,7 @@ impl FrozenSnapshot {
             gpu_meta: options.gpu_meta,
             transient_secrets,
             live_tasks,
+            guest_cpu: None,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;
