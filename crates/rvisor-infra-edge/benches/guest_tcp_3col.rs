@@ -13,6 +13,8 @@
 //!    - `rvisor (SeccompTrapPlatform)`
 //!    - `rvisor (KvmPlatform)` (when `/dev/kvm` is available)
 //!    - `rvisor (PtracePlatform)`
+//!    - `rvisor-warden binary (SeccompTrap)` and `(Kvm)`: the same ELF under
+//!      `rvisor-warden --run` in its own process (`RVISOR_PLATFORM=systrap|kvm`)
 //!
 //! 2. **Workload 2 — External TCP Peer (Like-for-Like `veth mtu 1500` + Layer-by-Layer Attribution)**:
 //!    - Row 1: `native Linux (loopback)` -> host TCP echo (`127.0.0.1`)
@@ -21,6 +23,11 @@
 //!    - Row 4: `runsc (--platform=systrap --network=sandbox, veth mtu 1500)` -> external peer TCP echo (`10.200.0.1` across same `veth0 <-> veth1` via gVisor Go netstack `AF_PACKET`)
 //!    - Row 5: `rvisor Layer 1 (SeccompTrapPlatform, direct NIC -> peer NetStack)`
 //!    - Row 6: `rvisor Layer 2 (SeccompTrapPlatform, + WardenShmNicPump + Switch local)`
+//!    - Row 6k: `rvisor Layer 2 (KvmPlatform)` (when `/dev/kvm` available)
+//!    - Rows 6w: `rvisor-warden binary Layer 2 (SeccompTrap|Kvm)`: the Row 6 switch and peer,
+//!      with the guest in `rvisor-warden --run --job-id --nic-socket`, which receives its
+//!      `SharedMemNicPort` rings over `SCM_RIGHTS` (Layers 3/4 need egress port blocks the
+//!      warden does not take yet)
 //!    - Row 7: `rvisor Layer 3 (SeccompTrapPlatform, + NAT + Switch RVTN v2 plain UDP + EdgeUdpNode)`
 //!    - Row 8: `rvisor Layer 4 (SeccompTrapPlatform, + RVTN v2 HMAC-SHA256 — Full Production Stack)`
 //!    - Row 9: `rvisor Layer 1 (KvmPlatform, direct NIC -> peer NetStack)` (when `/dev/kvm` available)
@@ -38,6 +45,9 @@
 //! `GUEST_TCP_3COL_SNDBUF=<bytes>` makes both ends of the rvisor rows' Workload 2 connection
 //! request that `SO_SNDBUF` (`2097152` gives 4 MiB, doubled as on Linux); the native and
 //! `runsc` rows ignore it.
+//!
+//! The warden rows use `RVISOR_WARDEN_BIN` if set, else run
+//! `cargo build --release -p rvisor-warden` first.
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
@@ -52,11 +62,14 @@ fn main() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-    use std::net::{Ipv4Addr, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::net::{
+        Ipv4Addr, Ipv6Addr, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket,
+    };
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
@@ -114,6 +127,7 @@ mod linux_x86_64 {
     const TRIALS: usize = 3;
     const BENCH_TIMEOUT: Duration = Duration::from_secs(30);
     const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
+    const WARDEN_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
     const LINUX_TCP_NODELAY: i32 = 1;
     const LINUX_SOL_SOCKET: i32 = 1;
     const LINUX_SO_SNDBUF: i32 = 7;
@@ -2879,6 +2893,60 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         }
     }
 
+    /// A guest process whose stdout/stderr go to files in the bench temp dir.
+    struct CapturedGuest {
+        guard: ChildGuard,
+        stdout_path: PathBuf,
+        stderr_path: PathBuf,
+        label: String,
+    }
+
+    impl CapturedGuest {
+        fn spawn(tmp_dir: &Path, mut cmd: Command, label: &str) -> Self {
+            static OUT_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stdout_path = tmp_dir.join(format!("out-{seq}.txt"));
+            let stderr_path = tmp_dir.join(format!("err-{seq}.txt"));
+            let stdout_file = fs::File::create(&stdout_path).expect("create stdout capture");
+            let stderr_file = fs::File::create(&stderr_path).expect("create stderr capture");
+            let child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
+            Self {
+                guard: ChildGuard(Some(child)),
+                stdout_path,
+                stderr_path,
+                label: label.to_owned(),
+            }
+        }
+
+        /// Panic with the child's status and stderr if it has already exited.
+        fn fail_if_exited(&mut self) {
+            let child = self.guard.0.as_mut().expect("child present");
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!("{} exited early ({status})\nstderr:\n{stderr}", self.label);
+            }
+        }
+
+        fn finish(mut self, expected_mode: &str) -> BenchSample {
+            let label = &self.label;
+            let status = self.guard.wait_with_timeout(BENCH_TIMEOUT, label);
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            let _ = fs::remove_file(&self.stdout_path);
+            let _ = fs::remove_file(&self.stderr_path);
+            assert!(
+                status.success(),
+                "{label} failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            parse_guest_result(&stdout, expected_mode)
+        }
+    }
+
     fn run_subprocess_guest(
         tmp_dir: &Path,
         program: &Path,
@@ -2886,32 +2954,59 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         expected_mode: &str,
         label: &str,
     ) -> BenchSample {
-        static OUT_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stdout_path = tmp_dir.join(format!("out-{seq}.txt"));
-        let stderr_path = tmp_dir.join(format!("err-{seq}.txt"));
-        let stdout_file = fs::File::create(&stdout_path).expect("create stdout capture");
-        let stderr_file = fs::File::create(&stderr_path).expect("create stderr capture");
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        CapturedGuest::spawn(tmp_dir, cmd, label).finish(expected_mode)
+    }
 
-        let child = Command::new(program)
-            .args(args)
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
+    /// `RVISOR_WARDEN_BIN` if set, else `cargo build --release -p rvisor-warden` (a no-op
+    /// when it is already built) and the executable path cargo reports for it.
+    fn locate_warden(tmp_dir: &Path) -> PathBuf {
+        if let Some(path) = std::env::var_os("RVISOR_WARDEN_BIN") {
+            return PathBuf::from(path);
+        }
+        let json_path = tmp_dir.join("warden-build.json");
+        let json_file = fs::File::create(&json_path).expect("create warden-build.json");
+        let child = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args([
+                "build",
+                "--release",
+                "-p",
+                "rvisor-warden",
+                "--bin",
+                "rvisor-warden",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stdout(Stdio::from(json_file))
             .spawn()
-            .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
+            .expect("spawn cargo build -p rvisor-warden");
+        let status = ChildGuard(Some(child))
+            .wait_with_timeout(WARDEN_BUILD_TIMEOUT, "cargo build -p rvisor-warden");
+        assert!(status.success(), "cargo build -p rvisor-warden: {status}");
+        let json = fs::read_to_string(&json_path).expect("read warden-build.json");
+        json.lines()
+            .filter_map(|l| l.split_once("\"executable\":\"").map(|(_, rest)| rest))
+            .filter_map(|rest| rest.split('"').next())
+            .find(|path| path.ends_with("/rvisor-warden"))
+            .map(PathBuf::from)
+            .expect("cargo did not report an rvisor-warden executable")
+    }
 
-        let mut guard = ChildGuard(Some(child));
-        let status = guard.wait_with_timeout(BENCH_TIMEOUT, label);
-        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
-        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
-        let _ = fs::remove_file(&stdout_path);
-        let _ = fs::remove_file(&stderr_path);
-
-        assert!(
-            status.success(),
-            "{label} failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-        parse_guest_result(&stdout, expected_mode)
+    fn warden_command(
+        warden: &Path,
+        platform: &str,
+        guest_bin: &Path,
+        warden_args: &[String],
+        guest_args: &[String],
+    ) -> Command {
+        let mut cmd = Command::new(warden);
+        cmd.env("RVISOR_PLATFORM", platform)
+            .arg("--run")
+            .arg(guest_bin)
+            .args(warden_args)
+            .arg("--")
+            .args(guest_args);
+        cmd
     }
 
     /// Execute `guest_elf` inside rvisor against a pre-wired [`NetSubsystem`], returning
@@ -3186,6 +3281,130 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         sample
     }
 
+    /// Layer 2 switch side shared by the in-process and the warden-binary rows: a `Switch`
+    /// with local forwarding and a peer `NetStack` echo server (`[sandbox B]:9090`) on its own
+    /// `SharedMemNicPort` + `WardenShmNicPump`. The guest registers as sandbox A.
+    struct L2SwitchPeer {
+        switch: Arc<Switch>,
+        peer_port: Arc<SharedMemNicPort>,
+        peer_ip6: Ipv6Addr,
+        peer_stack: Arc<NetStack>,
+        peer_driver: Arc<PeerEchoNicDriver>,
+        peer_pump: WardenShmNicPump,
+        switch_pump: SwitchPumpGuard,
+    }
+
+    impl L2SwitchPeer {
+        fn spawn() -> Self {
+            let locations = Arc::new(InMemoryLocationDirectory::new());
+            let aliases = Arc::new(InMemoryAliasDirectory::new());
+            let upstream = Arc::new(MockUpstreamResolver::new());
+            let clock = Arc::new(ManualClock::new(10_000));
+            let sw_cfg = SwitchConfig::new(1, 1, [0x5Au8; 32], [0xC3u8; 32]);
+            let sw_transport = Arc::new(
+                UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind switch udp"),
+            );
+            let switch = Arc::new(
+                Switch::new(
+                    sw_cfg,
+                    sw_transport,
+                    locations as Arc<dyn LocationLookup>,
+                    aliases as Arc<dyn AliasDirectory>,
+                    upstream as Arc<dyn UpstreamResolver>,
+                    clock as Arc<dyn MonotonicClock>,
+                    None,
+                )
+                .expect("Switch::new"),
+            );
+
+            let job_b = JobId::new(1, next_job_seq());
+            let (peer_port, peer_nic) = SharedMemNicPort::pair().expect("SharedMemNicPort::pair B");
+            let peer_port = Arc::new(peer_port);
+            let peer_ip6 = Self::register_on(&switch, job_b, Arc::clone(&peer_port));
+            let peer_ident =
+                SandboxNetworkIdentity::new_default(NetJobId::new(job_b.shard, job_b.sequence));
+            assert_eq!(peer_ident.ipv6_addr, peer_ip6);
+            let peer_stack = Arc::new(NetStack::new(peer_ident, 4, TcpConfig::default()));
+            let peer_listener = peer_stack.tcp_socket(AF_INET6).expect("l2 peer tcp_socket");
+            peer_stack
+                .tcp_bind(
+                    peer_listener,
+                    NetSocketAddr::new(IpAddrBytes::from_v6(peer_ip6), PEER_PORT),
+                )
+                .expect("l2 peer tcp_bind");
+            peer_stack
+                .tcp_listen(peer_listener, 16)
+                .expect("l2 peer tcp_listen");
+            let peer_driver = Arc::new(PeerEchoNicDriver::new(
+                Arc::clone(&peer_stack),
+                peer_listener,
+            ));
+            let peer_pump = WardenShmNicPump::spawn(
+                peer_nic,
+                Arc::clone(&peer_driver) as Arc<dyn WardenNicDriver>,
+                WardenNicPumpConfig::default(),
+            )
+            .expect("WardenShmNicPump::spawn B");
+            let switch_pump = SwitchPumpGuard::spawn(Arc::clone(&switch));
+            Self {
+                switch,
+                peer_port,
+                peer_ip6,
+                peer_stack,
+                peer_driver,
+                peer_pump,
+                switch_pump,
+            }
+        }
+
+        fn register_on(switch: &Switch, job_id: JobId, nic: Arc<SharedMemNicPort>) -> Ipv6Addr {
+            switch
+                .register_sandbox(SandboxRegistration {
+                    job_id,
+                    tenant_id: 88,
+                    network_id: 800,
+                    epoch: PlacementEpoch(1),
+                    lease_deadline_ms: u64::MAX,
+                    egress_blocks: vec![],
+                    dedicated_ingress_ips: vec![],
+                    egress_policy: EgressPolicy::deny_all(),
+                    rate_limits: RateLimits::UNLIMITED,
+                    nic: nic as Arc<dyn NicPort>,
+                    imported_state: None,
+                })
+                .expect("register sandbox")
+        }
+
+        fn register_guest(&self, job_id: JobId, nic: Arc<SharedMemNicPort>) {
+            let ip6 = Self::register_on(&self.switch, job_id, nic);
+            let ident =
+                SandboxNetworkIdentity::new_default(NetJobId::new(job_id.shard, job_id.sequence));
+            assert_eq!(ident.ipv6_addr, ip6);
+        }
+
+        fn guest_argv(&self) -> Vec<Vec<u8>> {
+            build_external_argv(&self.peer_ip6.to_string(), PEER_PORT)
+        }
+
+        /// Stop the peer and switch pumps, check the frames took the local path, and fill the
+        /// peer-side counters into `sample`. Call after the guest side has stopped.
+        fn finish(mut self, guest_port: &SharedMemNicPort, mut sample: BenchSample) -> BenchSample {
+            self.peer_pump.shutdown();
+            self.switch_pump.stop_and_join();
+            let sw_stats = self.switch.stats();
+            assert!(
+                sw_stats.local_forwarded_frames > 0
+                    && sw_stats.egress_forwarded_datagrams == 0
+                    && sw_stats.tunnel_rx_datagrams == 0,
+                "Layer 2 must use Switch local forwarding with zero UDP tunnel traffic, got {sw_stats:?}"
+            );
+            sample.peer_retrans = Some(self.peer_driver.finish_retrans());
+            sample.shm_rx_drops =
+                guest_port.stats().rx_dropped_frames + self.peer_port.stats().rx_dropped_frames;
+            sample
+        }
+    }
+
     /// **Layer 2**: Guest ELF -> Platform -> `rvisor-kernel-sys` -> `NetSubsystem` ->
     /// `WardenShmNicPump` (`rvisor-ring` memfd + eventfd) -> `Switch` (`SharedMemNicPort` local
     /// forwarding over bijective `/48` ULA IPv6) -> peer `SharedMemNicPort` + `WardenShmNicPump`
@@ -3195,93 +3414,17 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         platform_label: &str,
         guest_elf: &[u8],
     ) -> BenchSample {
-        let region_id = 1u16;
-        let tenant_id = 88u64;
-        let network_id = 800u64;
+        let fixture = L2SwitchPeer::spawn();
         let job_a = JobId::new(1, next_job_seq());
-        let job_b = JobId::new(1, next_job_seq());
-
-        let locations = Arc::new(InMemoryLocationDirectory::new());
-        let aliases = Arc::new(InMemoryAliasDirectory::new());
-        let upstream = Arc::new(MockUpstreamResolver::new());
-        let clock = Arc::new(ManualClock::new(10_000));
-        let sw_cfg = SwitchConfig::new(1, region_id, [0x5Au8; 32], [0xC3u8; 32]);
-        let sw_transport = Arc::new(
-            UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind switch udp"),
-        );
-        let switch = Arc::new(
-            Switch::new(
-                sw_cfg,
-                sw_transport,
-                Arc::clone(&locations) as Arc<dyn LocationLookup>,
-                aliases as Arc<dyn AliasDirectory>,
-                upstream as Arc<dyn UpstreamResolver>,
-                clock as Arc<dyn MonotonicClock>,
-                None,
-            )
-            .expect("Switch::new"),
-        );
-
-        let (shm_port_a, warden_nic_a) =
+        let (guest_port, warden_nic_a) =
             SharedMemNicPort::pair().expect("SharedMemNicPort::pair A");
-        let shm_port_a = Arc::new(shm_port_a);
-        let (shm_port_b, warden_nic_b) =
-            SharedMemNicPort::pair().expect("SharedMemNicPort::pair B");
-        let shm_port_b = Arc::new(shm_port_b);
-
-        let sw_ipv6_a = switch
-            .register_sandbox(SandboxRegistration {
-                job_id: job_a,
-                tenant_id,
-                network_id,
-                epoch: PlacementEpoch(1),
-                lease_deadline_ms: u64::MAX,
-                egress_blocks: vec![],
-                dedicated_ingress_ips: vec![],
-                egress_policy: EgressPolicy::deny_all(),
-                rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port_a) as Arc<dyn NicPort>,
-                imported_state: None,
-            })
-            .expect("register sandbox A");
-
-        let sw_ipv6_b = switch
-            .register_sandbox(SandboxRegistration {
-                job_id: job_b,
-                tenant_id,
-                network_id,
-                epoch: PlacementEpoch(1),
-                lease_deadline_ms: u64::MAX,
-                egress_blocks: vec![],
-                dedicated_ingress_ips: vec![],
-                egress_policy: EgressPolicy::deny_all(),
-                rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port_b) as Arc<dyn NicPort>,
-                imported_state: None,
-            })
-            .expect("register sandbox B");
+        let guest_port = Arc::new(guest_port);
+        fixture.register_guest(job_a, Arc::clone(&guest_port));
 
         let guest_ident =
             SandboxNetworkIdentity::new_default(NetJobId::new(job_a.shard, job_a.sequence));
-        assert_eq!(guest_ident.ipv6_addr, sw_ipv6_a);
         let guest_stack = Arc::new(NetStack::new(guest_ident, 4, TcpConfig::default()));
         let guest_net = NetSubsystem::new(guest_stack);
-
-        let peer_ident =
-            SandboxNetworkIdentity::new_default(NetJobId::new(job_b.shard, job_b.sequence));
-        assert_eq!(peer_ident.ipv6_addr, sw_ipv6_b);
-        let peer_stack = Arc::new(NetStack::new(peer_ident, 4, TcpConfig::default()));
-        let peer_listener = peer_stack.tcp_socket(AF_INET6).expect("l2 peer tcp_socket");
-        peer_stack
-            .tcp_bind(
-                peer_listener,
-                NetSocketAddr::new(IpAddrBytes::from_v6(sw_ipv6_b), PEER_PORT),
-            )
-            .expect("l2 peer tcp_bind");
-        peer_stack
-            .tcp_listen(peer_listener, 16)
-            .expect("l2 peer tcp_listen");
-
         let guest_driver = Arc::new(NetSubsystemNicDriver::new(Arc::clone(&guest_net)));
         let mut warden_pump_a = WardenShmNicPump::spawn(
             warden_nic_a,
@@ -3291,23 +3434,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         .expect("WardenShmNicPump::spawn A");
         guest_net.set_tx_waker(Some(warden_pump_a.tx_waker()));
 
-        let peer_driver = Arc::new(PeerEchoNicDriver::new(
-            Arc::clone(&peer_stack),
-            peer_listener,
-        ));
-        let mut warden_pump_b = WardenShmNicPump::spawn(
-            warden_nic_b,
-            Arc::clone(&peer_driver) as Arc<dyn WardenNicDriver>,
-            WardenNicPumpConfig::default(),
-        )
-        .expect("WardenShmNicPump::spawn B");
-
-        let mut switch_pump = SwitchPumpGuard::spawn(Arc::clone(&switch));
-
-        let peer_ip6_str = sw_ipv6_b.to_string();
-        let argv_owned = build_external_argv(&peer_ip6_str, PEER_PORT);
+        let argv_owned = fixture.guest_argv();
         let argv_refs: Vec<&[u8]> = argv_owned.iter().map(Vec::as_slice).collect();
-
         let stdout = execute_rvisor_guest(
             platform,
             &format!("{platform_label} L2 shm+switch-local"),
@@ -3318,29 +3446,77 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         guest_net.set_tx_waker(None);
         warden_pump_a.shutdown();
-        warden_pump_b.shutdown();
-        switch_pump.stop_and_join();
-
-        let peer_retrans = peer_driver.finish_retrans();
-        let sw_stats = switch.stats();
-        assert!(
-            sw_stats.local_forwarded_frames > 0
-                && sw_stats.egress_forwarded_datagrams == 0
-                && sw_stats.tunnel_rx_datagrams == 0,
-            "Layer 2 must use Switch local forwarding with zero UDP tunnel traffic, got {sw_stats:?}"
-        );
-        let shm_rx_drops =
-            shm_port_a.stats().rx_dropped_frames + shm_port_b.stats().rx_dropped_frames;
-
         let mut sample = parse_guest_result(&stdout, "external");
-        sample.peer_retrans = Some(peer_retrans);
-        sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
+        sample.paws_drops = Some(paws_drops(&guest_net, &fixture.peer_stack));
         sample.recovery = Some((
             guest_net.stack().tcp_engine().recovery_stats(),
-            peer_stack.tcp_engine().recovery_stats(),
+            fixture.peer_stack.tcp_engine().recovery_stats(),
         ));
-        sample.shm_rx_drops = shm_rx_drops;
-        sample
+        fixture.finish(&guest_port, sample)
+    }
+
+    /// **Layer 2, warden binary**: the same switch and peer as [`run_rvisor_external_layer2`],
+    /// but the guest runs in a separate `rvisor-warden --run --job-id --nic-socket` process,
+    /// which receives its `SharedMemNicPort` rings over `SCM_RIGHTS` and pumps `eth0` itself.
+    fn run_warden_external_layer2(
+        tmp_dir: &Path,
+        warden: &Path,
+        platform: &str,
+        guest_bin: &Path,
+    ) -> BenchSample {
+        let fixture = L2SwitchPeer::spawn();
+        let job_a = JobId::new(1, next_job_seq());
+        let sock_dir = TempDirGuard::new("rvisor-3col-nic");
+        let sock_path = sock_dir.0.join("nic.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind --nic-socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking nic listener");
+
+        let guest_args: Vec<String> = fixture.guest_argv()[1..]
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let cmd = warden_command(
+            warden,
+            platform,
+            guest_bin,
+            &[
+                format!("--job-id={}:{}", job_a.shard, job_a.sequence),
+                format!("--nic-socket={}", sock_path.display()),
+            ],
+            &guest_args,
+        );
+        let mut guest = CapturedGuest::spawn(tmp_dir, cmd, &format!("rvisor-warden {platform} L2"));
+        let sampler = std::env::var_os("RVISOR_3COL_THREAD_CPU")
+            .map(|_| ThreadSampler::start(guest.guard.0.as_ref().unwrap().id()));
+
+        let deadline = Instant::now() + BENCH_TIMEOUT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    guest.fail_if_exited();
+                    assert!(
+                        Instant::now() < deadline,
+                        "warden never connected to --nic-socket"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept --nic-socket: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking nic stream");
+        let guest_port =
+            Arc::new(SharedMemNicPort::send_to_peer_default(&stream).expect("send NIC to warden"));
+        fixture.register_guest(job_a, Arc::clone(&guest_port));
+
+        let sample = guest.finish("external");
+        if let Some(s) = sampler {
+            s.report(&format!("warden {platform}"));
+        }
+        drop(stream);
+        fixture.finish(&guest_port, sample)
     }
 
     /// **Layer 3 (`intra_key = None`)** and **Layer 4 (`intra_key = Some(...)`)**:
@@ -3581,6 +3757,209 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         )
     }
 
+    /// `RVISOR_3COL_ONLY_L2=1`: only the Layer 2 pairs (in-process harness against the
+    /// `rvisor-warden` binary, same switch and peer), `RVISOR_3COL_TRIALS` trials (default 15),
+    /// the order inside each pair alternating trial by trial. Prints the warden/in-process
+    /// 2 MiB goodput ratio per pair and its median per platform.
+    fn run_layer2_pairs(tmp: &Path, warden: &Path, guest_bin: &Path, guest_elf: &[u8]) {
+        let trials: usize = std::env::var("RVISOR_3COL_TRIALS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15)
+            .max(1);
+        let state = host_state();
+        println!(
+            "=== Layer 2 pairs: in-process harness vs rvisor-warden binary, trials={trials} ==="
+        );
+        println!("kvm_available: {}", state.kvm.is_some());
+        match std::env::var_os("RVISOR_WARDEN_BIN") {
+            Some(_) => println!("rvisor_warden: RVISOR_WARDEN_BIN"),
+            None => println!("rvisor_warden: cargo build --release -p rvisor-warden"),
+        }
+        println!(
+            "thread_cpu: {}",
+            std::env::var_os("RVISOR_3COL_THREAD_CPU").is_some()
+        );
+        let mut ratios: Vec<(&str, Vec<f64>)> = vec![("SeccompTrap", Vec::new())];
+        if state.kvm.is_some() {
+            ratios.push(("Kvm", Vec::new()));
+        }
+        for trial in 1..=trials {
+            for (name, rows) in &mut ratios {
+                let in_process = || match *name {
+                    "SeccompTrap" => run_rvisor_external_layer2(
+                        Arc::clone(&state.systrap),
+                        "SeccompTrapPlatform",
+                        guest_elf,
+                    ),
+                    _ => run_rvisor_external_layer2(
+                        Arc::clone(state.kvm.as_ref().unwrap()),
+                        "KvmPlatform",
+                        guest_elf,
+                    ),
+                };
+                let env = if *name == "SeccompTrap" {
+                    "systrap"
+                } else {
+                    "kvm"
+                };
+                let binary = || run_warden_external_layer2(tmp, warden, env, guest_bin);
+                let timed = |f: &dyn Fn() -> BenchSample| {
+                    let c0 = self_cpu_ms();
+                    let s = f();
+                    (s, self_cpu_ms() - c0)
+                };
+                let ((a, ca), (b, cb)) = if trial % 2 == 1 {
+                    let a = timed(&in_process);
+                    (a, timed(&binary))
+                } else {
+                    let b = timed(&binary);
+                    (timed(&in_process), b)
+                };
+                println!(
+                    "  trial {trial} | {name} cpu in-process {ca:.0} ms, warden {cb:.0} ms (whole run incl. RTT phase)"
+                );
+                print_w2_trial_line(trial, &format!("rvisor L2 ({name}, in-process)"), &a, "");
+                print_w2_trial_line(trial, &format!("rvisor-warden L2 ({name}, binary)"), &b, "");
+                let r = b.bulk_mbps / a.bulk_mbps;
+                println!("  trial {trial} | {name} warden/in-process goodput {r:.2}");
+                rows.push(r);
+            }
+        }
+        for (name, mut rows) in ratios {
+            rows.sort_by(f64::total_cmp);
+            let below = rows.iter().filter(|&&r| r < 1.0).count();
+            println!(
+                "{name}: warden/in-process 2 MiB goodput median {:.2} [{:.2}-{:.2}], {below} of {} pairs below 1",
+                rows[rows.len() / 2],
+                rows[0],
+                rows[rows.len() - 1],
+                rows.len()
+            );
+        }
+    }
+
+    /// CPU of this process and its reaped children (`/proc/self/stat` utime + stime + cutime +
+    /// cstime), in ms, assuming the usual 100 Hz `CLK_TCK`.
+    fn self_cpu_ms() -> f64 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+        let f: Vec<u64> = after
+            .split_whitespace()
+            .map(|x| x.parse().unwrap_or(0))
+            .collect();
+        // Fields 14-17 of stat(5); `after` starts at field 3.
+        f.get(11..15)
+            .map_or(0.0, |v| v.iter().sum::<u64>() as f64 * 10.0)
+    }
+
+    type ThreadSamples = HashMap<u64, (String, u64, u64, u64)>;
+
+    /// Per-thread CPU (ms) and context switches of a process and its children, sampled every
+    /// 5 ms until it exits, keeping each thread's last sample. `RVISOR_3COL_THREAD_CPU=1`.
+    struct ThreadSampler {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<ThreadSamples>>,
+    }
+
+    impl ThreadSampler {
+        fn start(pid: u32) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let st = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut last: ThreadSamples = HashMap::new();
+                while !st.load(Ordering::Relaxed) {
+                    let mut pids = vec![pid.to_string()];
+                    let mut i = 0;
+                    while i < pids.len() {
+                        let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", pids[i])) else {
+                            i += 1;
+                            continue;
+                        };
+                        let prefix = if i == 0 { "" } else { "child:" };
+                        for t in tasks.flatten() {
+                            let dir = t.path();
+                            let tid: u64 = t.file_name().to_string_lossy().parse().unwrap_or(0);
+                            let Ok(stat) = fs::read_to_string(dir.join("stat")) else {
+                                continue;
+                            };
+                            let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+                                continue;
+                            };
+                            let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+                            let f: Vec<u64> = after
+                                .split_whitespace()
+                                .map(|x| x.parse().unwrap_or(0))
+                                .collect();
+                            let ticks =
+                                f.get(11).copied().unwrap_or(0) + f.get(12).copied().unwrap_or(0);
+                            let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
+                            let field = |k: &str| {
+                                status
+                                    .lines()
+                                    .find(|l| l.starts_with(k))
+                                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                                    .unwrap_or(0u64)
+                            };
+                            let trimmed = comm.trim_end();
+                            if ticks > 0 || !trimmed.is_empty() {
+                                last.insert(
+                                    tid,
+                                    (
+                                        format!("{prefix}{trimmed}"),
+                                        ticks,
+                                        field("voluntary_ctxt_switches:"),
+                                        field("nonvoluntary_ctxt_switches:"),
+                                    ),
+                                );
+                            }
+                            if let Ok(children) = fs::read_to_string(dir.join("children")) {
+                                pids.extend(children.split_whitespace().map(str::to_owned));
+                            }
+                        }
+                        i += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                last
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// Stop and print CPU ms, voluntary and involuntary switches per thread name.
+        fn report(mut self, label: &str) {
+            self.stop.store(true, Ordering::Relaxed);
+            let last = self.handle.take().unwrap().join().unwrap_or_default();
+            let mut by_name: std::collections::BTreeMap<String, (u64, u64, u64, u64)> =
+                Default::default();
+            for (comm, ticks, vcs, nvcs) in last.into_values() {
+                let e = by_name.entry(comm).or_default();
+                e.0 += ticks;
+                e.1 += vcs;
+                e.2 += nvcs;
+                e.3 += 1;
+            }
+            for (comm, (ticks, vcs, nvcs, n)) in by_name {
+                println!(
+                    "    {label} thread {comm:<22} x{n:<3} cpu={:>6} ms vcs={vcs:>7} nvcs={nvcs:>6}",
+                    ticks * 10
+                );
+            }
+        }
+    }
+
+    impl Drop for ThreadSampler {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     fn print_w2_trial_line(trial: usize, label: &str, s: &BenchSample, extra: &str) {
         let mut retrans_str = match s.peer_retrans {
             Some(pr) => format!("retrans={}/{pr}", s.a_retrans),
@@ -3655,6 +4034,14 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let (guest_bin_path, guest_elf) = compile_guest_bench(&tmp.0);
         let state = host_state();
         let runsc_version = detect_runsc();
+        let warden = locate_warden(&tmp.0);
+        let warden_platforms: Vec<(&str, &str)> = std::iter::once(("systrap", "SeccompTrap"))
+            .chain(state.kvm.as_ref().map(|_| ("kvm", "Kvm")))
+            .collect();
+        if std::env::var_os("RVISOR_3COL_ONLY_L2").is_some() {
+            run_layer2_pairs(&tmp.0, &warden, &guest_bin_path, &guest_elf);
+            return;
+        }
 
         // Probe effective 4 MiB UDP socket buffer scaling once for transparent reporting.
         let probe_udp = UdpSocket::bind("127.0.0.1:0").expect("bind probe udp");
@@ -3702,6 +4089,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             None => println!("runsc_version: unavailable (not found in PATH)"),
         }
         println!("kvm_available: {}", state.kvm.is_some());
+        match std::env::var_os("RVISOR_WARDEN_BIN") {
+            Some(_) => println!("rvisor_warden: RVISOR_WARDEN_BIN"),
+            None => println!("rvisor_warden: cargo build --release -p rvisor-warden"),
+        }
 
         // --------------------------------------------------------------------
         // Workload 1: In-Sandbox Loopback TCP (127.0.0.1) — 3 interleaved trials
@@ -3727,6 +4118,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut w1_systrap = Vec::with_capacity(TRIALS);
         let mut w1_kvm = Vec::with_capacity(TRIALS);
         let mut w1_ptrace = Vec::with_capacity(TRIALS);
+        let mut w1_warden: Vec<Vec<BenchSample>> = vec![Vec::new(); warden_platforms.len()];
 
         for trial in 1..=TRIALS {
             let s_native = run_subprocess_guest(
@@ -3769,6 +4161,14 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             );
             print_w1_trial_line(trial, "rvisor (SeccompTrapPlatform)", &s_sys);
             w1_systrap.push(s_sys);
+
+            for ((env, name), rows) in warden_platforms.iter().zip(&mut w1_warden) {
+                let label = format!("rvisor-warden ({name})");
+                let cmd = warden_command(&warden, env, &guest_bin_path, &[], &lo_args_str);
+                let s = CapturedGuest::spawn(&tmp.0, cmd, &label).finish("loopback");
+                print_w1_trial_line(trial, &label, &s);
+                rows.push(s);
+            }
 
             if let Some(kvm) = &state.kvm {
                 let s_kvm =
@@ -3834,7 +4234,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut w2_l3_systrap = Vec::with_capacity(TRIALS);
         let mut w2_l4_systrap = Vec::with_capacity(TRIALS);
         let mut w2_l1_kvm = Vec::with_capacity(TRIALS);
+        let mut w2_l2_kvm = Vec::with_capacity(TRIALS);
         let mut w2_l4_kvm = Vec::with_capacity(TRIALS);
+        let mut w2_warden_l2: Vec<Vec<BenchSample>> = vec![Vec::new(); warden_platforms.len()];
 
         for trial in 1..=TRIALS {
             // Row 1: native Linux (loopback) -> host TCP echo
@@ -3938,6 +4340,26 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 &extra_l2,
             );
             w2_l2_systrap.push(s_l2_sys);
+
+            if let Some(kvm) = &state.kvm {
+                let s = run_rvisor_external_layer2(Arc::clone(kvm), "KvmPlatform", &guest_elf);
+                let extra = format!(" shm_drops={}", s.shm_rx_drops);
+                print_w2_trial_line(
+                    trial,
+                    "rvisor L2 (KvmPlatform, + ShmNic + Switch local)",
+                    &s,
+                    &extra,
+                );
+                w2_l2_kvm.push(s);
+            }
+
+            for ((env, name), rows) in warden_platforms.iter().zip(&mut w2_warden_l2) {
+                let s = run_warden_external_layer2(&tmp.0, &warden, env, &guest_bin_path);
+                let extra = format!(" shm_drops={}", s.shm_rx_drops);
+                let label = format!("rvisor-warden L2 ({name}, + ShmNic + Switch local)");
+                print_w2_trial_line(trial, &label, &s, &extra);
+                rows.push(s);
+            }
 
             // Row 7: rvisor Layer 3 (SeccompTrapPlatform, + NAT + RVTN v2 plain UDP + EdgeUdpNode)
             let s_l3_sys = run_rvisor_external_4layer(
@@ -4057,6 +4479,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             "/dev/kvm unavailable",
         );
         print_summary_row_w1("rvisor (`PtracePlatform`)", Some(&w1_ptrace), "");
+        for ((_, name), rows) in warden_platforms.iter().zip(&w1_warden) {
+            print_summary_row_w1(&format!("rvisor-warden binary (`{name}`)"), Some(rows), "");
+        }
+        if state.kvm.is_none() {
+            print_summary_row_w1("rvisor-warden binary (`Kvm`)", None, "/dev/kvm unavailable");
+        }
 
         println!(
             "\n=== Summary Table — Workload 2: External TCP Peer — Like-for-Like & Layer-by-Layer (3-Trial Median [min–max]) ==="
@@ -4111,6 +4539,32 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             "rvisor Layer 2 (`SeccompTrapPlatform`, + `WardenShmNicPump` + `Switch` local)",
             Some(&w2_l2_systrap),
             "",
+        );
+        print_summary_row_w2(
+            "rvisor Layer 2 (`KvmPlatform`, + `WardenShmNicPump` + `Switch` local)",
+            (!w2_l2_kvm.is_empty()).then_some(&w2_l2_kvm[..]),
+            "/dev/kvm unavailable",
+        );
+        for ((_, name), rows) in warden_platforms.iter().zip(&w2_warden_l2) {
+            print_summary_row_w2(
+                &format!(
+                    "rvisor-warden binary Layer 2 (`{name}`, `--nic-socket` + `Switch` local)"
+                ),
+                Some(rows),
+                "",
+            );
+        }
+        if state.kvm.is_none() {
+            print_summary_row_w2(
+                "rvisor-warden binary Layer 2 (`Kvm`, `--nic-socket` + `Switch` local)",
+                None,
+                "/dev/kvm unavailable",
+            );
+        }
+        print_summary_row_w2(
+            "rvisor-warden binary Layer 3/4 (NAT + `Switch` RVTN + `EdgeUdpNode`)",
+            None,
+            "the warden takes no egress port block yet",
         );
         print_summary_row_w2(
             "rvisor Layer 3 (`SeccompTrapPlatform`, + NAT + `Switch` RVTN v2 plain UDP + `EdgeUdpNode`)",

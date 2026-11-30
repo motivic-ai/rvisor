@@ -965,3 +965,70 @@ the variants. For example, kvm `handle_fault` at `fault_around=1/1` was 1.850 / 
 with and 145.8 / 144.5 / 156.3 without. The added work, one compare per fault, is not
 measurable on this host. `munmap` and `mprotect` have no benchmark in this crate, so their
 cost is stated from the code above and not measured.
+---
+
+# Resident File Fault-Around & `destroy_address_space` Teardown (`fork_exec_cost`, 2026-11-30)
+
+## Context & Changes Measured
+
+1. **Resident contiguous file fault-around (`MmManager::handle_file_fault`, `MmConfig::file_fault_around_pages`):**
+   On non-write resident file faults (`MAP_PRIVATE` read/exec before CoW, and `MAP_SHARED` read/exec
+   when `!target_prot.write()`), maps up to `file_fault_around_pages` already-cached contiguous
+   pages from the containing `FileExtent` in a single `Platform::map`, clamped to `[vma.start, vma.end)`,
+   `valid_file_pages(file_size)` (preserving `SIGBUS`), and the unoccupied `ActiveState` gap (never
+   overwriting existing or CoW-private runs, never invoking `FileBacking::page_in`, and dropping
+   `FileContent` lock before `Platform::map`).
+2. **One-shot `destroy_address_space` teardown (`MmManager::destroy_address_space`):**
+   Removed the per-run `Platform::unmap` loop immediately preceding `Platform::destroy_address_space`
+   (after auditing all backends: `systrap/x86_64`, `systrap/arm64`, `kvm/x86_64`, `ptrace/x86_64`,
+   `ptrace/arm64`, and `MockPlatform`), and ordered `Platform::destroy_address_space` before
+   `release_pending_rmap_unpins` and `ExtentPool::release_range`.
+
+## Command & Environment
+
+- **Command:** `cargo bench -p rvisor-kernel-sys --bench fork_exec_cost`
+- **Base commit:** `b091ee22` (branch `kernel-file-fault-around`, `bench` profile `[optimized]`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** Linux `6.18.58.1-microsoft-standard-WSL2` x86_64, AMD Ryzen 9 9950X3D 16-Core Processor (32 logical CPUs)
+- **Load average at start:** `27.03 19.61 12.52` (interleaved across all 4 windows, 3 repeats per window)
+
+## Raw Output
+
+```text
+=== fork_exec_cost (SeccompTrapPlatform, reps=3) loadavg: 27.03 19.61 12.52 7/1419 1639443 ===
+
+[1] Isolated 256-page resident FileContent dense read-fault + destroy_address_space:
+window         min_us     med_us     max_us  med_us/pg   faults     maps   unmaps
+1              1957.9     2098.0     2175.9       8.20      256      256        0
+16             1067.1     1211.7     1440.2       4.73       16       16        0
+64             1010.7     1117.5     1427.4       4.37        4        4        0
+256             885.5      953.7     1002.4       3.73        1        1        0
+
+[2] 50 x /bin/true (fork + execve + wait4, 2074 KiB static busybox):
+window         min_ms     med_ms     max_ms    ms/iter     faults       maps     unmaps
+1              188.14     198.86     199.16      3.977       6359       6408          0
+16             166.16     171.95     177.94      3.439       2842       2884          0
+64             166.28     170.25     197.63      3.405       2023       2067          0
+256            156.78     159.25     436.36      3.185       2023       2068          0
+```
+
+## Decision
+
+**Selected:** `DEFAULT_FILE_FAULT_AROUND_PAGES = 64` (256 KiB, matching `MAX_COW_BATCH_PAGES`).
+
+1. **Captures 100% of the fault & `Platform::map` reduction on `50 x /bin/true`:**
+   - Faults drop from **6,359** (`window = 1`) to **2,023** (`window = 64`, **-68.2%**, ~40.5 faults/iter),
+     identical to `window = 256` (2,023) because `write_file` allocates extents in `MAX_COW_BATCH_PAGES = 64`-page
+     chunks, while `window = 16` leaves 819 extra faults/maps (2,842).
+   - `Platform::map` RPCs drop from **6,408** to **2,067** (**-67.7%**).
+   - `Platform::unmap` RPCs during `destroy_address_space` drop to **0** (down from ~72/iter = ~3,600 total).
+   - Median wall time on `50 x /bin/true` improves from **198.86 ms (3.977 ms/iter)** to **170.25 ms (3.405 ms/iter)**
+     (-14.4%, with `window = 16` / `64` / `256` wall spreads overlapping under high shared-host load; the fault and
+     `Platform::map` counts are deterministic).
+2. **Dense resident file read-fault microbench (256 pages):**
+   - `window = 64` cuts faults and `Platform::map` calls by **98.4%** (256 -> 4) and median wall time by
+     **46.7%** (2,098.0 µs -> 1,117.5 µs, 8.20 -> 4.37 µs/page).
+3. **Bounded over-mapping:**
+   - 256 KiB avoids mapping 1 MiB of unused PTEs on sparse accesses into large resident files while still
+     mapping full 64-page `write_file` extents in a single RPC.
+

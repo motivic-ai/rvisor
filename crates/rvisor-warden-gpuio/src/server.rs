@@ -29,9 +29,9 @@ use crate::error::{BrokerError, Result};
 use crate::poll::PollMonitor;
 use crate::protocol::{
     AttachReply, AttachRole, BrokerFd, BrokerFdInfo, BrokerStateSnapshot, CommitReply, FdKind,
-    IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind, IoctlResult, MAX_IOCTL_PATCHES,
-    POLL_NOTIFIER_MIN_VERSION, Request, Response, TransientMapInfo, TransientMappingId, WardenRole,
-    negotiate_version,
+    IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind, IoctlResult, MAP_TRANSIENT_SCATTER_MIN_VERSION,
+    MAX_IOCTL_PATCHES, MAX_TRANSIENT_SCATTER_RUNS, POLL_NOTIFIER_MIN_VERSION, Request, Response,
+    TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole, negotiate_version,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -488,6 +488,67 @@ impl BrokerShared {
             mapping_id,
             broker_va,
             len,
+        })
+    }
+
+    fn map_transient_scatter(
+        &self,
+        runs: &[TransientScatterRun],
+        prot: u32,
+    ) -> Result<TransientMapInfo> {
+        let allowed_prot = (libc::PROT_READ | libc::PROT_WRITE) as u32;
+        if prot == 0 || (prot & !allowed_prot) != 0 {
+            return Err(BrokerError::InvalidArgument(format!(
+                "invalid transient map prot {prot:#x} (only PROT_READ|PROT_WRITE permitted)"
+            )));
+        }
+        if runs.is_empty() || runs.len() > MAX_TRANSIENT_SCATTER_RUNS {
+            return Err(BrokerError::InvalidArgument(format!(
+                "transient scatter run count {} outside 1..={MAX_TRANSIENT_SCATTER_RUNS}",
+                runs.len()
+            )));
+        }
+        let page = sys::page_size() as u64;
+        // Hold Arc<TrackedFd> across mmap so concurrent close_fd cannot close raw FDs mid-call.
+        let mut tracked_fds = Vec::with_capacity(runs.len());
+        let mut raw_runs = Vec::with_capacity(runs.len());
+        for run in runs {
+            if !run.offset.is_multiple_of(page) {
+                return Err(BrokerError::InvalidArgument(format!(
+                    "transient scatter offset {} is not page-aligned ({page})",
+                    run.offset
+                )));
+            }
+            if run.len == 0 || !run.len.is_multiple_of(page) {
+                return Err(BrokerError::InvalidArgument(format!(
+                    "transient scatter length {} must be non-zero and page-aligned ({page})",
+                    run.len
+                )));
+            }
+            let len_usize = usize::try_from(run.len).map_err(|_| {
+                BrokerError::InvalidArgument("transient scatter run length overflows usize".into())
+            })?;
+            let tracked = self.get_fd(run.fd)?;
+            let raw_fd = tracked.raw_fd();
+            tracked_fds.push(tracked);
+            raw_runs.push((raw_fd, run.offset, len_usize));
+        }
+        let (ptr, total_len) = sys::mmap_shared_scatter(&raw_runs, prot as i32)?;
+        drop(tracked_fds);
+        let mapping_id = TransientMappingId(self.next_mapping_id.fetch_add(1, Ordering::Relaxed));
+        let broker_va = ptr as usize as u64;
+        let mut mappings = self.mappings.lock().unwrap_or_else(|e| e.into_inner());
+        mappings.insert(
+            mapping_id,
+            TransientMapping {
+                ptr,
+                len: total_len,
+            },
+        );
+        Ok(TransientMapInfo {
+            mapping_id,
+            broker_va,
+            len: total_len as u64,
         })
     }
 
@@ -1555,6 +1616,29 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     match shared
                         .check_active_role(conn_id)
                         .and_then(|_| shared.map_transient(fd, offset, len, prot))
+                    {
+                        Ok(info) => Response::TransientMapped(info),
+                        Err(err) => Response::from_error(&err),
+                    }
+                };
+                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
+                {
+                    break;
+                }
+            }
+            Request::MapTransientScatter { prot, runs } => {
+                let resp = if negotiated_version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
+                    Response::from_error(&BrokerError::Protocol(format!(
+                        "MapTransientScatter needs protocol version {MAP_TRANSIENT_SCATTER_MIN_VERSION}"
+                    )))
+                } else {
+                    let _read_gate = shared
+                        .control_gate
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match shared
+                        .check_active_role(conn_id)
+                        .and_then(|_| shared.map_transient_scatter(&runs, prot))
                     {
                         Ok(info) => Response::TransientMapped(info),
                         Err(err) => Response::from_error(&err),
