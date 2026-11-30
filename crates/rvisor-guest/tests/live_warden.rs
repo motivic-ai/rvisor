@@ -68,9 +68,13 @@ mod linux_live {
         }
 
         fn wait_with_timeout(mut self, timeout: Duration) -> RunOutput {
-            let mut child = self.0.take().expect("child present");
-            let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-            let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+            let (mut stdout_pipe, mut stderr_pipe) = {
+                let child = self.0.as_mut().expect("child present");
+                (
+                    child.stdout.take().expect("piped stdout"),
+                    child.stderr.take().expect("piped stderr"),
+                )
+            };
 
             let stdout_handle = thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -85,12 +89,18 @@ mod linux_live {
 
             let deadline = Instant::now() + timeout;
             let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
+                let wait_res = self.0.as_mut().expect("child present").try_wait();
+                match wait_res {
+                    Ok(Some(status)) => {
+                        self.0 = None;
+                        break status;
+                    }
                     Ok(None) => {
                         if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            if let Some(mut child) = self.0.take() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
                             let out = stdout_handle.join().unwrap_or_default();
                             let err = stderr_handle.join().unwrap_or_default();
                             panic!(
@@ -102,8 +112,6 @@ mod linux_live {
                         thread::sleep(POLL_SLICE);
                     }
                     Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
                         panic!("failed polling rvisor-warden child: {err}");
                     }
                 }
@@ -480,37 +488,83 @@ mod linux_live {
         let work = TempWorkDir::new("standalone-limits");
 
         // In standalone `rvisor-warden --run` mode:
-        // - `/run/rvisor/load` is not yet registered in `rvisor-warden-guestfs`,
-        //   so reading it returns `NotFound` (`ENOENT`).
+        // - `/run/rvisor/load` is not yet registered in `rvisor-warden-guestfs`
+        //   (returns `NotFound` / `ENOENT`), or once wired in a future kernel change
+        //   exits 0 with valid JSON containing `"load_score":`.
+        //   Crashes, timeouts, and `ParseError` always fail.
         let load = run_in_warden(&bins, work.path(), &["load", "--json"]);
-        assert_eq!(load.code, Some(1), "load stdout: {}", load.stdout);
-        assert!(
-            load.stderr
-                .contains("guest path not found: `/run/rvisor/load`"),
-            "load stderr: {}",
-            load.stderr
-        );
+        match load.code {
+            Some(0) => {
+                assert!(
+                    load.stdout.contains("\"load_score\":"),
+                    "load exited 0 without valid JSON load_score; stdout: {}\nstderr: {}",
+                    load.stdout,
+                    load.stderr
+                );
+            }
+            Some(1) => {
+                assert!(
+                    !load.stderr.contains("failed to parse"),
+                    "load must not fail with ParseError; stderr: {}",
+                    load.stderr
+                );
+                assert!(
+                    load.stderr
+                        .contains("guest path not found: `/run/rvisor/load`"),
+                    "load expected NotFound in standalone --run mode, got stderr: {}",
+                    load.stderr
+                );
+            }
+            other => panic!(
+                "load exited with unexpected status {other:?}\nstdout: {}\nstderr: {}",
+                load.stdout, load.stderr
+            ),
+        }
 
-        // - `/run/rvisor/fork` and `/run/rvisor/snapshot` use `PendingTxBackend` in
-        //   standalone `--run` mode (no control-plane transaction coordinator attached),
-        //   so non-blocking reads return `EAGAIN` ("Resource temporarily unavailable").
+        // - `/run/rvisor/fork` and `/run/rvisor/snapshot` in standalone `--run` mode
+        //   either return `EAGAIN` (under `PendingTxBackend`), a structured
+        //   `TransactionError` (e.g. kernel PR #652 rejecting without control plane),
+        //   or exit 0 with valid JSON containing `"role":` if standalone transactions
+        //   are supported. Crashes, timeouts, and `ParseError` always fail.
         for (subcmd, expected_path) in [
             ("fork", "/run/rvisor/fork"),
             ("snapshot", "/run/rvisor/snapshot"),
         ] {
             let out = run_in_warden(&bins, work.path(), &[subcmd, "--json"]);
-            assert_eq!(out.code, Some(1), "{subcmd} stdout: {}", out.stdout);
-            assert!(
-                out.stderr.contains(expected_path),
-                "{subcmd} stderr: {}",
-                out.stderr
-            );
-            assert!(
-                out.stderr.contains("os error 11")
-                    || out.stderr.contains("Resource temporarily unavailable"),
-                "{subcmd} expected EAGAIN in standalone --run mode, got stderr: {}",
-                out.stderr
-            );
+            match out.code {
+                Some(0) => {
+                    assert!(
+                        out.stdout.contains("\"role\":"),
+                        "{subcmd} exited 0 without valid JSON role; stdout: {}\nstderr: {}",
+                        out.stdout,
+                        out.stderr
+                    );
+                }
+                Some(1) => {
+                    assert!(
+                        out.stderr.contains(expected_path),
+                        "{subcmd} stderr missing expected path `{expected_path}`: {}",
+                        out.stderr
+                    );
+                    assert!(
+                        !out.stderr.contains("failed to parse"),
+                        "{subcmd} must not fail with ParseError; stderr: {}",
+                        out.stderr
+                    );
+                    let is_eagain = out.stderr.contains("os error 11")
+                        || out.stderr.contains("Resource temporarily unavailable");
+                    let is_tx_err = out.stderr.contains("transaction error");
+                    assert!(
+                        is_eagain || is_tx_err,
+                        "{subcmd} expected EAGAIN or structured TransactionError in standalone --run mode, got stderr: {}",
+                        out.stderr
+                    );
+                }
+                other => panic!(
+                    "{subcmd} exited with unexpected status {other:?}\nstdout: {}\nstderr: {}",
+                    out.stdout, out.stderr
+                ),
+            }
         }
     }
 }

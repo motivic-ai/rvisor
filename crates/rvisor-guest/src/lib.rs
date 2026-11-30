@@ -537,6 +537,34 @@ mod tests {
             other => panic!("expected TransactionError, got {other:?}"),
         }
 
+        // Exact wire output of `rvisor-warden-guestfs::TxResponse::format_wire` when an error is set
+        // (includes the leading `role parent` line followed by `error <message>`).
+        let role_then_err = TransactionResult::parse(
+            "role parent\nerror fork requires control plane\n",
+            fork_path,
+        )
+        .unwrap_err();
+        assert!(role_then_err.is_transaction_error());
+        match role_then_err {
+            GuestError::TransactionError { path, message } => {
+                assert_eq!(path, fork_path);
+                assert_eq!(message, "fork requires control plane");
+            }
+            other => panic!("expected TransactionError, got {other:?}"),
+        }
+
+        // Tab-separated `error\t<message>` wire form.
+        let tab_err =
+            TransactionResult::parse("error\tsnapshot refused by policy\n", fork_path).unwrap_err();
+        assert!(tab_err.is_transaction_error());
+        match tab_err {
+            GuestError::TransactionError { path, message } => {
+                assert_eq!(path, fork_path);
+                assert_eq!(message, "snapshot refused by policy");
+            }
+            other => panic!("expected TransactionError, got {other:?}"),
+        }
+
         // Full round-trip of every line format `rvisor-warden-guestfs::TxResponse::format_wire` emits.
         let wire = "\
 role clone\n\
