@@ -84,7 +84,6 @@ pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
             | 0x0002 // Ping
             | 0x0008 // ListObjects
             | 0x000A // BlobRoots
-            | 0x0102 // RingFetch
             | 0x0104 // RingStats
             | 0x0205 // QueueStats
             | 0x0206 // QueueStatsV2
@@ -395,7 +394,13 @@ impl SocketDataUpstreamRelay {
         }
     }
 
+    fn evict_pooled_conns(&self, endpoint_idx: usize) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|p| p.endpoint_idx != endpoint_idx);
+    }
+
     fn mark_avoid(&self, endpoint_idx: usize) {
+        self.evict_pooled_conns(endpoint_idx);
         let mut avoid = self.avoid_until.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = avoid.get_mut(endpoint_idx) {
             *slot = Some(Instant::now() + ENDPOINT_AVOID_DURATION);
@@ -608,9 +613,15 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                     return Err(WorkerDataError::Protocol(msg));
                 }
                 Err(FrameExchangeError::Io(io_err)) => {
-                    // Case C: I/O error AFTER write_all was attempted. Drop the broken connection.
+                    // Case C: I/O error AFTER write_all was attempted. Drop the broken connection,
+                    // evict any other stale pooled connections to this endpoint, and avoid it.
                     drop(conn);
+                    self.mark_avoid(current_idx);
                     if !is_idempotent {
+                        if n > 1 {
+                            let next = self.next_round_robin_idx(current_idx, Instant::now());
+                            self.preferred_idx.store(next, Ordering::Relaxed);
+                        }
                         // STRICT NON-IDEMPOTENT SAFETY: never retry a mutating or unknown opcode
                         // after request bytes were written to the socket!
                         return Err(WorkerDataError::UpstreamUnavailable(format!(
@@ -619,7 +630,6 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                         )));
                     }
 
-                    self.mark_avoid(current_idx);
                     visited_in_round += 1;
                     if hops >= self.max_redirect_hops || n == 1 || Instant::now() >= deadline {
                         last_err = WorkerDataError::UpstreamUnavailable(format!(
@@ -708,6 +718,12 @@ fn read_rvdt_response_frame(conn: &mut UpstreamConn) -> Result<Vec<u8>, FrameExc
         return Err(FrameExchangeError::Protocol(format!(
             "unsupported RVDT response version {version} (expected {RVDT_VERSION})"
         )));
+    }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    if (flags & RVDT_FLAG_RESPONSE) == 0 {
+        return Err(FrameExchangeError::Protocol(
+            "RVDT response frame missing FLAG_RESPONSE".into(),
+        ));
     }
     let payload_len = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
     if payload_len > MAX_RVDT_FRAME_LEN {
@@ -826,4 +842,76 @@ fn complete_client_handshake(
     }
 
     Ok(StreamOwned::new(conn, stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn ring_fetch_is_not_classified_as_idempotent_read() {
+        assert!(!is_idempotent_read_opcode(0x0102)); // RingFetch advances reader cursor
+        assert!(!is_idempotent_read_opcode(0x0101)); // RingAppend
+        assert!(!is_idempotent_read_opcode(0x0201)); // QueuePut
+        assert!(!is_idempotent_read_opcode(0x0202)); // QueueGet
+        assert!(!is_idempotent_read_opcode(0x0401)); // CounterAdd
+        assert!(!is_idempotent_read_opcode(0x0501)); // LockAcquire
+        assert!(is_idempotent_read_opcode(0x0002)); // Ping
+        assert!(is_idempotent_read_opcode(0x0301)); // DictGet
+        assert!(is_idempotent_read_opcode(0x0402)); // CounterGet
+    }
+
+    #[test]
+    fn mark_avoid_evicts_stale_pooled_connections_for_failed_endpoint_only() {
+        let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a0 = l0.local_addr().unwrap();
+        let a1 = l1.local_addr().unwrap();
+
+        let relay = SocketDataUpstreamRelay::new_cluster(vec![
+            UpstreamEndpoint::Tcp(a0.to_string()),
+            UpstreamEndpoint::Tcp(a1.to_string()),
+        ])
+        .unwrap();
+
+        for _ in 0..3 {
+            let c0 = TcpStream::connect(a0).unwrap();
+            let _ = l0.accept().unwrap();
+            relay.return_pooled_conn(0, UpstreamConn::PlainTcp(c0));
+        }
+        let c1 = TcpStream::connect(a1).unwrap();
+        let _ = l1.accept().unwrap();
+        relay.return_pooled_conn(1, UpstreamConn::PlainTcp(c1));
+
+        assert_eq!(relay.pool.lock().unwrap().len(), 4);
+        relay.mark_avoid(0);
+        let pool = relay.pool.lock().unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].endpoint_idx, 1);
+    }
+
+    #[test]
+    fn read_rvdt_response_frame_rejects_missing_response_flag() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; RVDT_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&RVDT_MAGIC);
+            hdr[4..6].copy_from_slice(&RVDT_VERSION.to_le_bytes());
+            // flags = 0 (missing RVDT_FLAG_RESPONSE)
+            hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+            hdr[8..10].copy_from_slice(&0x0002u16.to_le_bytes());
+            s.write_all(&hdr).unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut conn = UpstreamConn::PlainTcp(stream);
+        let err = read_rvdt_response_frame(&mut conn).unwrap_err();
+        assert!(
+            matches!(err, FrameExchangeError::Protocol(ref msg) if msg.contains("FLAG_RESPONSE"))
+        );
+        srv.join().unwrap();
+    }
 }

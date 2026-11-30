@@ -1847,21 +1847,22 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
                 "--tls-trust-bundle path must not be empty".into(),
             ));
         }
-        if trust_domain.trim().is_empty() {
+        if trust_domain.trim().is_empty() || trust_domain.trim() != trust_domain {
             return Err(WorkerDataError::InvalidConfig(
-                "--tls-trust-domain must not be empty".into(),
+                "--tls-trust-domain must be non-empty without leading or trailing whitespace"
+                    .into(),
             ));
         }
-        if region.trim().is_empty() {
+        if region.trim().is_empty() || region.trim() != region {
             return Err(WorkerDataError::InvalidConfig(
-                "--tls-region must not be empty".into(),
+                "--tls-region must be non-empty without leading or trailing whitespace".into(),
             ));
         }
 
         let shard = tls_shard.unwrap_or_else(|| DEFAULT_DATA_SVID_SHARD.to_owned());
-        if shard.trim().is_empty() {
+        if shard.trim().is_empty() || shard.trim() != shard {
             return Err(WorkerDataError::InvalidConfig(
-                "--tls-shard must not be empty".into(),
+                "--tls-shard must be non-empty without leading or trailing whitespace".into(),
             ));
         }
 
