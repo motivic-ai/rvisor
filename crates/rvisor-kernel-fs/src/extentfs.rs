@@ -1805,7 +1805,7 @@ impl FileOps for ExtentFileStore {
     }
 
     fn poll_readiness(&self, _ctx: &FileOpContext<'_>) -> PollEvents {
-        PollEvents::IN | PollEvents::OUT
+        PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM
     }
 
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {

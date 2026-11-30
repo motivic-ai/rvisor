@@ -345,7 +345,7 @@ impl Pipe {
             if target > old_cap && inner.readers > 0 {
                 let _ = tasks.wait_table().notify(
                     self.write_wq,
-                    PollEvents::OUT.bits(),
+                    (PollEvents::OUT | PollEvents::WRNORM).bits(),
                     thread,
                     &mut deferred,
                 );
@@ -362,7 +362,7 @@ impl Pipe {
         let mut ev = PollEvents::EMPTY;
         if reads(end) {
             if !inner.ring.is_empty() {
-                ev |= PollEvents::IN;
+                ev |= PollEvents::IN | PollEvents::RDNORM;
             }
             if inner.writers == 0 && end >> 2 != inner.w_counter + 1 {
                 ev |= PollEvents::HUP;
@@ -372,7 +372,7 @@ impl Pipe {
             if inner.readers == 0 {
                 ev |= PollEvents::ERR;
             } else if !inner.ring.is_full() {
-                ev |= PollEvents::OUT;
+                ev |= PollEvents::OUT | PollEvents::WRNORM;
             }
         }
         ev
@@ -399,7 +399,7 @@ impl Pipe {
                 if inner.readers > 0 {
                     let _ = tasks.wait_table().notify(
                         self.write_wq,
-                        PollEvents::OUT.bits(),
+                        (PollEvents::OUT | PollEvents::WRNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -491,7 +491,7 @@ impl Pipe {
                     let n = inner.ring.write_from(src);
                     let _ = tasks.wait_table().notify(
                         self.read_wq,
-                        PollEvents::IN.bits(),
+                        (PollEvents::IN | PollEvents::RDNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -637,7 +637,7 @@ impl Pipe {
             if inner.writers == 0 {
                 let _ = tasks.wait_table().notify(
                     self.read_wq,
-                    (PollEvents::HUP | PollEvents::IN).bits(),
+                    (PollEvents::HUP | PollEvents::IN | PollEvents::RDNORM).bits(),
                     thread,
                     deferred,
                 );
@@ -677,7 +677,8 @@ impl Pipe {
             inner.w_counter += 1;
         }
         for q in [self.read_wq, self.write_wq] {
-            let events = (PollEvents::IN | PollEvents::OUT).bits();
+            let events =
+                (PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM).bits();
             let _ = tasks.wait_table().notify(q, events, thread, deferred);
         }
         let partnerless = match end {
