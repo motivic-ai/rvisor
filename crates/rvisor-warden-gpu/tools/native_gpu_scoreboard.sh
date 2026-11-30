@@ -16,6 +16,8 @@
 # runsc and root or passwordless sudo for the runsc cells. Env: CUDA_HOME, RUNSC;
 # SCOREBOARD_RUNS (default 3); SCOREBOARD_BUDGET_S (default 1800), a hard ceiling;
 # SCOREBOARD_COLD=1: do not hold the GPU open between cells;
+# TORCH_PYTHON, a python with a CUDA-enabled torch (a venv's bin/python), adds the
+# tools/native_gpu_probe/torch_work.py row (nothing is installed);
 # NVIDIA_USERSPACE_ROOT, a directory of <version>/ trees unpacked from NVIDIA's .run
 # installer (--extract-only), used when the installed userspace does not match the module.
 set -u
@@ -80,6 +82,7 @@ run() {
     shown=${shown//"$WORK"/\$WORK}
     shown=${shown//"$TARGET"/\$TARGET}
     shown=${shown//"$ROOT"/.}
+    [ -n "${TORCH_PYTHON:-}" ] && shown=${shown//"$TORCH_PYTHON"/\$TORCH_PYTHON}
     printf -- '--- %s\n$ %s\n' "$label" "$shown"
     t0=$(date +%s%N)
     timeout -k 10 "$secs" "$@" 2>&1
@@ -186,10 +189,23 @@ if [ -n "${BUILD_FAILED:-}" ]; then
     echo "native_gpu_scoreboard.sh: a build step failed: nothing measured (older binaries could be stale)"
     exit 1
 fi
+TORCH_VENV=""
+if [ -z "${TORCH_PYTHON:-}" ]; then
+    echo "TORCH_PYTHON not set: no torch_work row"
+elif run "torch check" 120 env "LD_LIBRARY_PATH=${LIBDIR:+$LIBDIR:}${CUDA_HOME:+$CUDA_HOME/lib64}" \
+    "$TORCH_PYTHON" -B -W ignore -c \
+    'import torch, sys; print("torch", torch.__version__, "cuda runtime", torch.version.cuda); sys.exit(not torch.cuda.is_available())'; then
+    # runsc cannot read the venv in place: it is bind-mounted at /torchenv.
+    cp "$TOOLS/native_gpu_probe/torch_work.py" "$WORK/"
+    TORCH_VENV=$(cd "$(dirname "$TORCH_PYTHON")/.." && pwd)
+else
+    echo "TORCH_PYTHON has no CUDA-enabled torch: no torch_work row"
+fi
 chmod -R a+rX "$WORK"
 
 QUERY=--query-gpu=index,name,uuid,pci.bus_id
 WORKLOADS=(nvidia-smi cuda_plain cuda_uvm)
+[ -n "$TORCH_VENV" ] && WORKLOADS+=(torch_work)
 COLUMNS=(native runsc-systrap runsc-kvm interposed)
 # SCOREBOARD_SPLIT=1: interposed variants that split its overhead. `passthrough`: the same
 # hooks, no proxy, the driver called directly (interposition alone). `interposed-spin`: both
@@ -204,6 +220,8 @@ argv() {
     case $1 in
         nvidia-smi) if [ "${2%%-*}" = runsc ]; then echo "$RSMI $QUERY --format=csv,noheader"
                     else echo "$SMI $QUERY --format=csv,noheader"; fi ;;
+        torch_work) if [ "${2%%-*}" = runsc ]; then echo "/torchenv/bin/$(basename "$TORCH_PYTHON") -B -W ignore $WORK/torch_work.py"
+                    else echo "$TORCH_PYTHON -B -W ignore $WORK/torch_work.py"; fi ;;
         *) echo "$WORK/$1" ;;
     esac
 }
@@ -217,7 +235,10 @@ correct() {
     esac
 }
 
-redact() { sed -E 's/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/<pci>/g; s/GPU-[0-9a-fA-F-]{36}/<uuid>/g'; }
+redact() {
+    sed -E -e 's/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/<pci>/g; s/GPU-[0-9a-fA-F-]{36}/<uuid>/g' \
+        -e "s|${TORCH_VENV:-/nonexistent-venv}|\$TORCH_VENV|g"
+}
 
 # shown WORKLOAD OUT: the output with identifiers replaced by whether they equal native's.
 shown() {
@@ -225,8 +246,10 @@ shown() {
         awk -F', ' -v n="$WORK/smi-native-ids" 'BEGIN { getline ids < n; split(ids, h, ", ") }
             NF >= 4 { printf "%s, %s, uuid=%s, bus=%s\n", $1, $2, ($3 == h[3] ? "as-native" : "differs"),
                       ($4 == h[4] ? "as-native" : "differs"); next } { print }' "$2"
+    elif grep -q "^$1: OK " "$2"; then
+        grep -m1 "^$1: OK " "$2"
     else
-        head -n 5 "$2"
+        tail -n 5 "$2"
     fi | redact
 }
 
@@ -238,6 +261,7 @@ bundle() {
     env+=", \"LD_LIBRARY_PATH=${RLIBDIR:+$RLIBDIR:}${CUDA_HOME:+$CUDA_HOME/lib64}\""
     env+=", \"NVTRACE_STATS=$2/st\", \"LD_PRELOAD=$WORK/libnvtrace.so\""
     [ -n "$RLIBDIR" ] && mounts+=", {\"destination\": \"/nvidia-userspace\", \"type\": \"bind\", \"source\": \"$TREE\", \"options\": [\"rbind\", \"ro\"]}"
+    [ -n "$TORCH_VENV" ] && mounts+=", {\"destination\": \"/torchenv\", \"type\": \"bind\", \"source\": \"$TORCH_VENV\", \"options\": [\"rbind\", \"ro\"]}"
     mounts+=", {\"destination\": \"$2\", \"type\": \"bind\", \"source\": \"$2\", \"options\": [\"rbind\", \"rw\"]}"
     mkdir -p "$WORK/bundle"
     cat > "$WORK/bundle/config.json" <<EOF

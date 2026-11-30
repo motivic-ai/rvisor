@@ -2522,3 +2522,92 @@ fn raft_auto_compaction_disabled_when_zero_and_single_node_noop() {
         );
     }
 }
+
+/// Planned explicit leadership transfer (`RaftDataLog::transfer_leadership(Some(target_id), ...)`)
+/// for node evacuation: target becomes leader, old leader steps down and redirects to target,
+/// committed writes survive intact, and lock fencing tokens remain strictly monotonic (`t2 > t1`).
+#[test]
+fn raft_explicit_transfer_leadership_for_evacuation() {
+    let cluster = RaftDataCluster::start_3node("explicit-transfer", WalDurability::InMemory, 1_000);
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let target_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != old_leader_id)
+        .expect("follower target");
+
+    let mut old_cli = cluster.replicas[&old_leader_id].client();
+    let ctr = old_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "evac", "hits"))
+        .expect("create counter")
+        .object_id;
+    let lock_obj = old_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "evac", "lease"))
+        .expect("create lock")
+        .object_id;
+
+    assert_eq!(old_cli.counter_add(ctr, 10, true).expect("counter_add"), 10);
+    let g1 = old_cli
+        .lock_acquire(lock_obj, "holder-1", LockMode::Exclusive, 5_000, 0)
+        .expect("acquire lock on old leader");
+    let t1 = g1.fencing_token;
+
+    let transferred = cluster.replicas[&old_leader_id]
+        .raft_log
+        .transfer_leadership(Some(target_id), Duration::from_secs(2))
+        .expect("transfer_leadership to explicit target");
+    assert_eq!(transferred, target_id);
+
+    // Wait briefly for target's leader status and ReadIndex barrier to settle.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if cluster.replicas[&target_id].raft_log.is_leader()
+            && !cluster.replicas[&old_leader_id].raft_log.is_leader()
+            && cluster.replicas[&target_id].raft_log.read_index().is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cluster.replicas[&target_id].raft_log.is_leader(),
+        "target node {target_id} should be leader after transfer"
+    );
+    assert!(
+        !cluster.replicas[&old_leader_id].raft_log.is_leader(),
+        "old leader node {old_leader_id} should have stepped down"
+    );
+
+    // Old leader must reject writes with NotLeader pointing to target.
+    let target_addr = cluster.replicas[&target_id].client_addr.clone();
+    match old_cli.counter_add(ctr, 1, true) {
+        Err(DataError::NotLeader { leader_addr, .. }) => {
+            assert_eq!(leader_addr, target_addr);
+        }
+        other => panic!("expected NotLeader redirect to {target_addr}, got {other:?}"),
+    }
+
+    // New leader has all prior writes and accepts new writes & strictly monotonic lock leases.
+    let mut target_cli = cluster.replicas[&target_id].client();
+    assert_eq!(target_cli.counter_get(ctr, false).expect("counter_get"), 10);
+    assert_eq!(
+        target_cli
+            .counter_add(ctr, 5, true)
+            .expect("counter_add on target"),
+        15
+    );
+
+    // Release or expire lock, then re-acquire on the new leader and assert t2 > t1.
+    target_cli
+        .lock_release(lock_obj, "holder-1", t1)
+        .expect("release lock on new leader");
+    let g2 = target_cli
+        .lock_acquire(lock_obj, "holder-2", LockMode::Exclusive, 5_000, 0)
+        .expect("acquire lock on new leader");
+    let t2 = g2.fencing_token;
+    assert!(
+        t2 > t1,
+        "fencing token must be strictly monotonic across transfer: t1={t1}, t2={t2}"
+    );
+}
