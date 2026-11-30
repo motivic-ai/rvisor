@@ -1125,6 +1125,164 @@ accounting off                               | 15919.92 [13379.27 .. 25266.30]
 
 ---
 
+## Shell Start-up: `bash` in the Stock Ubuntu Root, native | runsc | rvisor (`shell_runsc_bench`, issue 356)
+
+**Measured on a local scratch merge of two unmerged pull requests** (#430 `kernel-ubuntu-userland`, #422 `kernel-console-tty`) onto `main`: `main` alone cannot run stock dynamic `bash` (no `PT_INTERP` boot) and has no `--tty`. On `main` the bench still runs: the rvisor non-interactive cells fail with `dynamically linked ELF (PT_INTERP) passed to the static loader` and the interactive rvisor cells print `SKIP` (the flag is probed through `rvisor-warden --help`). Re-run once both are merged.
+
+The bench lives in this crate beside `snapshot_runsc_bench`; the end-to-end scoreboard in `rvisor-bench` is its eventual home, and devex can lift it there (issue 353).
+
+The same root, `cargo xtask fixtures --ubuntu` (Canonical `ubuntu-base-24.04.5`, 84 MB unpacked), used read-only by all three columns:
+- **native:** `unshare -Urm sh -c 'unset PWD; <bind the root onto itself, remount it read-only, rbind host /dev and /proc into it>; exec chroot' <root> /bin/bash ...`. Every native cell includes `unshare`, one `sh`, **four** `mount` execs and `chroot`; the native-only row "wrapper to `/bin/true`" times exactly that with `/bin/true` in place of `bash`, and it is most of each native start-up cell.
+- **runsc:** `runsc --platform=systrap --rootless --ignore-cgroups --network=none do -quiet -root <root> -cwd / /bin/bash ...`. That includes the rootless user-namespace re-exec, a gofer, the sandbox (sentry and its systrap stubs), an empty network namespace, a memory overlay over the root (`do` forces `--overlay2=all:memory`), and spec and state files in a temp directory (`do` ignores the global `--root` and uses `$TMPDIR/runsc-do*`, so `TMPDIR` is the bench's temp dir). It skips cgroups and any containerd or shim layer.
+- **rvisor:** `rvisor-warden --platform systrap [--tty] --rootfs <root> --run /bin/bash -- ...`. `--rootfs` copies the whole host directory into the sandbox's memory at start; this is a known cost being worked on (the image root is storage's path). Two rvisor-only rows split out its time: the same warden with `--rootfs` of the Ubuntu root and with an empty directory, each run to the exec failure of a missing path (host and sandbox init with and without the copy, no guest code). A third splits out its memory: the warden's PSS at the prompt of the same `bash -i` in a root holding only `bash`, `libtinfo`, `libc` and the dynamic loader copied from the image (no rc files, so the marker goes in through `PS1`).
+
+How each row is taken:
+- Every column gets the same environment (`PATH`, `HOME=/root`, `TERM=vt100`, empty `HISTFILE`, `TMPDIR=<bench temp dir>`, `debian_chroot=<marker>`) and nothing else (the native wrapper unsets the `PWD` its `sh` would export). The image's rc files set `PS1` themselves, so the marker goes in through `debian_chroot`, which they put at the front of the prompt: the prompt is detected as the first `(<marker>)` on the terminal, with the rc files run unmodified.
+- Non-interactive rows: spawn to exit, stdin `/dev/null`, output to files, exit 0 required.
+- Interactive rows: `setsid -w -c <command> -i` with stdin, stdout and stderr on a host pty this test opens (rvisor: the warden's stderr goes to a file and the guest's to its own pty), so `bash` has a controlling terminal and job control in all three. The prompt time is spawn to the arrival of the read that completes the marker, stamped by a thread blocked in `read`. Then `exit\r` is written and the exit row is that write to the reap of the spawned process.
+- Process exit is found by polling `try_wait` every 100 µs, so the spawn-to-exit and `exit` rows carry up to about 0.1 ms plus sleep overshoot under load. That matters only for native `exit` (under 1 ms).
+- One discarded warm-up iteration runs every column first, then each of the `N = 20` iterations runs every column once, the column order rotated by one per iteration. Every sample is a fresh process, and the host page cache is warm for all three.
+- PSS and round trips come from one more interactive session per column after the cold runs: at the prompt, PSS is summed from `smaps_rollup` over the spawned process and all its descendants (`pss_detail` breaks it down by name: for runsc the `runsc` CLI, its `exe` re-exec and gofer, the `gvisor_sentry` processes and `runsc-fd-parkin`; for rvisor the warden and its stub). PSS counts mapped pages only; the memfd figure is listed beside it and is not additive. Then 50 times `echo rt<i>""z\r` is written and the time to the `rt<i>z\r\n` output line is taken (the echoed input does not match), waiting for the next prompt each time.
+- After the table, the bench prints the copy row's median as a share of each rvisor start-up median. Those are medians of separate samples, so a share can exceed 100 %.
+
+- **Command:** `cargo test --release -p rvisor-warden --test shell_runsc_bench -- --ignored --nocapture --test-threads=1`, run 3 times back to back (`timeout 1800` around each). `RVISOR_SHELL_BENCH_N` changes the number of cold runs.
+- **Commits:** harness `e65b23b` on `kernel-shell-bench`. The runs used a scratch tree: `main` `eeb5283` merged with `kernel-ubuntu-userland` `040032d` (#430, merge `3492ebf`), then with `kernel-console-tty` `8e22553` (#422, merge `828502e`), then the bench file from `kernel-shell-bench` added (`be66257`). Two conflicts were resolved by hand: the `rustix` comment in the root `Cargo.toml` (took `main`'s, which already has `termios` and `pty`), and the `std::sync` import at the top of `rvisor-kernel-sys/src/process.rs` (both sides' names). The scratch branch is local and not pushed.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Comparator:** `runsc version release-20261123.2`, `--platform=systrap` (`kvm` not measured: `/dev/kvm` here is nested)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`, nested virtualisation. Shared with other agents' builds.
+- **Host load:** 1-minute load average 31.5 to 53.4 on 32 threads across the three runs (printed at the start and end of each run).
+- **Exit status:** `0` for each of the 3 runs (`1 passed; 0 failed; 1 filtered out`), every cell filled, no failures.
+
+### Raw Output (Run 1 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=53.38 51.85 47.99 loadavg_end=41.84 49.25 47.25 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.5 ms (6.6 / 16.0 / 28.5) | 63.8 ms (51.4 / 85.6 / 91.8) | 168.8 ms (142.0 / 320.9 / 348.8) |
+| `bash -lc true`, spawn to exit | 10.7 ms (8.3 / 22.4 / 33.2) | 102.1 ms (83.9 / 135.8 / 183.8) | 212.8 ms (172.7 / 494.5 / 563.9) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.9 ms (8.8 / 29.4 / 42.8) | 95.6 ms (77.8 / 127.1 / 172.5) | 193.6 ms (160.8 / 479.6 / 545.0) |
+| `bash -i`, `exit` sent to process exit | 0.8 ms (0.6 / 1.2 / 7.3) | 10.4 ms (6.3 / 18.5 / 26.4) | 14.0 ms (7.0 / 38.0 / 48.9) |
+| PSS at the prompt, whole process tree (one sample) | 4.0 MiB | 56.8 MiB | 93.4 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.15 ms (0.12 / 0.18 / 0.21) | 2.37 ms (1.70 / 2.82 / 3.69) | 0.52 ms (0.40 / 0.63 / 1.18) |
+| native wrapper to `/bin/true` (inside every native cell) | 8.9 ms (6.6 / 19.3 / 25.2) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 172.5 ms (132.3 / 237.0 / 255.5) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 6.8 ms (6.0 / 9.9 / 20.4) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.2 MiB |
+
+pss_detail Native (MiB): bash x1 4.0, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 12.4, gvisor_sentry x8 39.7, runsc x1 4.7, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.4, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.2, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 102 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 81 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 89 %
+```
+
+### Raw Output (Run 2 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=41.84 49.25 47.25 loadavg_end=37.10 47.51 46.72 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.0 ms (6.3 / 10.7 / 12.0) | 68.3 ms (51.4 / 118.2 / 252.9) | 217.1 ms (147.2 / 315.3 / 379.2) |
+| `bash -lc true`, spawn to exit | 10.2 ms (7.9 / 12.4 / 13.0) | 113.6 ms (85.7 / 143.4 / 243.2) | 220.6 ms (188.4 / 348.6 / 433.1) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.5 ms (8.4 / 14.1 / 14.5) | 116.6 ms (86.7 / 134.2 / 176.6) | 205.3 ms (171.9 / 294.2 / 565.4) |
+| `bash -i`, `exit` sent to process exit | 0.8 ms (0.6 / 1.0 / 1.3) | 13.6 ms (7.1 / 24.1 / 26.9) | 15.1 ms (7.3 / 23.7 / 47.8) |
+| PSS at the prompt, whole process tree (one sample) | 3.9 MiB | 43.0 MiB | 93.5 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.16 ms (0.13 / 0.22 / 0.26) | 3.02 ms (1.12 / 3.63 / 4.23) | 0.51 ms (0.38 / 0.64 / 1.13) |
+| native wrapper to `/bin/true` (inside every native cell) | 7.8 ms (6.5 / 10.5 / 12.5) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 177.4 ms (141.9 / 216.3 / 247.5) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 7.4 ms (6.2 / 12.2 / 15.9) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.1 MiB |
+
+pss_detail Native (MiB): bash x1 3.9, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 10.8, gvisor_sentry x8 28.1, runsc x1 4.1, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.5, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.1, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 82 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 80 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 86 %
+```
+
+### Raw Output (Run 3 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=37.10 47.51 46.72 loadavg_end=31.45 45.04 45.92 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.1 ms (6.5 / 10.9 / 12.0) | 66.2 ms (49.8 / 104.7 / 119.0) | 190.7 ms (140.1 / 245.6 / 299.1) |
+| `bash -lc true`, spawn to exit | 10.0 ms (7.9 / 12.3 / 13.2) | 111.2 ms (80.6 / 156.2 / 609.8) | 227.3 ms (163.2 / 284.8 / 299.3) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.2 ms (8.1 / 14.5 / 16.1) | 110.8 ms (77.1 / 121.9 / 184.1) | 210.7 ms (165.9 / 416.8 / 626.5) |
+| `bash -i`, `exit` sent to process exit | 0.9 ms (0.6 / 1.3 / 6.4) | 10.6 ms (6.2 / 37.9 / 194.2) | 15.3 ms (6.7 / 24.7 / 50.4) |
+| PSS at the prompt, whole process tree (one sample) | 4.0 MiB | 57.3 MiB | 93.4 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.16 ms (0.07 / 0.29 / 2.55) | 1.96 ms (1.26 / 4.99 / 9.74) | 0.58 ms (0.34 / 6.34 / 20.37) |
+| native wrapper to `/bin/true` (inside every native cell) | 8.2 ms (6.5 / 10.8 / 14.2) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 174.2 ms (131.8 / 212.5 / 222.3) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 7.5 ms (6.0 / 10.6 / 208.9) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.1 MiB |
+
+pss_detail Native (MiB): bash x1 4.0, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 12.6, gvisor_sentry x8 39.9, runsc x1 4.8, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.4, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.1, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 91 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 77 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 83 %
+```
+
+### Spread Across the 3 Runs (medians per run)
+
+| Row | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true` | 8.5 / 8.0 / 8.1 ms | 63.8 / 68.3 / 66.2 ms | 168.8 / 217.1 / 190.7 ms |
+| `bash -lc true` | 10.7 / 10.2 / 10.0 ms | 102.1 / 113.6 / 111.2 ms | 212.8 / 220.6 / 227.3 ms |
+| `bash -i` to prompt | 10.9 / 10.5 / 10.2 ms | 95.6 / 116.6 / 110.8 ms | 193.6 / 205.3 / 210.7 ms |
+| `exit` to process exit | 0.8 / 0.8 / 0.9 ms | 10.4 / 13.6 / 10.6 ms | 14.0 / 15.1 / 15.3 ms |
+| PSS at the prompt (one sample) | 4.0 / 3.9 / 4.0 MiB | 56.8 / 43.0 / 57.3 MiB | 93.4 / 93.5 / 93.4 MiB |
+| `echo` round trip | 0.15 / 0.16 / 0.16 ms | 2.37 / 3.02 / 1.96 ms | 0.52 / 0.51 / 0.58 ms |
+| native wrapper to `/bin/true` | 8.9 / 7.8 / 8.2 ms | — | — |
+| warden init + root copy | — | — | 172.5 / 177.4 / 174.2 ms |
+| warden init, empty root | — | — | 6.8 / 7.4 / 7.5 ms |
+| PSS at the prompt, `bash`-only root | — | — | 14.2 / 14.1 / 14.1 MiB |
+| copy row as a share of `bash -c` / `bash -lc` / to prompt | — | — | 102 / 81 / 89 %; 82 / 80 / 86 %; 91 / 77 / 83 % (runs 1; 2; 3) |
+
+### What It Decides and What It Does Not
+
+Only gaps that hold in every run, with the per-run medians of one column all on one side of the other's, count here; where the spread of those medians is wider than the gap, nothing is decided. Individual samples overlap in several rows (the host was loaded).
+
+1. **rvisor reaches the prompt and runs every scenario** on the scratch merge: `bash -c`, `bash -lc` (with `/etc/profile`, `/etc/profile.d` and `locale-check`), `bash -i` with job control on a pty, `exit`, and 50 commands in one session, 20 cold runs each, no failure.
+2. **Decided: rvisor's start-up is slower than runsc's** in every run and every start-up row. The ratio is not settled: here rvisor took 1.8 to 3.2 times as long as runsc (per-run medians: `bash -c` 2.6 to 3.2, `bash -lc` 1.9 to 2.1, to the prompt 1.8 to 2.0) at load 31 to 53. The superseded record below measured 2.1 to 3.6 at load 36 to 55, and a reviewer's run at load 65 to 68 measured 3.2 to 4.7. The ratio grows with host load and is not settled until it is taken on a quiet host.
+3. **The `--rootfs` copy is most of rvisor's start-up time.** The warden's init with the Ubuntu root copied takes 172 to 177 ms (median per run) and with an empty root 7 to 8 ms. As a share of the start-up medians, the copy row is 82 to 102 % of `bash -c`, 77 to 81 % of `bash -lc` and 83 to 89 % of the time to the prompt. These are separate samples, not a split of one run, so what is left (guest boot of `bash` itself) is not measured here and is not derived. The image root (`RootSource::Image`, storage's path) mounts an `ExtentFs` instead of copying the tree at start; the next number to take is this bench on it.
+4. **Decided: the root copy is most of rvisor's memory at the prompt.** The warden's PSS is 93.4 to 93.5 MiB with the Ubuntu root and 14.1 to 14.2 MiB with a root of `bash` and its libraries only, at the same prompt of the same binary. The Ubuntu-root number also includes the rc files having run, so the 79 MiB difference is the root copy plus whatever those scripts leave mapped. runsc is 43.0 to 57.3 MiB, native 3.9 to 4.0 MiB. **Decided: with the Ubuntu root, rvisor's PSS is higher than runsc's.** With the `bash`-only root it is below runsc's, but runsc was not run on that root, so that is not a comparison.
+5. **Decided: rvisor's terminal round trip is lower than runsc's**: `echo` median 0.51 to 0.58 ms against 1.96 to 3.02 ms in every run (native 0.15 to 0.16 ms). This is one session per run; per-sample ranges overlap (rvisor's maximum is 20.37 ms in run 3).
+6. **Not decided: `exit` to process exit.** rvisor's median is above runsc's in all 3 runs (14.0 to 15.3 ms against 10.4 to 13.6 ms), but the gap (1.5 to 4.7 ms) is not wider than runsc's spread of medians (3.2 ms), and in the superseded record the order flipped in one run.
+7. **Native is mostly the harness**: the wrapper to `/bin/true` takes 7.8 to 8.9 ms against 8.0 to 8.5 ms for `bash -c true`. The native column shows what the namespace and mount set-up costs, not what `bash` costs; runsc and rvisor are compared with each other, not with that.
+8. **Not verified here:** an idle host, bare metal (WSL2 here, nested virtualisation), `runsc --platform=kvm`, rvisor's other platforms, the image root instead of `--rootfs` (#273 and #430 were not on `main` when this ran), a cold host page cache, `main` once #430 and #422 are merged (this record is a scratch merge), and arm64.
+
+### Superseded: First Record (harness `0e6bc11`, scratch `b059332` on `main` `3b9de55`)
+
+Superseded by the runs above. It had a different harness: no warm-up iteration, the native guest saw an extra `PWD`, `runsc do` state went to `/tmp`, and there were no wrapper or `bash`-only rows. Its raw output is in this file's history at `1c5a7df`. Medians per run, at load 36.0 to 54.8:
+
+| Row | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true` | 9.7 / 11.7 / 7.4 ms | 83.6 / 73.1 / 53.4 ms | 291.9 / 224.5 / 155.1 ms |
+| `bash -lc true` | 12.8 / 13.3 / 8.8 ms | 144.0 / 117.8 / 88.6 ms | 503.1 / 252.4 / 184.4 ms |
+| `bash -i` to prompt | 13.0 / 15.9 / 9.0 ms | 144.6 / 105.9 / 83.7 ms | 523.9 / 330.0 / 176.6 ms |
+| `exit` to process exit | 0.9 / 0.9 / 0.6 ms | 22.4 / 13.0 / 7.5 ms | 26.3 / 21.2 / 7.1 ms |
+| PSS at the prompt | 4.0 / 3.9 / 3.9 MiB | 57.3 / 56.5 / 35.3 MiB | 93.4 / 93.4 / 93.5 MiB |
+| `echo` round trip | 0.09 / 0.14 / 0.16 ms | 2.10 / 2.17 / 2.11 ms | 0.81 / 0.50 / 0.66 ms |
+| warden init + root copy | — | — | 230.4 / 215.3 / 146.7 ms |
+| warden init, empty root | — | — | 10.3 / 8.6 / 6.3 ms |
+
+---
+
 ## Signal round trip with live vector registers (`signal_cost`, issue 384, PR 466)
 
 `fixtures/xsave_signals.rs bench 10000` sends 10,000 `tgkill(SIGUSR1)` to itself from an inline site, with the widest vector registers live (`zmm0-31`, `k0-7` and MXCSR on this host). Each signal goes to an empty handler and returns through `rt_sigreturn`. The guest reports the mean nanoseconds per round trip from `CLOCK_MONOTONIC`. Each run measures, in this order:
