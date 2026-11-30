@@ -1198,6 +1198,13 @@ pub struct CommittedWorkerHandover {
 }
 
 #[cfg(unix)]
+fn propagate_socket_timeouts(from: &UnixStream, to: &UnixStream) -> io::Result<()> {
+    to.set_read_timeout(from.read_timeout()?)?;
+    to.set_write_timeout(from.write_timeout()?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
 impl StandbyHandoverSession {
     /// Receive the handover envelope + FDs on `handover_sock` and, if the active worker transferred
     /// a standby switch socket (`standby_switch_fd_count == 1`), run Phase 1 switch prepare in
@@ -1215,6 +1222,7 @@ impl StandbyHandoverSession {
                             .into(),
                     )
                 })?;
+                propagate_socket_timeouts(handover_sock, &switch_sock)?;
                 let standby_net = StandbyWorkerNet::prepare_from_peer(
                     cfg,
                     worker_id,
@@ -1258,6 +1266,7 @@ impl StandbyHandoverSession {
         )?;
         let net = match (self.standby_net, self.standby_switch_sock) {
             (Some(standby_net), Some(switch_sock)) => {
+                propagate_socket_timeouts(handover_sock, &switch_sock)?;
                 Some(standby_net.commit_from_peer(&switch_sock)?)
             }
             _ => None,

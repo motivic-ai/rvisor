@@ -258,9 +258,9 @@ impl WorkerNet {
         switch_sock: &UnixStream,
     ) -> Result<UpgradeCommitSummary, SwitchUpgradeError> {
         self.stop();
-        let summary = self.switch.commit_upgrade_handover(switch_sock)?;
+        let result = self.switch.commit_upgrade_handover(switch_sock);
         self.lock_attached().clear();
-        Ok(summary)
+        result
     }
 
     /// Stop the switch event loop and join the `worker-switch` dataplane thread.

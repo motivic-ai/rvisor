@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -32,10 +33,11 @@ use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
 use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
+use rvisor_ring::{NicFrameMeta as RingNicMeta, RingError};
 use rvisor_worker::live_upgrade::{
     HandoverAck, HandoverEnvelope, HandoverJobRecord, StandbyHandoverSession, UpgradeError,
-    WorkerUpgradeCoordinator, WorkerUpgradeState, send_handover_ack,
+    WorkerUpgradeCoordinator, WorkerUpgradeState, recv_handover_ack, send_handover_ack,
+    send_handover_request,
 };
 use rvisor_worker::net::{NetConfig, WorkerNet};
 use rvisor_worker_switch::{
@@ -697,5 +699,150 @@ fn fail_closed_on_mismatched_tunnel_key_rolls_back_cleanly() {
 
     drop(sb_a);
     drop(sb_b);
+    active_net.stop();
+}
+
+fn assert_switch_timeout_error(err: UpgradeError) {
+    match err {
+        UpgradeError::SwitchUpgrade(SwitchUpgradeError::Ring(RingError::Io(io_err)))
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected switch socket timeout error, got {other:?}"),
+    }
+}
+
+#[test]
+fn standby_prepare_propagates_handover_timeout_to_switch_socket() {
+    let cfg = test_net_config();
+    let worker_id = 80;
+    let region_id = 3;
+    let tunnel_key = [0x77; 32];
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let (active_switch_sock, standby_switch_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+    let timeout = Duration::from_millis(150);
+    standby_handover_sock
+        .set_read_timeout(Some(timeout))
+        .unwrap();
+    standby_handover_sock
+        .set_write_timeout(Some(timeout))
+        .unwrap();
+
+    let envelope = HandoverEnvelope {
+        worker_id,
+        lease_term: LeaseTerm(1),
+        highest_leader_term: LeaderTerm(1),
+        worker_binary_version: 2026_1130,
+        listen_fd_count: 1,
+        standby_switch_fd_count: 1,
+        jobs: Vec::new(),
+    };
+    let fds = [listener.as_fd(), standby_switch_sock.as_fd()];
+    send_handover_request(&active_handover_sock, &envelope, &fds).unwrap();
+    drop(standby_switch_sock);
+
+    // Keep `active_switch_sock` open without sending Phase 1 prepare.
+    let started = Instant::now();
+    let err = match StandbyHandoverSession::prepare(
+        &standby_handover_sock,
+        Some((&cfg, worker_id, region_id, tunnel_key)),
+    ) {
+        Ok(_) => panic!("standby prepare must time out when active stalls"),
+        Err(err) => err,
+    };
+    let elapsed = started.elapsed();
+
+    assert_switch_timeout_error(err);
+    assert!(
+        elapsed >= timeout && elapsed < Duration::from_secs(2),
+        "expected prepare timeout near {timeout:?}, took {elapsed:?}"
+    );
+
+    drop(active_switch_sock);
+}
+
+#[test]
+fn standby_commit_refreshes_handover_timeout_on_switch_socket() {
+    let cfg = test_net_config();
+    let worker_id = 81;
+    let region_id = 3;
+    let tunnel_key = [0x88; 32];
+
+    let active_net =
+        WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let (active_switch_sock, standby_switch_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+    // Start with a generous timeout during Phase 1 prepare, then shorten it before Phase 2 commit
+    // to verify `accept_and_commit` refreshes timeouts onto `switch_sock`.
+    standby_handover_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    standby_handover_sock
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let envelope = HandoverEnvelope {
+        worker_id,
+        lease_term: LeaseTerm(2),
+        highest_leader_term: LeaderTerm(2),
+        worker_binary_version: 2026_1130,
+        listen_fd_count: 1,
+        standby_switch_fd_count: 1,
+        jobs: Vec::new(),
+    };
+    let fds = [listener.as_fd(), standby_switch_sock.as_fd()];
+    send_handover_request(&active_handover_sock, &envelope, &fds).unwrap();
+    drop(standby_switch_sock);
+
+    let standby_cfg = cfg.clone();
+    let commit_timeout = Duration::from_millis(150);
+    let standby_thread = thread::spawn(move || {
+        let session = StandbyHandoverSession::prepare(
+            &standby_handover_sock,
+            Some((&standby_cfg, worker_id, region_id, tunnel_key)),
+        )
+        .expect("standby prepare");
+
+        standby_handover_sock
+            .set_read_timeout(Some(commit_timeout))
+            .unwrap();
+        standby_handover_sock
+            .set_write_timeout(Some(commit_timeout))
+            .unwrap();
+
+        let started = Instant::now();
+        let err = match session.accept_and_commit(
+            &standby_handover_sock,
+            std::process::id(),
+            2026_1201,
+        ) {
+            Ok(_) => panic!("standby commit must time out when active stalls"),
+            Err(err) => err,
+        };
+        (err, started.elapsed())
+    });
+
+    active_net
+        .prepare_live_upgrade(&active_switch_sock)
+        .expect("active Phase 1 prepare");
+    let ack = recv_handover_ack(&active_handover_sock).expect("receive accepted ack");
+    assert!(matches!(ack, HandoverAck::Accepted { .. }));
+
+    // Hold `active_switch_sock` open without sending Phase 2 commit until standby times out.
+    let (err, elapsed) = standby_thread.join().expect("join standby thread");
+    assert_switch_timeout_error(err);
+    assert!(
+        elapsed >= commit_timeout && elapsed < Duration::from_secs(2),
+        "expected commit timeout near {commit_timeout:?}, took {elapsed:?}"
+    );
+
+    drop(active_switch_sock);
     active_net.stop();
 }
