@@ -7,6 +7,7 @@
 //! (`rvisor-warden-snapshot`, M3 Packages S1, S4, S5a, S5b, S9 & Issue #100).
 
 pub mod capture;
+pub mod cpu_compat;
 pub mod error;
 pub mod extent_tree;
 pub mod handover;
@@ -21,6 +22,11 @@ pub use capture::{
     FrozenExtentHold, FrozenSnapshot, InMemoryForkResult, LazyBackedRange, SnapshotCommitStats,
     SnapshotEngine, SnapshotLineage, SnapshotTableSource, TableLineage, TableSource,
     TransientSecretsProvider, alloc_family_id,
+};
+pub use cpu_compat::{
+    ARM64_CPU_FEATURES_WIRE_LEN, GUEST_CPU_TAG_ARM64, GUEST_CPU_TAG_X86_64, GuestCpuFeatures,
+    X86_64_CPU_FEATURES_WIRE_LEN, validate_capture_pac_policy, validate_pac_capture_allowed,
+    validate_restore_cpu_compat,
 };
 pub use error::SnapshotError;
 pub use extent_tree::{
