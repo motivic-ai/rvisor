@@ -284,9 +284,12 @@ where
         }
         let job_id = job_id
             .map(|v| {
-                v.to_str()
-                    .and_then(parse_job_id)
-                    .ok_or_else(|| format!("invalid `--job-id {}`: expected `<shard>:<sequence>`", v.to_string_lossy()))
+                v.to_str().and_then(parse_job_id).ok_or_else(|| {
+                    format!(
+                        "invalid `--job-id {}`: expected `<shard>:<sequence>`",
+                        v.to_string_lossy()
+                    )
+                })
             })
             .transpose()?;
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
