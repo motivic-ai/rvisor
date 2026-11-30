@@ -22,7 +22,7 @@ use rvisor_kernel_table::{
     DeferredList, GlobalLock, Handle, OwnershipState, Plain, QuiescenceDomain, held_lock_count,
 };
 use rvisor_kernel_task::{
-    ClockId, DeferredAction, RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP,
+    ClockId, ClockRebase, DeferredAction, RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP,
     RESTART_FLAG_DEADLINE_ARMED, RESTART_FLAG_SAVED_SIGMASK, RestartKind, RestartRecord,
     SleepResult, TaskHandleSet, TaskTables, WaitKind, WaitResult, WakeKind, timespec_to_nanos,
 };
@@ -180,7 +180,7 @@ fn r4_restart_record_column_stores_pins_progress_and_absolute_expiry() {
     let pinned_fd0 = Handle::<FileDescription>::from_raw_parts(42, 17);
     let pinned_fd1 = Handle::<FileDescription>::from_raw_parts(99, 23);
     let pinned_wq = Handle::<WaitQueue>::from_raw_parts(7, 3);
-    let deadline = ClockId::Monotonic.deadline_after(5_000_000_000);
+    let deadline = ClockRebase::new().deadline_after(ClockId::Monotonic, 5_000_000_000);
     let saved_mask = SigSet::of(SIGUSR1).union(SigSet::of(SIGTERM));
 
     // Arm restart record before blocking.
@@ -682,7 +682,7 @@ fn r4_clocks_and_interruptible_sleep_via_host() {
         .unwrap();
     let mut owner = spawned.owner;
     let start_ns = ClockId::Monotonic.now_nanos();
-    let dl = ClockId::Monotonic.deadline_after(25_000_000); // 25 ms
+    let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 25_000_000); // 25 ms
     let res = tasks.sleep_interruptible(&mut owner, &mut thread, dl, SYS_NANOSLEEP);
     assert_eq!(res, SleepResult::Completed);
     let end_ns = ClockId::Monotonic.now_nanos();
@@ -699,7 +699,7 @@ fn r4_clocks_and_interruptible_sleep_via_host() {
     {
         let task_h = spawned.task;
         let tg_h = spawned.thread_group;
-        let dl_long = ClockId::Monotonic.deadline_after(3_000_000_000); // 3 s
+        let dl_long = ClockRebase::new().deadline_after(ClockId::Monotonic, 3_000_000_000); // 3 s
 
         let s_tasks = Arc::clone(&tasks);
         let s_domain = Arc::clone(&domain);
@@ -787,7 +787,7 @@ fn r4_clocks_and_interruptible_sleep_via_host() {
     // 5. CLOCK_REALTIME jump immediately satisfies an armed CLOCK_REALTIME absolute deadline.
     {
         let task_h = spawned.task;
-        let rt_dl = ClockId::Realtime.deadline_after(10_000_000_000); // +10 s wall clock
+        let rt_dl = ClockRebase::new().deadline_after(ClockId::Realtime, 10_000_000_000); // +10 s wall clock
         let s_tasks = Arc::clone(&tasks);
         let jumper = thread::spawn(move || {
             while !s_tasks.waiters().is_in_interruptible_wait(task_h) {

@@ -19,7 +19,7 @@ pub const SYSINFO_SIZE: usize = 112;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let mut buf = [0u8; SYSINFO_SIZE];
-    let uptime = ClockId::Boottime.now_nanos() / 1_000_000_000;
+    let uptime = ctx.tasks.now_nanos(ClockId::Boottime) / 1_000_000_000;
     let procs = ctx.tasks.alive_tasks().len().min(u16::MAX as usize) as u16;
     buf[0..8].copy_from_slice(&uptime.to_le_bytes());
     buf[32..40].copy_from_slice(&SANDBOX_TOTAL_RAM.to_le_bytes());

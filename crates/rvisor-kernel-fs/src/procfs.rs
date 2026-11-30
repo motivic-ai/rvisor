@@ -24,12 +24,11 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{AddressSpace, FileDescription, Task, ThreadGroup};
 use rvisor_kernel_frames::PAGE_SIZE;
 use rvisor_kernel_mm::VmaInfo;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
-use rvisor_kernel_task::TaskTables;
+use rvisor_kernel_task::{ClockId, TaskTables};
 
 use crate::abi::{
     DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG, major, minor,
@@ -755,9 +754,9 @@ pub struct ProcFsConfig {
     pub total_memory_bytes: u64,
     /// Kernel banner reported by `/proc/version`.
     pub kernel_version: String,
-    /// Optional monotonic boot timestamp override (`None` captures `host().monotonic_nanos()`).
+    /// Optional monotonic boot timestamp override (`None` uses rebased `CLOCK_BOOTTIME` directly).
     pub boot_monotonic_ns: Option<u64>,
-    /// Optional realtime boot timestamp override (`None` captures `host().realtime_nanos()`).
+    /// Optional realtime boot timestamp override (`None` derives `btime` from rebased `CLOCK_REALTIME - CLOCK_BOOTTIME`).
     pub boot_realtime_ns: Option<u64>,
     /// Maximum cached dentries in `procfs` before automatic unpinned eviction runs.
     pub max_cached_dentries: usize,
@@ -873,7 +872,7 @@ struct ProcContext {
     arm64_hwcap2: u64,
     kernel_version: String,
     boot_monotonic_ns: u64,
-    boot_realtime_secs: u64,
+    boot_realtime_secs: Option<u64>,
     tasks: Arc<TaskTables>,
     stats: Arc<dyn ProcSystemStats>,
     mounts: Option<Arc<dyn ProcMountsProvider>>,
@@ -1336,7 +1335,7 @@ impl ProcContext {
     }
 
     fn format_uptime(&self, out: &mut Vec<u8>) {
-        let now_ns = host().monotonic_nanos();
+        let now_ns = self.tasks.now_nanos(ClockId::Boottime);
         let elapsed_ns = now_ns.saturating_sub(self.boot_monotonic_ns);
         let total_cs = elapsed_ns / 10_000_000;
         let secs = total_cs / 100;
@@ -1348,16 +1347,22 @@ impl ProcContext {
     }
 
     fn format_stat(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
-        let now_ns = host().monotonic_nanos();
-        let elapsed_ticks = now_ns.saturating_sub(self.boot_monotonic_ns) / 10_000_000;
+        let now_ns = self.tasks.now_nanos(ClockId::Boottime);
+        let elapsed_ns = now_ns.saturating_sub(self.boot_monotonic_ns);
+        let elapsed_ticks = elapsed_ns / 10_000_000;
         let total_idle = elapsed_ticks.saturating_mul(self.num_cpus as u64);
+        let btime = self.boot_realtime_secs.unwrap_or_else(|| {
+            let realtime_secs = self.tasks.now_nanos(ClockId::Realtime) / 1_000_000_000;
+            let boottime_secs = elapsed_ns / 1_000_000_000;
+            realtime_secs.saturating_sub(boottime_secs)
+        });
         let _ = writeln!(out, "cpu  0 0 0 {total_idle} 0 0 0 0 0 0");
         for cpu in 0..self.num_cpus {
             let _ = writeln!(out, "cpu{cpu} 0 0 0 {elapsed_ticks} 0 0 0 0 0 0");
         }
         let _ = writeln!(out, "intr 0");
         let _ = writeln!(out, "ctxt {}", self.stats.context_switches());
-        let _ = writeln!(out, "btime {}", self.boot_realtime_secs);
+        let _ = writeln!(out, "btime {btime}");
         let live_procs = self.live_tgids(thread).len() as u64;
         let processes = self.stats.total_forks().max(live_procs).max(1);
         let procs_running = (self.tasks.alive_tasks().len() as u64).max(1);
@@ -2483,13 +2488,8 @@ impl ProcFs {
         config: ProcFsConfig,
     ) -> Result<Self, Errno> {
         let num_cpus = config.num_cpus.max(1);
-        let boot_monotonic_ns = config
-            .boot_monotonic_ns
-            .unwrap_or_else(|| host().monotonic_nanos());
-        let boot_realtime_secs = config
-            .boot_realtime_ns
-            .unwrap_or_else(|| host().realtime_nanos())
-            / 1_000_000_000;
+        let boot_monotonic_ns = config.boot_monotonic_ns.unwrap_or(0);
+        let boot_realtime_secs = config.boot_realtime_ns.map(|ns| ns / 1_000_000_000);
 
         let (stats, default_stats): (
             Arc<dyn ProcSystemStats>,
