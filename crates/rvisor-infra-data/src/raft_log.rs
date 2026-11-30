@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::MemoryStore;
@@ -23,6 +24,7 @@ use crate::service::{DataService, DataServiceConfig};
 use crate::util::ManualClock;
 
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
+type CompactionStatusProvider = Box<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
 
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-data`.
 ///
@@ -33,6 +35,7 @@ pub struct DataRaftStateMachine {
     state: DataService,
     last_applied_index: u64,
     last_applied_term: LeaderTerm,
+    applied_bytes: Arc<AtomicU64>,
 }
 
 impl Default for DataRaftStateMachine {
@@ -71,6 +74,7 @@ impl DataRaftStateMachine {
             state,
             last_applied_index: 0,
             last_applied_term: LeaderTerm(0),
+            applied_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -82,6 +86,16 @@ impl DataRaftStateMachine {
     /// Highest Raft leader term observed by this state machine.
     pub fn last_applied_term(&self) -> LeaderTerm {
         self.last_applied_term
+    }
+
+    /// Monotonic counter of Raft log payload bytes applied to this state machine.
+    pub fn applied_bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.applied_bytes)
+    }
+
+    /// Total Raft log payload bytes applied to this state machine.
+    pub fn applied_bytes(&self) -> u64 {
+        self.applied_bytes.load(Ordering::Relaxed)
     }
 
     /// Borrow the underlying deterministic [`DataService`] for read-only inspection via
@@ -97,6 +111,8 @@ impl StateMachine for DataRaftStateMachine {
             return Vec::new();
         }
         self.last_applied_index = index;
+        self.applied_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         if term > self.last_applied_term {
             self.last_applied_term = term;
             self.state.on_leader_term_change(term);
@@ -151,6 +167,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
+    compaction_status_provider: Option<CompactionStatusProvider>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -173,6 +190,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             log,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: None,
+            compaction_status_provider: None,
         }
     }
 
@@ -341,10 +359,21 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 })?;
             res.map_err(DataError::InternalError)
         });
+        let applied_bytes = node.query_state(|sm| sm.applied_bytes_counter()).ok();
+        let status_node = Arc::clone(&node);
+        let status_provider: CompactionStatusProvider = Box::new(move || {
+            let applied_index = status_node.applied_index();
+            let snapshot_index = status_node.snapshot_index();
+            let bytes = applied_bytes
+                .as_ref()
+                .map_or(0, |c| c.load(Ordering::Relaxed));
+            (applied_index, snapshot_index, bytes)
+        });
         Self {
             log: node,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
+            compaction_status_provider: Some(status_provider),
         }
     }
 }
@@ -437,6 +466,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             Some(provider) => Ok(Some(provider()?)),
             None => Ok(None),
         }
+    }
+
+    fn compaction_status(&self) -> Option<(u64, u64, u64)> {
+        self.compaction_status_provider.as_ref().map(|p| p())
     }
 }
 

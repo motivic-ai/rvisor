@@ -21,3 +21,7 @@ rvisor-worker-pager = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "overlay_patch_scaling"
+harness = false

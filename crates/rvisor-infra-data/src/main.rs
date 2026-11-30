@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::{
-    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DataLog, DataRaftStateMachine,
-    DataServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog,
-    RaftDataLog, SystemClock, write_addr_file,
+    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DataLog,
+    DataRaftStateMachine, DataServer, DataService, DataServiceConfig, DurabilityMode,
+    ListenEndpoint, LocalWalDataLog, RaftDataLog, SystemClock, write_addr_file,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
@@ -53,6 +53,7 @@ struct CliArgs {
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
     max_connections: usize,
+    raft_compact_bytes: u64,
 }
 
 fn usage() -> &'static str {
@@ -77,7 +78,8 @@ fn usage() -> &'static str {
        --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\
        --raft-lease-reads               Serve linearizable leader reads via sound leader leases when active (default: enabled)\n\
        --no-raft-lease-reads            Disable leader leases and always pay a ReadIndex round per linearizable read\n\
-       --raft-lease-margin-ms <ms>      Leader lease safety margin in ms (default: 30; must be in 2..120 with lease reads)\n\n\
+       --raft-lease-margin-ms <ms>      Leader lease safety margin in ms (default: 30; must be in 2..120 with lease reads)\n\
+       --raft-compact-bytes <bytes>     Automatic Raft log compaction threshold in applied bytes (default: 67108864; 0 disables)\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
@@ -121,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
+    let mut raft_compact_bytes = DEFAULT_RAFT_COMPACT_BYTES;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -200,6 +203,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --raft-lease-margin-ms `{v}`"))?;
                 raft_lease_margin_ms = Some(ms);
+            }
+            "--raft-compact-bytes" => {
+                let v = next_val()?;
+                raft_compact_bytes = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --raft-compact-bytes `{v}`"))?;
             }
             "--remote-region" => {
                 let spec = next_val()?;
@@ -313,6 +322,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         remote_regions,
         blob_spill_threshold,
         max_connections,
+        raft_compact_bytes,
     }))
 }
 
@@ -436,6 +446,7 @@ fn run() -> Result<(), String> {
         region_id: cli.region_id,
         blob_spill_threshold: cli.blob_spill_threshold,
         remote_regions: cli.remote_regions.clone(),
+        raft_compact_bytes: cli.raft_compact_bytes,
         ..DataServiceConfig::default()
     };
 
@@ -539,5 +550,20 @@ mod tests {
         // Raft lease flags require --node-id.
         assert!(parse(&["--no-raft-lease-reads"]).is_err());
         assert!(parse(&["--raft-lease-margin-ms", "30"]).is_err());
+    }
+
+    #[test]
+    fn parse_args_raft_compact_bytes() {
+        let def = parse(&[]).unwrap().unwrap();
+        assert_eq!(def.raft_compact_bytes, DEFAULT_RAFT_COMPACT_BYTES);
+
+        let disabled = parse(&["--raft-compact-bytes", "0"]).unwrap().unwrap();
+        assert_eq!(disabled.raft_compact_bytes, 0);
+
+        let custom = parse(&["--raft-compact-bytes=1048576"]).unwrap().unwrap();
+        assert_eq!(custom.raft_compact_bytes, 1_048_576);
+
+        let bad = parse(&["--raft-compact-bytes", "not-a-number"]);
+        assert!(bad.is_err());
     }
 }
