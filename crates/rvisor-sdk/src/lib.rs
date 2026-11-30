@@ -19,7 +19,9 @@
 
 pub mod client;
 pub mod console;
+pub mod cron;
 pub mod error;
+pub mod functions;
 mod http;
 pub mod ingress_certs;
 pub mod json;
@@ -35,7 +37,17 @@ pub use client::{
 pub use console::{
     AttachOptions, ConsoleEvent, ConsoleExit, ConsoleSession, ConsoleWriter, SandboxOutput,
 };
+pub use cron::{
+    CreateCronTriggerRequest, CronTrigger, CronTriggerList, DeleteCronTriggerResponse,
+    MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_TRIGGER_NAME_LEN, UpdateCronTriggerRequest,
+    validate_cron_trigger_name,
+};
 pub use error::{Error, Result};
+pub use functions::{
+    CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, job_runtime_str,
+    parse_job_runtime, validate_function_name,
+};
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
 };
@@ -71,9 +83,8 @@ pub use workflows::{
     MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
     RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse,
     WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse,
-    WorkflowStepRecord, WorkflowStepStatus, job_runtime_str, parse_job_runtime,
-    validate_description, validate_entry_function, validate_idempotency_key,
-    validate_output_digest, validate_run_id, validate_step_error, validate_step_key,
-    validate_steps_spec, validate_workflow_name, validate_workflow_retries,
+    WorkflowStepRecord, WorkflowStepStatus, validate_description, validate_entry_function,
+    validate_idempotency_key, validate_output_digest, validate_run_id, validate_step_error,
+    validate_step_key, validate_steps_spec, validate_workflow_name, validate_workflow_retries,
     validate_workflow_timeout_ms,
 };

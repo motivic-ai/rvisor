@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest,
-    CreateWorkflowRequest, Error, ExecRequest, ForkRequest, JsonObject, JsonValue,
-    PatchWorkflowRequest, RecordWorkflowStepRequest, SandboxInfo, ServiceAuthMode,
-    ServiceTokenScope, SnapshotMode, SnapshotRequest, StartWorkflowRunRequest,
-    StoreCertificateRequest, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
+    AttachOptions, Client, ClientConfig, CreateCronTriggerRequest, CreateFunctionPoolRequest,
+    CreateSandboxRequest, CreateTenantRequest, CreateWorkflowRequest, CronTrigger, Error,
+    ExecRequest, ForkRequest, FunctionPool, JsonObject, JsonValue, PatchWorkflowRequest,
+    RecordWorkflowStepRequest, SandboxInfo, ServiceAuthMode, ServiceTokenScope, SnapshotMode,
+    SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest, UpdateCronTriggerRequest,
+    UpdateFunctionPoolRequest, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
     WorkflowDefinition, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus, exit_reason_str,
     format_job_id, job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
     parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
@@ -18,8 +19,8 @@ use rvisor_sdk::{
 };
 
 use crate::local::{
-    LocalMode, LocalStack, LocalUpOptions, WorkerKind, create_api_key_file_if_missing,
-    run_local_smoke,
+    LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
+    create_api_key_file_if_missing, run_local_smoke,
 };
 #[cfg(unix)]
 use crate::shell;
@@ -102,6 +103,7 @@ impl GlobalOpts {
     }
 }
 
+#[derive(Debug)]
 struct CliExit {
     code: i32,
     message: Option<String>,
@@ -253,6 +255,8 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "tenant" | "tenants" => cmd_tenant(&mut global, rest),
         "ingress" => cmd_ingress(&mut global, rest),
         "token" | "tokens" => cmd_token(&mut global, rest),
+        "function" | "functions" | "fn" => cmd_function(&mut global, rest),
+        "cron" | "crons" => cmd_cron(&mut global, rest),
         "workflow" | "workflows" => cmd_workflow(&mut global, rest),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
@@ -2654,6 +2658,760 @@ fn cmd_token(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     }
 }
 
+fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("function");
+        return Ok(EXIT_USAGE);
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        print_subcommand_help("function");
+        return Ok(EXIT_OK);
+    }
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut queue_object_id: Option<u64> = None;
+            let mut image: Option<String> = None;
+            let mut spec_digest: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut shape_class: Option<u32> = None;
+            let mut cpu_millis: Option<u32> = None;
+            let mut memory_mib: Option<u32> = None;
+            let mut tier = None;
+            let mut runtime = None;
+            let mut target_concurrency: Option<u32> = None;
+            let mut min_replicas: Option<u32> = None;
+            let mut max_replicas: Option<u32> = None;
+            let mut buffer_replicas: Option<u32> = None;
+            let mut scaleup_window_ms: Option<u64> = None;
+            let mut scaledown_window_ms: Option<u64> = None;
+            let mut stale_after_ms: Option<u64> = None;
+            let mut queue_age_target_ms: Option<u64> = None;
+
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("function");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--queue-object-id" => {
+                        let raw = next_value(rest, &mut i, "--queue-object-id")?;
+                        queue_object_id = Some(parse_u64(&raw, "--queue-object-id")?);
+                    }
+                    "--image" => image = Some(next_value(rest, &mut i, "--image")?),
+                    "--spec-digest" => {
+                        spec_digest = Some(next_value(rest, &mut i, "--spec-digest")?);
+                    }
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    "--shape-class" => {
+                        let raw = next_value(rest, &mut i, "--shape-class")?;
+                        shape_class = Some(parse_u32(&raw, "--shape-class")?);
+                    }
+                    "--cpu-millis" => {
+                        let raw = next_value(rest, &mut i, "--cpu-millis")?;
+                        cpu_millis = Some(parse_u32(&raw, "--cpu-millis")?);
+                    }
+                    "--memory-mib" => {
+                        let raw = next_value(rest, &mut i, "--memory-mib")?;
+                        memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
+                    }
+                    "--tier" => {
+                        let raw = next_value(rest, &mut i, "--tier")?;
+                        tier = Some(parse_job_tier(&raw).map_err(CliExit::from_sdk)?);
+                    }
+                    "--runtime" => {
+                        let raw = next_value(rest, &mut i, "--runtime")?;
+                        runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+                    }
+                    "--target-concurrency" => {
+                        let raw = next_value(rest, &mut i, "--target-concurrency")?;
+                        target_concurrency = Some(parse_u32(&raw, "--target-concurrency")?);
+                    }
+                    "--min-replicas" => {
+                        let raw = next_value(rest, &mut i, "--min-replicas")?;
+                        min_replicas = Some(parse_u32(&raw, "--min-replicas")?);
+                    }
+                    "--max-replicas" => {
+                        let raw = next_value(rest, &mut i, "--max-replicas")?;
+                        max_replicas = Some(parse_u32(&raw, "--max-replicas")?);
+                    }
+                    "--buffer-replicas" => {
+                        let raw = next_value(rest, &mut i, "--buffer-replicas")?;
+                        buffer_replicas = Some(parse_u32(&raw, "--buffer-replicas")?);
+                    }
+                    "--scaleup-window-ms" => {
+                        let raw = next_value(rest, &mut i, "--scaleup-window-ms")?;
+                        scaleup_window_ms = Some(parse_u64(&raw, "--scaleup-window-ms")?);
+                    }
+                    "--scaledown-window-ms" => {
+                        let raw = next_value(rest, &mut i, "--scaledown-window-ms")?;
+                        scaledown_window_ms = Some(parse_u64(&raw, "--scaledown-window-ms")?);
+                    }
+                    "--stale-after-ms" => {
+                        let raw = next_value(rest, &mut i, "--stale-after-ms")?;
+                        stale_after_ms = Some(parse_u64(&raw, "--stale-after-ms")?);
+                    }
+                    "--queue-age-target-ms" => {
+                        let raw = next_value(rest, &mut i, "--queue-age-target-ms")?;
+                        queue_age_target_ms = Some(parse_u64(&raw, "--queue-age-target-ms")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `function create`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`function create` requires <NAME>"))?;
+            let qid = queue_object_id.ok_or_else(|| {
+                CliExit::usage("`function create` requires --queue-object-id <ID>")
+            })?;
+            let mut req = CreateFunctionPoolRequest::new(name, qid);
+            req.image = image;
+            req.spec_digest = spec_digest;
+            req.tenant_id = tenant_id;
+            req.shape_class = shape_class;
+            req.cpu_millis = cpu_millis;
+            req.memory_mib = memory_mib;
+            req.tier = tier;
+            req.runtime = runtime;
+            req.target_concurrency = target_concurrency;
+            req.min_replicas = min_replicas;
+            req.max_replicas = max_replicas;
+            req.buffer_replicas = buffer_replicas;
+            req.scaleup_window_ms = scaleup_window_ms;
+            req.scaledown_window_ms = scaledown_window_ms;
+            req.stale_after_ms = stale_after_ms;
+            req.queue_age_target_ms = queue_age_target_ms;
+
+            let client = global.build_client()?;
+            let pool = client.create_function(&req).map_err(CliExit::from_sdk)?;
+            print_function_pool(&pool, global.json);
+            Ok(EXIT_OK)
+        }
+        "ls" | "list" | "internal-ls" => {
+            let mut internal = sub == "internal-ls";
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("function");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--internal" => internal = true,
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `function {sub}`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            if internal && tenant_id.is_some() {
+                return Err(CliExit::usage(
+                    "`--internal` lists all tenants and cannot be combined with `--tenant-id`",
+                ));
+            }
+            let client = global.build_client()?;
+            let list = if internal {
+                client
+                    .list_internal_functions()
+                    .map_err(CliExit::from_sdk)?
+            } else {
+                client
+                    .list_functions(tenant_id)
+                    .map_err(CliExit::from_sdk)?
+            };
+            if global.json {
+                println!("{}", list.to_json_value().to_json_string());
+            } else if list.functions.is_empty() {
+                println!("(no functions)");
+            } else {
+                println!(
+                    "{:<24} {:<8} {:<10} {:<8} {:<10} {:<10} {:<24}",
+                    "NAME", "TENANT", "TIER", "RUNTIME", "REPLICAS", "QUEUE", "IMAGE"
+                );
+                for f in &list.functions {
+                    let replicas = format!("{}-{}", f.min_replicas, f.max_replicas);
+                    let img = f
+                        .image
+                        .as_deref()
+                        .or(f.spec_digest.as_deref())
+                        .unwrap_or("-");
+                    println!(
+                        "{:<24} {:<8} {:<10} {:<8} {:<10} {:<10} {:<24}",
+                        f.name,
+                        f.tenant_id,
+                        job_tier_str(f.tier),
+                        job_runtime_str(f.runtime),
+                        replicas,
+                        f.queue_object_id,
+                        img
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "get" | "inspect" => {
+            let mut name: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("function");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `function get`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`function get` requires <NAME>"))?;
+            let client = global.build_client()?;
+            let pool = client
+                .get_function(&name, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            print_function_pool(&pool, global.json);
+            Ok(EXIT_OK)
+        }
+        "update" | "patch" => {
+            let mut name: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut req = UpdateFunctionPoolRequest::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("function");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--image" => req.image = Some(Some(next_value(rest, &mut i, "--image")?)),
+                    "--clear-image" => req.image = Some(None),
+                    "--spec-digest" => {
+                        req.spec_digest = Some(Some(next_value(rest, &mut i, "--spec-digest")?));
+                    }
+                    "--clear-spec-digest" => req.spec_digest = Some(None),
+                    "--queue-object-id" => {
+                        let raw = next_value(rest, &mut i, "--queue-object-id")?;
+                        req.queue_object_id = Some(parse_u64(&raw, "--queue-object-id")?);
+                    }
+                    "--shape-class" => {
+                        let raw = next_value(rest, &mut i, "--shape-class")?;
+                        req.shape_class = Some(parse_u32(&raw, "--shape-class")?);
+                    }
+                    "--cpu-millis" => {
+                        let raw = next_value(rest, &mut i, "--cpu-millis")?;
+                        req.cpu_millis = Some(parse_u32(&raw, "--cpu-millis")?);
+                    }
+                    "--memory-mib" => {
+                        let raw = next_value(rest, &mut i, "--memory-mib")?;
+                        req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
+                    }
+                    "--tier" => {
+                        let raw = next_value(rest, &mut i, "--tier")?;
+                        req.tier = Some(parse_job_tier(&raw).map_err(CliExit::from_sdk)?);
+                    }
+                    "--target-concurrency" => {
+                        let raw = next_value(rest, &mut i, "--target-concurrency")?;
+                        req.target_concurrency = Some(parse_u32(&raw, "--target-concurrency")?);
+                    }
+                    "--min-replicas" => {
+                        let raw = next_value(rest, &mut i, "--min-replicas")?;
+                        req.min_replicas = Some(parse_u32(&raw, "--min-replicas")?);
+                    }
+                    "--max-replicas" => {
+                        let raw = next_value(rest, &mut i, "--max-replicas")?;
+                        req.max_replicas = Some(parse_u32(&raw, "--max-replicas")?);
+                    }
+                    "--buffer-replicas" => {
+                        let raw = next_value(rest, &mut i, "--buffer-replicas")?;
+                        req.buffer_replicas = Some(parse_u32(&raw, "--buffer-replicas")?);
+                    }
+                    "--scaleup-window-ms" => {
+                        let raw = next_value(rest, &mut i, "--scaleup-window-ms")?;
+                        req.scaleup_window_ms = Some(parse_u64(&raw, "--scaleup-window-ms")?);
+                    }
+                    "--scaledown-window-ms" => {
+                        let raw = next_value(rest, &mut i, "--scaledown-window-ms")?;
+                        req.scaledown_window_ms = Some(parse_u64(&raw, "--scaledown-window-ms")?);
+                    }
+                    "--stale-after-ms" => {
+                        let raw = next_value(rest, &mut i, "--stale-after-ms")?;
+                        req.stale_after_ms = Some(parse_u64(&raw, "--stale-after-ms")?);
+                    }
+                    "--queue-age-target-ms" => {
+                        let raw = next_value(rest, &mut i, "--queue-age-target-ms")?;
+                        req.queue_age_target_ms =
+                            Some(Some(parse_u64(&raw, "--queue-age-target-ms")?));
+                    }
+                    "--clear-queue-age-target-ms" => req.queue_age_target_ms = Some(None),
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `function update`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`function update` requires <NAME>"))?;
+            let client = global.build_client()?;
+            let pool = client
+                .update_function(&name, &req, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            print_function_pool(&pool, global.json);
+            Ok(EXIT_OK)
+        }
+        "rm" | "delete" | "del" => {
+            let mut name: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("function");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `function rm`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`function rm` requires <NAME>"))?;
+            let client = global.build_client()?;
+            let resp = client
+                .delete_function(&name, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else {
+                println!("deleted function {}", resp.name);
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(CliExit::usage(format!(
+            "unknown `function` subcommand `{other}` (expected `create`, `ls`, `internal-ls`, `get`, `update`, or `rm`)"
+        ))),
+    }
+}
+
+fn print_function_pool(pool: &FunctionPool, json: bool) {
+    if json {
+        println!("{}", pool.to_json_value().to_json_string());
+        return;
+    }
+    println!("name: {}", pool.name);
+    println!("tenant_id: {}", pool.tenant_id);
+    if let Some(ref image) = pool.image {
+        println!("image: {image}");
+    }
+    if let Some(ref digest) = pool.spec_digest {
+        println!("spec_digest: {digest}");
+    }
+    println!("queue_object_id: {}", pool.queue_object_id);
+    println!("shape_class: {}", pool.shape_class);
+    println!("cpu_millis: {}", pool.cpu_millis);
+    println!("memory_mib: {}", pool.memory_mib);
+    println!("tier: {}", job_tier_str(pool.tier));
+    println!("runtime: {}", job_runtime_str(pool.runtime));
+    println!("target_concurrency: {}", pool.target_concurrency);
+    println!(
+        "replicas: min={} max={} buffer={}",
+        pool.min_replicas, pool.max_replicas, pool.buffer_replicas
+    );
+    println!(
+        "windows_ms: scaleup={} scaledown={} stale_after={}",
+        pool.scaleup_window_ms, pool.scaledown_window_ms, pool.stale_after_ms
+    );
+    if let Some(ms) = pool.queue_age_target_ms {
+        println!("queue_age_target_ms: {ms}");
+    }
+    println!("created_at_unix_ms: {}", pool.created_at_unix_ms);
+    println!("updated_at_unix_ms: {}", pool.updated_at_unix_ms);
+}
+
+fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("cron");
+        return Ok(EXIT_USAGE);
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        print_subcommand_help("cron");
+        return Ok(EXIT_OK);
+    }
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut expr: Option<String> = None;
+            let mut target_function: Option<String> = None;
+            let mut target_image: Option<String> = None;
+            let mut spec_digest: Option<String> = None;
+            let mut at_least_once: Option<bool> = None;
+            let mut cancel_existing_run: Option<bool> = None;
+            let mut enabled: Option<bool> = None;
+            let mut tenant_id: Option<u64> = None;
+
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("cron");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--expr" => expr = Some(next_value(rest, &mut i, "--expr")?),
+                    "--target-function" => {
+                        target_function = Some(next_value(rest, &mut i, "--target-function")?);
+                    }
+                    "--target-image" => {
+                        target_image = Some(next_value(rest, &mut i, "--target-image")?);
+                    }
+                    "--spec-digest" => {
+                        spec_digest = Some(next_value(rest, &mut i, "--spec-digest")?);
+                    }
+                    "--at-least-once" => at_least_once = Some(true),
+                    "--no-at-least-once" => at_least_once = Some(false),
+                    "--cancel-existing-run" => cancel_existing_run = Some(true),
+                    "--no-cancel-existing-run" => cancel_existing_run = Some(false),
+                    "--enabled" => enabled = Some(true),
+                    "--disabled" => enabled = Some(false),
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `cron create`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`cron create` requires <NAME>"))?;
+            let expr =
+                expr.ok_or_else(|| CliExit::usage("`cron create` requires --expr <CRON_EXPR>"))?;
+            let mut req = CreateCronTriggerRequest::new(name, expr);
+            req.target_function = target_function;
+            req.target_image = target_image;
+            req.spec_digest = spec_digest;
+            req.at_least_once = at_least_once;
+            req.cancel_existing_run = cancel_existing_run;
+            req.enabled = enabled;
+            req.tenant_id = tenant_id;
+
+            let client = global.build_client()?;
+            let trig = client
+                .create_cron_trigger(&req)
+                .map_err(CliExit::from_sdk)?;
+            print_cron_trigger(&trig, global.json);
+            Ok(EXIT_OK)
+        }
+        "ls" | "list" | "internal-ls" => {
+            let mut internal = sub == "internal-ls";
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("cron");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--internal" => internal = true,
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `cron {sub}`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let list = if internal {
+                client
+                    .list_internal_cron_triggers(tenant_id)
+                    .map_err(CliExit::from_sdk)?
+            } else {
+                client
+                    .list_cron_triggers(tenant_id)
+                    .map_err(CliExit::from_sdk)?
+            };
+            if global.json {
+                println!("{}", list.to_json_value().to_json_string());
+            } else if list.triggers.is_empty() {
+                println!("(no cron triggers)");
+            } else {
+                println!(
+                    "{:<24} {:<8} {:<16} {:<8} {:<24}",
+                    "NAME", "TENANT", "EXPR", "ENABLED", "TARGET"
+                );
+                for t in &list.triggers {
+                    let target = t
+                        .target_function
+                        .as_deref()
+                        .or(t.target_image.as_deref())
+                        .or(t.spec_digest.as_deref())
+                        .unwrap_or("-");
+                    println!(
+                        "{:<24} {:<8} {:<16} {:<8} {:<24}",
+                        t.name,
+                        t.tenant_id,
+                        t.expr,
+                        if t.enabled { "yes" } else { "no" },
+                        target
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "get" | "inspect" => {
+            let mut name: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("cron");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `cron get`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`cron get` requires <NAME>"))?;
+            let client = global.build_client()?;
+            let trig = client
+                .get_cron_trigger(&name, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            print_cron_trigger(&trig, global.json);
+            Ok(EXIT_OK)
+        }
+        "update" | "patch" => {
+            let mut name: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut req = UpdateCronTriggerRequest::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("cron");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--expr" => req.expr = Some(next_value(rest, &mut i, "--expr")?),
+                    "--target-function" => {
+                        req.target_function =
+                            Some(Some(next_value(rest, &mut i, "--target-function")?));
+                    }
+                    "--clear-target-function" => req.target_function = Some(None),
+                    "--target-image" => {
+                        req.target_image = Some(Some(next_value(rest, &mut i, "--target-image")?));
+                    }
+                    "--clear-target-image" => req.target_image = Some(None),
+                    "--spec-digest" => {
+                        req.spec_digest = Some(Some(next_value(rest, &mut i, "--spec-digest")?));
+                    }
+                    "--clear-spec-digest" => req.spec_digest = Some(None),
+                    "--at-least-once" => req.at_least_once = Some(true),
+                    "--no-at-least-once" => req.at_least_once = Some(false),
+                    "--cancel-existing-run" => req.cancel_existing_run = Some(true),
+                    "--no-cancel-existing-run" => req.cancel_existing_run = Some(false),
+                    "--enabled" => req.enabled = Some(true),
+                    "--disabled" => req.enabled = Some(false),
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `cron update`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`cron update` requires <NAME>"))?;
+            let client = global.build_client()?;
+            let trig = client
+                .update_cron_trigger(&name, &req, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            print_cron_trigger(&trig, global.json);
+            Ok(EXIT_OK)
+        }
+        "rm" | "delete" | "del" => {
+            let mut name: Option<String> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("cron");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant-id")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+                    }
+                    arg if !arg.starts_with('-') && name.is_none() => {
+                        name = Some(arg.to_owned());
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `cron rm`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| CliExit::usage("`cron rm` requires <NAME>"))?;
+            let client = global.build_client()?;
+            let resp = client
+                .delete_cron_trigger(&name, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", resp.to_json_value().to_json_string());
+            } else {
+                println!("deleted cron trigger {}", resp.name);
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(CliExit::usage(format!(
+            "unknown `cron` subcommand `{other}` (expected `create`, `ls`, `internal-ls`, `get`, `update`, or `rm`)"
+        ))),
+    }
+}
+
+fn print_cron_trigger(trig: &CronTrigger, json: bool) {
+    if json {
+        println!("{}", trig.to_json_value().to_json_string());
+        return;
+    }
+    println!("schedule_id: {}", trig.schedule_id);
+    println!("name: {}", trig.name);
+    println!("tenant_id: {}", trig.tenant_id);
+    println!("expr: {}", trig.expr);
+    if let Some(ref f) = trig.target_function {
+        println!("target_function: {f}");
+    }
+    if let Some(ref img) = trig.target_image {
+        println!("target_image: {img}");
+    }
+    if let Some(ref d) = trig.spec_digest {
+        println!("spec_digest: {d}");
+    }
+    println!("at_least_once: {}", trig.at_least_once);
+    println!("cancel_existing_run: {}", trig.cancel_existing_run);
+    println!("enabled: {}", trig.enabled);
+    if let Some(ts) = trig.next_firing_unix_sec {
+        println!("next_firing_unix_sec: {ts}");
+    }
+    if let Some(ts) = trig.last_fired_unix_sec {
+        println!("last_fired_unix_sec: {ts}");
+    }
+    println!("created_at_unix_ms: {}", trig.created_at_unix_ms);
+    println!("updated_at_unix_ms: {}", trig.updated_at_unix_ms);
+}
+
 fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_subcommand_help("workflow");
@@ -3444,6 +4202,14 @@ fn parse_local_opts(
                 let raw = &arg["--worker=".len()..];
                 opts.worker = WorkerKind::parse(raw).map_err(CliExit::usage)?;
             }
+            "--workers" => {
+                let raw = next_value(args, &mut i, "--workers")?;
+                opts.workers = parse_local_workers(&raw)?;
+            }
+            arg if arg.starts_with("--workers=") => {
+                let raw = &arg["--workers=".len()..];
+                opts.workers = parse_local_workers(raw)?;
+            }
             "--bind-host" => {
                 let raw = next_value(args, &mut i, "--bind-host")?;
                 opts.bind_host = raw
@@ -3661,6 +4427,19 @@ fn parse_u32(raw: &str, flag: &str) -> Result<u32, CliExit> {
         .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
 }
 
+fn parse_local_workers(raw: &str) -> Result<usize, CliExit> {
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| CliExit::usage(format!("invalid integer for --workers: `{raw}`")))?;
+    if n == 0 || n > MAX_LOCAL_WORKERS {
+        return Err(CliExit::usage(format!(
+            "invalid --workers `{n}`: must be between 1 and {MAX_LOCAL_WORKERS}"
+        )));
+    }
+    Ok(n)
+}
+
 /// Seconds, fractions allowed; `0` is `None` (off).
 #[cfg(unix)]
 fn parse_timeout_secs(raw: &str, flag: &str) -> Result<Option<Duration>, CliExit> {
@@ -3720,6 +4499,8 @@ fn print_root_help() {
          \x20 tenant <SUBCMD>              Manage tenants, API keys, and quotas (list|create|get|keys|issue-key|quotas)\n\
          \x20 ingress <SUBCMD>             Manage ingress routes and custom domains\n\
          \x20 token <SUBCMD>               Manage service and workspace bearer tokens (issue|list|revoke)\n\
+         \x20 function <SUBCMD>            Manage function pools (create|ls|get|update|rm|internal-ls)\n\
+         \x20 cron <SUBCMD>                Manage cron triggers (create|ls|get|update|rm|internal-ls)\n\
          \x20 workflow <SUBCMD>            Manage workflow definitions, runs, and durable step checkpoints\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
@@ -3863,6 +4644,50 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor token list [--service <SERVICE_ID>] [--tenant-id <ID>] [--json]\n\
              \x20 rvisor token revoke <TOKEN_ID> [--service <SERVICE_ID>] [--tenant-id <ID>] [--json]"
         ),
+        "function" | "functions" | "fn" => println!(
+            "Usage:\n\
+             \x20 rvisor function create <NAME> --queue-object-id <ID> (--image <REF> | --spec-digest <DIGEST>) [OPTIONS] [--json]\n\
+             \x20 rvisor function ls [--tenant-id <ID>] [--internal] [--json]\n\
+             \x20 rvisor function internal-ls [--json]\n\
+             \x20 rvisor function get <NAME> [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor function update <NAME> [OPTIONS] [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor function rm <NAME> [--tenant-id <ID>] [--json]\n\n\
+             Create/Update Options:\n\
+             \x20 --image <REF> | --clear-image             Image reference (clear on update)\n\
+             \x20 --spec-digest <DIGEST> | --clear-spec-digest\n\
+             \x20 --queue-object-id <ID>                    Backing queue object ID (> 0)\n\
+             \x20 --shape-class <N>                         Shape class ID\n\
+             \x20 --cpu-millis <N>                          CPU allocation in millicores\n\
+             \x20 --memory-mib <N>                          Memory allocation in MiB\n\
+             \x20 --tier <on-demand|spot|batch>             Scheduling tier (default: spot)\n\
+             \x20 --runtime <rvisor|bare>                   Isolation runtime (create only; bare is admin-only)\n\
+             \x20 --target-concurrency <N>                  Target concurrency per replica (>= 1)\n\
+             \x20 --min-replicas <N>                        Minimum replicas\n\
+             \x20 --max-replicas <N>                        Maximum replicas\n\
+             \x20 --buffer-replicas <N>                     Warm buffer replicas\n\
+             \x20 --scaleup-window-ms <MS>                  Scale-up window in ms (<= 3600000)\n\
+             \x20 --scaledown-window-ms <MS>                Scale-down window in ms (<= 3600000)\n\
+             \x20 --stale-after-ms <MS>                     Stale metric horizon in ms (> 0)\n\
+             \x20 --queue-age-target-ms <MS> | --clear-queue-age-target-ms"
+        ),
+        "cron" | "crons" => println!(
+            "Usage:\n\
+             \x20 rvisor cron create <NAME> --expr <5-FIELD-UTC> (--target-function <FN> | --target-image <IMG> | --spec-digest <DIGEST>) [OPTIONS] [--json]\n\
+             \x20 rvisor cron ls [--tenant-id <ID>] [--internal] [--json]\n\
+             \x20 rvisor cron internal-ls [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor cron get <NAME> [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor cron update <NAME> [OPTIONS] [--tenant-id <ID>] [--json]\n\
+             \x20 rvisor cron rm <NAME> [--tenant-id <ID>] [--json]\n\n\
+             Create/Update Options:\n\
+             \x20 --expr <5-FIELD-UTC>                      5-field UTC cron schedule (e.g. '0 2 * * *')\n\
+             \x20 --target-function <FN> | --clear-target-function\n\
+             \x20 --target-image <IMG> | --clear-target-image\n\
+             \x20 --spec-digest <DIGEST> | --clear-spec-digest\n\
+             \x20 --at-least-once | --no-at-least-once      Catch up missed slots (default: true)\n\
+             \x20 --cancel-existing-run | --no-cancel-existing-run\n\
+             \x20 --enabled | --disabled                    Enable or pause trigger (default: enabled)\n\
+             \x20 --tenant-id <ID>                          Target tenant ID (admin)"
+        ),
         "workflow" | "workflows" => println!(
             "Usage:\n\
              \x20 rvisor workflow create <NAME> [--tenant-id <ID>] [--description <TEXT>] [--entry-function <FN>] [--step <KEY>]... [--max-retries <N>] [--timeout-ms <MS>] [--enabled|--disabled] [--tier on-demand|spot|batch] [--runtime rvisor|bare] [--json]\n\
@@ -3883,6 +4708,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
              \x20 --worker <real|null>         Worker for real mode: rvisor-worker + rvisor-warden, or rvisor-bench null-worker (default: real)\n\
+             \x20 --workers <N>                Number of worker processes in real mode (default: 1, max: 16)\n\
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
@@ -3906,5 +4732,39 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --json                       Emit JSON output (for `local smoke`)"
         ),
         _ => print_root_help(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_local_workers_accepts_valid_counts_and_rejects_invalid() {
+        let mut global = GlobalOpts::default();
+        let opts = parse_local_opts(&mut global, &s(&["--workers", "2"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.workers, 2);
+
+        let opts_eq = parse_local_opts(&mut global, &s(&["--workers=16"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts_eq.workers, MAX_LOCAL_WORKERS);
+
+        for bad in [
+            &["--workers", "0"][..],
+            &["--workers", "abc"][..],
+            &["--workers", "99"][..],
+            &["--workers=17"][..],
+        ] {
+            let err = parse_local_opts(&mut global, &s(bad), "local up")
+                .expect_err("expected usage error");
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
     }
 }
