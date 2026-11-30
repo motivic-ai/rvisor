@@ -815,7 +815,8 @@ fn mmap_steps() -> Result<(), c_int> {
 
 /// Exercises warden `copy_in` (`write(2)` from device-mapped guest memory) and `copy_out`
 /// (`read(2)` into device-mapped guest memory), plus `mprotect(PROT_READ)` and partial
-/// `munmap` offset tracking, over both frontend and UVM device mappings.
+/// `munmap` offset tracking on frontend device mappings, and verifies UVM `mmap` +
+/// guest-direct access succeeds while warden `copy_in`/`copy_out` on UVM returns `EFAULT`.
 fn devcopy_steps() -> Result<(), c_int> {
     let ctl = open_dev(b"/dev/nvidiactl\0");
     let sys = open_dev(b"/dev/nvidia0\0");
@@ -912,31 +913,31 @@ fn devcopy_steps() -> Result<(), c_int> {
         return Err(257);
     }
 
-    // 5. UVM mapping (addr == offset): write(2) and read(2) round-trip cleanly.
+    // 5. UVM mapping (addr == offset): guest mmap and direct reads/writes succeed, while
+    //    warden copy_in/copy_out return EFAULT (io: None so the warden never claims the
+    //    UVM VA range before the guest stub maps it).
     if map_dev(UVM_VA, UVM_PAGES * PAGE, PROT_RW, fixed, uvm, UVM_VA) != UVM_VA as isize {
         return Err(258);
     }
-    let uvm_in: [u8; 16] = *b"UVM_DEV_COPY_IN!";
-    for (i, &b) in uvm_in.iter().enumerate() {
+    let uvm_direct: [u8; 16] = *b"UVM_DIRECT_RW!!!";
+    for (i, &b) in uvm_direct.iter().enumerate() {
         unsafe { ((UVM_VA + i) as *mut u8).write_volatile(b) };
     }
-    if unsafe { write(wr, UVM_VA as *const c_void, uvm_in.len()) } != uvm_in.len() as isize {
-        return Err(259);
+    for (i, &want) in uvm_direct.iter().enumerate() {
+        let b = unsafe { ((UVM_VA + i) as *const u8).read_volatile() };
+        if b != want {
+            return Err(259);
+        }
     }
-    let mut uvm_got = [0u8; 16];
-    if unsafe { read(rd, uvm_got.as_mut_ptr().cast(), uvm_got.len()) } != uvm_got.len() as isize
-        || uvm_got != uvm_in
-    {
-        return Err(260);
-    }
-    let uvm_out: [u8; 16] = *b"UVM_DEV_COPY_OUT";
-    if unsafe { write(wr, uvm_out.as_ptr().cast(), uvm_out.len()) } != uvm_out.len() as isize {
+    let uvm_wr = unsafe { write(wr, UVM_VA as *const c_void, uvm_direct.len()) };
+    expect_errno(uvm_wr as c_int, EFAULT).map_err(|()| 260)?;
+    let uvm_probe: [u8; 16] = *b"UVM_COPY_OUT_NOP";
+    if unsafe { write(wr, uvm_probe.as_ptr().cast(), uvm_probe.len()) } != uvm_probe.len() as isize {
         return Err(261);
     }
-    if unsafe { read(rd, UVM_VA as *mut c_void, uvm_out.len()) } != uvm_out.len() as isize {
-        return Err(262);
-    }
-    for (i, &want) in uvm_out.iter().enumerate() {
+    let uvm_rd = unsafe { read(rd, UVM_VA as *mut c_void, uvm_probe.len()) };
+    expect_errno(uvm_rd as c_int, EFAULT).map_err(|()| 262)?;
+    for (i, &want) in uvm_direct.iter().enumerate() {
         let b = unsafe { ((UVM_VA + i) as *const u8).read_volatile() };
         if b != want {
             return Err(263);

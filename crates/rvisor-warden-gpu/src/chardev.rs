@@ -300,10 +300,9 @@ impl DeviceIo for GpuDeviceIo {
     }
 }
 
-/// Best-effort warden-side `MAP_SHARED` view of an exported GPU device descriptor for
-/// fault-tolerant `copy_in` / `copy_out`. Returns `None` if the warden cannot map the
-/// range (e.g. a `/dev/nvidia-uvm` `MAP_FIXED_NOREPLACE` VA collision or a non-readable
-/// BAR) so the guest `mmap` itself still succeeds.
+/// Best-effort warden-side `MAP_SHARED` view of an exported frontend GPU device descriptor
+/// for fault-tolerant `copy_in` / `copy_out`. Returns `None` if the warden cannot map the
+/// range (e.g. a non-readable BAR) so the guest `mmap` itself still succeeds.
 #[cfg(target_os = "linux")]
 fn map_warden_device_io(
     fd: &OwnedFd,
@@ -311,30 +310,24 @@ fn map_warden_device_io(
     len: u64,
     page_size: u64,
     may_write: bool,
-    exact_addr: Option<u64>,
 ) -> Option<Arc<dyn DeviceIo>> {
     let map_len = usize::try_from(len.div_ceil(page_size).checked_mul(page_size)?).ok()?;
-    let view = rvisor_warden_gpuio::DeviceMemoryView::map(
-        fd.as_fd(),
-        offset,
-        map_len,
-        may_write,
-        exact_addr,
-    )
-    .or_else(|_| {
-        if may_write {
-            rvisor_warden_gpuio::DeviceMemoryView::map(
-                fd.as_fd(),
-                offset,
-                map_len,
-                false,
-                exact_addr,
-            )
-        } else {
-            Err(0)
-        }
-    })
-    .ok()?;
+    let view =
+        rvisor_warden_gpuio::DeviceMemoryView::map(fd.as_fd(), offset, map_len, may_write, None)
+            .or_else(|_| {
+                if may_write {
+                    rvisor_warden_gpuio::DeviceMemoryView::map(
+                        fd.as_fd(),
+                        offset,
+                        map_len,
+                        false,
+                        None,
+                    )
+                } else {
+                    Err(0)
+                }
+            })
+            .ok()?;
     Some(Arc::new(GpuDeviceIo(view)))
 }
 
@@ -450,15 +443,20 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
             .export_device_fd(entry.broker_fd)
             .map_err(|e| passthrough_errno(&e))?;
         #[cfg(target_os = "linux")]
-        let io = {
-            let exact_addr = (ctx.backend_aux == NODE_UVM).then_some(req.offset);
+        let io = if ctx.backend_aux == NODE_UVM {
+            // Do not map `/dev/nvidia-uvm` in the warden: on real R580 hardware (recorded
+            // in `crates/rvisor-warden-gpu/BENCHMARKS.md`), `nvidia-uvm` rejects a second
+            // process mapping the same VA range with `EADDRINUSE`, which would cause the
+            // guest stub's `Platform::map` of `/dev/nvidia-uvm` to fail. Frontend nodes
+            // (`nvidiactl` / `nvidia<N>`) permit multi-process `mmap` (per `q3`).
+            None
+        } else {
             map_warden_device_io(
                 &fd,
                 req.offset,
                 req.len,
                 req.page_size,
                 ctx.flags.is_writable(),
-                exact_addr,
             )
         };
         #[cfg(not(target_os = "linux"))]

@@ -551,6 +551,143 @@ fn device_mapping_mprotect_enforced_by_copy_in_and_copy_out() {
 }
 
 #[test]
+fn device_mapping_mprotect_middle_split_preserves_prot_and_io_offsets() {
+    let e = env();
+    let io = MockDeviceIo::new((3 * PAGE) as usize);
+    let (map, _) = device_with_io(Some(Arc::clone(&io) as Arc<dyn DeviceIo>));
+    e.map_with(3, RW, true, map).unwrap();
+
+    let p0_init = [0x11u8; 16];
+    let p1_init = [0x22u8; 16];
+    let p2_init = [0x33u8; 16];
+    e.mm.copy_out(e.space, BASE + 16, &p0_init).unwrap();
+    e.mm.copy_out(e.space, BASE + PAGE + 32, &p1_init).unwrap();
+    e.mm.copy_out(e.space, BASE + 2 * PAGE + 48, &p2_init)
+        .unwrap();
+
+    // Strict middle split: narrow page 1 to PROT_READ, leaving pages 0 and 2 RW.
+    e.mm.mprotect(&e.thread, e.space, BASE + PAGE, PAGE, Prot::READ)
+        .unwrap();
+    assert_eq!(e.runs(e.space), Ok(3));
+    assert_eq!(e.device_page(e.space, BASE), Some((DEVICE_OFFSET, RW)));
+    assert_eq!(
+        e.device_page(e.space, BASE + PAGE),
+        Some((DEVICE_OFFSET + PAGE, Prot::READ))
+    );
+    assert_eq!(
+        e.device_page(e.space, BASE + 2 * PAGE),
+        Some((DEVICE_OFFSET + 2 * PAGE, RW))
+    );
+
+    // Page 0 and page 2 remain writable and land at their original backing offsets.
+    let p0_new = [0x44u8; 16];
+    let p2_new = [0x55u8; 16];
+    e.mm.copy_out(e.space, BASE + 16, &p0_new).unwrap();
+    e.mm.copy_out(e.space, BASE + 2 * PAGE + 48, &p2_new)
+        .unwrap();
+    {
+        let backing = io.data.lock().unwrap();
+        assert_eq!(&backing[16..32], &p0_new);
+        let o1 = (PAGE + 32) as usize;
+        assert_eq!(&backing[o1..o1 + 16], &p1_init);
+        let o2 = (2 * PAGE + 48) as usize;
+        assert_eq!(&backing[o2..o2 + 16], &p2_new);
+    }
+
+    // Middle page allows copy_in at io_offset == PAGE, but rejects copy_out.
+    let mut buf = [0u8; 16];
+    e.mm.copy_in(e.space, BASE + PAGE + 32, &mut buf).unwrap();
+    assert_eq!(buf, p1_init);
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE + 32, &[0x66; 16]),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 32,
+            copied: 0,
+        })
+    );
+
+    // Narrow middle page further to PROT_NONE: pages 0 and 2 stay RW, middle rejects both.
+    e.mm.mprotect(&e.thread, e.space, BASE + PAGE, PAGE, Prot::NONE)
+        .unwrap();
+    assert_eq!(
+        e.mm.copy_in(e.space, BASE + PAGE + 32, &mut buf),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 32,
+            copied: 0,
+        })
+    );
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE + 32, &[0x77; 16]),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 32,
+            copied: 0,
+        })
+    );
+    e.mm.copy_in(e.space, BASE + 16, &mut buf).unwrap();
+    assert_eq!(buf, p0_new);
+    e.mm.copy_in(e.space, BASE + 2 * PAGE + 48, &mut buf)
+        .unwrap();
+    assert_eq!(buf, p2_new);
+}
+
+#[test]
+fn device_mapping_drops_io_strictly_before_hold_on_unmap_and_destroy() {
+    struct DropOrderIo(Arc<Mutex<Vec<&'static str>>>);
+
+    impl DeviceIo for DropOrderIo {
+        fn read(&self, _offset: u64, _dst: &mut [u8]) -> Result<usize, i32> {
+            Ok(0)
+        }
+
+        fn write(&self, _offset: u64, _src: &[u8]) -> Result<usize, i32> {
+            Ok(0)
+        }
+    }
+
+    impl Drop for DropOrderIo {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("io");
+        }
+    }
+
+    struct DropOrderHold(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Drop for DropOrderHold {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("hold");
+        }
+    }
+
+    let make_ordered = || {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let map = DeviceMapping {
+            device_id: DEVICE_ID,
+            offset: DEVICE_OFFSET,
+            cache_mode: CacheMode::Uncached,
+            path: Some(Arc::from("/dev/test0")),
+            io: Some(Arc::new(DropOrderIo(Arc::clone(&log)))),
+            hold: Arc::new(DropOrderHold(Arc::clone(&log))),
+        };
+        (map, log)
+    };
+
+    // 1. Explicit munmap: partial unmap keeps both alive; final unmap drops `io` before `hold`.
+    let e = env();
+    let (map, log) = make_ordered();
+    e.map_with(2, RW, true, map).unwrap();
+    e.mm.munmap(&e.thread, e.space, BASE, PAGE).unwrap();
+    assert!(log.lock().unwrap().is_empty());
+    e.mm.munmap(&e.thread, e.space, BASE + PAGE, PAGE).unwrap();
+    assert_eq!(*log.lock().unwrap(), vec!["io", "hold"]);
+
+    // 2. Address space teardown: destroys mapping and drops `io` before `hold`.
+    let (map2, log2) = make_ordered();
+    e.map_with(2, RW, true, map2).unwrap();
+    e.mm.destroy_address_space(&e.thread, e.space).unwrap();
+    assert_eq!(*log2.lock().unwrap(), vec!["io", "hold"]);
+}
+
+#[test]
 fn device_mapping_io_fault_reports_exact_copied_count() {
     let e = env();
     let io = MockDeviceIo::with_fault_at((2 * PAGE) as usize, PAGE + 12);

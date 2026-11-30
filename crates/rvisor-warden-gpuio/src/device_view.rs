@@ -51,7 +51,7 @@ impl DeviceMemoryView {
         writable: bool,
         exact_addr: Option<u64>,
     ) -> Result<Self, i32> {
-        if len == 0 {
+        if len == 0 || exact_addr == Some(0) {
             return Err(libc::EINVAL);
         }
         let off = libc::off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
@@ -260,6 +260,10 @@ mod tests {
         let fd = make_memfd(4096);
         assert_eq!(
             DeviceMemoryView::map(fd.as_fd(), 0, 0, true, None).unwrap_err(),
+            libc::EINVAL
+        );
+        assert_eq!(
+            DeviceMemoryView::map(fd.as_fd(), 0, 4096, true, Some(0)).unwrap_err(),
             libc::EINVAL
         );
 
