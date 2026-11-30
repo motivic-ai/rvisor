@@ -7392,3 +7392,56 @@ trials: 3, warmup: 150ms, measure: 1s
   CounterAdd 16c P=16 mem        Plain   2055712-2246727   ops/s  | mTLS   1846012-2139298   | ratio 0.90-0.95 (med 0.90)
   RingAppend 1024B 1c B=64 mem   Plain    600050-817985    msgs/s | mTLS    482335-530001    | ratio 0.65-0.80 (med 0.80)
 ```
+
+## 3-Node Raft Plaintext vs Full mTLS 1.3 (`DataRaftPeerMtlsConfig` + `RVDT` mTLS) — Phase 3 / Issue #1180
+
+**Observation: enabling mTLS 1.3 on BOTH Raft peer links (`DataRaftPeerMtlsConfig` / `rvisor-infra-log::raft::RaftPeerMtlsConfig`) and `RVDT` client listeners (`DataServer::bind_tcp_tls`) adds negligible overhead on replicated Raft writes (`1.003×` on `DictPut`, `0.988×` on `RingAppend B=64`, within trial spread) and ~10% on leader-local sound-lease reads (`0.901×` on `DictGet`, p50 `109.9 µs` → `119.7 µs`, matching the single-node `RVDT` mTLS baseline above).** Persistent `TCP_NODELAY` TLS 1.3 peer connections amortize the Ed25519 X.509-SVID handshake across the lifetime of the Raft peer link, so steady-state `AppendEntries` replication cost is dominated by Raft consensus/framing rather than TLS 1.3 AEAD.
+
+- **Command:**
+  ```sh
+  timeout 300 cargo test --release -p rvisor-infra-data --test raft_peer_mtls bench_raft_3node_plaintext_vs_full_mtls -- --ignored --nocapture --test-threads=1
+  ```
+- **Commit:** `data-raft-peer-mtls` (stacked on control PR #1225 `c9443a1b`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2`.
+- **What runs:** 3-node `rvisor-infra-data` Raft cluster on `127.0.0.1:0` with `WalDurability::InMemory` (isolating Raft + TLS 1.3 CPU overhead from WSL2 VHDX `fdatasync` variance) and `lease_reads = true`, alternating `Plain` / `FullMtls` order across 3 trials (200 ms warmup, 1 s measurement window per workload).
+- **Not verified here:** bare-metal Linux, arm64, multi-host NICs, or `WalDurability::Fdatasync` on NVMe.
+
+### Summary (median [min–max] across 3 rotated trials)
+
+| Workload | `Plain` median [min–max] | `FullMtls` median [min–max] | `mTLS / Plain` | p50 Plain / mTLS (µs) | p99 Plain / mTLS (µs) |
+|---|---:|---:|---:|---:|---:|
+| `DictPut 64B 16c P=1` (ops/s) | 3,100 [2,819–3,198] | 3,110 [3,077–3,145] | **1.003×** | 5,145.9 / 5,136.1 | 5,569.7 / 5,477.1 |
+| `DictGet 64B 16c P=1 (lease)` (ops/s) | 149,591 [144,985–171,083] | 134,826 [132,795–174,694] | **0.901×** | 109.9 / 119.7 | 168.3 / 176.8 |
+| `RingAppend 64B B=64 16c` (msgs/s) | 191,027 [176,293–191,429] | 188,671 [184,285–192,797] | **0.988×** | 5,331.8 / 5,397.4 | 6,474.3 / 5,886.1 |
+
+### Raw output (`data-raft-peer-mtls`, verbatim)
+
+```text
+=== 3-Node rvisor-infra-data Raft: Plaintext vs Full mTLS 1.3 (WalDurability::InMemory, lease_reads=true, 3 rotated trials) ===
+trial=0 mode=Plain    case=DictPut 64B 16c P=1          rate=      2819 ops/s  p50= 5575.5us p99=  6424.4us
+trial=0 mode=Plain    case=DictGet 64B 16c P=1 (lease)  rate=    171083 ops/s  p50=  109.7us p99=   178.6us
+trial=0 mode=Plain    case=RingAppend 64B B=64 16c      rate=    176293 msgs/s p50= 5747.3us p99=  6474.3us
+trial=0 mode=FullMtls case=DictPut 64B 16c P=1          rate=      3077 ops/s  p50= 5169.2us p99=  5760.0us
+trial=0 mode=FullMtls case=DictGet 64B 16c P=1 (lease)  rate=    174694 ops/s  p50=  116.5us p99=   183.4us
+trial=0 mode=FullMtls case=RingAppend 64B B=64 16c      rate=    184285 msgs/s p50= 5532.1us p99=  6163.1us
+trial=1 mode=FullMtls case=DictPut 64B 16c P=1          rate=      3110 ops/s  p50= 5136.1us p99=  5470.7us
+trial=1 mode=FullMtls case=DictGet 64B 16c P=1 (lease)  rate=    132795 ops/s  p50=  119.7us p99=   168.1us
+trial=1 mode=FullMtls case=RingAppend 64B B=64 16c      rate=    192797 msgs/s p50= 5295.1us p99=  5649.0us
+trial=1 mode=Plain    case=DictPut 64B 16c P=1          rate=      3198 ops/s  p50= 4997.7us p99=  5225.3us
+trial=1 mode=Plain    case=DictGet 64B 16c P=1 (lease)  rate=    144985 ops/s  p50=  109.9us p99=   158.3us
+trial=1 mode=Plain    case=RingAppend 64B B=64 16c      rate=    191027 msgs/s p50= 5331.8us p99=  6054.9us
+trial=2 mode=Plain    case=DictPut 64B 16c P=1          rate=      3100 ops/s  p50= 5145.9us p99=  5569.7us
+trial=2 mode=Plain    case=DictGet 64B 16c P=1 (lease)  rate=    149591 ops/s  p50=  111.0us p99=   168.3us
+trial=2 mode=Plain    case=RingAppend 64B B=64 16c      rate=    191429 msgs/s p50= 5308.8us p99=  6865.2us
+trial=2 mode=FullMtls case=DictPut 64B 16c P=1          rate=      3145 ops/s  p50= 5068.3us p99=  5477.1us
+trial=2 mode=FullMtls case=DictGet 64B 16c P=1 (lease)  rate=    134826 ops/s  p50=  120.5us p99=   176.8us
+trial=2 mode=FullMtls case=RingAppend 64B B=64 16c      rate=    188671 msgs/s p50= 5397.4us p99=  5886.1us
+
+--- Summary (median [min-max] across 3 rotated trials) ---
+Workload                     | Plain (rate)               | FullMtls (rate)            | mTLS/Plain | p50 P / M (us) | p99 P / M (us)
+--------------------------------------------------------------------------------------------------------------------------
+DictPut 64B 16c P=1          |     3100 [   2819-   3198] |     3110 [   3077-   3145] |     1.003x | 5145.9 / 5136.1 | 5569.7 / 5477.1
+DictGet 64B 16c P=1 (lease)  |   149591 [ 144985- 171083] |   134826 [ 132795- 174694] |     0.901x |  109.9 / 119.7  |  168.3 / 176.8 
+RingAppend 64B B=64 16c      |   191027 [ 176293- 191429] |   188671 [ 184285- 192797] |     0.988x | 5331.8 / 5397.4 | 6474.3 / 5886.1
+```
