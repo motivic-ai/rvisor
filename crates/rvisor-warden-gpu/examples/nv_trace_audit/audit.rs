@@ -935,23 +935,27 @@ impl Audit<'_> {
         let abi = &self.cfg.abi;
         match key {
             Key::Escape(nr) => match abi.frontend_ioctl(*nr) {
-                Some(s) => format!("{} ({nr:#x}) [{}]", s.name, kind_text(s.kind)),
+                Some(s) => format!("{} ({nr:#x}) [{}]", s.name(), kind_text(s.kind)),
                 None => format!("frontend escape {nr:#x} [not in ABI table]"),
             },
             Key::Control(cmd) => match abi.rm_control(*cmd) {
-                Some(s) => format!("RM_CONTROL {cmd:#010x} {} [{}]", s.name, kind_text(s.kind)),
+                Some(s) => format!(
+                    "RM_CONTROL {cmd:#010x} {} [{}]",
+                    s.name(),
+                    kind_text(s.kind)
+                ),
                 None => format!("RM_CONTROL {cmd:#010x} [not in ABI table]"),
             },
             Key::Alloc(class) => match abi.rm_alloc(ClassId::new(*class)) {
                 Some(s) => format!(
                     "RM_ALLOC class {class:#06x} {} [{}]",
-                    s.name,
+                    s.name(),
                     kind_text(s.kind)
                 ),
                 None => format!("RM_ALLOC class {class:#06x} [not in ABI table]"),
             },
             Key::AllocMemory(class) => match abi.rm_alloc(ClassId::new(*class)) {
-                Some(s) => format!("RM_ALLOC_MEMORY class {class:#06x} {}", s.name),
+                Some(s) => format!("RM_ALLOC_MEMORY class {class:#06x} {}", s.name()),
                 None => format!("RM_ALLOC_MEMORY class {class:#06x}"),
             },
             Key::VidHeap(function) => format!("RM_VID_HEAP_CONTROL function {function:#x}"),
@@ -960,7 +964,7 @@ impl Audit<'_> {
                     .ok()
                     .and_then(|cmd| abi.uvm_ioctl(cmd))
                 {
-                    Some(s) => format!("UVM {request:#x} {} [{}]", s.name, kind_text(s.kind)),
+                    Some(s) => format!("UVM {request:#x} {} [{}]", s.name(), kind_text(s.kind)),
                     None => format!("UVM {request:#x} [not in ABI table]"),
                 }
             }
