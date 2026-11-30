@@ -17,10 +17,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
-    Attempt, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue, PlacementEpoch,
-    PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, TerminateResponse,
-    WorkerInfo, encode_hex, generate_request_id, parse_create_mode, parse_job_id, parse_job_tier,
-    parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    Attempt, CreateMode, ExitReason, IssuedServiceToken, JobId, JobTier, JsonObject, JsonValue,
+    PlacementEpoch, PreemptionOutcome, RevokedServiceToken, SandboxExit, SandboxInfo,
+    ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, SnapshotMode, TerminateOutcome,
+    TerminateResponse, WorkerInfo, encode_hex, generate_request_id, parse_create_mode,
+    parse_job_id, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
+    parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -196,6 +198,8 @@ struct SimState {
     console_refusals: (u32, u16, &'static str),
     terminate_requests: u64,
     kill_on_close_kills: u64,
+    next_service_token: u64,
+    service_tokens: Vec<ServiceTokenMetadata>,
 }
 
 impl SimState {
@@ -216,6 +220,8 @@ impl SimState {
             console_refusals: (0, 0, ""),
             terminate_requests: 0,
             kill_on_close_kills: 0,
+            next_service_token: 1,
+            service_tokens: Vec::new(),
         }
     }
 
@@ -284,6 +290,18 @@ impl ParsedRequest {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    fn query_param(&self, name: &str) -> Option<&str> {
+        let q = self.query.as_deref()?;
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == name
+            {
+                return Some(v);
+            }
+        }
+        None
     }
 
     fn wants_json(&self) -> bool {
@@ -1012,6 +1030,13 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
 
     if path == "/v1/frontend" || path.starts_with("/v1/frontend/") {
         return dispatch_frontend(req, path, &state);
+    }
+
+    if path == "/v1/service-tokens"
+        || path.starts_with("/v1/service-tokens/")
+        || path.starts_with("/v1/services/")
+    {
+        return dispatch_service_tokens(req, path, &mut state);
     }
 
     if path == "/v1/aliases"
@@ -2171,6 +2196,151 @@ fn handle_fork(
     state.sandboxes.insert(new_id, info.clone());
     state.sandbox_resources.insert(new_id, src_resources);
     format_sandbox_response(&info, 201, "Created", wants_json)
+}
+
+fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState) -> RawResponse {
+    let bad_route = || RawResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+    let (scope, token_id) = if let Some(rest) = path.strip_prefix("/v1/services/") {
+        let Some((service_id, tail)) = rest.split_once('/') else {
+            return bad_route();
+        };
+        let Some(tail) = tail.strip_prefix("tokens") else {
+            return bad_route();
+        };
+        let token_id = match tail {
+            "" => None,
+            t => match t.strip_prefix('/') {
+                Some(id) if !id.is_empty() && !id.contains('/') => Some(id),
+                _ => return bad_route(),
+            },
+        };
+        (ServiceTokenScope::Service(service_id.to_owned()), token_id)
+    } else if let Some(rest) = path.strip_prefix("/v1/service-tokens") {
+        let token_id = match rest {
+            "" => None,
+            t => match t.strip_prefix('/') {
+                Some(id) if !id.is_empty() && !id.contains('/') => Some(id),
+                _ => return bad_route(),
+            },
+        };
+        (ServiceTokenScope::Workspace, token_id)
+    } else {
+        return bad_route();
+    };
+
+    let tenant_id = match req.query_param("tenant_id") {
+        None => DEFAULT_SIM_TENANT_ID,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(tid) if tid != 0 => tid,
+            _ => {
+                return RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`tenant_id` must be a non-zero unsigned integer",
+                );
+            }
+        },
+    };
+
+    match (req.method.as_str(), token_id) {
+        ("POST", None) => {
+            let label = if req.body.iter().all(u8::is_ascii_whitespace) {
+                String::new()
+            } else {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be valid UTF-8",
+                        );
+                    }
+                };
+                match parse_json(body_str) {
+                    Ok(JsonValue::Object(obj)) => match obj.get("label") {
+                        None | Some(JsonValue::Null) => String::new(),
+                        Some(JsonValue::String(s)) => s.trim().to_owned(),
+                        Some(_) => {
+                            return RawResponse::error(
+                                true,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "`label` must be a string",
+                            );
+                        }
+                    },
+                    _ => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be a JSON object",
+                        );
+                    }
+                }
+            };
+            let n = state.next_service_token;
+            state.next_service_token += 1;
+            let token_id = format!("tok-{n:06}");
+            let token = format!("rvst_{token_id}.simsecret{n:016x}");
+            let metadata = ServiceTokenMetadata {
+                token_id,
+                tenant_id,
+                scope,
+                label,
+                created_at_unix_ms: now_unix_ms(),
+            };
+            state.service_tokens.push(metadata.clone());
+            let issued = IssuedServiceToken { metadata, token };
+            RawResponse::json(201, "Created", &issued.to_json_value())
+                .with_header("Cache-Control", "no-store")
+        }
+        ("GET" | "HEAD", None) => {
+            let tokens: Vec<ServiceTokenMetadata> = state
+                .service_tokens
+                .iter()
+                .filter(|t| t.tenant_id == tenant_id && t.scope == scope)
+                .cloned()
+                .collect();
+            let list = ServiceTokenList { tenant_id, tokens };
+            RawResponse::json(200, "OK", &list.to_json_value())
+        }
+        ("DELETE", Some(id)) => {
+            let Some(pos) = state
+                .service_tokens
+                .iter()
+                .position(|t| t.tenant_id == tenant_id && t.scope == scope && t.token_id == id)
+            else {
+                return RawResponse::error(
+                    true,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    "service token not found",
+                );
+            };
+            state.service_tokens.remove(pos);
+            let resp = RevokedServiceToken {
+                revoked: true,
+                token_id: id.to_owned(),
+            };
+            RawResponse::json(200, "OK", &resp.to_json_value())
+        }
+        _ => RawResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "tokens: POST, GET; a token: DELETE",
+        ),
+    }
 }
 
 fn now_unix_ms() -> u64 {

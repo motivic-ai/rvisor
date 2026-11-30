@@ -439,6 +439,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         network_id: 9,
         port: Some(8080),
         tls_mode: Some("terminate".into()),
+        auth_mode: None,
         cert_id: None,
         directory_version: 3,
         updated_at_unix_ms: 999,
