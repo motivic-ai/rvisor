@@ -1004,6 +1004,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     gpu_retries_left -= 1;
                     kill_supervised(&spec.control, runtime, child);
                     spec.control.detach_stream();
+                    shared.detach_net(spec.item.job_id);
                     let _ = fs::remove_file(&spec.socket_path);
                     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
                     let _ = fs::remove_file(&spec.exit_journal_path);

@@ -1031,7 +1031,7 @@ impl WorkerShared {
         state.exposure.unregister_job(job_id);
     }
 
-    fn detach_net(&self, job_id: JobId) {
+    pub(crate) fn detach_net(&self, job_id: JobId) {
         if let Some(net) = &self.net {
             net.detach(job_id);
         }
