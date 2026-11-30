@@ -36,6 +36,12 @@ pub const NV01_DEVICE_0: u32 = 0x0000_0080;
 /// RM class ID: subdevice (`NV20_SUBDEVICE_0`).
 pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
 
+/// RM control command: look up `deviceInstance` and `subDeviceInstance` for a `gpu_id`
+/// (`NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2`).
+pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
+/// Wire size of `NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS`.
+pub const NV0000_GPU_ID_INFO_V2_SIZE: usize = 32;
+
 /// RM control command: query framebuffer info v2 (`NV2080_CTRL_CMD_FB_GET_INFO_V2`).
 pub const NV2080_CTRL_CMD_FB_GET_INFO_V2: u32 = 0x2080_1303;
 /// FB info index for usable framebuffer RAM size in KiB (`NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE`,
@@ -100,7 +106,8 @@ impl QueriedNvidiaGpu {
     }
 }
 
-/// Encodes a Linux `_IOWR(type, nr, size)` ioctl request number.
+/// Encodes a Linux `_IOWR(type, nr, size)` ioctl request number using the generic
+/// Linux `_IOC` layout (valid on `x86_64` and `aarch64`, not `ppc64le`/`mips`).
 pub const fn linux_iowr(ioc_type: u32, nr: u32, size: usize) -> u64 {
     ((3u64) << 30)
         | (((size as u64) & 0x3FFF) << 16)
@@ -304,17 +311,44 @@ pub fn decode_fb_get_info_v2_ram_size_bytes(buf: &[u8]) -> Option<u64> {
     u64::from(data_kib).checked_mul(1024)
 }
 
+/// Encodes an `NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS` request (32 bytes) for `gpu_id`.
+///
+/// Layout (`ctrl0000gpu.h`, verified against NVIDIA 550–595):
+/// - `0..4`:   `gpuId: u32`
+/// - `4..8`:   `gpuFlags: u32`
+/// - `8..12`:  `deviceInstance: u32`
+/// - `12..16`: `subDeviceInstance: u32`
+pub fn encode_gpu_id_info_v2_req(gpu_id: u32) -> [u8; NV0000_GPU_ID_INFO_V2_SIZE] {
+    let mut buf = [0u8; NV0000_GPU_ID_INFO_V2_SIZE];
+    write_u32_le(&mut buf, 0, gpu_id);
+    buf
+}
+
+/// Decodes `(device_instance, sub_device_instance)` from an `NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS`
+/// reply buffer, verifying `gpuId` matches `expected_gpu_id`.
+pub fn decode_gpu_id_info_v2_instances(buf: &[u8], expected_gpu_id: u32) -> Option<(u32, u32)> {
+    if buf.len() < NV0000_GPU_ID_INFO_V2_SIZE {
+        return None;
+    }
+    if read_u32_le(buf, 0) != expected_gpu_id {
+        return None;
+    }
+    Some((read_u32_le(buf, 8), read_u32_le(buf, 12)))
+}
+
 /// Queries all NVIDIA GPUs visible under `dev_dir` (normally `/dev`).
 ///
 /// On Linux, opens `<dev_dir>/nvidiactl`, issues `NV_ESC_CARD_INFO`, and for each
-/// valid card attempts to query total VRAM via `NV2080_CTRL_CMD_FB_GET_INFO_V2`.
+/// valid card resolves its RM `(deviceInstance, subDeviceInstance)` via
+/// `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` using `card.gpu_id` before querying total VRAM
+/// via `NV2080_CTRL_CMD_FB_GET_INFO_V2`.
 /// Per-GPU VRAM query failures leave `vram_bytes: None` without failing the overall call.
 ///
 /// On non-Linux targets, returns `Ok(Vec::new())`.
 #[cfg(target_os = "linux")]
 pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
     use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::fs::OpenOptionsExt;
 
     let ctl_path = dev_dir.join("nvidiactl");
@@ -323,7 +357,7 @@ pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
         .write(true)
         .custom_flags(libc::O_CLOEXEC)
         .open(&ctl_path)?;
-    let ctl_fd = ctl_file.as_raw_fd();
+    let ctl_fd = ctl_file.as_fd();
 
     let mut card_buf = [0u8; NV_CARD_INFO_TABLE_SIZE];
     let card_info_cmd = linux_iowr(NV_IOCTL_MAGIC, NV_ESC_CARD_INFO, NV_CARD_INFO_TABLE_SIZE);
@@ -331,7 +365,7 @@ pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
     // 2304-byte size encoded in `card_info_cmd`.
     let rc = unsafe {
         libc::ioctl(
-            ctl_fd,
+            ctl_fd.as_raw_fd(),
             card_info_cmd as libc::Ioctl,
             card_buf.as_mut_ptr().cast::<libc::c_void>(),
         )
@@ -343,7 +377,7 @@ pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
     let cards = parse_card_info_table(&card_buf);
     let mut out = Vec::with_capacity(cards.len());
     for card in cards {
-        let vram_bytes = query_card_vram_bytes(dev_dir, ctl_fd, card.minor_number);
+        let vram_bytes = query_card_vram_bytes(dev_dir, ctl_fd, card.minor_number, card.gpu_id);
         out.push(QueriedNvidiaGpu {
             minor_number: card.minor_number,
             gpu_id: card.gpu_id,
@@ -358,20 +392,23 @@ pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
 }
 
 #[cfg(target_os = "linux")]
-struct RmClientGuard {
-    ctl_fd: std::os::fd::RawFd,
+struct RmClientGuard<'a> {
+    ctl_fd: std::os::fd::BorrowedFd<'a>,
     h_client: u32,
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for RmClientGuard {
+impl Drop for RmClientGuard<'_> {
     fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
         let mut free_buf = encode_nvos00_free(self.h_client, self.h_client, self.h_client);
         let cmd = linux_iowr(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, NVOS00_SIZE);
-        // SAFETY: `ctl_fd` outlives `RmClientGuard` and `free_buf` matches `NVOS00_SIZE`.
+        // SAFETY: `BorrowedFd<'a>` guarantees `ctl_fd` outlives `RmClientGuard`,
+        // and `free_buf` matches `NVOS00_SIZE`.
         let _ = unsafe {
             libc::ioctl(
-                self.ctl_fd,
+                self.ctl_fd.as_raw_fd(),
                 cmd as libc::Ioctl,
                 free_buf.as_mut_ptr().cast::<libc::c_void>(),
             )
@@ -381,13 +418,15 @@ impl Drop for RmClientGuard {
 
 #[cfg(target_os = "linux")]
 fn rm_alloc(
-    ctl_fd: std::os::fd::RawFd,
+    ctl_fd: std::os::fd::BorrowedFd<'_>,
     h_root: u32,
     h_object_parent: u32,
     h_object_new: u32,
     h_class: u32,
     params: Option<&mut [u8]>,
 ) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+
     let (p_alloc_parms, params_size) = match params {
         Some(slice) => (slice.as_mut_ptr() as u64, u32::try_from(slice.len()).ok()?),
         None => (0u64, 0u32),
@@ -405,7 +444,7 @@ fn rm_alloc(
     // remains valid for the duration of the synchronous `ioctl` call.
     let rc = unsafe {
         libc::ioctl(
-            ctl_fd,
+            ctl_fd.as_raw_fd(),
             cmd as libc::Ioctl,
             buf.as_mut_ptr().cast::<libc::c_void>(),
         )
@@ -418,10 +457,44 @@ fn rm_alloc(
 }
 
 #[cfg(target_os = "linux")]
+fn rm_control(
+    ctl_fd: std::os::fd::BorrowedFd<'_>,
+    h_client: u32,
+    h_object: u32,
+    cmd_id: u32,
+    params: &mut [u8],
+) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(params_size) = u32::try_from(params.len()) else {
+        return false;
+    };
+    let mut nvos54 = encode_nvos54_control(
+        h_client,
+        h_object,
+        cmd_id,
+        params.as_mut_ptr() as u64,
+        params_size,
+    );
+    let ctrl_cmd = linux_iowr(NV_IOCTL_MAGIC, NV_ESC_RM_CONTROL, NVOS54_SIZE);
+    // SAFETY: `ctl_fd` is valid, `nvos54` matches `NVOS54_SIZE`, and `params` is a valid
+    // mutable buffer of length `params_size` for the duration of the synchronous `ioctl`.
+    let rc = unsafe {
+        libc::ioctl(
+            ctl_fd.as_raw_fd(),
+            ctrl_cmd as libc::Ioctl,
+            nvos54.as_mut_ptr().cast::<libc::c_void>(),
+        )
+    };
+    rc == 0 && decode_nvos54_status(&nvos54) == 0
+}
+
+#[cfg(target_os = "linux")]
 fn query_card_vram_bytes(
     dev_dir: &Path,
-    ctl_fd: std::os::fd::RawFd,
+    ctl_fd: std::os::fd::BorrowedFd<'_>,
     minor_number: u32,
+    gpu_id: u32,
 ) -> Option<u64> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
@@ -440,9 +513,25 @@ fn query_card_vram_bytes(
     let h_client = rm_alloc(ctl_fd, 0, 0, 0, NV01_ROOT_CLIENT, None)?;
     let _client_guard = RmClientGuard { ctl_fd, h_client };
 
-    // 2. Allocate `NV01_DEVICE_0` for `device_id = minor_number`.
+    // 2. Resolve RM `deviceInstance` and `subDeviceInstance` for `gpu_id` via
+    //    `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2`. RM assigns `deviceInstance` in attach order,
+    //    which differs from `minor_number` whenever GPUs are excluded or attached out of order.
+    let mut id_info_buf = encode_gpu_id_info_v2_req(gpu_id);
+    if !rm_control(
+        ctl_fd,
+        h_client,
+        h_client,
+        NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+        &mut id_info_buf,
+    ) {
+        return None;
+    }
+    let (device_instance, sub_device_instance) =
+        decode_gpu_id_info_v2_instances(&id_info_buf, gpu_id)?;
+
+    // 3. Allocate `NV01_DEVICE_0` using RM's `device_instance` (NOT `minor_number`).
     const H_DEVICE: u32 = 0x0001_0001;
-    let mut dev_params = encode_nv0080_alloc_params(minor_number);
+    let mut dev_params = encode_nv0080_alloc_params(device_instance);
     rm_alloc(
         ctl_fd,
         h_client,
@@ -452,9 +541,9 @@ fn query_card_vram_bytes(
         Some(&mut dev_params),
     )?;
 
-    // 3. Allocate `NV20_SUBDEVICE_0` (subdevice 0) under the device.
+    // 4. Allocate `NV20_SUBDEVICE_0` using RM's `sub_device_instance` under the device.
     const H_SUBDEVICE: u32 = 0x0001_0002;
-    let mut subdev_params = encode_nv2080_alloc_params(0);
+    let mut subdev_params = encode_nv2080_alloc_params(sub_device_instance);
     rm_alloc(
         ctl_fd,
         h_client,
@@ -464,31 +553,18 @@ fn query_card_vram_bytes(
         Some(&mut subdev_params),
     )?;
 
-    // 4. Query `NV2080_CTRL_CMD_FB_GET_INFO_V2` trying known struct sizes across driver generations.
+    // 5. Query `NV2080_CTRL_CMD_FB_GET_INFO_V2` trying known struct sizes across driver generations.
     let mut fb_buf = [0u8; FB_GET_INFO_V2_MAX_SIZE];
-    let ctrl_cmd = linux_iowr(NV_IOCTL_MAGIC, NV_ESC_RM_CONTROL, NVOS54_SIZE);
     for &params_size in &FB_GET_INFO_V2_SIZES {
         let slice = &mut fb_buf[..params_size];
         encode_fb_get_info_v2_ram_size_req(slice);
-        let mut nvos54 = encode_nvos54_control(
+        if rm_control(
+            ctl_fd,
             h_client,
             H_SUBDEVICE,
             NV2080_CTRL_CMD_FB_GET_INFO_V2,
-            slice.as_mut_ptr() as u64,
-            params_size as u32,
-        );
-        // SAFETY: `ctl_fd` is valid, `nvos54` matches `NVOS54_SIZE`, and `slice` is a valid
-        // mutable buffer of length `params_size` for the duration of the synchronous `ioctl`.
-        let rc = unsafe {
-            libc::ioctl(
-                ctl_fd,
-                ctrl_cmd as libc::Ioctl,
-                nvos54.as_mut_ptr().cast::<libc::c_void>(),
-            )
-        };
-        if rc == 0
-            && decode_nvos54_status(&nvos54) == 0
-            && let Some(bytes) = decode_fb_get_info_v2_ram_size_bytes(slice)
+            slice,
+        ) && let Some(bytes) = decode_fb_get_info_v2_ram_size_bytes(slice)
         {
             return Some(bytes);
         }
@@ -664,6 +740,26 @@ mod tests {
             linux_iowr(NV_IOCTL_MAGIC, NV_ESC_CARD_INFO, NV_CARD_INFO_TABLE_SIZE),
             0xC900_46C8
         );
+    }
+
+    #[test]
+    fn gpu_id_info_v2_resolves_device_instance_distinct_from_minor() {
+        // Multi-GPU host where minor 0 is excluded: minor 1 has gpu_id 0x0003_b000
+        // and RM deviceInstance 0 (NOT 1).
+        let gpu_id = 0x0003_b000u32;
+        let mut buf = encode_gpu_id_info_v2_req(gpu_id);
+        assert_eq!(buf.len(), NV0000_GPU_ID_INFO_V2_SIZE);
+        assert_eq!(read_u32_le(&buf, 0), gpu_id);
+        assert!(buf[4..].iter().all(|&b| b == 0));
+
+        // Simulate RM filling deviceInstance = 0, subDeviceInstance = 2.
+        write_u32_le(&mut buf, 8, 0);
+        write_u32_le(&mut buf, 12, 2);
+        assert_eq!(decode_gpu_id_info_v2_instances(&buf, gpu_id), Some((0, 2)));
+
+        // Mismatched gpuId or truncated buffer must fail closed.
+        assert_eq!(decode_gpu_id_info_v2_instances(&buf, gpu_id + 1), None);
+        assert_eq!(decode_gpu_id_info_v2_instances(&buf[..16], gpu_id), None);
     }
 
     #[test]

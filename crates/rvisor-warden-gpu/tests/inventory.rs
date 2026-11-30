@@ -429,6 +429,65 @@ fn populate_driver_details_missing_dev_returns_zero() {
 }
 
 #[test]
+fn mig_incomplete_caps_zero_padded_ids_and_missing_uuid_fail_closed() {
+    let fx = Fixture::new();
+    let nv = "proc/driver/nvidia";
+    const UUID2: &str = "GPU-deadbeef-0123-4567-89ab-cdef01234567";
+
+    fx.file("proc/devices", PROC_DEVICES)
+        .file(&format!("{nv}/version"), VERSION)
+        // GPU 0: MIG GI without any CI -> must emit 0 slots (never whole-GPU fallback).
+        .file(
+            &format!("{nv}/gpus/0000:18:00.0/information"),
+            &information("NVIDIA H100 80GB HBM3", UUID0, "0000:18:00.0", 0, "No"),
+        )
+        .file(&format!("{nv}/capabilities/gpu0/mig/gi3/access"), &cap(30))
+        // GPU 1: orphan CI cap without GI cap -> must emit 0 slots (never whole-GPU fallback).
+        .file(
+            &format!("{nv}/gpus/0000:3b:00.0/information"),
+            &information("NVIDIA H100 80GB HBM3", UUID1, "0000:3b:00.0", 1, "No"),
+        )
+        .file(
+            &format!("{nv}/capabilities/gpu1/mig/gi4/ci0/access"),
+            &cap(40),
+        )
+        // GPU 2: zero-padded gi01/ci00 -> rejected by strict decimal parser AND blocked from whole-GPU fallback.
+        .file(
+            &format!("{nv}/gpus/0000:5e:00.0/information"),
+            &information("NVIDIA H100 80GB HBM3", UUID2, "0000:5e:00.0", 2, "No"),
+        )
+        .file(&format!("{nv}/capabilities/gpu2/mig/gi01/access"), &cap(50))
+        .file(
+            &format!("{nv}/capabilities/gpu2/mig/gi01/ci00/access"),
+            &cap(51),
+        )
+        // GPU 3: unreadable / missing UUID -> must be skipped by assignable_slots().
+        .file(
+            &format!("{nv}/gpus/0000:86:00.0/information"),
+            "Model: \t\t NVIDIA A100\n\
+             IRQ: \t\t 42\n\
+             GPU UUID: \t ???\n\
+             Bus Location: \t 0000:86:00.0\n\
+             Device Minor: \t 3\n\
+             Excluded: \t No\n",
+        );
+
+    let host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    assert_eq!(host.gpus.len(), 4);
+    assert!(host.gpus[0].has_mig_instance_caps());
+    assert!(host.gpus[0].mig_slots.is_empty());
+    assert!(host.gpus[1].has_mig_instance_caps());
+    assert!(host.gpus[1].mig_slots.is_empty());
+    assert!(host.gpus[2].has_mig_instance_caps());
+    assert!(host.gpus[2].mig_slots.is_empty());
+    assert_eq!(host.gpus[3].uuid, None);
+    assert!(
+        host.assignable_slots().is_empty(),
+        "incomplete MIG caps, zero-padded MIG IDs, and missing-UUID GPUs must all fail closed"
+    );
+}
+
+#[test]
 fn live_nvidia_host_driver_details() {
     if std::env::var("RVISOR_REQUIRE_NVIDIA").as_deref() != Ok("1") {
         eprintln!("skipping: RVISOR_REQUIRE_NVIDIA != 1");

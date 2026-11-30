@@ -185,6 +185,16 @@ fn nvidia_host(root: &Path, majors: &BTreeMap<String, u32>) -> io::Result<Option
     }))
 }
 
+impl NvidiaGpu {
+    /// Returns `true` if any MIG GPU-instance or compute-instance capability node
+    /// (`gpu<minor>/mig/gi*`) is present for this GPU, even if incomplete (e.g. a GI
+    /// without a CI, or an orphan CI cap).
+    pub fn has_mig_instance_caps(&self) -> bool {
+        let prefix = format!("gpu{}/mig/gi", self.device.minor);
+        self.caps.iter().any(|c| c.name.starts_with(&prefix))
+    }
+}
+
 impl NvidiaHost {
     /// Device nodes a broker serving `slots` needs: `nvidiactl`, `nvidia-uvm`, each slot's
     /// `/dev/nvidia<minor>`, and for MIG slots the GPU and compute instance access nodes.
@@ -222,16 +232,23 @@ impl NvidiaHost {
 
     /// Returns all schedulable GPU or MIG slots on this host in deterministic order.
     ///
-    /// Excluded GPUs are skipped. For each non-excluded GPU, if MIG slots are present
-    /// (both GI and CI access capabilities exist), one [`GpuSlotKey`] is emitted per
-    /// [`MigSlot`]; otherwise one whole-GPU [`GpuSlotKey`] is emitted.
+    /// Excluded GPUs and GPUs without a readable UUID are skipped (fail-closed).
+    /// For each remaining GPU:
+    /// - If complete MIG slots (both GI and CI access capabilities) are present, one
+    ///   [`GpuSlotKey`] is emitted per [`MigSlot`].
+    /// - If MIG instance capabilities (`gpu<minor>/mig/gi*`) exist without any complete
+    ///   GI+CI pair (e.g., a GI without a CI or orphan CI caps), zero slots are emitted
+    ///   (fail-closed; never falls back to a whole-GPU slot).
+    /// - Otherwise one whole-GPU [`GpuSlotKey`] is emitted.
     pub fn assignable_slots(&self) -> Vec<GpuSlotKey> {
         let mut slots = Vec::new();
         for gpu in &self.gpus {
             if gpu.excluded {
                 continue;
             }
-            let uuid = gpu.uuid.unwrap_or_default();
+            let Some(uuid) = gpu.uuid else {
+                continue;
+            };
             if !gpu.mig_slots.is_empty() {
                 for mig in &gpu.mig_slots {
                     slots.push(GpuSlotKey::mig_slice(
@@ -241,7 +258,7 @@ impl NvidiaHost {
                         mig.ci_id,
                     ));
                 }
-            } else {
+            } else if !gpu.has_mig_instance_caps() {
                 slots.push(GpuSlotKey::whole_gpu(gpu.device.minor, uuid));
             }
         }
@@ -251,8 +268,14 @@ impl NvidiaHost {
     /// Enriches discovered GPUs with NVIDIA RM `rm_gpu_id` and `vram_bytes` by querying
     /// `/dev/nvidiactl` and `/dev/nvidia<minor>` on Linux.
     ///
-    /// Returns the number of GPUs enriched. If `/dev/nvidiactl` is absent or inaccessible
-    /// (`NotFound` / `PermissionDenied`), or on non-Linux hosts, returns `Ok(0)` cleanly.
+    /// Returns the number of GPUs matched from `NV_ESC_CARD_INFO`. If `/dev/nvidiactl`
+    /// is absent or inaccessible (`NotFound` / `PermissionDenied`), or on non-Linux hosts,
+    /// returns `Ok(0)` cleanly; other I/O errors (such as `ENOTTY` on a non-device file)
+    /// are returned as `Err` so callers can treat driver enrichment as non-fatal if desired.
+    ///
+    /// Note: on hosts without persistence mode enabled, opening each `/dev/nvidia<minor>`
+    /// triggers a full GPU initialization and teardown (seconds per GPU on GSP cards).
+    /// Call once at startup or on topology change, not in a tight polling loop.
     #[cfg(target_os = "linux")]
     pub fn populate_driver_details(&mut self) -> io::Result<usize> {
         let dev_dir = self
@@ -320,7 +343,10 @@ fn read_gpu(root: &Path, dir: &Path) -> io::Result<NvidiaGpu> {
 }
 
 fn parse_strict_u32(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
         return None;
     }
     text.parse().ok()

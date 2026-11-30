@@ -6,9 +6,11 @@
 //!
 //! ## Design Highlights
 //!
-//! - **Zero driver ABI knowledge:** The broker contains no vendor struct layouts, ioctl
-//!   allowlists, or driver version tables. It executes only raw, versioned broker operations
-//!   on host descriptors and validated offsets inside the shared parameter arena.
+//! - **Zero driver ABI knowledge in the broker:** The broker server itself contains no vendor
+//!   struct layouts, ioctl allowlists, or driver version tables. It executes only raw, versioned
+//!   broker operations on host descriptors and validated offsets inside the shared parameter arena.
+//!   (Host-side inventory probing in [`nv_query`] lives in a separate standalone helper module
+//!   used by host discovery, never by the broker server.)
 //! - **Benchmark-driven hybrid transport (see `BENCHMARKS.md`):**
 //!   - Hot-path `Ioctl`: Per-epoch lock-free Vyukov SHM ring (`memfd`) + cross-process
 //!     Linux `futex` + fixed-address shared `memfd` parameter arena (zero-copy payload).
