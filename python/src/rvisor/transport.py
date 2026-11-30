@@ -30,6 +30,7 @@ import urllib.parse
 from typing import Mapping
 
 from .errors import ConfigurationError, TransportError
+from .types import BINARY_VERSION_TAG, X_RVISOR_BINARY_VERSION_HEADER
 
 
 _MAX_POOL_SIZE = 16
@@ -259,6 +260,8 @@ class HttpTransport:
             req_headers["Connection"] = "keep-alive" if self._keep_alive else "close"
         if "user-agent" not in lower_caller_keys:
             req_headers["User-Agent"] = "rvisor-python-sdk/0.1.0"
+        if X_RVISOR_BINARY_VERSION_HEADER.lower() not in lower_caller_keys:
+            req_headers[X_RVISOR_BINARY_VERSION_HEADER] = BINARY_VERSION_TAG
         req_headers.update(caller_headers)
 
         can_retry = (
@@ -361,6 +364,8 @@ class HttpTransport:
         self._ensure_open()
         target = self._build_target(path)
         req_timeout = self._timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        validated_hdrs = _validate_headers(headers)
+        lower_hdrs = {k.lower() for k in validated_hdrs}
         lines = [
             f"GET {target} HTTP/1.1",
             f"Host: {self._host}:{self._port}",
@@ -368,7 +373,9 @@ class HttpTransport:
             "Connection: Upgrade",
             f"Upgrade: {protocol}",
         ]
-        lines.extend(f"{k}: {v}" for k, v in _validate_headers(headers).items())
+        if X_RVISOR_BINARY_VERSION_HEADER.lower() not in lower_hdrs:
+            lines.append(f"{X_RVISOR_BINARY_VERSION_HEADER}: {BINARY_VERSION_TAG}")
+        lines.extend(f"{k}: {v}" for k, v in validated_hdrs.items())
         request = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
         try:
             sock = socket.create_connection((self._host, self._port), timeout=req_timeout)
