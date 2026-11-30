@@ -18,6 +18,7 @@ pub mod abi;
 pub mod broker_transport;
 pub mod chardev;
 pub mod cuda_checkpoint;
+pub mod driver_layer;
 pub mod dxg;
 pub mod inventory;
 pub mod nvidia;
