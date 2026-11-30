@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 const USAGE: &str = "\
 Usage:
-  rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--env K=V]... [-- <argv>...]
-  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--platform <os/arch>] [--env K=V]... [-- <argv>...]
+  rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--max-layer-uncompressed-bytes <n>] [--max-layer-entries <n>] [--max-total-uncompressed-bytes <n>] [--max-total-inodes <n>] [--env K=V]... [-- <argv>...]
+  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--platform <os/arch>] [--max-archive-bytes <n>] [--max-layer-uncompressed-bytes <n>] [--max-layer-entries <n>] [--max-total-uncompressed-bytes <n>] [--max-total-inodes <n>] [--env K=V]... [-- <argv>...]
   rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
   rvisor-image inspect <image-id> --blob-dir <dir>
   rvisor-image ls <image-id> --blob-dir <dir> [--hash]
@@ -60,6 +60,11 @@ struct Args {
     format: Option<String>,
     insecure_http: bool,
     hash: bool,
+    max_archive_bytes: Option<u64>,
+    max_layer_uncompressed_bytes: Option<u64>,
+    max_layer_entries: Option<u64>,
+    max_total_uncompressed_bytes: Option<u64>,
+    max_total_inodes: Option<u32>,
     env: Vec<String>,
     argv: Vec<String>,
 }
@@ -99,8 +104,28 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err(format!("unknown command `{command}`"));
     }
     let allowed: &[&str] = match command.as_str() {
-        "pull" => &["--platform", "--insecure-http", "--env", "--"],
-        "import" => &["--format", "--tag", "--platform", "--env", "--"],
+        "pull" => &[
+            "--platform",
+            "--insecure-http",
+            "--max-layer-uncompressed-bytes",
+            "--max-layer-entries",
+            "--max-total-uncompressed-bytes",
+            "--max-total-inodes",
+            "--env",
+            "--",
+        ],
+        "import" => &[
+            "--format",
+            "--tag",
+            "--platform",
+            "--max-archive-bytes",
+            "--max-layer-uncompressed-bytes",
+            "--max-layer-entries",
+            "--max-total-uncompressed-bytes",
+            "--max-total-inodes",
+            "--env",
+            "--",
+        ],
         "spec" => &["--env", "--"],
         "ls" => &["--hash"],
         _ => &[],
@@ -112,6 +137,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut format = None;
     let mut insecure_http = false;
     let mut hash = false;
+    let mut max_archive_bytes = None;
+    let mut max_layer_uncompressed_bytes = None;
+    let mut max_layer_entries = None;
+    let mut max_total_uncompressed_bytes = None;
+    let mut max_total_inodes = None;
     let mut env = Vec::new();
     let mut argv = Vec::new();
     while let Some(arg) = it.next() {
@@ -128,6 +158,36 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--platform" => platform = Some(value("--platform")?),
             "--tag" => tag = Some(value("--tag")?),
             "--format" => format = Some(value("--format")?),
+            "--max-archive-bytes" => {
+                max_archive_bytes = Some(parse_pos_u64(
+                    "--max-archive-bytes",
+                    &value("--max-archive-bytes")?,
+                )?);
+            }
+            "--max-layer-uncompressed-bytes" => {
+                max_layer_uncompressed_bytes = Some(parse_pos_u64(
+                    "--max-layer-uncompressed-bytes",
+                    &value("--max-layer-uncompressed-bytes")?,
+                )?);
+            }
+            "--max-layer-entries" => {
+                max_layer_entries = Some(parse_pos_u64(
+                    "--max-layer-entries",
+                    &value("--max-layer-entries")?,
+                )?);
+            }
+            "--max-total-uncompressed-bytes" => {
+                max_total_uncompressed_bytes = Some(parse_pos_u64(
+                    "--max-total-uncompressed-bytes",
+                    &value("--max-total-uncompressed-bytes")?,
+                )?);
+            }
+            "--max-total-inodes" => {
+                max_total_inodes = Some(parse_pos_u32(
+                    "--max-total-inodes",
+                    &value("--max-total-inodes")?,
+                )?);
+            }
             "--env" => env.push(value("--env")?),
             "--insecure-http" => insecure_http = true,
             "--hash" => hash = true,
@@ -164,9 +224,53 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         format,
         insecure_http,
         hash,
+        max_archive_bytes,
+        max_layer_uncompressed_bytes,
+        max_layer_entries,
+        max_total_uncompressed_bytes,
+        max_total_inodes,
         env,
         argv,
     })
+}
+
+fn parse_pos_u64(flag: &str, raw: &str) -> Result<u64, String> {
+    let v = raw
+        .parse::<u64>()
+        .map_err(|_| format!("`{flag} {raw}` must be a positive integer"))?;
+    if v == 0 {
+        return Err(format!("`{flag}` must be at least 1"));
+    }
+    Ok(v)
+}
+
+fn parse_pos_u32(flag: &str, raw: &str) -> Result<u32, String> {
+    let v = raw
+        .parse::<u32>()
+        .map_err(|_| format!("`{flag} {raw}` must be a positive 32-bit integer"))?;
+    if v == 0 {
+        return Err(format!("`{flag}` must be at least 1"));
+    }
+    Ok(v)
+}
+
+fn apply_budget_args(mut opts: IngestOptions, args: &Args) -> IngestOptions {
+    if let Some(v) = args.max_archive_bytes {
+        opts = opts.with_max_archive_bytes(v);
+    }
+    if let Some(v) = args.max_layer_uncompressed_bytes {
+        opts = opts.with_max_layer_uncompressed_bytes(v);
+    }
+    if let Some(v) = args.max_layer_entries {
+        opts = opts.with_max_layer_entries(v);
+    }
+    if let Some(v) = args.max_total_uncompressed_bytes {
+        opts = opts.with_max_total_uncompressed_bytes(v);
+    }
+    if let Some(v) = args.max_total_inodes {
+        opts = opts.with_max_total_inodes(v);
+    }
+    opts
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -175,7 +279,15 @@ fn run(args: &Args) -> Result<(), String> {
     let started = Instant::now();
     let image_id = match args.command.as_str() {
         "pull" => {
-            let mut opts = PullOptions::default().with_insecure_http(args.insecure_http);
+            let mut opts = PullOptions::default()
+                .with_insecure_http(args.insecure_http)
+                .with_ingest(apply_budget_args(IngestOptions::default(), args));
+            if let Some(v) = args.max_layer_uncompressed_bytes {
+                opts = opts.with_max_layer_uncompressed_bytes(v);
+            }
+            if let Some(v) = args.max_layer_entries {
+                opts = opts.with_max_layer_entries(v);
+            }
             if let Some(platform) = &args.platform {
                 opts = opts.with_platform(platform.clone());
             }
@@ -193,7 +305,7 @@ fn run(args: &Args) -> Result<(), String> {
             pulled.image_id
         }
         "import" => {
-            let mut opts = IngestOptions::default();
+            let mut opts = apply_budget_args(IngestOptions::default(), args);
             if let Some(tag) = &args.tag {
                 opts = opts.with_repo_tag(tag);
             }

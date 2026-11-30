@@ -2339,3 +2339,458 @@ fn registering_into_an_unknown_family_is_refused() {
     );
     assert_eq!(status, 400);
 }
+
+struct CountingBlobStore {
+    inner: Arc<dyn BlobStore>,
+    heads: AtomicU64,
+    gets: AtomicU64,
+}
+
+impl CountingBlobStore {
+    fn new(inner: Arc<dyn BlobStore>) -> Self {
+        Self {
+            inner,
+            heads: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.heads.store(0, Ordering::SeqCst);
+        self.gets.store(0, Ordering::SeqCst);
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        (
+            self.heads.load(Ordering::SeqCst),
+            self.gets.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl BlobStore for CountingBlobStore {
+    fn put(
+        &self,
+        id: &BlobId,
+        bytes: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        self.inner.put(id, bytes)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(id)
+    }
+
+    fn get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        self.inner.head(id)
+    }
+
+    fn delete(
+        &self,
+        id: &BlobId,
+        version_id: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.inner.delete(id, version_id)
+    }
+
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.inner.list(class)
+    }
+}
+
+/// Step 13a: incremental verified-live-closure cache makes delta registration O(delta) while
+/// preserving full safety when a voucher lapses before or during registration.
+#[test]
+fn incremental_closure_cache_short_circuits_delta_and_catches_lapsed_voucher() {
+    let tmp = TempDir::new("step13a-closure-cache");
+    let raw_shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).unwrap());
+    let shared = Arc::new(CountingBlobStore::new(
+        Arc::clone(&raw_shared) as Arc<dyn BlobStore>
+    ));
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let now_wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(now_wall_ms + 10_000));
+    let families = Arc::new(FamilyRegistry::new(clock.clone()).with_root_stores(
+        Arc::clone(&shared) as Arc<dyn BlobStore>,
+        Arc::clone(&arena),
+    ));
+    let fid = families.try_create_family(None).unwrap();
+
+    // Base tree: root -> [left_mid -> [l0, l1], right_mid -> [r0, r1]] (7 index blobs).
+    let l0 = put_index_blob(&raw_shared, vec![], b"l0");
+    let l1 = put_index_blob(&raw_shared, vec![], b"l1");
+    let r0 = put_index_blob(&raw_shared, vec![], b"r0");
+    let r1 = put_index_blob(&raw_shared, vec![], b"r1");
+    let left_mid = put_index_blob(&raw_shared, vec![l0, l1], b"left_mid");
+    let right_mid = put_index_blob(&raw_shared, vec![r0, r1], b"right_mid");
+    let s0 = put_index_blob(&raw_shared, vec![left_mid, right_mid], b"s0");
+
+    shared.reset();
+    families
+        .register_leased_snapshot(s0, Some(fid), 5_000, 0)
+        .unwrap();
+    assert_eq!(
+        shared.counts(),
+        (1, 7),
+        "fresh base traces all 7 index blobs"
+    );
+
+    // Delta S1 shares `right_mid` with live `s0` and replaces `left_mid` (3 new index blobs).
+    let l0_v2 = put_index_blob(&raw_shared, vec![], b"l0-v2");
+    let left_mid_v2 = put_index_blob(&raw_shared, vec![l0_v2, l1], b"left_mid-v2");
+    let s1 = put_index_blob(&raw_shared, vec![left_mid_v2, right_mid], b"s1");
+
+    shared.reset();
+    families
+        .register_leased_snapshot(s1, Some(fid), 20_000, 0)
+        .unwrap();
+    // Only s1, left_mid_v2, l0_v2 are fetched; right_mid and l1 are vouched by live s0.
+    assert_eq!(
+        shared.counts(),
+        (1, 3),
+        "delta registration must short-circuit at live-vouched children"
+    );
+
+    // Expire s0 (s1 stays live!). Now `right_mid`'s voucher (s0) is dead.
+    clock.advance(5_000);
+    // Delete r0 from raw_shared to simulate GC sweeping an unrooted subtree if s0 lapsed.
+    // Registering a new snapshot S_bad referencing `right_mid` directly must NOT trust dead s0.
+    let s_bad = put_index_blob(&raw_shared, vec![right_mid], b"s-bad");
+    assert!(raw_shared.delete(&r0, None).unwrap());
+    assert!(matches!(
+        families.register_leased_snapshot(s_bad, Some(fid), 5_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == r0
+    ));
+
+    // Re-upload r0, and test the TOCTOU voucher-lapse race using SteppingClock:
+    // voucher expires between `checked_at` (before lock) and `now` (under write lock),
+    // forcing an automatic uncached full-trace retry!
+    put_index_blob(&raw_shared, vec![], b"r0");
+    let step_clock = Arc::new(SteppingClock {
+        now: AtomicU64::new(1_000),
+        step: AtomicU64::new(0),
+    });
+    let step_reg = FamilyRegistry::new(step_clock.clone()).with_root_stores(
+        Arc::clone(&shared) as Arc<dyn BlobStore>,
+        Arc::clone(&arena),
+    );
+    let sfid = step_reg.try_create_family(None).unwrap();
+    step_reg
+        .register_leased_snapshot(s0, Some(sfid), 100, 0)
+        .unwrap();
+
+    // s0 expires at 1_100; at 1_099 s0 is live (so s1 short-circuits on s0), then under write
+    // lock clock reads 1_101 (s0 lapsed!), so step_reg retries uncached (fetching all 7 blobs).
+    step_clock.set(1_099, 2);
+    shared.reset();
+    step_reg
+        .register_leased_snapshot(s1, Some(sfid), 5_000, 0)
+        .unwrap();
+    let (_heads, gets) = shared.counts();
+    assert_eq!(
+        gets,
+        3 + 7,
+        "voucher-lapse race must retry uncached and trace the full closure (3 cached + 7 full)"
+    );
+}
+
+/// Step 13a: pinning a live leased snapshot checks only the root (its closure has been
+/// continuously protected by GC since initial registration), whereas pinning or re-registering
+/// a lapsed snapshot always refuses with `LeaseLapsed` first and closure-checks on retry.
+#[test]
+fn pinning_live_leased_snapshot_checks_only_root_while_lapsed_refuses_and_rechecks_closure() {
+    let tmp = TempDir::new("step13a-pin-live-vs-lapsed");
+    let raw_shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).unwrap());
+    let shared = Arc::new(CountingBlobStore::new(
+        Arc::clone(&raw_shared) as Arc<dyn BlobStore>
+    ));
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let now_wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(now_wall_ms + 10_000));
+    let families = Arc::new(FamilyRegistry::new(clock.clone()).with_root_stores(
+        Arc::clone(&shared) as Arc<dyn BlobStore>,
+        Arc::clone(&arena),
+    ));
+    let manifests =
+        Arc::new(ManifestRegistry::open_with_clock(tmp.path().join("reg"), clock.clone()).unwrap());
+    let gc = GarbageCollector::new(
+        GcConfig::new(100, 100, 100, 1_000).unwrap(),
+        manifests,
+        Arc::clone(&raw_shared) as Arc<dyn BlobStore>,
+        Arc::new(InMemoryLiveRootSource::new()),
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock.clone(),
+    )
+    .unwrap()
+    .with_family_registry(Arc::clone(&families), Arc::clone(&arena));
+
+    let fid = families.try_create_family(None).unwrap();
+    let fam_store = arena.family_store(fid).unwrap();
+
+    // Live snapshot with deep shared closure: snap_live (in arena) -> mid -> leaf (in shared).
+    let leaf = put_index_blob(&raw_shared, vec![], b"live-leaf");
+    let mid = put_index_blob(&raw_shared, vec![leaf], b"live-mid");
+    let snap_live = put_index_blob(&fam_store, vec![mid], b"snap-live");
+
+    families
+        .register_leased_snapshot(snap_live, Some(fid), 5_000, 0)
+        .unwrap();
+
+    // Pin while live: checks only the root (0 shared index `get`s).
+    shared.reset();
+    families
+        .register_pinned_snapshot(snap_live, Some(fid), 0)
+        .unwrap();
+    assert_eq!(
+        shared.counts().1,
+        0,
+        "pinning a live leased snapshot must check only the root (0 index gets)"
+    );
+    assert!(families.get_snapshot_lease(&snap_live).unwrap().pinned);
+
+    // Advance past original lease + GC grace: pinned snapshot and its entire closure survive GC.
+    clock.advance(10_000);
+    gc.collect().unwrap();
+    assert!(raw_shared.head(&mid).unwrap().is_some());
+    assert!(raw_shared.head(&leaf).unwrap().is_some());
+
+    // Second snapshot whose lease lapses and whose deep leaf is swept by GC.
+    let leaf2 = put_index_blob(&raw_shared, vec![], b"lapsed-leaf");
+    let mid2 = put_index_blob(&raw_shared, vec![leaf2], b"lapsed-mid");
+    let snap_lapsed = put_index_blob(&fam_store, vec![mid2], b"snap-lapsed");
+    families
+        .register_leased_snapshot(snap_lapsed, Some(fid), 1_000, 0)
+        .unwrap();
+
+    clock.advance(5_000);
+    gc.collect().unwrap();
+    assert!(
+        raw_shared.head(&leaf2).unwrap().is_none(),
+        "lapsed leaf swept"
+    );
+
+    // First pin attempt on lapsed lease MUST refuse with LeaseLapsed (and prune the entry).
+    assert!(matches!(
+        families.register_pinned_snapshot(snap_lapsed, Some(fid), 0),
+        Err(RegistryError::LeaseLapsed(id)) if id == snap_lapsed
+    ));
+    // Retry MUST closure-check and refuse because mid2/leaf2 were swept.
+    assert!(matches!(
+        families.register_pinned_snapshot(snap_lapsed, Some(fid), 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == mid2
+    ));
+
+    // Re-upload swept closure; retry now succeeds and global GC stays healthy.
+    put_index_blob(&raw_shared, vec![], b"lapsed-leaf");
+    put_index_blob(&raw_shared, vec![leaf2], b"lapsed-mid");
+    families
+        .register_pinned_snapshot(snap_lapsed, Some(fid), 0)
+        .unwrap();
+    gc.collect().unwrap();
+    assert!(raw_shared.head(&leaf2).unwrap().is_some());
+}
+
+/// Regression test for PR #604 GC soundness review finding:
+/// `verified_index_cache` must isolate family-arena closures so a snapshot in Family B, an
+/// unscoped snapshot, or a `BaseImage` can never skip or cache an index blob whose transitive
+/// closure depends on Family A's arena, and purging Family A must cause subsequent registrations
+/// referencing those roots to fail with `BlobNotUploaded`.
+#[test]
+fn verified_index_cache_isolates_family_arenas_across_purge() {
+    let tmp = TempDir::new("step13a-arena-isolation");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let shared = arena.shared_store();
+    let clock = Arc::new(ManualClock::new(100_000));
+    let families = Arc::new(FamilyRegistry::new(clock.clone()).with_root_stores(
+        Arc::clone(&shared) as Arc<dyn BlobStore>,
+        Arc::clone(&arena),
+    ));
+    let collector = FamilyCollector::new(
+        Arc::clone(&families),
+        Arc::clone(&arena),
+        clock.clone(),
+        500,
+        0.20,
+    )
+    .unwrap();
+
+    let fam_a = families.try_create_family(None).unwrap();
+    let fam_b = families.try_create_family(None).unwrap();
+    let fam_a_store = arena.family_store(fam_a).unwrap();
+    let fam_b_store = arena.family_store(fam_b).unwrap();
+
+    // `d_a` lives ONLY in Family A's arena; `mid_shared` lives in shared_store and points to `d_a`.
+    let shared_leaf = put_index_blob(&shared, vec![], b"arena-iso-shared-leaf");
+    let d_a = put_index_blob(&fam_a_store, vec![shared_leaf], b"arena-iso-d-a");
+    let s_a = put_index_blob(&fam_a_store, vec![d_a], b"arena-iso-s-a");
+    let mid_shared = put_index_blob(&shared, vec![d_a], b"arena-iso-mid-shared");
+    let s_a_via_shared = put_index_blob(&fam_a_store, vec![mid_shared], b"arena-iso-s-a-shared");
+
+    // Register S_A -> D_A and S_A_via_shared -> mid_shared -> D_A in Family A with short TTL.
+    families
+        .register_leased_snapshot(s_a, Some(fam_a), 1_000, 128)
+        .unwrap();
+    families
+        .register_leased_snapshot(s_a_via_shared, Some(fam_a), 1_000, 128)
+        .unwrap();
+
+    // While Family A's snapshots are live, register:
+    // 1. S_B -> D_A in Family B (long TTL),
+    // 2. S_B_via_shared -> mid_shared (whose transitive child is D_A) in Family B (long TTL),
+    // 3. S_U -> D_A unscoped (long TTL), and
+    // 4. Family C with BaseImage -> D_A.
+    let s_b = put_index_blob(&fam_b_store, vec![d_a], b"arena-iso-s-b");
+    let s_b_via_shared = put_index_blob(&fam_b_store, vec![mid_shared], b"arena-iso-s-b-shared");
+    let s_u = put_index_blob(&shared, vec![d_a], b"arena-iso-s-u");
+    let base_via_da = put_index_blob(&shared, vec![d_a], b"arena-iso-base-via-da");
+
+    families
+        .register_leased_snapshot(s_b, Some(fam_b), 60_000, 128)
+        .unwrap();
+    families
+        .register_leased_snapshot(s_b_via_shared, Some(fam_b), 60_000, 128)
+        .unwrap();
+    families
+        .register_leased_snapshot(s_u, None, 60_000, 0)
+        .unwrap();
+    let fam_c = families.try_create_family(Some(base_via_da)).unwrap();
+    // Keep Family C alive across the purge so its `BaseImage` voucher stays live.
+    let fam_c_keepalive = put_index_blob(&shared, vec![], b"arena-iso-fam-c-keepalive");
+    families
+        .register_leased_snapshot(fam_c_keepalive, Some(fam_c), 60_000, 0)
+        .unwrap();
+
+    // Expire Family A's snapshots and advance past FamilyCollector's grace period, while S_B,
+    // S_B_via_shared, S_U, and Family C's BaseImage remain live.
+    clock.advance(2_000);
+    let report = collector.collect_direct().unwrap();
+    assert_eq!(
+        report.dead_families_purged, 1,
+        "Family A must be purged once its own snapshots expire"
+    );
+    assert!(
+        !arena.family_dir(fam_a).exists(),
+        "Family A's arena (including D_A) must be deleted"
+    );
+
+    // S_B, S_B_via_shared, S_U, and base_via_da are still live in the registry, but none of them
+    // may have cached entries masking the deleted D_A! Every new registration referencing them
+    // must fail closed with BlobNotUploaded(d_a).
+    let s_c1 = put_index_blob(&fam_b_store, vec![s_b], b"arena-iso-s-c1");
+    assert!(matches!(
+        families.register_leased_snapshot(s_c1, Some(fam_b), 10_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == d_a
+    ));
+
+    let s_c2 = put_index_blob(&fam_b_store, vec![s_b_via_shared], b"arena-iso-s-c2");
+    assert!(matches!(
+        families.register_leased_snapshot(s_c2, Some(fam_b), 10_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == d_a
+    ));
+
+    let s_c3 = put_index_blob(&shared, vec![s_u], b"arena-iso-s-c3");
+    assert!(matches!(
+        families.register_leased_snapshot(s_c3, None, 10_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == d_a
+    ));
+
+    let s_c4 = put_index_blob(&fam_b_store, vec![base_via_da], b"arena-iso-s-c4");
+    assert!(matches!(
+        families.register_leased_snapshot(s_c4, Some(fam_b), 10_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == d_a
+    ));
+}
+
+/// Verifies that same-family arena delta snapshots (`S_A1 -> D_A`, `S_A2 -> D_A` both in Family A)
+/// still short-circuit cleanly while `S_A1` is live, while cross-family registrations never skip
+/// `D_A` and same-family registrations still catch a lapsed voucher (including mid-registration
+/// TOCTOU lapse).
+#[test]
+fn verified_index_cache_short_circuits_same_family_arena_and_catches_lapse() {
+    let tmp = TempDir::new("step13a-same-family-cache");
+    let raw_shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).unwrap());
+    let shared = Arc::new(CountingBlobStore::new(
+        Arc::clone(&raw_shared) as Arc<dyn BlobStore>
+    ));
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let clock = Arc::new(SteppingClock {
+        now: AtomicU64::new(10_000),
+        step: AtomicU64::new(0),
+    });
+    let families = Arc::new(FamilyRegistry::new(clock.clone()).with_root_stores(
+        Arc::clone(&shared) as Arc<dyn BlobStore>,
+        Arc::clone(&arena),
+    ));
+
+    let fam_a = families.try_create_family(None).unwrap();
+    let fam_b = families.try_create_family(None).unwrap();
+    let fam_a_store = arena.family_store(fam_a).unwrap();
+    let fam_b_store = arena.family_store(fam_b).unwrap();
+
+    // Shared subtree: shared_mid -> shared_leaf (in shared_store).
+    // Arena subtree: d_a -> d_leaf (both ONLY in Family A's arena).
+    let shared_leaf = put_index_blob(&raw_shared, vec![], b"sf-shared-leaf");
+    let shared_mid = put_index_blob(&raw_shared, vec![shared_leaf], b"sf-shared-mid");
+    let d_leaf = put_index_blob(&fam_a_store, vec![], b"sf-d-leaf");
+    let d_a = put_index_blob(&fam_a_store, vec![d_leaf], b"sf-d-a");
+    let s_a1 = put_index_blob(&fam_a_store, vec![d_a, shared_mid], b"sf-s-a1");
+
+    // Register S_A1 in Family A (expires at 11_000).
+    families
+        .register_leased_snapshot(s_a1, Some(fam_a), 1_000, 0)
+        .unwrap();
+
+    // Delete d_leaf from Family A's arena while S_A1 is live to prove:
+    // 1) Same-family delta S_A2 -> [d_a, shared_mid] short-circuits at both d_a and shared_mid
+    //    (0 shared index gets, does not descend into d_a).
+    // 2) Cross-family S_B -> d_a does NOT skip d_a and immediately detects missing d_leaf!
+    assert!(fam_a_store.delete(&d_leaf, None).unwrap());
+
+    let s_a2 = put_index_blob(&fam_a_store, vec![d_a, shared_mid], b"sf-s-a2");
+    shared.reset();
+    families
+        .register_leased_snapshot(s_a2, Some(fam_a), 500, 0)
+        .unwrap();
+    assert_eq!(
+        shared.counts().1,
+        1,
+        "only s_a2 misses shared_store (1 get); shared_mid and d_a must both short-circuit"
+    );
+
+    let s_b = put_index_blob(&fam_b_store, vec![d_a], b"sf-s-b");
+    assert!(matches!(
+        families.register_leased_snapshot(s_b, Some(fam_b), 1_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == d_leaf
+    ));
+
+    // TOCTOU lapse: S_A1 expires at 11_000 (S_A2 expired at 10_500). At 10_999 S_A1 is live
+    // (short-circuiting d_a during trace), then under write lock clock reads 11_001 (S_A1 lapsed!),
+    // forcing an uncached retry that descends into d_a and refuses with BlobNotUploaded(d_leaf).
+    let s_a3 = put_index_blob(&fam_a_store, vec![d_a], b"sf-s-a3");
+    clock.set(10_999, 2);
+    assert!(matches!(
+        families.register_leased_snapshot(s_a3, Some(fam_a), 1_000, 0),
+        Err(RegistryError::BlobNotUploaded(id)) if id == d_leaf
+    ));
+}

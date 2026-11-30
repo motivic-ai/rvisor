@@ -193,19 +193,50 @@ pub(crate) fn connect_tcp(
 }
 
 pub(crate) fn execute_http_over_stream<S: Read + Write>(
-    mut stream: S,
+    stream: S,
     req: &HttpRequest,
 ) -> Result<HttpResponse, BlobError> {
+    let mut reader = BufReader::new(stream);
+    execute_http_over_buffered(&mut reader, req, false)
+        .map(|(resp, _)| resp)
+        .map_err(|(err, _)| err)
+}
+
+/// Execute one HTTP/1.1 request/response exchange over an existing buffered stream.
+///
+/// Returns `Ok((response, reusable))` where `reusable` is `true` only when:
+/// - `keep_alive` was requested,
+/// - the response is `HTTP/1.1` (or `HTTP/1.0` with explicit `Connection: keep-alive`),
+/// - the response does not carry `Connection: close` and is not `101 Switching Protocols`,
+/// - the body had a deterministic framing length (`Content-Length`, `Transfer-Encoding: chunked`,
+///   or a no-body status/method such as `HEAD`, `204`, `304`, `1xx`) — never EOF-delimited, and
+/// - no unread trailing bytes remain buffered in `reader`.
+///
+/// On error, returns `Err((err, before_response))` where `before_response` is `true` only when
+/// the failure occurred while writing the request or waiting for the very first response byte
+/// (zero response bytes received). Callers should only retry a pooled connection when
+/// `before_response` is `true` and [`is_stale_close_error`] holds.
+pub(crate) fn execute_http_over_buffered<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    req: &HttpRequest,
+    keep_alive: bool,
+) -> Result<(HttpResponse, bool), (BlobError, bool)> {
     // Serialize HTTP/1.1 request head.
     let mut head_buf = Vec::with_capacity(512);
-    write!(head_buf, "{} {} HTTP/1.1\r\n", req.method, req.target)?;
-    write!(head_buf, "Host: {}\r\n", req.host_header)?;
-    head_buf.extend_from_slice(b"Connection: close\r\n");
+    write!(head_buf, "{} {} HTTP/1.1\r\n", req.method, req.target)
+        .map_err(|e| (BlobError::Io(e), true))?;
+    write!(head_buf, "Host: {}\r\n", req.host_header).map_err(|e| (BlobError::Io(e), true))?;
+    if keep_alive {
+        head_buf.extend_from_slice(b"Connection: keep-alive\r\n");
+    } else {
+        head_buf.extend_from_slice(b"Connection: close\r\n");
+    }
 
     let include_cl =
         !req.body.is_empty() || matches!(req.method.as_str(), "PUT" | "POST" | "PATCH");
     if include_cl {
-        write!(head_buf, "Content-Length: {}\r\n", req.body.len())?;
+        write!(head_buf, "Content-Length: {}\r\n", req.body.len())
+            .map_err(|e| (BlobError::Io(e), true))?;
     }
     for (name, val) in &req.headers {
         if name.eq_ignore_ascii_case("host")
@@ -214,38 +245,58 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         {
             continue;
         }
-        write!(head_buf, "{name}: {val}\r\n")?;
+        write!(head_buf, "{name}: {val}\r\n").map_err(|e| (BlobError::Io(e), true))?;
     }
     head_buf.extend_from_slice(b"\r\n");
 
-    stream.write_all(&head_buf)?;
+    let stream = reader.get_mut();
+    stream
+        .write_all(&head_buf)
+        .map_err(|e| (BlobError::Io(e), true))?;
     if !req.body.is_empty() {
-        stream.write_all(&req.body)?;
+        stream
+            .write_all(&req.body)
+            .map_err(|e| (BlobError::Io(e), true))?;
     }
-    stream.flush()?;
+    stream.flush().map_err(|e| (BlobError::Io(e), true))?;
 
     // Read HTTP/1.1 response, skipping any 1xx interim status blocks (e.g. 100 Continue).
-    let mut reader = BufReader::new(stream);
     let mut interim_count = 0usize;
-    let (status, reason, headers) = loop {
-        let status_line = read_crlf_line(&mut reader, MAX_HEADER_BYTES)?;
-        let (status, reason) = parse_status_line(&status_line)?;
+    let mut got_any_response_byte = false;
+    let (version, status, reason, headers) = loop {
+        let status_line = match read_crlf_line_tracking(reader, MAX_HEADER_BYTES) {
+            Ok((line, _)) => {
+                got_any_response_byte = true;
+                line
+            }
+            Err((err, saw_bytes)) => {
+                let before_resp = !got_any_response_byte && !saw_bytes;
+                return Err((err, before_resp));
+            }
+        };
+        let (version, status, reason) = parse_status_line(&status_line).map_err(|e| (e, false))?;
 
         let mut headers = Vec::new();
         let mut total_header_bytes = status_line.len();
         loop {
-            let line = read_crlf_line(&mut reader, MAX_HEADER_BYTES)?;
+            let line = read_crlf_line(reader, MAX_HEADER_BYTES).map_err(|e| (e, false))?;
             if line.is_empty() {
                 break;
             }
             total_header_bytes = total_header_bytes.saturating_add(line.len());
             if headers.len() >= MAX_HEADER_LINES || total_header_bytes > MAX_HEADER_BYTES {
-                return Err(BlobError::InvalidFormat(
-                    "HTTP response headers exceeded safety limit".into(),
+                return Err((
+                    BlobError::InvalidFormat("HTTP response headers exceeded safety limit".into()),
+                    false,
                 ));
             }
             let (name, val) = line.split_once(':').ok_or_else(|| {
-                BlobError::InvalidFormat(format!("malformed HTTP response header line: {line:?}"))
+                (
+                    BlobError::InvalidFormat(format!(
+                        "malformed HTTP response header line: {line:?}"
+                    )),
+                    false,
+                )
             })?;
             headers.push((name.trim().to_ascii_lowercase(), val.trim().to_owned()));
         }
@@ -253,13 +304,14 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         if (100..200).contains(&status) && status != 101 {
             interim_count += 1;
             if interim_count > MAX_INTERIM_RESPONSES {
-                return Err(BlobError::InvalidFormat(
-                    "too many 1xx interim HTTP responses".into(),
+                return Err((
+                    BlobError::InvalidFormat("too many 1xx interim HTTP responses".into()),
+                    false,
                 ));
             }
             continue;
         }
-        break (status, reason, headers);
+        break (version, status, reason, headers);
     };
 
     let no_body = req.method.eq_ignore_ascii_case("HEAD")
@@ -267,46 +319,97 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         || status == 304
         || (100..200).contains(&status);
 
+    let mut eof_delimited = false;
     let body = if no_body {
         Vec::new()
     } else if is_chunked(&headers) {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(reader).map_err(|e| (e, false))?
     } else if let Some(cl_val) = find_header(&headers, "content-length") {
         let cl: usize = cl_val.parse().map_err(|e| {
-            BlobError::InvalidFormat(format!("invalid Content-Length {cl_val:?}: {e}"))
+            (
+                BlobError::InvalidFormat(format!("invalid Content-Length {cl_val:?}: {e}")),
+                false,
+            )
         })?;
         if cl > MAX_RESPONSE_BODY_BYTES {
-            return Err(BlobError::InvalidFormat(format!(
-                "HTTP response Content-Length {cl} exceeds safety limit {MAX_RESPONSE_BODY_BYTES}"
-            )));
+            return Err((
+                BlobError::InvalidFormat(format!(
+                    "HTTP response Content-Length {cl} exceeds safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )),
+                false,
+            ));
         }
         let mut buf = Vec::with_capacity(cl.min(1024 * 1024));
-        let n = reader.by_ref().take(cl as u64).read_to_end(&mut buf)?;
+        let n = reader
+            .by_ref()
+            .take(cl as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| (BlobError::Io(e), false))?;
         if n != cl {
-            return Err(BlobError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("HTTP response body truncated: expected {cl} bytes, got {n}"),
-            )));
+            return Err((
+                BlobError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("HTTP response body truncated: expected {cl} bytes, got {n}"),
+                )),
+                false,
+            ));
         }
         buf
     } else {
+        eof_delimited = true;
         let mut buf = Vec::new();
         let mut limited = reader.by_ref().take((MAX_RESPONSE_BODY_BYTES as u64) + 1);
-        limited.read_to_end(&mut buf)?;
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| (BlobError::Io(e), false))?;
         if buf.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err(BlobError::InvalidFormat(format!(
-                "HTTP response body exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
-            )));
+            return Err((
+                BlobError::InvalidFormat(format!(
+                    "HTTP response body exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )),
+                false,
+            ));
         }
         buf
     };
 
-    Ok(HttpResponse {
-        status,
-        reason,
-        headers,
-        body,
-    })
+    let version_allows_keep_alive = match version {
+        HttpVersion::Http11 => true,
+        HttpVersion::Http10 => response_requests_keep_alive(&headers),
+        HttpVersion::Other1x => false,
+    };
+    let reusable = keep_alive
+        && version_allows_keep_alive
+        && status != 101
+        && !eof_delimited
+        && !response_requests_close(&headers)
+        && reader.buffer().is_empty();
+
+    Ok((
+        HttpResponse {
+            status,
+            reason,
+            headers,
+            body,
+        },
+        reusable,
+    ))
+}
+
+/// Returns `true` when `err` is an I/O error indicating a peer-closed or broken idle connection
+/// (excluding read/write timeouts and protocol/format errors).
+pub(crate) fn is_stale_close_error(err: &BlobError) -> bool {
+    let BlobError::Io(io_err) = err else {
+        return false;
+    };
+    matches!(
+        io_err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn validate_request_token(field: &str, value: &str, forbid_colon: bool) -> Result<(), BlobError> {
@@ -335,24 +438,39 @@ fn validate_no_crlf(field: &str, value: &str) -> Result<(), BlobError> {
 }
 
 fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, BlobError> {
+    read_crlf_line_tracking(reader, max_len)
+        .map(|(line, _)| line)
+        .map_err(|(err, _)| err)
+}
+
+fn read_crlf_line_tracking<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<(String, bool), (BlobError, bool)> {
     let mut raw = Vec::new();
     let mut total = 0usize;
     loop {
-        let buf = reader.fill_buf()?;
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| (BlobError::Io(e), !raw.is_empty()))?;
         if buf.is_empty() {
             if raw.is_empty() {
-                return Err(BlobError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF while reading HTTP line",
-                )));
+                return Err((
+                    BlobError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading HTTP line",
+                    )),
+                    false,
+                ));
             }
             break;
         }
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             total = total.saturating_add(pos + 1);
             if total > max_len {
-                return Err(BlobError::InvalidFormat(
-                    "HTTP line exceeded maximum length".into(),
+                return Err((
+                    BlobError::InvalidFormat("HTTP line exceeded maximum length".into()),
+                    true,
                 ));
             }
             raw.extend_from_slice(&buf[..pos]);
@@ -362,8 +480,9 @@ fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, 
         let len = buf.len();
         total = total.saturating_add(len);
         if total > max_len {
-            return Err(BlobError::InvalidFormat(
-                "HTTP line exceeded maximum length".into(),
+            return Err((
+                BlobError::InvalidFormat("HTTP line exceeded maximum length".into()),
+                true,
             ));
         }
         raw.extend_from_slice(buf);
@@ -372,18 +491,34 @@ fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, 
     if raw.ends_with(b"\r") {
         raw.pop();
     }
-    String::from_utf8(raw)
-        .map_err(|e| BlobError::InvalidFormat(format!("HTTP header line is not valid UTF-8: {e}")))
+    String::from_utf8(raw).map(|s| (s, true)).map_err(|e| {
+        (
+            BlobError::InvalidFormat(format!("HTTP header line is not valid UTF-8: {e}")),
+            true,
+        )
+    })
 }
 
-fn parse_status_line(line: &str) -> Result<(u16, String), BlobError> {
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum HttpVersion {
+    Http10,
+    Http11,
+    Other1x,
+}
+
+fn parse_status_line(line: &str) -> Result<(HttpVersion, u16, String), BlobError> {
     let mut parts = line.splitn(3, ' ');
-    let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
+    let version_str = parts.next().unwrap_or("");
+    if !version_str.starts_with("HTTP/1.") {
         return Err(BlobError::InvalidFormat(format!(
             "unsupported HTTP status line: {line:?}"
         )));
     }
+    let version = match version_str {
+        "HTTP/1.1" => HttpVersion::Http11,
+        "HTTP/1.0" => HttpVersion::Http10,
+        _ => HttpVersion::Other1x,
+    };
     let code_str = parts
         .next()
         .ok_or_else(|| BlobError::InvalidFormat(format!("missing HTTP status code in {line:?}")))?;
@@ -391,7 +526,23 @@ fn parse_status_line(line: &str) -> Result<(u16, String), BlobError> {
         BlobError::InvalidFormat(format!("invalid HTTP status code {code_str:?}: {e}"))
     })?;
     let reason = parts.next().unwrap_or("").trim().to_owned();
-    Ok((status, reason))
+    Ok((version, status, reason))
+}
+
+fn response_requests_close(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+fn response_requests_keep_alive(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
+    })
 }
 
 fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

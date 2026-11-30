@@ -2067,7 +2067,7 @@ impl FamilyArenaStore {
     /// Return `(blob_count, total_bytes)` currently stored inside `family_id`'s arena.
     pub fn family_usage(&self, family_id: FamilyId) -> Result<(usize, u64), BlobError> {
         let dir = self.family_dir(family_id);
-        if !dir.exists() {
+        if !dir.try_exists()? {
             return Ok((0, 0));
         }
         let fam = self.family_store(family_id)?;
@@ -2084,7 +2084,7 @@ impl FamilyArenaStore {
         let mut guard = self.families.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&family_id);
         let dir = self.family_dir(family_id);
-        if !dir.exists() {
+        if !dir.try_exists()? {
             return Ok(FamilyPurgeStats {
                 family_id,
                 blobs_removed: 0,
@@ -2417,7 +2417,7 @@ fn count_dir_files(dir: &Path) -> Result<(usize, u64), BlobError> {
     let mut bytes = 0u64;
     for sub in ["d", "i"] {
         let p = dir.join(sub);
-        if !p.exists() {
+        if !p.try_exists()? {
             continue;
         }
         for entry in fs::read_dir(&p)? {
@@ -2818,5 +2818,120 @@ fn decode_opt_u32(p: &[u8], cursor: &mut usize) -> Result<Option<u32>, BlobError
             field: "snapshot_manifest.opt_ref",
             value: other as u64,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rvisor-blob-snapshot-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create test temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn family_arena_exists_checks_fail_closed_on_enotdir() {
+        let tmp = TestTempDir::new("arena-enotdir");
+        let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
+        let fid = FamilyId(7);
+
+        // Truly absent family returns empty usage / zero purged.
+        assert_eq!(arena.family_usage(fid).unwrap(), (0, 0));
+        let purged = arena.delete_family_prefix(fid).unwrap();
+        assert_eq!(purged.blobs_removed, 0);
+        assert_eq!(purged.bytes_removed, 0);
+
+        // Replace `families/` parent directory with a regular file so stat on `families/7`
+        // fails with ENOTDIR (works deterministically even when running as root).
+        let families_dir = arena.family_dir(fid).parent().unwrap().to_path_buf();
+        fs::remove_dir_all(&families_dir).unwrap();
+        fs::write(&families_dir, b"not a directory").unwrap();
+
+        assert!(
+            matches!(arena.family_usage(fid), Err(BlobError::Io(_))),
+            "family_usage must propagate ENOTDIR instead of returning Ok((0, 0))"
+        );
+        assert!(
+            matches!(arena.delete_family_prefix(fid), Err(BlobError::Io(_))),
+            "delete_family_prefix must propagate ENOTDIR instead of returning Ok(0)"
+        );
+
+        // Also verify `count_dir_files` fails closed when given a regular file (ENOTDIR on subdirs).
+        assert!(
+            matches!(count_dir_files(&families_dir), Err(BlobError::Io(_))),
+            "count_dir_files must propagate ENOTDIR instead of skipping subdirs"
+        );
+
+        // Restore `families/` as a directory and put a regular file at `families/7`:
+        // `dir.try_exists()` is Ok(true), then `count_dir_files(&dir)` must fail closed on `d`/`i`.
+        fs::remove_file(&families_dir).unwrap();
+        fs::create_dir_all(&families_dir).unwrap();
+        fs::write(arena.family_dir(fid), b"not a family dir").unwrap();
+        assert!(
+            matches!(arena.delete_family_prefix(fid), Err(BlobError::Io(_))),
+            "delete_family_prefix must fail closed when count_dir_files hits ENOTDIR"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_arena_exists_checks_fail_closed_on_eacces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let tmp = TestTempDir::new("arena-eacces");
+        let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
+        let fid = FamilyId(9);
+        let families_dir = arena.family_dir(fid).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&families_dir).unwrap();
+
+        let _restore = RestorePerms(families_dir.clone());
+        fs::set_permissions(&families_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Skip assertion if running as root (CAP_DAC_OVERRIDE bypasses 0o000).
+        if fs::metadata(arena.family_dir(fid))
+            .err()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                matches!(arena.family_usage(fid), Err(BlobError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                "family_usage must propagate EACCES"
+            );
+            assert!(
+                matches!(arena.delete_family_prefix(fid), Err(BlobError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                "delete_family_prefix must propagate EACCES"
+            );
+        }
     }
 }

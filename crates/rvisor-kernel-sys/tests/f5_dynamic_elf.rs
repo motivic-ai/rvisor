@@ -431,8 +431,9 @@ fn check_dynamic_layout(arch: ArchKind) {
     assert_eq!(aux(&auxv, AT_HWCAP), Some(0xabc));
     assert_eq!(aux(&auxv, AT_HWCAP2), Some(0x2));
     assert_eq!(aux(&auxv, AT_SYSINFO_EHDR), Some(vdso_page(&layout)));
-    assert_eq!(aux(&auxv, AT_MINSIGSTKSZ), Some(min_sigstksz(arch)));
-    assert!(min_sigstksz(arch) >= 2048);
+    let fp = e.mm.platform().caps().fp_state;
+    assert_eq!(aux(&auxv, AT_MINSIGSTKSZ), Some(min_sigstksz(arch, fp)));
+    assert!(min_sigstksz(arch, fp) >= 2048);
     assert_eq!(aux(&auxv, rvisor_kernel_abi::elf::AT_CLKTCK), Some(100));
     let rnd = aux(&auxv, AT_RANDOM).expect("AT_RANDOM");
     assert_eq!(read_bytes(&e, rnd, 16), b"0123456789abcdef");
