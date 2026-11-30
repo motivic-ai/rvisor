@@ -90,6 +90,36 @@ impl DirLeaseEntry {
                 .batch_started_at
                 .is_some_and(|started| now.saturating_duration_since(started) >= max_age)
     }
+
+    /// Collect `root` and every descendant directory inode reachable from `root` in
+    /// `self.local_entries` (cycle-safe) and remove all of them from `nested_dirs`,
+    /// `complete_dirs`, and `local_entries`.
+    fn detach_dir_subtree(&mut self, root: InodeId) -> Vec<InodeId> {
+        let mut detached = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(dir_ino) = stack.pop() {
+            if !visited.insert(dir_ino) {
+                continue;
+            }
+            detached.push(dir_ino);
+            if let Some(children) = self.local_entries.get(&dir_ino) {
+                for child in children.values() {
+                    if let LocalDirEntry::Present(attr) = child
+                        && attr.kind == FileKind::Directory
+                    {
+                        stack.push(attr.inode);
+                    }
+                }
+            }
+        }
+        for &dir_ino in &detached {
+            self.nested_dirs.remove(&dir_ino);
+            self.complete_dirs.remove(&dir_ino);
+            self.local_entries.remove(&dir_ino);
+        }
+        detached
+    }
 }
 
 /// Result of attempting a local `create` or `mkdir` under [`DirLeaseManager`].
@@ -469,6 +499,7 @@ impl DirLeaseManager {
         let Some(entry) = st.leases.get_mut(&root_dir) else {
             return LocalUnlinkOutcome::NotLeased;
         };
+        let parent_is_complete = parent_is_unpublished || entry.complete_dirs.contains(&parent);
 
         if entry.pending_ops.len() >= max_ops || entry.batch_expired(self.config.max_batch_age, now)
         {
@@ -509,7 +540,7 @@ impl DirLeaseManager {
                 unlinked_local_inode = Some(attr.inode);
             }
             None => {
-                if parent_is_unpublished {
+                if parent_is_complete {
                     return LocalUnlinkOutcome::Err(VolumeClientError::NotFound(format!(
                         "{parent}/{name}"
                     )));
@@ -647,6 +678,8 @@ impl DirLeaseManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old_root = st.dir_to_root.get(&old_parent).copied();
         let new_root = st.dir_to_root.get(&new_parent).copied();
+        let mut detached_dirs = Vec::new();
+
         if let Some(old_root) = old_root
             && let Some(entry) = st.leases.get_mut(&old_root)
         {
@@ -654,16 +687,28 @@ impl DirLeaseManager {
                 m.remove(old_name);
             }
             if moved_attr.kind == FileKind::Directory && new_root != Some(old_root) {
-                entry.complete_dirs.remove(&moved_attr.inode);
+                detached_dirs.extend(entry.detach_dir_subtree(moved_attr.inode));
             }
         }
+
         if let Some(new_root) = new_root
             && let Some(entry) = st.leases.get_mut(&new_root)
         {
-            entry.local_entries.entry(new_parent).or_default().insert(
+            let replaced = entry.local_entries.entry(new_parent).or_default().insert(
                 new_name.to_owned(),
                 LocalDirEntry::Present(moved_attr.clone()),
             );
+            if let Some(LocalDirEntry::Present(prev_attr)) = replaced
+                && prev_attr.kind == FileKind::Directory
+                && prev_attr.inode != moved_attr.inode
+            {
+                detached_dirs.extend(entry.detach_dir_subtree(prev_attr.inode));
+            }
+        }
+
+        for dir_ino in detached_dirs {
+            st.dir_to_root.remove(&dir_ino);
+            st.unpublished_dirs.remove(&dir_ino);
         }
     }
 
