@@ -27,3 +27,7 @@ workspace = true
 [[bench]]
 name = "snapshot_delta_bench"
 harness = false
+
+[[bench]]
+name = "snapshot_s3_nvme_sweep"
+harness = false

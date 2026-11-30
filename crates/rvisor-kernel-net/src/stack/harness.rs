@@ -4,16 +4,18 @@
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 
-use crate::abi::{AF_INET, AF_INET6, DeferredActions};
+use crate::abi::{AF_INET, AF_INET6, DeferredActions, SOL_SOCKET};
 use crate::addr::{SandboxId, SandboxNetworkIdentity};
 use crate::stack::NetStack;
-use crate::tcp::{SocketAddr, TcpConfig, TcpSocketId};
+use crate::tcp::{LossEvent, RecoveryStats, SocketAddr, TcpConfig, TcpSocketId};
 use crate::wire::icmp::build_icmp_ptb_vec;
 use crate::wire::ip::IpAddrBytes;
 use crate::wire::nic::{CapturedFrame, ChecksumMode, NicFrameMeta, VecTxSink};
 use crate::wire::tcp::{
     ParsedTcpSegment, TCP_ACK, TCP_SYN, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
 };
+
+const SO_SNDBUF: i32 = 7;
 
 /// Default peer IPv4/IPv6 addresses for deterministic packet-level tests.
 pub const TEST_PEER_IPV4: IpAddrBytes = IpAddrBytes::v4(198, 51, 100, 200);
@@ -538,5 +540,192 @@ impl TwoNodeLink {
         if self.fault.duplicate_data && frame.bytes.len() > 60 {
             let _ = target.process_rx_batch(&[(frame.meta, &frame.bytes)], self.now_us);
         }
+    }
+
+    /// Bulk `total` bytes from a new connection of `a` to a listener on `b`, in virtual time,
+    /// `a -> b` over `ab` and back over `ba`. `sndbuf` is the sender's `SO_SNDBUF` request
+    /// (the kernel doubles it, as Linux does). Gives up after `VIRTUAL_TIMEOUT_US`.
+    pub fn bulk_over_path(
+        &self,
+        ab: PathSpec,
+        ba: PathSpec,
+        sndbuf: Option<u32>,
+        total: usize,
+    ) -> BulkRun {
+        const VIRTUAL_TIMEOUT_US: u64 = 300_000_000;
+        let (a, b) = (&self.a, &self.b);
+        let (mut ab, mut ba) = (EmulatedPath::new(ab), EmulatedPath::new(ba));
+        let mut now = self.now_us;
+        a.tcp_engine().set_loss_trace(true);
+
+        let srv = b.tcp_socket(AF_INET).unwrap();
+        b.tcp_bind(srv, SocketAddr::v4(0, 0, 0, 0, 7000)).unwrap();
+        b.tcp_listen(srv, 8).unwrap();
+        let cli = a.tcp_socket(AF_INET).unwrap();
+        if let Some(size) = sndbuf {
+            a.tcp_setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &size.to_ne_bytes(), now)
+                .unwrap();
+        }
+        let dst = SocketAddr::new(IpAddrBytes::from_v4(b.identity().local_ipv4), 7000);
+        a.tcp_connect(cli, dst, now).unwrap();
+
+        let chunk = vec![0x5Au8; 256 * 1024];
+        let mut rbuf = vec![0u8; 1 << 20];
+        let (mut sent, mut received) = (0usize, 0usize);
+        let mut accepted = None;
+        let (mut max_adv_wnd, mut wscale) = (0u32, 0u8);
+        let mut start = None;
+        let checksum = self.a.config().checksum;
+        loop {
+            if accepted.is_none() {
+                accepted = b.tcp_accept(srv).ok().map(|(s, _)| s);
+            }
+            if let Some(srv_sock) = accepted {
+                start.get_or_insert(now);
+                while sent < total {
+                    let want = chunk.len().min(total - sent);
+                    match a.tcp_send(cli, &chunk[..want], now) {
+                        Ok((n, _)) if n > 0 => sent += n,
+                        _ => break,
+                    }
+                }
+                while let Ok((n, _)) = b.tcp_recv(srv_sock, &mut rbuf, false, now) {
+                    if n == 0 {
+                        break;
+                    }
+                    received += n;
+                }
+            }
+            ab.send(drain_frames(a, now), now);
+            let back = drain_frames(b, now);
+            for f in &back {
+                if let Some(seg) = parse_ip_tcp(&f.bytes, checksum) {
+                    if let Some(ws) = seg.options.window_scale {
+                        wscale = ws;
+                    }
+                    if seg.flags & TCP_SYN == 0 {
+                        max_adv_wnd = max_adv_wnd.max((seg.window as u32) << wscale);
+                    }
+                }
+            }
+            ba.send(back, now);
+            if received >= total || now - self.now_us > VIRTUAL_TIMEOUT_US {
+                break;
+            }
+            let next = [
+                ab.next_arrival_us(),
+                ba.next_arrival_us(),
+                a.next_timer_deadline_us(),
+                b.next_timer_deadline_us(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("a flow with data outstanding always has an event");
+            now = next.max(now + 1);
+            ab.deliver(b, now);
+            ba.deliver(a, now);
+            a.poll_timers(now);
+            b.poll_timers(now);
+        }
+        let info = a.tcp_engine().tcp_info(cli, now);
+        BulkRun {
+            received,
+            elapsed_us: now - start.unwrap_or(now),
+            dropped: ab.dropped,
+            max_adv_wnd,
+            retransmits: info.map_or(0, |i| i.tcpi_total_retrans),
+            recovery: a.tcp_engine().recovery_stats(),
+            events: a.tcp_engine().take_loss_trace(),
+        }
+    }
+}
+
+fn drain_frames(stack: &NetStack, now_us: u64) -> Vec<CapturedFrame> {
+    let mut sink = VecTxSink::new();
+    stack.drain_tx_batch(&mut sink, now_us);
+    sink.frames
+}
+
+/// One direction of an emulated path in virtual time: frames wait in a drop-tail queue of
+/// `queue_bytes` (0: unbounded) for a FIFO bottleneck of `rate_mbps`, then take `delay_us`.
+#[derive(Copy, Clone, Debug)]
+pub struct PathSpec {
+    pub delay_us: u64,
+    pub rate_mbps: u64,
+    pub queue_bytes: u64,
+    /// Every frame sent in `[from, to)` (virtual microseconds) is lost.
+    pub outage_us: Option<(u64, u64)>,
+}
+
+/// Frames in flight on one [`PathSpec`], in arrival order.
+pub struct EmulatedPath {
+    pub spec: PathSpec,
+    /// Frames the full queue dropped.
+    pub dropped: usize,
+    in_flight: VecDeque<(u64, CapturedFrame)>,
+    busy_until_ns: u64,
+}
+
+impl EmulatedPath {
+    pub fn new(spec: PathSpec) -> Self {
+        Self {
+            spec,
+            dropped: 0,
+            in_flight: VecDeque::new(),
+            busy_until_ns: 0,
+        }
+    }
+
+    pub fn send(&mut self, frames: Vec<CapturedFrame>, now_us: u64) {
+        let now_ns = now_us * 1_000;
+        let rate = self.spec.rate_mbps;
+        for f in frames {
+            let len = f.bytes.len() as u64;
+            let start = self.busy_until_ns.max(now_ns);
+            let backlog = (start - now_ns) * rate / 8_000;
+            let down = self
+                .spec
+                .outage_us
+                .is_some_and(|(from, to)| (from..to).contains(&now_us));
+            if down || (self.spec.queue_bytes > 0 && backlog + len > self.spec.queue_bytes) {
+                self.dropped += 1;
+                continue;
+            }
+            self.busy_until_ns = start + len * 8_000 / rate;
+            let at = self.busy_until_ns.div_ceil(1_000) + self.spec.delay_us;
+            self.in_flight.push_back((at, f));
+        }
+    }
+
+    pub fn next_arrival_us(&self) -> Option<u64> {
+        self.in_flight.front().map(|(at, _)| *at)
+    }
+
+    pub fn deliver(&mut self, to: &NetStack, now_us: u64) {
+        while self.in_flight.front().is_some_and(|(at, _)| *at <= now_us) {
+            let (_, f) = self.in_flight.pop_front().unwrap();
+            to.process_rx_batch(&[(f.meta, &f.bytes)], now_us);
+        }
+    }
+}
+
+/// Outcome of [`TwoNodeLink::bulk_over_path`]; the counters are the sender's.
+#[derive(Clone, Debug)]
+pub struct BulkRun {
+    pub received: usize,
+    /// From the accept to the last byte read.
+    pub elapsed_us: u64,
+    /// Sender frames the `a -> b` queue dropped.
+    pub dropped: usize,
+    pub max_adv_wnd: u32,
+    pub retransmits: u32,
+    pub recovery: RecoveryStats,
+    pub events: Vec<LossEvent>,
+}
+
+impl BulkRun {
+    pub fn goodput_mbps(&self) -> f64 {
+        self.received as f64 * 8.0 / self.elapsed_us.max(1) as f64
     }
 }

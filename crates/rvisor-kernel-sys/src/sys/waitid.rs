@@ -1,14 +1,11 @@
 //! `waitid(2)` — wait for a child process and report it as a `siginfo_t`.
-//!
-//! `WEXITED` is required: zombies are always reportable through
-//! `TaskTables::wait_for_child`, so a stopped/continued-only wait would reap them.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGCHLD, SIGCONT};
 use rvisor_kernel_arch::x86_64::syscall::SYS_WAITID as SYS_WAITID_X86_64;
 use rvisor_kernel_task::{
-    CLD_CONTINUED, CLD_STOPPED, ExitStatus, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
-    wifcontinued, wifstopped, wstopsig,
+    CLD_CONTINUED, CLD_STOPPED, ExitStatus, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG,
+    WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTOPPED, wifcontinued, wifstopped, wstopsig,
 };
 
 use crate::process::wait_child;
@@ -23,14 +20,12 @@ const P_PID: u64 = 1;
 const P_PGID: u64 = 2;
 const SIGINFO_SIZE: usize = 128;
 const RUSAGE_SIZE: usize = 144;
-const WAITID_FLAGS: u32 = 0xe000_0000;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let [idtype, id, infop, options, rusage_ptr, _] = args.args;
     let options = options as u32;
-    if options & !(WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | WAITID_FLAGS) != 0
-        || options & WEXITED == 0
-    {
+    let valid = WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE;
+    if options & !valid != 0 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
         return Errno::EINVAL.into();
     }
     let pid = match idtype {
@@ -39,7 +34,12 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         P_PGID if id as i32 >= 0 => -(id as i32),
         _ => return Errno::EINVAL.into(),
     };
-    let found = match wait_child(ctx, pid, options & !WEXITED) {
+    let options = if options & WEXITED == 0 {
+        options | WSKIP_EXITED
+    } else {
+        options & !WEXITED
+    };
+    let found = match wait_child(ctx, pid, options) {
         Ok(f) => f,
         Err(outcome) => return outcome,
     };

@@ -64,7 +64,7 @@ const COLDSTART_PAGES: u64 = 1024; // 4 MiB working set
 const SNAPSHOT_PAGES: u64 = 4096; // 16 MiB live working set
 const DELTA_DIRTY_PAGES: u64 = 16; // 64 KiB mutated (0.39% of 16 MiB)
 const P0_SLEEP_MS: u64 = 180; // Phase-0 sleep window for rvisor Full snapshot
-const P1_WAIT_MS: u64 = 500; // Phase-1 CLOCK_REALTIME window for rvisor Delta & runsc checkpoint
+const P1_WAIT_MS: u64 = 2000; // Phase-1 CLOCK_REALTIME window for rvisor Delta & runsc checkpoint (headroom for heavy host load)
 const P1_POLL_STEP_NS: u64 = 250_000; // 250 us nanosleep step inside CLOCK_REALTIME wait loop
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -541,6 +541,7 @@ fn build_snapshot_bench_elf(
 
 fn boot_from_elf(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
     ResolvedColdBoot {
+        rootfs: None,
         elf_bytes,
         argv: vec![b"/bench-guest".to_vec()],
         envp: Vec::new(),
@@ -686,6 +687,21 @@ fn memfd_committed_kib() -> u64 {
     inodes.values().sum()
 }
 
+/// Resident set size (KiB) of this process from `/proc/self/statm` (1 procfs read).
+fn process_rss_kib() -> u64 {
+    let Ok(s) = fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let Some(rss_pages) = s
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return 0;
+    };
+    rss_pages * (PAGE_SIZE as u64 / 1024)
+}
+
 #[derive(Default)]
 struct BackendBenchMetrics {
     full_stw_ms: Vec<f64>,
@@ -716,8 +732,21 @@ struct BackendBenchMetrics {
     warm_restore_preload_ms: Vec<f64>,
     warm_restore_ready_ms: Vec<f64>,
     warm_restore_total_ms: Vec<f64>,
+    warm_page_in_calls: u64,
+    warm_pages_faulted: u64,
     warm_cache_hits: u64,
     warm_blob_reads: u64,
+    warm_rss_delta_kib: Vec<f64>,
+
+    warm_bulk_preload_ms: Vec<f64>,
+    warm_bulk_ready_ms: Vec<f64>,
+    warm_bulk_total_ms: Vec<f64>,
+    warm_bulk_pages_mapped: u64,
+    warm_bulk_page_in_calls: u64,
+    warm_bulk_pages_faulted: u64,
+    warm_bulk_cache_hits: u64,
+    warm_bulk_blob_reads: u64,
+    warm_bulk_rss_delta_kib: Vec<f64>,
 
     clone_ready_ms: Vec<f64>,
     clone_total_ms: Vec<f64>,
@@ -855,7 +884,7 @@ fn bench_rvisor_backend(
         let profile = cold_sb.finish_blob_profile().expect("BlobProfile");
         drop(cold_sb);
 
-        // 4. Warm BlobProfile-preloaded restore via PagerClientBlobStore.
+        // 4a. Warm BlobProfile-preloaded restore (demand-faulting: bulk_map_preloaded=false).
         let job3 = JobId::new(10, (trial as u64) * 10 + 3);
         daemon
             .register_sandbox(SandboxRegistration::new(job3, 1, PlacementEpoch(1)))
@@ -865,7 +894,9 @@ fn bench_rvisor_backend(
 
         console.capture.clear();
         let mut warm_opts = RestoreOptions::resume(1);
-        warm_opts.preload_profile = Some(profile);
+        warm_opts.preload_profile = Some(profile.clone());
+        warm_opts.bulk_map_preloaded = false;
+        let rss_before_warm = process_rss_kib();
         let t_warm = Instant::now();
         let (mut warm_sb, warm_info) = RunningSandbox::restore_on_backend(
             backend,
@@ -873,31 +904,91 @@ fn bench_rvisor_backend(
             &delta.manifest_id,
             warm_opts,
         )
-        .expect("warm restore");
+        .expect("warm demand-fault restore");
         let warm_preload_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        let rss_after_warm_restore = process_rss_kib();
         assert!(
             console
                 .capture
                 .wait_for("RESUMED\n", Duration::from_secs(10)),
-            "{label} warm restore missing RESUMED"
+            "{label} warm demand-fault restore missing RESUMED"
         );
         let warm_ready_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
         let warm_comp = warm_sb
             .recv_completion_timeout(Duration::from_secs(10))
-            .expect("warm restore exit");
+            .expect("warm demand-fault restore exit");
         let warm_total_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(warm_comp.result, Ok(TaskExit::GroupExited(0)));
         assert_eq!(warm_comp.live_frames_after_teardown, 0);
         assert!(console.capture.text().contains("VERIFIED\n"));
         assert!(warm_info.preload_report.pages_preloaded >= SNAPSHOT_PAGES);
+        assert_eq!(warm_info.preload_report.pages_bulk_mapped, 0);
 
         let wstats = warm_sb.backing_stats();
         m.warm_restore_preload_ms.push(warm_preload_ms);
         m.warm_restore_ready_ms.push(warm_ready_ms);
         m.warm_restore_total_ms.push(warm_total_ms);
+        m.warm_page_in_calls = wstats.page_in_calls;
+        m.warm_pages_faulted = wstats.pages_faulted;
         m.warm_cache_hits = wstats.warm_cache_hits;
         m.warm_blob_reads = wstats.blob_reads;
+        m.warm_rss_delta_kib
+            .push(rss_after_warm_restore.saturating_sub(rss_before_warm) as f64);
         drop(warm_sb);
+
+        // 4b. Warm BlobProfile-preloaded restore (bulk-mapping: bulk_map_preloaded=true).
+        let job3b = JobId::new(10, (trial as u64) * 10 + 5);
+        daemon
+            .register_sandbox(SandboxRegistration::new(job3b, 1, PlacementEpoch(1)))
+            .expect("register job3b");
+        let pager_3b = connect_pager_blob_store(job3b, &sock_path).expect("connect pager 3b");
+        let pager_3b_dyn: Arc<dyn BlobStore> = Arc::clone(&pager_3b) as Arc<dyn BlobStore>;
+
+        console.capture.clear();
+        let mut bulk_opts = RestoreOptions::resume(1);
+        bulk_opts.preload_profile = Some(profile);
+        bulk_opts.bulk_map_preloaded = true;
+        let rss_before_bulk = process_rss_kib();
+        let t_bulk = Instant::now();
+        let (mut bulk_sb, bulk_info) = RunningSandbox::restore_on_backend(
+            backend,
+            &pager_3b_dyn,
+            &delta.manifest_id,
+            bulk_opts,
+        )
+        .expect("warm bulk-map restore");
+        let bulk_preload_ms = t_bulk.elapsed().as_secs_f64() * 1000.0;
+        let rss_after_bulk_restore = process_rss_kib();
+        assert!(
+            console
+                .capture
+                .wait_for("RESUMED\n", Duration::from_secs(10)),
+            "{label} warm bulk-map restore missing RESUMED"
+        );
+        let bulk_ready_ms = t_bulk.elapsed().as_secs_f64() * 1000.0;
+        let bulk_comp = bulk_sb
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("warm bulk-map restore exit");
+        let bulk_total_ms = t_bulk.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(bulk_comp.result, Ok(TaskExit::GroupExited(0)));
+        assert_eq!(bulk_comp.live_frames_after_teardown, 0);
+        assert!(console.capture.text().contains("VERIFIED\n"));
+        assert!(bulk_info.preload_report.pages_bulk_mapped >= SNAPSHOT_PAGES);
+
+        let b_bulk_stats = bulk_sb.backing_stats();
+        m.warm_bulk_preload_ms.push(bulk_preload_ms);
+        m.warm_bulk_ready_ms.push(bulk_ready_ms);
+        m.warm_bulk_total_ms.push(bulk_total_ms);
+        m.warm_bulk_pages_mapped = bulk_info.preload_report.pages_bulk_mapped;
+        m.warm_bulk_page_in_calls = b_bulk_stats.page_in_calls;
+        m.warm_bulk_pages_faulted = b_bulk_stats.pages_faulted;
+        m.warm_bulk_cache_hits = b_bulk_stats.warm_cache_hits;
+        m.warm_bulk_blob_reads = b_bulk_stats.blob_reads;
+        m.warm_bulk_rss_delta_kib
+            .push(rss_after_bulk_restore.saturating_sub(rss_before_bulk) as f64);
+        drop(bulk_sb);
+        drop(pager_3b_dyn);
+        drop(pager_3b);
 
         // 5. Live RestoreMode::Clone via PagerClientBlobStore.
         let job4 = JobId::new(10, (trial as u64) * 10 + 4);
@@ -1882,22 +1973,40 @@ fn bench_three_column_startup_and_live_snapshot_restore() {
         kvm_val(|k| fmt_ms(&k.cold_restore_total_ms)),
     );
     println!(
-        "| Warm/eager restore (preload / `--background=false --detach` cmd) | {native_ckpt_reason} | {} | {} | {} |",
+        "| Warm demand-fault restore (preload / `--background=false` cmd) | {native_ckpt_reason} | {} | {} | {} |",
         runsc_val(|r| fmt_ms(&r.restore_eager_cmd_ms)),
         fmt_ms(&ptrace_m.warm_restore_preload_ms),
         kvm_val(|k| fmt_ms(&k.warm_restore_preload_ms)),
     );
     println!(
-        "| Warm/eager restore (time to RESUMED) | {native_ckpt_reason} | {} | {} | {} |",
+        "| Warm demand-fault restore (time to RESUMED) | {native_ckpt_reason} | {} | {} | {} |",
         runsc_val(|r| fmt_ms(&r.restore_eager_resumed_ms)),
         fmt_ms(&ptrace_m.warm_restore_ready_ms),
         kvm_val(|k| fmt_ms(&k.warm_restore_ready_ms)),
     );
     println!(
-        "| Warm/eager restore (full 16 MiB verify) | {native_ckpt_reason} | {} | {} | {} |",
+        "| Warm demand-fault restore (full 16 MiB verify) | {native_ckpt_reason} | {} | {} | {} |",
         runsc_val(|r| fmt_ms(&r.restore_eager_verified_ms)),
         fmt_ms(&ptrace_m.warm_restore_total_ms),
         kvm_val(|k| fmt_ms(&k.warm_restore_total_ms)),
+    );
+    println!(
+        "| Warm bulk-map restore (preload+map / `--background=false` cmd) | {native_ckpt_reason} | {} | {} | {} |",
+        runsc_val(|r| fmt_ms(&r.restore_eager_cmd_ms)),
+        fmt_ms(&ptrace_m.warm_bulk_preload_ms),
+        kvm_val(|k| fmt_ms(&k.warm_bulk_preload_ms)),
+    );
+    println!(
+        "| Warm bulk-map restore (time to RESUMED) | {native_ckpt_reason} | {} | {} | {} |",
+        runsc_val(|r| fmt_ms(&r.restore_eager_resumed_ms)),
+        fmt_ms(&ptrace_m.warm_bulk_ready_ms),
+        kvm_val(|k| fmt_ms(&k.warm_bulk_ready_ms)),
+    );
+    println!(
+        "| Warm bulk-map restore (full 16 MiB verify) | {native_ckpt_reason} | {} | {} | {} |",
+        runsc_val(|r| fmt_ms(&r.restore_eager_verified_ms)),
+        fmt_ms(&ptrace_m.warm_bulk_total_ms),
+        kvm_val(|k| fmt_ms(&k.warm_bulk_total_ms)),
     );
     println!(
         "| RestoreMode::Clone via PagerClient (to RESUMED) | {native_ckpt_reason} | {runsc_no_clone} | {} | {} |",
@@ -1935,7 +2044,7 @@ fn bench_three_column_startup_and_live_snapshot_restore() {
         );
     }
     println!(
-        "ptrace_details: full_data={} B full_idx={} B delta_data={} B delta_idx={} B delta_dirty_pages={} delta_clean_reused={} cold_pages_faulted={} cold_blob_reads={} cold_pager_resolves={} cold_local_span_hits={} warm_cache_hits={} warm_blob_reads={}",
+        "ptrace_details: full_data={} B full_idx={} B delta_data={} B delta_idx={} B delta_dirty_pages={} delta_clean_reused={} cold_pages_faulted={} cold_blob_reads={} cold_pager_resolves={} cold_local_span_hits={} warm_demand_page_in={} warm_demand_pages_faulted={} warm_demand_cache_hits={} warm_demand_blob_reads={} warm_demand_rss_delta_kib={:.0} warm_bulk_pages_mapped={} warm_bulk_page_in={} warm_bulk_pages_faulted={} warm_bulk_cache_hits={} warm_bulk_blob_reads={} warm_bulk_rss_delta_kib={:.0}",
         ptrace_m.full_data_bytes,
         ptrace_m.full_index_bytes,
         ptrace_m.delta_data_bytes,
@@ -1946,12 +2055,21 @@ fn bench_three_column_startup_and_live_snapshot_restore() {
         ptrace_m.cold_blob_reads,
         ptrace_m.cold_pager_resolves,
         ptrace_m.cold_local_span_hits,
+        ptrace_m.warm_page_in_calls,
+        ptrace_m.warm_pages_faulted,
         ptrace_m.warm_cache_hits,
         ptrace_m.warm_blob_reads,
+        stats_f64(&ptrace_m.warm_rss_delta_kib).0,
+        ptrace_m.warm_bulk_pages_mapped,
+        ptrace_m.warm_bulk_page_in_calls,
+        ptrace_m.warm_bulk_pages_faulted,
+        ptrace_m.warm_bulk_cache_hits,
+        ptrace_m.warm_bulk_blob_reads,
+        stats_f64(&ptrace_m.warm_bulk_rss_delta_kib).0,
     );
     if let Some(ref k) = kvm_m {
         println!(
-            "kvm_details:    full_data={} B full_idx={} B delta_data={} B delta_idx={} B delta_dirty_pages={} delta_clean_reused={} cold_pages_faulted={} cold_blob_reads={} cold_pager_resolves={} cold_local_span_hits={} warm_cache_hits={} warm_blob_reads={}",
+            "kvm_details:    full_data={} B full_idx={} B delta_data={} B delta_idx={} B delta_dirty_pages={} delta_clean_reused={} cold_pages_faulted={} cold_blob_reads={} cold_pager_resolves={} cold_local_span_hits={} warm_demand_page_in={} warm_demand_pages_faulted={} warm_demand_cache_hits={} warm_demand_blob_reads={} warm_demand_rss_delta_kib={:.0} warm_bulk_pages_mapped={} warm_bulk_page_in={} warm_bulk_pages_faulted={} warm_bulk_cache_hits={} warm_bulk_blob_reads={} warm_bulk_rss_delta_kib={:.0}",
             k.full_data_bytes,
             k.full_index_bytes,
             k.delta_data_bytes,
@@ -1962,8 +2080,17 @@ fn bench_three_column_startup_and_live_snapshot_restore() {
             k.cold_blob_reads,
             k.cold_pager_resolves,
             k.cold_local_span_hits,
+            k.warm_page_in_calls,
+            k.warm_pages_faulted,
             k.warm_cache_hits,
             k.warm_blob_reads,
+            stats_f64(&k.warm_rss_delta_kib).0,
+            k.warm_bulk_pages_mapped,
+            k.warm_bulk_page_in_calls,
+            k.warm_bulk_pages_faulted,
+            k.warm_bulk_cache_hits,
+            k.warm_bulk_blob_reads,
+            stats_f64(&k.warm_bulk_rss_delta_kib).0,
         );
     }
 }

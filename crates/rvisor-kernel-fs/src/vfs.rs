@@ -31,11 +31,12 @@ use crate::fd_table::FdTable;
 use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
 use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
 use crate::fs_context::FsContextTable;
+use crate::lock::FileLocks;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
-    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MmapRequest,
-    ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
+    MmapRequest, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
@@ -64,6 +65,7 @@ pub struct Vfs {
     pipes: Arc<PipeStore>,
     eventfds: Arc<EventFdStore>,
     ptys: Arc<PtyRegistry>,
+    locks: Arc<FileLocks>,
     walk_stats: WalkStats,
 }
 
@@ -108,7 +110,10 @@ impl Vfs {
         let eventfds = EventFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
 
+        let locks = FileLocks::new(Arc::clone(&tasks));
+
         files.register_release_hook(Arc::clone(&epoll) as Arc<dyn FileReleaseHook>);
+        files.register_release_hook(Arc::clone(&locks) as Arc<dyn FileReleaseHook>);
 
         ops.register(
             FileKind::REGULAR,
@@ -147,6 +152,7 @@ impl Vfs {
             pipes,
             eventfds,
             ptys,
+            locks,
             walk_stats: WalkStats::default(),
         }))
     }
@@ -188,6 +194,12 @@ impl Vfs {
     #[inline]
     pub fn pty_registry(&self) -> &Arc<PtyRegistry> {
         &self.ptys
+    }
+
+    /// Sandbox-wide advisory file locks (`fcntl` record/OFD locks, `flock`).
+    #[inline]
+    pub fn locks(&self) -> &Arc<FileLocks> {
+        &self.locks
     }
 
     #[inline]
@@ -248,8 +260,21 @@ impl Vfs {
 
     /// Register a [`FileOps`] handler for `kind` (used by `rvisor-kernel-net` for sockets
     /// and `rvisor-kernel-sys` for pipes, eventfd, epoll, PTYs, and devices).
+    ///
+    /// # Panics
+    /// Panics if `kind` is out of range or already registered.
     pub fn register_file_ops(&self, kind: FileKind, ops: Arc<dyn FileOps>) {
         self.ops.register(kind, ops);
+    }
+
+    /// Fallible variant of [`Self::register_file_ops`] returning `Err(Errno::EEXIST)` if
+    /// `kind` is already occupied or `Err(Errno::EINVAL)` if out of range.
+    pub fn try_register_file_ops(
+        &self,
+        kind: FileKind,
+        ops: Arc<dyn FileOps>,
+    ) -> Result<(), Errno> {
+        self.ops.try_register(kind, ops)
     }
 
     // -----------------------------------------------------------------------
@@ -1452,9 +1477,11 @@ impl Vfs {
                     return Err(e);
                 }
             }
-        } else if kind.raw() >= FileKind::CUSTOM_BASE
-            && let Some(ops) = self.ops.get(kind)
-        {
+        } else if kind.raw() >= FileKind::CUSTOM_BASE {
+            let Some(ops) = self.ops.get(kind) else {
+                self.unpin_path(thread, target);
+                return Err(Errno::ENXIO);
+            };
             match ops.on_open(thread, meta.backend_id, flags) {
                 Ok(ids) => ids,
                 Err(e) => {
@@ -2576,23 +2603,71 @@ impl Vfs {
         })
     }
 
-    /// [`Self::ioctl`] with the caller's guest memory and descriptor table, for devices that
-    /// copy a parameter block (which may name other descriptors of the caller).
+    /// [`Self::ioctl`] with the caller's guest memory, descriptor table, and offline
+    /// round-trip bracket, for devices that copy a parameter block (which may name
+    /// other descriptors of the caller) and wait on a host backend.
+    ///
+    /// Keeps the target open file description pinned, drops the epoch pin before
+    /// invoking [`FileOps::ioctl_with_memory`], and hands `&mut RegisteredThread` to
+    /// the [`GuestMemoryIo`] context so the device can call `mem.pin_fd(..)` while
+    /// online and bracket blocking host round trips with `mem.while_offline(..)`.
     pub fn ioctl_with_memory(
         &self,
-        thread: &RegisteredThread,
+        thread: &mut RegisteredThread,
         fd_table: &FdTable,
         fd: u32,
         cmd: u64,
         arg: u64,
         mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
+        let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
+        let handle = pinned.handle();
+        let meta_res = {
+            let pin = thread.pin();
+            let meta = self.files.meta_lockfree(&pin, handle);
+            let flags = self.files.status_flags(&pin, handle);
+            match (meta, flags) {
+                (Some(meta), Some(flags)) => {
+                    let fs = if meta.mount.is_valid() {
+                        self.mounts.get_fs_for_thread(thread, meta.mount)
+                    } else {
+                        None
+                    };
+                    Ok((meta, flags, fs))
+                }
+                _ => Err(Errno::EBADF),
+            }
+        };
+        let (meta, flags, fs) = match meta_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.unpin_file(thread, pinned);
+                return Err(e);
+            }
+        };
+        if flags.contains(OpenFlags::PATH) {
+            self.unpin_file(thread, pinned);
+            return Err(Errno::EBADF);
+        }
+        let kind = FileKind::from_raw(meta.kind);
+        let Some(ops) = self.ops.get(kind) else {
+            self.unpin_file(thread, pinned);
+            return Err(Errno::ENOSYS);
+        };
+        if kind.raw() < FileKind::CUSTOM_BASE {
+            let res =
+                self.with_pinned_file_ops(thread, handle, |ops, ctx| ops.ioctl(ctx, cmd, arg));
+            self.unpin_file(thread, pinned);
+            return res;
+        }
+
         struct Caller<'a> {
             vfs: &'a Vfs,
-            thread: &'a RegisteredThread,
+            thread: Mutex<&'a mut RegisteredThread>,
             fd_table: &'a FdTable,
             mem: &'a dyn GuestMemoryIo,
             pins: Mutex<Vec<PinnedFile>>,
+            target: Option<PinnedFile>,
         }
         impl GuestMemoryIo for Caller<'_> {
             fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
@@ -2602,11 +2677,15 @@ impl Vfs {
                 self.mem.copy_out(addr, src)
             }
             fn pin_fd(&self, fd: u32) -> Result<CallerFile, Errno> {
+                let thread = self
+                    .thread
+                    .try_lock()
+                    .expect("GuestMemoryIo::pin_fd must be called online (outside while_offline)");
                 let files = &self.vfs.files;
-                let pinned = self.fd_table.get_and_pin(self.thread, files, fd)?;
+                let pinned = self.fd_table.get_and_pin(&thread, files, fd)?;
                 let file = pinned.handle();
                 self.pins.lock().unwrap().push(pinned);
-                let pin = self.thread.pin();
+                let pin = thread.pin();
                 let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
                 let flags = files.status_flags(&pin, file).ok_or(Errno::EBADF)?;
                 // As `fget`: an `O_PATH` description names no open device.
@@ -2620,29 +2699,52 @@ impl Vfs {
                     backend_aux: meta.backend_aux,
                 })
             }
+            fn run_offline(&self, f: &mut dyn FnMut()) {
+                let mut thread = self
+                    .thread
+                    .try_lock()
+                    .expect("nested GuestMemoryIo::while_offline is not supported");
+                thread.while_offline(f);
+            }
         }
-        // Dropped after `with_file_ops` returns, so a last unpin releases outside the call.
+        // Dropped after `ops.ioctl_with_memory` returns, so any last unpin runs outside the call.
         impl Drop for Caller<'_> {
             fn drop(&mut self) {
-                for pinned in self.pins.get_mut().unwrap().drain(..) {
-                    self.vfs.unpin_file(self.thread, pinned);
+                let thread = self.thread.get_mut().unwrap_or_else(|e| e.into_inner());
+                for pinned in self
+                    .pins
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                {
+                    self.vfs.unpin_file(thread, pinned);
+                }
+                if let Some(target) = self.target.take() {
+                    self.vfs.unpin_file(thread, target);
                 }
             }
         }
 
         let caller = Caller {
             vfs: self,
-            thread,
+            thread: Mutex::new(thread),
             fd_table,
             mem,
             pins: Mutex::new(Vec::new()),
+            target: Some(pinned),
         };
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
-            if ctx.flags.contains(OpenFlags::PATH) {
-                return Err(Errno::EBADF);
-            }
-            ops.ioctl_with_memory(ctx, cmd, arg, &caller)
-        })
+        let ioctl_ctx = IoctlFileContext {
+            file: handle,
+            kind,
+            flags,
+            mount: meta.mount,
+            dentry: meta.dentry,
+            inode: meta.inode,
+            backend_id: meta.backend_id,
+            backend_aux: meta.backend_aux,
+            fs: fs.as_ref(),
+        };
+        ops.ioctl_with_memory(&ioctl_ctx, cmd, arg, &caller)
     }
 
     /// [`FileOps::mmap`] of descriptor `fd`: the device mapping its file grants `req`,
@@ -2716,10 +2818,7 @@ impl Vfs {
     ) -> Result<u32, Errno> {
         let (fd, replaced) = fd_table.dup2(thread, &self.files, old_fd, new_fd)?;
         if let Some(old_file) = replaced {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, old_file);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, old_file);
+            let _ = self.close_file(thread, fd_table, old_file);
         }
         Ok(fd)
     }
@@ -2734,10 +2833,7 @@ impl Vfs {
     ) -> Result<u32, Errno> {
         let (fd, replaced) = fd_table.dup3(thread, &self.files, old_fd, new_fd, flags)?;
         if let Some(old_file) = replaced {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, old_file);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, old_file);
+            let _ = self.close_file(thread, fd_table, old_file);
         }
         Ok(fd)
     }
@@ -2751,11 +2847,22 @@ impl Vfs {
         fd: u32,
     ) -> Result<(), Errno> {
         let file = fd_table.remove_fd(fd)?;
-        let flush_res = self.files.flush(thread, &self.mounts, &self.ops, file);
+        self.close_file(thread, fd_table, file)
+    }
+
+    /// Release what one fd held on `file`: the table's POSIX locks on it, then flush and unpin.
+    fn close_file(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        file: Handle<FileDescription>,
+    ) -> Result<(), Errno> {
+        self.release_posix_locks(thread, fd_table, file);
+        let res = self.files.flush(thread, &self.mounts, &self.ops, file);
         let _ = self
             .files
             .unpin_and_release(thread, &self.mounts, &self.ops, file);
-        flush_res
+        res
     }
 
     /// Close all `FD_CLOEXEC` descriptors in `fd_table` (on `execve`).
@@ -2763,22 +2870,15 @@ impl Vfs {
         let files = fd_table.take_close_on_exec();
         let count = files.len();
         for f in files {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, f);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, f);
+            let _ = self.close_file(thread, fd_table, f);
         }
         count
     }
 
     /// Close all descriptors in `fd_table` (on process exit).
     pub fn close_all_fds(&self, thread: &RegisteredThread, fd_table: &FdTable) {
-        let files = fd_table.drain_all();
-        for f in files {
-            let _ = self.files.flush(thread, &self.mounts, &self.ops, f);
-            let _ = self
-                .files
-                .unpin_and_release(thread, &self.mounts, &self.ops, f);
+        for f in fd_table.drain_all() {
+            let _ = self.close_file(thread, fd_table, f);
         }
     }
 

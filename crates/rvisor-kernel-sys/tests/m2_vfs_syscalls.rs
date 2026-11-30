@@ -333,6 +333,7 @@ impl Env {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.vfs),
             fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
@@ -1669,6 +1670,31 @@ fn mmap_tmpfs_file_private_shared_devzero_and_errnos() {
             panic!("offset mmap");
         };
         assert_eq!(env.read(off_va, 10), b"second-pg!");
+        // gVisor `MMapFileTest.Map*Page`: the end must fit in `MAX_LFS_FILESIZE`.
+        let last = i64::MAX as u64 & !(PAGE - 1);
+        for off in [last, i64::MIN as u64, -(2 * PAGE as i64) as u64] {
+            assert_eq!(
+                mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, off),
+                SyscallOutcome::Error(Errno(75)),
+                "offset {off:#x}"
+            );
+        }
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, last - PAGE),
+            SyscallOutcome::Return(_)
+        ));
+        // Linux `do_mmap`: `MAP_SHARED_VALIDATE` (0x03) refuses flags it does not know.
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, 0x03 | 0x2000, fd, 0),
+            SyscallOutcome::Return(_)
+        ));
+        for flags in [0x03 | 0x8_0000, 0x03 | 0x80] {
+            assert_eq!(
+                mmap(env, PAGE, PROT_READ, flags, fd, 0),
+                SyscallOutcome::Error(Errno::EOPNOTSUPP),
+                "flags {flags:#x}"
+            );
+        }
         let SyscallOutcome::Return(ro_shared) = mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0)
         else {
             panic!("read-only MAP_SHARED of an O_RDONLY tmpfs fd");
@@ -2258,6 +2284,7 @@ impl Peer {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.p.vfs),
             fd_table: Some(&self.p.fds),
             fs_ctx: Some(self.p.fs_ctx),
@@ -2804,5 +2831,177 @@ fn renameat2_exchange_swaps_entries_and_rejects_ancestors() {
             rename(env, "/tmp/p1/a", "/tmp/p2/.", RENAME_NOREPLACE),
             SyscallOutcome::Error(Errno::EEXIST)
         );
+    });
+}
+
+#[test]
+fn procfs_task_comm_libcuda_syscalls() {
+    const O_TRUNC: u64 = 0o1000;
+    const PR_GET_NAME: u64 = 16;
+
+    each_arch(|env| {
+        // Mount `/proc` on the test VFS.
+        let proc_dir = env.cstr("/proc");
+        env.ok("mkdirat", &[AT_FDCWD, proc_dir, 0o755]);
+        let _procfs = env
+            .vfs
+            .mount_procfs(
+                &env.thread,
+                env.fs_ctx,
+                b"/proc",
+                rvisor_kernel_fs::ProcFsConfig::default(),
+            )
+            .unwrap();
+
+        // Name the main thread (TID 1), spawn a helper thread (TID 2) in the same thread group,
+        // and spawn a separate process (PID 3, TID 3).
+        env.tasks.set_comm(env._task, b"main_app");
+        let init_owner = env.owner.as_ref().expect("init owner");
+        let worker = env
+            .tasks
+            .clone_thread_with_options(
+                init_owner,
+                rvisor_kernel_task::ThreadCloneOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(worker.tid, 2);
+
+        let other = env
+            .tasks
+            .fork_process(
+                init_owner,
+                rvisor_kernel_task::ForkOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(other.tid, 3);
+        env.tasks.set_comm(other.task, b"other_proc");
+
+        let _tgid_guard = rvisor_kernel_fs::enter_proc_tgid(1);
+
+        // Exact libcuda.so syscall: openat(AT_FDCWD, "/proc/self/task/2/comm",
+        // O_WRONLY|O_CREAT|O_TRUNC, 0666) and write "cuda00001400006".
+        let comm_path = env.cstr("/proc/self/task/2/comm");
+        let fd = env.ok(
+            "openat",
+            &[AT_FDCWD, comm_path, O_WRONLY | O_CREAT | O_TRUNC, 0o666],
+        );
+        let payload = env.put(b"cuda00001400006");
+        assert_eq!(env.ok("write", &[fd, payload, 15]), 15);
+        env.ok("close", &[fd]);
+
+        // Read back via `/proc/self/task/2/comm` and `/proc/1/task/2/comm`.
+        for path in ["/proc/self/task/2/comm", "/proc/1/task/2/comm"] {
+            let p = env.cstr(path);
+            let rfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let buf = env.alloc(64);
+            let n = env.ok("read", &[rfd, buf, 64]) as usize;
+            assert_eq!(&env.read(buf, n), b"cuda00001400006\n");
+            env.ok("close", &[rfd]);
+        }
+
+        // Main thread's `comm` (via `/proc/self/comm` and `prctl(PR_GET_NAME)`) is unchanged.
+        let self_comm = env.cstr("/proc/self/comm");
+        let rfd = env.ok("openat", &[AT_FDCWD, self_comm, O_RDONLY, 0]);
+        let buf = env.alloc(64);
+        let n = env.ok("read", &[rfd, buf, 64]) as usize;
+        assert_eq!(&env.read(buf, n), b"main_app\n");
+        env.ok("close", &[rfd]);
+
+        let pr_buf = env.alloc(16);
+        env.ok("prctl", &[PR_GET_NAME, pr_buf]);
+        assert_eq!(&env.read(pr_buf, 9), b"main_app\0");
+
+        // `newfstatat` / `fstat` return S_IFDIR / S_IFREG appropriately.
+        assert_eq!(env.stat_path("/proc/self/task", 0).0 & S_IFMT, S_IFDIR);
+        assert_eq!(env.stat_path("/proc/self/task/2", 0).0 & S_IFMT, S_IFDIR);
+        assert_eq!(
+            env.stat_path("/proc/self/task/2/comm", 0).0 & S_IFMT,
+            S_IFREG
+        );
+
+        let stat_fd = env.ok("openat", &[AT_FDCWD, comm_path, O_RDONLY, 0]);
+        let st_buf = env.alloc(256);
+        env.ok("fstat", &[stat_fd, st_buf]);
+        let mode_off = match env.arch {
+            ArchKind::Arm64 => 16,
+            ArchKind::X86_64 => 24,
+        };
+        let fstat_mode = u32::from_le_bytes(env.read(st_buf + mode_off, 4).try_into().unwrap());
+        assert_eq!(fstat_mode & S_IFMT, S_IFREG);
+        env.ok("close", &[stat_fd]);
+
+        // `getdents64` on `/proc/self/task` lists live TIDs [1, 2] (not 3).
+        let read_task_tids = |env: &mut Env| -> BTreeSet<String> {
+            let p = env.cstr("/proc/self/task");
+            let dfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let dbuf = env.alloc(4096);
+            let mut names = BTreeSet::new();
+            loop {
+                let n = env.ok("getdents64", &[dfd, dbuf, 4096]) as usize;
+                if n == 0 {
+                    break;
+                }
+                for (_, _, _, name) in parse_dirents(&env.read(dbuf, n)) {
+                    names.insert(name);
+                }
+            }
+            env.ok("close", &[dfd]);
+            names
+        };
+        let tids = read_task_tids(env);
+        assert!(tids.contains("1"));
+        assert!(tids.contains("2"));
+        assert!(!tids.contains("3"));
+
+        // Nonexistent TID and TID belonging to another process return ENOENT.
+        let missing = env.cstr("/proc/self/task/999/comm");
+        assert_eq!(
+            env.err(
+                "openat",
+                &[AT_FDCWD, missing, O_WRONLY | O_CREAT | O_TRUNC, 0o666]
+            ),
+            Errno::ENOENT
+        );
+        let foreign = env.cstr("/proc/self/task/3/comm");
+        assert_eq!(
+            env.err("openat", &[AT_FDCWD, foreign, O_RDONLY, 0]),
+            Errno::ENOENT
+        );
+
+        // Cross-process `comm` writes (`/proc/3/comm` and `/proc/3/task/3/comm`)
+        // must fail with EINVAL and leave process 3's comm unchanged.
+        for other_path in ["/proc/3/comm", "/proc/3/task/3/comm"] {
+            let p = env.cstr(other_path);
+            let wfd = env.ok(
+                "openat",
+                &[AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC, 0o666],
+            );
+            let bad = env.put(b"hijacked");
+            assert_eq!(env.err("write", &[wfd, bad, 8]), Errno::EINVAL);
+            env.ok("close", &[wfd]);
+
+            let rfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let rbuf = env.alloc(64);
+            let n = env.ok("read", &[rfd, rbuf, 64]) as usize;
+            assert_eq!(&env.read(rbuf, n), b"other_proc\n");
+            env.ok("close", &[rfd]);
+        }
+
+        // Exiting worker TID 2 removes it from `getdents64` and makes lookup return ENOENT.
+        assert!(!env.tasks.exit_task(worker.owner, 0, &env.thread));
+        let tids_after = read_task_tids(env);
+        assert!(tids_after.contains("1"));
+        assert!(!tids_after.contains("2"));
+        assert_eq!(
+            env.err(
+                "openat",
+                &[AT_FDCWD, comm_path, O_WRONLY | O_CREAT | O_TRUNC, 0o666]
+            ),
+            Errno::ENOENT
+        );
+
+        assert!(env.tasks.exit_task(other.owner, 0, &env.thread));
     });
 }

@@ -5,11 +5,16 @@
 
 pub mod cli;
 pub mod control;
+pub mod cpu_snapshot;
 pub mod direct;
 pub mod error;
 pub mod fs_mount;
+pub mod handover_transport;
 pub mod image;
+pub mod pager_session;
+pub mod rootfs;
 pub mod runtime;
+mod services;
 pub mod snapshot;
 mod tasks;
 
@@ -46,6 +51,13 @@ pub fn main_entry() -> i32 {
             }
         },
         WardenCommand::DirectRun(args) => match direct::run_direct(&args) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("rvisor-warden: {err}");
+                1
+            }
+        },
+        WardenCommand::DirectImage(args) => match direct::run_direct_image(&args) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("rvisor-warden: {err}");

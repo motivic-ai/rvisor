@@ -12,13 +12,13 @@ use core::mem::offset_of;
 
 use crate::abi::constants as c;
 use crate::abi::structs::{
-    Nv0005AllocParameters, Nv0080AllocParameters, Nv2080AllocParameters, NvChannelAllocParams,
-    NvChannelAllocParamsV570, NvChannelAllocParamsV615, NvChannelGroupAllocationParameters,
-    NvChannelGroupAllocationParametersV615, NvChannelGroupAllocationParametersV620,
-    NvCtxshareAllocationParameters, NvCtxshareAllocationParametersV620, NvMemoryAllocationParams,
-    NvMemoryVirtualAllocationParams, NvVaspaceAllocationParameters,
-    NvVaspaceAllocationParametersV580, Nvos00Parameters, Nvos21Parameters, Nvos64Parameters,
-    RsAccessMask,
+    Nv0005AllocParameters, Nv0080AllocParameters, Nv83deAllocParameters, Nv2080AllocParameters,
+    NvChannelAllocParams, NvChannelAllocParamsV570, NvChannelAllocParamsV615,
+    NvChannelGroupAllocationParameters, NvChannelGroupAllocationParametersV615,
+    NvChannelGroupAllocationParametersV620, NvCtxshareAllocationParameters,
+    NvCtxshareAllocationParametersV620, NvMemoryAllocationParams, NvMemoryVirtualAllocationParams,
+    NvVaspaceAllocationParameters, NvVaspaceAllocationParametersV580, Nvos00Parameters,
+    Nvos21Parameters, Nvos64Parameters, RsAccessMask,
 };
 use crate::abi::{ClassId, DriverAbi, HandlerKind, IoctlKind, RmAllocSpec};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -41,6 +41,7 @@ struct AllocHeader {
     class: u32,
     params: u64,
     rights: u64,
+    flags: u32,
     new_off: usize,
     params_off: usize,
     rights_off: usize,
@@ -57,6 +58,7 @@ impl AllocHeader {
                 class: p.h_class,
                 params: p.p_alloc_parms.0,
                 rights: p.p_rights_requested.0,
+                flags: p.flags,
                 new_off: offset_of!(Nvos64Parameters, h_object_new),
                 params_off: offset_of!(Nvos64Parameters, p_alloc_parms),
                 rights_off: offset_of!(Nvos64Parameters, p_rights_requested),
@@ -70,6 +72,7 @@ impl AllocHeader {
                 class: p.h_class,
                 params: p.p_alloc_parms.0,
                 rights: 0,
+                flags: 0,
                 new_off: offset_of!(Nvos21Parameters, h_object_new),
                 params_off: offset_of!(Nvos21Parameters, p_alloc_parms),
                 rights_off: 0,
@@ -122,6 +125,8 @@ fn dependency_fields(spec: &RmAllocSpec) -> Option<&'static [usize]> {
         }
         IoctlKind::Simple { size } if size == spec.max_payload => {
             layout!(NvMemoryVirtualAllocationParams, h_va_space);
+            // gVisor `rmAllocSMDebuggerSession`.
+            layout!(Nv83deAllocParameters, h_class3d_object);
             return Some(&[]);
         }
         _ => {}
@@ -193,6 +198,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let h = AllocHeader::parse(&primary)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
+        // With this flag the driver takes `paramsSize` as the length of a serialized blob
+        // in the class-sized buffer (`serverDeserializeAllocDown`); userspace never sets it.
+        if h.flags & c::NVOS64_FLAGS_FINN_SERIALIZED != 0 {
+            self.record_denied(super::DeniedCall::Alloc(h.class));
+            return self.alloc_status(addr, mem, &primary, &h, c::NV_ERR_INVALID_ARGUMENT);
+        }
 
         // `NV01_EVENT` is not allocatable: the class is the one in its parameters
         // (`_fixupAllocParams`). Read once; the handler reuses these bytes.
@@ -339,6 +350,19 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     virtual_gpu_index: q.device_id,
                 })
             }
+            _ if class == c::GT200_DEBUGGER => {
+                // The debugged client must be this guest's (see `FIFO_DISABLE_CHANNELS`).
+                let p = params
+                    .as_ref()
+                    .ok_or_else(|| invalid("GT200_DEBUGGER needs pAllocParms".into()))?;
+                let q = Nv83deAllocParameters::from_bytes(p).map_err(abi_err)?;
+                if q.h_app_client.0 != 0 {
+                    self.require_client(q.h_app_client.0)?;
+                }
+                Tracked::Object(RmObjectKind::MiscNonRestorable {
+                    class_id: class.raw(),
+                })
+            }
             IoctlKind::Custom(HandlerKind::RmAllocSubdevice) => {
                 let parent = self.with_object_tree(|t| {
                     t.get(RmClientHandle(h.root), RmObjectHandle(h.parent))
@@ -414,7 +438,15 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 Some(p) => deps.iter().map(|&off| read_u32(p, off)).collect(),
                 None => Vec::new(),
             };
-            self.track_alloc(h.root, h.parent, new, kind, &dep_handles)?;
+            let is_client = kind.is_none();
+            if let Err(e) = self.track_alloc(h.root, h.parent, new, kind, &dep_handles) {
+                self.free_untracked(fd, h.root, new);
+                return Err(e);
+            }
+            if is_client {
+                let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+                fds.insert(new, fd.broker_fd);
+            }
         }
 
         if let (Some(mut p), Some(guest_id)) = (out_params.clone(), device_id) {
@@ -461,6 +493,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             None => read_guest(mem, h.params, SIZE)?,
         };
         let n = Nv0005AllocParameters::from_bytes(&nested).map_err(abi_err)?;
+        // The driver hangs the event on `hParentClient`'s `hSrcResource` without an
+        // ownership check (`eventConstruct`): that client must be this guest's.
+        if n.h_parent_client.0 != 0 {
+            self.require_client(n.h_parent_client.0)?;
+        }
         // `data` carries the event fd as a pointer-sized integer.
         let raw =
             i32::try_from(n.data.0).map_err(|_| invalid(format!("event fd {:#x}", n.data.0)))?;
@@ -482,7 +519,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         if read_u32(&staged.primary, h.status_off) == 0 {
             let new = read_u32(&staged.primary, h.new_off);
             let kind = RmObjectKind::EventOsDescriptor { broker_fd: event };
-            self.track_alloc(h.root, h.parent, new, Some(kind), &[])?;
+            if let Err(e) = self.track_alloc(h.root, h.parent, new, Some(kind), &[]) {
+                self.free_untracked(fd, h.root, new);
+                return Err(e);
+            }
         }
         if let Some((_, nested)) = &staged.nested {
             mem.write_bytes(h.params, nested)?;
@@ -520,12 +560,30 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     t.free_object(client, object)
                 }
             });
+            if object.0 == client.0 {
+                self.forget_client_fd(client.0);
+            }
             if let Ok(report) = report {
                 self.release_os_descriptors(&report);
             }
         }
         mem.write_bytes(addr, &block.bytes)?;
         Ok(ret)
+    }
+
+    /// Frees an object the driver created that the proxy could not record, so nothing
+    /// untracked outlives the call (best effort; the driver frees it with its client
+    /// otherwise).
+    pub(super) fn free_untracked(&self, fd: &PassthroughFd, client: u32, object: u32) {
+        let p = Nvos00Parameters {
+            h_root: crate::abi::NvHandle(client),
+            h_object_parent: crate::abi::NvHandle(0),
+            h_object_old: crate::abi::NvHandle(object),
+            status: 0,
+        };
+        let mut block = StagedBlock::new(p.to_bytes().to_vec());
+        let request = super::staged::nv_iowr(c::NV_ESC_RM_FREE, Nvos00Parameters::SIZE as u32);
+        let _ = self.passthrough.dispatch_block(fd, request, &mut block);
     }
 
     /// Host device instance of the assigned GPU the guest calls `virtual_index`, as the

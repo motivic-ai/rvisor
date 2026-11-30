@@ -6,13 +6,13 @@
 //! `LeaderTerm` fencing, tracks two-phase move epochs, and provides O(1) live placement
 //! lookups.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use rvisor_protocol::{
-    Attempt, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
-    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, RequestId, ShardId, WireError,
-    WorkerId, is_supported_record_version,
+    Attempt, CreateMode, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
+    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, RequestId, ShardId, TenantId,
+    WireError, WorkerId, is_supported_record_version,
 };
 
 use crate::error::LogError;
@@ -23,8 +23,45 @@ use crate::wal::{
 
 const DEFAULT_WAL_BUFFER_BYTES: usize = 64 * 1024;
 const SNAPSHOT_HEADER_LEN: usize = 24;
+
+/// State-machine version of a shard request log.
+///
+/// - [`SHARD_SM_VERSION_V1`] (1): pre-#355 baseline. `ExitReason::Moved` is always non-terminal
+///   ([`ExitOutcome::NonTerminalMoved`], job stays live) and `record_manifest_owner` is refused.
+/// - [`SHARD_SM_VERSION_V2`] (2): `ExitReason::Moved` without an open move intent records a stop
+///   (`JobState::Exited`, resumable) and `record_manifest_owner` is enabled.
+pub type ShardStateMachineVersion = u16;
+
+/// Pre-#355 baseline state-machine version (no stop-without-move-intent, no manifest-owner).
+pub const SHARD_SM_VERSION_V1: ShardStateMachineVersion = 1;
+
+/// State-machine version enabling stop exits (`ExitReason::Moved` without move intent) and
+/// `RecordManifestOwner`.
+pub const SHARD_SM_VERSION_V2: ShardStateMachineVersion = 2;
+
+/// Highest shard state-machine version supported by this build.
+pub const CURRENT_SHARD_SM_VERSION: ShardStateMachineVersion = SHARD_SM_VERSION_V2;
+
+/// Advertised state-machine version capabilities of a shard log replica or Raft group.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ShardCapabilities {
+    /// Highest state-machine version supported by this replica's binary.
+    pub supported_version: ShardStateMachineVersion,
+    /// Active state-machine version gated by the minimum across all current voters
+    /// (or the configured version for a single-node [`ShardLog`]).
+    pub effective_version: ShardStateMachineVersion,
+}
+
+impl ShardCapabilities {
+    /// Fail-closed v1 baseline capabilities assumed for older or unresponsive peers.
+    pub const V1: Self = Self {
+        supported_version: SHARD_SM_VERSION_V1,
+        effective_version: SHARD_SM_VERSION_V1,
+    };
+}
 const MIN_DEDUP_ENTRY_LEN: usize = 16 + JobId::WIRE_LEN + 8;
 const MIN_JOB_ENTRY_LEN: usize = JobId::WIRE_LEN + 1 + 1 + 6 * 8 + JobCreateRequest::WIRE_LEN;
+const MANIFEST_OWNER_LEN: usize = 8 + 32;
 const JOB_SLAB_SHIFT: usize = 12;
 const JOB_SLAB_CHUNK_LEN: usize = 1 << JOB_SLAB_SHIFT; // 4,096 entries per chunk
 const JOB_SLAB_MASK: usize = JOB_SLAB_CHUNK_LEN - 1;
@@ -187,6 +224,9 @@ pub struct ShardLogConfig {
     pub sync_mode: SyncMode,
     /// Userspace buffer threshold in bytes when `sync_mode == SyncMode::Buffered`.
     pub wal_buffer_bytes: usize,
+    /// Effective state-machine version governing v2+ features (defaults to
+    /// [`CURRENT_SHARD_SM_VERSION`]).
+    pub state_machine_version: ShardStateMachineVersion,
 }
 
 impl ShardLogConfig {
@@ -198,6 +238,7 @@ impl ShardLogConfig {
             state_dir: None,
             sync_mode: SyncMode::Always,
             wal_buffer_bytes: DEFAULT_WAL_BUFFER_BYTES,
+            state_machine_version: CURRENT_SHARD_SM_VERSION,
         }
     }
 
@@ -213,6 +254,7 @@ impl ShardLogConfig {
             state_dir: Some(state_dir.into()),
             sync_mode: SyncMode::Always,
             wal_buffer_bytes: DEFAULT_WAL_BUFFER_BYTES,
+            state_machine_version: CURRENT_SHARD_SM_VERSION,
         }
     }
 }
@@ -331,12 +373,24 @@ pub struct ShardLog {
     /// Sequences with an open `MoveIntent` so `advance_leader_term` runs in O(open moves).
     open_move_sequences: Vec<u64>,
     jobs: JobTable,
+    /// `(tenant, manifest)` for every snapshot manifest committed for one of the tenant's jobs.
+    manifest_owners: BTreeSet<(TenantId, Digest)>,
+    state_machine_version: ShardStateMachineVersion,
     wal: Option<WalStorage>,
 }
 
 impl ShardLog {
     /// Create a fresh in-memory shard log with no disk backing.
     pub fn in_memory(shard_id: ShardId, initial_leader_term: LeaderTerm) -> Self {
+        Self::in_memory_with_version(shard_id, initial_leader_term, CURRENT_SHARD_SM_VERSION)
+    }
+
+    /// Create a fresh in-memory shard log pinned to an explicit state-machine version.
+    pub fn in_memory_with_version(
+        shard_id: ShardId,
+        initial_leader_term: LeaderTerm,
+        state_machine_version: ShardStateMachineVersion,
+    ) -> Self {
         Self {
             shard_id,
             leader_term: initial_leader_term,
@@ -346,6 +400,9 @@ impl ShardLog {
             placements: HashMap::with_hasher(FastBuildHasher::new()),
             open_move_sequences: Vec::new(),
             jobs: JobTable::new(),
+            manifest_owners: BTreeSet::new(),
+            state_machine_version: state_machine_version
+                .clamp(SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION),
             wal: None,
         }
     }
@@ -367,8 +424,15 @@ impl ShardLog {
 
     /// Open (or create) a shard log from a full [`ShardLogConfig`].
     pub fn open_with_config(config: ShardLogConfig) -> Result<Self, LogError> {
+        let clamped_version = config
+            .state_machine_version
+            .clamp(SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION);
         let Some(dir) = config.state_dir else {
-            return Ok(Self::in_memory(config.shard_id, config.initial_leader_term));
+            return Ok(Self::in_memory_with_version(
+                config.shard_id,
+                config.initial_leader_term,
+                clamped_version,
+            ));
         };
 
         let loaded = WalStorage::open_and_load(
@@ -381,16 +445,21 @@ impl ShardLog {
 
         let mut log = match loaded.snapshot_bytes {
             Some(bytes) => {
-                let recovered = Self::from_snapshot(&bytes)?;
+                let mut recovered = Self::from_snapshot(&bytes)?;
                 if recovered.shard_id != config.shard_id {
                     return Err(LogError::WrongShard {
                         expected: config.shard_id,
                         got: recovered.shard_id,
                     });
                 }
+                recovered.state_machine_version = clamped_version;
                 recovered
             }
-            None => Self::in_memory(config.shard_id, loaded.wal_initial_term),
+            None => Self::in_memory_with_version(
+                config.shard_id,
+                loaded.wal_initial_term,
+                clamped_version,
+            ),
         };
 
         let snapshot_index = log.log_index;
@@ -442,6 +511,27 @@ impl ShardLog {
     #[inline]
     pub fn leader_term(&self) -> LeaderTerm {
         self.leader_term
+    }
+
+    /// Return the effective state-machine version governing this shard log.
+    #[inline]
+    pub fn state_machine_version(&self) -> ShardStateMachineVersion {
+        self.state_machine_version
+    }
+
+    /// Update the effective state-machine version (clamped to `[SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION]`).
+    #[inline]
+    pub fn set_state_machine_version(&mut self, version: ShardStateMachineVersion) {
+        self.state_machine_version = version.clamp(SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION);
+    }
+
+    /// Return this shard log's supported and effective state-machine capabilities.
+    #[inline]
+    pub fn capabilities(&self) -> ShardCapabilities {
+        ShardCapabilities {
+            supported_version: CURRENT_SHARD_SM_VERSION,
+            effective_version: self.state_machine_version,
+        }
     }
 
     /// Return the current committed log index (0 before any mutations).
@@ -557,6 +647,71 @@ impl ShardLog {
             });
         }
         roots
+    }
+
+    /// Whether `manifest` is recorded as a snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: &Digest) -> bool {
+        self.manifest_owners.contains(&(tenant_id, *manifest))
+    }
+
+    /// Whether any v2 manifest-owner entries are present in this shard log.
+    pub fn has_manifest_owners(&self) -> bool {
+        !self.manifest_owners.is_empty()
+    }
+
+    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on.
+    /// The tenant is read from the job's create record, never taken from the caller.
+    /// Returns `false` (and writes nothing) when the pair is already recorded.
+    pub fn record_manifest_owner(
+        &mut self,
+        leader_term: LeaderTerm,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<bool, LogError> {
+        if self.state_machine_version < SHARD_SM_VERSION_V2 {
+            return Err(LogError::UnsupportedCapability {
+                feature: "record_manifest_owner",
+                required: SHARD_SM_VERSION_V2,
+                effective: self.state_machine_version,
+            });
+        }
+        self.check_leader_term(leader_term)?;
+        if job_id.shard != self.shard_id {
+            return Err(LogError::WrongShard {
+                expected: self.shard_id,
+                got: job_id.shard,
+            });
+        }
+        if manifest == [0u8; 32] {
+            return Err(LogError::Wire(WireError::InvalidField(
+                "manifest_owner.manifest must be non-zero",
+            )));
+        }
+        let tenant_id = self
+            .jobs
+            .get(&job_id.sequence)
+            .ok_or(LogError::JobNotFound(job_id))?
+            .create_request
+            .tenant_id;
+        if self.manifest_owners.contains(&(tenant_id, manifest)) {
+            return Ok(false);
+        }
+        let next_index = self
+            .log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        if let Some(wal) = &mut self.wal {
+            wal.append(&WalRecord {
+                log_index: next_index,
+                payload: WalPayload::ManifestOwner {
+                    tenant_id,
+                    manifest,
+                },
+            })?;
+        }
+        self.log_index = next_index;
+        self.manifest_owners.insert((tenant_id, manifest));
+        Ok(true)
     }
 
     /// Advance the shard's [`LeaderTerm`] to a strictly higher term.
@@ -1020,8 +1175,10 @@ impl ShardLog {
     /// - Enforces `leader_term` fencing.
     /// - Accepts an exit ONLY when `(worker_id, attempt, epoch)` matches the job's
     ///   current placement (or matches an already-recorded terminal exit for deduplication).
-    /// - [`ExitReason::Moved`] is non-terminal and does not mark the job exited.
-    /// - Terminal exits are recorded at most once (`exit_count == 1`); duplicate retries
+    /// - [`ExitReason::Moved`] with a move intent open is non-terminal ([`ExitOutcome::NonTerminalMoved`]).
+    ///   Without one it records a stop: the job is `Exited` with a `Moved` last exit and can be
+    ///   resumed; a later terminal exit for the same placement cancels it (replaces the `Moved`).
+    /// - Otherwise exits are recorded at most once (`exit_count == 1`); duplicate retries
     ///   return [`ExitOutcome::Deduplicated`] without modifying state or writing WAL.
     pub fn append_exit(
         &mut self,
@@ -1053,17 +1210,22 @@ impl ShardLog {
                 .last_exit
                 .expect("exited job always carries last_exit");
             let expected = (prev.worker_id, prev.attempt, prev.epoch);
-            if record.reason != ExitReason::Moved && got == expected {
+            if got != expected {
+                return Err(LogError::StaleExit {
+                    job_id: record.job_id,
+                    expected: Some(expected),
+                    got,
+                });
+            }
+            // A stopped job (last exit `Moved`) is cancelled by a terminal exit for the
+            // same placement; everything else for that placement is a retry.
+            if prev.reason != ExitReason::Moved || record.reason == ExitReason::Moved {
                 return Ok(ExitOutcome::Deduplicated {
                     record: prev,
                     exit_count: entry.exit_count,
                 });
             }
-            return Err(LogError::StaleExit {
-                job_id: record.job_id,
-                expected: Some(expected),
-                got,
-            });
+            return self.commit_exit(record);
         }
 
         let Some(cur) = entry.current_placement else {
@@ -1082,10 +1244,85 @@ impl ShardLog {
             });
         }
 
-        if record.reason == ExitReason::Moved {
+        // `Moved` with a move intent open is the source of a live move: the target's
+        // placement follows. Without one it is a stop (requires SM v2): the job is left
+        // stopped, resumable. At SM v1, every `Moved` exit is non-terminal to match
+        // pre-#355 replicas bit-for-bit.
+        if record.reason == ExitReason::Moved
+            && (entry.open_move_intent.is_some()
+                || self.state_machine_version < SHARD_SM_VERSION_V2)
+        {
             return Ok(ExitOutcome::NonTerminalMoved { record });
         }
+        self.commit_exit(record)
+    }
 
+    /// Read-only validation of an `ExitReason::Moved` exit under v1 (non-terminal) semantics.
+    ///
+    /// Used by `ReplicatedShardLog` when `effective_version < SHARD_SM_VERSION_V2` to return
+    /// the exact v1 outcome (`NonTerminalMoved`, `Deduplicated`, or validation error) without
+    /// proposing a Raft entry.
+    pub(crate) fn validate_non_terminal_moved_exit(
+        &self,
+        record: ExitRecord,
+    ) -> Result<ExitOutcome, LogError> {
+        debug_assert_eq!(record.reason, ExitReason::Moved);
+        if !is_supported_record_version(record.record_version) {
+            return Err(LogError::Wire(WireError::UnsupportedVersion(
+                record.record_version,
+            )));
+        }
+        if record.job_id.shard != self.shard_id {
+            return Err(LogError::WrongShard {
+                expected: self.shard_id,
+                got: record.job_id.shard,
+            });
+        }
+
+        let entry = self
+            .jobs
+            .get(&record.job_id.sequence)
+            .ok_or(LogError::JobNotFound(record.job_id))?;
+
+        let got = (record.worker_id, record.attempt, record.epoch);
+
+        if entry.state == JobState::Exited {
+            let prev = entry
+                .last_exit
+                .expect("exited job always carries last_exit");
+            let expected = (prev.worker_id, prev.attempt, prev.epoch);
+            if got != expected {
+                return Err(LogError::StaleExit {
+                    job_id: record.job_id,
+                    expected: Some(expected),
+                    got,
+                });
+            }
+            return Ok(ExitOutcome::Deduplicated {
+                record: prev,
+                exit_count: entry.exit_count,
+            });
+        }
+
+        let Some(cur) = entry.current_placement else {
+            return Err(LogError::StaleExit {
+                job_id: record.job_id,
+                expected: None,
+                got,
+            });
+        };
+        let expected = (cur.worker_id, cur.attempt, cur.epoch);
+        if got != expected {
+            return Err(LogError::StaleExit {
+                job_id: record.job_id,
+                expected: Some(expected),
+                got,
+            });
+        }
+        Ok(ExitOutcome::NonTerminalMoved { record })
+    }
+
+    fn commit_exit(&mut self, record: ExitRecord) -> Result<ExitOutcome, LogError> {
         let next_index = self
             .log_index
             .checked_add(1)
@@ -1359,7 +1596,7 @@ impl ShardLog {
             let last_exit = if flags & 0x04 != 0 {
                 let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
                 let e = ExitRecord::decode(&e_bytes)?;
-                if e.job_id != job_id || e.reason == ExitReason::Moved {
+                if e.job_id != job_id {
                     return Err(LogError::Corruption(format!(
                         "invalid last_exit in snapshot for job {:?}: {:?}",
                         job_id, e
@@ -1428,6 +1665,26 @@ impl ShardLog {
             );
         }
 
+        // Trailing section, written only when non-empty so older snapshots stay readable.
+        let mut manifest_owners = BTreeSet::new();
+        if cur.remaining() != 0 {
+            let count = cur.get_u64()?;
+            if count == 0 || count != (cur.remaining() / MANIFEST_OWNER_LEN) as u64 {
+                return Err(LogError::Corruption(format!(
+                    "snapshot manifest owner count {count} does not match remaining {} bytes",
+                    cur.remaining()
+                )));
+            }
+            for _ in 0..count {
+                let owner = (cur.get_u64()?, cur.get_array::<32>()?);
+                if manifest_owners.last().is_some_and(|last| *last >= owner) {
+                    return Err(LogError::Corruption(
+                        "snapshot manifest owners are not strictly ascending".into(),
+                    ));
+                }
+                manifest_owners.insert(owner);
+            }
+        }
         if cur.remaining() != 0 {
             return Err(LogError::Corruption(format!(
                 "snapshot has {} trailing bytes",
@@ -1444,6 +1701,8 @@ impl ShardLog {
             placements,
             open_move_sequences,
             jobs,
+            manifest_owners,
+            state_machine_version: CURRENT_SHARD_SM_VERSION,
             wal: None,
         })
     }
@@ -1577,9 +1836,11 @@ impl ShardLog {
             self.open_move_sequences
                 .retain(|&s| s != record.job_id.sequence);
         }
+        if entry.exit_count == 0 {
+            entry.total_exits = entry.total_exits.saturating_add(1);
+        }
         entry.last_exit = Some(record);
         entry.exit_count = 1;
-        entry.total_exits = entry.total_exits.saturating_add(1);
         entry.updated_log_index = log_index;
     }
 
@@ -1748,12 +2009,6 @@ impl ShardLog {
                         e.job_id, self.shard_id
                     )));
                 }
-                if e.reason == ExitReason::Moved {
-                    return Err(LogError::Corruption(format!(
-                        "WAL contains non-terminal ExitReason::Moved for job {:?} at index {idx}",
-                        e.job_id
-                    )));
-                }
                 let Some(entry) = self.jobs.get(&e.job_id.sequence) else {
                     return Err(LogError::Corruption(format!(
                         "WAL exit for unknown job {:?} at index {idx}",
@@ -1761,8 +2016,24 @@ impl ShardLog {
                     )));
                 };
                 if !entry.state.is_live() {
+                    let cancels_stop = entry.last_exit.is_some_and(|prev| {
+                        prev.reason == ExitReason::Moved
+                            && e.reason != ExitReason::Moved
+                            && (prev.worker_id, prev.attempt, prev.epoch)
+                                == (e.worker_id, e.attempt, e.epoch)
+                    });
+                    if !cancels_stop {
+                        return Err(LogError::Corruption(format!(
+                            "WAL exit for already-exited job {:?} at index {idx}",
+                            e.job_id
+                        )));
+                    }
+                    self.apply_exit_committed(idx, e);
+                    return Ok(());
+                }
+                if e.reason == ExitReason::Moved && entry.open_move_intent.is_some() {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit for already-exited job {:?} at index {idx}",
+                        "WAL contains non-terminal ExitReason::Moved for job {:?} at index {idx}",
                         e.job_id
                     )));
                 }
@@ -1788,6 +2059,13 @@ impl ShardLog {
                     )));
                 }
                 let _ = self.apply_term_advance_committed(idx, term);
+            }
+            WalPayload::ManifestOwner {
+                tenant_id,
+                manifest,
+            } => {
+                self.log_index = idx;
+                self.manifest_owners.insert((tenant_id, manifest));
             }
         }
         Ok(())
@@ -1858,6 +2136,14 @@ impl ShardLog {
             }
         }
 
+        if !self.manifest_owners.is_empty() {
+            out.extend_from_slice(&(self.manifest_owners.len() as u64).to_le_bytes());
+            for (tenant_id, manifest) in &self.manifest_owners {
+                out.extend_from_slice(&tenant_id.to_le_bytes());
+                out.extend_from_slice(manifest);
+            }
+        }
+
         let payload_len = (out.len() - SNAPSHOT_HEADER_LEN) as u64;
         let checksum = crc32(&out[SNAPSHOT_HEADER_LEN..]);
         out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
@@ -1871,34 +2157,7 @@ impl ShardLog {
 }
 
 fn validate_create_request(req: &JobCreateRequest) -> Result<(), LogError> {
-    if !is_supported_record_version(req.record_version) {
-        return Err(LogError::Wire(WireError::UnsupportedVersion(
-            req.record_version,
-        )));
-    }
-    let has_digest = req.manifest_digest != [0u8; 32] || req.spec_digest != [0u8; 32];
-    if !(req.blob_tag.0 == 0 && !has_digest) {
-        req.blob_tag.algorithm()?;
-        if !req.blob_tag.is_index() {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "create_record.blob_tag must have BlobClass::Index",
-            )));
-        }
-    }
-    req.flags.validate()?;
-    match req.flags.mode() {
-        CreateMode::Create if !req.job_id.is_zero() => {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "job_id must be zero for CreateMode::Create",
-            )));
-        }
-        CreateMode::Resume if req.job_id.is_zero() => {
-            return Err(LogError::Wire(WireError::InvalidField(
-                "job_id must be non-zero for CreateMode::Resume",
-            )));
-        }
-        _ => {}
-    }
+    req.encode()?;
     Ok(())
 }
 

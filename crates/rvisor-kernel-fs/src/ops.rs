@@ -49,6 +49,40 @@ impl FileKind {
     /// First kind tag reserved for custom / test / future subsystem extensions.
     pub const CUSTOM_BASE: u16 = 32;
 
+    // Product custom kinds — listed in one place so duplicate tags fail at compile time.
+    /// Warden stdio/console character device (`rvisor-warden`).
+    pub const CONSOLE: Self = Self(Self::CUSTOM_BASE);
+    /// NVIDIA GPU character devices (`/dev/nvidiactl`, `/dev/nvidia<N>`, `/dev/nvidia-uvm`).
+    pub const GPU_NVIDIA: Self = Self(Self::CUSTOM_BASE + 16);
+    /// WSL2 `/dev/dxg` character device.
+    pub const GPU_DXG: Self = Self(Self::CUSTOM_BASE + 17);
+
+    /// All built-in and product custom [`FileKind`] constants, checked at compile time
+    /// for uniqueness and bounds against [`MAX_FILE_KINDS`].
+    pub const ALL_PRODUCT_KINDS: &'static [Self] = &[
+        Self::UNKNOWN,
+        Self::REGULAR,
+        Self::DIRECTORY,
+        Self::SYMLINK,
+        Self::ATTR,
+        Self::PIPE,
+        Self::EVENTFD,
+        Self::EPOLL,
+        Self::PTY_MASTER,
+        Self::PTY_SLAVE,
+        Self::CHAR_DEV,
+        Self::UNIX_SOCKET,
+        Self::INET_SOCKET,
+        Self::NETLINK_SOCKET,
+        Self::MEMFD,
+        Self::TIMERFD,
+        Self::SIGNALFD,
+        Self::EXTENT_FILE,
+        Self::CONSOLE,
+        Self::GPU_NVIDIA,
+        Self::GPU_DXG,
+    ];
+
     #[inline]
     pub const fn raw(self) -> u16 {
         self.0
@@ -60,6 +94,29 @@ impl FileKind {
     }
 }
 
+const _: () = {
+    let kinds = FileKind::ALL_PRODUCT_KINDS;
+    let mut i = 0;
+    while i < kinds.len() {
+        assert!(
+            (kinds[i].raw() as usize) < MAX_FILE_KINDS,
+            "product FileKind exceeds MAX_FILE_KINDS"
+        );
+        let mut j = i + 1;
+        while j < kinds.len() {
+            assert!(
+                kinds[i].raw() != kinds[j].raw(),
+                "duplicate product FileKind number"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(FileKind::CONSOLE.raw() >= FileKind::CUSTOM_BASE);
+    assert!(FileKind::GPU_NVIDIA.raw() >= FileKind::CUSTOM_BASE);
+    assert!(FileKind::GPU_DXG.raw() >= FileKind::CUSTOM_BASE);
+};
+
 /// Callback interface for wait-queue / epoll readiness notifications.
 ///
 /// Implementations MUST be safe to invoke strictly outside subsystem locks
@@ -69,7 +126,8 @@ pub trait ReadinessListener: Send + Sync {
 }
 
 /// Calling task's guest memory, handed to [`FileOps::ioctl_with_memory`] so a
-/// device can copy its parameter block in and out.
+/// device can copy its parameter block in and out, pin caller descriptors, and
+/// bracket blocking host round trips offline.
 pub trait GuestMemoryIo: Send + Sync {
     fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno>;
     fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno>;
@@ -77,10 +135,37 @@ pub trait GuestMemoryIo: Send + Sync {
     /// The open file description behind descriptor `fd` of the calling task, for
     /// parameter blocks that name other descriptors. It stays pinned (a concurrent
     /// `close` or `dup2` cannot release it) until the ioctl returns. An `O_PATH`
-    /// description is `EBADF`. Call it only while the calling thread is online, and check
-    /// `kind` before trusting `backend_id`: any kind of file can be named.
+    /// description is `EBADF`. Check `kind` before trusting `backend_id`: any kind of
+    /// file can be named.
+    ///
+    /// Must be called while online (outside [`Self::run_offline`]).
     fn pin_fd(&self, _fd: u32) -> Result<CallerFile, Errno> {
         Err(Errno::EBADF)
+    }
+
+    /// Run `f` while the calling thread is marked offline for quiescence
+    /// (asserting `held_lock_count() == 0`), so a long host device round trip
+    /// does not stall stop-the-world or epoch reclamation.
+    ///
+    /// Must not call [`Self::pin_fd`] from inside `f`. Default implementation
+    /// runs `f` directly for standalone memory accessors without a quiescence
+    /// thread.
+    fn run_offline(&self, f: &mut dyn FnMut()) {
+        f();
+    }
+}
+
+impl dyn GuestMemoryIo + '_ {
+    /// Bracket a blocking host round trip so the calling thread goes offline for
+    /// quiescence (asserting `held_lock_count() == 0`), returning `f`'s result
+    /// and coming back online even if `f` panics.
+    pub fn while_offline<R>(&self, f: impl FnOnce() -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.run_offline(&mut || {
+            out = Some((f.take().unwrap())());
+        });
+        out.unwrap()
     }
 }
 
@@ -106,6 +191,25 @@ pub struct MmapRequest {
     pub flags: u32,
     pub offset: u64,
     pub page_size: u64,
+}
+
+/// File metadata passed to [`FileOps::ioctl_with_memory`].
+///
+/// Unlike [`FileOpContext`], this carries neither `&RegisteredThread` nor an
+/// epoch-pinned `&AtomicU64` offset borrow, so `Vfs::ioctl_with_memory` can
+/// drop its epoch pin before dispatch and give the calling thread (`&mut
+/// RegisteredThread`) to the [`GuestMemoryIo`] context for `pin_fd` and
+/// offline host round trips (`while_offline`).
+pub struct IoctlFileContext<'a> {
+    pub file: Handle<FileDescription>,
+    pub kind: FileKind,
+    pub flags: OpenFlags,
+    pub mount: Handle<Mount>,
+    pub dentry: Handle<Dentry>,
+    pub inode: Handle<Inode>,
+    pub backend_id: u64,
+    pub backend_aux: u64,
+    pub fs: Option<&'a Arc<Filesystem>>,
 }
 
 /// Context passed into every [`FileOps`] dispatch call.
@@ -170,15 +274,20 @@ pub trait FileOps: Send + Sync {
         Err(Errno::ENOTTY)
     }
 
-    /// `ioctl` with access to the caller's guest memory (defaults to [`Self::ioctl`]).
+    /// `ioctl` with access to the caller's guest memory, caller-fd pinning, and
+    /// offline host round-trip bracketing.
+    ///
+    /// Called for custom kinds (`>= FileKind::CUSTOM_BASE`) with the open file
+    /// description pinned and **no** epoch pin held. Built-in kinds dispatch to
+    /// [`Self::ioctl`].
     fn ioctl_with_memory(
         &self,
-        ctx: &FileOpContext<'_>,
-        cmd: u64,
-        arg: u64,
+        _ctx: &IoctlFileContext<'_>,
+        _cmd: u64,
+        _arg: u64,
         _mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
-        self.ioctl(ctx, cmd, arg)
+        Err(Errno::ENOTTY)
     }
 
     /// Guest `mmap(2)` of a custom kind: what the device grants (a host descriptor the
@@ -189,6 +298,7 @@ pub trait FileOps: Send + Sync {
 
     /// Path-open hook for custom kinds (`>= FileKind::CUSTOM_BASE`, never `O_PATH`):
     /// maps the inode's `backend_id` to the new file description's `(backend_id, backend_aux)`.
+    /// Invoked with no epoch pin held.
     fn on_open(
         &self,
         _thread: &RegisteredThread,
@@ -201,12 +311,14 @@ pub trait FileOps: Send + Sync {
     /// Undo a successful [`Self::on_open`] whose file description could not be allocated.
     fn abort_open(&self, _thread: &RegisteredThread, _backend_id: u64, _backend_aux: u64) {}
 
-    /// Flush on `close(2)`, invoked outside all locks so errors propagate to `close`.
+    /// Flush on `close(2)`, invoked outside all locks (and never for `O_PATH`) so errors
+    /// propagate to `close`.
     fn flush(&self, _ctx: &FileOpContext<'_>) -> Result<(), Errno> {
         Ok(())
     }
 
-    /// Final release hook invoked when both `external_pins` and `inflight_count` reach zero.
+    /// Final release hook invoked when both `external_pins` and `inflight_count` reach zero
+    /// (never for `O_PATH`, and with no epoch pin held).
     fn release(&self, _ctx: &FileOpContext<'_>) {}
 
     /// Return `Stat` metadata for `fstat`.
@@ -268,18 +380,42 @@ impl FileOpsRegistry {
         }
     }
 
-    /// Register or replace the [`FileOps`] handler for `kind`.
+    /// Try to register the [`FileOps`] handler for `kind`, refusing to overwrite
+    /// an already-occupied slot.
+    ///
+    /// Returns `Err(Errno::EINVAL)` if `kind.raw() as usize >= MAX_FILE_KINDS`, or
+    /// `Err(Errno::EEXIST)` if `kind` is already registered.
+    pub fn try_register(&self, kind: FileKind, ops: Arc<dyn FileOps>) -> Result<(), Errno> {
+        let idx = kind.raw() as usize;
+        if idx >= MAX_FILE_KINDS {
+            return Err(Errno::EINVAL);
+        }
+        let mut slots = self.slots.write().unwrap();
+        if slots[idx].is_some() {
+            return Err(Errno::EEXIST);
+        }
+        slots[idx] = Some(ops);
+        Ok(())
+    }
+
+    /// Register the [`FileOps`] handler for `kind`.
     ///
     /// # Panics
-    /// Panics if `kind.raw() as usize >= MAX_FILE_KINDS`.
+    /// Panics if `kind.raw() as usize >= MAX_FILE_KINDS` or if `kind` is already
+    /// registered (preventing silent custom-kind collisions).
     pub fn register(&self, kind: FileKind, ops: Arc<dyn FileOps>) {
-        let idx = kind.raw() as usize;
-        assert!(
-            idx < MAX_FILE_KINDS,
-            "FileKind {} exceeds MAX_FILE_KINDS ({MAX_FILE_KINDS})",
-            kind.raw()
-        );
-        self.slots.write().unwrap()[idx] = Some(ops);
+        match self.try_register(kind, ops) {
+            Ok(()) => {}
+            Err(Errno::EINVAL) => panic!(
+                "FileKind {} exceeds MAX_FILE_KINDS ({MAX_FILE_KINDS})",
+                kind.raw()
+            ),
+            Err(Errno::EEXIST) => panic!(
+                "FileKind {} is already registered in FileOpsRegistry",
+                kind.raw()
+            ),
+            Err(e) => panic!("FileKind {} registration failed: {e:?}", kind.raw()),
+        }
     }
 
     /// Look up the registered [`FileOps`] handler for `kind`.

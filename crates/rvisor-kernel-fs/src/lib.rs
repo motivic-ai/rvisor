@@ -46,6 +46,7 @@ pub mod fd_table;
 pub mod file;
 pub mod fs;
 pub mod fs_context;
+pub mod lock;
 pub mod memfs;
 pub mod mount;
 pub mod name;
@@ -53,6 +54,7 @@ pub mod ops;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod snapshot;
 pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
@@ -109,12 +111,18 @@ pub use fs::{
     TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
+pub use lock::{
+    EDEADLK, ENOLCK, EOVERFLOW, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLK,
+    F_SETLKW, F_UNLCK, F_WRLCK, FLOCK_LEN, FileLocks, Flock, LOCK_EOF, LOCK_EX, LOCK_MAND, LOCK_NB,
+    LOCK_SH, LOCK_UN, LockKey, LockOwner, LockRange, MAX_LOCK_RECORDS, RangeLock, RangeLocks,
+    RangeRequest,
+};
 pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cookie};
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
-    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MAX_FILE_KINDS,
-    MmapRequest, ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
+    MAX_FILE_KINDS, MmapRequest, ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
@@ -138,6 +146,12 @@ pub use pty::{
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
 };
 pub use rvisor_kernel_mm::DeviceMapping;
+pub use snapshot::{
+    DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
+    FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,
+    OpenFileSnapshot, OpenFileTarget, PipeSnapshot, RestoredVfsState, VFS_SNAPSHOT_MAGIC,
+    VFS_SNAPSHOT_VERSION, VfsSnapshot, VfsSnapshotError,
+};
 pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
 pub use tmpfs::{
     DEFAULT_TMPFS_MAX_BYTES, DEFAULT_TMPFS_MAX_INODES, TmpFs, TmpFsConfig, TmpFsStats,
