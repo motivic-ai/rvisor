@@ -1,6 +1,6 @@
 # Platform (arm64) swath handbook
 
-For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`9726fcb3`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; every number is in `crates/rvisor-kernel-platform/BENCHMARKS.md` with its command, commit, machine and raw output.
+For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`9726fcb3`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` with their command, commit, machine and raw output (the #526 and #537 native Neoverse-V1 records cited below are being added to `BENCHMARKS.md` in PR #607).
 
 Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7. Hardware this swath lacks is tracked on issue #14.
 
@@ -26,7 +26,7 @@ There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the proj
 
 ### CPU features, PAC, and SVE
 
-- **Host probing, guest allowlist, and PAC (#453, #454):** `rvisor_kernel_arch::arm64::CpuFeatures` provides `hwcap::GUEST`, `hwcap2::GUEST`, and `CpuFeatures::guest_view()`. `rvisor-kernel-platform` provides `host_cpu_features()` and `guest_pac_keys_disabled()`, and disables guest pointer-authentication address keys (`PR_PAC_SET_ENABLED_KEYS`) in every stub so snapshots stay portable across host processes (a clean native Neoverse-V1 A/B in #537 confirmed zero measurable cost outside run-to-run spread).
+- **Host probing, guest allowlist, and PAC (#453, #454):** `rvisor_kernel_arch::arm64` provides `hwcap::GUEST`, `hwcap2::GUEST`, and `CpuFeatures::guest_view()`. `rvisor-kernel-platform` provides `host_cpu_features()` and `guest_pac_keys_disabled()`, and disables guest pointer-authentication address keys (`PR_PAC_SET_ENABLED_KEYS`) in every stub so snapshots stay portable across host processes (a clean native Neoverse-V1 A/B in #537 confirmed zero measurable cost outside run-to-run spread).
 - **Warden `AT_HWCAP` / `AT_HWCAP2` wiring:** on `main` (`9726fcb3`), `rvisor-warden` still leaves `AT_HWCAP` and `AT_HWCAP2` at 0 (so glibc and libgcc take baseline code without LSE atomics or crypto instructions); wiring `CpuFeatures::guest_view()` into the guest auxv is in flight in kernel PR #590 (#457).
 - **SVE state is not carried.** Only the 528-byte FPSIMD image is saved and restored, and `hwcap::GUEST` / `hwcap2::GUEST` hide all SVE and SME bits. Native Neoverse-V1 runs (#526, 256-bit SVE) verified that when a guest obeys its auxv (and even after writing `z0-z31`, since the arm64 syscall ABI discards SVE state above 128 bits on syscall entry), the Linux kernel puts only a 16-byte header-only `sve` record (no SVE register payload; 544 bytes total with `fpsimd`) in the `SIGSYS` frame.
 - **48-bit host user address space required.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. Constructors check only the page size, so a 39-bit host fails later when the first address space is created. Read from the layout; not run on such a host.
@@ -68,7 +68,7 @@ Post-#485 and #322 native arm64 runs (#526; 4 vCPUs Arm Neoverse-V1, 15 GiB, Ubu
 | `mmap` + touch, per 4 KiB page (lazy: one fault per page) | 1.27 µs | 2.01 µs | 7.48 µs | 41.23 µs |
 | the same, range installed up front (eager) | | | 1.65 µs | 1.78 µs |
 
-**Platform micro-ops (`trap_cost`, same machine and session):** `SeccompTrapPlatform (spin_ns=50us)` 4 KiB `map` **2.02 µs** (down from 5.08 µs pre-#485), `protect` **1.44 µs**, `unmap` **1.87 µs**, and 4 KiB page-fault round trip **5.73 µs** (down from 8.50 µs pre-#485). `PtracePlatform` is ~18–19 µs per 4 KiB MM op (`map` 18.62 µs, `protect` 17.92 µs, `unmap` 18.38 µs).
+**Platform micro-ops (`trap_cost`, same machine and session):** `SeccompTrapPlatform (spin_ns=50us)` 4 KiB `map` **2.02 µs** (vs 5.08 µs pre-#485, different session), `protect` **1.44 µs**, `unmap` **1.87 µs**, and 4 KiB page-fault round trip **5.73 µs** (vs 8.50 µs pre-#485, different session). `PtracePlatform` is ~18–19 µs per 4 KiB MM op (`map` 18.62 µs, `protect` 17.92 µs, `unmap` 18.38 µs).
 
 **Whole warden (`cargo xtask bench runtime`, `RVISOR_PLATFORM=systrap`, same machine and session):** start-up **4.83 ms** (native 0.25 ms), `getpid` **2.61 µs** (native 0.22 µs), 4 KiB anonymous page fault **2.08 µs/4KiB** (`mmap+fault` 2.16 µs/4KiB; native 1.29 µs/4KiB — matching `runsc --platform=systrap`'s 2.01 µs/page in `runsc_scoreboard` on the same host), host PSS **6,191 KiB**, snapshot (256 pages) **2.25 ms** (stop-the-world 0.14 ms), restore (lazy) **2.87 ms**. (`runsc` failed with exit 128 loading `rvisor_runtime_probe` in this run, so its `runtime` column is empty.)
 
@@ -76,7 +76,7 @@ What that means for callers:
 
 - **Install ranges, not pages, wherever policy allows.** A lazy per-page fault costs a trap plus a `map` (7.48 µs/page in `runsc_scoreboard`, 5.73 µs round trip in `trap_cost`), whereas installing the range up front costs 1.65 µs/page on `SeccompTrapPlatform` (and 2.08 µs/4KiB in whole-warden `runtime`), matching or beating `runsc`.
 - **The default backend is ~1.5× faster than `runsc --platform=systrap` on arm64 syscalls** (2,487 vs 3,780 ns for `getpid`, 2,845 vs 4,479 ns for 16-byte `write`). On `PtracePlatform`, syscalls cost ~11× as much and MM operations ~9–12× as much; use ptrace to debug, not to measure.
-- **Oversubscription under fixed 50 µs spin (`systrap_smp`, 4 host vCPUs):** at 1–2 vCPUs (2–4 runnable threads), `spin_ns=50us` beats `spin_ns=0` by ~3.7–4× (0.720–0.760 vs 0.195 Mtraps/s at 2 vCPUs) with same-space and separate-spaces within ~5%. Once runnable threads exceed host cores (4–8 vCPUs = 8–16 threads on 4 cores), fixed `spin_ns=50us` collapses under spin-wait contention (50.6–60.8 µs/trap, 0.074–0.077 Mtraps/s), while `spin_ns=0` holds 3.3–4× higher aggregate throughput at 8 vCPUs (0.294 / 0.245 vs 0.076 / 0.074 Mtraps/s). This directly motivates adaptive hand-off spin (#565).
+- **Oversubscription under fixed 50 µs spin (`systrap_smp`, 4 host vCPUs):** at 1–2 vCPUs (2–4 runnable threads), `spin_ns=50us` beats `spin_ns=0` by ~3.7–4× (0.720–0.760 vs 0.195 Mtraps/s at 2 vCPUs) with same-space and separate-spaces within ~5%. Once runnable threads exceed host cores on 4 cores, fixed `spin_ns=50us` degrades to 6.27 µs/trap (0.482 Mtraps/s) at 4 vCPUs same-space and collapses under spin-wait contention at 4 vCPUs separate-spaces and 8 vCPUs both modes (50.6–60.8 µs/trap, 0.074–0.077 Mtraps/s), while `spin_ns=0` holds 3.3–4× higher aggregate throughput at 8 vCPUs (0.294 / 0.245 vs 0.076 / 0.074 Mtraps/s). This directly motivates adaptive hand-off spin (#565).
 
 ## How to run the arm64 side
 
