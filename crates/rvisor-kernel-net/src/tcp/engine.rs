@@ -20,7 +20,7 @@ use crate::abi::{
     AF_INET, AF_INET6, DeferredActions, IPPROTO_TCP, PeerCredentials, Readiness, SOCK_STREAM,
     SandboxEpoch, SnapshotError, WaitToken, net_errno,
 };
-use crate::sockopt::{self, SocketOptions, SockoptTarget, TcpInfo};
+use crate::sockopt::{self, SocketOptions, SocketTimeout, SockoptTarget, TcpInfo};
 use crate::tcp::columns::{
     BufMetaRow, CongestionAlgo, ConnHandle, ConnTupleRow, NetSchemaVersion, OPT_FLAG_BOUND,
     OPT_FLAG_CORK, OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
@@ -188,6 +188,101 @@ impl ControlSocketState {
     }
 }
 
+/// Cold socket options not stored in the hot `TcpOptsRow` column (e.g. `SO_RCVTIMEO`,
+/// `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_PASSCRED`, `SO_TIMESTAMP`, `SO_NO_CHECK`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct TcpConnExtraOpts {
+    rcvtimeo: SocketTimeout,
+    sndtimeo: SocketTimeout,
+    rcvlowat: i32,
+    broadcast: bool,
+    passcred: bool,
+    has_bpf_filter: bool,
+    no_check: bool,
+    timestamp: bool,
+    tcp_syncnt: u8,
+    tcp_defer_accept: u32,
+    tcp_window_clamp: u32,
+    tcp_inq: bool,
+    ip_tos: u8,
+    ip_pktinfo: bool,
+    ip_recvttl: bool,
+    ip_recvtos: bool,
+    ip_recvorigdstaddr: bool,
+    ip_mtu_discover: i32,
+    ipv6_tclass: u8,
+    ipv6_recvtclass: bool,
+    ipv6_recvhoplimit: bool,
+    ipv6_recvpktinfo: bool,
+    ipv6_recvorigdstaddr: bool,
+}
+
+impl Default for TcpConnExtraOpts {
+    fn default() -> Self {
+        Self::from_options(&SocketOptions::default())
+    }
+}
+
+impl TcpConnExtraOpts {
+    fn from_options(opts: &SocketOptions) -> Self {
+        Self {
+            rcvtimeo: opts.rcvtimeo,
+            sndtimeo: opts.sndtimeo,
+            rcvlowat: opts.rcvlowat,
+            broadcast: opts.broadcast,
+            passcred: opts.passcred,
+            has_bpf_filter: opts.has_bpf_filter,
+            no_check: opts.no_check,
+            timestamp: opts.timestamp,
+            tcp_syncnt: opts.tcp_syncnt,
+            tcp_defer_accept: opts.tcp_defer_accept,
+            tcp_window_clamp: opts.tcp_window_clamp,
+            tcp_inq: opts.tcp_inq,
+            ip_tos: opts.ip_tos,
+            ip_pktinfo: opts.ip_pktinfo,
+            ip_recvttl: opts.ip_recvttl,
+            ip_recvtos: opts.ip_recvtos,
+            ip_recvorigdstaddr: opts.ip_recvorigdstaddr,
+            ip_mtu_discover: opts.ip_mtu_discover,
+            ipv6_tclass: opts.ipv6_tclass,
+            ipv6_recvtclass: opts.ipv6_recvtclass,
+            ipv6_recvhoplimit: opts.ipv6_recvhoplimit,
+            ipv6_recvpktinfo: opts.ipv6_recvpktinfo,
+            ipv6_recvorigdstaddr: opts.ipv6_recvorigdstaddr,
+        }
+    }
+
+    fn apply_to(&self, opts: &mut SocketOptions) {
+        opts.rcvtimeo = self.rcvtimeo;
+        opts.sndtimeo = self.sndtimeo;
+        opts.rcvlowat = self.rcvlowat;
+        opts.broadcast = self.broadcast;
+        opts.passcred = self.passcred;
+        opts.has_bpf_filter = self.has_bpf_filter;
+        opts.no_check = self.no_check;
+        opts.timestamp = self.timestamp;
+        opts.tcp_syncnt = self.tcp_syncnt;
+        opts.tcp_defer_accept = self.tcp_defer_accept;
+        opts.tcp_window_clamp = self.tcp_window_clamp;
+        opts.tcp_inq = self.tcp_inq;
+        opts.ip_tos = self.ip_tos;
+        opts.ip_pktinfo = self.ip_pktinfo;
+        opts.ip_recvttl = self.ip_recvttl;
+        opts.ip_recvtos = self.ip_recvtos;
+        opts.ip_recvorigdstaddr = self.ip_recvorigdstaddr;
+        opts.ip_mtu_discover = self.ip_mtu_discover;
+        opts.ipv6_tclass = self.ipv6_tclass;
+        opts.ipv6_recvtclass = self.ipv6_recvtclass;
+        opts.ipv6_recvhoplimit = self.ipv6_recvhoplimit;
+        opts.ipv6_recvpktinfo = self.ipv6_recvpktinfo;
+        opts.ipv6_recvorigdstaddr = self.ipv6_recvorigdstaddr;
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Control table for unbound sockets, listeners, and bound port tracking.
 #[derive(Clone, Debug, Default)]
 struct ControlTable {
@@ -198,6 +293,8 @@ struct ControlTable {
     port_range: (u16, u16),
     /// Active local bound ports (including listeners and bound active sockets) to avoid collisions.
     bound_ports: HashMap<(u8, [u8; 16], u16), Vec<u32>>,
+    /// Cold socket options for sharded TCP connections (`SO_RCVTIMEO`, `SO_SNDTIMEO`, etc.).
+    conn_extra_opts: HashMap<ConnHandle, TcpConnExtraOpts>,
 }
 
 impl ControlTable {
@@ -208,6 +305,7 @@ impl ControlTable {
             ephemeral_cursor: port_range.0,
             port_range,
             bound_ports: HashMap::new(),
+            conn_extra_opts: HashMap::new(),
         }
     }
 
@@ -698,16 +796,23 @@ impl TcpEngine {
             }
 
             // Resolve wire IP version (RFC 3493 IPv4-mapped IPv6 handling!).
+            // On Linux, connecting TCP to an unspecified address (`0.0.0.0`, `::`,
+            // or `::ffff:0.0.0.0`) targets loopback (`127.0.0.1` / `::1`).
             let (wire_remote_ip, resolved_local_ip) = if domain == AF_INET as u8 {
                 if remote.ip.version != 4 {
                     return Err(net_errno::EAFNOSUPPORT);
                 }
+                let eff_remote = if remote.ip.is_unspecified() {
+                    IpAddrBytes::LOOPBACK_V4
+                } else {
+                    remote.ip
+                };
                 let lip = match bound_ip {
                     Some(ip) if !ip.is_unspecified() => ip,
-                    _ if remote.ip.is_loopback() => IpAddrBytes::LOOPBACK_V4,
+                    _ if eff_remote.is_loopback() => IpAddrBytes::LOOPBACK_V4,
                     _ => IpAddrBytes::from_v4(default_local_v4),
                 };
-                (remote.ip, lip)
+                (eff_remote, lip)
             } else {
                 // AF_INET6 socket:
                 if remote.ip.version == 4 {
@@ -717,6 +822,11 @@ impl TcpEngine {
                     if v6only {
                         return Err(net_errno::ENETUNREACH);
                     }
+                    let eff_v4 = if mapped_v4.is_unspecified() {
+                        Ipv4Addr::LOCALHOST
+                    } else {
+                        mapped_v4
+                    };
                     // If bound to a pure IPv6 non-wildcard address, cannot connect to IPv4!
                     let lip = match bound_ip {
                         Some(bip) if !bip.is_unspecified() => {
@@ -724,7 +834,7 @@ impl TcpEngine {
                                 return Err(net_errno::ENETUNREACH);
                             };
                             if bound_v4.is_unspecified() {
-                                if mapped_v4.is_loopback() {
+                                if eff_v4.is_loopback() {
                                     IpAddrBytes::LOOPBACK_V4
                                 } else {
                                     IpAddrBytes::from_v4(default_local_v4)
@@ -734,25 +844,30 @@ impl TcpEngine {
                             }
                         }
                         _ => {
-                            if mapped_v4.is_loopback() {
+                            if eff_v4.is_loopback() {
                                 IpAddrBytes::LOOPBACK_V4
                             } else {
                                 IpAddrBytes::from_v4(default_local_v4)
                             }
                         }
                     };
-                    (IpAddrBytes::from_v4(mapped_v4), lip)
+                    (IpAddrBytes::from_v4(eff_v4), lip)
                 } else {
+                    let eff_remote = if remote.ip.is_unspecified() {
+                        IpAddrBytes::LOOPBACK_V6
+                    } else {
+                        remote.ip
+                    };
                     // Pure IPv6 destination: reject if bound to IPv4-mapped address!
                     let lip = match bound_ip {
                         Some(bip) if bip.to_v4_mapped().is_some() => {
                             return Err(net_errno::ENETUNREACH);
                         }
                         Some(bip) if !bip.is_unspecified() => bip,
-                        _ if remote.ip.is_loopback() => IpAddrBytes::LOOPBACK_V6,
+                        _ if eff_remote.is_loopback() => IpAddrBytes::LOOPBACK_V6,
                         _ => IpAddrBytes::v6(default_local_v6),
                     };
-                    (remote.ip, lip)
+                    (eff_remote, lip)
                 }
             };
 
@@ -819,8 +934,14 @@ impl TcpEngine {
         // Step 3: Record promotion in control table (shard lock dropped!).
         {
             let mut ctrl = self.control.write().unwrap();
-            if let Some(s) = ctrl.sockets.get_mut(&id) {
+            let extra = if let Some(s) = ctrl.sockets.get_mut(&id) {
                 s.promoted = Some(h);
+                TcpConnExtraOpts::from_options(&s.sockopts)
+            } else {
+                TcpConnExtraOpts::default()
+            };
+            if !extra.is_default() {
+                ctrl.conn_extra_opts.insert(h, extra);
             }
         }
         Ok(h)
@@ -845,7 +966,7 @@ impl TcpEngine {
         sink: &mut impl TxFrameSink,
     ) -> Result<usize, Errno> {
         let Some(h) = self.resolve_conn(sock) else {
-            return Err(net_errno::ENOTCONN);
+            return Err(Errno::EPIPE);
         };
         self.lock_shard(h.shard as usize)
             .send(h, data, now_us, sink)
@@ -913,12 +1034,16 @@ impl TcpEngine {
             TcpSocketId::Conn(h) => {
                 self.lock_shard(h.shard as usize)
                     .close(h, now_us, sink, &mut actions)?;
+                self.control.write().unwrap().conn_extra_opts.remove(&h);
                 Ok(actions)
             }
             TcpSocketId::Control(id) => {
                 let removed = {
                     let mut ctrl = self.control.write().unwrap();
                     let s = ctrl.sockets.remove(&id).ok_or(Errno::EBADF)?;
+                    if let Some(h) = s.promoted {
+                        ctrl.conn_extra_opts.remove(&h);
+                    }
                     if s.bound_port != 0
                         && let Some(ip) = s.bound_ip
                         && let Some(vec) =
@@ -1076,6 +1201,28 @@ impl TcpEngine {
     /// Return the number of unread bytes in `sock`'s receive buffer (`FIONREAD`/`SIOCINQ`).
     ///
     /// Matches Linux `tcp_ioctl(SIOCINQ)`: returns `EINVAL` on a listening socket.
+    /// Check whether `TCP_INQ` cmsg reporting is enabled on `sock`.
+    pub fn tcp_inq_enabled(&self, sock: TcpSocketId) -> bool {
+        if let Some(h) = self.resolve_conn(sock) {
+            return self
+                .control
+                .read()
+                .unwrap()
+                .conn_extra_opts
+                .get(&h)
+                .is_some_and(|e| e.tcp_inq);
+        }
+        let TcpSocketId::Control(id) = sock else {
+            return false;
+        };
+        self.control
+            .read()
+            .unwrap()
+            .sockets
+            .get(&id)
+            .is_some_and(|s| s.sockopts.tcp_inq)
+    }
+
     pub fn unread_bytes(&self, sock: TcpSocketId) -> Result<usize, Errno> {
         if let Some(h) = self.resolve_conn(sock) {
             return self
@@ -1224,10 +1371,14 @@ impl TcpEngine {
                     let secs = i32::from_ne_bytes(val[..4].try_into().unwrap()).max(0) as u32;
                     if let TcpSocketId::Control(id) = sock {
                         let mut ctrl = self.control.write().unwrap();
-                        ctrl.sockets
-                            .get_mut(&id)
-                            .ok_or(Errno::EBADF)?
-                            .defer_accept_secs = secs;
+                        let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
+                        s.defer_accept_secs = secs;
+                        s.sockopts.tcp_defer_accept = secs;
+                        return Ok(());
+                    }
+                    if let Some(h) = self.resolve_conn(sock) {
+                        let mut ctrl = self.control.write().unwrap();
+                        ctrl.conn_extra_opts.entry(h).or_default().tcp_defer_accept = secs;
                         return Ok(());
                     }
                     return Ok(());
@@ -1242,14 +1393,21 @@ impl TcpEngine {
                     }
                     if let TcpSocketId::Control(id) = sock {
                         let mut ctrl = self.control.write().unwrap();
-                        ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?.syn_retries = cnt as u8;
+                        let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
+                        s.syn_retries = cnt as u8;
+                        s.sockopts.tcp_syncnt = cnt as u8;
                         return Ok(());
                     }
                     if let Some(h) = self.resolve_conn(sock) {
-                        let mut shard = self.lock_shard(h.shard as usize);
-                        let mut o = shard.opts_row(h).ok_or(Errno::EBADF)?;
-                        o.syn_retries = cnt as u8;
-                        return shard.set_opts_row(h, o, now_us, sink);
+                        {
+                            let mut shard = self.lock_shard(h.shard as usize);
+                            let mut o = shard.opts_row(h).ok_or(Errno::EBADF)?;
+                            o.syn_retries = cnt as u8;
+                            shard.set_opts_row(h, o, now_us, sink)?;
+                        }
+                        let mut ctrl = self.control.write().unwrap();
+                        ctrl.conn_extra_opts.entry(h).or_default().tcp_syncnt = cnt as u8;
+                        return Ok(());
                     }
                     return Err(Errno::EBADF);
                 }
@@ -1258,28 +1416,52 @@ impl TcpEngine {
         }
 
         if let Some(h) = self.resolve_conn(sock) {
-            let mut shard = self.lock_shard(h.shard as usize);
-            let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
-            let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
-            let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
-            let mut adapter =
-                ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, shard.tcp_info(h, now_us));
-            sockopt::setsockopt(&mut adapter, level, optname, val)?;
-            let new_row = adapter.to_opts_row(o_row);
-            shard.set_opts_row(h, new_row, now_us, sink)?;
-            if adapter.sndbuf_changed {
-                shard.set_sndbuf(h, adapter.opts.sndbuf)?;
-            }
-            if adapter.rcvbuf_changed {
-                shard.set_rcvbuf(h, adapter.opts.rcvbuf, now_us, sink)?;
-            }
-            let new_ttl = if tuple.ip_version == 4 {
-                adapter.opts.ip_ttl.clamp(1, 255) as u8
-            } else {
-                adapter.opts.ipv6_unicast_hops.clamp(1, 255) as u8
+            let prev_extra = self
+                .control
+                .read()
+                .unwrap()
+                .conn_extra_opts
+                .get(&h)
+                .copied()
+                .unwrap_or_default();
+            let new_extra = {
+                let mut shard = self.lock_shard(h.shard as usize);
+                let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
+                let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
+                let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
+                let mut adapter = ConnSockoptAdapter::from_rows(
+                    &tuple,
+                    &o_row,
+                    &meta,
+                    &prev_extra,
+                    shard.tcp_info(h, now_us),
+                );
+                sockopt::setsockopt(&mut adapter, level, optname, val)?;
+                let new_row = adapter.to_opts_row(o_row);
+                shard.set_opts_row(h, new_row, now_us, sink)?;
+                if adapter.sndbuf_changed {
+                    shard.set_sndbuf(h, adapter.opts.sndbuf)?;
+                }
+                if adapter.rcvbuf_changed {
+                    shard.set_rcvbuf(h, adapter.opts.rcvbuf, now_us, sink)?;
+                }
+                let new_ttl = if tuple.ip_version == 4 {
+                    adapter.opts.ip_ttl.clamp(1, 255) as u8
+                } else {
+                    adapter.opts.ipv6_unicast_hops.clamp(1, 255) as u8
+                };
+                if new_ttl != tuple.ttl {
+                    shard.set_ttl(h, new_ttl)?;
+                }
+                TcpConnExtraOpts::from_options(&adapter.opts)
             };
-            if new_ttl != tuple.ttl {
-                shard.set_ttl(h, new_ttl)?;
+            if new_extra != prev_extra {
+                let mut ctrl = self.control.write().unwrap();
+                if new_extra.is_default() {
+                    ctrl.conn_extra_opts.remove(&h);
+                } else {
+                    ctrl.conn_extra_opts.insert(h, new_extra);
+                }
             }
             return Ok(());
         }
@@ -1346,8 +1528,12 @@ impl TcpEngine {
                         return Err(Errno::EBADF);
                     };
                     let bytes = algo.as_str().as_bytes();
-                    let n = bytes.len().min(out.len());
-                    out[..n].copy_from_slice(&bytes[..n]);
+                    const TCP_CA_NAME_MAX: usize = 16;
+                    let mut buf = [0u8; TCP_CA_NAME_MAX];
+                    let copy_n = bytes.len().min(TCP_CA_NAME_MAX - 1);
+                    buf[..copy_n].copy_from_slice(&bytes[..copy_n]);
+                    let n = out.len().min(TCP_CA_NAME_MAX);
+                    out[..n].copy_from_slice(&buf[..n]);
                     return Ok(n);
                 }
                 _ => {}
@@ -1355,12 +1541,20 @@ impl TcpEngine {
         }
 
         if let Some(h) = self.resolve_conn(sock) {
+            let extra = self
+                .control
+                .read()
+                .unwrap()
+                .conn_extra_opts
+                .get(&h)
+                .copied()
+                .unwrap_or_default();
             let mut shard = self.lock_shard(h.shard as usize);
             let tuple = shard.tuple(h).ok_or(Errno::EBADF)?;
             let o_row = shard.opts_row(h).ok_or(Errno::EBADF)?;
             let meta = shard.buf_meta_row(h).ok_or(Errno::EBADF)?;
             let info = shard.tcp_info(h, now_us);
-            let mut adapter = ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, info);
+            let mut adapter = ConnSockoptAdapter::from_rows(&tuple, &o_row, &meta, &extra, info);
             if level == crate::abi::SOL_SOCKET && optname == 4
             /* SO_ERROR */
             {
@@ -2133,7 +2327,7 @@ impl SockoptTarget for ControlSockoptAdapter<'_> {
         IPPROTO_TCP
     }
     fn is_listening(&self) -> bool {
-        self.state.listening
+        self.state.listening && !self.state.shutdown_rd
     }
     fn peer_credentials(&self) -> Option<PeerCredentials> {
         None
@@ -2168,6 +2362,7 @@ impl ConnSockoptAdapter {
         tuple: &ConnTupleRow,
         row: &TcpOptsRow,
         meta: &BufMetaRow,
+        extra: &TcpConnExtraOpts,
         info: Option<TcpInfo>,
     ) -> Self {
         let mut opts = SocketOptions {
@@ -2189,6 +2384,7 @@ impl ConnSockoptAdapter {
             ipv6_unicast_hops: tuple.ttl as i32,
             ..SocketOptions::default()
         };
+        extra.apply_to(&mut opts);
         opts.linger.onoff = (row.opt_flags & OPT_FLAG_LINGER_ON) != 0;
         opts.linger.linger_secs = row.linger_secs as i32;
         if row.maxseg_override > 0 {
