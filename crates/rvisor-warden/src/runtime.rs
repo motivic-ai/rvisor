@@ -23,14 +23,20 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
+use rvisor_protocol::{HostArch, JobId, JobTier};
+use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group};
 use rvisor_warden_snapshot::{
-    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, RestoreInput,
-    RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
+    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, PassPolicy, RestoreInput,
+    RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
 };
 
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::guestfs_bridge::{
+    ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
+};
 use crate::image::ResolvedColdBoot;
+use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
 use crate::services::NetServices;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -226,6 +232,11 @@ impl LiveSnapshotter {
     }
 }
 
+enum RestoreGuestfsEvent {
+    Resume,
+    Clone { job_id: JobId, epoch: u64 },
+}
+
 /// Handle to a live guest sandbox running `run_task_loop` on a dedicated OS thread.
 ///
 /// Supports live stop-the-world snapshots ([`Self::snapshot_live`]), lazy restore
@@ -234,11 +245,15 @@ impl LiveSnapshotter {
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
     quiescence: Arc<QuiescenceDomain>,
+    guestfs: Arc<GuestFs>,
+    exited: Arc<AtomicBool>,
     control: TaskControl,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
+    guest_tx: Option<WardenGuestTxHandle>,
+    pass_driver: Option<BackgroundPassHandle>,
 }
 
 impl RunningSandbox {
@@ -667,6 +682,7 @@ impl RunningSandbox {
             None,
             Vec::new(),
             vdso_fast_path,
+            None,
             net_config,
         )
     }
@@ -725,6 +741,7 @@ impl RunningSandbox {
             clone_hooks: &[],
         };
 
+        let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
         let restored =
             SnapshotEngine::restore_snapshot(store, manifest_id, options, &mut restore_input)?;
         tasks.drain_deferred_list(&mut restore_deferred, &setup_thread, |_| {});
@@ -747,15 +764,21 @@ impl RunningSandbox {
         // `!rvisor_kernel_platform::guest_pac_keys_disabled()`.
         let guest_cpu = boot_guest_cpu();
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
+        // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
+        // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
+        // sandbox metadata is carried in the snapshot manifest.
+        let fs_cfg = SandboxFsConfig {
+            guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
+                .with_sandbox_epoch(restored.sandbox_epoch),
+            arm64_hwcap: hwcap,
+            arm64_hwcap2: hwcap2,
+            ..SandboxFsConfig::default()
+        };
         let fs = match SandboxFs::build(
             &setup_thread,
             &tasks,
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-            SandboxFsConfig {
-                arm64_hwcap: hwcap,
-                arm64_hwcap2: hwcap2,
-                ..SandboxFsConfig::default()
-            },
+            fs_cfg,
         ) {
             Ok(fs) => fs,
             Err(err) => {
@@ -769,6 +792,14 @@ impl RunningSandbox {
                 drop(mm);
                 return Err(err);
             }
+        };
+        let restore_event = if is_clone {
+            RestoreGuestfsEvent::Clone {
+                job_id: restored.effective_job_id,
+                epoch: restored.sandbox_epoch,
+            }
+        } else {
+            RestoreGuestfsEvent::Resume
         };
 
         let task_state = match restored.manifest.live_tasks.as_slice() {
@@ -897,6 +928,7 @@ impl RunningSandbox {
             restored.profile_recorder,
             restored.backings,
             vdso_fast_path,
+            Some(restore_event),
             (info.effective_job_id, None),
         )?;
 
@@ -923,6 +955,7 @@ impl RunningSandbox {
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         vdso_fast_path: bool,
+        restore_event: Option<RestoreGuestfsEvent>,
         (job_id, nic_socket): (rvisor_protocol::JobId, Option<std::path::PathBuf>),
     ) -> Result<Self, WardenError> {
         let (vdso, net) = match mm
@@ -968,6 +1001,7 @@ impl RunningSandbox {
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
+        let guestfs = Arc::clone(fs.guestfs());
 
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs or STW safe points.
@@ -985,6 +1019,24 @@ impl RunningSandbox {
             guest_cpu,
         });
         let vcpus = Arc::clone(kernel.vcpus());
+        guestfs.set_signal_sink(Some(WardenGuestSignalSink::new(
+            Arc::downgrade(&tasks),
+            Arc::clone(&quiescence),
+            Arc::clone(&vcpus),
+        )));
+        // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
+        // (and before spawning the vCPU runner thread). Note: persisting `/run/rvisor/signal`
+        // registrations across snapshot/restore is tracked in #659.
+        if let Some(ev) = restore_event {
+            match ev {
+                RestoreGuestfsEvent::Resume => {
+                    let _ = guestfs.record_resume();
+                }
+                RestoreGuestfsEvent::Clone { job_id, epoch } => {
+                    let _ = guestfs.on_clone_restore(job_id, epoch, None, None);
+                }
+            }
+        }
         let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));
         let commit_gate = Arc::new(RwLock::new(()));
@@ -1095,7 +1147,12 @@ impl RunningSandbox {
                         files: Some(init_files),
                         fs_ctx: init_fs_ctx,
                     };
-                    let run_res = run_guest_task(&kernel, init, vcpu, &mut thread);
+                    // Bind calling thread-group context for `/run/rvisor/signal` writes.
+                    // Note: only the init task's runner is wrapped here; non-init tasks
+                    // spawned via `WardenSpawner` currently receive `ESRCH` on `/run/rvisor/signal`.
+                    let run_res = with_calling_thread_group(thread_group, || {
+                        run_guest_task(&kernel, init, vcpu, &mut thread)
+                    });
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
                     join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
@@ -1170,13 +1227,13 @@ impl RunningSandbox {
 
         drop(platform);
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
-            tasks,
+            tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
             mm: runner_mm_weak,
             as_raw_id,
             vcpus,
             stw: StopTheWorldCoordinator::new(),
-            exited,
+            exited: Arc::clone(&exited),
             teardown_gate,
             commit_gate,
             lineage: Mutex::new(lineage),
@@ -1187,11 +1244,15 @@ impl RunningSandbox {
         });
         Ok(Self {
             quiescence,
+            guestfs,
+            exited,
             control,
             done_rx: Some(done_rx),
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
+            guest_tx: None,
+            pass_driver: None,
         })
     }
 
@@ -1275,6 +1336,127 @@ impl RunningSandbox {
         self.control.clone()
     }
 
+    /// Read-only accessor to the sandbox's `/run/rvisor` [`GuestFs`] coordinator.
+    pub fn guestfs(&self) -> &Arc<GuestFs> {
+        &self.guestfs
+    }
+
+    /// Attach a non-blocking [`WardenGuestTxBackend`] handling guest writes to
+    /// `/run/rvisor/snapshot` (and returning a structured error on `/run/rvisor/fork`).
+    ///
+    /// Snapshot work runs on a dedicated non-registered worker thread so guest vCPU
+    /// writes never self-deadlock Stop-The-World. The worker thread shuts down and
+    /// joins cleanly when the sandbox exits or drops.
+    pub fn attach_snapshot_tx_backend(
+        &mut self,
+        store: Arc<dyn BlobStore>,
+        arch: HostArch,
+        job_id: JobId,
+    ) -> Result<Arc<WardenGuestTxBackend>, WardenError> {
+        self.attach_snapshot_tx_backend_with_fork(store, arch, job_id, None)
+    }
+
+    /// Same as [`Self::attach_snapshot_tx_backend`], with an optional `/run/rvisor/fork`
+    /// callback handler.
+    pub fn attach_snapshot_tx_backend_with_fork(
+        &mut self,
+        store: Arc<dyn BlobStore>,
+        arch: HostArch,
+        job_id: JobId,
+        fork_handler: Option<ForkTxHandler>,
+    ) -> Result<Arc<WardenGuestTxBackend>, WardenError> {
+        if let Some(mut prev) = self.guest_tx.take() {
+            prev.stop_and_join();
+        }
+        let (backend, handle) = WardenGuestTxBackend::spawn(
+            Arc::downgrade(&self.guestfs),
+            self.live_snapshotter(),
+            store,
+            arch,
+            job_id,
+            Arc::clone(&self.exited),
+            fork_handler,
+        )?;
+        self.guestfs.set_tx_backend(Arc::clone(&backend) as _);
+        self.guest_tx = Some(handle);
+        Ok(backend)
+    }
+
+    /// Publish a maintenance notice into `/run/rvisor/maintenance`, bump
+    /// `/run/rvisor/events`, and automatically dispatch any catchable signals
+    /// registered via `/run/rvisor/signal` for `EventKey::Maintenance` through
+    /// the installed [`WardenGuestSignalSink`].
+    pub fn publish_maintenance_notice(
+        &self,
+        id: impl Into<String>,
+        kind: MaintenanceKind,
+        deadline_ns: u64,
+    ) -> Result<u64, Errno> {
+        self.guestfs.publish_maintenance(id, kind, deadline_ns)
+    }
+
+    /// Start the background [`rvisor_warden_snapshot::PassScheduler`] driver thread
+    /// enforcing `policy` (timed & dirty-threshold `Full` -> `Delta` passes) while
+    /// honoring `/run/rvisor/hold` up to [`BackgroundPassConfig::from_policy`]'s
+    /// warden-side cap. Stops and joins cleanly on sandbox exit or drop.
+    pub fn start_background_passes(
+        &mut self,
+        store: Arc<dyn BlobStore>,
+        policy: PassPolicy,
+        arch: HostArch,
+        job_id: JobId,
+    ) -> Result<BackgroundPassObserver, WardenError> {
+        self.start_background_passes_with_config(
+            store,
+            BackgroundPassConfig::from_policy(policy),
+            arch,
+            job_id,
+        )
+    }
+
+    /// Start the background [`rvisor_warden_snapshot::PassScheduler`] driver thread
+    /// with an explicit [`BackgroundPassConfig`] (including a custom warden-side
+    /// `/run/rvisor/hold` deferral cap). Stops and joins cleanly on sandbox exit or drop.
+    pub fn start_background_passes_with_config(
+        &mut self,
+        store: Arc<dyn BlobStore>,
+        config: BackgroundPassConfig,
+        arch: HostArch,
+        job_id: JobId,
+    ) -> Result<BackgroundPassObserver, WardenError> {
+        if let Some(mut prev) = self.pass_driver.take() {
+            prev.stop_and_join();
+        }
+        let (handle, observer) = BackgroundPassHandle::spawn(
+            self.live_snapshotter(),
+            Arc::downgrade(&self.guestfs),
+            store,
+            config,
+            arch,
+            job_id,
+            Arc::clone(&self.exited),
+        )?;
+        self.pass_driver = Some(handle);
+        Ok(observer)
+    }
+
+    /// Stop and join the background [`rvisor_warden_snapshot::PassScheduler`] driver,
+    /// if running.
+    pub fn stop_background_passes(&mut self) {
+        if let Some(mut driver) = self.pass_driver.take() {
+            driver.stop_and_join();
+        }
+    }
+
+    fn stop_background_workers(&mut self) {
+        if let Some(mut driver) = self.pass_driver.take() {
+            driver.stop_and_join();
+        }
+        if let Some(mut tx) = self.guest_tx.take() {
+            tx.stop_and_join();
+        }
+    }
+
     /// Detach the completion receiver so a supervisor loop can bridge completion
     /// into a unified event channel while keeping `self` alive for signaling/joining.
     pub(crate) fn take_completion_rx(&mut self) -> Option<mpsc::Receiver<SandboxCompletion>> {
@@ -1294,6 +1476,7 @@ impl RunningSandbox {
                 self.completed = true;
                 self.done_rx = None;
                 self.join_runner();
+                self.stop_background_workers();
                 Some(comp)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1301,6 +1484,7 @@ impl RunningSandbox {
                 self.completed = true;
                 self.done_rx = None;
                 self.join_runner();
+                self.stop_background_workers();
                 Some(SandboxCompletion {
                     result: Err(RunLoopError::Platform(
                         rvisor_kernel_core::PlatformError::Backend(-1),
@@ -1317,6 +1501,7 @@ impl RunningSandbox {
     pub fn finish_after_completion(mut self) {
         self.completed = true;
         self.join_runner();
+        self.stop_background_workers();
     }
 
     fn join_runner(&mut self) {
@@ -1328,10 +1513,18 @@ impl RunningSandbox {
 
 impl Drop for RunningSandbox {
     fn drop(&mut self) {
+        if let Some(driver) = &self.pass_driver {
+            driver.signal_stop();
+        }
+        if let Some(tx) = &self.guest_tx {
+            tx.signal_stop();
+        }
+        self.guestfs.set_signal_sink(None);
         if !self.completed {
             let _ = self.send_sigkill();
         }
         self.join_runner();
+        self.stop_background_workers();
     }
 }
 

@@ -1366,6 +1366,304 @@ The gap is well outside run-to-run spread in all 3 runs (`+0.99 to +1.34 ms` p50
 
 ---
 
+## Post-Restore Warm Bulk-Mapping vs Demand Faulting (`snapshot_runsc_bench`)
+
+Head-to-head A/B comparison in the exact same binary and trial loop between:
+- **Warm demand-faulting (`RestoreOptions::bulk_map_preloaded = false`):** preloads `BlobProfile` hot pages into `WarmPageCache` in coalesced reads, then maps pages on first guest fault via `SnapshotExtentBacking::page_in` (64-page fetch-unit batches, 1-page `Platform::map` per fault).
+- **Warm bulk-mapping (`RestoreOptions::bulk_map_preloaded = true`):** preloads `BlobProfile` hot pages, copies contiguous runs directly into `ExtentPool` / `FileContent` (evicting the `WarmPageCache` staging buffers for anonymous/private VMAs immediately), and installs guest page tables via `MmManager::prefault_file_range` (read-only CoW-safe `Prot`, one `Platform::map` per contiguous run) before resuming the guest.
+
+Measured alongside cold lazy restore (`preload_profile = None`) and real unprivileged gVisor `runsc` OCI checkpoint/restore on the exact same 16 MiB (4,096-page) static x86-64 ELF64 guest binary.
+
+- **Command:** `timeout 300 cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` (3 back-to-back invocations, 3 trials per invocation)
+- **Commit:** `3e81daef` (all 3 runs, zero code diff)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
+- **Comparator:** gVisor `runsc version release-20261123.2`, `--platform=systrap --ignore-cgroups --network=none` inside `unshare -Urm` (`runsc --platform=kvm` was not measured)
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**, nested `/dev/kvm` enabled
+- **Host load:** 1-minute load average `5.80` -> `4.82` -> `3.98` -> `3.86` on 32 hardware threads across the 3 runs
+- **Exit status:** `0` for all 3 runs (`1 passed; 0 failed; 1 filtered out`)
+
+### Raw Output (Commit `3e81daef`, Run 1 of 3)
+
+```text
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 1.80 ms (1.74..1.86) | 42.44 ms (41.65..45.59) | 10.80 ms (9.68..11.97) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 7.74 ms (7.59..7.86) | 16.00 ms (15.68..16.55) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.41 ms (1.38..1.48) | 0.14 ms (0.14..0.16) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 16.48 ms (15.06..16.57) | 22.42 ms (19.92..65.61) | 10.97 ms (10.69..21.53) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.17 ms (0.15..0.17) | 0.03 ms (0.03..0.03) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.20 ms (1.04..1.26) | 0.96 ms (0.94..0.99) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 35.70 ms (34.07..36.87) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 34.65 ms (33.31..36.01) | 6.19 ms (5.19..8.15) | 5.47 ms (5.22..5.75) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 36.79 ms (35.41..37.75) | 531.90 ms (513.18..532.12) | 122.71 ms (117.22..127.34) |
+| Warm demand-fault restore (preload / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 33.25 ms (32.14..34.51) | 13.86 ms (12.82..15.54) | 6.61 ms (6.59..6.81) |
+| Warm demand-fault restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 33.50 ms (31.22..33.64) | 14.79 ms (13.48..16.24) | 7.20 ms (6.99..7.39) |
+| Warm demand-fault restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 35.07 ms (33.14..35.38) | 505.52 ms (486.09..513.69) | 92.63 ms (92.08..92.72) |
+| Warm bulk-map restore (preload+map / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 33.25 ms (32.14..34.51) | 23.70 ms (21.40..24.33) | 16.16 ms (15.40..18.73) |
+| Warm bulk-map restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 33.50 ms (31.22..33.64) | 24.14 ms (21.83..25.03) | 16.47 ms (16.07..19.28) |
+| Warm bulk-map restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 35.07 ms (33.14..35.38) | 30.11 ms (27.56..31.56) | 48.36 ms (47.09..52.74) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 5.59 ms (5.23..6.96) | 4.40 ms (4.15..4.62) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 483.07 ms (480.57..499.91) | 98.85 ms (95.02..99.91) |
+
+runsc_details:  ckpt_total=16840513 B (checkpoint.img=46549 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=40.43 ms (40.31..41.50)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=452 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=16848
+kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=1116 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=17528
+```
+
+### Raw Output (Commit `3e81daef`, Run 2 of 3)
+
+```text
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 1.70 ms (1.68..1.74) | 39.73 ms (39.30..39.93) | 9.12 ms (9.01..9.17) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 7.34 ms (7.08..7.60) | 14.69 ms (14.18..15.03) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.39 ms (1.29..1.51) | 0.15 ms (0.15..0.16) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 17.70 ms (16.35..25.15) | 22.19 ms (20.16..38.50) | 13.47 ms (10.64..16.83) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.17 ms (0.16..0.18) | 0.03 ms (0.03..0.04) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.18 ms (1.07..1.32) | 1.07 ms (0.95..1.17) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 37.50 ms (37.14..38.37) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 38.32 ms (36.62..38.42) | 6.45 ms (4.79..7.07) | 5.31 ms (5.20..5.57) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 40.07 ms (38.73..40.14) | 499.93 ms (497.85..507.83) | 123.52 ms (115.37..126.39) |
+| Warm demand-fault restore (preload / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 35.84 ms (34.94..38.57) | 12.25 ms (12.23..13.40) | 7.27 ms (6.86..7.56) |
+| Warm demand-fault restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 35.94 ms (35.22..38.49) | 12.94 ms (12.86..14.04) | 7.68 ms (7.22..7.96) |
+| Warm demand-fault restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 38.44 ms (36.78..40.73) | 478.38 ms (474.43..479.80) | 92.70 ms (91.63..99.39) |
+| Warm bulk-map restore (preload+map / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 35.84 ms (34.94..38.57) | 22.39 ms (21.41..22.76) | 15.93 ms (15.27..17.49) |
+| Warm bulk-map restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 35.94 ms (35.22..38.49) | 22.89 ms (21.89..23.15) | 16.26 ms (15.61..17.83) |
+| Warm bulk-map restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 38.44 ms (36.78..40.73) | 29.57 ms (28.10..29.74) | 47.64 ms (46.61..50.55) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 5.23 ms (4.80..5.74) | 4.37 ms (4.09..4.54) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 478.57 ms (468.76..482.55) | 95.12 ms (94.41..101.40) |
+
+runsc_details:  ckpt_total=16840435 B (checkpoint.img=46471 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=43.04 ms (40.94..46.03)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=496 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=16884
+kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=1116 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=17528
+```
+
+### Raw Output (Commit `3e81daef`, Run 3 of 3)
+
+```text
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 1.82 ms (1.70..1.86) | 42.60 ms (41.93..43.27) | 9.93 ms (9.87..10.01) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 7.62 ms (7.58..8.58) | 15.41 ms (15.12..16.02) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.42 ms (1.34..1.62) | 0.16 ms (0.15..0.17) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 24.50 ms (19.05..24.97) | 25.37 ms (22.21..39.02) | 13.90 ms (12.85..21.09) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.17 ms (0.17..0.18) | 0.03 ms (0.03..0.03) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.35 ms (1.16..1.60) | 1.17 ms (1.03..1.20) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 40.52 ms (38.58..42.06) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 39.50 ms (37.83..41.22) | 6.12 ms (5.46..9.38) | 5.53 ms (5.36..8.35) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 41.34 ms (39.57..44.07) | 566.72 ms (546.43..597.73) | 129.02 ms (128.35..140.95) |
+| Warm demand-fault restore (preload / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 39.44 ms (34.69..39.81) | 15.31 ms (13.71..26.98) | 7.81 ms (7.05..8.21) |
+| Warm demand-fault restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 38.80 ms (33.85..39.21) | 16.01 ms (14.40..29.43) | 8.23 ms (7.46..9.18) |
+| Warm demand-fault restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 41.00 ms (36.28..41.38) | 510.78 ms (375.23..542.69) | 97.19 ms (89.16..104.41) |
+| Warm bulk-map restore (preload+map / `--background=false` cmd) | — (native Linux has no built-in snapshot) | 39.44 ms (34.69..39.81) | 23.15 ms (22.28..23.16) | 17.80 ms (16.43..23.15) |
+| Warm bulk-map restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 38.80 ms (33.85..39.21) | 23.61 ms (22.83..23.62) | 18.73 ms (16.76..23.69) |
+| Warm bulk-map restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 41.00 ms (36.28..41.38) | 29.95 ms (29.50..30.63) | 59.47 ms (49.55..65.86) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 6.48 ms (6.31..6.60) | 4.55 ms (4.32..5.16) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 505.41 ms (503.98..520.56) | 102.34 ms (92.64..106.60) |
+
+runsc_details:  ckpt_total=16840430 B (checkpoint.img=46466 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=49.17 ms (41.64..49.23)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=476 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=16972
+kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_idx=2007 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_demand_page_in=66 warm_demand_pages_faulted=4098 warm_demand_cache_hits=4098 warm_demand_blob_reads=0 warm_demand_rss_delta_kib=1116 warm_bulk_pages_mapped=4098 warm_bulk_page_in=0 warm_bulk_pages_faulted=0 warm_bulk_cache_hits=0 warm_bulk_blob_reads=0 warm_bulk_rss_delta_kib=17528
+```
+
+### Spread Across the 3 Runs & Decision (`3e81daef`)
+
+| Metric (per-run medians across 3 runs) | `runsc (systrap)` | `rvisor (Ptrace)` demand | `rvisor (Ptrace)` bulk-map | `rvisor (KVM)` demand | `rvisor (KVM)` bulk-map |
+|---|---|---|---|---|---|
+| Time to `RESUMED` | `33.50 / 35.94 / 38.80 ms` | `14.79 / 12.94 / 16.01 ms` | `24.14 / 22.89 / 23.61 ms` | `7.20 / 7.68 / 8.23 ms` | `16.47 / 16.26 / 18.73 ms` |
+| Full 16 MiB verify | `35.07 / 38.44 / 41.00 ms` | `505.52 / 478.38 / 510.78 ms` | **`30.11 / 29.57 / 29.95 ms`** | `92.63 / 92.70 / 97.19 ms` | **`48.36 / 47.64 / 59.47 ms`** |
+| `page_in_calls` / `pages_faulted` | — | `66 / 4098` | **`0 / 0`** (`4098` bulk-mapped) | `66 / 4098` | **`0 / 0`** (`4098` bulk-mapped) |
+| RSS delta at restore return | — | `452 / 496 / 476 KiB` | `16848 / 16884 / 16972 KiB` | `1116 / 1116 / 1116 KiB` | `17528 / 17528 / 17528 KiB` |
+
+**Decision (settles Open Decision #2 in `docs/roadmap/kernel.md`):** Enable **warm bulk-mapping by default (`RestoreOptions::bulk_map_preloaded = true`)** whenever a `BlobProfile` is supplied.
+- **Full 16 MiB verify (decided, non-overlapping in every run):**
+  - `rvisor (Ptrace)`: `478.38–510.78 ms` -> **`29.57–30.11 ms`** (**`16.2×–17.1×` faster**), beating `runsc (systrap)` (`35.07–41.00 ms`) in all 3 runs (`max 31.56 ms` vs `runsc min 33.14 ms`)!
+  - `rvisor (KVM)`: `92.63–97.19 ms` -> **`47.64–59.47 ms`** (**`1.63×–1.95×` faster**), cutting userspace fault exits and `page_in_calls` from `66` (`4,098` faulted pages) to **`0`**.
+- **Time to `RESUMED` trade-off:** Bulk-mapping adds `+7.6` to `+10.5 ms` upfront (`12.94–16.01 -> 22.89–24.14 ms` on `Ptrace`; `7.20–8.23 -> 16.26–18.73 ms` on `KVM`), while still reaching `RESUMED` **`1.4×–2.2×` faster** than `runsc` (`33.50–38.80 ms`). Cold lazy restore (`preload_profile: None`) is completely untouched (`5.31–5.53 ms` to `RESUMED` on `KVM`), and callers that want `WarmPageCache` preloading without eager PTE installation can set `RestoreOptions::bulk_map_preloaded = false`.
+- **Memory/RSS:** Bulk-mapping commits the preloaded 16 MiB into `ExtentPool` upfront (`+16.4–17.1 MiB` RSS at restore return) and immediately evicts the `WarmPageCache` staging buffers for bulk-mapped anonymous/private VMAs so steady-state memory is not doubled.
+- **Caveats / not verified on this host:** Nested AMD-V `/dev/kvm` under WSL2 (the remaining `~31–41 ms` after `RESUMED` on `KVM` vs `~6–7 ms` on `Ptrace` reflects nested-EPT first-touch faults in WSL2, not bare-metal KVM), `x86_64` only (`arm64` not measured here), and `runsc --platform=kvm` was not measured.
+
+---
+
+## Shell Start-up: `bash` in the Stock Ubuntu Root, native | runsc | rvisor (`shell_runsc_bench`, issue 356)
+
+**Measured on a local scratch merge of two unmerged pull requests** (#430 `kernel-ubuntu-userland`, #422 `kernel-console-tty`) onto `main`: `main` alone cannot run stock dynamic `bash` (no `PT_INTERP` boot) and has no `--tty`. On `main` the bench still runs: the rvisor non-interactive cells fail with `dynamically linked ELF (PT_INTERP) passed to the static loader` and the interactive rvisor cells print `SKIP` (the flag is probed through `rvisor-warden --help`). Re-run once both are merged.
+
+The bench lives in this crate beside `snapshot_runsc_bench`; the end-to-end scoreboard in `rvisor-bench` is its eventual home, and devex can lift it there (issue 353).
+
+The same root, `cargo xtask fixtures --ubuntu` (Canonical `ubuntu-base-24.04.5`, 84 MB unpacked), used read-only by all three columns:
+- **native:** `unshare -Urm sh -c 'unset PWD; <bind the root onto itself, remount it read-only, rbind host /dev and /proc into it>; exec chroot' <root> /bin/bash ...`. Every native cell includes `unshare`, one `sh`, **four** `mount` execs and `chroot`; the native-only row "wrapper to `/bin/true`" times exactly that with `/bin/true` in place of `bash`, and it is most of each native start-up cell.
+- **runsc:** `runsc --platform=systrap --rootless --ignore-cgroups --network=none do -quiet -root <root> -cwd / /bin/bash ...`. That includes the rootless user-namespace re-exec, a gofer, the sandbox (sentry and its systrap stubs), an empty network namespace, a memory overlay over the root (`do` forces `--overlay2=all:memory`), and spec and state files in a temp directory (`do` ignores the global `--root` and uses `$TMPDIR/runsc-do*`, so `TMPDIR` is the bench's temp dir). It skips cgroups and any containerd or shim layer.
+- **rvisor:** `rvisor-warden --platform systrap [--tty] --rootfs <root> --run /bin/bash -- ...`. `--rootfs` copies the whole host directory into the sandbox's memory at start; this is a known cost being worked on (the image root is storage's path). Two rvisor-only rows split out its time: the same warden with `--rootfs` of the Ubuntu root and with an empty directory, each run to the exec failure of a missing path (host and sandbox init with and without the copy, no guest code). A third splits out its memory: the warden's PSS at the prompt of the same `bash -i` in a root holding only `bash`, `libtinfo`, `libc` and the dynamic loader copied from the image (no rc files, so the marker goes in through `PS1`).
+
+How each row is taken:
+- Every column gets the same environment (`PATH`, `HOME=/root`, `TERM=vt100`, empty `HISTFILE`, `TMPDIR=<bench temp dir>`, `debian_chroot=<marker>`) and nothing else (the native wrapper unsets the `PWD` its `sh` would export). The image's rc files set `PS1` themselves, so the marker goes in through `debian_chroot`, which they put at the front of the prompt: the prompt is detected as the first `(<marker>)` on the terminal, with the rc files run unmodified.
+- Non-interactive rows: spawn to exit, stdin `/dev/null`, output to files, exit 0 required.
+- Interactive rows: `setsid -w -c <command> -i` with stdin, stdout and stderr on a host pty this test opens (rvisor: the warden's stderr goes to a file and the guest's to its own pty), so `bash` has a controlling terminal and job control in all three. The prompt time is spawn to the arrival of the read that completes the marker, stamped by a thread blocked in `read`. Then `exit\r` is written and the exit row is that write to the reap of the spawned process.
+- Process exit is found by polling `try_wait` every 100 µs, so the spawn-to-exit and `exit` rows carry up to about 0.1 ms plus sleep overshoot under load. That matters only for native `exit` (under 1 ms).
+- One discarded warm-up iteration runs every column first, then each of the `N = 20` iterations runs every column once, the column order rotated by one per iteration. Every sample is a fresh process, and the host page cache is warm for all three.
+- PSS and round trips come from one more interactive session per column after the cold runs: at the prompt, PSS is summed from `smaps_rollup` over the spawned process and all its descendants (`pss_detail` breaks it down by name: for runsc the `runsc` CLI, its `exe` re-exec and gofer, the `gvisor_sentry` processes and `runsc-fd-parkin`; for rvisor the warden and its stub). PSS counts mapped pages only; the memfd figure is listed beside it and is not additive. Then 50 times `echo rt<i>""z\r` is written and the time to the `rt<i>z\r\n` output line is taken (the echoed input does not match), waiting for the next prompt each time.
+- After the table, the bench prints the copy row's median as a share of each rvisor start-up median. Those are medians of separate samples, so a share can exceed 100 %.
+
+- **Command:** `cargo test --release -p rvisor-warden --test shell_runsc_bench -- --ignored --nocapture --test-threads=1`, run 3 times back to back (`timeout 1800` around each). `RVISOR_SHELL_BENCH_N` changes the number of cold runs.
+- **Commits:** harness `e65b23b` on `kernel-shell-bench`. The runs used a scratch tree: `main` `eeb5283` merged with `kernel-ubuntu-userland` `040032d` (#430, merge `3492ebf`), then with `kernel-console-tty` `8e22553` (#422, merge `828502e`), then the bench file from `kernel-shell-bench` added (`be66257`). Two conflicts were resolved by hand: the `rustix` comment in the root `Cargo.toml` (took `main`'s, which already has `termios` and `pty`), and the `std::sync` import at the top of `rvisor-kernel-sys/src/process.rs` (both sides' names). The scratch branch is local and not pushed.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Comparator:** `runsc version release-20261123.2`, `--platform=systrap` (`kvm` not measured: `/dev/kvm` here is nested)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`, nested virtualisation. Shared with other agents' builds.
+- **Host load:** 1-minute load average 31.5 to 53.4 on 32 threads across the three runs (printed at the start and end of each run).
+- **Exit status:** `0` for each of the 3 runs (`1 passed; 0 failed; 1 filtered out`), every cell filled, no failures.
+
+### Raw Output (Run 1 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=53.38 51.85 47.99 loadavg_end=41.84 49.25 47.25 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.5 ms (6.6 / 16.0 / 28.5) | 63.8 ms (51.4 / 85.6 / 91.8) | 168.8 ms (142.0 / 320.9 / 348.8) |
+| `bash -lc true`, spawn to exit | 10.7 ms (8.3 / 22.4 / 33.2) | 102.1 ms (83.9 / 135.8 / 183.8) | 212.8 ms (172.7 / 494.5 / 563.9) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.9 ms (8.8 / 29.4 / 42.8) | 95.6 ms (77.8 / 127.1 / 172.5) | 193.6 ms (160.8 / 479.6 / 545.0) |
+| `bash -i`, `exit` sent to process exit | 0.8 ms (0.6 / 1.2 / 7.3) | 10.4 ms (6.3 / 18.5 / 26.4) | 14.0 ms (7.0 / 38.0 / 48.9) |
+| PSS at the prompt, whole process tree (one sample) | 4.0 MiB | 56.8 MiB | 93.4 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.15 ms (0.12 / 0.18 / 0.21) | 2.37 ms (1.70 / 2.82 / 3.69) | 0.52 ms (0.40 / 0.63 / 1.18) |
+| native wrapper to `/bin/true` (inside every native cell) | 8.9 ms (6.6 / 19.3 / 25.2) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 172.5 ms (132.3 / 237.0 / 255.5) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 6.8 ms (6.0 / 9.9 / 20.4) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.2 MiB |
+
+pss_detail Native (MiB): bash x1 4.0, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 12.4, gvisor_sentry x8 39.7, runsc x1 4.7, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.4, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.2, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 102 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 81 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 89 %
+```
+
+### Raw Output (Run 2 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=41.84 49.25 47.25 loadavg_end=37.10 47.51 46.72 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.0 ms (6.3 / 10.7 / 12.0) | 68.3 ms (51.4 / 118.2 / 252.9) | 217.1 ms (147.2 / 315.3 / 379.2) |
+| `bash -lc true`, spawn to exit | 10.2 ms (7.9 / 12.4 / 13.0) | 113.6 ms (85.7 / 143.4 / 243.2) | 220.6 ms (188.4 / 348.6 / 433.1) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.5 ms (8.4 / 14.1 / 14.5) | 116.6 ms (86.7 / 134.2 / 176.6) | 205.3 ms (171.9 / 294.2 / 565.4) |
+| `bash -i`, `exit` sent to process exit | 0.8 ms (0.6 / 1.0 / 1.3) | 13.6 ms (7.1 / 24.1 / 26.9) | 15.1 ms (7.3 / 23.7 / 47.8) |
+| PSS at the prompt, whole process tree (one sample) | 3.9 MiB | 43.0 MiB | 93.5 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.16 ms (0.13 / 0.22 / 0.26) | 3.02 ms (1.12 / 3.63 / 4.23) | 0.51 ms (0.38 / 0.64 / 1.13) |
+| native wrapper to `/bin/true` (inside every native cell) | 7.8 ms (6.5 / 10.5 / 12.5) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 177.4 ms (141.9 / 216.3 / 247.5) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 7.4 ms (6.2 / 12.2 / 15.9) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.1 MiB |
+
+pss_detail Native (MiB): bash x1 3.9, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 10.8, gvisor_sentry x8 28.1, runsc x1 4.1, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.5, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.1, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 82 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 80 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 86 %
+```
+
+### Raw Output (Run 3 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=37.10 47.51 46.72 loadavg_end=31.45 45.04 45.92 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.1 ms (6.5 / 10.9 / 12.0) | 66.2 ms (49.8 / 104.7 / 119.0) | 190.7 ms (140.1 / 245.6 / 299.1) |
+| `bash -lc true`, spawn to exit | 10.0 ms (7.9 / 12.3 / 13.2) | 111.2 ms (80.6 / 156.2 / 609.8) | 227.3 ms (163.2 / 284.8 / 299.3) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.2 ms (8.1 / 14.5 / 16.1) | 110.8 ms (77.1 / 121.9 / 184.1) | 210.7 ms (165.9 / 416.8 / 626.5) |
+| `bash -i`, `exit` sent to process exit | 0.9 ms (0.6 / 1.3 / 6.4) | 10.6 ms (6.2 / 37.9 / 194.2) | 15.3 ms (6.7 / 24.7 / 50.4) |
+| PSS at the prompt, whole process tree (one sample) | 4.0 MiB | 57.3 MiB | 93.4 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.16 ms (0.07 / 0.29 / 2.55) | 1.96 ms (1.26 / 4.99 / 9.74) | 0.58 ms (0.34 / 6.34 / 20.37) |
+| native wrapper to `/bin/true` (inside every native cell) | 8.2 ms (6.5 / 10.8 / 14.2) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 174.2 ms (131.8 / 212.5 / 222.3) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 7.5 ms (6.0 / 10.6 / 208.9) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.1 MiB |
+
+pss_detail Native (MiB): bash x1 4.0, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 12.6, gvisor_sentry x8 39.9, runsc x1 4.8, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.4, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.1, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 91 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 77 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 83 %
+```
+
+### Spread Across the 3 Runs (medians per run)
+
+| Row | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true` | 8.5 / 8.0 / 8.1 ms | 63.8 / 68.3 / 66.2 ms | 168.8 / 217.1 / 190.7 ms |
+| `bash -lc true` | 10.7 / 10.2 / 10.0 ms | 102.1 / 113.6 / 111.2 ms | 212.8 / 220.6 / 227.3 ms |
+| `bash -i` to prompt | 10.9 / 10.5 / 10.2 ms | 95.6 / 116.6 / 110.8 ms | 193.6 / 205.3 / 210.7 ms |
+| `exit` to process exit | 0.8 / 0.8 / 0.9 ms | 10.4 / 13.6 / 10.6 ms | 14.0 / 15.1 / 15.3 ms |
+| PSS at the prompt (one sample) | 4.0 / 3.9 / 4.0 MiB | 56.8 / 43.0 / 57.3 MiB | 93.4 / 93.5 / 93.4 MiB |
+| `echo` round trip | 0.15 / 0.16 / 0.16 ms | 2.37 / 3.02 / 1.96 ms | 0.52 / 0.51 / 0.58 ms |
+| native wrapper to `/bin/true` | 8.9 / 7.8 / 8.2 ms | — | — |
+| warden init + root copy | — | — | 172.5 / 177.4 / 174.2 ms |
+| warden init, empty root | — | — | 6.8 / 7.4 / 7.5 ms |
+| PSS at the prompt, `bash`-only root | — | — | 14.2 / 14.1 / 14.1 MiB |
+| copy row as a share of `bash -c` / `bash -lc` / to prompt | — | — | 102 / 81 / 89 %; 82 / 80 / 86 %; 91 / 77 / 83 % (runs 1; 2; 3) |
+
+### What It Decides and What It Does Not
+
+Only gaps that hold in every run, with the per-run medians of one column all on one side of the other's, count here; where the spread of those medians is wider than the gap, nothing is decided. Individual samples overlap in several rows (the host was loaded).
+
+1. **rvisor reaches the prompt and runs every scenario** on the scratch merge: `bash -c`, `bash -lc` (with `/etc/profile`, `/etc/profile.d` and `locale-check`), `bash -i` with job control on a pty, `exit`, and 50 commands in one session, 20 cold runs each, no failure.
+2. **Decided: rvisor's start-up is slower than runsc's** in every run and every start-up row. The ratio is not settled: here rvisor took 1.8 to 3.2 times as long as runsc (per-run medians: `bash -c` 2.6 to 3.2, `bash -lc` 1.9 to 2.1, to the prompt 1.8 to 2.0) at load 31 to 53. The superseded record below measured 2.1 to 3.6 at load 36 to 55, and a reviewer's run at load 65 to 68 measured 3.2 to 4.7. The ratio grows with host load and is not settled until it is taken on a quiet host.
+3. **The `--rootfs` copy is most of rvisor's start-up time.** The warden's init with the Ubuntu root copied takes 172 to 177 ms (median per run) and with an empty root 7 to 8 ms. As a share of the start-up medians, the copy row is 82 to 102 % of `bash -c`, 77 to 81 % of `bash -lc` and 83 to 89 % of the time to the prompt. These are separate samples, not a split of one run, so what is left (guest boot of `bash` itself) is not measured here and is not derived. The image root (`RootSource::Image`, storage's path) mounts an `ExtentFs` instead of copying the tree at start; the next number to take is this bench on it.
+4. **Decided: the root copy is most of rvisor's memory at the prompt.** The warden's PSS is 93.4 to 93.5 MiB with the Ubuntu root and 14.1 to 14.2 MiB with a root of `bash` and its libraries only, at the same prompt of the same binary. The Ubuntu-root number also includes the rc files having run, so the 79 MiB difference is the root copy plus whatever those scripts leave mapped. runsc is 43.0 to 57.3 MiB, native 3.9 to 4.0 MiB. **Decided: with the Ubuntu root, rvisor's PSS is higher than runsc's.** With the `bash`-only root it is below runsc's, but runsc was not run on that root, so that is not a comparison.
+5. **Decided: rvisor's terminal round trip is lower than runsc's**: `echo` median 0.51 to 0.58 ms against 1.96 to 3.02 ms in every run (native 0.15 to 0.16 ms). This is one session per run; per-sample ranges overlap (rvisor's maximum is 20.37 ms in run 3).
+6. **Not decided: `exit` to process exit.** rvisor's median is above runsc's in all 3 runs (14.0 to 15.3 ms against 10.4 to 13.6 ms), but the gap (1.5 to 4.7 ms) is not wider than runsc's spread of medians (3.2 ms), and in the superseded record the order flipped in one run.
+7. **Native is mostly the harness**: the wrapper to `/bin/true` takes 7.8 to 8.9 ms against 8.0 to 8.5 ms for `bash -c true`. The native column shows what the namespace and mount set-up costs, not what `bash` costs; runsc and rvisor are compared with each other, not with that.
+8. **Not verified here:** an idle host, bare metal (WSL2 here, nested virtualisation), `runsc --platform=kvm`, rvisor's other platforms, the image root instead of `--rootfs` (#273 and #430 were not on `main` when this ran), a cold host page cache, `main` once #430 and #422 are merged (this record is a scratch merge), and arm64.
+
+### Superseded: First Record (harness `0e6bc11`, scratch `b059332` on `main` `3b9de55`)
+
+Superseded by the runs above. It had a different harness: no warm-up iteration, the native guest saw an extra `PWD`, `runsc do` state went to `/tmp`, and there were no wrapper or `bash`-only rows. Its raw output is in this file's history at `1c5a7df`. Medians per run, at load 36.0 to 54.8:
+
+| Row | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true` | 9.7 / 11.7 / 7.4 ms | 83.6 / 73.1 / 53.4 ms | 291.9 / 224.5 / 155.1 ms |
+| `bash -lc true` | 12.8 / 13.3 / 8.8 ms | 144.0 / 117.8 / 88.6 ms | 503.1 / 252.4 / 184.4 ms |
+| `bash -i` to prompt | 13.0 / 15.9 / 9.0 ms | 144.6 / 105.9 / 83.7 ms | 523.9 / 330.0 / 176.6 ms |
+| `exit` to process exit | 0.9 / 0.9 / 0.6 ms | 22.4 / 13.0 / 7.5 ms | 26.3 / 21.2 / 7.1 ms |
+| PSS at the prompt | 4.0 / 3.9 / 3.9 MiB | 57.3 / 56.5 / 35.3 MiB | 93.4 / 93.4 / 93.5 MiB |
+| `echo` round trip | 0.09 / 0.14 / 0.16 ms | 2.10 / 2.17 / 2.11 ms | 0.81 / 0.50 / 0.66 ms |
+| warden init + root copy | — | — | 230.4 / 215.3 / 146.7 ms |
+| warden init, empty root | — | — | 10.3 / 8.6 / 6.3 ms |
+
+---
+
 ## Signal round trip with live vector registers (`signal_cost`, issue 384, PR 466)
 
 `fixtures/xsave_signals.rs bench 10000` sends 10,000 `tgkill(SIGUSR1)` to itself from an inline site, with the widest vector registers live (`zmm0-31`, `k0-7` and MXCSR on this host). Each signal goes to an empty handler and returns through `rt_sigreturn`. The guest reports the mean nanoseconds per round trip from `CLOCK_MONOTONIC`. Each run measures, in this order:
@@ -1455,3 +1753,58 @@ signal round trip, ns per signal (10000 signals, 11 runs): median (min-max)
 
 - **systrap:** nothing is decided. In the quietest run (A) the medians are 5.0 µs before and 6.7 µs after, and the minima are 4.3 and 4.1 µs. One wake that falls back from spin to `futex` turns a run into hundreds of µs, so the spread in every run is wider than the gap. By construction the change adds no RPC and no syscall: FP state still moves only at delivery, handler entry and `rt_sigreturn`, as before. Each of those now copies the host image (2432 bytes here) instead of 512 bytes. This needs a quiet host to settle.
 - **ptrace:** the change costs about 10 µs per round trip (roughly 15–25 %). In run C every `after` run (42–55 µs) sits above the `before` median (36 µs) and above 8 of the 11 `before` runs. Runs A and B show the same direction, with more overlap. Probable cause, not measured: `NT_X86_XSTATE` `PTRACE_SETREGSET` stages the caller's buffer in a kernel allocation (`vmalloc` in Linux's `xstateregs_set`, recalled from the kernel source, not checked or traced here), whereas the old `NT_PRFPREG` path did not. There are two such sets per signal. This is accepted: without them the guest's vector state is wrong, and ptrace is not the default backend.
+## Network attach: start-up, memory and idle timer wakeups (`live_net_guest`)
+
+`rvisor-warden --run` (systrap) on a static guest that prints `ready` and sleeps 1.2 s. Each run measures three things:
+- the time from `spawn` to the `ready` line;
+- `VmRSS` 100 ms after it;
+- the voluntary context switches of the `warden-net-timers` thread over the next second.
+
+The bench alternates run by run between this build and a baseline warden named by `RVISOR_WARDEN_BASELINE_BIN`, 20 runs each, in one invocation.
+
+- **Command:** `RVISOR_WARDEN_BASELINE_BIN=<baseline> cargo test --release -p rvisor-warden --test live_net_guest -- --ignored --nocapture bench`
+- **Commit:** `9c180af` (identical code content after rebase onto `#265` `d9315bf` as `3215ca77`; later commit on this branch adds `[min-max]` printing for idle wakeups and the busy-path measurement below). There are two baselines, each built from a clean checkout with `cargo build --release -p rvisor-warden`:
+  - `main` `31392da`, a warden with no networking at all;
+  - #265 at `cfaba17`, networking with the 5 ms timer tick.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 13–18 at the end of the runs.
+
+### Raw output
+
+Annotation: baseline = `main` `31392da` (no networking):
+
+```text
+this build: start to ready p50 10.59 ms [9.44-17.10], VmRSS p50 15372 KiB [15288-15408], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.13 ms [8.24-19.73], VmRSS p50 13928 KiB [13764-14020], net timer wakeups per idle second none (no timer thread) (n=20)
+```
+
+Annotation: baseline = `#265` `cfaba17` (5 ms timer tick):
+
+```text
+this build: start to ready p50 10.63 ms [9.72-15.23], VmRSS p50 15356 KiB [15248-15412], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.83 ms [9.01-17.68], VmRSS p50 15536 KiB [15464-15704], net timer wakeups per idle second 196 (n=20)
+```
+
+### Busy-path timer-thread wakeups (`bench_busy_send_ack_timer_wakeups`)
+
+After review Finding 3 (waking the timer thread on every socket op while a long timer was armed), `NetSubsystem::park_timers` now publishes `timers_parked_until` and `maybe_wake_tx` wakes only when a strictly earlier deadline is armed (`earliest_timer_armed < parked_until`). Measured in one invocation (5 interleaved trials of 5,000 send-100B + ACK rounds, deadline-driven timer thread vs fixed 5 ms tick thread):
+
+- **Command:** `cargo test --release -p rvisor-kernel-net --test timer_deadlines bench_busy_send_ack_timer_wakeups -- --ignored --nocapture`
+- **Commit:** review-fix commit on `net-warden-timers` (code identical to the commit containing this record).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18 (shared host).
+
+```text
+trial 1: deadline-driven=10.87 ms (timer_switches=3) | 5ms-tick=10.67 ms (timer_switches=5)
+trial 2: deadline-driven=10.70 ms (timer_switches=2) | 5ms-tick=10.65 ms (timer_switches=5)
+trial 3: deadline-driven=11.32 ms (timer_switches=2) | 5ms-tick=11.07 ms (timer_switches=5)
+trial 4: deadline-driven=11.13 ms (timer_switches=2) | 5ms-tick=10.88 ms (timer_switches=5)
+trial 5: deadline-driven=11.31 ms (timer_switches=2) | 5ms-tick=11.19 ms (timer_switches=5)
+```
+
+### Decision
+
+- **Idle wakeups.** The deadline-driven timer thread wakes **0** times per idle second (p50 over 20 runs; that run printed p50 only before `[min-max]` output was added), against **196** with the 5 ms tick. `an_idle_sandbox_has_no_network_timer_wakeups` keeps this as a test (at most 1 wakeup in 1 s).
+- **Busy-path wakeups.** Over 5,000 active send+ACK rounds, the deadline-driven thread makes **2–3** voluntary context switches against **5** for the 5 ms tick; elapsed times overlap (`10.70–11.32 ms` vs `10.65–11.19 ms`), confirming no per-op wake storm.
+- **Memory.** The network attach (`NetSubsystem`, `/proc/net`, the timer thread) adds about **1.4 MiB** of `VmRSS` to an idle sandbox: p50 15,372 KiB `[15,288–15,408]` against 13,928 KiB `[13,764–14,020]` with no networking (series spreads 120 KiB and 256 KiB; ranges disjoint by 1,268 KiB). Against the 5 ms build (`15,464–15,704`, spread 240 KiB), this build (`15,248–15,412`, spread 164 KiB) is 180 KiB lower with non-overlapping ranges.
+- **Start-up.** Start to ready p50 is 10.59 ms with networking and 9.13 ms without, but the ranges overlap (`[9.44–17.10]` against `[8.24–19.73]`). Start-up cost is **not decided** at this resolution; a quiet host is needed to settle it.
