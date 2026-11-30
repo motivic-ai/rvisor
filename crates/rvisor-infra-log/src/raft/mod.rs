@@ -13,6 +13,10 @@
 //!   across request-log shards (C1), worker membership (C0), and volumes (M9).
 //! - [`shard`]: [`ReplicatedShardLog`] wrapping N1's [`crate::ShardLog`] with
 //!   compact binary [`ShardCommand`] batches.
+//!
+//! Leader reads without a ReadIndex round: [`ReplicatedLog::has_lease`], with the safety
+//! argument on [`RaftCore::lease_until_ms`]. A failed proposal says whether a resend can
+//! apply it twice: see [`RaftError`].
 
 pub mod core;
 pub mod node;
@@ -23,8 +27,9 @@ pub mod wire;
 
 pub use core::{
     CommittedEntry, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, HardState, PersistAck, PersistRequest, RaftCore, RaftCoreConfig,
-    RaftEffect, RaftError, RecoveredState, Role, Snapshot,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, HardState, MIN_LEASE_MARGIN_MS,
+    PersistAck, PersistRequest, RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState,
+    Role, Snapshot,
 };
 pub use node::{
     BoundRaftNode, CommitReceipt, NoopStateMachine, RaftConfig, RaftNode, ReplicatedLog,

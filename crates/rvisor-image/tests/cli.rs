@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_blob::{BlobId, BlobStore, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_blob::{
+    BlobClass, BlobId, BlobStore, IndexKind, LocalDirStore, hex_decode_32, hex_encode,
+};
 use rvisor_image::ImageReader;
 use sha2::{Digest, Sha256};
 
@@ -233,6 +235,142 @@ fn import_of_a_rootfs_tarball_keeps_the_archive_owners() {
     assert!(out.stdout.is_empty());
 }
 
+fn rootfs_tar(path: &Path, entries: &[(&str, tar::EntryType, &str)]) {
+    let mut builder = tar::Builder::new(fs::File::create(path).unwrap());
+    for &(name, kind, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(if kind == tar::EntryType::Symlink {
+            0o777
+        } else {
+            0o644
+        });
+        header.set_uid(0);
+        header.set_gid(0);
+        match kind {
+            tar::EntryType::Symlink => {
+                header.set_size(0);
+                builder.append_link(&mut header, name, data).unwrap();
+            }
+            tar::EntryType::Char => {
+                header.set_size(0);
+                header.set_device_major(9).unwrap();
+                header.set_device_minor(9).unwrap();
+                builder
+                    .append_data(&mut header, name, std::io::empty())
+                    .unwrap();
+            }
+            _ => {
+                header.set_size(data.len() as u64);
+                builder
+                    .append_data(&mut header, name, data.as_bytes())
+                    .unwrap();
+            }
+        }
+    }
+    builder.finish().unwrap();
+}
+
+#[test]
+fn ls_escapes_spaces_so_every_line_splits_into_its_fields() {
+    use tar::EntryType::{Char, Regular, Symlink};
+    let tmp = TempDir::new("ls-escape");
+    let tar_path = tmp.path().join("rootfs.tar");
+    rootfs_tar(
+        &tar_path,
+        &[
+            ("sp ace", Regular, "x"),
+            ("back\\slash", Regular, "x"),
+            ("new\nline", Regular, "x"),
+            ("l1 -> b", Symlink, "c"),
+            ("l1", Symlink, "b -> c"),
+            ("fake dev=1:3", Char, ""),
+        ],
+    );
+    let blobs = tmp.path().join("blobs");
+    let (tar_path, blobs) = (tar_path.to_str().unwrap(), blobs.to_str().unwrap());
+    let kv = key_values(&run(&[
+        "import",
+        "--format",
+        "rootfs",
+        "--blob-dir",
+        blobs,
+        tar_path,
+        "--",
+        "/x",
+    ]));
+
+    let out = run(&["ls", "--hash", "--blob-dir", blobs, &kv["image_id"]]);
+    assert!(out.status.success());
+    let listing = String::from_utf8(out.stdout).unwrap();
+    let sha_x = hex_encode(&Sha256::digest(b"x"));
+    let expected = [
+        format!("100644 0 0 1 1 {sha_x} /sp\\x20ace"),
+        format!("100644 0 0 1 1 {sha_x} /back\\x5cslash"),
+        format!("100644 0 0 1 1 {sha_x} /new\\x0aline"),
+        "120777 0 0 1 1 - /l1\\x20->\\x20b -> c".to_owned(),
+        "120777 0 0 6 1 - /l1 -> b\\x20->\\x20c".to_owned(),
+        "020644 0 0 0 1 - /fake\\x20dev=1:3 dev=9:9".to_owned(),
+    ];
+    for line in &expected {
+        assert!(listing.lines().any(|l| l == line), "{line}\n{listing}");
+    }
+    for line in listing.lines() {
+        let fields = line.split(' ').count();
+        let want = match &line[..2] {
+            "12" => 9,
+            "02" | "06" => 8,
+            _ => 7,
+        };
+        assert_eq!(fields, want, "{line}");
+    }
+}
+
+#[test]
+fn a_refused_spec_names_the_stored_image_and_writes_no_spec() {
+    let tmp = TempDir::new("refused");
+    let tar_path = tmp.path().join("rootfs.tar");
+    rootfs_tar(&tar_path, &[("tool", tar::EntryType::Regular, "t")]);
+    let blobs = tmp.path().join("blobs");
+    let (tar_path, blobs) = (tar_path.to_str().unwrap(), blobs.to_str().unwrap());
+
+    let out = run(&[
+        "import",
+        tar_path,
+        "--format",
+        "rootfs",
+        "--blob-dir",
+        blobs,
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let store = LocalDirStore::open(blobs).unwrap();
+    let kinds = || -> Vec<IndexKind> {
+        let ids = store.list(Some(BlobClass::Index)).unwrap();
+        ids.iter()
+            .map(|(id, _)| store.get_index(id).unwrap().kind)
+            .collect()
+    };
+    assert_eq!(kinds(), [IndexKind::ImageIndex], "no spec blob");
+    let image_id = store.list(Some(BlobClass::Index)).unwrap()[0].0;
+    let image_hex = hex_encode(&image_id.to_bytes());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(&image_hex), "{stderr}");
+
+    let kv = key_values(&run(&[
+        "spec",
+        &image_hex,
+        "--blob-dir",
+        blobs,
+        "--",
+        "/tool",
+    ]));
+    assert_eq!(kv["image_id"], image_hex);
+    let mut after = kinds();
+    after.sort_by_key(|k| *k as u16);
+    assert_eq!(after, [IndexKind::Spec, IndexKind::ImageIndex]);
+}
+
 #[test]
 fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
     let tmp = TempDir::new("bad");
@@ -256,14 +394,7 @@ fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
             "--platform",
             "linux/arm64",
         ],
-        &[
-            "import",
-            "x",
-            "--blob-dir",
-            blobs,
-            "--platform",
-            "linux/arm64",
-        ],
+        &["import", "x", "--blob-dir", blobs, "--platform", "linux"],
         &["import", "x", "--blob-dir", blobs, "--format", "zip"],
         &["import", "x", "--blob-dir", blobs, "--hash"],
         &["pull", "x", "--blob-dir", blobs, "--platform", "nonsense"],
