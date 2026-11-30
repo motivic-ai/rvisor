@@ -136,6 +136,79 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let s_get = String::from_utf8_lossy(&r_get.stdout);
     assert!(s_get.contains("key_authorization: tok_cli_1.thumb"));
 
+    // 1b. acme-set & acme-get with RFC 8555 base64url token starting with `-` using `--` escape.
+    let r_dash_no_escape = run_cli(
+        &url,
+        key,
+        &[
+            "ingress",
+            "acme-set",
+            "cli.example.com",
+            "-abc123",
+            "-abc123.thumb",
+        ],
+    );
+    assert_eq!(r_dash_no_escape.status.code(), Some(2));
+
+    let r_dash_set = run_cli(
+        &url,
+        key,
+        &[
+            "--json",
+            "ingress",
+            "acme-set",
+            "--",
+            "cli.example.com",
+            "-abc123",
+            "-abc123.thumb",
+        ],
+    );
+    assert!(
+        r_dash_set.status.success(),
+        "acme-set with -- failed: {}",
+        String::from_utf8_lossy(&r_dash_set.stderr)
+    );
+    let v_dash_set = parse_json(std::str::from_utf8(&r_dash_set.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        v_dash_set.get("token").and_then(JsonValue::as_str),
+        Some("-abc123")
+    );
+    assert_eq!(
+        v_dash_set
+            .get("key_authorization")
+            .and_then(JsonValue::as_str),
+        Some("-abc123.thumb")
+    );
+
+    let r_dash_get = run_cli(
+        &url,
+        key,
+        &[
+            "--json",
+            "ingress",
+            "acme-get",
+            "--",
+            "cli.example.com",
+            "-abc123",
+        ],
+    );
+    assert!(
+        r_dash_get.status.success(),
+        "acme-get with -- failed: {}",
+        String::from_utf8_lossy(&r_dash_get.stderr)
+    );
+    let v_dash_get = parse_json(std::str::from_utf8(&r_dash_get.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        v_dash_get.get("token").and_then(JsonValue::as_str),
+        Some("-abc123")
+    );
+    assert_eq!(
+        v_dash_get
+            .get("key_authorization")
+            .and_then(JsonValue::as_str),
+        Some("-abc123.thumb")
+    );
+
     // 2. cert-store via --cert-file / --key-file (JSON).
     let r_store = run_cli(
         &url,
@@ -197,6 +270,87 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let s_cert = String::from_utf8_lossy(&r_get_cert.stdout);
     assert!(s_cert.contains("cert_id: 77"));
     assert!(s_cert.contains("hostname: cli.example.com"));
+
+    // 4b. Wildcard cert stored under tenant 0 (`PLATFORM_WILDCARD_TENANT_ID`) and queried via `--tenant 0`.
+    let r_store_wc = run_cli(
+        &url,
+        key,
+        &[
+            "--json",
+            "ingress",
+            "cert-store",
+            "88",
+            "--cert-file",
+            cert_path_s,
+            "--key-file",
+            key_path_s,
+            "--wildcard",
+        ],
+    );
+    assert!(
+        r_store_wc.status.success(),
+        "wildcard cert-store failed: {}",
+        String::from_utf8_lossy(&r_store_wc.stderr)
+    );
+    assert_no_key_leak(&r_store_wc, "wildcard cert-store json");
+    let v_wc = parse_json(std::str::from_utf8(&r_store_wc.stdout).unwrap().trim()).unwrap();
+    assert_eq!(v_wc.get("cert_id").and_then(JsonValue::as_u64), Some(88));
+    assert_eq!(v_wc.get("tenant_id").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(
+        v_wc.get("is_wildcard").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let r_list_wc = run_cli(
+        &url,
+        key,
+        &["--json", "ingress", "cert-list", "--tenant", "0"],
+    );
+    assert!(
+        r_list_wc.status.success(),
+        "cert-list --tenant 0 failed: {}",
+        String::from_utf8_lossy(&r_list_wc.stderr)
+    );
+    assert_no_key_leak(&r_list_wc, "cert-list --tenant 0");
+    let v_list_wc = parse_json(std::str::from_utf8(&r_list_wc.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        v_list_wc.get("tenant_id").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    let wc_certs = v_list_wc
+        .get("certificates")
+        .and_then(JsonValue::as_array)
+        .expect("wildcard certificates array");
+    assert_eq!(wc_certs.len(), 1);
+    assert_eq!(
+        wc_certs[0].get("cert_id").and_then(JsonValue::as_u64),
+        Some(88)
+    );
+
+    let r_get_wc = run_cli(
+        &url,
+        key,
+        &["--json", "ingress", "cert-get", "88", "--tenant", "0"],
+    );
+    assert!(
+        r_get_wc.status.success(),
+        "cert-get 88 --tenant 0 failed: {}",
+        String::from_utf8_lossy(&r_get_wc.stderr)
+    );
+    assert_no_key_leak(&r_get_wc, "cert-get 88 --tenant 0");
+    let v_get_wc = parse_json(std::str::from_utf8(&r_get_wc.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        v_get_wc.get("cert_id").and_then(JsonValue::as_u64),
+        Some(88)
+    );
+    assert_eq!(
+        v_get_wc.get("tenant_id").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        v_get_wc.get("is_wildcard").and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     // 5. Usage/validation errors.
     let r_missing_key = run_cli(
@@ -407,4 +561,80 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     assert_no_key_leak(&r_get, "live cert-get");
     let v_get = parse_json(std::str::from_utf8(&r_get.stdout).unwrap().trim()).unwrap();
     assert_eq!(v_get.get("cert_id").and_then(JsonValue::as_u64), Some(501));
+
+    // Wildcard cert stored under tenant 0 (`PLATFORM_WILDCARD_TENANT_ID`) and queried via `--tenant 0`.
+    let r_store_wc = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &[
+            "--json",
+            "ingress",
+            "cert-store",
+            "502",
+            "--cert-file",
+            cert_path.to_str().unwrap(),
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "--wildcard",
+        ],
+    );
+    assert!(
+        r_store_wc.status.success(),
+        "live wildcard cert-store failed: {}",
+        String::from_utf8_lossy(&r_store_wc.stderr)
+    );
+    assert_no_key_leak(&r_store_wc, "live wildcard cert-store");
+
+    let r_list_wc = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "ingress", "cert-list", "--tenant", "0"],
+    );
+    assert!(
+        r_list_wc.status.success(),
+        "live cert-list --tenant 0 failed: {}",
+        String::from_utf8_lossy(&r_list_wc.stderr)
+    );
+    assert_no_key_leak(&r_list_wc, "live cert-list --tenant 0");
+    let v_list_wc = parse_json(std::str::from_utf8(&r_list_wc.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        v_list_wc.get("tenant_id").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    let wc_certs = v_list_wc
+        .get("certificates")
+        .and_then(JsonValue::as_array)
+        .expect("live wildcard certificates array");
+    assert!(
+        wc_certs.iter().any(
+            |c| c.get("cert_id").and_then(JsonValue::as_u64) == Some(502)
+                && c.get("is_wildcard").and_then(JsonValue::as_bool) == Some(true)
+        ),
+        "expected wildcard cert 502 in live --tenant 0 listing: {wc_certs:?}"
+    );
+
+    let r_get_wc = run_cli(
+        &api.http_url,
+        Some(admin_key),
+        &["--json", "ingress", "cert-get", "502", "--tenant", "0"],
+    );
+    assert!(
+        r_get_wc.status.success(),
+        "live cert-get 502 --tenant 0 failed: {}",
+        String::from_utf8_lossy(&r_get_wc.stderr)
+    );
+    assert_no_key_leak(&r_get_wc, "live cert-get 502 --tenant 0");
+    let v_get_wc = parse_json(std::str::from_utf8(&r_get_wc.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        v_get_wc.get("cert_id").and_then(JsonValue::as_u64),
+        Some(502)
+    );
+    assert_eq!(
+        v_get_wc.get("tenant_id").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        v_get_wc.get("is_wildcard").and_then(JsonValue::as_bool),
+        Some(true)
+    );
 }

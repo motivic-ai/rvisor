@@ -246,17 +246,9 @@ fn client_side_validation_rejects_invalid_inputs() {
         Err(Error::InvalidInput(_))
     ));
 
-    // list/get validations.
-    assert!(matches!(
-        client.list_ingress_certs(Some(0)),
-        Err(Error::InvalidInput(_))
-    ));
+    // list/get validations (`tenant_id = Some(0)` is allowed for platform wildcard certs).
     assert!(matches!(
         client.get_ingress_cert(0, None),
-        Err(Error::InvalidInput(_))
-    ));
-    assert!(matches!(
-        client.get_ingress_cert(1, Some(0)),
         Err(Error::InvalidInput(_))
     ));
 }
@@ -321,7 +313,30 @@ fn live_api_acme_http01_and_ingress_certificates_roundtrip() {
         .store_ingress_cert(&wildcard_req)
         .expect("store admin wildcard cert");
     assert_eq!(stored_wildcard.cert_id, 202);
+    assert_eq!(stored_wildcard.tenant_id, 0);
     assert!(stored_wildcard.is_wildcard);
+
+    // 2b. List and get platform wildcard certificate via `tenant_id = Some(0)` (`PLATFORM_WILDCARD_TENANT_ID`).
+    let listed_wildcard = client
+        .list_ingress_certs(Some(0))
+        .expect("list platform wildcard certs via tenant_id=0");
+    assert_eq!(listed_wildcard.tenant_id, 0);
+    assert!(
+        listed_wildcard
+            .certificates
+            .iter()
+            .any(|c| c.cert_id == 202 && c.is_wildcard && c.tenant_id == 0),
+        "expected wildcard cert 202 in tenant_id=0 listing: {:?}",
+        listed_wildcard.certificates
+    );
+
+    let fetched_wildcard = client
+        .get_ingress_cert(202, Some(0))
+        .expect("get platform wildcard cert 202 via tenant_id=0");
+    assert_eq!(fetched_wildcard.cert_id, 202);
+    assert_eq!(fetched_wildcard.tenant_id, 0);
+    assert!(fetched_wildcard.is_wildcard);
+    assert_eq!(fetched_wildcard.cert_chain_pem, SAMPLE_CERT_PEM);
 
     // 3. List and get certificates for default tenant.
     let listed = client

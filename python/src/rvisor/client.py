@@ -1054,9 +1054,13 @@ class Client:
         return CertificateMetadata.from_dict(parsed)
 
     def list_certs(self, *, tenant_id: int | None = None) -> CertificateList:
-        """List stored ingress TLS certificate metadata (`GET /v1/ingress/certs`)."""
+        """List stored ingress TLS certificate metadata (`GET /v1/ingress/certs`).
+
+        Pass ``tenant_id=0`` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to list
+        platform wildcard certificates.
+        """
         if tenant_id is not None:
-            tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+            tid = self._validate_u64(tenant_id, "tenant_id")
             path = f"/v1/ingress/certs?tenant_id={tid}"
         else:
             path = "/v1/ingress/certs"
@@ -1072,10 +1076,14 @@ class Client:
         *,
         tenant_id: int | None = None,
     ) -> CertificateMetadata:
-        """Fetch metadata for one stored ingress TLS certificate (`GET /v1/ingress/certs/<id>`)."""
+        """Fetch metadata for one stored ingress TLS certificate (`GET /v1/ingress/certs/<id>`).
+
+        Pass ``tenant_id=0`` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to fetch
+        a platform wildcard certificate.
+        """
         cid = self._validate_u64(cert_id, "cert_id", non_zero=True)
         if tenant_id is not None:
-            tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+            tid = self._validate_u64(tenant_id, "tenant_id")
             path = f"/v1/ingress/certs/{cid}?tenant_id={tid}"
         else:
             path = f"/v1/ingress/certs/{cid}"

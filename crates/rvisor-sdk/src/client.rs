@@ -994,13 +994,11 @@ impl Client {
     }
 
     /// `GET /v1/ingress/certs[?tenant_id=<id>]` — list stored ingress TLS certificate metadata.
+    ///
+    /// Pass `Some(0)` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to list platform wildcard
+    /// certificates.
     pub fn list_ingress_certs(&self, tenant_id: Option<u64>) -> Result<CertificateList> {
         let path = match tenant_id {
-            Some(0) => {
-                return Err(Error::InvalidInput(
-                    "tenant_id must be a non-zero unsigned integer".into(),
-                ));
-            }
             Some(tid) => format!("/v1/ingress/certs?tenant_id={tid}"),
             None => "/v1/ingress/certs".to_owned(),
         };
@@ -1011,6 +1009,9 @@ impl Client {
     }
 
     /// `GET /v1/ingress/certs/<cert_id>[?tenant_id=<id>]` — fetch metadata for one certificate.
+    ///
+    /// Pass `Some(0)` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to fetch a platform wildcard
+    /// certificate.
     pub fn get_ingress_cert(
         &self,
         cert_id: u64,
@@ -1022,11 +1023,6 @@ impl Client {
             ));
         }
         let path = match tenant_id {
-            Some(0) => {
-                return Err(Error::InvalidInput(
-                    "tenant_id must be a non-zero unsigned integer".into(),
-                ));
-            }
             Some(tid) => format!("/v1/ingress/certs/{cert_id}?tenant_id={tid}"),
             None => format!("/v1/ingress/certs/{cert_id}"),
         };

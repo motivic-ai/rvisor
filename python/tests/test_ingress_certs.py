@@ -234,11 +234,19 @@ class IngressCertsSdkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.store_cert(1, SAMPLE_CERT_PEM, SAMPLE_KEY_PEM, tenant_id=0)
             with self.assertRaises(ValueError):
-                client.list_certs(tenant_id=0)
+                client.list_certs(tenant_id=-1)
+            with self.assertRaises(ValueError):
+                client.list_certs(tenant_id=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                client.list_certs(tenant_id=False)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
                 client.get_cert(0)
             with self.assertRaises(ValueError):
-                client.get_cert(1, tenant_id=0)
+                client.get_cert(1, tenant_id=-1)
+            with self.assertRaises(ValueError):
+                client.get_cert(1, tenant_id=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                client.get_cert(1, tenant_id=False)  # type: ignore[arg-type]
         finally:
             client.close()
 
@@ -305,6 +313,28 @@ class IngressCertsSdkTests(unittest.TestCase):
 
                 got_t7 = client.get_cert(202, tenant_id=7)
                 self.assertEqual(got_t7.tenant_id, 7)
+
+                # Store platform wildcard cert (stored under tenant_id=0) and list/get via tenant_id=0.
+                meta_wc = client.store_cert(
+                    303,
+                    SAMPLE_CERT_PEM,
+                    SAMPLE_KEY_PEM,
+                    is_wildcard=True,
+                )
+                self.assertEqual(meta_wc.cert_id, 303)
+                self.assertEqual(meta_wc.tenant_id, 0)
+                self.assertTrue(meta_wc.is_wildcard)
+
+                listed_wc = rvisor.ingress.list_certs(tenant_id=0, client=client)
+                self.assertEqual(listed_wc.tenant_id, 0)
+                self.assertEqual([c.cert_id for c in listed_wc.certificates], [303])
+                self.assertIn(("GET", "/v1/ingress/certs?tenant_id=0"), srv.last_requests)
+
+                got_wc = rvisor.ingress.get_cert(303, tenant_id=0, client=client)
+                self.assertEqual(got_wc.cert_id, 303)
+                self.assertEqual(got_wc.tenant_id, 0)
+                self.assertTrue(got_wc.is_wildcard)
+                self.assertIn(("GET", "/v1/ingress/certs/303?tenant_id=0"), srv.last_requests)
 
                 with self.assertRaises(NotFoundError):
                     client.get_cert(9999)

@@ -1903,6 +1903,10 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             let mut positionals: Vec<String> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
+                if rest[i] == "--" {
+                    positionals.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
                 if matches!(rest[i].as_str(), "-h" | "--help") {
                     print_subcommand_help("ingress");
                     return Ok(EXIT_OK);
@@ -1943,6 +1947,10 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             let mut positionals: Vec<String> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
+                if rest[i] == "--" {
+                    positionals.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
                 if matches!(rest[i].as_str(), "-h" | "--help") {
                     print_subcommand_help("ingress");
                     return Ok(EXIT_OK);

@@ -1156,15 +1156,6 @@ fn sim_query_tenant_id(req: &ParsedRequest) -> Result<u64, RawResponse> {
                         "invalid tenant_id query parameter",
                     )
                 })?;
-                if tid == 0 {
-                    return Err(RawResponse::error(
-                        true,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        "tenant_id must be non-zero",
-                    ));
-                }
                 return Ok(tid);
             }
         }
@@ -1375,6 +1366,15 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                     tid
                 } else {
                     match sim_query_tenant_id(req) {
+                        Ok(0) => {
+                            return RawResponse::error(
+                                true,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "`tenant_id` must be non-zero",
+                            );
+                        }
                         Ok(tid) => tid,
                         Err(resp) => return resp,
                     }
