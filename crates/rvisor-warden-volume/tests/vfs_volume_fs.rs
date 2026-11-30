@@ -19,11 +19,11 @@ use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
 };
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, DirEntry, Extent, ExtentDelta, FileKind, InodeAttr, InodeId,
-    LeaseEpoch, LeaseMode, MountConfig, ROOT_INODE, RecallNotice, SessionId, SharedVolumeMount,
-    VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig, VolumeFsHandle,
-    VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
-    VolumeTransport,
+    BlobReader, BlobUploader, DirBatchOp, DirEntry, DirLeaseEpoch, Extent, ExtentDelta, FileKind,
+    InodeAttr, InodeId, LeaseEpoch, LeaseMode, MountConfig, ROOT_INODE, RecallNotice, RecallReason,
+    SessionId, SharedVolumeMount, VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig,
+    VolumeFsHandle, VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeTransport,
 };
 
 // ---------------------------------------------------------------------------
@@ -149,11 +149,16 @@ fn ensure_test_host() {
 struct MockBlobStore {
     blobs: Mutex<HashMap<BlobId, Vec<u8>>>,
     next_id: AtomicUsize,
+    sync_durable_calls: AtomicUsize,
 }
 
 impl MockBlobStore {
     fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn sync_durable_count(&self) -> usize {
+        self.sync_durable_calls.load(Ordering::Acquire)
     }
 }
 
@@ -169,6 +174,11 @@ impl BlobUploader for MockBlobStore {
         );
         self.blobs.lock().unwrap().insert(blob_id, bytes.to_vec());
         Ok((blob_id, 0, bytes.len() as u32))
+    }
+
+    fn sync_durable(&self) -> Result<(), VolumeClientError> {
+        self.sync_durable_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 }
 
@@ -214,6 +224,8 @@ struct MockVolumeState {
     sessions: HashMap<SessionId, JobId>,
     inodes: HashMap<InodeId, ServerInode>,
     file_leases: HashMap<InodeId, HashMap<JobId, ServerFileLease>>,
+    dir_leases: HashMap<InodeId, (JobId, DirLeaseEpoch)>,
+    pending_recalls: HashMap<JobId, Vec<RecallNotice>>,
 }
 
 impl MockVolumeState {
@@ -247,6 +259,8 @@ impl MockVolumeState {
             sessions: HashMap::new(),
             inodes,
             file_leases: HashMap::new(),
+            dir_leases: HashMap::new(),
+            pending_recalls: HashMap::new(),
         }
     }
 
@@ -283,13 +297,39 @@ impl MockVolumeState {
 
 struct SharedMockVolumeServer {
     state: Mutex<MockVolumeState>,
+    publish_calls: AtomicUsize,
+    publish_dir_batch_calls: AtomicUsize,
 }
 
 impl SharedMockVolumeServer {
     fn new(volume_id: VolumeId) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(MockVolumeState::new(volume_id)),
+            publish_calls: AtomicUsize::new(0),
+            publish_dir_batch_calls: AtomicUsize::new(0),
         })
+    }
+
+    fn publish_count(&self) -> usize {
+        self.publish_calls.load(Ordering::Acquire)
+    }
+
+    fn publish_dir_batch_count(&self) -> usize {
+        self.publish_dir_batch_calls.load(Ordering::Acquire)
+    }
+
+    fn enqueue_dir_recall(&self, target_job: JobId, dir_inode: InodeId, epoch: DirLeaseEpoch) {
+        let mut st = self.state.lock().unwrap();
+        let volume_id = st.volume_id;
+        st.pending_recalls
+            .entry(target_job)
+            .or_default()
+            .push(RecallNotice::DirRecall {
+                volume_id,
+                dir_inode,
+                epoch,
+                reason: RecallReason::DirLookup,
+            });
     }
 
     fn handle(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeClientError> {
@@ -670,6 +710,7 @@ impl SharedMockVolumeServer {
                 mtime_unix_ms,
                 expected_base_versions,
             } => {
+                self.publish_calls.fetch_add(1, Ordering::AcqRel);
                 let held = st
                     .file_leases
                     .get(&inode)
@@ -716,9 +757,151 @@ impl SharedMockVolumeServer {
                 })
             }
 
-            VolumeRequest::PollRecalls { .. } => Ok(VolumeResponse::Recalls {
-                notices: Vec::new(),
-            }),
+            VolumeRequest::AcquireDirLease {
+                dir_inode,
+                reserved_ino_count,
+            } => {
+                let count = reserved_ino_count.max(1);
+                let epoch = st.next_lease_epoch;
+                st.next_lease_epoch += 1;
+                let ino_start = st.next_inode;
+                st.next_inode += u64::from(count);
+                st.dir_leases.insert(dir_inode, (job_id, epoch));
+                Ok(VolumeResponse::DirLeaseGranted {
+                    epoch,
+                    ino_start,
+                    ino_count: count,
+                })
+            }
+
+            VolumeRequest::PublishDirBatch {
+                dir_inode,
+                epoch,
+                ops,
+            } => {
+                self.publish_dir_batch_calls.fetch_add(1, Ordering::AcqRel);
+                let held = st.dir_leases.get(&dir_inode).copied();
+                if held != Some((job_id, epoch)) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode: dir_inode,
+                        expected: held.map(|(_, e)| e),
+                        provided: epoch,
+                    });
+                }
+                let mut applied = 0u32;
+                for op in ops {
+                    match op {
+                        DirBatchOp::CreateFile {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            extents,
+                            size,
+                            mtime_unix_ms,
+                        } => {
+                            let mut ext_map = BTreeMap::new();
+                            for delta in extents {
+                                MockVolumeState::apply_extent_delta(&mut ext_map, delta);
+                            }
+                            let attr = InodeAttr {
+                                inode,
+                                parent,
+                                kind: FileKind::Regular,
+                                mode,
+                                uid,
+                                gid,
+                                size,
+                                mtime_unix_ms,
+                                atime_unix_ms: mtime_unix_ms,
+                                nlink: 1,
+                            };
+                            st.inodes.insert(
+                                inode,
+                                ServerInode {
+                                    attr,
+                                    extents: ext_map,
+                                    children: BTreeMap::new(),
+                                },
+                            );
+                            if let Some(p) = st.inodes.get_mut(&parent) {
+                                p.children.insert(name, inode);
+                            }
+                            applied += 1;
+                        }
+                        DirBatchOp::Mkdir {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            mtime_unix_ms,
+                        } => {
+                            let attr = InodeAttr {
+                                inode,
+                                parent,
+                                kind: FileKind::Directory,
+                                mode,
+                                uid,
+                                gid,
+                                size: 0,
+                                mtime_unix_ms,
+                                atime_unix_ms: mtime_unix_ms,
+                                nlink: 2,
+                            };
+                            st.inodes.insert(
+                                inode,
+                                ServerInode {
+                                    attr,
+                                    extents: BTreeMap::new(),
+                                    children: BTreeMap::new(),
+                                },
+                            );
+                            if let Some(p) = st.inodes.get_mut(&parent) {
+                                p.children.insert(name, inode);
+                                p.attr.nlink += 1;
+                            }
+                            applied += 1;
+                        }
+                        DirBatchOp::Unlink {
+                            parent,
+                            name,
+                            is_dir,
+                        } => {
+                            let child = st
+                                .inodes
+                                .get_mut(&parent)
+                                .and_then(|p| p.children.remove(&name));
+                            if let Some(cid) = child {
+                                st.inodes.remove(&cid);
+                                if is_dir && let Some(p) = st.inodes.get_mut(&parent) {
+                                    p.attr.nlink = p.attr.nlink.saturating_sub(1);
+                                }
+                            }
+                            applied += 1;
+                        }
+                        DirBatchOp::Setattr { .. } => {
+                            applied += 1;
+                        }
+                    }
+                }
+                Ok(VolumeResponse::PublishDirBatch { applied })
+            }
+
+            VolumeRequest::ReleaseDirLease { dir_inode, epoch } => {
+                if st.dir_leases.get(&dir_inode) == Some(&(job_id, epoch)) {
+                    st.dir_leases.remove(&dir_inode);
+                }
+                Ok(VolumeResponse::Unit)
+            }
+
+            VolumeRequest::PollRecalls { .. } => {
+                let notices = st.pending_recalls.remove(&job_id).unwrap_or_default();
+                Ok(VolumeResponse::Recalls { notices })
+            }
 
             other => Err(VolumeClientError::InvalidArgument(format!(
                 "unsupported mock request: {other:?}"
@@ -1942,4 +2125,338 @@ fn distinct_registry_on_same_vfs_returns_eexist() {
         reg_a,
     )
     .expect("second mount sharing reg_a must succeed");
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Dir-lease batching on close(2) + sync_mount / sync_file / recall
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dir_lease_close_batches_without_per_file_rpc_and_publishes_on_sync_or_recall() {
+    let server = SharedMockVolumeServer::new(1001);
+    let blobs = MockBlobStore::new();
+    let job_a = JobId::new(10, 1);
+    let job_b = JobId::new(10, 2);
+
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/vol", 0o755)
+        .unwrap();
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(1001, job_a, PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(&server),
+            },
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let dir_epoch = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+
+    let reg_a = VolumeFsRegistry::new();
+    let handle_a = VolumeFs::mount_shared_at(
+        &sb_a.vfs,
+        &sb_a.thread,
+        sb_a.ctx,
+        b"/vol",
+        Arc::clone(&mount_a),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg_a,
+    )
+    .unwrap();
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1001, job_b);
+
+    // 1. Create a subdir and 3 files, write and close them under the active dir lease.
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/vol/batch", 0o755)
+        .unwrap();
+    let files: [(&[u8], &[u8]); 3] = [
+        (b"/vol/batch/a.txt", b"alpha-payload"),
+        (b"/vol/batch/b.txt", b"bravo-payload-0123456789"),
+        (b"/vol/batch/c.txt", b"charlie-payload"),
+    ];
+    for (path, payload) in files {
+        let fd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path,
+                OpenFlags::CREAT | OpenFlags::WRONLY,
+                0o644,
+            )
+            .unwrap();
+        assert_eq!(
+            sb_a.vfs
+                .write(&sb_a.thread, &sb_a.fds, fd, payload)
+                .unwrap(),
+            payload.len()
+        );
+        sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+    }
+
+    // Plain close(2) on unpublished dir-lease files must emit ZERO Publish / PublishDirBatch
+    // RPCs and ZERO uploader.sync_durable() calls.
+    assert_eq!(server.publish_count(), 0);
+    assert_eq!(server.publish_dir_batch_count(), 0);
+    assert_eq!(blobs.sync_durable_count(), 0);
+
+    // Files remain locally readable with exact bytes via Sandbox A's VolumeFs.
+    for (path, payload) in files {
+        let rfd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path,
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb_a.read_all(rfd), payload);
+        sb_a.vfs.close(&sb_a.thread, &sb_a.fds, rfd).unwrap();
+    }
+
+    // Sandbox B cannot see the still-batched files yet.
+    assert_eq!(
+        sb_b.vfs
+            .open(
+                &sb_b.thread,
+                sb_b.ctx,
+                &sb_b.fds,
+                b"/vol/batch/a.txt",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+
+    // Explicit sync_mount() flushes the entire directory batch in ONE PublishDirBatch RPC
+    // and invokes uploader.sync_durable() once.
+    let applied = handle_a.volume_fs().sync_mount().unwrap();
+    assert_eq!(applied, 4); // 1 mkdir + 3 files
+    assert_eq!(server.publish_dir_batch_count(), 1);
+    assert_eq!(server.publish_count(), 0);
+    assert_eq!(blobs.sync_durable_count(), 1);
+
+    // Sandbox B now reads all 3 files with exact bytes.
+    for (path, payload) in files {
+        let rfd = sb_b
+            .vfs
+            .open(
+                &sb_b.thread,
+                sb_b.ctx,
+                &sb_b.fds,
+                path,
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb_b.read_all(rfd), payload);
+        sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+    }
+
+    // 2. B:F15.2 sync_file() on an unpublished dir-lease file flushes its parent dir batch
+    //    and syncs durably, making it visible to Sandbox B.
+    let jfd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/batch/journal.dat",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    let j_payload = b"sqlite-rollback-journal-page";
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, jfd, j_payload)
+            .unwrap(),
+        j_payload.len()
+    );
+    let j_st = sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, jfd).unwrap();
+    let j_vol_ino = handle_a.resolve_vol_ino(j_st.ino).unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, jfd).unwrap();
+
+    // Still batched after close(2).
+    assert_eq!(server.publish_dir_batch_count(), 1);
+    assert_eq!(blobs.sync_durable_count(), 1);
+
+    handle_a.sync_file(j_vol_ino).unwrap();
+    assert_eq!(server.publish_dir_batch_count(), 2);
+    assert_eq!(blobs.sync_durable_count(), 2);
+
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/batch/journal.dat",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), j_payload);
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+
+    // 3. Dir-lease recall via poll_and_handle_recalls(true) flushes pending batched files
+    //    so Sandbox B observes them with exact bytes.
+    let rec_fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/batch/recalled.dat",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o644,
+        )
+        .unwrap();
+    let rec_payload = b"flushed-on-dir-lease-recall";
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, rec_fd, rec_payload)
+            .unwrap(),
+        rec_payload.len()
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, rec_fd).unwrap();
+    assert_eq!(server.publish_dir_batch_count(), 2);
+
+    server.enqueue_dir_recall(job_a, ROOT_INODE, dir_epoch);
+    let outcomes = handle_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(server.publish_dir_batch_count(), 3);
+
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/batch/recalled.dat",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), rec_payload);
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+    assert!(handle_a.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: Regular close(2) publishes without sync_durable; sync_file calls sync_durable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plain_close_publishes_without_sync_durable_whereas_sync_file_calls_sync_durable() {
+    let server = SharedMockVolumeServer::new(1101);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let handle_a = sb_a.mount_volume(b"/vol", &server, &blobs, 1101, JobId::new(11, 1));
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1101, JobId::new(11, 2));
+
+    // Plain create + write + close(2) on a non-dir-lease file:
+    // MUST publish dirty extents for close-to-open visibility WITHOUT calling sync_durable().
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/regular.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd, b"close-to-open-v1")
+            .unwrap(),
+        16
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+
+    assert_eq!(server.publish_count(), 1);
+    assert_eq!(
+        blobs.sync_durable_count(),
+        0,
+        "plain close(2) must not force uploader.sync_durable()"
+    );
+
+    // Sandbox B immediately observes the published bytes (close-to-open visibility).
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/regular.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), b"close-to-open-v1");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+
+    // Explicit sync_file() under RemoteDurable MUST publish AND invoke uploader.sync_durable().
+    let wfd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/regular.txt",
+            OpenFlags::RDWR | OpenFlags::TRUNC,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, wfd, b"durable-fsync-v2")
+            .unwrap(),
+        16
+    );
+    let st = sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, wfd).unwrap();
+    let vol_ino = handle_a.resolve_vol_ino(st.ino).unwrap();
+    handle_a.sync_file(vol_ino).unwrap();
+
+    assert_eq!(server.publish_count(), 2);
+    assert_eq!(
+        blobs.sync_durable_count(),
+        1,
+        "explicit sync_file() under RemoteDurable must call uploader.sync_durable()"
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, wfd).unwrap();
+    // Close after already-synced file must not re-publish or re-sync.
+    assert_eq!(server.publish_count(), 2);
+    assert_eq!(blobs.sync_durable_count(), 1);
+
+    // Sandbox B observes the durable v2 bytes.
+    let rfd2 = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/regular.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd2), b"durable-fsync-v2");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd2).unwrap();
+    assert!(handle_a.take_last_error().is_none());
 }

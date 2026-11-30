@@ -307,6 +307,17 @@ impl Pipe {
         self.inner.lock().unwrap().ring.len()
     }
 
+    /// Current writable free space in bytes, or `Err(Errno::EPIPE)` when all readers have closed.
+    pub fn writable_bytes(&self) -> Result<usize, Errno> {
+        let _guard = self.lock.read();
+        let inner = self.inner.lock().unwrap();
+        if inner.readers == 0 {
+            Err(Errno::EPIPE)
+        } else {
+            Ok(inner.ring.free_space())
+        }
+    }
+
     /// Resize the pipe buffer (`F_SETPIPE_SZ`), rounding up to a power-of-two page
     /// multiple in `MIN_PIPE_CAPACITY..=MAX_PIPE_CAPACITY`.
     pub fn set_capacity(
@@ -993,6 +1004,12 @@ impl PipeStore {
     pub fn get_size(&self, pipe_id: u64) -> Result<usize, Errno> {
         let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
         Ok(pipe.capacity())
+    }
+
+    /// Query writable free space in `pipe_id`, or `Err(Errno::EPIPE)` when all readers have closed.
+    pub fn writable_bytes(&self, pipe_id: u64) -> Result<usize, Errno> {
+        let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
+        pipe.writable_bytes()
     }
 
     /// Apply `F_SETPIPE_SZ` for `pipe_id`.
