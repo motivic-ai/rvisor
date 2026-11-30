@@ -35,10 +35,11 @@
 //!   `{rt_sigreturn, futex, rt_sigtimedwait, exit_group}` (plus `arch_prctl` without
 //!   `FSGSBASE`) and kills the process otherwise; everything else traps, which on
 //!   Thread 0 (every signal blocked) kills the process.
-//! - vCPU threads are created only by Thread 0 (`CMD_CLONE_VCPU`, a warden RPC through
-//!   the RO page), so they inherit the MM-thread filter. The new thread runs register-
-//!   and RO-page-only code: `sigaltstack`, then `rt_sigsuspend` until the warden's
-//!   process-directed `BOOT_SIG` (blocked on every other thread) enters the signal
+//! - vCPU threads are created only by Thread 0 (slot 0 directly at `__rvisor_stub_mm_start`
+//!   once the MM-thread filter is active, and slots 1+ on demand via `CMD_CLONE_VCPU`, a
+//!   warden RPC through the RO page), so they inherit the MM-thread filter. The new thread
+//!   runs register- and RO-page-only code: `sigaltstack`, then `rt_sigsuspend` until the
+//!   warden's process-directed `BOOT_SIG` (blocked on every other thread) enters the signal
 //!   handler, which dispatches on the kernel-supplied signal number and installs the
 //!   vCPU filter from the RO page. That filter withdraws the MM-window permissions
 //!   (traps outside `[vcpu_start + 2 .. code_end)`), so on a vCPU thread the stack of
@@ -50,12 +51,14 @@
 //!   keeps every frame inside its 64 KiB stride, so `(rsp - altstack array) >> 16` is
 //!   the slot, independent of guest-writable memory and guest registers. Thread creation
 //!   completes only once `/proc/<pid>/task/<tid>/status` reports the thread's vCPU filter,
-//!   with one exception: slot 0, created inside `StubProcess::spawn`. Guest code reaches a
-//!   stub only through `run`, and `spawn` returns before the stub belongs to any space, so
-//!   at that point only sealed stub code has ever written its RW memory: Thread 0's `clone`
-//!   result in `mm_ret` is the thread id, and the slot's `STATE_STUB_READY` (published only
-//!   after its `prctl(PR_SET_SECCOMP)` succeeded) proves the vCPU filter. This holds for every
-//!   stub, including restored spaces: every stub starts from `spawn`.
+//!   with one exception: slot 0, cloned by Thread 0 at `__rvisor_stub_mm_start` (with its
+//!   guard page already `PROT_NONE` from child bootstrap) and adopted inside
+//!   `StubProcess::spawn`. Guest code reaches a stub only through `run`, and `spawn` returns
+//!   after sending `BOOT_SIG` without blocking for `STATE_STUB_READY`, so slot 0 finishes
+//!   installing its vCPU filter in parallel with initial `map` RPCs. Before `run` uses slot 0
+//!   or `create_thread` spawns slot 1+, `ensure_slot0_ready` waits for `STATE_STUB_READY`
+//!   (published only after `prctl(PR_SET_SECCOMP)` succeeded). This holds for every stub,
+//!   including restored spaces: every stub starts from `spawn`.
 //! - `destroy_address_space` unmaps the whole guest range on Thread 0 (so no frame stays
 //!   mapped once it returns) and sends `SIGKILL`, but does not wait for the stub to die:
 //!   every later `new_address_space` / `destroy_address_space` reaps, without blocking, the
@@ -838,8 +841,9 @@ global_asm!(
     // warden memory outside `[stub_base, stub_base + STUB_REGION_SIZE)`,
     // resets signals 1..=64 to `SIG_DFL`, installs `rt_sigaction` for the 7
     // trapped signals plus `BOOT_SIG`, then installs Thread 0's MM-thread
-    // seccomp filter and jumps into `__rvisor_stub_mm_start`. vCPU threads are
-    // cloned later by Thread 0 itself (`CMD_CLONE_VCPU`) and inherit that filter.
+    // seccomp filter and jumps into `__rvisor_stub_mm_start` (which eagerly
+    // clones slot 0 before entering the MM loop; slots 1+ are cloned on demand
+    // via `CMD_CLONE_VCPU`).
     // -----------------------------------------------------------------------
     ".globl __rvisor_stub_entry",
     "__rvisor_stub_entry:",
@@ -1016,8 +1020,41 @@ global_asm!(
     ".globl __rvisor_stub_mm_start",
     "__rvisor_stub_mm_start:",
     "xor r14d, r14d",               // last_seq = 0 (matches initial mm_req.mm_seq = 0)
-    "xor eax, eax",
-    "jmp .Lst_mm_ok",               // reply 0: the MM seccomp filter is active
+    // Eagerly clone slot 0 right after the MM filter is active (its guard page is
+    // already PROT_NONE from child bootstrap and zero guest code exists), so
+    // `StubProcess::spawn` pays zero MM RPCs to create slot 0.
+    "mov eax, 56",                  // SYS_CLONE
+    "mov edi, {VCPU_CLONE_FLAGS}",
+    "lea rsi, [rbx + {ALTSTACK_SLOT0_TOP}]",
+    "xor edx, edx",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "syscall",
+    "test rax, rax",
+    "jz .Lst_mm_slot0_child",
+    "jns .Lst_mm_ok",               // store slot0_tid in mm_ret, reply 0, ack_seq = 0
+    "jmp .Lst_mm_err",
+
+    // Bootstrap slot-0 vCPU thread: build its 24-byte `stack_t` on its own fresh stack
+    // (zero guest code exists yet), install `sigaltstack`, and wait in `rt_sigsuspend`
+    // for the warden's process-directed `BOOT_SIG`.
+    ".Lst_mm_slot0_child:",
+    "sub rsp, 32",
+    "lea rax, [rbx + {ALTSTACK_SLOT0_SP}]",
+    "mov qword ptr [rsp + 0], rax",                 // ss_sp
+    "mov qword ptr [rsp + 8], 0",                   // ss_flags = 0, _pad = 0
+    "mov qword ptr [rsp + 16], {ALTSTACK_SLOT_SIZE}", // ss_size
+    "mov eax, 131",                                 // SYS_SIGALTSTACK
+    "mov rdi, rsp",
+    "xor esi, esi",
+    "syscall",
+    "test rax, rax",
+    "jnz .Lst_mm_child_die",
+    "mov eax, 130",                                 // SYS_RT_SIGSUSPEND
+    "lea rdi, [r15 + {OFF_BOOT_SIGMASK}]",
+    "mov esi, 8",
+    "syscall",
+    "jmp .Lst_mm_child_die",
 
     ".Lst_mm_wait_start:",
     "mov eax, dword ptr [r15 + {OFF_MM_SEQ}]",
@@ -2203,6 +2240,16 @@ global_asm!(
     "cmp rax, rcx",
     "jne .Lst_child_die_110",
 
+    // 8b. Protect slot 0's guard page (`PROT_NONE`) before slot 0 is cloned at
+    //     `__rvisor_stub_mm_start`, eliminating slot 0's `CMD_MPROTECT` RPC.
+    "mov eax, 10",                                  // SYS_MPROTECT
+    "lea rdi, [rbx + {ALTSTACK_OFFSET}]",
+    "mov rsi, {ALTSTACK_GUARD}",
+    "xor edx, edx",                                 // PROT_NONE
+    "syscall",
+    "test rax, rax",
+    "jnz .Lst_child_die_111",
+
     // 9. Record chosen `stub_base` and patch `stub_hi` / `stub_lo` + `fprog.filter` in the
     //    MM-thread filter template (relative offsets pre-populated by the warden).
     "mov qword ptr [r12 + {OFF_PROC_STUB_BASE}], rbx",
@@ -2327,6 +2374,7 @@ global_asm!(
     ".Lst_child_die_108: mov edi, 108; jmp .Lst_child_die",
     ".Lst_child_die_109: mov edi, 109; jmp .Lst_child_die",
     ".Lst_child_die_110: mov edi, 110; jmp .Lst_child_die",
+    ".Lst_child_die_111: mov edi, 111; jmp .Lst_child_die",
     ".Lst_child_die:",
     "mov eax, 231",                                 // SYS_EXIT_GROUP
     "syscall",
@@ -2341,6 +2389,10 @@ global_asm!(
     VCPU_SHM_SIZE = const VCPU_SHM_SIZE,
     ALTSTACK_OFFSET = const ALTSTACK_OFFSET,
     ALTSTACK_SHIFT = const ALTSTACK_SHIFT,
+    ALTSTACK_GUARD = const ALTSTACK_GUARD,
+    ALTSTACK_SLOT0_SP = const (ALTSTACK_OFFSET + ALTSTACK_GUARD),
+    ALTSTACK_SLOT0_TOP = const (ALTSTACK_OFFSET + ALTSTACK_STRIDE),
+    ALTSTACK_SLOT_SIZE = const (ALTSTACK_STRIDE - ALTSTACK_GUARD),
     ALTSTACK_ARRAY_SIZE = const ALTSTACK_ARRAY_SIZE,
     MAX_VCPU_THREADS = const MAX_VCPU_THREADS,
     STUB_RESERVED_START = const STUB_RESERVED_START,
@@ -3411,10 +3463,12 @@ impl Drop for SharedMapping {
     }
 }
 
-/// One vCPU stub thread. `tid` comes from `/proc/<pid>/task`, never from shared memory.
+/// One vCPU stub thread. `tid` comes from `/proc/<pid>/task` for slots 1+ (and from
+/// Thread 0's pre-guest bootstrap `clone` return in `mm_ret` for slot 0).
 ///
-/// `busy` is the lease token and `fp_owner` the `VcpuId` (0 = none) whose live FP state
-/// sits in this thread's signal frame; both change on this thread's own cache line, so
+/// `busy` is the lease token, `ready` tracks whether pipelined slot-0 boot has reached
+/// `STATE_STUB_READY`, and `fp_owner` is the `VcpuId` (0 = none) whose live FP state
+/// sits in this thread's signal frame; all change on this thread's own cache line, so
 /// a vCPU re-leasing its own thread touches no state shared with other vCPUs.
 #[repr(align(64))]
 struct StubThread {
@@ -3422,6 +3476,7 @@ struct StubThread {
     tid: i32,
     shm: *mut VcpuShm,
     busy: AtomicBool,
+    ready: AtomicBool,
     fp_owner: AtomicU32,
     sigsys_exits: AtomicU64,
     patched_exits: AtomicU64,
@@ -3695,6 +3750,8 @@ struct StubProcess {
     vcpu_shm_ptr: *mut VcpuShm,
     /// Serialises MM RPCs only; never held while guest code runs.
     mm_lock: Mutex<MmInner>,
+    /// Serialises waiting for pipelined slot 0's `STATE_STUB_READY` transition.
+    slot0_init_lock: Mutex<()>,
     /// vCPU threads by slot; slot `i` is set before `threads` exceeds `i`.
     thread_slots: Box<[OnceLock<StubThread>]>,
     /// Number of created vCPU threads (slots `0..threads`).
@@ -3787,6 +3844,12 @@ impl StubProcess {
                 .store(STATE_BOOTING, Ordering::Relaxed);
             raw_atomic(&raw const (*proc_shm_ptr).mm_ack_seq)
                 .store(MM_ACK_BOOTING, Ordering::Relaxed);
+            // Initialize slot 0's `VcpuShm` before spawning so there is zero race with
+            // slot 0 waking on `BOOT_SIG`.
+            raw_atomic(&raw const (*vcpu_shm_ptr).state).store(STATE_BOOTING, Ordering::Relaxed);
+            raw_atomic(&raw const (*vcpu_shm_ptr).stub_sleeping).store(0, Ordering::Relaxed);
+            raw_atomic(&raw const (*vcpu_shm_ptr).warden_sleeping).store(0, Ordering::Relaxed);
+            core::ptr::write_volatile(&raw mut (*vcpu_shm_ptr).stub_err, 0);
         }
         init_mm_bpf_template(proc_shm_ptr, has_fsgsbase);
 
@@ -3825,6 +3888,7 @@ impl StubProcess {
                 fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
                 next_victim: 0,
             }),
+            slot0_init_lock: Mutex::new(()),
             thread_slots: (0..MAX_VCPU_THREADS).map(|_| OnceLock::new()).collect(),
             threads: AtomicU32::new(0),
             pool: Mutex::new(ThreadPool { creating: false }),
@@ -3840,12 +3904,17 @@ impl StubProcess {
             _vcpu_shm_fd: vcpu_shm_fd,
         };
 
-        // Thread 0 replies 0 on the socket once its filter is installed.
+        // Thread 0 replies 0 on the reply memfd once its MM filter is installed and slot 0
+        // has been cloned.
         match stub.wait_mm_reply() {
             Ok(0) => {}
-            Ok(_) => {
+            Ok(254) => {
                 stub.terminate_and_reap();
                 return Err(PlatformError::Backend(Errno::EIO.raw()));
+            }
+            Ok(errno) => {
+                stub.terminate_and_reap();
+                return Err(errno_to_platform_error(i32::from(errno)));
             }
             Err(e) => {
                 stub.terminate_and_reap();
@@ -3853,10 +3922,15 @@ impl StubProcess {
             }
         }
 
-        // No guest code has run yet, so `stub_base` in ProcShm is still trustworthy.
-        // SAFETY: Thread 0 wrote `stub_base` before publishing its ack (full barrier).
-        let stub_base =
-            unsafe { core::ptr::read_volatile(&raw const (*stub.proc_shm_ptr).stub_base) };
+        // No guest code has run yet, so `stub_base` and `mm_ret` (slot 0's tid from
+        // Thread 0's bootstrap `clone`) in ProcShm are still trustworthy.
+        // SAFETY: Thread 0 wrote `stub_base` and `mm_ret` before `pwrite64`ing its reply byte.
+        let (stub_base, cloned_tid) = unsafe {
+            (
+                core::ptr::read_volatile(&raw const (*stub.proc_shm_ptr).stub_base),
+                core::ptr::read_volatile(&raw const (*stub.proc_shm_ptr).mm_ret),
+            )
+        };
         if !X86_64_LAYOUT
             .stub_reserved
             .contains_range(stub_base, STUB_REGION_SIZE)
@@ -3865,6 +3939,10 @@ impl StubProcess {
             stub.terminate_and_reap();
             return Err(PlatformError::InvalidAddress);
         }
+        let Some(slot0_tid) = i32::try_from(cloned_tid).ok().filter(|&t| t > 0) else {
+            stub.terminate_and_reap();
+            return Err(PlatformError::Backend(Errno::EIO.raw()));
+        };
         stub.stub_base = stub_base;
 
         let (_, _, vcpu_start, code_end) = stub_section_offsets();
@@ -3874,7 +3952,8 @@ impl StubProcess {
             _pad: [0; 3],
             filter: stub_base + MM_REQ_OFFSET + offset_of!(MmReqPage, vcpu_bpf_filters) as u64,
         };
-        // SAFETY: The RO page is warden-writable; no vCPU thread exists yet.
+        // SAFETY: The RO page is warden-writable; slot 0 only reads `vcpu_bpf_*` and
+        // `ut_shm_base` after receiving `BOOT_SIG` below.
         unsafe {
             core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).vcpu_bpf_filters, filters);
             core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).vcpu_bpf_fprog, fprog);
@@ -3884,15 +3963,57 @@ impl StubProcess {
             );
         }
 
-        // Create slot 0 eagerly so a single-vCPU space pays no thread creation in `run`.
-        match stub.create_thread(0, false) {
-            Ok(thread) => stub.publish_thread(thread),
+        // Release the RO-page writes before waking slot 0 with `BOOT_SIG`, then adopt slot 0
+        // without blocking for `STATE_STUB_READY` so its vCPU filter setup overlaps initial
+        // `map` RPCs. `ensure_slot0_ready` completes the wait before slot 0 runs or slot 1+
+        // is created.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if let Err(e) = stub.send_signal(BOOT_SIG) {
+            stub.terminate_and_reap();
+            return Err(errno_to_platform_error(e));
+        }
+
+        let slot0 = StubThread {
+            slot: 0,
+            tid: slot0_tid,
+            shm: stub.vcpu_shm(0),
+            busy: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            fp_owner: AtomicU32::new(0),
+            sigsys_exits: AtomicU64::new(0),
+            patched_exits: AtomicU64::new(0),
+            ud_exits: AtomicU64::new(0),
+        };
+        stub.publish_thread(slot0);
+        Ok(stub)
+    }
+
+    /// Wait until pipelined slot 0 has installed its vCPU seccomp filter and published
+    /// `STATE_STUB_READY`. Lock-free on the hot path once ready.
+    fn ensure_slot0_ready(&self) -> Result<(), PlatformError> {
+        let Some(t0) = self.thread(0) else {
+            return Ok(());
+        };
+        if t0.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self
+            .slot0_init_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if t0.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match self.wait_for_thread_state(t0, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS)) {
+            Ok(()) => {
+                t0.ready.store(true, Ordering::Release);
+                Ok(())
+            }
             Err(e) => {
-                stub.terminate_and_reap();
-                return Err(e);
+                self.terminate_and_reap();
+                Err(e)
             }
         }
-        Ok(stub)
     }
 
     fn lock_pool(&self) -> std::sync::MutexGuard<'_, ThreadPool> {
@@ -3906,26 +4027,30 @@ impl StubProcess {
         self.vcpu_shm_ptr.wrapping_add(slot as usize)
     }
 
-    /// Clone the vCPU thread for `slot` and wait until it parks in its command loop.
+    /// Clone the vCPU thread for `slot` (`slot >= 1`) and wait until it parks in its command loop.
     ///
-    /// Callers guarantee exclusivity (`ThreadPool::creating` or `spawn`).
+    /// Callers guarantee exclusivity (`ThreadPool::creating`).
     ///
-    /// Once guest code may have run in the stub (`guest_may_have_run`), nothing in its RW
-    /// memory proves anything, so the thread id and the thread's vCPU filter are read from
-    /// `/proc`. Before that, only sealed stub code has written that memory: Thread 0's
-    /// `clone` result in `mm_ret` is the thread id, and `STATE_STUB_READY` is published
-    /// only after the thread installed its vCPU filter.
+    /// Waits for pipelined slot 0 first (`ensure_slot0_ready`) so slot 0 has already consumed
+    /// its process-directed `BOOT_SIG` and re-blocked `BOOT_SIG` before a second `BOOT_SIG`
+    /// is sent. Once guest code may have run in the stub (`guest_may_have_run`), nothing in
+    /// its RW memory proves anything, so the thread id and the thread's vCPU filter are read
+    /// from `/proc`.
     fn create_thread(
         &self,
         slot: u32,
         guest_may_have_run: bool,
     ) -> Result<StubThread, PlatformError> {
+        if slot > 0 {
+            self.ensure_slot0_ready()?;
+        }
         let shm = self.vcpu_shm(slot);
         let thread = StubThread {
             slot,
             tid: 0,
             shm,
             busy: AtomicBool::new(false),
+            ready: AtomicBool::new(true),
             fp_owner: AtomicU32::new(0),
             sigsys_exits: AtomicU64::new(0),
             patched_exits: AtomicU64::new(0),
@@ -4093,6 +4218,9 @@ impl StubProcess {
             if let Some(t) = own
                 && let Some(lease) = self.try_lease(t)
             {
+                if !lease.thread.ready.load(Ordering::Acquire) {
+                    self.ensure_slot0_ready()?;
+                }
                 return Ok(Some(lease));
             }
 
@@ -4105,6 +4233,10 @@ impl StubProcess {
             match step {
                 PoolStep::Leased(lease) => {
                     self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    drop(pool);
+                    if !lease.thread.ready.load(Ordering::Acquire) {
+                        self.ensure_slot0_ready()?;
+                    }
                     return Ok(Some(lease));
                 }
                 PoolStep::Create(slot) => {
