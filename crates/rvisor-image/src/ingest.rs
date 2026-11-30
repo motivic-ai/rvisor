@@ -2,12 +2,12 @@
 //! directories), host directories, and single binaries into content-addressed `RVIM`
 //! [`ImageIndex`] blobs plus deduplicated data blobs in a [`BlobStore`].
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use rvisor_blob::{
@@ -45,7 +45,33 @@ const MAX_OCI_INDEX_DEPTH: usize = 4;
 /// Maximum symlink / hardlink alias hops in a staged outer archive.
 const MAX_ARCHIVE_ALIAS_HOPS: usize = 16;
 
+/// Largest `manifest.json`, `oci-layout`, `index.json`, manifest or config file read whole into
+/// memory (16 MiB, the registry pull's manifest and config bound).
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default [`IngestOptions::max_archive_bytes`] (4 GiB).
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default [`IngestOptions::max_layer_uncompressed_bytes`] (2 GiB), also the registry pull's
+/// [`PullOptions::max_layer_uncompressed_bytes`](crate::PullOptions::max_layer_uncompressed_bytes).
+pub const DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Default [`IngestOptions::max_layer_entries`] (200,000), also the registry pull's
+/// [`PullOptions::max_layer_entries`](crate::PullOptions::max_layer_entries).
+pub const DEFAULT_MAX_LAYER_ENTRIES: u64 = 200_000;
+
+/// Default [`IngestOptions::max_total_uncompressed_bytes`] (8 GiB).
+pub const DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Default [`IngestOptions::max_total_inodes`] (500,000).
+pub const DEFAULT_MAX_TOTAL_INODES: u32 = 500_000;
+
 /// Configuration options controlling image ingestion.
+///
+/// The `max_*` fields are budgets every ingestor enforces while it streams its input, before it
+/// has buffered or decompressed more than the budget allows; going over one fails the ingest
+/// with [`ImageError::InvalidArchive`] naming the budget. A registry pull applies them too,
+/// alongside the per-layer limits of [`PullOptions`](crate::PullOptions) (the smaller wins).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngestOptions {
     /// Maximum data blob size in bytes (defaults to [`DEFAULT_BLOB_CAP`], 8 MiB).
@@ -65,6 +91,22 @@ pub struct IngestOptions {
     /// Platform to pick from a multi-platform OCI layout (defaults to the host's). A registry
     /// pull picks by [`PullOptions::platform`](crate::PullOptions::platform) instead.
     pub platform: TargetPlatform,
+    /// Most bytes read from one archive file: an outer `docker save` or OCI layout tarball (both
+    /// as stored and, when gzip-compressed, decompressed), a root filesystem tarball, or one
+    /// layer blob of an image (also checked against the file's length before it is opened).
+    pub max_archive_bytes: u64,
+    /// Most decompressed tar bytes one layer may hold (a host directory is one layer).
+    pub max_layer_uncompressed_bytes: u64,
+    /// Most tar entries one layer may hold, or entries one outer archive or host directory tree
+    /// may list.
+    pub max_layer_entries: u64,
+    /// Most decompressed tar bytes all the layers of one image may hold together (for a host
+    /// directory, the bytes of all its files).
+    pub max_total_uncompressed_bytes: u64,
+    /// Most inodes the image's tree may hold at any point while its layers are applied, root
+    /// included, and most names (directory entries) it may hold, so neither hardlinks nor files a
+    /// later layer deletes can grow it past this budget. At least `1`.
+    pub max_total_inodes: u32,
 }
 
 impl Default for IngestOptions {
@@ -75,6 +117,11 @@ impl Default for IngestOptions {
             small_file_threshold: DEFAULT_SMALL_FILE_THRESHOLD,
             repo_tag: None,
             platform: TargetPlatform::host_linux(),
+            max_archive_bytes: DEFAULT_MAX_ARCHIVE_BYTES,
+            max_layer_uncompressed_bytes: DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES,
+            max_layer_entries: DEFAULT_MAX_LAYER_ENTRIES,
+            max_total_uncompressed_bytes: DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES,
+            max_total_inodes: DEFAULT_MAX_TOTAL_INODES,
         }
     }
 }
@@ -110,12 +157,244 @@ impl IngestOptions {
         self
     }
 
+    /// Override [`Self::max_archive_bytes`].
+    pub const fn with_max_archive_bytes(mut self, bytes: u64) -> Self {
+        self.max_archive_bytes = bytes;
+        self
+    }
+
+    /// Override [`Self::max_layer_uncompressed_bytes`].
+    pub const fn with_max_layer_uncompressed_bytes(mut self, bytes: u64) -> Self {
+        self.max_layer_uncompressed_bytes = bytes;
+        self
+    }
+
+    /// Override [`Self::max_layer_entries`].
+    pub const fn with_max_layer_entries(mut self, entries: u64) -> Self {
+        self.max_layer_entries = entries;
+        self
+    }
+
+    /// Override [`Self::max_total_uncompressed_bytes`].
+    pub const fn with_max_total_uncompressed_bytes(mut self, bytes: u64) -> Self {
+        self.max_total_uncompressed_bytes = bytes;
+        self
+    }
+
+    /// Override [`Self::max_total_inodes`].
+    pub const fn with_max_total_inodes(mut self, inodes: u32) -> Self {
+        self.max_total_inodes = inodes;
+        self
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ImageError> {
         if self.blob_cap == 0 || self.blob_cap > u32::MAX as usize {
             return Err(ImageError::Blob(BlobError::InvalidBlobCap(self.blob_cap)));
         }
+        let budgets = [
+            ("max_archive_bytes", self.max_archive_bytes),
+            (
+                "max_layer_uncompressed_bytes",
+                self.max_layer_uncompressed_bytes,
+            ),
+            ("max_layer_entries", self.max_layer_entries),
+            (
+                "max_total_uncompressed_bytes",
+                self.max_total_uncompressed_bytes,
+            ),
+            ("max_total_inodes", u64::from(self.max_total_inodes)),
+        ];
+        if let Some((name, _)) = budgets.iter().find(|(_, value)| *value == 0) {
+            return Err(ImageError::InvalidArchive(format!(
+                "ingest budget {name} must be at least 1"
+            )));
+        }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Budgets
+// ---------------------------------------------------------------------------
+
+/// The byte budgets of one ingest as its readers spend them: the decompressed bytes all the
+/// layers of the image have read so far, and the first budget a [`LimitedReader`] refused. The
+/// `tar` crate hands that reader's `io::Error` back as an [`ImageError::Io`], which
+/// [`Self::map_err`] turns back into the budget it broke.
+pub(crate) struct IngestBudget {
+    max_total_bytes: u64,
+    total_bytes: Cell<u64>,
+    tripped: RefCell<Option<String>>,
+}
+
+impl IngestBudget {
+    pub(crate) fn new(opts: &IngestOptions) -> Self {
+        Self {
+            max_total_bytes: opts.max_total_uncompressed_bytes,
+            total_bytes: Cell::new(0),
+            tripped: RefCell::new(None),
+        }
+    }
+
+    fn total_message(&self) -> String {
+        format!(
+            "the image's layers are larger than the max_total_uncompressed_bytes budget of {} bytes",
+            self.max_total_bytes
+        )
+    }
+
+    /// Charge `bytes` the image took in without streaming them through a [`LimitedReader`] (a
+    /// layer a registry pull had extracted before, a file handed over in memory).
+    pub(crate) fn charge(&self, bytes: u64) -> Result<(), ImageError> {
+        let total = self.total_bytes.get().saturating_add(bytes);
+        if total > self.max_total_bytes {
+            return Err(ImageError::InvalidArchive(self.total_message()));
+        }
+        self.total_bytes.set(total);
+        Ok(())
+    }
+
+    fn trip(&self, message: String) -> io::Error {
+        self.tripped
+            .borrow_mut()
+            .get_or_insert_with(|| message.clone());
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    /// The error to return for `err`: the budget a reader refused, if one did and `err` is the
+    /// I/O error that refusal surfaced as.
+    pub(crate) fn map_err(&self, err: ImageError) -> ImageError {
+        match (err, self.tripped.borrow().as_ref()) {
+            (ImageError::Io(_), Some(message)) => ImageError::InvalidArchive(message.clone()),
+            (err, _) => err,
+        }
+    }
+
+    fn map_io(&self, err: io::Error) -> ImageError {
+        self.map_err(ImageError::Io(err))
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.total_bytes.get()
+    }
+}
+
+/// A `Read` adapter that fails as soon as its stream goes past `limit` bytes, and (when it
+/// `counts_total`) past what is left of the image's [`IngestBudget`] total, so nothing behind it
+/// buffers or decompresses more than the budget allows. A stream ending exactly at a budget fits.
+struct LimitedReader<'a, R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+    /// What the stream is and the budget `limit` comes from, for the error.
+    what: &'static str,
+    budget_name: &'static str,
+    counts_total: bool,
+    budget: &'a IngestBudget,
+}
+
+impl<'a, R: Read> LimitedReader<'a, R> {
+    /// The bytes of one archive file as stored, bounded by [`IngestOptions::max_archive_bytes`].
+    fn archive(
+        inner: R,
+        what: &'static str,
+        opts: &IngestOptions,
+        budget: &'a IngestBudget,
+    ) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit: opts.max_archive_bytes,
+            what,
+            budget_name: "max_archive_bytes",
+            counts_total: false,
+            budget,
+        }
+    }
+
+    /// The decompressed tar stream of one layer, bounded by
+    /// [`IngestOptions::max_layer_uncompressed_bytes`] and the image's total.
+    fn layer(inner: R, limit: u64, budget: &'a IngestBudget) -> Self {
+        Self::layer_at(inner, 0, limit, "a decompressed layer", budget)
+    }
+
+    /// Like [`Self::layer`], starting with `read` bytes already consumed in the same layer.
+    fn layer_at(
+        inner: R,
+        read: u64,
+        limit: u64,
+        what: &'static str,
+        budget: &'a IngestBudget,
+    ) -> Self {
+        Self {
+            inner,
+            read,
+            limit,
+            what,
+            budget_name: "max_layer_uncompressed_bytes",
+            counts_total: true,
+            budget,
+        }
+    }
+
+    /// How many bytes `read` has consumed.
+    fn bytes_read(&self) -> u64 {
+        self.read
+    }
+}
+
+impl<R: Read> Read for LimitedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut allowed = self.limit.saturating_sub(self.read);
+        let total_left = self
+            .budget
+            .max_total_bytes
+            .saturating_sub(self.budget.total_bytes.get());
+        if self.counts_total {
+            allowed = allowed.min(total_left);
+        }
+        if allowed == 0 {
+            // At a budget: one more byte is a stream over it, none is one that fits exactly.
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            let message = if self.read >= self.limit {
+                format!(
+                    "{} is larger than the {} budget of {} bytes",
+                    self.what, self.budget_name, self.limit
+                )
+            } else {
+                self.budget.total_message()
+            };
+            return Err(self.budget.trip(message));
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(allowed).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        self.read += n as u64;
+        if self.counts_total {
+            self.budget
+                .total_bytes
+                .set(self.budget.total_bytes.get() + n as u64);
+        }
+        Ok(n)
+    }
+}
+
+/// Count one more tar entry against `max`, refusing the one that goes over it.
+fn count_entry(count: &mut u64, max: u64, what: &str) -> Result<(), ImageError> {
+    *count += 1;
+    if *count > max {
+        return Err(ImageError::InvalidArchive(format!(
+            "{what} has more entries than the max_layer_entries budget of {max}"
+        )));
+    }
+    Ok(())
 }
 
 /// Sized adapter forwarding [`BlobStore`] calls to an arbitrary `S: BlobStore + ?Sized`
@@ -185,11 +464,14 @@ pub fn ingest_docker_save<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<IngestResult, ImageError> {
     opts.validate()?;
-    let staged = StagedArchive::from_tar(tar_reader)?;
+    let budget = IngestBudget::new(opts);
+    let staged = StagedArchive::from_tar(tar_reader, opts, &budget)?;
 
-    let manifest_bytes = staged.read_bytes("manifest.json").map_err(|_| {
-        ImageError::InvalidArchive("docker save archive missing manifest.json".into())
-    })?;
+    let manifest_bytes = staged.read_metadata_bytes(
+        "manifest.json",
+        MAX_METADATA_BYTES.min(opts.max_archive_bytes),
+        "docker save archive missing manifest.json",
+    )?;
     let manifest_json = JsonValue::parse_bytes(&manifest_bytes)?;
     let entries = manifest_json.as_array().ok_or_else(|| {
         ImageError::InvalidArchive("docker save manifest.json must be a JSON array".into())
@@ -210,11 +492,11 @@ pub fn ingest_docker_save<S: BlobStore + ?Sized>(
             if cfg_path.is_empty() {
                 ImageConfig::default()
             } else {
-                let cfg_bytes = staged.read_bytes(cfg_path).map_err(|_| {
-                    ImageError::InvalidArchive(format!(
-                        "docker save archive missing config file {cfg_path:?}"
-                    ))
-                })?;
+                let cfg_bytes = staged.read_metadata_bytes(
+                    cfg_path,
+                    MAX_METADATA_BYTES.min(opts.max_archive_bytes),
+                    &format!("docker save archive missing config file {cfg_path:?}"),
+                )?;
                 parse_image_config_json(&cfg_bytes)?
             }
         }
@@ -225,7 +507,7 @@ pub fn ingest_docker_save<S: BlobStore + ?Sized>(
         ImageError::InvalidArchive("manifest.json entry missing Layers array".into())
     })?;
 
-    let mut tree = TreeState::new();
+    let mut tree = TreeState::new(opts.max_total_inodes);
     let mut layers_applied = 0u32;
 
     for (idx, layer_val) in layers.iter().enumerate() {
@@ -235,8 +517,9 @@ pub fn ingest_docker_save<S: BlobStore + ?Sized>(
         let layer_file = staged.open_file(layer_path).map_err(|_| {
             ImageError::InvalidArchive(format!("docker save archive missing layer {layer_path:?}"))
         })?;
+        let bounded = open_bounded_layer_file(layer_file, "docker save layer", opts, &budget)?;
         layers_applied += 1;
-        tree.apply_tar_layer(store, layer_file, layers_applied, opts)?;
+        tree.apply_tar_layer(store, bounded, layers_applied, opts, &budget)?;
     }
 
     tree.finalize(store, config, layers_applied, opts)
@@ -272,8 +555,9 @@ pub fn ingest_oci_tar<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<IngestResult, ImageError> {
     opts.validate()?;
-    let staged = StagedArchive::from_tar(tar_reader)?;
-    ingest_oci_source(store, &staged, opts)
+    let budget = IngestBudget::new(opts);
+    let staged = StagedArchive::from_tar(tar_reader, opts, &budget)?;
+    ingest_oci_source(store, &staged, opts, &budget)
 }
 
 /// Ingest an unpacked OCI Image Layout directory (`oci-layout`, `index.json`, `blobs/...`)
@@ -296,10 +580,11 @@ pub fn ingest_oci_dir<S: BlobStore + ?Sized>(
             dir.display()
         )));
     }
+    let budget = IngestBudget::new(opts);
     let source = DirSource {
         root: dir.to_path_buf(),
     };
-    ingest_oci_source(store, &source, opts)
+    ingest_oci_source(store, &source, opts, &budget)
 }
 
 /// Ingest one root filesystem tarball (raw `.tar` or gzip-compressed) as a single-layer image
@@ -312,8 +597,10 @@ pub fn ingest_rootfs_tar<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<IngestResult, ImageError> {
     opts.validate()?;
-    let mut tree = TreeState::new();
-    tree.apply_tar_layer(store, tar_reader, 1, opts)?;
+    let budget = IngestBudget::new(opts);
+    let bounded = LimitedReader::archive(tar_reader, "rootfs archive", opts, &budget);
+    let mut tree = TreeState::new(opts.max_total_inodes);
+    tree.apply_tar_layer(store, bounded, 1, opts, &budget)?;
     tree.finalize(store, config, 1, opts)
 }
 
@@ -349,7 +636,8 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     }
 
     let store_ref = StoreRef(store);
-    let mut tree = TreeState::new();
+    let budget = IngestBudget::new(opts);
+    let mut tree = TreeState::new(opts.max_total_inodes);
     apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
     if normalize_owner {
         tree.nodes[ROOT_NODE_IDX].uid = 0;
@@ -367,6 +655,7 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
         normalize_owner,
         &mut ignored_entries,
         opts,
+        &budget,
     )?;
 
     let res = tree.finalize(&store_ref, config, 1, opts)?;
@@ -383,6 +672,15 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<IngestResult, ImageError> {
     opts.validate()?;
+    let len = bytes.len() as u64;
+    if len > opts.max_layer_uncompressed_bytes {
+        return Err(ImageError::InvalidArchive(format!(
+            "single binary ({len} bytes) is larger than the max_layer_uncompressed_bytes budget of {} bytes",
+            opts.max_layer_uncompressed_bytes
+        )));
+    }
+    let budget = IngestBudget::new(opts);
+    budget.charge(len)?;
     let components = normalize_path_components(bin_path_in_guest.as_bytes())?;
     let Some((file_name, parent_components)) = components.split_last() else {
         return Err(ImageError::InvalidPath(
@@ -390,7 +688,7 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
         ));
     };
 
-    let mut tree = TreeState::new();
+    let mut tree = TreeState::new(opts.max_total_inodes);
     let parent_id = tree.ensure_parent_dir(parent_components, 1)?;
     let node_id = tree.alloc_node(Node {
         kind: InodeKind::Regular,
@@ -402,8 +700,8 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
         rdev_major: 0,
         rdev_minor: 0,
         body: NodeBody::Regular(FileContent::InMemory(bytes.to_vec())),
-    });
-    tree.insert_entry(parent_id, file_name.clone(), node_id, 1);
+    })?;
+    tree.insert_entry(parent_id, file_name.clone(), node_id, 1)?;
 
     tree.finalize(store, config, 1, opts)
 }
@@ -412,13 +710,53 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
 // OCI Layout & Docker Manifest Helpers
 // ---------------------------------------------------------------------------
 
+fn open_bounded_layer_file<'a>(
+    file: File,
+    what: &'static str,
+    opts: &IngestOptions,
+    budget: &'a IngestBudget,
+) -> Result<LimitedReader<'a, File>, ImageError> {
+    if let Ok(meta) = file.metadata()
+        && meta.is_file()
+        && meta.len() > opts.max_archive_bytes
+    {
+        return Err(ImageError::InvalidArchive(format!(
+            "{what} ({} bytes) is larger than the max_archive_bytes budget of {} bytes",
+            meta.len(),
+            opts.max_archive_bytes
+        )));
+    }
+    Ok(LimitedReader::archive(file, what, opts, budget))
+}
+
 trait ArchiveSource {
     fn open_file(&self, rel_path: &str) -> Result<File, ImageError>;
 
-    fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, ImageError> {
-        let mut file = self.open_file(rel_path)?;
+    fn read_metadata_bytes(
+        &self,
+        rel_path: &str,
+        limit: u64,
+        missing_msg: &str,
+    ) -> Result<Vec<u8>, ImageError> {
+        let file = self
+            .open_file(rel_path)
+            .map_err(|_| ImageError::InvalidArchive(missing_msg.to_owned()))?;
+        if let Ok(meta) = file.metadata()
+            && meta.is_file()
+            && meta.len() > limit
+        {
+            return Err(ImageError::InvalidArchive(format!(
+                "metadata file {rel_path:?} ({} bytes) is larger than the max_archive_bytes budget of {limit} bytes",
+                meta.len()
+            )));
+        }
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            return Err(ImageError::InvalidArchive(format!(
+                "metadata file {rel_path:?} is larger than the max_archive_bytes budget of {limit} bytes"
+            )));
+        }
         Ok(buf)
     }
 }
@@ -427,11 +765,16 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
     store: &S,
     source: &A,
     opts: &IngestOptions,
+    budget: &IngestBudget,
 ) -> Result<IngestResult, ImageError> {
+    let meta_limit = MAX_METADATA_BYTES.min(opts.max_archive_bytes);
+
     // Validate `oci-layout`.
-    let layout_bytes = source
-        .read_bytes("oci-layout")
-        .map_err(|_| ImageError::InvalidArchive("OCI layout missing oci-layout file".into()))?;
+    let layout_bytes = source.read_metadata_bytes(
+        "oci-layout",
+        meta_limit,
+        "OCI layout missing oci-layout file",
+    )?;
     let layout_json = JsonValue::parse_bytes(&layout_bytes)?;
     let layout_version = layout_json.get_str("imageLayoutVersion").ok_or_else(|| {
         ImageError::InvalidArchive("oci-layout missing imageLayoutVersion string".into())
@@ -443,9 +786,8 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
     }
 
     // Load `index.json`.
-    let index_bytes = source
-        .read_bytes("index.json")
-        .map_err(|_| ImageError::InvalidArchive("OCI layout missing index.json".into()))?;
+    let index_bytes =
+        source.read_metadata_bytes("index.json", meta_limit, "OCI layout missing index.json")?;
     let index_json = JsonValue::parse_bytes(&index_bytes)?;
 
     let manifest_json = resolve_oci_image_manifest(
@@ -453,6 +795,7 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
         &index_json,
         opts.repo_tag.as_deref(),
         &opts.platform,
+        meta_limit,
         0,
     )?;
 
@@ -462,9 +805,11 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
                 ImageError::InvalidArchive("OCI manifest config missing digest".into())
             })?;
             let blob_path = oci_digest_to_blob_path(digest)?;
-            let cfg_bytes = source.read_bytes(&blob_path).map_err(|_| {
-                ImageError::InvalidArchive(format!("OCI layout missing config blob {blob_path:?}"))
-            })?;
+            let cfg_bytes = source.read_metadata_bytes(
+                &blob_path,
+                meta_limit,
+                &format!("OCI layout missing config blob {blob_path:?}"),
+            )?;
             parse_image_config_json(&cfg_bytes)?
         }
         _ => ImageConfig::default(),
@@ -474,7 +819,7 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
         ImageError::InvalidArchive("OCI image manifest missing layers array".into())
     })?;
 
-    let mut tree = TreeState::new();
+    let mut tree = TreeState::new(opts.max_total_inodes);
     let mut layers_applied = 0u32;
 
     for (idx, layer_desc) in layers.iter().enumerate() {
@@ -485,8 +830,9 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
         let layer_file = source.open_file(&blob_path).map_err(|_| {
             ImageError::InvalidArchive(format!("OCI layout missing layer blob {blob_path:?}"))
         })?;
+        let bounded = open_bounded_layer_file(layer_file, "OCI layer blob", opts, budget)?;
         layers_applied += 1;
-        tree.apply_tar_layer(store, layer_file, layers_applied, opts)?;
+        tree.apply_tar_layer(store, bounded, layers_applied, opts, budget)?;
     }
 
     tree.finalize(store, config, layers_applied, opts)
@@ -497,6 +843,7 @@ fn resolve_oci_image_manifest<A: ArchiveSource>(
     index_json: &JsonValue,
     repo_tag: Option<&str>,
     platform: &TargetPlatform,
+    meta_limit: u64,
     depth: usize,
 ) -> Result<JsonValue, ImageError> {
     if depth > MAX_OCI_INDEX_DEPTH {
@@ -519,14 +866,16 @@ fn resolve_oci_image_manifest<A: ArchiveSource>(
         ImageError::InvalidArchive("OCI manifest descriptor missing digest".into())
     })?;
     let blob_path = oci_digest_to_blob_path(digest)?;
-    let blob_bytes = source.read_bytes(&blob_path).map_err(|_| {
-        ImageError::InvalidArchive(format!("OCI layout missing manifest blob {blob_path:?}"))
-    })?;
+    let blob_bytes = source.read_metadata_bytes(
+        &blob_path,
+        meta_limit,
+        &format!("OCI layout missing manifest blob {blob_path:?}"),
+    )?;
     let doc = JsonValue::parse_bytes(&blob_bytes)?;
 
     // Support nested OCI image indexes / Docker manifest lists.
     if doc.get_array("manifests").is_some() && doc.get_array("layers").is_none() {
-        return resolve_oci_image_manifest(source, &doc, None, platform, depth + 1);
+        return resolve_oci_image_manifest(source, &doc, None, platform, meta_limit, depth + 1);
     }
 
     Ok(doc)
@@ -705,7 +1054,11 @@ impl Drop for StagedArchive {
 }
 
 impl StagedArchive {
-    fn from_tar(reader: impl Read) -> Result<Self, ImageError> {
+    fn from_tar(
+        reader: impl Read,
+        opts: &IngestOptions,
+        budget: &IngestBudget,
+    ) -> Result<Self, ImageError> {
         static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
         let pid = std::process::id();
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -717,16 +1070,21 @@ impl StagedArchive {
             entries: HashMap::new(),
         };
 
-        let stream = MaybeGzipReader::new(reader)?;
+        let bounded_raw = LimitedReader::archive(reader, "outer archive", opts, budget);
+        let stream = MaybeGzipReader::new(bounded_raw).map_err(|e| budget.map_err(e))?;
         if stream.is_empty() {
             return Err(ImageError::InvalidArchive("archive stream is empty".into()));
         }
+        let bounded_stream =
+            LimitedReader::archive(stream, "decompressed outer archive", opts, budget);
 
-        let mut archive = Archive::new(stream);
+        let mut archive = Archive::new(bounded_stream);
         let mut file_seq = 0u64;
+        let mut entry_count = 0u64;
 
-        for entry_res in archive.entries()? {
-            let mut entry = entry_res?;
+        for entry_res in archive.entries().map_err(|e| budget.map_io(e))? {
+            let mut entry = entry_res.map_err(|e| budget.map_io(e))?;
+            count_entry(&mut entry_count, opts.max_layer_entries, "outer archive")?;
             let entry_type = entry.header().entry_type();
             if matches!(
                 entry_type,
@@ -750,7 +1108,7 @@ impl StagedArchive {
                     let file_path = staged.dir.join(format!("f{file_seq}"));
                     file_seq += 1;
                     let mut out = File::create(&file_path)?;
-                    io::copy(&mut entry, &mut out)?;
+                    io::copy(&mut entry, &mut out).map_err(|e| budget.map_io(e))?;
                     staged
                         .entries
                         .insert(norm_path, StagedEntry::File(file_path));
@@ -951,10 +1309,12 @@ struct Node {
 
 pub(crate) struct TreeState {
     nodes: Vec<Node>,
+    max_inodes: u32,
+    dirent_allocs: u64,
 }
 
 impl TreeState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_inodes: u32) -> Self {
         let root = Node {
             kind: InodeKind::Directory,
             mode: 0o755,
@@ -966,16 +1326,26 @@ impl TreeState {
             rdev_minor: 0,
             body: NodeBody::Directory(BTreeMap::new()),
         };
-        Self { nodes: vec![root] }
+        Self {
+            nodes: vec![root],
+            max_inodes,
+            dirent_allocs: 0,
+        }
     }
 
-    fn alloc_node(&mut self, node: Node) -> usize {
+    fn alloc_node(&mut self, node: Node) -> Result<usize, ImageError> {
+        if self.nodes.len() >= self.max_inodes as usize {
+            return Err(ImageError::InvalidArchive(format!(
+                "image exceeds max_total_inodes budget of {}",
+                self.max_inodes
+            )));
+        }
         let idx = self.nodes.len();
         self.nodes.push(node);
-        idx
+        Ok(idx)
     }
 
-    fn alloc_default_dir(&mut self) -> usize {
+    fn alloc_default_dir(&mut self) -> Result<usize, ImageError> {
         self.alloc_node(Node {
             kind: InodeKind::Directory,
             mode: 0o755,
@@ -989,19 +1359,34 @@ impl TreeState {
         })
     }
 
-    fn insert_entry(&mut self, dir_idx: usize, name: Vec<u8>, node: usize, layer: u32) {
-        if let NodeBody::Directory(children) = &mut self.nodes[dir_idx].body {
-            children.insert(
-                name,
-                DirSlot {
-                    node,
-                    created_layer: layer,
-                    touched_layer: layer,
-                },
-            );
-        } else {
+    fn insert_entry(
+        &mut self,
+        dir_idx: usize,
+        name: Vec<u8>,
+        node: usize,
+        layer: u32,
+    ) -> Result<(), ImageError> {
+        let NodeBody::Directory(children) = &mut self.nodes[dir_idx].body else {
             unreachable!("insert_entry target must be a directory");
+        };
+        if !children.contains_key(&name) {
+            if self.dirent_allocs >= u64::from(self.max_inodes) {
+                return Err(ImageError::InvalidArchive(format!(
+                    "image directory entries exceed max_total_inodes budget of {}",
+                    self.max_inodes
+                )));
+            }
+            self.dirent_allocs += 1;
         }
+        children.insert(
+            name,
+            DirSlot {
+                node,
+                created_layer: layer,
+                touched_layer: layer,
+            },
+        );
+        Ok(())
     }
 
     /// Resolve or create intermediate parent directories for a tar entry.
@@ -1044,22 +1429,22 @@ impl TreeState {
                                 self.mark_stack_touched(&resolved_stack, layer);
                                 stack = resolved_stack;
                             } else {
-                                let new_dir = self.alloc_default_dir();
-                                self.insert_entry(cur, comp.clone(), new_dir, layer);
+                                let new_dir = self.alloc_default_dir()?;
+                                self.insert_entry(cur, comp.clone(), new_dir, layer)?;
                                 stack.push(new_dir);
                             }
                         }
                         _ => {
                             // Overwriting a non-directory with a directory subtree.
-                            let new_dir = self.alloc_default_dir();
-                            self.insert_entry(cur, comp.clone(), new_dir, layer);
+                            let new_dir = self.alloc_default_dir()?;
+                            self.insert_entry(cur, comp.clone(), new_dir, layer)?;
                             stack.push(new_dir);
                         }
                     }
                 }
                 None => {
-                    let new_dir = self.alloc_default_dir();
-                    self.insert_entry(cur, comp.clone(), new_dir, layer);
+                    let new_dir = self.alloc_default_dir()?;
+                    self.insert_entry(cur, comp.clone(), new_dir, layer)?;
                     stack.push(new_dir);
                 }
             }
@@ -1233,15 +1618,19 @@ impl TreeState {
         layer_reader: impl Read,
         layer_idx: u32,
         opts: &IngestOptions,
+        budget: &IngestBudget,
     ) -> Result<(), ImageError> {
-        let stream = MaybeGzipReader::new(layer_reader)?;
+        let stream = MaybeGzipReader::new(layer_reader).map_err(|e| budget.map_err(e))?;
         if stream.is_empty() {
             return Ok(());
         }
 
-        let mut archive = Archive::new(stream);
-        for entry_res in archive.entries()? {
-            let mut entry = entry_res?;
+        let bounded = LimitedReader::layer(stream, opts.max_layer_uncompressed_bytes, budget);
+        let mut archive = Archive::new(bounded);
+        let mut entry_count = 0u64;
+        for entry_res in archive.entries().map_err(|e| budget.map_io(e))? {
+            let mut entry = entry_res.map_err(|e| budget.map_io(e))?;
+            count_entry(&mut entry_count, opts.max_layer_entries, "tar layer")?;
             let entry_type = entry.header().entry_type();
 
             if matches!(
@@ -1258,7 +1647,7 @@ impl TreeState {
             let components = normalize_path_components(&raw_path)?;
 
             // Extract metadata (incorporating PAX extensions if present) before reading payload.
-            let meta = extract_tar_meta(&mut entry)?;
+            let meta = extract_tar_meta(&mut entry).map_err(|e| budget.map_err(e))?;
 
             let Some((name, parents)) = components.split_last() else {
                 // Entry refers to root directory itself.
@@ -1332,12 +1721,13 @@ impl TreeState {
                             rdev_major: 0,
                             rdev_minor: 0,
                             body: NodeBody::Directory(BTreeMap::new()),
-                        });
-                        self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx);
+                        })?;
+                        self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx)?;
                     }
                 }
                 EntryType::Regular | EntryType::Continuous => {
-                    let content = read_tar_file_content(store, &mut entry, opts.blob_cap)?;
+                    let content = read_tar_file_content(store, &mut entry, opts.blob_cap)
+                        .map_err(|e| budget.map_err(e))?;
                     let node_id = self.alloc_node(Node {
                         kind: InodeKind::Regular,
                         mode: meta.mode,
@@ -1348,8 +1738,8 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Regular(content),
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
                 EntryType::Symlink => {
                     let target = entry
@@ -1369,8 +1759,8 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Symlink(target),
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
                 EntryType::Link => {
                     let link_raw = entry
@@ -1391,7 +1781,7 @@ impl TreeState {
                             "hardlink target cannot be a directory".into(),
                         ));
                     }
-                    self.insert_entry(parent_dir, name.clone(), target_node, layer_idx);
+                    self.insert_entry(parent_dir, name.clone(), target_node, layer_idx)?;
                 }
                 EntryType::Char | EntryType::Block => {
                     let kind = if entry_type == EntryType::Char {
@@ -1411,8 +1801,8 @@ impl TreeState {
                         rdev_major: major,
                         rdev_minor: minor,
                         body: NodeBody::Special,
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
                 EntryType::Fifo => {
                     let node_id = self.alloc_node(Node {
@@ -1425,8 +1815,8 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Special,
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
                 other => {
                     return Err(ImageError::InvalidArchive(format!(
@@ -1801,6 +2191,10 @@ pub(crate) struct LayerDelta {
     pub ops: Vec<LayerOp>,
     /// Sorted unique data [`BlobId`]s backing all regular files in this layer.
     pub blob_ids: Vec<BlobId>,
+    /// Decompressed tar bytes read while extracting this layer (charged on cache hits).
+    pub uncompressed_bytes: u64,
+    /// Tar entries seen while extracting this layer (checked on cache hits).
+    pub entry_count: u64,
 }
 
 /// Safety limits enforced while decompressing and extracting a single OCI tar layer.
@@ -1810,72 +2204,34 @@ pub(crate) struct LayerExtractLimits {
     pub max_entries: u64,
 }
 
-struct LimitedDecompressReader<R> {
-    inner: R,
-    max_bytes: u64,
-    read_bytes: u64,
-    limit_exceeded: Arc<AtomicBool>,
-}
-
-impl<R: Read> Read for LimitedDecompressReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.read_bytes >= self.max_bytes {
-            // Probe for 1 more byte to distinguish exact-fit EOF from overflow.
-            let mut probe = [0u8; 1];
-            match self.inner.read(&mut probe)? {
-                0 => return Ok(0),
-                _ => {
-                    self.limit_exceeded.store(true, Ordering::Relaxed);
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "decompressed layer exceeded safety limit of {} bytes",
-                            self.max_bytes
-                        ),
-                    ));
-                }
-            }
-        }
-        let remaining = self.max_bytes - self.read_bytes;
-        let to_read = (buf.len() as u64).min(remaining) as usize;
-        let n = self.inner.read(&mut buf[..to_read])?;
-        self.read_bytes = self.read_bytes.saturating_add(n as u64);
-        Ok(n)
-    }
-}
-
 /// Parse a raw or gzip-compressed tar layer and persist all regular-file payloads into `store`
 /// scoped to this single layer (so identical layers always yield identical packed `BlobId`s
 /// regardless of upper layers).
 ///
-/// Enforces `limits` on decompressed byte volume and tar entry count (zip-bomb defense) and
-/// deduplicates file payloads by `(len, sha256)` digest so raw file bytes are never retained in
-/// RAM after being written to `store`.
+/// Enforces `limits` on decompressed byte volume and tar entry count (zip-bomb defense), charges
+/// decompressed bytes against the image-wide `budget`, and deduplicates file payloads by
+/// `(len, sha256)` digest so raw file bytes are never retained in RAM after being written to
+/// `store`.
 pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
     store: &S,
     layer_reader: impl Read,
     opts: &IngestOptions,
     limits: LayerExtractLimits,
+    budget: &IngestBudget,
 ) -> Result<LayerDelta, ImageError> {
     opts.validate()?;
-    let stream = MaybeGzipReader::new(layer_reader)?;
+    let stream = MaybeGzipReader::new(layer_reader).map_err(|e| budget.map_err(e))?;
     if stream.is_empty() {
         return Ok(LayerDelta {
             ops: Vec::new(),
             blob_ids: Vec::new(),
+            uncompressed_bytes: 0,
+            entry_count: 0,
         });
     }
 
-    let limit_exceeded = Arc::new(AtomicBool::new(false));
-    let bounded_stream = LimitedDecompressReader {
-        inner: stream,
-        max_bytes: limits.max_uncompressed_bytes,
-        read_bytes: 0,
-        limit_exceeded: Arc::clone(&limit_exceeded),
-    };
+    let bytes_before = budget.total_bytes();
+    let bounded_stream = LimitedReader::layer(stream, limits.max_uncompressed_bytes, budget);
 
     let store_ref = StoreRef(store);
     let mut ops = Vec::new();
@@ -1887,28 +2243,11 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
         .small_file_threshold
         .min(opts.blob_cap.saturating_sub(1));
 
-    let map_io = |err: io::Error| -> ImageError {
-        if limit_exceeded.load(Ordering::Relaxed) {
-            ImageError::InvalidArchive(format!(
-                "decompressed layer exceeded safety limit of {} bytes",
-                limits.max_uncompressed_bytes
-            ))
-        } else {
-            ImageError::Io(err)
-        }
-    };
-
     let mut entry_count = 0u64;
     let mut archive = Archive::new(bounded_stream);
-    for entry_res in archive.entries().map_err(map_io)? {
-        let mut entry = entry_res.map_err(map_io)?;
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > limits.max_entries {
-            return Err(ImageError::InvalidArchive(format!(
-                "layer tar entry count exceeded safety limit of {}",
-                limits.max_entries
-            )));
-        }
+    for entry_res in archive.entries().map_err(|e| budget.map_io(e))? {
+        let mut entry = entry_res.map_err(|e| budget.map_io(e))?;
+        count_entry(&mut entry_count, limits.max_entries, "tar layer")?;
 
         let entry_type = entry.header().entry_type();
 
@@ -1924,7 +2263,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
 
         let raw_path = entry.path_bytes().into_owned();
         let components = normalize_path_components(&raw_path)?;
-        let meta = extract_tar_meta(&mut entry)?;
+        let meta = extract_tar_meta(&mut entry).map_err(|e| budget.map_err(e))?;
 
         let Some((name, parents_slice)) = components.split_last() else {
             if entry_type == EntryType::Directory {
@@ -1966,10 +2305,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
             }
             EntryType::Regular | EntryType::Continuous => {
                 let content = read_tar_file_content(&store_ref, &mut entry, opts.blob_cap)
-                    .map_err(|e| match e {
-                        ImageError::Io(io_err) => map_io(io_err),
-                        other => other,
-                    })?;
+                    .map_err(|e| budget.map_err(e))?;
                 match content {
                     FileContent::InMemory(bytes) => {
                         let size = bytes.len() as u64;
@@ -2113,9 +2449,13 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
         }
     }
 
+    let uncompressed_bytes = budget.total_bytes().saturating_sub(bytes_before);
+
     Ok(LayerDelta {
         ops,
         blob_ids: unique_blobs.into_iter().collect(),
+        uncompressed_bytes,
+        entry_count,
     })
 }
 
@@ -2185,8 +2525,8 @@ impl TreeState {
                             rdev_major: 0,
                             rdev_minor: 0,
                             body: NodeBody::Directory(BTreeMap::new()),
-                        });
-                        self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx);
+                        })?;
+                        self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx)?;
                     }
                 }
                 LayerOp::Regular {
@@ -2210,8 +2550,8 @@ impl TreeState {
                             size: *size,
                             slices: slices.clone(),
                         }),
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
                 LayerOp::Symlink {
                     parents,
@@ -2230,8 +2570,8 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Symlink(target.clone()),
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
                 LayerOp::Hardlink {
                     parents,
@@ -2249,7 +2589,7 @@ impl TreeState {
                             "hardlink target cannot be a directory".into(),
                         ));
                     }
-                    self.insert_entry(parent_dir, name.clone(), target_node, layer_idx);
+                    self.insert_entry(parent_dir, name.clone(), target_node, layer_idx)?;
                 }
                 LayerOp::Special {
                     parents,
@@ -2270,8 +2610,8 @@ impl TreeState {
                         rdev_major: *rdev_major,
                         rdev_minor: *rdev_minor,
                         body: NodeBody::Special,
-                    });
-                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                    })?;
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
             }
         }
@@ -2385,7 +2725,8 @@ fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
 ) -> Result<FileContent, ImageError> {
     let declared_size = entry.size();
     if declared_size <= STREAM_SPILL_THRESHOLD {
-        let mut bytes = Vec::with_capacity(declared_size as usize);
+        // Cap initial capacity so a forged tar header cannot pre-allocate past a small budget.
+        let mut bytes = Vec::with_capacity((declared_size as usize).min(64 * 1024));
         entry.read_to_end(&mut bytes)?;
         return Ok(FileContent::InMemory(bytes));
     }
@@ -2533,7 +2874,10 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
     normalize_owner: bool,
     ignored_entries: &mut u64,
     opts: &IngestOptions,
+    budget: &IngestBudget,
 ) -> Result<(), ImageError> {
+    let mut entry_count = 0u64;
+    let mut layer_bytes = 0u64;
     let mut stack = vec![HostDirFrame {
         entries: read_host_dir_sorted(host_root)?.into_iter(),
         rel: String::new(),
@@ -2552,7 +2896,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 if dir_is_ignored && !has_kept_children {
                     *ignored_entries += 1;
                 } else {
-                    tree.insert_entry(parent, name, done.node, 1);
+                    tree.insert_entry(parent, name, done.node, 1)?;
                 }
             }
             continue;
@@ -2575,6 +2919,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 *ignored_entries += 1;
                 continue;
             }
+            count_entry(&mut entry_count, opts.max_layer_entries, "host directory")?;
             let mut node = Node {
                 kind: InodeKind::Directory,
                 mode: 0o755,
@@ -2591,7 +2936,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 node.uid = 0;
                 node.gid = 0;
             }
-            let child_idx = tree.alloc_node(node);
+            let child_idx = tree.alloc_node(node)?;
             stack.push(HostDirFrame {
                 entries: read_host_dir_sorted(&path)?.into_iter(),
                 rel: child_rel,
@@ -2608,11 +2953,13 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
             continue;
         }
 
+        count_entry(&mut entry_count, opts.max_layer_entries, "host directory")?;
+
         // Preserve hardlinks within the host directory tree on Unix.
         if let Some(key) = host_hardlink_key(&meta)
             && let Some(&existing_node) = hardlinks.get(&key)
         {
-            tree.insert_entry(dir_node_idx, name_bytes, existing_node, 1);
+            tree.insert_entry(dir_node_idx, name_bytes, existing_node, 1)?;
             continue;
         }
 
@@ -2634,9 +2981,10 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 node.uid = 0;
                 node.gid = 0;
             }
-            tree.alloc_node(node)
+            tree.alloc_node(node)?
         } else if file_type.is_file() {
-            let content = read_host_file_content(store, &path, meta.len(), opts.blob_cap)?;
+            let content =
+                read_host_file_content(store, &path, meta.len(), opts, budget, &mut layer_bytes)?;
             let mut node = Node {
                 kind: InodeKind::Regular,
                 mode: 0o644,
@@ -2653,7 +3001,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 node.uid = 0;
                 node.gid = 0;
             }
-            tree.alloc_node(node)
+            tree.alloc_node(node)?
         } else if let Some((kind, major, minor)) = host_special_node(&meta) {
             let mut node = Node {
                 kind,
@@ -2671,7 +3019,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 node.uid = 0;
                 node.gid = 0;
             }
-            tree.alloc_node(node)
+            tree.alloc_node(node)?
         } else {
             // Skip Unix domain sockets or unsupported host filesystem entries.
             continue;
@@ -2680,7 +3028,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
         if let Some(key) = host_hardlink_key(&meta) {
             hardlinks.insert(key, node_idx);
         }
-        tree.insert_entry(dir_node_idx, name_bytes, node_idx, 1);
+        tree.insert_entry(dir_node_idx, name_bytes, node_idx, 1)?;
     }
 
     Ok(())
@@ -2690,17 +3038,40 @@ fn read_host_file_content<S: BlobStore + ?Sized>(
     store: &S,
     path: &Path,
     size: u64,
-    blob_cap: usize,
+    opts: &IngestOptions,
+    budget: &IngestBudget,
+    layer_bytes: &mut u64,
 ) -> Result<FileContent, ImageError> {
-    if size <= STREAM_SPILL_THRESHOLD {
-        return Ok(FileContent::InMemory(fs::read(path)?));
+    if layer_bytes.saturating_add(size) > opts.max_layer_uncompressed_bytes {
+        return Err(ImageError::InvalidArchive(format!(
+            "host directory is larger than the max_layer_uncompressed_bytes budget of {} bytes",
+            opts.max_layer_uncompressed_bytes
+        )));
     }
-    let mut file = File::open(path)?;
+    if budget.total_bytes().saturating_add(size) > opts.max_total_uncompressed_bytes {
+        return Err(ImageError::InvalidArchive(budget.total_message()));
+    }
+    let file = File::open(path)?;
+    let mut reader = LimitedReader::layer_at(
+        file,
+        *layer_bytes,
+        opts.max_layer_uncompressed_bytes,
+        "a host directory",
+        budget,
+    );
+    if size <= STREAM_SPILL_THRESHOLD {
+        let mut bytes = Vec::with_capacity((size as usize).min(64 * 1024));
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|e| budget.map_io(e))?;
+        *layer_bytes = reader.bytes_read();
+        return Ok(FileContent::InMemory(bytes));
+    }
     let mut slices = Vec::new();
     let mut total_size = 0u64;
-    let mut buf = vec![0u8; blob_cap];
+    let mut buf = vec![0u8; opts.blob_cap];
     loop {
-        let filled = read_full_chunk(&mut file, &mut buf)?;
+        let filled = read_full_chunk(&mut reader, &mut buf).map_err(|e| budget.map_io(e))?;
         if filled == 0 {
             break;
         }
@@ -2712,6 +3083,7 @@ fn read_host_file_content<S: BlobStore + ?Sized>(
         });
         total_size += filled as u64;
     }
+    *layer_bytes = reader.bytes_read();
     Ok(FileContent::Stored {
         size: total_size,
         slices,

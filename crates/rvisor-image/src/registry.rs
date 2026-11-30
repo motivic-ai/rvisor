@@ -25,8 +25,9 @@ use sha2::{Digest as _, Sha256};
 use crate::error::ImageError;
 use crate::format::ImageConfig;
 use crate::ingest::{
-    IngestOptions, IngestStats, LayerDelta, LayerExtractLimits, StoreRef, TreeState,
-    extract_layer_delta, parse_image_config_json,
+    DEFAULT_MAX_LAYER_ENTRIES, DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES, IngestBudget, IngestOptions,
+    IngestStats, LayerDelta, LayerExtractLimits, StoreRef, TreeState, extract_layer_delta,
+    parse_image_config_json,
 };
 use crate::json::JsonValue;
 
@@ -49,8 +50,6 @@ const MAX_CACHED_TOKENS: usize = 256;
 const MAX_CACHED_LAYERS: usize = 256;
 const DEFAULT_MAX_REDIRECTS: usize = 10;
 const DEFAULT_MAX_LAYER_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
-const DEFAULT_MAX_LAYER_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const DEFAULT_MAX_LAYER_ENTRIES: u64 = 200_000;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TOKEN_TTL_SECS: u64 = 60;
@@ -1766,7 +1765,12 @@ impl OciRegistryClient {
         })?;
 
         let dedupe_store = DedupeCountingStore::new(store);
-        let mut tree = TreeState::new();
+        let budget = IngestBudget::new(&opts.ingest);
+        let mut tree = TreeState::new(opts.ingest.max_total_inodes);
+        let max_layer_uncompressed_bytes = opts
+            .max_layer_uncompressed_bytes
+            .min(opts.ingest.max_layer_uncompressed_bytes);
+        let max_layer_entries = opts.max_layer_entries.min(opts.ingest.max_layer_entries);
         let mut layers_cached = 0u32;
         let mut cached_reused_blobs: BTreeSet<BlobId> = BTreeSet::new();
 
@@ -1813,6 +1817,17 @@ impl OciRegistryClient {
             let delta = if let Some(cached) = cached_hit
                 && all_blobs_exist(store, &cached.blob_ids)?
             {
+                if cached.uncompressed_bytes > max_layer_uncompressed_bytes {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "a decompressed layer is larger than the max_layer_uncompressed_bytes budget of {max_layer_uncompressed_bytes} bytes"
+                    )));
+                }
+                if cached.entry_count > max_layer_entries {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "tar layer has more entries than the max_layer_entries budget of {max_layer_entries}"
+                    )));
+                }
+                budget.charge(cached.uncompressed_bytes)?;
                 layers_cached += 1;
                 for &id in &cached.blob_ids {
                     cached_reused_blobs.insert(id);
@@ -1877,14 +1892,15 @@ impl OciRegistryClient {
 
                 tmp.file.seek(SeekFrom::Start(0))?;
                 let extract_limits = LayerExtractLimits {
-                    max_uncompressed_bytes: opts.max_layer_uncompressed_bytes,
-                    max_entries: opts.max_layer_entries,
+                    max_uncompressed_bytes: max_layer_uncompressed_bytes,
+                    max_entries: max_layer_entries,
                 };
                 let extracted = Arc::new(extract_layer_delta(
                     &dedupe_store,
                     &tmp.file,
                     &opts.ingest,
                     extract_limits,
+                    &budget,
                 )?);
                 self.insert_cached_layer(cache_key, Arc::clone(&extracted));
                 extracted
