@@ -1,13 +1,16 @@
 //! High-throughput Rust binary client ([`DataClient`]) for `rvisor-infra-data` over TCP or Unix
 //! domain sockets, supporting both unary RPCs and pipelined bursts.
 
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls_pki_types::ServerName;
 use rvisor_blob::BlobId;
 
 use crate::error::{DataError, StatusCode};
@@ -21,27 +24,25 @@ use crate::proto::{
     decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
+use crate::tls::{
+    BufferedConn, DEFAULT_TLS_HANDSHAKE_TIMEOUT, complete_client_handshake,
+    default_tls_server_name, parse_tls_server_name, shutdown_client_tls,
+};
 
 const CLIENT_BUF_CAP: usize = 256 * 1024;
 
 enum ClientTransport {
     Tcp(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
 impl ClientTransport {
-    fn try_clone(&self) -> std::io::Result<Self> {
-        match self {
-            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
-            #[cfg(unix)]
-            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
-        }
-    }
-
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::Tls(s) => s.sock.set_read_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(dur),
         }
@@ -50,17 +51,32 @@ impl ClientTransport {
     fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(dur),
+            Self::Tls(s) => s.sock.set_write_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_write_timeout(dur),
         }
     }
 
-    fn shutdown(&self) {
-        let _ = match self {
-            Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
+    fn shutdown(&mut self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Tls(s) => {
+                shutdown_client_tls(s);
+                let _ = s.sock.shutdown(std::net::Shutdown::Both);
+            }
             #[cfg(unix)]
-            Self::Unix(s) => s.shutdown(std::net::Shutdown::Both),
-        };
+            Self::Unix(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    fn shutdown_tls(&mut self) {
+        if let Self::Tls(s) = self {
+            shutdown_client_tls(s);
+        }
     }
 }
 
@@ -68,6 +84,7 @@ impl Read for ClientTransport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
         }
@@ -78,6 +95,7 @@ impl Write for ClientTransport {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.write(buf),
         }
@@ -86,6 +104,7 @@ impl Write for ClientTransport {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
             #[cfg(unix)]
             Self::Unix(s) => s.flush(),
         }
@@ -94,8 +113,7 @@ impl Write for ClientTransport {
 
 /// Synchronous, pipelining-capable binary `RVDT` v1 client for `rvisor-infra-data`.
 pub struct DataClient {
-    reader: BufReader<ClientTransport>,
-    writer: BufWriter<ClientTransport>,
+    io: BufferedConn<ClientTransport>,
     next_stream_id: u64,
     req_buf: BinWriter,
     resp_buf: Vec<u8>,
@@ -103,19 +121,76 @@ pub struct DataClient {
     drained: bool,
 }
 
+impl Drop for DataClient {
+    fn drop(&mut self) {
+        if !self.drained {
+            self.io.get_mut().shutdown_tls();
+        }
+    }
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<DataClient>();
+};
+
 impl DataClient {
     /// Connect to a TCP `rvisor-infra-data` endpoint (`TCP_NODELAY` enabled).
     pub fn connect_tcp(addr: SocketAddr) -> Result<Self, DataError> {
         let stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
-        Self::from_transport(ClientTransport::Tcp(stream))
+        Ok(Self::from_transport(ClientTransport::Tcp(stream)))
+    }
+
+    /// Connect to a TCP `rvisor-infra-data` endpoint over TLS 1.3 / mTLS (`rvisor-infra-svid`).
+    pub fn connect_tcp_tls(
+        addr: SocketAddr,
+        tls_config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+    ) -> Result<Self, DataError> {
+        let stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        let tls_stream = complete_client_handshake(
+            tls_config,
+            server_name,
+            stream,
+            DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+        )?;
+        let _ = tls_stream.sock.set_read_timeout(None);
+        let _ = tls_stream.sock.set_write_timeout(None);
+        Ok(Self::from_transport(ClientTransport::Tls(Box::new(
+            tls_stream,
+        ))))
+    }
+
+    /// Connect to a TCP `rvisor-infra-data` endpoint over TLS 1.3 / mTLS using `host` as the
+    /// TLS SNI [`ServerName`].
+    pub fn connect_tcp_tls_with_host(
+        addr: SocketAddr,
+        tls_config: Arc<ClientConfig>,
+        host: &str,
+    ) -> Result<Self, DataError> {
+        let server_name = parse_tls_server_name(host)?;
+        Self::connect_tcp_tls(addr, tls_config, server_name)
+    }
+
+    /// Connect to a TCP `rvisor-infra-data` endpoint over TLS 1.3 / mTLS using the default
+    /// internal server name (`"rvisor-data.internal"`).
+    ///
+    /// Appropriate when using `rvisor-infra-svid`, which authenticates servers by SPIFFE URI SAN
+    /// and `PeerPolicy` rather than DNS hostname.
+    pub fn connect_tcp_tls_default_name(
+        addr: SocketAddr,
+        tls_config: Arc<ClientConfig>,
+    ) -> Result<Self, DataError> {
+        Self::connect_tcp_tls(addr, tls_config, default_tls_server_name())
     }
 
     /// Connect to a Unix domain socket `rvisor-infra-data` endpoint.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>) -> Result<Self, DataError> {
         let stream = UnixStream::connect(path)?;
-        Self::from_transport(ClientTransport::Unix(stream))
+        Ok(Self::from_transport(ClientTransport::Unix(stream)))
     }
 
     /// Connect using a [`BoundAddress`].
@@ -143,16 +218,14 @@ impl DataClient {
         Self::connect_tcp(sa)
     }
 
-    fn from_transport(t: ClientTransport) -> Result<Self, DataError> {
-        let r = t.try_clone()?;
-        Ok(Self {
-            reader: BufReader::with_capacity(CLIENT_BUF_CAP, r),
-            writer: BufWriter::with_capacity(CLIENT_BUF_CAP, t),
+    fn from_transport(t: ClientTransport) -> Self {
+        Self {
+            io: BufferedConn::new(t, CLIENT_BUF_CAP, CLIENT_BUF_CAP),
             next_stream_id: 1,
             req_buf: BinWriter::with_capacity(64 * 1024),
             resp_buf: Vec::with_capacity(64 * 1024),
             drained: false,
-        })
+        }
     }
 
     pub fn set_timeouts(
@@ -160,8 +233,8 @@ impl DataClient {
         read: Option<Duration>,
         write: Option<Duration>,
     ) -> Result<(), DataError> {
-        self.reader.get_ref().set_read_timeout(read)?;
-        self.writer.get_ref().set_write_timeout(write)?;
+        self.io.get_ref().set_read_timeout(read)?;
+        self.io.get_ref().set_write_timeout(write)?;
         Ok(())
     }
 
@@ -181,20 +254,20 @@ impl DataClient {
         self.check_drained()?;
         let sid = self.alloc_stream_id();
         let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
-        write_frame(&mut self.writer, &hdr, payload)?;
+        write_frame(&mut self.io, &hdr, payload)?;
         Ok(sid)
     }
 
     /// Flush all queued pipelined frames to the socket.
     pub fn flush(&mut self) -> Result<(), DataError> {
-        self.writer.flush()?;
+        self.io.flush()?;
         Ok(())
     }
 
     /// Receive the next response frame from the server (paired with [`Self::send_pipelined`]).
     pub fn recv_raw(&mut self) -> Result<(FrameHeader, Vec<u8>), DataError> {
         self.check_drained()?;
-        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+        let Some(raw) = read_raw_frame(&mut self.io, &mut self.resp_buf)? else {
             return Err(DataError::Io("server closed connection".into()));
         };
         let hdr = raw.validate(true)?;
@@ -212,7 +285,7 @@ impl DataClient {
         let notice = status == StatusCode::Draining && stream_id == 0;
         if notice {
             self.drained = true;
-            self.writer.get_ref().shutdown();
+            self.io.get_mut().shutdown();
         }
         notice
     }
@@ -231,10 +304,10 @@ impl DataClient {
         let sid = self.alloc_stream_id();
         let payload = self.req_buf.as_slice();
         let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
-        write_frame(&mut self.writer, &hdr, payload)?;
-        self.writer.flush()?;
+        write_frame(&mut self.io, &hdr, payload)?;
+        self.io.flush()?;
 
-        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+        let Some(raw) = read_raw_frame(&mut self.io, &mut self.resp_buf)? else {
             return Err(DataError::Io(
                 "server closed connection before reply".into(),
             ));
@@ -255,8 +328,8 @@ impl DataClient {
 
     /// Send raw bytes directly onto the socket (for negative protocol framing tests).
     pub fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), DataError> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()?;
+        self.io.write_all(bytes)?;
+        self.io.flush()?;
         Ok(())
     }
 
@@ -264,7 +337,7 @@ impl DataClient {
     pub fn read_raw_unvalidated(
         &mut self,
     ) -> Result<Option<(crate::proto::RawFrameHeader, Vec<u8>)>, DataError> {
-        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+        let Some(raw) = read_raw_frame(&mut self.io, &mut self.resp_buf)? else {
             return Ok(None);
         };
         Ok(Some((raw, self.resp_buf.clone())))
@@ -523,14 +596,14 @@ impl DataClient {
         let flags = if durable { FLAG_DURABLE } else { 0 };
         let sid = self.alloc_stream_id();
         let hdr = FrameHeader::request(Opcode::RingAppend, flags, sid, self.req_buf.len() as u32);
-        write_frame(&mut self.writer, &hdr, self.req_buf.as_slice())?;
+        write_frame(&mut self.io, &hdr, self.req_buf.as_slice())?;
         Ok(sid)
     }
 
     /// Receive a pipelined `RingAppend` response.
     pub fn recv_ring_append(&mut self) -> Result<RingAppendResp, DataError> {
         self.check_drained()?;
-        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+        let Some(raw) = read_raw_frame(&mut self.io, &mut self.resp_buf)? else {
             return Err(DataError::Io("server closed connection".into()));
         };
         let hdr = raw.validate(true)?;
@@ -664,13 +737,13 @@ impl DataClient {
         let flags = if durable { FLAG_DURABLE } else { 0 };
         let sid = self.alloc_stream_id();
         let hdr = FrameHeader::request(Opcode::QueuePut, flags, sid, self.req_buf.len() as u32);
-        write_frame(&mut self.writer, &hdr, self.req_buf.as_slice())?;
+        write_frame(&mut self.io, &hdr, self.req_buf.as_slice())?;
         Ok(sid)
     }
 
     pub fn recv_queue_put(&mut self) -> Result<QueuePutResp, DataError> {
         self.check_drained()?;
-        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+        let Some(raw) = read_raw_frame(&mut self.io, &mut self.resp_buf)? else {
             return Err(DataError::Io("server closed connection".into()));
         };
         let hdr = raw.validate(true)?;

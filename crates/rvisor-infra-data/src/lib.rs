@@ -21,6 +21,7 @@ pub mod ring;
 pub mod rpc;
 pub mod server;
 pub mod service;
+pub mod tls;
 pub mod util;
 
 pub use rvisor_blob::BlobId;
@@ -55,5 +56,9 @@ pub use server::{
 pub use service::{
     DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig,
+};
+pub use tls::{
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME, default_tls_server_name,
+    parse_tls_server_name,
 };
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

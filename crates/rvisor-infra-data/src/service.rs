@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
 use rvisor_protocol::LeaderTerm;
@@ -93,6 +95,12 @@ pub struct DataServiceConfig {
     pub server_id: u64,
     pub blob_spill_threshold: usize,
     pub remote_regions: HashMap<String, String>,
+    /// Optional TLS 1.3 / mTLS (`rvisor-infra-svid`) client configuration for outbound
+    /// cross-region `RVDT` links (`SyncDictDelta`, `SyncCounterDelta`, and `Global` forwarding).
+    pub peer_tls_config: Option<Arc<ClientConfig>>,
+    /// Optional TLS SNI [`ServerName`] for outbound cross-region links (defaults to
+    /// [`crate::tls::DEFAULT_TLS_SERVER_NAME`] when `None`).
+    pub peer_tls_server_name: Option<ServerName<'static>>,
     /// Automatic Raft log compaction threshold in applied log bytes since the last snapshot.
     /// Defaults to [`DEFAULT_RAFT_COMPACT_BYTES`] (64 MiB). Setting this to `0` disables
     /// automatic Raft log compaction completely.
@@ -116,6 +124,8 @@ impl Default for DataServiceConfig {
             server_id: generate_server_id(),
             blob_spill_threshold: DEFAULT_BLOB_SPILL_THRESHOLD,
             remote_regions: HashMap::new(),
+            peer_tls_config: None,
+            peer_tls_server_name: None,
             raft_compact_bytes: DEFAULT_RAFT_COMPACT_BYTES,
             raft_compact_entries: DEFAULT_RAFT_COMPACT_ENTRIES,
             raft_compact_trailing_entries: DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES,
@@ -481,7 +491,11 @@ impl DataService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
-        let remote_regions = RemoteRegionPool::new(cfg.remote_regions.clone());
+        let remote_regions = RemoteRegionPool::new_with_tls(
+            cfg.remote_regions.clone(),
+            cfg.peer_tls_config.clone(),
+            cfg.peer_tls_server_name.clone(),
+        );
         let initial_snap_index = log.compaction_status().map_or(0, |(_, snap, _)| snap);
 
         let svc = Self {
