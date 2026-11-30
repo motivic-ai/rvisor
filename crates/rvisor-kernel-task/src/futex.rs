@@ -465,17 +465,17 @@ impl FutexTable {
     /// which counts a waiter row from its allocation, a waiter counts here only once it
     /// has checked the futex word and enqueued.
     pub fn queued_waiters(&self, key: FutexKey) -> usize {
-        let mut guard = self.lock_bucket(self.bucket_index(key));
+        let guard = self.lock_bucket(self.bucket_index(key));
         let mut cur = guard.read(&self.bucket_head).head;
         let mut n = 0;
         while cur.is_valid() {
             let next = self
                 .waiter_links
-                .try_read_from_write(&mut guard, &self.waiter_owner, &self.waiters, cur)
+                .try_read_from_write(&guard, &self.waiter_owner, &self.waiters, cur)
                 .map_or(Handle::INVALID, |l| l.next);
             if self
                 .waiter_state
-                .try_read_from_write(&mut guard, &self.waiter_owner, &self.waiters, cur)
+                .try_read_from_write(&guard, &self.waiter_owner, &self.waiters, cur)
                 .is_ok_and(|st| st.matches_key(key))
             {
                 n += 1;
