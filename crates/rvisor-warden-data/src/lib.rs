@@ -21,6 +21,7 @@ pub mod error;
 pub mod guardian;
 pub mod guest_file;
 pub mod proto;
+pub mod relay_file;
 pub mod scope;
 pub mod snapshot;
 
@@ -42,6 +43,7 @@ pub use proto::{
     MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,
     WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, is_supported_proto_version,
 };
+pub use relay_file::WorkerRelayDataFile;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
 pub use scope::DataScope;
