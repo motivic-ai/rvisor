@@ -22,7 +22,7 @@ use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_core::{HostError, HostRegion, host};
 
@@ -120,9 +120,62 @@ struct L1Node<T> {
     l2: [AtomicPtr<L2Node<T>>; RADIX_FANOUT],
 }
 
+/// Backing storage for one present chunk inside a [`ChunkedArray`].
+///
+/// Either a standalone owned [`HostRegion`] (restored `MAP_PRIVATE` chunks or
+/// columns added after chunk allocation) or a page-aligned sub-slice of a
+/// shared per-chunk slab allocated by [`crate::Table`] for its headers and
+/// columns together. Dropping the last reference to a slab releases the
+/// underlying [`HostRegion`] exactly once.
+pub(crate) enum ChunkBacking {
+    Owned(RegionGuard),
+    Shared {
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    },
+}
+
+impl ChunkBacking {
+    #[inline]
+    pub(crate) fn region(&self) -> HostRegion {
+        match self {
+            Self::Owned(guard) => guard.region(),
+            Self::Shared {
+                slab,
+                byte_offset,
+                byte_len,
+            } => {
+                let r = slab.region();
+                HostRegion {
+                    id: r.id,
+                    base: r.base + *byte_offset,
+                    len: *byte_len,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn page_offset_in_region(&self) -> usize {
+        match self {
+            Self::Owned(_) => 0,
+            Self::Shared { byte_offset, .. } => *byte_offset / crate::persist::SNAPSHOT_PAGE_SIZE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::Owned(guard) => guard.region().len,
+            Self::Shared { byte_len, .. } => *byte_len,
+        }
+    }
+}
+
 struct RegionAccounting {
-    /// Data chunk regions keyed by `chunk_idx`.
-    chunks: HashMap<usize, HostRegion>,
+    /// Data chunk backings keyed by `chunk_idx`.
+    chunks: HashMap<usize, ChunkBacking>,
     /// Overflow radix L1 region (if allocated).
     l1_region: Option<HostRegion>,
     /// Overflow radix L2 regions keyed by `l1_idx`.
@@ -355,6 +408,119 @@ impl<T> ChunkedArray<T> {
         }
 
         self.publish_chunk_locked(&mut acc, chunk_idx, guard, base)?;
+        Ok(base)
+    }
+
+    /// Attach a page-aligned sub-slice of a shared per-chunk slab to `chunk_idx`,
+    /// running `init_slot` on every slot BEFORE publishing the chunk pointer.
+    pub(crate) fn attach_slab_chunk_with(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+        mut init_slot: impl FnMut(*mut T, usize),
+    ) -> Result<*mut T, HostError> {
+        self.attach_slab_chunk_impl(chunk_idx, slab, byte_offset, byte_len, Some(&mut init_slot))
+    }
+
+    /// Attach a page-aligned sub-slice of a shared per-chunk slab to `chunk_idx`
+    /// with every slot all-zero bytes. When the host guarantees zero-filled
+    /// regions (`Host::alloc_region_zero_filled`), no slot is written.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::ensure_zeroed_chunk`]: the all-zero bit pattern
+    /// must be a valid `T` equal to the slot's initial value.
+    pub(crate) unsafe fn attach_slab_zeroed_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<*mut T, HostError> {
+        if host().alloc_region_zero_filled() {
+            return self.attach_slab_chunk_impl(chunk_idx, slab, byte_offset, byte_len, None);
+        }
+        self.attach_slab_chunk_impl(
+            chunk_idx,
+            slab,
+            byte_offset,
+            byte_len,
+            Some(&mut |slot_ptr: *mut T, _| {
+                // SAFETY: fresh unshared slot; all-zero bytes are a valid `T` (caller contract).
+                unsafe { ptr::write_bytes(slot_ptr, 0, 1) }
+            }),
+        )
+    }
+
+    fn attach_slab_chunk_impl(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+        init_slot: Option<&mut dyn FnMut(*mut T, usize)>,
+    ) -> Result<*mut T, HostError> {
+        assert!(
+            chunk_idx < MAX_CHUNKS,
+            "chunk_idx {chunk_idx} exceeds MAX_CHUNKS ({MAX_CHUNKS})"
+        );
+        let mut acc = self.regions.lock().unwrap();
+        assert!(
+            self.chunk_ptr(chunk_idx).is_null(),
+            "cannot attach slab slice to already-present chunk {chunk_idx}"
+        );
+
+        let slab_region = slab.region();
+        let required = self
+            .chunk_len
+            .checked_mul(core::mem::size_of::<T>())
+            .expect("chunk byte length overflow");
+        assert!(
+            byte_offset.is_multiple_of(crate::persist::SNAPSHOT_PAGE_SIZE),
+            "slab byte_offset {byte_offset} not page-aligned"
+        );
+        assert!(
+            byte_offset
+                .checked_add(byte_len)
+                .is_some_and(|end| end <= slab_region.len),
+            "slab slice {byte_offset}..+{byte_len} exceeds region len {}",
+            slab_region.len
+        );
+        assert!(
+            byte_len >= required,
+            "slab slice len ({byte_len}) < required ({required})"
+        );
+        let slice_base = slab_region.base + byte_offset;
+        assert!(slice_base != 0, "slab slice base is null");
+        let align = core::mem::align_of::<T>();
+        assert!(
+            slice_base.is_multiple_of(align),
+            "slab slice base {slice_base:#x} not aligned to {align}"
+        );
+
+        let base = slice_base as *mut T;
+        if let Some(init_slot) = init_slot {
+            for i in 0..self.chunk_len {
+                // SAFETY: `base` points to freshly allocated, non-null, exclusively
+                // owned sub-slice memory of at least `chunk_len * size_of::<T>()`
+                // bytes, aligned to `align_of::<T>()`, not yet published.
+                unsafe {
+                    init_slot(base.add(i), i);
+                }
+            }
+        }
+
+        self.publish_chunk_backing_locked(
+            &mut acc,
+            chunk_idx,
+            ChunkBacking::Shared {
+                slab,
+                byte_offset,
+                byte_len,
+            },
+            base,
+        )?;
         Ok(base)
     }
 
@@ -622,9 +788,9 @@ impl<T> ChunkedArray<T> {
 
         for staged in chunks {
             let chunk_idx = staged.chunk_idx;
-            let region = staged.into_guard().disarm();
-            let base = region.base as *mut T;
-            let prev = acc.chunks.insert(chunk_idx, region);
+            let guard = staged.into_guard();
+            let base = guard.region().base as *mut T;
+            let prev = acc.chunks.insert(chunk_idx, ChunkBacking::Owned(guard));
             debug_assert!(prev.is_none(), "duplicate staged chunk_idx {chunk_idx}");
             if chunk_idx < DIRECT_CHUNKS {
                 self.direct[chunk_idx].store(base, Ordering::Release);
@@ -658,8 +824,18 @@ impl<T> ChunkedArray<T> {
         guard: RegionGuard,
         base: *mut T,
     ) -> Result<(), HostError> {
+        self.publish_chunk_backing_locked(acc, chunk_idx, ChunkBacking::Owned(guard), base)
+    }
+
+    fn publish_chunk_backing_locked(
+        &self,
+        acc: &mut RegionAccounting,
+        chunk_idx: usize,
+        backing: ChunkBacking,
+        base: *mut T,
+    ) -> Result<(), HostError> {
         if chunk_idx < DIRECT_CHUNKS {
-            acc.chunks.insert(chunk_idx, guard.disarm());
+            acc.chunks.insert(chunk_idx, backing);
             self.direct[chunk_idx].store(base, Ordering::Release);
             return Ok(());
         }
@@ -669,7 +845,7 @@ impl<T> ChunkedArray<T> {
         let l2_idx = chunk_idx & RADIX_MASK;
         let l2_ptr = self.ensure_l2_locked(acc, l1_ptr, l1_idx)?;
 
-        acc.chunks.insert(chunk_idx, guard.disarm());
+        acc.chunks.insert(chunk_idx, backing);
         // SAFETY: `l2_ptr` is initialized and owned by `self` until drop.
         unsafe {
             (*l2_ptr).ptrs[l2_idx].store(base, Ordering::Release);
@@ -746,11 +922,11 @@ impl<T> ChunkedArray<T> {
         Ok(ptr)
     }
 
-    /// Detach `chunk_idx` from the lock-free spine and return its [`HostRegion`]
-    /// so the caller can release it to [`Host`] AFTER quiescence.
-    pub(crate) fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
+    /// Detach `chunk_idx` from the lock-free spine and return its [`ChunkBacking`]
+    /// so the caller can drop/release it to [`Host`] AFTER quiescence.
+    pub(crate) fn detach_chunk(&self, chunk_idx: usize) -> Option<ChunkBacking> {
         let mut acc = self.regions.lock().unwrap();
-        let region = acc.chunks.remove(&chunk_idx)?;
+        let backing = acc.chunks.remove(&chunk_idx)?;
         if chunk_idx < DIRECT_CHUNKS {
             self.direct[chunk_idx].store(ptr::null_mut(), Ordering::Release);
         } else {
@@ -767,18 +943,34 @@ impl<T> ChunkedArray<T> {
                 }
             }
         }
-        Some(region)
+        Some(backing)
     }
 
     /// Return the [`HostRegion`] backing `chunk_idx`, if currently present.
     pub(crate) fn chunk_region(&self, chunk_idx: usize) -> Option<HostRegion> {
-        self.regions.lock().unwrap().chunks.get(&chunk_idx).copied()
+        self.regions
+            .lock()
+            .unwrap()
+            .chunks
+            .get(&chunk_idx)
+            .map(ChunkBacking::region)
+    }
+
+    /// Return the [`HostRegion`] slice and its starting 4 KiB page offset
+    /// inside the underlying host region, if currently present.
+    pub(crate) fn chunk_region_with_offset(&self, chunk_idx: usize) -> Option<(HostRegion, usize)> {
+        self.regions
+            .lock()
+            .unwrap()
+            .chunks
+            .get(&chunk_idx)
+            .map(|b| (b.region(), b.page_offset_in_region()))
     }
 
     /// Total bytes currently held from [`Host`] (data chunks + radix nodes).
     pub(crate) fn allocated_bytes(&self) -> usize {
         let acc = self.regions.lock().unwrap();
-        let data: usize = acc.chunks.values().map(|r| r.len).sum();
+        let data: usize = acc.chunks.values().map(ChunkBacking::byte_len).sum();
         let l1 = acc.l1_region.map_or(0, |r| r.len);
         let l2: usize = acc.l2_regions.values().map(|r| r.len).sum();
         data + l1 + l2
@@ -810,10 +1002,8 @@ impl<T> ChunkedArray<T> {
             slot.store(ptr::null_mut(), Ordering::Release);
         }
         self.overflow.store(ptr::null_mut(), Ordering::Release);
+        acc.chunks.clear();
         if let Some(h) = rvisor_kernel_core::try_host() {
-            for (_, region) in acc.chunks.drain() {
-                let _ = h.release_region(region.id);
-            }
             for (_, region) in acc.l2_regions.drain() {
                 let _ = h.release_region(region.id);
             }
@@ -821,7 +1011,6 @@ impl<T> ChunkedArray<T> {
                 let _ = h.release_region(region.id);
             }
         } else {
-            acc.chunks.clear();
             acc.l2_regions.clear();
             acc.l1_region = None;
         }
@@ -836,6 +1025,26 @@ impl<A: AtomicRow> ChunkedArray<A> {
             return unsafe { self.ensure_zeroed_chunk(chunk_idx) };
         }
         self.ensure_chunk_with(chunk_idx, |slot_ptr, _| {
+            // SAFETY: fresh unshared region slot.
+            unsafe { ptr::write(slot_ptr, A::new_zeroed()) }
+        })
+    }
+
+    /// Attach a shared-slab sub-slice for `chunk_idx` with every slot `A::new_zeroed()`.
+    pub(crate) fn attach_slab_atomic_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<*mut A, HostError> {
+        if is_atomic_zero_fill_init::<A>() {
+            // SAFETY: the crate certifies all-zero bytes as `A::new_zeroed()`.
+            return unsafe {
+                self.attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len)
+            };
+        }
+        self.attach_slab_chunk_with(chunk_idx, slab, byte_offset, byte_len, |slot_ptr, _| {
             // SAFETY: fresh unshared region slot.
             unsafe { ptr::write(slot_ptr, A::new_zeroed()) }
         })
@@ -858,19 +1067,40 @@ impl<T: Plain> ChunkedArray<UnsafeCell<T>> {
             unsafe { ptr::write(slot_ptr, UnsafeCell::new(T::zeroed())) }
         })
     }
+
+    /// Attach a shared-slab sub-slice for `chunk_idx` with every slot `T::zeroed()`.
+    pub(crate) fn attach_slab_plain_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<*mut UnsafeCell<T>, HostError> {
+        if is_plain_zero_fill_init::<T>() {
+            // SAFETY: the crate certifies all-zero bytes as `T::zeroed()`, and
+            // `UnsafeCell<T>` has the layout of `T`.
+            return unsafe {
+                self.attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len)
+            };
+        }
+        self.attach_slab_chunk_with(chunk_idx, slab, byte_offset, byte_len, |slot_ptr, _| {
+            // SAFETY: fresh unshared region slot.
+            unsafe { ptr::write(slot_ptr, UnsafeCell::new(T::zeroed())) }
+        })
+    }
 }
 
 impl<T> Drop for ChunkedArray<T> {
     fn drop(&mut self) {
+        let acc = self.regions.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Dropping `ChunkBacking` releases owned regions and decrements shared
+        // slab refcounts (releasing the slab once its last reference drops).
+        acc.chunks.clear();
         // Skip host calls only if no Host was ever installed (defensive);
         // normally every allocated region is cleanly returned to `Host`.
         let Some(h) = rvisor_kernel_core::try_host() else {
             return;
         };
-        let acc = self.regions.get_mut().unwrap_or_else(|e| e.into_inner());
-        for (_, region) in acc.chunks.drain() {
-            let _ = h.release_region(region.id);
-        }
         for (_, region) in acc.l2_regions.drain() {
             let _ = h.release_region(region.id);
         }
