@@ -31,7 +31,9 @@ use crate::capture::{
     LazyBackedRange, SnapshotEngine, SnapshotLineage, TableLineage, hash_dir_and_free,
 };
 use crate::error::SnapshotError;
-use crate::extent_tree::{ExtentBacking, ExtentTreeReader, shared_anon_raw_id};
+use crate::extent_tree::{
+    ExtentBacking, ExtentTreeReader, is_shared_anon_object_id, shared_anon_raw_id,
+};
 use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex};
 use crate::profile::{BlobProfile, BlobProfileRecorder};
 use crate::schema::SchemaRegistry;
@@ -877,8 +879,14 @@ impl SnapshotEngine {
                 // SnapshotExtentBacking. Each shared-anonymous object is restored ONCE and
                 // tracked in `lazy_backing_files` + `lineage.shared_anon_fcs` so every
                 // address space referencing it shares the exact same `Handle<FileContent>`.
-                let mut fc_by_oid: HashMap<u64, Handle<FileContent>> = HashMap::new();
+                let mut fc_by_oid: HashMap<u64, (Handle<FileContent>, u64)> = HashMap::new();
                 for fc_desc in &manifest.file_contents {
+                    if fc_by_oid.contains_key(&fc_desc.object_id) {
+                        return Err(SnapshotError::InvalidManifest(format!(
+                            "duplicate FileContentDesc object_id {:#x}",
+                            fc_desc.object_id
+                        )));
+                    }
                     let max_file_pages = fc_desc.size.div_ceil(PAGE_SIZE_U64);
                     let backing = Arc::new(
                         SnapshotExtentBacking::new(
@@ -920,7 +928,7 @@ impl SnapshotEngine {
                             )?;
                         }
                     }
-                    fc_by_oid.insert(fc_desc.object_id, fc_handle);
+                    fc_by_oid.insert(fc_desc.object_id, (fc_handle, fc_desc.size));
                     backings.push(backing);
                     if max_file_pages > 0 {
                         lineage.lazy_backed_objects.insert(fc_desc.object_id);
@@ -954,6 +962,42 @@ impl SnapshotEngine {
                             continue;
                         }
                         let prot = Prot(vma.prot);
+                        if let Some(fid) = vma.file_object_id
+                            && is_shared_anon_object_id(fid)
+                        {
+                            if !vma_flags.is_shared() {
+                                return Err(SnapshotError::InvalidManifest(format!(
+                                    "non-MAP_SHARED VMA [{:#x}..{:#x}) references shared_anon object_id {fid:#x}",
+                                    vma.start,
+                                    vma.start.saturating_add(vma.len),
+                                )));
+                            }
+                            let Some(&(_, fc_size)) = fc_by_oid.get(&fid) else {
+                                return Err(SnapshotError::InvalidManifest(format!(
+                                    "VMA [{:#x}..{:#x}) references missing shared_anon object_id {fid:#x}",
+                                    vma.start,
+                                    vma.start.saturating_add(vma.len),
+                                )));
+                            };
+                            let end = vma.file_offset.checked_add(vma.len).ok_or_else(|| {
+                                SnapshotError::InvalidManifest(format!(
+                                    "shared_anon VMA [{:#x}..{:#x}) file_offset {:#x} + len {:#x} overflows u64",
+                                    vma.start,
+                                    vma.start.saturating_add(vma.len),
+                                    vma.file_offset,
+                                    vma.len,
+                                ))
+                            })?;
+                            if end > fc_size {
+                                return Err(SnapshotError::InvalidManifest(format!(
+                                    "shared_anon VMA [{:#x}..{:#x}) range [{:#x}..{:#x}) exceeds FileContent size {fc_size:#x} for object_id {fid:#x}",
+                                    vma.start,
+                                    vma.start.saturating_add(vma.len),
+                                    vma.file_offset,
+                                    end,
+                                )));
+                            }
+                        }
                         // MAP_SHARED file-backed and shared-anonymous VMAs bind directly to the
                         // single restored `FileContent` so all sharing address spaces observe
                         // each other's writes immediately.
@@ -962,7 +1006,7 @@ impl SnapshotEngine {
                         // fallback to `fid` below.
                         if vma_flags.is_shared()
                             && let Some(fid) = vma.file_object_id
-                            && let Some(&fc_handle) = fc_by_oid.get(&fid)
+                            && let Some(&(fc_handle, _)) = fc_by_oid.get(&fid)
                         {
                             mm.mmap_file(
                                 thread,

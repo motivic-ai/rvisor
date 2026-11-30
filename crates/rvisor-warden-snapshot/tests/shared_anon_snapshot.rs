@@ -25,10 +25,11 @@ use rvisor_kernel_task::{ClockRebase, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, ExtentBacking, ExtentTreeConfig, ExtentTreeWriter,
-    ExtentUpdate, HostResourceRebuilder, LogicalPageRange, MemorySpaceDesc, RebuildContext,
-    RestoreInput, RestoreOptions, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SchemaRegistry,
-    SnapshotEngine, SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts,
-    VmaSnapshotDesc, address_space_object_id, is_shared_anon_object_id,
+    ExtentUpdate, FileContentDesc, HostResourceRebuilder, LogicalPageRange, MemorySpaceDesc,
+    RebuildContext, RestoreInput, RestoreOptions, SNAPSHOT_MANIFEST_VERSION, SavedClocks,
+    SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode,
+    SnapshotParts, VmaSnapshotDesc, address_space_object_id, file_content_object_id,
+    is_shared_anon_object_id, shared_anon_object_id,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
@@ -1136,4 +1137,252 @@ fn restore_error_cleans_up_shared_anon_file_contents_without_leaks() {
     src.mm.destroy_address_space(&thread, as_a).unwrap();
     drop(src.mm);
     assert_eq!(src.pool.live_frames(), 0);
+}
+
+fn commit_manifest_with_memory(
+    store: &Arc<dyn BlobStore>,
+    job_seq: u64,
+    file_contents: Vec<FileContentDesc>,
+    memory_spaces: Vec<MemorySpaceDesc>,
+) -> rvisor_blob::BlobId {
+    let writer = ExtentTreeWriter::new(store.as_ref(), ExtentTreeConfig::default()).unwrap();
+    let (tree_root, _) = writer.apply_updates(None, &[]).unwrap();
+    let manifest = SnapshotManifest {
+        format_version: SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 1,
+        min_build: 1,
+        arch: HostArch::Arm64,
+        job_id: job(job_seq),
+        parts: SnapshotParts::MEMORY,
+        mode: SnapshotMode::Full,
+        durable: true,
+        family_id: 1,
+        parent_manifest: None,
+        sandbox_epoch: 1,
+        saved_clocks: SavedClocks::default(),
+        table_entries: Vec::new(),
+        memory_tree_root: Some(tree_root),
+        memory_spaces,
+        file_contents,
+        fs_roots: Vec::new(),
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: Vec::new(),
+        guest_cpu: None,
+    };
+    manifest.commit(store.as_ref()).unwrap().0
+}
+
+fn assert_restore_invalid_manifest_no_leaks(
+    store: &Arc<dyn BlobStore>,
+    manifest_id: &rvisor_blob::BlobId,
+) {
+    let dst = TestSandbox::new();
+    let dst_thread = dst.quiescence.register();
+    let schema = SchemaRegistry::new();
+    let mut r_in = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &dst.clocks,
+        tasks: Some(&dst.tasks),
+        mm: Some(&dst.mm),
+        thread: Some(&dst_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let err =
+        SnapshotEngine::restore_snapshot(store, manifest_id, RestoreOptions::resume(1), &mut r_in)
+            .err()
+            .expect("expected InvalidManifest restore error");
+    assert!(
+        matches!(err, SnapshotError::InvalidManifest(_)),
+        "expected InvalidManifest, got {err:?}"
+    );
+    assert!(
+        dst.mm.platform().spaces.read().unwrap().is_empty(),
+        "rollback guard must destroy all restored address spaces on error"
+    );
+    drop(dst.mm);
+    assert_eq!(dst.pool.live_frames(), 0, "zero leaked frames on error");
+}
+
+#[test]
+fn restore_rejects_missing_shared_anon_file_object_id() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let valid_oid = shared_anon_object_id(1);
+    let missing_oid = shared_anon_object_id(99);
+    let manifest_id = commit_manifest_with_memory(
+        &store,
+        701,
+        vec![FileContentDesc {
+            object_id: valid_oid,
+            size: PAGE_SIZE_U64,
+        }],
+        vec![
+            MemorySpaceDesc {
+                object_id: address_space_object_id(1),
+                brk_start: 0,
+                brk_current: 0,
+                vmas: vec![VmaSnapshotDesc {
+                    start: 0x1000_0000,
+                    len: PAGE_SIZE_U64,
+                    prot: Prot::READ.union(Prot::WRITE).0,
+                    kind: MappingKind::Anonymous as u8,
+                    flags: MappingFlags::SHARED.union(MappingFlags::ANONYMOUS).0,
+                    file_object_id: Some(valid_oid),
+                    file_offset: 0,
+                }],
+            },
+            MemorySpaceDesc {
+                object_id: address_space_object_id(2),
+                brk_start: 0,
+                brk_current: 0,
+                vmas: vec![VmaSnapshotDesc {
+                    start: 0x1000_0000,
+                    len: PAGE_SIZE_U64,
+                    prot: Prot::READ.union(Prot::WRITE).0,
+                    kind: MappingKind::Anonymous as u8,
+                    flags: MappingFlags::SHARED.union(MappingFlags::ANONYMOUS).0,
+                    file_object_id: Some(missing_oid),
+                    file_offset: 0,
+                }],
+            },
+        ],
+    );
+
+    assert_restore_invalid_manifest_no_leaks(&store, &manifest_id);
+}
+
+#[test]
+fn restore_rejects_non_shared_vma_referencing_shared_anon_object_id() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let shared_oid = shared_anon_object_id(1);
+    let manifest_id = commit_manifest_with_memory(
+        &store,
+        702,
+        vec![FileContentDesc {
+            object_id: shared_oid,
+            size: PAGE_SIZE_U64,
+        }],
+        vec![MemorySpaceDesc {
+            object_id: address_space_object_id(1),
+            brk_start: 0,
+            brk_current: 0,
+            vmas: vec![VmaSnapshotDesc {
+                start: 0x1000_0000,
+                len: PAGE_SIZE_U64,
+                prot: Prot::READ.union(Prot::WRITE).0,
+                kind: MappingKind::Anonymous as u8,
+                // Private (non-MAP_SHARED) VMA referencing a shared_anon object_id.
+                flags: MappingFlags::ANONYMOUS.0,
+                file_object_id: Some(shared_oid),
+                file_offset: 0,
+            }],
+        }],
+    );
+
+    assert_restore_invalid_manifest_no_leaks(&store, &manifest_id);
+}
+
+#[test]
+fn restore_rejects_out_of_bounds_and_overflowing_shared_anon_vma() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let shared_oid = shared_anon_object_id(1);
+
+    // Out-of-bounds: file_offset (1 page) + len (2 pages) > fc_desc.size (2 pages).
+    let oob_manifest_id = commit_manifest_with_memory(
+        &store,
+        703,
+        vec![FileContentDesc {
+            object_id: shared_oid,
+            size: 2 * PAGE_SIZE_U64,
+        }],
+        vec![MemorySpaceDesc {
+            object_id: address_space_object_id(1),
+            brk_start: 0,
+            brk_current: 0,
+            vmas: vec![VmaSnapshotDesc {
+                start: 0x1000_0000,
+                len: 2 * PAGE_SIZE_U64,
+                prot: Prot::READ.union(Prot::WRITE).0,
+                kind: MappingKind::Anonymous as u8,
+                flags: MappingFlags::SHARED.union(MappingFlags::ANONYMOUS).0,
+                file_object_id: Some(shared_oid),
+                file_offset: PAGE_SIZE_U64,
+            }],
+        }],
+    );
+    assert_restore_invalid_manifest_no_leaks(&store, &oob_manifest_id);
+
+    // Overflowing: file_offset (u64::MAX) + len (1 page) overflows u64.
+    let overflow_manifest_id = commit_manifest_with_memory(
+        &store,
+        704,
+        vec![FileContentDesc {
+            object_id: shared_oid,
+            size: 2 * PAGE_SIZE_U64,
+        }],
+        vec![MemorySpaceDesc {
+            object_id: address_space_object_id(1),
+            brk_start: 0,
+            brk_current: 0,
+            vmas: vec![VmaSnapshotDesc {
+                start: 0x1000_0000,
+                len: PAGE_SIZE_U64,
+                prot: Prot::READ.union(Prot::WRITE).0,
+                kind: MappingKind::Anonymous as u8,
+                flags: MappingFlags::SHARED.union(MappingFlags::ANONYMOUS).0,
+                file_object_id: Some(shared_oid),
+                file_offset: u64::MAX,
+            }],
+        }],
+    );
+    assert_restore_invalid_manifest_no_leaks(&store, &overflow_manifest_id);
+}
+
+#[test]
+fn restore_rejects_duplicate_file_content_object_id() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+
+    // Duplicate shared_anon FileContentDesc object_id.
+    let dup_shared_manifest_id = commit_manifest_with_memory(
+        &store,
+        705,
+        vec![
+            FileContentDesc {
+                object_id: shared_anon_object_id(1),
+                size: PAGE_SIZE_U64,
+            },
+            FileContentDesc {
+                object_id: shared_anon_object_id(1),
+                size: 2 * PAGE_SIZE_U64,
+            },
+        ],
+        Vec::new(),
+    );
+    assert_restore_invalid_manifest_no_leaks(&store, &dup_shared_manifest_id);
+
+    // Duplicate regular FileContentDesc object_id after a distinct entry.
+    let dup_file_manifest_id = commit_manifest_with_memory(
+        &store,
+        706,
+        vec![
+            FileContentDesc {
+                object_id: shared_anon_object_id(1),
+                size: PAGE_SIZE_U64,
+            },
+            FileContentDesc {
+                object_id: file_content_object_id(7),
+                size: PAGE_SIZE_U64,
+            },
+            FileContentDesc {
+                object_id: file_content_object_id(7),
+                size: PAGE_SIZE_U64,
+            },
+        ],
+        Vec::new(),
+    );
+    assert_restore_invalid_manifest_no_leaks(&store, &dup_file_manifest_id);
 }
