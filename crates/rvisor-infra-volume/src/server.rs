@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use rustls_pki_types::{CertificateDer, ServerName};
 use rvisor_protocol::BlobId;
 
 use crate::error::VolumeError;
@@ -86,6 +88,7 @@ pub struct VolumeServer {
     listener: Listener,
     bound: BoundAddress,
     service: Arc<VolumeService>,
+    tls_config: Option<Arc<ServerConfig>>,
 }
 
 impl VolumeServer {
@@ -103,6 +106,7 @@ impl VolumeServer {
                     listener: Listener::Tcp(listener),
                     bound: BoundAddress::Tcp(local),
                     service,
+                    tls_config: None,
                 })
             }
             #[cfg(unix)]
@@ -118,8 +122,27 @@ impl VolumeServer {
                     listener: Listener::Unix(listener, path.clone()),
                     bound: BoundAddress::Unix(path),
                     service,
+                    tls_config: None,
                 })
             }
+        }
+    }
+
+    /// Configure optional TLS 1.3 mTLS for accepted TCP connections.
+    ///
+    /// Fails closed with [`VolumeError::InvalidArgument`] if the server is bound to a Unix domain
+    /// socket so TLS configuration is never silently ignored.
+    pub fn with_tls_config(mut self, tls_config: Arc<ServerConfig>) -> Result<Self, VolumeError> {
+        match self.listener {
+            Listener::Tcp(_) => {
+                self.tls_config = Some(tls_config);
+                Ok(self)
+            }
+            #[cfg(unix)]
+            Listener::Unix(_, _) => Err(VolumeError::InvalidArgument(
+                "TLS configuration is only supported for TCP listeners, not Unix domain sockets"
+                    .into(),
+            )),
         }
     }
 
@@ -163,7 +186,7 @@ impl VolumeServer {
     /// Run the accept loop on the current thread until the stop flag (never set here) triggers.
     pub fn serve_forever(self) -> Result<(), VolumeError> {
         let stop = Arc::new(AtomicBool::new(false));
-        run_accept_loop(self.listener, self.service, stop)
+        run_accept_loop(self.listener, self.service, self.tls_config, stop)
     }
 
     /// Spawn the accept loop on a background thread and return a drop-stopping handle.
@@ -173,10 +196,11 @@ impl VolumeServer {
         let bound = self.bound.clone();
         let listener = self.listener;
         let service = self.service;
+        let tls_config = self.tls_config;
         let join = thread::Builder::new()
             .name("rvisor-volume-server".into())
             .spawn(move || {
-                let _ = run_accept_loop(listener, service, stop_bg);
+                let _ = run_accept_loop(listener, service, tls_config, stop_bg);
             })
             .expect("spawn volume server thread");
         VolumeServerHandle {
@@ -221,20 +245,45 @@ impl Drop for VolumeServerHandle {
 fn run_accept_loop(
     listener: Listener,
     service: Arc<VolumeService>,
+    tls_config: Option<Arc<ServerConfig>>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), VolumeError> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         match &listener {
             Listener::Tcp(tcp) => match tcp.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, _peer)) => {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_nodelay(true);
                     let svc = Arc::clone(&service);
                     let stop_conn = Arc::clone(&stop);
-                    if let Ok(h) = thread::Builder::new()
-                        .name("rvisor-vol-conn".into())
-                        .spawn(move || handle_connection(ClientStream::Tcp(stream), svc, stop_conn))
+                    let tls = tls_config.clone();
+                    if let Ok(h) =
+                        thread::Builder::new()
+                            .name("rvisor-vol-conn".into())
+                            .spawn(move || {
+                                let server_stream = match tls {
+                                    Some(cfg) => {
+                                        let Ok(mut conn) = ServerConnection::new(cfg) else {
+                                            return;
+                                        };
+                                        if complete_server_handshake(
+                                            &mut conn,
+                                            &mut stream,
+                                            &stop_conn,
+                                        )
+                                        .is_err()
+                                        {
+                                            return;
+                                        }
+                                        ServerStream::TcpTls(Box::new(StreamOwned::new(
+                                            conn, stream,
+                                        )))
+                                    }
+                                    None => ServerStream::Tcp(stream),
+                                };
+                                handle_connection(server_stream, svc, stop_conn);
+                            })
                     {
                         workers.push(h);
                     }
@@ -255,7 +304,7 @@ fn run_accept_loop(
                         thread::Builder::new()
                             .name("rvisor-vol-conn".into())
                             .spawn(move || {
-                                handle_connection(ClientStream::Unix(stream), svc, stop_conn)
+                                handle_connection(ServerStream::Unix(stream), svc, stop_conn)
                             })
                     {
                         workers.push(h);
@@ -285,7 +334,58 @@ fn run_accept_loop(
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn handle_connection(mut stream: ClientStream, service: Arc<VolumeService>, stop: Arc<AtomicBool>) {
+fn complete_server_handshake(
+    conn: &mut ServerConnection,
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let deadline = Instant::now() + FRAME_IO_TIMEOUT;
+    stream.set_read_timeout(Some(IDLE_POLL_TIMEOUT))?;
+    stream.set_write_timeout(Some(FRAME_IO_TIMEOUT))?;
+    while conn.is_handshaking() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "volume server shutting down during TLS handshake",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "volume server TLS handshake timed out",
+            ));
+        }
+        match conn.complete_io(stream) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn complete_client_handshake(
+    conn: &mut ClientConnection,
+    stream: &mut TcpStream,
+) -> io::Result<()> {
+    while conn.is_handshaking() {
+        match conn.complete_io(stream) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn handle_connection(mut stream: ServerStream, service: Arc<VolumeService>, stop: Arc<AtomicBool>) {
     let _ = stream.set_write_timeout(Some(FRAME_IO_TIMEOUT));
     while !stop.load(Ordering::Relaxed) {
         // Wait for the first byte of the next frame using a short timeout so server shutdown
@@ -342,16 +442,18 @@ fn handle_connection(mut stream: ClientStream, service: Arc<VolumeService>, stop
     }
 }
 
-enum ClientStream {
+enum ServerStream {
     Tcp(TcpStream),
+    TcpTls(Box<StreamOwned<ServerConnection, TcpStream>>),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
-impl ClientStream {
+impl ServerStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::TcpTls(s) => s.get_ref().set_read_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(dur),
         }
@@ -360,6 +462,65 @@ impl ClientStream {
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(dur),
+            Self::TcpTls(s) => s.get_ref().set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for ServerStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::TcpTls(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ServerStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::TcpTls(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::TcpTls(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+enum ClientStream {
+    Tcp(TcpStream),
+    TcpTls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl ClientStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::TcpTls(s) => s.get_ref().set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            Self::TcpTls(s) => s.get_ref().set_write_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_write_timeout(dur),
         }
@@ -370,6 +531,7 @@ impl Read for ClientStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            Self::TcpTls(s) => s.read(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
         }
@@ -380,6 +542,7 @@ impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
+            Self::TcpTls(s) => s.write(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.write(buf),
         }
@@ -388,6 +551,7 @@ impl Write for ClientStream {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            Self::TcpTls(s) => s.flush(),
             #[cfg(unix)]
             Self::Unix(s) => s.flush(),
         }
@@ -419,6 +583,65 @@ impl VolumeClient {
             stream: ClientStream::Tcp(stream),
             next_corr_id: 1,
         })
+    }
+
+    /// Connect to a TCP `rvisor-infra-volume` endpoint over TLS 1.3 mTLS, completing the TLS
+    /// handshake before returning.
+    pub fn connect_tcp_tls(
+        addr: SocketAddr,
+        server_name: ServerName<'static>,
+        tls_config: Arc<ClientConfig>,
+    ) -> Result<Self, VolumeError> {
+        let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        let mut conn = ClientConnection::new(tls_config, server_name)
+            .map_err(|e| VolumeError::Io(io::Error::other(e)))?;
+        complete_client_handshake(&mut conn, &mut stream)?;
+        Ok(Self {
+            stream: ClientStream::TcpTls(Box::new(StreamOwned::new(conn, stream))),
+            next_corr_id: 1,
+        })
+    }
+
+    /// Connect to a TCP `rvisor-infra-volume` endpoint over TLS 1.3 mTLS with a connect and
+    /// handshake timeout.
+    ///
+    /// Rejects zero durations with [`VolumeError::InvalidArgument`] and applies `timeout` to both
+    /// the TCP connect and the socket read/write timeouts before running the TLS handshake so
+    /// peer-certificate rejection surfaces immediately at connect time.
+    pub fn connect_tcp_tls_timeout(
+        addr: SocketAddr,
+        timeout: Duration,
+        server_name: ServerName<'static>,
+        tls_config: Arc<ClientConfig>,
+    ) -> Result<Self, VolumeError> {
+        if timeout.is_zero() {
+            return Err(VolumeError::InvalidArgument(
+                "volume server connect timeout must be non-zero".into(),
+            ));
+        }
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let mut conn = ClientConnection::new(tls_config, server_name)
+            .map_err(|e| VolumeError::Io(io::Error::other(e)))?;
+        complete_client_handshake(&mut conn, &mut stream)?;
+        Ok(Self {
+            stream: ClientStream::TcpTls(Box::new(StreamOwned::new(conn, stream))),
+            next_corr_id: 1,
+        })
+    }
+
+    /// Return the peer certificate chain presented by the server on a TLS connection, or `None`
+    /// for plaintext TCP / Unix connections.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        match &self.stream {
+            ClientStream::TcpTls(s) => s.conn.peer_certificates(),
+            ClientStream::Tcp(_) => None,
+            #[cfg(unix)]
+            ClientStream::Unix(_) => None,
+        }
     }
 
     /// Connect to a Unix domain socket `rvisor-infra-volume` endpoint.
