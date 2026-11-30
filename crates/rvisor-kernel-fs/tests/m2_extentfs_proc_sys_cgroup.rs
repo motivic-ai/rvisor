@@ -1478,6 +1478,85 @@ fn procfs_system_files_cpuinfo_meminfo_uptime_version_stat_loadavg_mounts_filesy
 }
 
 #[test]
+fn procfs_arm64_cpuinfo_features_match_guest_view_and_omit_hidden_bits() {
+    use rvisor_kernel_arch::arm64::{CpuFeatures, hwcap, hwcap2};
+
+    fn arm64_features_line(hwcap_bits: u64, hwcap2_bits: u64) -> String {
+        let env = TestEnv::new();
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+            .unwrap();
+        let _proc = env
+            .vfs
+            .mount_procfs(
+                &env.thread,
+                env.fs_ctx,
+                b"/proc",
+                ProcFsConfig {
+                    num_cpus: 1,
+                    arch: ProcArch::Aarch64,
+                    arm64_hwcap: hwcap_bits,
+                    arm64_hwcap2: hwcap2_bits,
+                    ..ProcFsConfig::default()
+                },
+            )
+            .unwrap();
+        let cpuinfo = env.read_to_string(b"/proc/cpuinfo").unwrap();
+        let line = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("Features\t:"))
+            .expect("missing Features line in /proc/cpuinfo");
+        line.strip_prefix("Features\t:").unwrap().trim().to_string()
+    }
+
+    // 1. Default / zero bits -> empty Features list.
+    assert_eq!(arm64_features_line(0, 0), "");
+
+    // 2. All bits set via `CpuFeatures::guest_view()` -> exact allowlisted names in bit order.
+    let all_guest = CpuFeatures {
+        hwcap: u64::MAX,
+        hwcap2: u64::MAX,
+        ..CpuFeatures::default()
+    }
+    .guest_view();
+    let all_features = arm64_features_line(all_guest.hwcap, all_guest.hwcap2);
+    assert_eq!(
+        all_features,
+        "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp \
+         asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm \
+         dit uscat ilrcpc flagm dcpodp flagm2 frint i8mm bf16 dgh"
+    );
+    let tokens: Vec<&str> = all_features.split_whitespace().collect();
+    for forbidden in [
+        "sve", "sve2", "paca", "pacg", "bti", "mte", "cpuid", "ssbs", "sb", "sme", "rng", "mops",
+    ] {
+        assert!(
+            !tokens.contains(&forbidden),
+            "forbidden feature {forbidden:?} leaked into /proc/cpuinfo: {all_features}"
+        );
+    }
+
+    // 3. Even if unmasked hidden bits are passed directly to `ProcFsConfig`, none are emitted.
+    let hidden_hwcap =
+        hwcap::CPUID | hwcap::SVE | hwcap::SSBS | hwcap::SB | hwcap::PACA | hwcap::PACG;
+    let hidden_hwcap2 =
+        hwcap2::SVE2 | hwcap2::RNG | hwcap2::BTI | hwcap2::MTE | hwcap2::SME | hwcap2::MOPS;
+    assert_eq!(arm64_features_line(hidden_hwcap, hidden_hwcap2), "");
+
+    // 4. Mixed allowed + hidden bits -> only allowed bits appear, in Linux bit order.
+    let mixed = CpuFeatures {
+        hwcap: hwcap::FP | hwcap::ASIMD | hwcap::CRC32 | hwcap::ATOMICS | hidden_hwcap,
+        hwcap2: hwcap2::FRINT | hwcap2::BF16 | hidden_hwcap2,
+        ..CpuFeatures::default()
+    }
+    .guest_view();
+    assert_eq!(
+        arm64_features_line(mixed.hwcap, mixed.hwcap2),
+        "fp asimd crc32 atomics frint bf16"
+    );
+}
+
+#[test]
 fn procfs_dynamic_per_pid_self_stat_52_fields_fd_maps_stale_enoent_and_bounded_reclaim() {
     let mut env = TestEnv::new();
     env.vfs
@@ -4809,6 +4888,306 @@ fn audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak() {
         }
     }
     assert_eq!(stress_pool.live_frames(), 0);
+    assert_eq!(held_lock_count(), 0);
+}
+
+#[test]
+fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o755)
+        .unwrap();
+    let procfs = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+
+    // Create main process (PID 1, TID 1), a worker thread in the same thread group (TID 2),
+    // and a separate process (PID 3, TID 3).
+    let init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+    let pid1 = init.tid;
+    assert_eq!(pid1, 1);
+    env.tasks.set_comm(init.task, b"cuda_host");
+
+    let worker = env
+        .tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &env.thread)
+        .unwrap();
+    let tid2 = worker.tid;
+    assert_eq!(tid2, 2);
+
+    let other = env
+        .tasks
+        .fork_process(&init.owner, ForkOptions::default(), &env.thread)
+        .unwrap();
+    let pid3 = other.tid;
+    assert_eq!(pid3, 3);
+    env.tasks.set_comm(other.task, b"other_proc");
+
+    with_proc_tgid(pid1, || {
+        // Initial worker comm was inherited from parent by `clone_thread`.
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/2/comm").unwrap(),
+            "cuda_host\n"
+        );
+
+        // `stat` and `fstat` on `/proc/self/task`, `/proc/self/task/<tid>`, and `.../comm`.
+        let st_task_dir = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/proc/self/task")
+            .unwrap();
+        assert_eq!(st_task_dir.mode & S_IFMT, S_IFDIR);
+        let st_tid_dir = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/proc/self/task/2")
+            .unwrap();
+        assert_eq!(st_tid_dir.mode & S_IFMT, S_IFDIR);
+        let st_comm = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/proc/self/task/2/comm")
+            .unwrap();
+        assert_eq!(st_comm.mode & S_IFMT, S_IFREG);
+
+        // Exact `libcuda.so` open flags: `O_WRONLY | O_CREAT | O_TRUNC`, mode 0666.
+        let fd = env
+            .vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/proc/self/task/2/comm",
+                OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC,
+                0o666,
+            )
+            .unwrap();
+        let fst_comm = env.vfs.fstat(&env.thread, &env.fds, fd).unwrap();
+        assert_eq!(fst_comm.mode & S_IFMT, S_IFREG);
+        let written = env
+            .vfs
+            .write(&env.thread, &env.fds, fd, b"cuda00001400006")
+            .unwrap();
+        assert_eq!(written, 15);
+        env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+
+        // Reading via `/proc/self/task/2/comm` and `/proc/1/task/2/comm` reflects the new name,
+        // while the main thread's `comm` is untouched.
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/2/comm").unwrap(),
+            "cuda00001400006\n"
+        );
+        assert_eq!(
+            env.read_to_string(b"/proc/1/task/2/comm").unwrap(),
+            "cuda00001400006\n"
+        );
+        assert_eq!(
+            env.read_to_string(b"/proc/self/comm").unwrap(),
+            "cuda_host\n"
+        );
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/1/comm").unwrap(),
+            "cuda_host\n"
+        );
+        let raw_comm = env.tasks.comm(worker.task);
+        assert_eq!(&raw_comm[..15], b"cuda00001400006");
+        assert_eq!(raw_comm[15], 0);
+
+        // Truncation of >15-byte names and stripping of trailing `\n`, plus `O_RDWR`.
+        let rw_fd = env
+            .vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/proc/self/task/2/comm",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        env.vfs
+            .write(&env.thread, &env.fds, rw_fd, b"0123456789abcdef_overflow\n")
+            .unwrap();
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/2/comm").unwrap(),
+            "0123456789abcde\n"
+        );
+        env.vfs
+            .write(&env.thread, &env.fds, rw_fd, b"short_name\n")
+            .unwrap();
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/2/comm").unwrap(),
+            "short_name\n"
+        );
+
+        // `/proc/self/task/2/stat` and `/proc/self/task/2/status` report TID 2 and its comm.
+        let stat_line = env.read_to_string(b"/proc/self/task/2/stat").unwrap();
+        assert!(stat_line.starts_with("2 (short_name) "));
+        let status = env.read_to_string(b"/proc/self/task/2/status").unwrap();
+        assert!(status.contains("Name:\tshort_name\n"));
+        assert!(status.contains("Tgid:\t1\n"));
+        assert!(status.contains("Pid:\t2\n"));
+
+        // `readdir` on `/proc/self/task` lists live TIDs [1, 2]; `/proc/self/task/2` lists
+        // `comm`, `stat`, `status`.
+        let task_entries = env.readdir_names(b"/proc/self/task").unwrap();
+        assert!(task_entries.contains(&"1".to_string()));
+        assert!(task_entries.contains(&"2".to_string()));
+        assert!(!task_entries.contains(&"3".to_string()));
+
+        let tid_entries = env.readdir_names(b"/proc/self/task/2").unwrap();
+        assert!(tid_entries.contains(&"comm".to_string()));
+        assert!(tid_entries.contains(&"stat".to_string()));
+        assert!(tid_entries.contains(&"status".to_string()));
+
+        // Nonexistent TID and TID from another process MUST return `ENOENT`, and
+        // `O_CREAT` on a non-existent file under an existing TID dir returns `EACCES`.
+        assert_eq!(
+            env.vfs
+                .open(
+                    &env.thread,
+                    env.fs_ctx,
+                    &env.fds,
+                    b"/proc/self/task/999/comm",
+                    OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC,
+                    0o666,
+                )
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            env.vfs
+                .open(
+                    &env.thread,
+                    env.fs_ctx,
+                    &env.fds,
+                    b"/proc/self/task/2/nonexistent",
+                    OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC,
+                    0o666,
+                )
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            env.vfs
+                .open(
+                    &env.thread,
+                    env.fs_ctx,
+                    &env.fds,
+                    b"/proc/self/task/3/comm",
+                    OpenFlags::RDONLY,
+                    0,
+                )
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            env.vfs
+                .stat(&env.thread, env.fs_ctx, b"/proc/1/task/3")
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+
+        // Same-thread-group write via explicit `/proc/1/task/2/comm` succeeds.
+        env.write_all(b"/proc/1/task/2/comm", b"same_tg_ok\n")
+            .unwrap();
+        assert_eq!(
+            env.read_to_string(b"/proc/1/task/2/comm").unwrap(),
+            "same_tg_ok\n"
+        );
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/2/comm").unwrap(),
+            "same_tg_ok\n"
+        );
+
+        // Cross-process `comm` writes MUST fail with `EINVAL` (Linux `comm_write`
+        // `same_thread_group` check) and leave the target process's `comm` unchanged.
+        assert_eq!(
+            env.write_all(b"/proc/3/comm", b"hijacked\n").unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.write_all(b"/proc/3/task/3/comm", b"hijacked\n")
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(env.read_to_string(b"/proc/3/comm").unwrap(), "other_proc\n");
+        assert_eq!(
+            env.read_to_string(b"/proc/3/task/3/comm").unwrap(),
+            "other_proc\n"
+        );
+
+        // Switching to process 3: it can write its own `comm`, but cannot write
+        // process 1's `/proc/1/comm` or `/proc/1/task/2/comm`.
+        with_proc_tgid(pid3, || {
+            env.write_all(b"/proc/3/task/3/comm", b"other_self\n")
+                .unwrap();
+            assert_eq!(
+                env.read_to_string(b"/proc/3/task/3/comm").unwrap(),
+                "other_self\n"
+            );
+            assert_eq!(env.read_to_string(b"/proc/3/comm").unwrap(), "other_self\n");
+            assert_eq!(
+                env.write_all(b"/proc/1/comm", b"hijack1\n").unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(
+                env.write_all(b"/proc/1/task/2/comm", b"hijack2\n")
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(env.read_to_string(b"/proc/1/comm").unwrap(), "cuda_host\n");
+            assert_eq!(
+                env.read_to_string(b"/proc/1/task/2/comm").unwrap(),
+                "same_tg_ok\n"
+            );
+        });
+
+        // Exit worker thread TID 2: it disappears from `/proc/self/task`, lookups return
+        // `ENOENT`, and the already-open FD returns `ESRCH`.
+        assert!(!env.tasks.exit_task(worker.owner, 0, &env.thread));
+        let task_entries_after = env.readdir_names(b"/proc/self/task").unwrap();
+        assert!(task_entries_after.contains(&"1".to_string()));
+        assert!(!task_entries_after.contains(&"2".to_string()));
+        assert_eq!(
+            env.vfs
+                .stat(&env.thread, env.fs_ctx, b"/proc/self/task/2")
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            env.vfs
+                .open(
+                    &env.thread,
+                    env.fs_ctx,
+                    &env.fds,
+                    b"/proc/self/task/2/comm",
+                    OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC,
+                    0o666,
+                )
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            env.vfs
+                .read(&env.thread, &env.fds, rw_fd, &mut buf)
+                .unwrap_err(),
+            Errno::ESRCH
+        );
+        assert_eq!(
+            env.vfs
+                .write(&env.thread, &env.fds, rw_fd, b"dead")
+                .unwrap_err(),
+            Errno::ESRCH
+        );
+        env.vfs.close(&env.thread, &env.fds, rw_fd).unwrap();
+    });
+
+    assert_eq!(procfs.dynamic_attr_node_count(), 0);
+    assert!(env.tasks.exit_task(other.owner, 0, &env.thread));
+    assert!(env.tasks.exit_task(init.owner, 0, &env.thread));
     assert_eq!(held_lock_count(), 0);
 }
 

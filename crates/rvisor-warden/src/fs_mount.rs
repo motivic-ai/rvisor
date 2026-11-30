@@ -66,6 +66,10 @@ pub struct SandboxFsConfig {
     pub guest: GuestFsConfig,
     /// Unix socket to receive the switch's shared-memory NIC from (`eth0`).
     pub nic_socket: Option<PathBuf>,
+    /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
+    pub arm64_hwcap: u64,
+    /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
+    pub arm64_hwcap2: u64,
 }
 
 impl Default for SandboxFsConfig {
@@ -75,6 +79,8 @@ impl Default for SandboxFsConfig {
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
             nic_socket: None,
+            arm64_hwcap: 0,
+            arm64_hwcap2: 0,
         }
     }
 }
@@ -192,13 +198,18 @@ impl SandboxFs {
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
-        sandbox.mount_standard(thread)?;
+        sandbox.mount_standard(thread, config.arm64_hwcap, config.arm64_hwcap2)?;
         sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
     }
 
-    fn mount_standard(&mut self, thread: &RegisteredThread) -> Result<(), WardenError> {
+    fn mount_standard(
+        &mut self,
+        thread: &RegisteredThread,
+        arm64_hwcap: u64,
+        arm64_hwcap2: u64,
+    ) -> Result<(), WardenError> {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
         let quiescence = Arc::clone(vfs.quiescence());
@@ -241,6 +252,8 @@ impl SandboxFs {
                 ctx,
                 b"/proc",
                 ProcFsConfig {
+                    arm64_hwcap,
+                    arm64_hwcap2,
                     process_provider: Some(Arc::clone(&self.processes) as _),
                     ..ProcFsConfig::default()
                 },

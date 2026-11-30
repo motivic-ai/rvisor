@@ -29,6 +29,7 @@ use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
+use crate::router_tokens::{RouterTokenStore, router_scope_forbidden};
 use crate::routes_m5;
 use crate::service_auth::{self, ServiceTokenStore};
 use crate::tenancy::{
@@ -81,6 +82,7 @@ pub(crate) struct ApiState {
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
     pub(crate) service_tokens: ServiceTokenStore,
+    pub(crate) router_tokens: RouterTokenStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
@@ -119,6 +121,13 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if internal_ingress::is_internal_signer_path(&req.path) {
         return internal_ingress::dispatch_internal_signer(req, state);
+    }
+
+    if req.path == "/v1/ingress/lookup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return routes_m5::dispatch_scoped_ingress_lookup(req, &scope, state);
     }
 
     let auth = match authenticate_request(req, state, wants_json) {
@@ -297,17 +306,21 @@ fn authenticate_request(
     let has_admin = state.admin_key.is_some();
     let has_tenants = state.tenants.has_tenants();
     if !has_admin && !has_tenants {
-        if let Some(ref signer_key) = state.ingress_signer_key
-            && let Some(token) = extract_bearer_token(req)
-            && signer_key.verify(token)
-        {
-            return Err(HttpResponse::error(
-                wants_json,
-                403,
-                "Forbidden",
-                "forbidden",
-                "ingress signer token is restricted to internal cert fetch and signing endpoints",
-            ));
+        if let Some(token) = extract_bearer_token(req) {
+            if let Some(ref signer_key) = state.ingress_signer_key
+                && signer_key.verify(token)
+            {
+                return Err(HttpResponse::error(
+                    wants_json,
+                    403,
+                    "Forbidden",
+                    "forbidden",
+                    "ingress signer token is restricted to internal cert fetch and signing endpoints",
+                ));
+            }
+            if state.router_tokens.authenticate(token).is_some() {
+                return Err(router_scope_forbidden(None));
+            }
         }
         return Ok(AuthIdentity::Unauthenticated);
     }
@@ -358,6 +371,10 @@ fn authenticate_request(
             "forbidden",
             "ingress signer token is restricted to internal cert fetch and signing endpoints",
         ));
+    }
+
+    if state.router_tokens.authenticate(token).is_some() {
+        return Err(router_scope_forbidden(None));
     }
 
     Err(unauthorized())
@@ -569,6 +586,31 @@ fn batch_start_deadline(
             Err("`within_ms` is only valid when tier is `batch`".to_owned())
         }
         (JobTier::OnDemand | JobTier::Spot, None) => Ok(0),
+    }
+}
+
+/// `deadline_unix_ms` for a create accepted at `now_ms`.
+///
+/// Batch jobs may wait until `batch_start_deadline_unix_ms` before placement, so omitting
+/// `deadline_unix_ms` gives them `DEFAULT_DEADLINE_OFFSET_MS` of start-up budget after that
+/// start deadline rather than after `now_ms`. An explicit `deadline_unix_ms` earlier than
+/// `batch_start_deadline_unix_ms` is rejected.
+fn create_deadline(
+    tier: JobTier,
+    explicit_deadline_unix_ms: Option<u64>,
+    batch_start_deadline_unix_ms: u64,
+    now_ms: u64,
+) -> Result<u64, String> {
+    match tier {
+        JobTier::Batch => match explicit_deadline_unix_ms {
+            Some(d) if d < batch_start_deadline_unix_ms => {
+                Err("`deadline_unix_ms` cannot precede `batch_start_deadline_unix_ms`".to_owned())
+            }
+            Some(d) => Ok(d),
+            None => Ok(batch_start_deadline_unix_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS)),
+        },
+        JobTier::OnDemand | JobTier::Spot => Ok(explicit_deadline_unix_ms
+            .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS))),
     }
 }
 
@@ -875,6 +917,17 @@ fn handle_create_sandbox(
                 );
             }
         };
+    let deadline_unix_ms = match create_deadline(
+        parsed.tier,
+        parsed.deadline_unix_ms,
+        batch_start_deadline_unix_ms,
+        now_ms,
+    ) {
+        Ok(d) => d,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
 
     match (parsed.runtime, auth) {
         (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
@@ -930,9 +983,6 @@ fn handle_create_sandbox(
     };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
-    let deadline_unix_ms = parsed
-        .deadline_unix_ms
-        .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS));
 
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,

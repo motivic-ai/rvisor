@@ -799,3 +799,230 @@ fn junk_host_flood_does_not_starve_this_services_hosts() {
         refused.load(Ordering::Acquire)
     );
 }
+
+/// Uncached programmable directory with per-host answers and lookup counts.
+struct DynamicHostDirectory {
+    answers: Mutex<HashMap<String, Result<ResolvedService, IngressResolveError>>>,
+    lookups: Mutex<HashMap<String, usize>>,
+    pool: Arc<ServicePool>,
+}
+
+impl DynamicHostDirectory {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(HashMap::new()),
+            lookups: Mutex::new(HashMap::new()),
+            pool: Arc::new(ServicePool::new(
+                SERVICE.into(),
+                TENANT,
+                1,
+                BalancingPolicy::LeastInFlight,
+                false,
+            )),
+        })
+    }
+
+    fn resolved_for(&self, service_id: &str, tenant_id: u64, host: &str) -> ResolvedService {
+        ResolvedService {
+            service_id: service_id.into(),
+            tenant_id,
+            network_id: 1,
+            exposure: ExposureMode::SharedProxy,
+            matched_hostname: host.into(),
+            is_custom_domain: false,
+            cert_id: None,
+            pool: Arc::clone(&self.pool),
+        }
+    }
+
+    fn set(&self, host: &str, answer: Result<ResolvedService, IngressResolveError>) {
+        self.answers.lock().unwrap().insert(host.to_owned(), answer);
+    }
+
+    fn lookups_for(&self, host: &str) -> usize {
+        self.lookups.lock().unwrap().get(host).copied().unwrap_or(0)
+    }
+}
+
+impl IngressDirectory for DynamicHostDirectory {
+    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        *self
+            .lookups
+            .lock()
+            .unwrap()
+            .entry(hostname.to_owned())
+            .or_insert(0) += 1;
+        self.answers
+            .lock()
+            .unwrap()
+            .get(hostname)
+            .cloned()
+            .unwrap_or(Err(IngressResolveError::NotFound))
+    }
+
+    fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+        Some(Arc::clone(&self.pool))
+    }
+
+    fn resolve_hostname_cached(
+        &self,
+        _hostname: &str,
+    ) -> Option<Result<ResolvedService, IngressResolveError>> {
+        None
+    }
+}
+
+fn router_with_seeded_hosts(
+    hosts: Arc<dyn IngressDirectory>,
+    per_sec: u32,
+    known_hosts: Vec<String>,
+) -> io::Result<ServiceRouter> {
+    let pool = Arc::new(ServicePool::new(
+        SERVICE.into(),
+        TENANT,
+        1,
+        BalancingPolicy::LeastInFlight,
+        false,
+    ));
+    ServiceRouter::start(
+        ServiceRouterConfig {
+            service_id: SERVICE.into(),
+            tenant_id: TENANT,
+            auth: ServiceAuthConfig::BearerTokens(Vec::new()),
+            host_lookups_per_sec: per_sec,
+            ..ServiceRouterConfig::default()
+        }
+        .with_service_hosts(hosts)
+        .with_known_hosts(known_hosts),
+        pool,
+    )
+}
+
+#[test]
+fn seeded_host_survives_cold_start_junk_flood_with_zero_503s() {
+    let dir = DynamicHostDirectory::new();
+    dir.set(REAL_HOST, Ok(dir.resolved_for(SERVICE, TENANT, REAL_HOST)));
+
+    // Seed with non-normalized form (whitespace, mixed case, trailing dot, port) to verify
+    // startup normalization matches incoming HTTP Host normalization.
+    let router = router_with_seeded_hosts(
+        dir.clone(),
+        5,
+        vec![format!("  {}.:443  ", REAL_HOST.to_ascii_uppercase())],
+    )
+    .expect("start router");
+    let at = router.local_addr();
+
+    // Immediately after startup (before REAL_HOST has ever been looked up), exhaust
+    // `other_budget` with a flood of distinct junk hostnames until we observe 503.
+    let mut saw_503 = false;
+    for i in 0..200 {
+        match get_host(at, &format!("junk-cold-{i}.example"), "/", None) {
+            404 => {}
+            503 => {
+                saw_503 = true;
+                break;
+            }
+            other => panic!("junk host got unexpected status {other}"),
+        }
+    }
+    assert!(saw_503, "junk flood must exhaust other_budget");
+
+    // First-ever request for the seeded real host succeeds immediately on known_budget
+    // (reaches auth -> 401, zero 503s) and still verifies against the directory.
+    assert_eq!(get(at, "/", None), 401);
+    assert_eq!(dir.lookups_for(REAL_HOST), 1);
+}
+
+#[test]
+fn seeded_host_rejected_by_directory_is_evicted_from_known_budget() {
+    let dir = DynamicHostDirectory::new();
+    dir.set(REAL_HOST, Ok(dir.resolved_for(SERVICE, TENANT, REAL_HOST)));
+    dir.set("stale.example", Err(IngressResolveError::NotFound));
+    dir.set(
+        "foreign.example",
+        Ok(dir.resolved_for("other-service", TENANT, "foreign.example")),
+    );
+
+    let router = router_with_seeded_hosts(
+        dir.clone(),
+        3,
+        vec![
+            "stale.example".into(),
+            "foreign.example".into(),
+            REAL_HOST.into(),
+        ],
+    )
+    .expect("start router");
+    let at = router.local_addr();
+
+    // First lookup verifies against the directory, returns 404, and evicts both hosts from known.
+    assert_eq!(get_host(at, "stale.example", "/", None), 404);
+    assert_eq!(get_host(at, "foreign.example", "/", None), 404);
+    assert_eq!(dir.lookups_for("stale.example"), 1);
+    assert_eq!(dir.lookups_for("foreign.example"), 1);
+
+    // Exhaust `other_budget` with junk hosts.
+    let mut saw_503 = false;
+    for i in 0..200 {
+        if get_host(at, &format!("drain-{i}.example"), "/", None) == 503 {
+            saw_503 = true;
+            break;
+        }
+    }
+    assert!(saw_503, "other_budget must be exhausted");
+
+    // Evicted seeded hosts can no longer draw on `known_budget`; they are refused with 503
+    // without touching the directory.
+    assert_eq!(get_host(at, "stale.example", "/", None), 503);
+    assert_eq!(get_host(at, "foreign.example", "/", None), 503);
+    assert_eq!(dir.lookups_for("stale.example"), 1);
+    assert_eq!(dir.lookups_for("foreign.example"), 1);
+
+    // The genuinely owned seeded host still succeeds via `known_budget`.
+    assert_eq!(get(at, "/", None), 401);
+    assert_eq!(dir.lookups_for(REAL_HOST), 1);
+}
+
+#[test]
+fn failing_known_host_backs_off_without_starving_peer_and_recovers() {
+    let flaky = "flaky.svc.rvisor.local";
+    let dir = DynamicHostDirectory::new();
+    dir.set(flaky, Err(IngressResolveError::Unavailable));
+    dir.set(REAL_HOST, Ok(dir.resolved_for(SERVICE, TENANT, REAL_HOST)));
+
+    let router = router_with_seeded_hosts(dir.clone(), 2, vec![flaky.into(), REAL_HOST.into()])
+        .expect("start router");
+    let at = router.local_addr();
+
+    // Hammer the failing known host; only the first lookup hits the directory, and the rest
+    // are rejected during per-host cooldown with 503 + Retry-After.
+    for i in 0..30 {
+        let head = head_host(at, flaky, "/", None);
+        assert!(
+            head.starts_with("HTTP/1.1 503"),
+            "flaky request {i} expected 503, got: {head}"
+        );
+        assert!(
+            head.to_ascii_lowercase().contains("\r\nretry-after: 1\r\n"),
+            "flaky request {i} missing Retry-After: {head}"
+        );
+    }
+    assert_eq!(
+        dir.lookups_for(flaky),
+        1,
+        "failing known host must back off instead of burning known_budget"
+    );
+
+    // Peer known host of the same service is not starved out of `known_budget`.
+    assert_eq!(get(at, "/", None), 401);
+    assert_eq!(dir.lookups_for(REAL_HOST), 1);
+
+    // Once the directory recovers, the failing known host recovers automatically after backoff.
+    dir.set(flaky, Ok(dir.resolved_for(SERVICE, TENANT, flaky)));
+    until(
+        Duration::from_secs(5),
+        "flaky known host recovers after backoff",
+        || get_host(at, flaky, "/", None) == 401,
+    );
+}
