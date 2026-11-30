@@ -205,15 +205,20 @@ impl BackingRegistry {
         if !file.metadata()?.file_type().is_char_device() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        Ok(self.register_device_for_test(file.into()))
+        Ok(self.insert_device(file.into()))
     }
 
     /// [`Self::register_device`] without the character-device check, for a
-    /// stand-in device (a `memfd`) in tests and benchmarks. The guest can write
-    /// to whatever this descriptor refers to.
+    /// stand-in device (a `memfd`) in this crate's tests and benchmarks. The
+    /// guest can write to whatever this descriptor refers to.
     #[doc(hidden)]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "test-device"))]
     pub fn register_device_for_test(&self, fd: std::os::fd::OwnedFd) -> u32 {
+        self.insert_device(fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn insert_device(&self, fd: std::os::fd::OwnedFd) -> u32 {
         use std::os::fd::IntoRawFd;
 
         let mut table = self.devices.write().unwrap_or_else(|e| e.into_inner());

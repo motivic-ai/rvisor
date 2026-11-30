@@ -354,6 +354,177 @@ Nothing is decided. Clone p50 is 55–71 ms and cold boot p50 is 62–83 ms; the
 
 ---
 
+## No-GPU start-up with and without the GPU wiring (`gpu_startup`)
+
+The question: what does linking `rvisor-warden-gpu` into the warden cost a sandbox without GPUs? Two cases are measured. `rvisor-warden --version` covers exec, dynamic loading and relocation, with no sandbox. `rvisor-warden --run <probe> -- none` is the smallest sandbox without GPUs: the default `SeccompTrapPlatform`, and a probe (`tests/guests/gpu_probe.rs`) that prints `start`, lists `/dev` and exits.
+
+Two binaries are compared:
+- **with-gpu-code:** the binary `cargo bench` builds;
+- **baseline:** the same tree with this change reverted.
+
+They alternate run by run within each round. Each run is timed bare, from spawn to exit, and then repeated under `perf stat -e instructions:u,page-faults:u,task-clock:u`. `perf_event_paranoid` is 2, so only user-space instructions are counted; page faults and task clock are counted in task context. perf follows children, so a sandbox run includes the platform's stub processes.
+
+- **Command:** `PERF=<perf> RVISOR_WARDEN_BASELINE=<baseline binary> cargo bench -p rvisor-warden --bench gpu_startup -- 300 100 3`, run twice back to back. The arguments are 300 `--version` runs and 100 sandbox runs per binary per round, 3 rounds.
+- **Baseline binary:** `cargo build --release -p rvisor-warden` of `main` at `f7ea4cb`, which is this branch's merge base, so the branch minus its own diff.
+- **Commit:** `0db346f` (the bench and the with-gpu-code binary).
+- **Toolchain and build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`; the `bench` profile (inherits `release`, no workspace overrides), `--release` for the baseline.
+- **perf:** `linux-tools-generic` 6.8.0-151 (`perf` 6.8 on kernel 6.18).
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18, a shared host. The 1-minute load average was 34 at the start and 28 at the end.
+- **Exit status:** `0` for both invocations.
+
+### Where the bytes are
+
+The binary grows by `+779,152` B (`9,028,224` to `9,807,376`). Section deltas, from `readelf -S`:
+
+| Section | Delta | Loaded? |
+|---|---|---|
+| `.text` | `+307,136` B | yes |
+| `.symtab` + `.strtab` | `+181,139` B | no |
+| `.data.rel.ro` | `+91,344` B | yes |
+| `.rela.dyn` | `+81,408` B | yes |
+| `.rodata` | `+60,544` B | yes |
+
+Both binaries are `BIND_NOW` PIEs. `R_X86_64_RELATIVE` relocations go from `8,832` to `12,220` (`+3,388`). `ld.so` applies them at every exec, before `main`, writing into the extra `.data.rel.ro`. No Rust code runs at load time: `.init_array` is the same 16 B in both.
+
+### Raw Output
+
+```text
+# invocation 1, load average: 33.89, 30.77, 43.62
+with-gpu-code: target/release/rvisor-warden (9807376 bytes)
+baseline: target/gpu-bench/rvisor-warden-baseline (9028224 bytes)
+perf: /usr/lib/linux-tools/6.8.0-151-generic/perf stat -e instructions:u,page-faults:u,task-clock:u
+== --version: 300 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=1288.2 p10=1011.8 p90=1680.4 min=919.5 max=3769.7
+round 1 with-gpu-code instructions: median=486597.0 p10=486223.0 p90=487002.0 min=483986.0 max=487550.0
+round 1 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 1 with-gpu-code task_clock_ms: median=0.9 p10=0.7 p90=1.2 min=0.6 max=2.2
+round 1 baseline wall_us: median=1075.5 p10=904.1 p90=1454.1 min=817.7 max=6252.6
+round 1 baseline instructions: median=439994.0 p10=439660.0 p90=440425.0 min=437712.0 max=440886.0
+round 1 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 1 baseline task_clock_ms: median=0.8 p10=0.6 p90=1.1 min=0.5 max=2.3
+round 2 with-gpu-code wall_us: median=1553.9 p10=1139.7 p90=1873.9 min=977.0 max=10562.0
+round 2 with-gpu-code instructions: median=486615.0 p10=486215.0 p90=487003.0 min=483897.0 max=487469.0
+round 2 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 2 with-gpu-code task_clock_ms: median=1.1 p10=0.7 p90=1.4 min=0.6 max=2.1
+round 2 baseline wall_us: median=1329.2 p10=1010.6 p90=1666.0 min=898.9 max=8419.7
+round 2 baseline instructions: median=440032.0 p10=439611.0 p90=440477.0 min=437057.0 max=441057.0
+round 2 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 2 baseline task_clock_ms: median=0.9 p10=0.6 p90=1.2 min=0.5 max=1.6
+round 3 with-gpu-code wall_us: median=1544.0 p10=1115.9 p90=2029.7 min=929.5 max=5034.3
+round 3 with-gpu-code instructions: median=486637.0 p10=486224.0 p90=487023.0 min=483910.0 max=487600.0
+round 3 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=146.0
+round 3 with-gpu-code task_clock_ms: median=1.1 p10=0.7 p90=1.4 min=0.6 max=2.1
+round 3 baseline wall_us: median=1349.1 p10=1002.4 p90=1669.7 min=854.4 max=5226.9
+round 3 baseline instructions: median=440005.0 p10=439652.0 p90=440442.0 min=439379.0 max=440934.0
+round 3 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=120.0
+round 3 baseline task_clock_ms: median=0.9 p10=0.7 p90=1.2 min=0.5 max=1.8
+== --run none: 100 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=15022.1 p10=12771.7 p90=20036.2 min=11501.5 max=27364.8
+round 1 with-gpu-code instructions: median=4154679.0 p10=4018656.0 p90=4255346.0 min=3910335.0 max=4758510.0
+round 1 with-gpu-code page_faults: median=2111.0 p10=2108.0 p90=2115.0 min=2106.0 max=2155.0
+round 1 with-gpu-code task_clock_ms: median=18.2 p10=15.4 p90=23.8 min=14.1 max=31.0
+round 1 baseline wall_us: median=13986.9 p10=11743.0 p90=18480.3 min=10959.0 max=22506.3
+round 1 baseline instructions: median=4098767.0 p10=3940928.0 p90=4168565.0 min=3846676.0 max=4297535.0
+round 1 baseline page_faults: median=2059.0 p10=2054.0 p90=2067.0 min=2042.0 max=2087.0
+round 1 baseline task_clock_ms: median=17.8 p10=15.0 p90=22.5 min=13.5 max=29.4
+round 2 with-gpu-code wall_us: median=13864.2 p10=12164.9 p90=17005.0 min=10747.5 max=24248.1
+round 2 with-gpu-code instructions: median=4126324.0 p10=3977222.0 p90=4219774.0 min=3896780.0 max=4607526.0
+round 2 with-gpu-code page_faults: median=2112.0 p10=2107.0 p90=2115.0 min=2095.0 max=2153.0
+round 2 with-gpu-code task_clock_ms: median=17.2 p10=14.3 p90=21.1 min=13.5 max=27.1
+round 2 baseline wall_us: median=13257.8 p10=11289.1 p90=15517.2 min=10819.2 max=20447.1
+round 2 baseline instructions: median=4013470.0 p10=3897011.0 p90=4143462.0 min=3841350.0 max=4193488.0
+round 2 baseline page_faults: median=2059.0 p10=2054.0 p90=2066.0 min=2049.0 max=2083.0
+round 2 baseline task_clock_ms: median=16.5 p10=13.9 p90=19.7 min=13.2 max=23.7
+round 3 with-gpu-code wall_us: median=12992.2 p10=11725.6 p90=17297.4 min=10429.9 max=28153.5
+round 3 with-gpu-code instructions: median=4085534.0 p10=3933553.0 p90=4213747.0 min=3876000.0 max=4561527.0
+round 3 with-gpu-code page_faults: median=2111.0 p10=2108.0 p90=2115.0 min=2097.0 max=2153.0
+round 3 with-gpu-code task_clock_ms: median=15.7 p10=13.8 p90=20.9 min=12.1 max=25.1
+round 3 baseline wall_us: median=12010.8 p10=10866.2 p90=16338.4 min=10031.2 max=33846.4
+round 3 baseline instructions: median=3993999.0 p10=3871351.0 p90=4139205.0 min=3821004.0 max=4500832.0
+round 3 baseline page_faults: median=2060.0 p10=2055.0 p90=2066.0 min=2041.0 max=2100.0
+round 3 baseline task_clock_ms: median=15.3 p10=13.4 p90=20.5 min=11.6 max=24.6
+# invocation 2, load average: 30.34, 30.36, 42.88
+with-gpu-code: target/release/rvisor-warden (9807376 bytes)
+baseline: target/gpu-bench/rvisor-warden-baseline (9028224 bytes)
+perf: /usr/lib/linux-tools/6.8.0-151-generic/perf stat -e instructions:u,page-faults:u,task-clock:u
+== --version: 300 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=1081.5 p10=964.7 p90=1286.8 min=900.1 max=2505.7
+round 1 with-gpu-code instructions: median=486615.0 p10=486234.0 p90=487014.0 min=485951.0 max=487464.0
+round 1 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 1 with-gpu-code task_clock_ms: median=0.7 p10=0.6 p90=0.9 min=0.6 max=1.6
+round 1 baseline wall_us: median=935.8 p10=851.7 p90=1121.4 min=781.3 max=1802.7
+round 1 baseline instructions: median=440037.0 p10=439617.0 p90=440429.0 min=439281.0 max=440932.0
+round 1 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 1 baseline task_clock_ms: median=0.6 p10=0.6 p90=0.8 min=0.5 max=1.1
+round 2 with-gpu-code wall_us: median=1025.9 p10=924.9 p90=1166.3 min=866.7 max=1545.5
+round 2 with-gpu-code instructions: median=486623.0 p10=486229.0 p90=487067.0 min=483731.0 max=487564.0
+round 2 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 2 with-gpu-code task_clock_ms: median=0.7 p10=0.6 p90=0.8 min=0.6 max=1.6
+round 2 baseline wall_us: median=891.1 p10=804.0 p90=1034.5 min=763.7 max=2256.2
+round 2 baseline instructions: median=440024.0 p10=439639.0 p90=440423.0 min=439326.0 max=440872.0
+round 2 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 2 baseline task_clock_ms: median=0.6 p10=0.5 p90=0.7 min=0.5 max=1.1
+round 3 with-gpu-code wall_us: median=1172.3 p10=987.7 p90=1654.6 min=894.1 max=6999.3
+round 3 with-gpu-code instructions: median=486618.0 p10=486194.0 p90=487100.0 min=484407.0 max=487518.0
+round 3 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 3 with-gpu-code task_clock_ms: median=0.8 p10=0.7 p90=1.2 min=0.6 max=1.6
+round 3 baseline wall_us: median=1006.7 p10=869.3 p90=1437.5 min=811.4 max=11687.3
+round 3 baseline instructions: median=440010.0 p10=439658.0 p90=440456.0 min=439348.0 max=440905.0
+round 3 baseline page_faults: median=115.0 p10=114.0 p90=116.0 min=112.0 max=119.0
+round 3 baseline task_clock_ms: median=0.7 p10=0.6 p90=1.0 min=0.5 max=1.4
+== --run none: 100 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=13492.6 p10=11643.0 p90=24216.9 min=11036.2 max=39386.2
+round 1 with-gpu-code instructions: median=4130965.0 p10=3980309.0 p90=4352804.0 min=3866747.0 max=4720394.0
+round 1 with-gpu-code page_faults: median=2111.0 p10=2105.0 p90=2116.0 min=2091.0 max=2140.0
+round 1 with-gpu-code task_clock_ms: median=16.4 p10=14.0 p90=23.8 min=12.9 max=28.8
+round 1 baseline wall_us: median=12772.0 p10=11142.5 p90=25389.9 min=10326.2 max=31071.8
+round 1 baseline instructions: median=4037974.0 p10=3890768.0 p90=4343857.0 min=3840897.0 max=4847863.0
+round 1 baseline page_faults: median=2060.0 p10=2054.0 p90=2078.0 min=2038.0 max=2098.0
+round 1 baseline task_clock_ms: median=16.2 p10=13.3 p90=23.4 min=12.3 max=28.9
+round 2 with-gpu-code wall_us: median=19507.8 p10=13600.1 p90=47543.2 min=11462.2 max=103991.5
+round 2 with-gpu-code instructions: median=4268186.0 p10=4076853.0 p90=4666642.0 min=3929578.0 max=5007129.0
+round 2 with-gpu-code page_faults: median=2109.0 p10=2092.0 p90=2123.0 min=2090.0 max=2154.0
+round 2 with-gpu-code task_clock_ms: median=22.8 p10=16.1 p90=28.0 min=13.3 max=32.4
+round 2 baseline wall_us: median=18289.9 p10=12745.7 p90=44999.6 min=10794.9 max=87447.1
+round 2 baseline instructions: median=4202190.0 p10=3999771.0 p90=4751783.0 min=3796703.0 max=5347906.0
+round 2 baseline page_faults: median=2058.0 p10=2044.0 p90=2080.0 min=2036.0 max=2123.0
+round 2 baseline task_clock_ms: median=22.7 p10=16.4 p90=27.9 min=13.5 max=32.4
+round 3 with-gpu-code wall_us: median=17226.5 p10=14546.9 p90=21742.6 min=12966.7 max=62470.4
+round 3 with-gpu-code instructions: median=4184852.0 p10=4110240.0 p90=4341061.0 min=3992486.0 max=5195685.0
+round 3 with-gpu-code page_faults: median=2111.0 p10=2106.0 p90=2116.0 min=2093.0 max=2153.0
+round 3 with-gpu-code task_clock_ms: median=21.3 p10=17.5 p90=24.2 min=15.9 max=32.6
+round 3 baseline wall_us: median=16243.8 p10=12882.5 p90=20080.4 min=12313.3 max=47428.9
+round 3 baseline instructions: median=4139511.0 p10=3990386.0 p90=4407847.0 min=3900871.0 max=5037252.0
+round 3 baseline page_faults: median=2059.0 p10=2052.0 p90=2070.0 min=2041.0 max=2123.0
+round 3 baseline task_clock_ms: median=19.9 p10=16.9 p90=23.6 min=13.8 max=31.2
+# end, load average: 27.69, 29.49, 41.91
+```
+
+### Decision
+
+**The no-GPU start does pay for the GPU code. The load-time cost is resolved; its wall-time size on a sandbox start is not pinned down.**
+
+`--version` (exec plus load and relocation):
+- **Instructions:** `+46.6k` user instructions per exec (`440.0k` to `486.6k`, `+10.6 %`). In every round, the p10 to p90 range of one binary lies entirely outside the other's.
+- **Page faults:** `+27` minor page faults per exec (`115` to `142`, no overlap).
+- **Wall time:** the median is `+135` to `+225 µs` (`+14` to `+20 %`) in each of the 6 rounds. The minimum is `+75` to `+119 µs` higher in each round. The direction holds in every round, and the gap is wider than the run-to-run noise of the minima.
+
+`--run none` (the smallest no-GPU sandbox, `~12` to `20 ms`):
+- **Page faults:** `+51` per start (`2,059` to `2,111`, no overlap). That is more than the `+27` of a bare exec. The sandbox's stub processes appear to take part of it; this was not investigated.
+- **Instructions:** the median is `+45k` to `+113k` per round, but the per-round ranges overlap.
+- **Wall time:** the median is `+0.6` to `+1.2 ms` higher in each of the 6 rounds. But round medians move by `6 ms` from one round to the next, and p10 to p90 spans `4` to `34 ms`. So the sign is consistent, but this host cannot pin the size.
+
+The earlier record at `8670215` measured wall time only, at load average 101 to 124. It said the extra data was "never touched" and that the spread spanned `15` to `41 ms`. Both were wrong: the extra data is relocated at every exec, and the smallest p10 to p90 range in that output was `11.9 ms`.
+
+Ways out for the kernel lead to weigh. None of them is built here.
+- **A cargo feature on `rvisor-warden`** (`gpu`, pulling in `rvisor-warden-gpu` and gating the hook in `fs_mount.rs` and the CLI arms). A warden built without it pays nothing. GPU hosts would run a warden built with it.
+- **A non-PIE warden** (`-C relocation-model=static` with static linking, or `-no-pie`). This removes every `R_X86_64_RELATIVE` relocation of the whole binary, the `8,832` that exist today and the `3,388` added here. It is a build-wide change, and it gives up ASLR of the warden image.
+- **Lazy binding does not help.** These are relative relocations, which `ld.so` always applies eagerly. `BIND_NOW` only governs symbol (PLT) relocations.
+
+To be re-run on a quiet host or bare metal, to put a number on the sandbox-start wall time.
+
+---
+
 ## RVIM rootfs `pread` through `ExtentFs` (`rootfs_extentfs_seam`)
 
 Measures the M2 rootfs read path (`rvisor_warden::rootfs::RvimExtentImageSource` under `ExtentFs`) on a 16 MiB file ingested into a `LocalDirStore`:
@@ -1191,6 +1362,164 @@ kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_id
 
 ---
 
+## Shell Start-up: `bash` in the Stock Ubuntu Root, native | runsc | rvisor (`shell_runsc_bench`, issue 356)
+
+**Measured on a local scratch merge of two unmerged pull requests** (#430 `kernel-ubuntu-userland`, #422 `kernel-console-tty`) onto `main`: `main` alone cannot run stock dynamic `bash` (no `PT_INTERP` boot) and has no `--tty`. On `main` the bench still runs: the rvisor non-interactive cells fail with `dynamically linked ELF (PT_INTERP) passed to the static loader` and the interactive rvisor cells print `SKIP` (the flag is probed through `rvisor-warden --help`). Re-run once both are merged.
+
+The bench lives in this crate beside `snapshot_runsc_bench`; the end-to-end scoreboard in `rvisor-bench` is its eventual home, and devex can lift it there (issue 353).
+
+The same root, `cargo xtask fixtures --ubuntu` (Canonical `ubuntu-base-24.04.5`, 84 MB unpacked), used read-only by all three columns:
+- **native:** `unshare -Urm sh -c 'unset PWD; <bind the root onto itself, remount it read-only, rbind host /dev and /proc into it>; exec chroot' <root> /bin/bash ...`. Every native cell includes `unshare`, one `sh`, **four** `mount` execs and `chroot`; the native-only row "wrapper to `/bin/true`" times exactly that with `/bin/true` in place of `bash`, and it is most of each native start-up cell.
+- **runsc:** `runsc --platform=systrap --rootless --ignore-cgroups --network=none do -quiet -root <root> -cwd / /bin/bash ...`. That includes the rootless user-namespace re-exec, a gofer, the sandbox (sentry and its systrap stubs), an empty network namespace, a memory overlay over the root (`do` forces `--overlay2=all:memory`), and spec and state files in a temp directory (`do` ignores the global `--root` and uses `$TMPDIR/runsc-do*`, so `TMPDIR` is the bench's temp dir). It skips cgroups and any containerd or shim layer.
+- **rvisor:** `rvisor-warden --platform systrap [--tty] --rootfs <root> --run /bin/bash -- ...`. `--rootfs` copies the whole host directory into the sandbox's memory at start; this is a known cost being worked on (the image root is storage's path). Two rvisor-only rows split out its time: the same warden with `--rootfs` of the Ubuntu root and with an empty directory, each run to the exec failure of a missing path (host and sandbox init with and without the copy, no guest code). A third splits out its memory: the warden's PSS at the prompt of the same `bash -i` in a root holding only `bash`, `libtinfo`, `libc` and the dynamic loader copied from the image (no rc files, so the marker goes in through `PS1`).
+
+How each row is taken:
+- Every column gets the same environment (`PATH`, `HOME=/root`, `TERM=vt100`, empty `HISTFILE`, `TMPDIR=<bench temp dir>`, `debian_chroot=<marker>`) and nothing else (the native wrapper unsets the `PWD` its `sh` would export). The image's rc files set `PS1` themselves, so the marker goes in through `debian_chroot`, which they put at the front of the prompt: the prompt is detected as the first `(<marker>)` on the terminal, with the rc files run unmodified.
+- Non-interactive rows: spawn to exit, stdin `/dev/null`, output to files, exit 0 required.
+- Interactive rows: `setsid -w -c <command> -i` with stdin, stdout and stderr on a host pty this test opens (rvisor: the warden's stderr goes to a file and the guest's to its own pty), so `bash` has a controlling terminal and job control in all three. The prompt time is spawn to the arrival of the read that completes the marker, stamped by a thread blocked in `read`. Then `exit\r` is written and the exit row is that write to the reap of the spawned process.
+- Process exit is found by polling `try_wait` every 100 µs, so the spawn-to-exit and `exit` rows carry up to about 0.1 ms plus sleep overshoot under load. That matters only for native `exit` (under 1 ms).
+- One discarded warm-up iteration runs every column first, then each of the `N = 20` iterations runs every column once, the column order rotated by one per iteration. Every sample is a fresh process, and the host page cache is warm for all three.
+- PSS and round trips come from one more interactive session per column after the cold runs: at the prompt, PSS is summed from `smaps_rollup` over the spawned process and all its descendants (`pss_detail` breaks it down by name: for runsc the `runsc` CLI, its `exe` re-exec and gofer, the `gvisor_sentry` processes and `runsc-fd-parkin`; for rvisor the warden and its stub). PSS counts mapped pages only; the memfd figure is listed beside it and is not additive. Then 50 times `echo rt<i>""z\r` is written and the time to the `rt<i>z\r\n` output line is taken (the echoed input does not match), waiting for the next prompt each time.
+- After the table, the bench prints the copy row's median as a share of each rvisor start-up median. Those are medians of separate samples, so a share can exceed 100 %.
+
+- **Command:** `cargo test --release -p rvisor-warden --test shell_runsc_bench -- --ignored --nocapture --test-threads=1`, run 3 times back to back (`timeout 1800` around each). `RVISOR_SHELL_BENCH_N` changes the number of cold runs.
+- **Commits:** harness `e65b23b` on `kernel-shell-bench`. The runs used a scratch tree: `main` `eeb5283` merged with `kernel-ubuntu-userland` `040032d` (#430, merge `3492ebf`), then with `kernel-console-tty` `8e22553` (#422, merge `828502e`), then the bench file from `kernel-shell-bench` added (`be66257`). Two conflicts were resolved by hand: the `rustix` comment in the root `Cargo.toml` (took `main`'s, which already has `termios` and `pty`), and the `std::sync` import at the top of `rvisor-kernel-sys/src/process.rs` (both sides' names). The scratch branch is local and not pushed.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Comparator:** `runsc version release-20261123.2`, `--platform=systrap` (`kvm` not measured: `/dev/kvm` here is nested)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`, nested virtualisation. Shared with other agents' builds.
+- **Host load:** 1-minute load average 31.5 to 53.4 on 32 threads across the three runs (printed at the start and end of each run).
+- **Exit status:** `0` for each of the 3 runs (`1 passed; 0 failed; 1 filtered out`), every cell filled, no failures.
+
+### Raw Output (Run 1 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=53.38 51.85 47.99 loadavg_end=41.84 49.25 47.25 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.5 ms (6.6 / 16.0 / 28.5) | 63.8 ms (51.4 / 85.6 / 91.8) | 168.8 ms (142.0 / 320.9 / 348.8) |
+| `bash -lc true`, spawn to exit | 10.7 ms (8.3 / 22.4 / 33.2) | 102.1 ms (83.9 / 135.8 / 183.8) | 212.8 ms (172.7 / 494.5 / 563.9) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.9 ms (8.8 / 29.4 / 42.8) | 95.6 ms (77.8 / 127.1 / 172.5) | 193.6 ms (160.8 / 479.6 / 545.0) |
+| `bash -i`, `exit` sent to process exit | 0.8 ms (0.6 / 1.2 / 7.3) | 10.4 ms (6.3 / 18.5 / 26.4) | 14.0 ms (7.0 / 38.0 / 48.9) |
+| PSS at the prompt, whole process tree (one sample) | 4.0 MiB | 56.8 MiB | 93.4 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.15 ms (0.12 / 0.18 / 0.21) | 2.37 ms (1.70 / 2.82 / 3.69) | 0.52 ms (0.40 / 0.63 / 1.18) |
+| native wrapper to `/bin/true` (inside every native cell) | 8.9 ms (6.6 / 19.3 / 25.2) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 172.5 ms (132.3 / 237.0 / 255.5) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 6.8 ms (6.0 / 9.9 / 20.4) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.2 MiB |
+
+pss_detail Native (MiB): bash x1 4.0, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 12.4, gvisor_sentry x8 39.7, runsc x1 4.7, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.4, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.2, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 102 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 81 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 89 %
+```
+
+### Raw Output (Run 2 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=41.84 49.25 47.25 loadavg_end=37.10 47.51 46.72 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.0 ms (6.3 / 10.7 / 12.0) | 68.3 ms (51.4 / 118.2 / 252.9) | 217.1 ms (147.2 / 315.3 / 379.2) |
+| `bash -lc true`, spawn to exit | 10.2 ms (7.9 / 12.4 / 13.0) | 113.6 ms (85.7 / 143.4 / 243.2) | 220.6 ms (188.4 / 348.6 / 433.1) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.5 ms (8.4 / 14.1 / 14.5) | 116.6 ms (86.7 / 134.2 / 176.6) | 205.3 ms (171.9 / 294.2 / 565.4) |
+| `bash -i`, `exit` sent to process exit | 0.8 ms (0.6 / 1.0 / 1.3) | 13.6 ms (7.1 / 24.1 / 26.9) | 15.1 ms (7.3 / 23.7 / 47.8) |
+| PSS at the prompt, whole process tree (one sample) | 3.9 MiB | 43.0 MiB | 93.5 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.16 ms (0.13 / 0.22 / 0.26) | 3.02 ms (1.12 / 3.63 / 4.23) | 0.51 ms (0.38 / 0.64 / 1.13) |
+| native wrapper to `/bin/true` (inside every native cell) | 7.8 ms (6.5 / 10.5 / 12.5) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 177.4 ms (141.9 / 216.3 / 247.5) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 7.4 ms (6.2 / 12.2 / 15.9) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.1 MiB |
+
+pss_detail Native (MiB): bash x1 3.9, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 10.8, gvisor_sentry x8 28.1, runsc x1 4.1, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.5, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.1, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 82 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 80 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 86 %
+```
+
+### Raw Output (Run 3 of 3)
+
+```text
+=== bash in the stock Ubuntu root: native | runsc | rvisor ===
+cold_runs=20 (after 1 discarded warm-up) round_trips=50 loadavg_start=37.10 47.51 46.72 loadavg_end=31.45 45.04 45.92 cpus=32
+runsc=runsc version release-20261123.2 runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=none do (overlay all:memory) rvisor_flags=--platform systrap --rootfs
+
+| Row: median (min / p90 / max) | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true`, spawn to exit | 8.1 ms (6.5 / 10.9 / 12.0) | 66.2 ms (49.8 / 104.7 / 119.0) | 190.7 ms (140.1 / 245.6 / 299.1) |
+| `bash -lc true`, spawn to exit | 10.0 ms (7.9 / 12.3 / 13.2) | 111.2 ms (80.6 / 156.2 / 609.8) | 227.3 ms (163.2 / 284.8 / 299.3) |
+| `bash -i` on a pty, spawn to first prompt bytes | 10.2 ms (8.1 / 14.5 / 16.1) | 110.8 ms (77.1 / 121.9 / 184.1) | 210.7 ms (165.9 / 416.8 / 626.5) |
+| `bash -i`, `exit` sent to process exit | 0.9 ms (0.6 / 1.3 / 6.4) | 10.6 ms (6.2 / 37.9 / 194.2) | 15.3 ms (6.7 / 24.7 / 50.4) |
+| PSS at the prompt, whole process tree (one sample) | 4.0 MiB | 57.3 MiB | 93.4 MiB |
+| `echo` round trip at the prompt (50 in one session) | 0.16 ms (0.07 / 0.29 / 2.55) | 1.96 ms (1.26 / 4.99 / 9.74) | 0.58 ms (0.34 / 6.34 / 20.37) |
+| native wrapper to `/bin/true` (inside every native cell) | 8.2 ms (6.5 / 10.8 / 14.2) | — (native only) | — (native only) |
+| warden `--rootfs <ubuntu>` to exec failure (host init + root copy) | — (rvisor only) | — (rvisor only) | 174.2 ms (131.8 / 212.5 / 222.3) |
+| warden `--rootfs <empty dir>` to exec failure (host init) | — (rvisor only) | — (rvisor only) | 7.5 ms (6.0 / 10.6 / 208.9) |
+| PSS at the prompt, root of `bash` and its libraries only | — (rvisor only) | — (rvisor only) | 14.1 MiB |
+
+pss_detail Native (MiB): bash x1 4.0, memfd allocated, held by fds, not additive 0.0
+pss_detail Runsc (MiB): exe x2 12.6, gvisor_sentry x8 39.9, runsc x1 4.8, runsc-fd-parkin x1 0.0, memfd allocated, held by fds, not additive 0.9
+pss_detail Rvisor (MiB): rvisor-warden x2 93.4, memfd allocated, held by fds, not additive 4.6; bash-only root: rvisor-warden x2 14.1, memfd allocated, held by fds, not additive 4.3
+rvisor copy row median / `bash -c true`, spawn to exit median: 91 %
+rvisor copy row median / `bash -lc true`, spawn to exit median: 77 %
+rvisor copy row median / `bash -i` on a pty, spawn to first prompt bytes median: 83 %
+```
+
+### Spread Across the 3 Runs (medians per run)
+
+| Row | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true` | 8.5 / 8.0 / 8.1 ms | 63.8 / 68.3 / 66.2 ms | 168.8 / 217.1 / 190.7 ms |
+| `bash -lc true` | 10.7 / 10.2 / 10.0 ms | 102.1 / 113.6 / 111.2 ms | 212.8 / 220.6 / 227.3 ms |
+| `bash -i` to prompt | 10.9 / 10.5 / 10.2 ms | 95.6 / 116.6 / 110.8 ms | 193.6 / 205.3 / 210.7 ms |
+| `exit` to process exit | 0.8 / 0.8 / 0.9 ms | 10.4 / 13.6 / 10.6 ms | 14.0 / 15.1 / 15.3 ms |
+| PSS at the prompt (one sample) | 4.0 / 3.9 / 4.0 MiB | 56.8 / 43.0 / 57.3 MiB | 93.4 / 93.5 / 93.4 MiB |
+| `echo` round trip | 0.15 / 0.16 / 0.16 ms | 2.37 / 3.02 / 1.96 ms | 0.52 / 0.51 / 0.58 ms |
+| native wrapper to `/bin/true` | 8.9 / 7.8 / 8.2 ms | — | — |
+| warden init + root copy | — | — | 172.5 / 177.4 / 174.2 ms |
+| warden init, empty root | — | — | 6.8 / 7.4 / 7.5 ms |
+| PSS at the prompt, `bash`-only root | — | — | 14.2 / 14.1 / 14.1 MiB |
+| copy row as a share of `bash -c` / `bash -lc` / to prompt | — | — | 102 / 81 / 89 %; 82 / 80 / 86 %; 91 / 77 / 83 % (runs 1; 2; 3) |
+
+### What It Decides and What It Does Not
+
+Only gaps that hold in every run, with the per-run medians of one column all on one side of the other's, count here; where the spread of those medians is wider than the gap, nothing is decided. Individual samples overlap in several rows (the host was loaded).
+
+1. **rvisor reaches the prompt and runs every scenario** on the scratch merge: `bash -c`, `bash -lc` (with `/etc/profile`, `/etc/profile.d` and `locale-check`), `bash -i` with job control on a pty, `exit`, and 50 commands in one session, 20 cold runs each, no failure.
+2. **Decided: rvisor's start-up is slower than runsc's** in every run and every start-up row. The ratio is not settled: here rvisor took 1.8 to 3.2 times as long as runsc (per-run medians: `bash -c` 2.6 to 3.2, `bash -lc` 1.9 to 2.1, to the prompt 1.8 to 2.0) at load 31 to 53. The superseded record below measured 2.1 to 3.6 at load 36 to 55, and a reviewer's run at load 65 to 68 measured 3.2 to 4.7. The ratio grows with host load and is not settled until it is taken on a quiet host.
+3. **The `--rootfs` copy is most of rvisor's start-up time.** The warden's init with the Ubuntu root copied takes 172 to 177 ms (median per run) and with an empty root 7 to 8 ms. As a share of the start-up medians, the copy row is 82 to 102 % of `bash -c`, 77 to 81 % of `bash -lc` and 83 to 89 % of the time to the prompt. These are separate samples, not a split of one run, so what is left (guest boot of `bash` itself) is not measured here and is not derived. The image root (`RootSource::Image`, storage's path) mounts an `ExtentFs` instead of copying the tree at start; the next number to take is this bench on it.
+4. **Decided: the root copy is most of rvisor's memory at the prompt.** The warden's PSS is 93.4 to 93.5 MiB with the Ubuntu root and 14.1 to 14.2 MiB with a root of `bash` and its libraries only, at the same prompt of the same binary. The Ubuntu-root number also includes the rc files having run, so the 79 MiB difference is the root copy plus whatever those scripts leave mapped. runsc is 43.0 to 57.3 MiB, native 3.9 to 4.0 MiB. **Decided: with the Ubuntu root, rvisor's PSS is higher than runsc's.** With the `bash`-only root it is below runsc's, but runsc was not run on that root, so that is not a comparison.
+5. **Decided: rvisor's terminal round trip is lower than runsc's**: `echo` median 0.51 to 0.58 ms against 1.96 to 3.02 ms in every run (native 0.15 to 0.16 ms). This is one session per run; per-sample ranges overlap (rvisor's maximum is 20.37 ms in run 3).
+6. **Not decided: `exit` to process exit.** rvisor's median is above runsc's in all 3 runs (14.0 to 15.3 ms against 10.4 to 13.6 ms), but the gap (1.5 to 4.7 ms) is not wider than runsc's spread of medians (3.2 ms), and in the superseded record the order flipped in one run.
+7. **Native is mostly the harness**: the wrapper to `/bin/true` takes 7.8 to 8.9 ms against 8.0 to 8.5 ms for `bash -c true`. The native column shows what the namespace and mount set-up costs, not what `bash` costs; runsc and rvisor are compared with each other, not with that.
+8. **Not verified here:** an idle host, bare metal (WSL2 here, nested virtualisation), `runsc --platform=kvm`, rvisor's other platforms, the image root instead of `--rootfs` (#273 and #430 were not on `main` when this ran), a cold host page cache, `main` once #430 and #422 are merged (this record is a scratch merge), and arm64.
+
+### Superseded: First Record (harness `0e6bc11`, scratch `b059332` on `main` `3b9de55`)
+
+Superseded by the runs above. It had a different harness: no warm-up iteration, the native guest saw an extra `PWD`, `runsc do` state went to `/tmp`, and there were no wrapper or `bash`-only rows. Its raw output is in this file's history at `1c5a7df`. Medians per run, at load 36.0 to 54.8:
+
+| Row | native | runsc (systrap) | rvisor (systrap) |
+|---|---|---|---|
+| `bash -c true` | 9.7 / 11.7 / 7.4 ms | 83.6 / 73.1 / 53.4 ms | 291.9 / 224.5 / 155.1 ms |
+| `bash -lc true` | 12.8 / 13.3 / 8.8 ms | 144.0 / 117.8 / 88.6 ms | 503.1 / 252.4 / 184.4 ms |
+| `bash -i` to prompt | 13.0 / 15.9 / 9.0 ms | 144.6 / 105.9 / 83.7 ms | 523.9 / 330.0 / 176.6 ms |
+| `exit` to process exit | 0.9 / 0.9 / 0.6 ms | 22.4 / 13.0 / 7.5 ms | 26.3 / 21.2 / 7.1 ms |
+| PSS at the prompt | 4.0 / 3.9 / 3.9 MiB | 57.3 / 56.5 / 35.3 MiB | 93.4 / 93.4 / 93.5 MiB |
+| `echo` round trip | 0.09 / 0.14 / 0.16 ms | 2.10 / 2.17 / 2.11 ms | 0.81 / 0.50 / 0.66 ms |
+| warden init + root copy | — | — | 230.4 / 215.3 / 146.7 ms |
+| warden init, empty root | — | — | 10.3 / 8.6 / 6.3 ms |
+
+---
+
 ## Signal round trip with live vector registers (`signal_cost`, issue 384, PR 466)
 
 `fixtures/xsave_signals.rs bench 10000` sends 10,000 `tgkill(SIGUSR1)` to itself from an inline site, with the widest vector registers live (`zmm0-31`, `k0-7` and MXCSR on this host). Each signal goes to an empty handler and returns through `rt_sigreturn`. The guest reports the mean nanoseconds per round trip from `CLOCK_MONOTONIC`. Each run measures, in this order:
@@ -1280,3 +1609,58 @@ signal round trip, ns per signal (10000 signals, 11 runs): median (min-max)
 
 - **systrap:** nothing is decided. In the quietest run (A) the medians are 5.0 µs before and 6.7 µs after, and the minima are 4.3 and 4.1 µs. One wake that falls back from spin to `futex` turns a run into hundreds of µs, so the spread in every run is wider than the gap. By construction the change adds no RPC and no syscall: FP state still moves only at delivery, handler entry and `rt_sigreturn`, as before. Each of those now copies the host image (2432 bytes here) instead of 512 bytes. This needs a quiet host to settle.
 - **ptrace:** the change costs about 10 µs per round trip (roughly 15–25 %). In run C every `after` run (42–55 µs) sits above the `before` median (36 µs) and above 8 of the 11 `before` runs. Runs A and B show the same direction, with more overlap. Probable cause, not measured: `NT_X86_XSTATE` `PTRACE_SETREGSET` stages the caller's buffer in a kernel allocation (`vmalloc` in Linux's `xstateregs_set`, recalled from the kernel source, not checked or traced here), whereas the old `NT_PRFPREG` path did not. There are two such sets per signal. This is accepted: without them the guest's vector state is wrong, and ptrace is not the default backend.
+## Network attach: start-up, memory and idle timer wakeups (`live_net_guest`)
+
+`rvisor-warden --run` (systrap) on a static guest that prints `ready` and sleeps 1.2 s. Each run measures three things:
+- the time from `spawn` to the `ready` line;
+- `VmRSS` 100 ms after it;
+- the voluntary context switches of the `warden-net-timers` thread over the next second.
+
+The bench alternates run by run between this build and a baseline warden named by `RVISOR_WARDEN_BASELINE_BIN`, 20 runs each, in one invocation.
+
+- **Command:** `RVISOR_WARDEN_BASELINE_BIN=<baseline> cargo test --release -p rvisor-warden --test live_net_guest -- --ignored --nocapture bench`
+- **Commit:** `9c180af` (identical code content after rebase onto `#265` `d9315bf` as `3215ca77`; later commit on this branch adds `[min-max]` printing for idle wakeups and the busy-path measurement below). There are two baselines, each built from a clean checkout with `cargo build --release -p rvisor-warden`:
+  - `main` `31392da`, a warden with no networking at all;
+  - #265 at `cfaba17`, networking with the 5 ms timer tick.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 13–18 at the end of the runs.
+
+### Raw output
+
+Annotation: baseline = `main` `31392da` (no networking):
+
+```text
+this build: start to ready p50 10.59 ms [9.44-17.10], VmRSS p50 15372 KiB [15288-15408], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.13 ms [8.24-19.73], VmRSS p50 13928 KiB [13764-14020], net timer wakeups per idle second none (no timer thread) (n=20)
+```
+
+Annotation: baseline = `#265` `cfaba17` (5 ms timer tick):
+
+```text
+this build: start to ready p50 10.63 ms [9.72-15.23], VmRSS p50 15356 KiB [15248-15412], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.83 ms [9.01-17.68], VmRSS p50 15536 KiB [15464-15704], net timer wakeups per idle second 196 (n=20)
+```
+
+### Busy-path timer-thread wakeups (`bench_busy_send_ack_timer_wakeups`)
+
+After review Finding 3 (waking the timer thread on every socket op while a long timer was armed), `NetSubsystem::park_timers` now publishes `timers_parked_until` and `maybe_wake_tx` wakes only when a strictly earlier deadline is armed (`earliest_timer_armed < parked_until`). Measured in one invocation (5 interleaved trials of 5,000 send-100B + ACK rounds, deadline-driven timer thread vs fixed 5 ms tick thread):
+
+- **Command:** `cargo test --release -p rvisor-kernel-net --test timer_deadlines bench_busy_send_ack_timer_wakeups -- --ignored --nocapture`
+- **Commit:** review-fix commit on `net-warden-timers` (code identical to the commit containing this record).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18 (shared host).
+
+```text
+trial 1: deadline-driven=10.87 ms (timer_switches=3) | 5ms-tick=10.67 ms (timer_switches=5)
+trial 2: deadline-driven=10.70 ms (timer_switches=2) | 5ms-tick=10.65 ms (timer_switches=5)
+trial 3: deadline-driven=11.32 ms (timer_switches=2) | 5ms-tick=11.07 ms (timer_switches=5)
+trial 4: deadline-driven=11.13 ms (timer_switches=2) | 5ms-tick=10.88 ms (timer_switches=5)
+trial 5: deadline-driven=11.31 ms (timer_switches=2) | 5ms-tick=11.19 ms (timer_switches=5)
+```
+
+### Decision
+
+- **Idle wakeups.** The deadline-driven timer thread wakes **0** times per idle second (p50 over 20 runs; that run printed p50 only before `[min-max]` output was added), against **196** with the 5 ms tick. `an_idle_sandbox_has_no_network_timer_wakeups` keeps this as a test (at most 1 wakeup in 1 s).
+- **Busy-path wakeups.** Over 5,000 active send+ACK rounds, the deadline-driven thread makes **2–3** voluntary context switches against **5** for the 5 ms tick; elapsed times overlap (`10.70–11.32 ms` vs `10.65–11.19 ms`), confirming no per-op wake storm.
+- **Memory.** The network attach (`NetSubsystem`, `/proc/net`, the timer thread) adds about **1.4 MiB** of `VmRSS` to an idle sandbox: p50 15,372 KiB `[15,288–15,408]` against 13,928 KiB `[13,764–14,020]` with no networking (series spreads 120 KiB and 256 KiB; ranges disjoint by 1,268 KiB). Against the 5 ms build (`15,464–15,704`, spread 240 KiB), this build (`15,248–15,412`, spread 164 KiB) is 180 KiB lower with non-overlapping ranges.
+- **Start-up.** Start to ready p50 is 10.59 ms with networking and 9.13 ms without, but the ranges overlap (`[9.44–17.10]` against `[8.24–19.73]`). Start-up cost is **not decided** at this resolution; a quiet host is needed to settle it.

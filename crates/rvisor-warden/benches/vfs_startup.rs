@@ -193,6 +193,13 @@ mod linux {
             false
         }
 
+        fn resident_page_runs(
+            &self,
+            _: Handle<FileContent>,
+        ) -> Result<Vec<(u64, u64, bool)>, Errno> {
+            Ok(Vec::new())
+        }
+
         fn destroy_file_content(
             &self,
             _: &RegisteredThread,
