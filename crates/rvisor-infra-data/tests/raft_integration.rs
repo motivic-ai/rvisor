@@ -3131,13 +3131,15 @@ fn raft_off_loop_async_snapshot_above_32mib_keeps_leader_responsive_under_concur
         0,
         DataServiceConfig::default().raft_max_snapshot_bytes,
         |rcfg| {
-            // Normal/moderate election timeouts: if >32 MiB snapshot encoding ran synchronously on
-            // the Raft actor thread, heartbeats and proposals would stall and trigger elections or
-            // client timeouts.
-            rcfg.election_timeout_min_ms = 1_500;
-            rcfg.election_timeout_max_ms = 2_500;
-            rcfg.check_quorum_timeout_ms = 5_000;
-            rcfg.default_timeout = Duration::from_secs(10);
+            // Moderate election timeouts (strictly shorter than a ~10s synchronous 33 MiB debug
+            // encode on 4-vCPU arm64 CI, while allowing normal disk fdatasync jitter): if >32 MiB
+            // snapshot encoding ran synchronously on the Raft actor thread, heartbeats would stall
+            // and trigger elections. `default_timeout` covers `compact_up_to` waiting for the
+            // off-loop encode + fdatasync + rename on contended debug arm64 runners.
+            rcfg.election_timeout_min_ms = 2_500;
+            rcfg.election_timeout_max_ms = 4_000;
+            rcfg.check_quorum_timeout_ms = 8_000;
+            rcfg.default_timeout = Duration::from_secs(30);
         },
     );
     let leader_id = cluster

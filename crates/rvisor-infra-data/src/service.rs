@@ -5294,6 +5294,10 @@ impl DataService {
     /// The returned [`FrozenDataSnapshot`] is `Send + 'static` and completely detached from
     /// mutable [`DataService`] state, allowing expensive serialization, CRC32C, and disk
     /// persistence to execute off the Raft actor thread without blocking heartbeats or proposals.
+    ///
+    /// Note: any [`StoredValue::Spilled`] entries remain referenced by `BlobId` and rely on the
+    /// backing [`BlobStore`] retaining those blobs until [`FrozenDataSnapshot::encode`] finishes
+    /// (guaranteed for `DataRaftStateMachine`'s private non-GC `MemoryStore`).
     pub fn capture_frozen_snapshot(
         &self,
         last_applied_index: u64,
