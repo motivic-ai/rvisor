@@ -36,7 +36,7 @@ use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
-    ReadinessListener,
+    MmapRequest, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
@@ -46,6 +46,7 @@ use crate::pty::{
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
+use rvisor_kernel_mm::DeviceMapping;
 
 /// Core sandbox Virtual Filesystem coordinator.
 pub struct Vfs {
@@ -2686,9 +2687,14 @@ impl Vfs {
                 self.pins.lock().unwrap().push(pinned);
                 let pin = thread.pin();
                 let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
+                let flags = files.status_flags(&pin, file).ok_or(Errno::EBADF)?;
+                // As `fget`: an `O_PATH` description names no open device.
+                if flags.contains(OpenFlags::PATH) {
+                    return Err(Errno::EBADF);
+                }
                 Ok(CallerFile {
                     kind: FileKind::from_raw(meta.kind),
-                    flags: files.status_flags(&pin, file).ok_or(Errno::EBADF)?,
+                    flags,
                     backend_id: meta.backend_id,
                     backend_aux: meta.backend_aux,
                 })
@@ -2739,6 +2745,30 @@ impl Vfs {
             fs: fs.as_ref(),
         };
         ops.ioctl_with_memory(&ioctl_ctx, cmd, arg, &caller)
+    }
+
+    /// [`FileOps::mmap`] of descriptor `fd`: the device mapping its file grants `req`,
+    /// named by the file's path unless the device named it.
+    pub fn mmap_device(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        req: &MmapRequest,
+    ) -> Result<DeviceMapping, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            let mut map = ops.mmap(ctx, req)?;
+            if map.path.is_none() {
+                let path = self
+                    .mounts
+                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry);
+                map.path = path.map(Arc::from);
+            }
+            Ok(map)
+        })
     }
 
     pub fn register_waiter(
