@@ -642,6 +642,10 @@ pub(crate) fn dispatch_internal_admin(
         return dispatch_internal_router_tokens(req, auth, state);
     }
 
+    if req.path == "/v1/internal/workflows" {
+        return crate::workflows::dispatch_internal_workflows(req, state);
+    }
+
     HttpResponse::error(
         true,
         404,
