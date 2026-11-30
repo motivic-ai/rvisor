@@ -18,16 +18,47 @@ use rvisor_kernel_sys::VcpuRegistry;
 use rvisor_kernel_table::QuiescenceDomain;
 use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
+use rvisor_warden_data::{DataSessionSnapshot, LeaseGuardian, RestoredDataSession};
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
-    CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotError, SnapshotExtentBacking,
-    SnapshotLineage, SnapshotManifest, SnapshotParts,
+    CommittedSnapshot, GuestCpuFeatures, PreloadReport, SnapshotEngine, SnapshotError,
+    SnapshotExtentBacking, SnapshotLineage, SnapshotManifest, SnapshotParts,
 };
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
-use crate::fs_mount::FsSnapshotGuard;
+use crate::fs_mount::{FsSnapshotGuard, WardenDataFile};
 use crate::vdso::GuestVdso;
+
+/// Outcome of applying M3 clone hygiene to a sandbox's `/run/rvisor/data` state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataCloneHygieneOutcome {
+    /// Number of live parent `/run/rvisor/data` connections detached (`0` if none open).
+    pub detached_parent_connections: usize,
+    /// Clone-restored data session (`RestoreMode::Clone`, zero leases, zero in-flight queue
+    /// claims, read-only Ring cursors preserved).
+    pub restored_session: RestoredDataSession,
+}
+
+/// Apply M3 clone-restore hygiene to `/run/rvisor/data`:
+/// 1. Detaches every open parent `/run/rvisor/data` connection and wipes scoped object/session
+///    grants so the sibling clone can never inherit parent sockets or sessions.
+/// 2. Restores `snapshot` with [`DataSessionSnapshot::restore_clone`], stripping 100% of held
+///    leases from `clone_guardian` and 100% of in-flight queue claims while preserving read-only
+///    Ring reader cursor positions.
+pub fn restore_data_session_for_clone(
+    parent_data: Option<&WardenDataFile>,
+    snapshot: &DataSessionSnapshot,
+    new_sandbox_id: u64,
+    clone_guardian: &LeaseGuardian,
+) -> DataCloneHygieneOutcome {
+    let detached_parent_connections = parent_data.map_or(0, WardenDataFile::detach_for_clone);
+    let restored_session = snapshot.restore_clone(new_sandbox_id, clone_guardian);
+    DataCloneHygieneOutcome {
+        detached_parent_connections,
+        restored_session,
+    }
+}
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
 /// IPC) and wrap the session as a thread-safe [`PagerClientBlobStore`] usable directly
@@ -84,6 +115,8 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
     fn sandbox_epoch(&self) -> u64;
 
     fn lineage(&self) -> SnapshotLineage;
+
+    fn guest_cpu(&self) -> Option<GuestCpuFeatures>;
 }
 
 /// Concrete platform-typed live snapshot state attached to a [`crate::runtime::RunningSandbox`].
@@ -107,13 +140,14 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
+    pub(crate) guest_cpu: Option<GuestCpuFeatures>,
 }
 
 impl<P: Platform + 'static> LiveSnapshotState<P> {
     fn capture(
         &self,
         store: &Arc<dyn BlobStore>,
-        options: CaptureOptions,
+        mut options: CaptureOptions,
         end: Option<&mut dyn FnMut(&CommittedSnapshot) -> bool>,
     ) -> Result<CommittedSnapshot, WardenError> {
         options.parts.validate()?;
@@ -121,6 +155,10 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             return Err(WardenError::Snapshot(SnapshotError::InvalidParts(
                 "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
             )));
+        }
+        crate::cpu_snapshot::check_host_can_capture_snapshot()?;
+        if options.guest_cpu.is_none() {
+            options.guest_cpu = self.guest_cpu;
         }
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -153,18 +191,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 tables: &[],
                 secrets_provider: None,
             };
-            struct VdsoFreezeGuard<'a>(Option<&'a GuestVdso>);
-            impl Drop for VdsoFreezeGuard<'_> {
-                fn drop(&mut self) {
-                    if let Some(vdso) = self.0 {
-                        vdso.thaw();
-                    }
-                }
-            }
-            if let Some(vdso) = &self.vdso {
-                vdso.freeze_for_snapshot();
-            }
-            let _vdso_freeze = VdsoFreezeGuard(self.vdso.as_deref());
+            let _vdso_freeze = self.vdso.as_deref().map(GuestVdso::freeze_for_snapshot);
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;
             let res = SnapshotEngine::prepare_snapshot_stopped_with(
@@ -283,6 +310,10 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
+        self.guest_cpu
     }
 }
 
@@ -485,6 +516,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                guest_cpu: None,
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
@@ -563,6 +595,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                guest_cpu: None,
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());

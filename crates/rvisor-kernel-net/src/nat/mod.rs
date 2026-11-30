@@ -896,6 +896,21 @@ impl NatTable {
         }
     }
 
+    /// Rebase live NAT entry `last_seen_us` timestamps from `src_now_us` to `dst_now_us`
+    /// after restoring a snapshot on a host with a different monotonic clock base.
+    pub fn rebase_clock(&mut self, src_now_us: u64, dst_now_us: u64) {
+        let delta = (dst_now_us as i128) - (src_now_us as i128);
+        for slot in 0..self.next_slot {
+            let mut row = NatEntryRow::decode(self.entries.row_bytes(slot as usize));
+            if (row.flags & NAT_ENTRY_LIVE) == 0 || row.last_seen_us == 0 {
+                continue;
+            }
+            let shifted = (row.last_seen_us as i128) + delta;
+            row.last_seen_us = shifted.clamp(1, u64::MAX as i128) as u64;
+            row.encode(self.entries.row_bytes_mut(slot as usize));
+        }
+    }
+
     pub fn snapshot(&self) -> NatTableSnapshot {
         NatTableSnapshot {
             local_ipv4: self.local_ipv4,

@@ -1428,6 +1428,146 @@ fn fsync_fdatasync_by_file_kind() {
         }
         let null = env.open("/dev/null", O_RDWR, 0);
         assert_eq!(env.err("fsync", &[null]), Errno::EINVAL);
+        assert_eq!(env.err("fdatasync", &[null]), Errno::EINVAL);
+
+        // O_PATH -> EBADF for both fsync and fdatasync.
+        let opath = env.open("/tmp/s", rvisor_kernel_fs::O_PATH as u64, 0);
+        assert_eq!(env.err("fsync", &[opath]), Errno::EBADF);
+        assert_eq!(env.err("fdatasync", &[opath]), Errno::EBADF);
+
+        // MEMFD -> 0, UNIX_SOCKET -> EINVAL.
+        let memfd = env
+            .vfs
+            .create_anon_fd(
+                &env.thread,
+                &env.fds,
+                rvisor_kernel_fs::FileKind::MEMFD,
+                rvisor_kernel_fs::OpenFlags::RDWR,
+                1,
+                0,
+            )
+            .unwrap() as u64;
+        assert_eq!(env.ok("fsync", &[memfd]), 0);
+        assert_eq!(env.ok("fdatasync", &[memfd]), 0);
+
+        let sock = env
+            .vfs
+            .create_anon_fd(
+                &env.thread,
+                &env.fds,
+                rvisor_kernel_fs::FileKind::UNIX_SOCKET,
+                rvisor_kernel_fs::OpenFlags::RDWR,
+                1,
+                0,
+            )
+            .unwrap() as u64;
+        assert_eq!(env.err("fsync", &[sock]), Errno::EINVAL);
+        assert_eq!(env.err("fdatasync", &[sock]), Errno::EINVAL);
+    });
+}
+
+#[test]
+fn fsync_fdatasync_custom_file_ops_dispatch() {
+    use rvisor_kernel_fs::{FileKind, FileOpContext, FileOps, OpenFlags};
+    use rvisor_kernel_table::held_lock_count;
+    use std::sync::Mutex;
+
+    const TEST_SYNC_KIND: FileKind = FileKind::from_raw(FileKind::CUSTOM_BASE + 9);
+    const TEST_DEFAULT_KIND: FileKind = FileKind::from_raw(FileKind::CUSTOM_BASE + 10);
+
+    struct SyncOps {
+        seen: Mutex<Vec<bool>>,
+        err: Mutex<Option<Errno>>,
+    }
+    impl FileOps for SyncOps {
+        fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write(&self, _ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+            Ok(data.len())
+        }
+        fn fsync(&self, _ctx: &FileOpContext<'_>, datasync: bool) -> Result<(), Errno> {
+            assert_eq!(held_lock_count(), 0);
+            self.seen.lock().unwrap().push(datasync);
+            if let Some(e) = *self.err.lock().unwrap() {
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    struct DefaultOps;
+    impl FileOps for DefaultOps {
+        fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write(&self, _ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+            Ok(data.len())
+        }
+    }
+
+    each_arch(|env| {
+        let sync_ops = Arc::new(SyncOps {
+            seen: Mutex::new(Vec::new()),
+            err: Mutex::new(None),
+        });
+        env.vfs
+            .register_file_ops(TEST_SYNC_KIND, Arc::clone(&sync_ops) as Arc<dyn FileOps>);
+        env.vfs
+            .register_file_ops(TEST_DEFAULT_KIND, Arc::new(DefaultOps));
+
+        let fd = env
+            .vfs
+            .create_anon_fd(
+                &env.thread,
+                &env.fds,
+                TEST_SYNC_KIND,
+                OpenFlags::RDWR,
+                123,
+                456,
+            )
+            .unwrap() as u64;
+
+        assert_eq!(env.ok("fsync", &[fd]), 0);
+        assert_eq!(env.ok("fdatasync", &[fd]), 0);
+        assert_eq!(*sync_ops.seen.lock().unwrap(), vec![false, true]);
+
+        *sync_ops.err.lock().unwrap() = Some(Errno::EIO);
+        assert_eq!(env.err("fsync", &[fd]), Errno::EIO);
+        assert_eq!(env.err("fdatasync", &[fd]), Errno::EIO);
+        *sync_ops.err.lock().unwrap() = None;
+
+        // O_PATH on custom kind -> EBADF without invoking FileOps::fsync.
+        sync_ops.seen.lock().unwrap().clear();
+        let opath_fd = env
+            .vfs
+            .create_anon_fd(
+                &env.thread,
+                &env.fds,
+                TEST_SYNC_KIND,
+                OpenFlags::PATH,
+                123,
+                456,
+            )
+            .unwrap() as u64;
+        assert_eq!(env.err("fsync", &[opath_fd]), Errno::EBADF);
+        assert_eq!(env.err("fdatasync", &[opath_fd]), Errno::EBADF);
+        assert!(sync_ops.seen.lock().unwrap().is_empty());
+
+        // Default FileOps::fsync -> EINVAL.
+        let def_fd = env
+            .vfs
+            .create_anon_fd(
+                &env.thread,
+                &env.fds,
+                TEST_DEFAULT_KIND,
+                OpenFlags::RDWR,
+                1,
+                0,
+            )
+            .unwrap() as u64;
+        assert_eq!(env.err("fsync", &[def_fd]), Errno::EINVAL);
+        assert_eq!(env.err("fdatasync", &[def_fd]), Errno::EINVAL);
     });
 }
 

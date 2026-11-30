@@ -1854,3 +1854,153 @@ fn live_x86_64_restored_and_cloned_guests_read_effective_job_id() {
         assert_eq!(comp.live_frames_after_teardown, 0);
     }
 }
+
+#[test]
+fn live_x86_64_snapshot_restore_preserves_guest_cpu_and_rejects_incompatible() {
+    use rvisor_warden::cpu_snapshot::capture_host_guest_cpu;
+    use rvisor_warden::error::WardenError;
+    use rvisor_warden_snapshot::{GuestCpuFeatures, SnapshotError};
+
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-restore-guest-cpu");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let host_guest_cpu = capture_host_guest_cpu().expect("linux x86_64 captures guest_cpu");
+    let GuestCpuFeatures::X86_64(host_view) = host_guest_cpu else {
+        panic!("expected x86_64 guest_cpu, got {host_guest_cpu:?}");
+    };
+
+    // 1. Cold boot populates RunningSandbox::guest_cpu() and live capture records it in the manifest.
+    let mut sb = RunningSandbox::launch_native(boot_from_elf(build_job_id_reader_guest_elf()))
+        .expect("launch");
+    assert_eq!(sb.guest_cpu(), Some(host_guest_cpu));
+    assert!(console.capture.wait_for("READY\n", Duration::from_secs(5)));
+
+    let snap1 = sb
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(8, 1), HostArch::X86_64),
+        )
+        .expect("snapshot_live 1");
+    assert_eq!(snap1.manifest.guest_cpu, Some(host_guest_cpu));
+
+    let _ = sb.send_sigkill();
+    let comp = sb
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original exits");
+    assert_eq!(comp.live_frames_after_teardown, 0);
+    drop(sb);
+
+    // 2. Restore from a manifest whose recorded guest_cpu is a strict subset of this host:
+    //    the restored sandbox MUST preserve the original recorded guest_cpu both in itself
+    //    and in any subsequent snapshot captured from it (rather than recomputing host features).
+    let mut subset_raw = host_view;
+    subset_raw.leaf7_ebx = 0;
+    subset_raw.leaf7_ecx = 0;
+    subset_raw.leaf7_edx = 0;
+    subset_raw.leaf7_1_eax = 0;
+    let subset_cpu = GuestCpuFeatures::X86_64(subset_raw);
+
+    let mut subset_manifest = snap1.manifest.clone();
+    subset_manifest.guest_cpu = Some(subset_cpu);
+    let (subset_manifest_id, _) = subset_manifest
+        .commit(store.as_ref())
+        .expect("commit subset manifest");
+
+    console.capture.clear();
+    let (mut restored, info) =
+        RunningSandbox::restore_native(&store, &subset_manifest_id, RestoreOptions::resume(1))
+            .expect("restore from compatible subset guest_cpu");
+    assert_eq!(info.manifest.guest_cpu, Some(subset_cpu));
+    assert_eq!(restored.guest_cpu(), Some(subset_cpu));
+
+    // Capture a second snapshot from the restored sandbox while it is still sleeping in nanosleep;
+    // it must re-record the original boot-time `subset_cpu`, NOT `host_guest_cpu`.
+    let snap2 = restored
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_delta(JobId::new(8, 1), HostArch::X86_64),
+        )
+        .expect("snapshot_live from restored sandbox");
+    assert_eq!(snap2.manifest.guest_cpu, Some(subset_cpu));
+
+    let comp = restored
+        .recv_completion_timeout(Duration::from_secs(10))
+        .expect("restored guest exits");
+    assert_eq!(comp.result, Ok(TaskExit::GroupExited(0)));
+    assert_eq!(comp.live_frames_after_teardown, 0);
+
+    // 3. Restore MUST fail cleanly with IncompatibleGuestCpu when the manifest requires a
+    //    missing x86-64 feature bit not present on this host.
+    let host_raw = rvisor_kernel_platform::host_cpu_features();
+    let mut missing_feat = host_view;
+    if !host_raw.leaf7_ebx != 0 {
+        missing_feat.leaf7_ebx |= 1u32 << (!host_raw.leaf7_ebx).trailing_zeros();
+    } else {
+        missing_feat.reserved[0] |= 1;
+    }
+    let mut incompat_manifest = snap1.manifest.clone();
+    incompat_manifest.guest_cpu = Some(GuestCpuFeatures::X86_64(missing_feat));
+    let (incompat_id, _) = incompat_manifest
+        .commit(store.as_ref())
+        .expect("commit incompatible x86_64 manifest");
+    let err = RunningSandbox::restore_native(&store, &incompat_id, RestoreOptions::resume(1))
+        .err()
+        .expect("restore with missing x86_64 feature must fail");
+    assert!(
+        matches!(
+            err,
+            WardenError::Snapshot(SnapshotError::IncompatibleGuestCpu(_))
+        ),
+        "expected IncompatibleGuestCpu, got {err:?}"
+    );
+
+    // 4. Restore MUST also fail cleanly with IncompatibleGuestCpu on clflush_size mismatch,
+    //    and refuse cross-arch arm64 manifests.
+    let mut bad_clflush = host_view;
+    bad_clflush.clflush_size = if host_raw.clflush_size == 8 { 16 } else { 8 };
+    let mut clflush_manifest = snap1.manifest.clone();
+    clflush_manifest.guest_cpu = Some(GuestCpuFeatures::X86_64(bad_clflush));
+    let (clflush_id, _) = clflush_manifest
+        .commit(store.as_ref())
+        .expect("commit clflush mismatch manifest");
+    let err = RunningSandbox::restore_native(&store, &clflush_id, RestoreOptions::resume(1))
+        .err()
+        .expect("restore with clflush_size mismatch must fail");
+    assert!(
+        matches!(
+            err,
+            WardenError::Snapshot(SnapshotError::IncompatibleGuestCpu(_))
+        ),
+        "expected IncompatibleGuestCpu for clflush_size mismatch, got {err:?}"
+    );
+
+    let mut cross_arch_manifest = snap1.manifest.clone();
+    cross_arch_manifest.arch = HostArch::Arm64;
+    cross_arch_manifest.guest_cpu = Some(GuestCpuFeatures::Arm64(
+        rvisor_kernel_arch::arm64::CpuFeatures {
+            hwcap: rvisor_kernel_arch::arm64::hwcap::FP | rvisor_kernel_arch::arm64::hwcap::ASIMD,
+            ..rvisor_kernel_arch::arm64::CpuFeatures::default()
+        },
+    ));
+    assert!(matches!(
+        rvisor_warden::cpu_snapshot::check_host_can_restore_manifest(&cross_arch_manifest),
+        Err(SnapshotError::IncompatibleGuestCpu(_))
+    ));
+    let (cross_arch_id, _) = cross_arch_manifest
+        .commit(store.as_ref())
+        .expect("commit cross-arch arm64 manifest");
+    let err = RunningSandbox::restore_native(&store, &cross_arch_id, RestoreOptions::resume(1))
+        .err()
+        .expect("cross-arch arm64 restore on x86_64 must fail");
+    assert!(
+        matches!(
+            err,
+            WardenError::Snapshot(
+                SnapshotError::IncompatibleGuestCpu(_) | SnapshotError::InvalidManifest(_)
+            )
+        ),
+        "expected cross-arch restore rejection, got {err:?}"
+    );
+}

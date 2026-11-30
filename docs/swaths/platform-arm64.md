@@ -14,7 +14,7 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | How a guest syscall is caught | `SECCOMP_RET_TRAP` in a stub process, hand-off over shared memory | `PTRACE_SYSEMU` |
 | `caps().precise_fault_access` | `true` (read, write or execute from `ESR_EL1`) | `false` (`Access::UNKNOWN`; the memory manager infers) |
 | `caps().device_mapping` | **`true`** (#532, `a019e0f1`: `MapSource::Device` descriptor passed per map, never cached in the stub's 64-slot fd cache) | **`true`** (#364) |
-| Host `SIGBUS` / `SIGSEGV` reporting | `SIGBUS` -> `Exit::Signal`; `SIGSEGV` (`si_code > 0`) -> `Exit::Fault`, `si_code <= 0` (e.g. `SI_USER`) -> `Exit::Signal` *(tightening to `SEGV_MAPERR\|SEGV_ACCERR` + `ESR_ELx_CM` read aborts in #1030)* | `SIGBUS` -> `Exit::Signal` (#937 `78795309`); `SIGSEGV` (`SEGV_MAPERR\|SEGV_ACCERR`) -> `Exit::Fault`, other `si_code` -> `Exit::Signal` (#987 `83cf467f`) |
+| Host `SIGBUS` / `SIGSEGV` reporting | `SIGBUS` -> `Exit::Signal`; `SIGSEGV` (`SEGV_MAPERR\|SEGV_ACCERR`) -> `Exit::Fault` (with `ESR_ELx_CM` cache-maintenance aborts decoded as `Access::READ`), other `si_code` -> `Exit::Signal` | same `SIGBUS`/`SIGSEGV` policy (#937 `78795309`, #987 `83cf467f` — uniform across all four non-KVM backends) |
 | `caps().cpu_feature_masking`, `native_dirty_tracking` | `false`, `false` | `false`, `false` |
 | `caps().vcpu_thread_movable` | `true` | `true` |
 | FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |

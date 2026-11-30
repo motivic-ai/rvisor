@@ -57,10 +57,13 @@ const NODE_HEADER_LEN: usize = 12;
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 
 /// Object-space namespaces packed into `object_id: u64` top 4 bits so address
-/// spaces, file contents, and GPU memory share one unified extent tree cleanly.
+/// spaces, file contents, GPU memory, and shared anonymous regions share one
+/// unified extent tree cleanly.
 pub const OBJECT_NS_ADDRESS_SPACE: u64 = 0u64 << 60;
 pub const OBJECT_NS_FILE_CONTENT: u64 = 1u64 << 60;
 pub const OBJECT_NS_GPU_MEMORY: u64 = 2u64 << 60;
+pub const OBJECT_NS_SHARED_ANON: u64 = 3u64 << 60;
+const OBJECT_NS_MASK: u64 = 0xFu64 << 60;
 const OBJECT_ID_MASK: u64 = (1u64 << 60) - 1;
 
 /// Build a canonical extent-tree `object_id` for an address space.
@@ -79,6 +82,29 @@ pub const fn file_content_object_id(raw_id: u64) -> u64 {
 #[inline]
 pub const fn gpu_memory_object_id(raw_id: u64) -> u64 {
     OBJECT_NS_GPU_MEMORY | (raw_id & OBJECT_ID_MASK)
+}
+
+/// Build a canonical extent-tree `object_id` for a shared anonymous `MAP_SHARED` region.
+#[inline]
+pub const fn shared_anon_object_id(raw_id: u64) -> u64 {
+    OBJECT_NS_SHARED_ANON | (raw_id & OBJECT_ID_MASK)
+}
+
+/// Returns `true` if `oid` belongs to the [`OBJECT_NS_SHARED_ANON`] namespace.
+#[inline]
+pub const fn is_shared_anon_object_id(oid: u64) -> bool {
+    (oid & OBJECT_NS_MASK) == OBJECT_NS_SHARED_ANON
+}
+
+/// Extract the raw shared-anonymous identifier from `oid`, or `None` if `oid` is
+/// in another namespace.
+#[inline]
+pub const fn shared_anon_raw_id(oid: u64) -> Option<u64> {
+    if is_shared_anon_object_id(oid) {
+        Some(oid & OBJECT_ID_MASK)
+    } else {
+        None
+    }
 }
 
 /// Tunable branching factors for persistent CoW extent trees.

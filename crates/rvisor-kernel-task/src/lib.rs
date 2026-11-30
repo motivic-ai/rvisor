@@ -62,8 +62,8 @@ pub mod wait_queue;
 
 pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CapSets, TaskCaps};
 pub use clock::{
-    ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, apply_signed_offset,
-    timespec_to_nanos,
+    ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
+    apply_signed_offset, timespec_to_nanos,
 };
 pub use cputime::{CpuTimes, GroupCpuTime, TaskCpuTime, set_user_time_accounting};
 pub use futex::{
