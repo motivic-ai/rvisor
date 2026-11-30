@@ -3,14 +3,14 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::BlobId;
 
@@ -411,6 +411,16 @@ impl VolumeClient {
         })
     }
 
+    /// Connect to a TCP `rvisor-infra-volume` endpoint with a connect timeout.
+    pub fn connect_tcp_timeout(addr: SocketAddr, timeout: Duration) -> Result<Self, VolumeError> {
+        let stream = TcpStream::connect_timeout(&addr, timeout)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self {
+            stream: ClientStream::Tcp(stream),
+            next_corr_id: 1,
+        })
+    }
+
     /// Connect to a Unix domain socket `rvisor-infra-volume` endpoint.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>) -> Result<Self, VolumeError> {
@@ -428,6 +438,68 @@ impl VolumeClient {
             #[cfg(unix)]
             BoundAddress::Unix(p) => Self::connect_unix(p),
         }
+    }
+
+    /// Connect using an address string (`host:port`, `[::1]:port`, `unix:///path`, or `unix:/path`)
+    /// with an overall connect deadline and matching read/write socket timeouts.
+    pub fn connect_str(addr: &str, timeout: Duration) -> Result<Self, VolumeError> {
+        if addr.is_empty() {
+            return Err(VolumeError::InvalidArgument(
+                "volume server address cannot be empty".into(),
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(VolumeError::InvalidArgument(
+                "volume server connect timeout must be non-zero".into(),
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(path) = addr
+            .strip_prefix("unix://")
+            .or_else(|| addr.strip_prefix("unix:"))
+        {
+            if path.is_empty() {
+                return Err(VolumeError::InvalidArgument(
+                    "unix volume server path cannot be empty".into(),
+                ));
+            }
+            let client = Self::connect_unix(path)?;
+            client.set_timeouts(Some(timeout), Some(timeout))?;
+            return Ok(client);
+        }
+
+        let resolved: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        if resolved.is_empty() {
+            return Err(VolumeError::InvalidArgument(format!(
+                "cannot resolve volume address '{addr}'"
+            )));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut last_err: Option<VolumeError> = None;
+        for sa in resolved {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err.unwrap_or_else(|| {
+                    VolumeError::Io(io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!("connect to volume address '{addr}' timed out"),
+                    ))
+                }));
+            }
+            match Self::connect_tcp_timeout(sa, remaining) {
+                Ok(client) => {
+                    client.set_timeouts(Some(timeout), Some(timeout))?;
+                    return Ok(client);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            VolumeError::InvalidArgument(format!("cannot connect to volume address '{addr}'"))
+        }))
     }
 
     /// Perform protocol version negotiation (`Hello` / `HelloAck`).
@@ -503,6 +575,17 @@ impl VolumeClient {
     /// Set the underlying socket write timeout.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> Result<(), VolumeError> {
         self.stream.set_write_timeout(dur)?;
+        Ok(())
+    }
+
+    /// Set both the underlying socket read and write timeouts.
+    pub fn set_timeouts(
+        &self,
+        read: Option<Duration>,
+        write: Option<Duration>,
+    ) -> Result<(), VolumeError> {
+        self.stream.set_read_timeout(read)?;
+        self.stream.set_write_timeout(write)?;
         Ok(())
     }
 
