@@ -107,6 +107,7 @@ fn boot_mt_runtime(elf: Vec<u8>, arg: &str) -> ResolvedColdBoot {
         argv: vec![b"/bin/mt-runtime".to_vec(), arg.as_bytes().to_vec()],
         envp: Vec::new(),
         execfn: b"/bin/mt-runtime".to_vec(),
+        tty: false,
     }
 }
 

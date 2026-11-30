@@ -307,6 +307,17 @@ impl Pipe {
         self.inner.lock().unwrap().ring.len()
     }
 
+    /// Current writable free space in bytes, or `Err(Errno::EPIPE)` when all readers have closed.
+    pub fn writable_bytes(&self) -> Result<usize, Errno> {
+        let _guard = self.lock.read();
+        let inner = self.inner.lock().unwrap();
+        if inner.readers == 0 {
+            Err(Errno::EPIPE)
+        } else {
+            Ok(inner.ring.free_space())
+        }
+    }
+
     /// Resize the pipe buffer (`F_SETPIPE_SZ`), rounding up to a power-of-two page
     /// multiple in `MIN_PIPE_CAPACITY..=MAX_PIPE_CAPACITY`.
     pub fn set_capacity(
@@ -334,7 +345,7 @@ impl Pipe {
             if target > old_cap && inner.readers > 0 {
                 let _ = tasks.wait_table().notify(
                     self.write_wq,
-                    PollEvents::OUT.bits(),
+                    (PollEvents::OUT | PollEvents::WRNORM).bits(),
                     thread,
                     &mut deferred,
                 );
@@ -351,7 +362,7 @@ impl Pipe {
         let mut ev = PollEvents::EMPTY;
         if reads(end) {
             if !inner.ring.is_empty() {
-                ev |= PollEvents::IN;
+                ev |= PollEvents::IN | PollEvents::RDNORM;
             }
             if inner.writers == 0 && end >> 2 != inner.w_counter + 1 {
                 ev |= PollEvents::HUP;
@@ -361,7 +372,7 @@ impl Pipe {
             if inner.readers == 0 {
                 ev |= PollEvents::ERR;
             } else if !inner.ring.is_full() {
-                ev |= PollEvents::OUT;
+                ev |= PollEvents::OUT | PollEvents::WRNORM;
             }
         }
         ev
@@ -388,7 +399,7 @@ impl Pipe {
                 if inner.readers > 0 {
                     let _ = tasks.wait_table().notify(
                         self.write_wq,
-                        PollEvents::OUT.bits(),
+                        (PollEvents::OUT | PollEvents::WRNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -480,7 +491,7 @@ impl Pipe {
                     let n = inner.ring.write_from(src);
                     let _ = tasks.wait_table().notify(
                         self.read_wq,
-                        PollEvents::IN.bits(),
+                        (PollEvents::IN | PollEvents::RDNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -626,7 +637,7 @@ impl Pipe {
             if inner.writers == 0 {
                 let _ = tasks.wait_table().notify(
                     self.read_wq,
-                    (PollEvents::HUP | PollEvents::IN).bits(),
+                    (PollEvents::HUP | PollEvents::IN | PollEvents::RDNORM).bits(),
                     thread,
                     deferred,
                 );
@@ -666,7 +677,8 @@ impl Pipe {
             inner.w_counter += 1;
         }
         for q in [self.read_wq, self.write_wq] {
-            let events = (PollEvents::IN | PollEvents::OUT).bits();
+            let events =
+                (PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM).bits();
             let _ = tasks.wait_table().notify(q, events, thread, deferred);
         }
         let partnerless = match end {
@@ -993,6 +1005,12 @@ impl PipeStore {
     pub fn get_size(&self, pipe_id: u64) -> Result<usize, Errno> {
         let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
         Ok(pipe.capacity())
+    }
+
+    /// Query writable free space in `pipe_id`, or `Err(Errno::EPIPE)` when all readers have closed.
+    pub fn writable_bytes(&self, pipe_id: u64) -> Result<usize, Errno> {
+        let pipe = self.get(pipe_id).ok_or(Errno::EBADF)?;
+        pipe.writable_bytes()
     }
 
     /// Apply `F_SETPIPE_SZ` for `pipe_id`.

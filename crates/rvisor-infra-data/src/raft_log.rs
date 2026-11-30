@@ -21,7 +21,7 @@ use rvisor_protocol::LeaderTerm;
 
 use crate::error::DataError;
 use crate::log::{DataLog, DataLogEntry, LocalWalDataLog};
-use crate::service::{DataService, DataServiceConfig};
+use crate::service::{DataService, DataServiceConfig, FrozenDataSnapshot};
 use crate::util::ManualClock;
 
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
@@ -105,6 +105,13 @@ impl DataRaftStateMachine {
     pub fn service(&self) -> &DataService {
         &self.state
     }
+
+    /// Capture a point-in-time [`FrozenDataSnapshot`] with O(1) `Arc::clone` payload handles so
+    /// encoding and CRC32C can run off the Raft actor thread.
+    pub fn capture_frozen_snapshot(&self) -> Result<FrozenDataSnapshot, DataError> {
+        self.state
+            .capture_frozen_snapshot(self.last_applied_index, self.last_applied_term)
+    }
 }
 
 impl StateMachine for DataRaftStateMachine {
@@ -145,6 +152,19 @@ impl StateMachine for DataRaftStateMachine {
         self.state
             .encode_snapshot(self.last_applied_index, self.last_applied_term)
             .map_err(|e| e.to_string())
+    }
+
+    fn begin_async_snapshot(&self) -> Option<Box<dyn FnOnce() -> Vec<u8> + Send + 'static>> {
+        let frozen = self.capture_frozen_snapshot().ok()?;
+        // `DataRaftStateMachine` owns a private in-memory `MemoryStore::new()` that never deletes
+        // blobs, and `LockObject` lease snapshots are already captured inside `frozen`, so
+        // `frozen.encode()` only reads immutable in-memory `Arc` slices / `MemoryStore` blobs and
+        // computes CRC32C off the Raft actor thread.
+        Some(Box::new(move || {
+            frozen
+                .encode()
+                .expect("in-memory Raft state machine snapshot encode cannot fail")
+        }))
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -382,17 +402,21 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
     pub fn from_node(node: Arc<RaftNode<DataRaftStateMachine>>) -> Self {
         let snap_node = Arc::clone(&node);
         let provider: SnapshotProvider = Box::new(move || {
-            let res = snap_node
+            // Capture only the O(1)-payload-clone frozen snapshot on the Raft actor thread, then
+            // perform bulk serialization + CRC32C on the caller's thread so `sync_from_log()` and
+            // failover takeover never stall Raft heartbeats or proposals.
+            let (idx, frozen) = snap_node
                 .query_state(|sm| {
                     let idx = sm.last_applied_index();
-                    sm.encode_snapshot().map(|bytes| (idx, bytes))
+                    sm.capture_frozen_snapshot().map(|frozen| (idx, frozen))
                 })
                 .map_err(|e| match e {
                     RaftError::Timeout => DataError::Timeout(e.to_string()),
                     RaftError::NodeStopped => DataError::Draining(e.to_string()),
                     other => DataError::InternalError(other.to_string()),
-                })?;
-            res.map_err(DataError::InternalError)
+                })??;
+            let bytes = frozen.encode()?;
+            Ok((idx, bytes))
         });
         let applied_bytes = node.query_state(|sm| sm.applied_bytes_counter()).ok();
         let status_node = Arc::clone(&node);

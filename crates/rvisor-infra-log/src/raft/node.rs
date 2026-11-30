@@ -23,7 +23,7 @@ use crate::raft::core::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, HardState, MIN_LEASE_MARGIN_MS,
     PersistAck, RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role, Snapshot,
 };
-use crate::raft::transport::{PartitionControl, TcpTransport};
+use crate::raft::transport::{PartitionControl, RaftPeerMtlsConfig, TcpTransport};
 use crate::raft::wal::{
     RaftWal, TempSnapshotFile, WalDurability, WalWriter, async_snapshot_tmp_path,
     write_snapshot_streaming_to_path,
@@ -152,6 +152,10 @@ pub struct RaftConfig {
     pub rng_seed: Option<u64>,
     /// Maximum payload bytes per `InstallSnapshot` RPC chunk (default: 4 MiB).
     pub snapshot_chunk_bytes: usize,
+    /// Optional peer mTLS 1.3 configuration for Raft inter-node transport.
+    ///
+    /// When `None`, the node uses plaintext TCP peer transport.
+    pub peer_mtls: Option<RaftPeerMtlsConfig>,
 }
 
 impl RaftConfig {
@@ -177,7 +181,14 @@ impl RaftConfig {
             default_timeout: DEFAULT_OP_TIMEOUT,
             rng_seed: None,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            peer_mtls: None,
         }
+    }
+
+    /// Configure peer mTLS 1.3 transport for this Raft node.
+    pub fn with_peer_mtls(mut self, mtls: RaftPeerMtlsConfig) -> Self {
+        self.peer_mtls = Some(mtls);
+        self
     }
 }
 
@@ -277,6 +288,40 @@ impl<S: StateMachine> BoundRaftNode<S> {
             event_rx,
         })
     }
+
+    /// Bind an ephemeral loopback TCP listener (`127.0.0.1:0`) with peer mTLS 1.3 enabled.
+    pub fn bind_ephemeral_with_mtls(mtls: RaftPeerMtlsConfig) -> Result<Self, RaftError> {
+        Self::bind_with_mtls("127.0.0.1:0".parse().unwrap(), mtls)
+    }
+
+    /// Bind a specific socket address with peer mTLS 1.3 enabled.
+    pub fn bind_with_mtls(
+        bind_addr: SocketAddr,
+        mtls: RaftPeerMtlsConfig,
+    ) -> Result<Self, RaftError> {
+        let (event_tx, event_rx) = mpsc::channel::<ActorEvent<S>>();
+        let rpc_tx = event_tx.clone();
+        let transport = TcpTransport::bind_with_mtls(bind_addr, mtls, move |rpc| {
+            rpc_tx.send(ActorEvent::Rpc(rpc)).is_ok()
+        })
+        .map_err(|e| RaftError::Io(e.to_string()))?;
+        let addr = transport.local_addr();
+        Ok(Self {
+            addr,
+            transport,
+            event_tx,
+            event_rx,
+        })
+    }
+
+    /// Returns `true` if this pre-bound listener is configured for peer mTLS 1.3.
+    pub fn is_mtls(&self) -> bool {
+        self.transport.is_mtls()
+    }
+
+    pub(crate) fn mtls_config(&self) -> Option<&RaftPeerMtlsConfig> {
+        self.transport.mtls_config()
+    }
 }
 
 /// Thread-safe handle to a running replicated Raft node.
@@ -325,8 +370,18 @@ impl<S: StateMachine> RaftNode<S> {
             event_tx,
             event_rx,
         } = match bound {
-            Some(b) => b,
-            None => BoundRaftNode::bind_ephemeral()?,
+            Some(b) => {
+                if config.peer_mtls.is_some() && !b.transport.is_mtls() {
+                    return Err(RaftError::InvalidConfig(
+                        "RaftConfig::peer_mtls is set but pre-bound BoundRaftNode was bound without mTLS; use BoundRaftNode::bind_with_mtls / bind_ephemeral_with_mtls".into(),
+                    ));
+                }
+                b
+            }
+            None => match config.peer_mtls.clone() {
+                Some(mtls) => BoundRaftNode::bind_ephemeral_with_mtls(mtls)?,
+                None => BoundRaftNode::bind_ephemeral()?,
+            },
         };
 
         let wal_sync_count = Arc::new(AtomicU64::new(0));
@@ -388,7 +443,7 @@ impl<S: StateMachine> RaftNode<S> {
         let current_term = Arc::new(AtomicU64::new(core.current_term().0));
         let commit_index = Arc::new(AtomicU64::new(core.commit_index()));
         let applied_index = Arc::new(AtomicU64::new(core.applied_index()));
-        let snapshot_index = Arc::new(AtomicU64::new(core.snapshot_index()));
+        let snapshot_index = Arc::new(AtomicU64::new(core.persisted_snapshot_index()));
         let lease_until_ms = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let epoch = Instant::now();
@@ -940,7 +995,7 @@ impl<S: StateMachine> RaftActor<S> {
         self.applied_index
             .store(self.core.applied_index(), Ordering::Release);
         self.snapshot_index
-            .store(self.core.snapshot_index(), Ordering::Release);
+            .store(self.core.persisted_snapshot_index(), Ordering::Release);
         let lease = match role {
             Role::Leader => self.core.lease_until_ms().unwrap_or(0),
             _ => 0,
@@ -1106,13 +1161,9 @@ impl<S: StateMachine> RaftActor<S> {
         for cmd in other_cmds.drain(..) {
             fail_unprocessed_cmd(cmd, exit_err.clone());
         }
-        let in_flight_compact_handle = self.in_flight_compaction.take().map(|c| {
-            let _ = c.reply.send(Err(exit_err.clone()));
-            c.handle
-        });
+        let in_flight_compaction = self.in_flight_compaction.take();
         self.prewritten_snapshots.clear();
         pending_async_compacts.clear();
-        self.fail_all_waiters(exit_err);
 
         if hard_kill || fatal.is_some() {
             if let Some(mut w) = self.wal_writer.take() {
@@ -1122,14 +1173,22 @@ impl<S: StateMachine> RaftActor<S> {
             w.shutdown_graceful();
         }
         self.transport.shutdown();
-        if let Some(h) = in_flight_compact_handle {
-            let _ = h.join();
+        if let Some(c) = in_flight_compaction {
+            let _ = c.handle.join();
+            // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
+            // unlink temporary files before waking the caller or returning from `shutdown()`.
+            while self.event_rx.try_recv().is_ok() {}
+            self.stopped.store(true, Ordering::Release);
+            self.publish_status();
+            let _ = c.reply.send(Err(exit_err.clone()));
+        } else {
+            // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
+            // unlink temporary files before `shutdown()` / `Drop` returns.
+            while self.event_rx.try_recv().is_ok() {}
+            self.stopped.store(true, Ordering::Release);
+            self.publish_status();
         }
-        // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
-        // unlink temporary files before `shutdown()` / `Drop` returns.
-        while self.event_rx.try_recv().is_ok() {}
-        self.stopped.store(true, Ordering::Release);
-        self.publish_status();
+        self.fail_all_waiters(exit_err);
     }
 
     fn handle_coalesced_proposals(
@@ -1475,7 +1534,7 @@ impl<S: StateMachine> RaftActor<S> {
         };
         let _ = in_flight.handle.join();
 
-        let payload = match done.result {
+        let AsyncCompactPayload { data, prewritten } = match done.result {
             Ok(p) => p,
             Err(err) => {
                 let _ = in_flight.reply.send(Err(err));
@@ -1484,16 +1543,20 @@ impl<S: StateMachine> RaftActor<S> {
         };
 
         // If a newer snapshot (e.g., via `InstallSnapshot` from a new leader) was installed
-        // while this off-loop compaction ran, discard the stale result cleanly. Dropping
-        // `payload.prewritten` automatically unlinks the temporary file without touching `raft.snap`.
+        // while this off-loop compaction ran, discard the stale result cleanly. Drop
+        // `prewritten` strictly BEFORE waking the caller so the temp file is unlinked before
+        // `compact_up_to()` returns.
         if done.snap_index <= self.core.snapshot_index() {
+            drop(prewritten);
+            self.publish_status();
             let _ = in_flight.reply.send(Ok(()));
             return;
         }
 
         let prev_effects_len = effects.len();
-        match self.core.compact(done.snap_index, payload.data, effects) {
+        match self.core.compact(done.snap_index, data, effects) {
             Ok(false) => {
+                drop(prewritten);
                 let _ = in_flight.reply.send(Ok(()));
             }
             Ok(true) => {
@@ -1508,7 +1571,7 @@ impl<S: StateMachine> RaftActor<S> {
                             _ => None,
                         });
                 if let Some(pid) = snap_persist_id {
-                    if let Some(prewritten) = payload.prewritten {
+                    if let Some(prewritten) = prewritten {
                         self.prewritten_snapshots.insert(pid, prewritten);
                     }
                     self.compact_waiters.push(CompactWaiter {
@@ -1516,10 +1579,12 @@ impl<S: StateMachine> RaftActor<S> {
                         reply: in_flight.reply,
                     });
                 } else {
+                    drop(prewritten);
                     let _ = in_flight.reply.send(Ok(()));
                 }
             }
             Err(err) => {
+                drop(prewritten);
                 let _ = in_flight.reply.send(Err(err));
             }
         }

@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::signal::SigSet;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
 use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
-use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
+use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
 
 use crate::abi::{
     Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDONLY, O_WRONLY,
@@ -47,6 +48,7 @@ use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, ProcProcessRegistry, VfsMo
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
 };
+use crate::signalfd::{SFD_CLOEXEC, SFD_NONBLOCK, SignalFdStore};
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
@@ -68,6 +70,7 @@ pub struct Vfs {
     epoll: Arc<EpollRegistry>,
     pipes: Arc<PipeStore>,
     eventfds: Arc<EventFdStore>,
+    signalfds: Arc<SignalFdStore>,
     ptys: Arc<PtyRegistry>,
     locks: Arc<FileLocks>,
     walk_stats: WalkStats,
@@ -123,7 +126,10 @@ impl Vfs {
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
         let pipes = PipeStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let eventfds = EventFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
+        let signalfds = SignalFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
+
+        tasks.set_signalfd_notifier(Arc::downgrade(&signalfds) as Weak<dyn SignalFdNotifier>);
 
         let locks = FileLocks::new(Arc::clone(&tasks));
 
@@ -143,6 +149,10 @@ impl Vfs {
         ops.register(FileKind::ATTR, Arc::clone(&attr_store) as Arc<dyn FileOps>);
         ops.register(FileKind::PIPE, Arc::clone(&pipes) as Arc<dyn FileOps>);
         ops.register(FileKind::EVENTFD, Arc::clone(&eventfds) as Arc<dyn FileOps>);
+        ops.register(
+            FileKind::SIGNALFD,
+            Arc::clone(&signalfds) as Arc<dyn FileOps>,
+        );
         ops.register(FileKind::EPOLL, Arc::clone(&epoll) as Arc<dyn FileOps>);
         ops.register(
             FileKind::PTY_MASTER,
@@ -166,6 +176,7 @@ impl Vfs {
             epoll,
             pipes,
             eventfds,
+            signalfds,
             ptys,
             locks,
             walk_stats: WalkStats::default(),
@@ -207,6 +218,11 @@ impl Vfs {
     #[inline]
     pub fn eventfd_store(&self) -> &Arc<EventFdStore> {
         &self.eventfds
+    }
+
+    #[inline]
+    pub fn signalfd_store(&self) -> &Arc<SignalFdStore> {
+        &self.signalfds
     }
 
     #[inline]
@@ -450,6 +466,24 @@ impl Vfs {
     /// Return the controlling terminal PTY ID attached to `fs_ctx`, if any.
     pub fn controlling_tty(&self, fs_ctx: Handle<FsContext>) -> Result<Option<u64>, Errno> {
         self.fs_contexts.controlling_tty(fs_ctx)
+    }
+
+    /// Clear the controlling terminal on every live [`FsContext`] belonging to
+    /// session `sid` (Linux `session_clear_tty`). When `pty_id` is `Some(id)`,
+    /// only contexts currently attached to `id` are cleared.
+    pub fn session_clear_tty(&self, sid: u32, pty_id: Option<u64>, thread: &RegisteredThread) {
+        if sid == 0 {
+            return;
+        }
+        for fc in self.tasks.session_fs_contexts(sid, thread) {
+            let matches = match pty_id {
+                Some(id) => self.fs_contexts.controlling_tty(fc).ok().flatten() == Some(id),
+                None => true,
+            };
+            if matches {
+                let _ = self.fs_contexts.set_controlling_tty(fc, None);
+            }
+        }
     }
 
     /// Mount a standard `/dev` (`devfs`) at `dev_path` (mounted read-only for directory
@@ -2482,6 +2516,64 @@ impl Vfs {
         }
     }
 
+    /// Create (`fd == -1`) or update (`fd >= 0`) a Linux `signalfd4(2)` file descriptor.
+    pub fn signalfd4(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        owner: &PrivateOwner<Task>,
+        fd: i32,
+        mask: SigSet,
+        flags: u32,
+    ) -> Result<u32, Errno> {
+        SignalFdStore::validate_flags(flags)?;
+        if fd == -1 {
+            let task = owner.handle();
+            let tg = self
+                .tasks
+                .task_meta(thread, task)
+                .ok_or(Errno::ESRCH)?
+                .thread_group;
+            let id = self.signalfds.create(thread, task, tg, mask)?;
+            let mut open_flags = OpenFlags::RDWR;
+            if (flags & SFD_NONBLOCK) != 0 {
+                open_flags |= OpenFlags::NONBLOCK;
+            }
+            if (flags & SFD_CLOEXEC) != 0 {
+                open_flags |= OpenFlags::CLOEXEC;
+            }
+            match self.create_anon_fd(thread, fd_table, FileKind::SIGNALFD, open_flags, id, 0) {
+                Ok(new_fd) => Ok(new_fd),
+                Err(e) => {
+                    self.signalfds.destroy(id, thread);
+                    Err(e)
+                }
+            }
+        } else {
+            let fd_u32 = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+            let task = owner.handle();
+            let caller = self
+                .tasks
+                .task_meta(thread, task)
+                .map(|m| (task, m.thread_group));
+            let pinned = fd_table.get_and_pin(thread, &self.files, fd_u32)?;
+            let meta = {
+                let pin = thread.pin();
+                self.files.meta_lockfree(&pin, pinned.handle())
+            };
+            let res = match meta {
+                Some(m) if FileKind::from_raw(m.kind) == FileKind::SIGNALFD => self
+                    .signalfds
+                    .update_mask(m.backend_id, mask, caller, thread)
+                    .map(|()| fd_u32),
+                Some(_) => Err(Errno::EINVAL),
+                None => Err(Errno::EBADF),
+            };
+            self.unpin_file(thread, pinned);
+            res
+        }
+    }
+
     /// Create an `epoll_create1` descriptor and install it into `fd_table`.
     pub fn epoll_create1(
         &self,
@@ -2517,6 +2609,29 @@ impl Vfs {
     ) -> Result<(), Errno> {
         self.epoll
             .epoll_ctl(self, thread, fd_table, epfd, op, fd, event)
+    }
+
+    /// Execute `epoll_ctl(epfd, op, fd, event)` in the calling task's context so
+    /// task-relative descriptors (such as `signalfd`) evaluate initial readiness
+    /// against the caller rather than their creator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn epoll_ctl_for_task(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        owner: &PrivateOwner<Task>,
+        epfd: u32,
+        op: i32,
+        fd: u32,
+        event: Option<EpollEvent>,
+    ) -> Result<(), Errno> {
+        let task = owner.handle();
+        let caller = self
+            .tasks
+            .task_meta(thread, task)
+            .map(|m| (task, m.thread_group));
+        self.epoll
+            .epoll_ctl_with_caller(self, thread, fd_table, epfd, op, fd, event, caller)
     }
 
     /// Execute `epoll_wait(epfd, out, deadline)` using [`rvisor_kernel_task::WaitKind::Interruptible`].
@@ -2599,6 +2714,50 @@ impl Vfs {
         })
     }
 
+    /// `TIOCGPTPEER`: open the slave end of the PTY master `master_fd` directly
+    /// without traversing `/dev/pts/<n>`, installing a new descriptor in `fd_table`
+    /// with `flags` (`O_RDWR`/`O_RDONLY`/`O_WRONLY`, `O_NONBLOCK`, `O_CLOEXEC`).
+    ///
+    /// Returns `(new_fd, pty_id)`.
+    pub fn open_pty_peer(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        master_fd: u32,
+        flags: OpenFlags,
+    ) -> Result<(u32, u64), Errno> {
+        let (pty_id, is_master) = self.pty_of_fd(thread, fd_table, master_fd)?;
+        if !is_master {
+            return Err(Errno::ENOTTY);
+        }
+        let pty_idx = self.ptys.open_slave(pty_id, false)?;
+        let cloexec = flags.contains(OpenFlags::CLOEXEC);
+        let status_flags = OpenFlags::from_bits(flags.status_bits() & !OpenFlags::PATH.bits());
+        let spec = FileDescSpec {
+            kind: FileKind::PTY_SLAVE,
+            flags: status_flags,
+            mount: Handle::INVALID,
+            dentry: Handle::INVALID,
+            inode: Handle::INVALID,
+            backend_id: pty_id,
+            backend_aux: pty_idx as u64,
+        };
+        let file_h = match self.files.alloc(thread, spec) {
+            Ok(h) => h,
+            Err(e) => {
+                self.ptys.release_slave(pty_id, thread);
+                return Err(e);
+            }
+        };
+        match fd_table.alloc_fd_from(0, file_h, cloexec) {
+            Ok(new_fd) => Ok((new_fd, pty_id)),
+            Err(e) => {
+                self.unpin_file(thread, PinnedFile(file_h));
+                Err(e)
+            }
+        }
+    }
+
     /// Task-aware blocking read across all file kinds (blocks in `WaitKind::Interruptible`
     /// for pipes, PTYs, and eventfds when `O_NONBLOCK` is not set; falls back to `FileOps::read`
     /// for immediately-ready file kinds).
@@ -2637,6 +2796,10 @@ impl Vfs {
                 ),
                 FileKind::EVENTFD => {
                     self.eventfds
+                        .read_blocking(meta.backend_id, flags, buf, owner, thread)
+                }
+                FileKind::SIGNALFD => {
+                    self.signalfds
                         .read_blocking(meta.backend_id, flags, buf, owner, thread)
                 }
                 FileKind::PTY_MASTER => {
@@ -2901,7 +3064,7 @@ impl Vfs {
         let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
         let ev = self
             .epoll
-            .poll_file_readiness(self, thread, pinned.handle(), 0);
+            .poll_file_readiness_raw(self, thread, pinned.handle(), 0, None);
         self.unpin_file(thread, pinned);
         Ok(ev)
     }

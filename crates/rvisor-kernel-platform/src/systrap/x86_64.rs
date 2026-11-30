@@ -161,7 +161,7 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
@@ -384,6 +384,7 @@ const EXIT_SYSCALL_PATCHED: u32 = 5;
 
 const SYS_SENDMSG: usize = 46;
 const SYS_SOCKETPAIR: usize = 53;
+const SYS_PPOLL: usize = 271;
 const SYS_PRLIMIT64: usize = 302;
 const SYS_PIDFD_SEND_SIGNAL: usize = 424;
 const SYS_PIDFD_OPEN: usize = 434;
@@ -410,6 +411,9 @@ const SOCK_SEQPACKET: usize = 5;
 const SOCK_CLOEXEC: usize = 0x8_0000;
 const SOL_SOCKET: c_int = 1;
 const SCM_RIGHTS: c_int = 1;
+const MSG_PEEK: usize = 0x0002;
+const MSG_DONTWAIT: usize = 0x0040;
+const MSG_PEEK_DONTWAIT: u32 = (MSG_PEEK | MSG_DONTWAIT) as u32;
 const MSG_NOSIGNAL: usize = 0x4000;
 
 const FUTEX_WAIT: usize = 0;
@@ -540,11 +544,17 @@ const SECCOMP_DATA_ARCH: u32 = 4;
 const SECCOMP_DATA_IP_LO: u32 = 8;
 const SECCOMP_DATA_IP_HI: u32 = 12;
 const SECCOMP_DATA_ARG0_LO: u32 = 16;
+const SECCOMP_DATA_ARG0_HI: u32 = 20;
+const SECCOMP_DATA_ARG3_LO: u32 = 40;
+const SECCOMP_DATA_ARG3_HI: u32 = 44;
+const SECCOMP_DATA_ARG4_LO: u32 = 48;
+const SECCOMP_DATA_ARG4_HI: u32 = 52;
 
-const MAX_BPF_INSNS: usize = 48;
+const MAX_BPF_INSNS: usize = 64;
 /// Maximum instructions in the standalone slot-0 vCPU BPF filter (16 with `arch_prctl`).
 const MAX_SLOT0_VCPU_BPF_INSNS: usize = 16;
 
+const SYS_RECVFROM_NR: u32 = 45;
 const SYS_CLONE_NR: u32 = 56;
 const SYS_PWRITE64_NR: u32 = 18;
 const SYS_PRCTL_NR: u32 = 157;
@@ -688,6 +698,13 @@ struct MmReqPage {
     fp_guest_mask: u64,
     /// `(offset, len)` byte ranges `CMD_SET_FP` copies into the frame.
     fp_ranges: [[u32; 2]; FP_RANGES],
+    /// Relative timeout (`struct timespec`) for MM-thread `FUTEX_WAIT` lifeline probing.
+    /// Both zero when transferable lifeline is disabled (`PR_SET_PDEATHSIG` mode).
+    lifeline_tv_sec: i64,
+    lifeline_tv_nsec: i64,
+    /// OS PID of the stub process, written by Blue before returning from `spawn()` and
+    /// cross-checked by Green during `import_space_live`.
+    stub_pid: u32,
 }
 
 /// Linux `stack_t`.
@@ -792,7 +809,9 @@ struct SpawnRequest {
     child_sock_fd: i32,
     reply_fd: i32,
     max_fd_fallback: u32,
-    _pad: u32,
+    /// Non-zero when transferable lifeline mode is enabled (`handover_lifeline_ns > 0`):
+    /// skip `PR_SET_PDEATHSIG(SIGKILL)` so the stub survives Blue warden exit after Commit.
+    skip_pdeathsig: u32,
     probe_start_slot: u64,
     entry_off: u64,
     result: isize,
@@ -819,8 +838,9 @@ const _: () = {
     assert!(offset_of!(ProcShm, mm_ack_seq) == 0x040);
     assert!(offset_of!(ProcShm, mm_spin_hint) == 0x04c);
     assert!(offset_of!(ProcShm, mm_bpf_fprog) == 0x080);
-    assert!(offset_of!(ProcShm, slot0_vcpu_bpf_fprog) == 0x210);
-    assert!(offset_of!(ProcShm, slot0_vcpu_bpf_filters) == 0x220);
+    assert!(offset_of!(ProcShm, slot0_vcpu_bpf_fprog) == 0x290);
+    assert!(offset_of!(ProcShm, slot0_vcpu_bpf_filters) == 0x2a0);
+    assert!(offset_of!(MmReqPage, lifeline_tv_nsec) == offset_of!(MmReqPage, lifeline_tv_sec) + 8);
     assert!(core::mem::size_of::<VcpuShm>() == VCPU_SHM_STRIDE as usize);
     assert!(offset_of!(VcpuShm, state) == 0x000);
     assert!(offset_of!(VcpuShm, spin_hint) == 0x010);
@@ -842,6 +862,7 @@ const _: () = {
     assert!(offset_of!(SpawnRequest, child_sock_fd) == 24);
     assert!(offset_of!(SpawnRequest, reply_fd) == 28);
     assert!(offset_of!(SpawnRequest, max_fd_fallback) == 32);
+    assert!(offset_of!(SpawnRequest, skip_pdeathsig) == 36);
     assert!(offset_of!(SpawnRequest, probe_start_slot) == 40);
     assert!(offset_of!(SpawnRequest, entry_off) == 48);
     assert!(offset_of!(SpawnRequest, result) == 56);
@@ -1179,14 +1200,44 @@ global_asm!(
     "lea rdi, [r15 + {OFF_MM_SEQ}]",
     "xor esi, esi",                 // FUTEX_WAIT (shared, read-only uaddr)
     "mov edx, r14d",                // expected == last_seq
-    "xor r10d, r10d",
+    "mov r8, qword ptr [r15 + {OFF_MM_LIFELINE_SEC}]",
+    "or r8, qword ptr [r15 + {OFF_MM_LIFELINE_NSEC}]",
+    "xor r10d, r10d",               // NULL timeout when lifeline disabled
+    "lea r9, [r15 + {OFF_MM_LIFELINE_SEC}]",
+    "test r8, r8",
+    "cmovnz r10, r9",               // &lifeline_ts when lifeline enabled
     "xor r8d, r8d",
     "xor r9d, r9d",
     "syscall",
     "mov dword ptr [r12 + {OFF_MM_SLEEPING}], 0",
     "cmp rax, -14",                 // -EFAULT (fail closed if kernel rejects RO futex)
     "je .Lst_mm_fatal",
-    "jmp .Lst_mm_futex_loop",
+    "cmp rax, -110",                // -ETIMEDOUT -> probe lifeline socket
+    "jne .Lst_mm_futex_loop",
+    // Lifeline probe: recvfrom(STUB_SOCK_FD=3, rsp_scratch, 1, MSG_PEEK|MSG_DONTWAIT, NULL, NULL).
+    // Never reads from `rsp_scratch` (stack is RW to guest).
+    "sub rsp, 16",
+    "mov eax, 45",                  // SYS_RECVFROM
+    "mov edi, {STUB_SOCK_FD}",
+    "mov rsi, rsp",
+    "mov edx, 1",
+    "mov r10d, {MSG_PEEK_DONTWAIT}",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "syscall",
+    "add rsp, 16",
+    "test rax, rax",
+    "jz .Lst_mm_lifeline_eof",      // 0 (EOF): all warden copies of parent_sock closed
+    "jg .Lst_mm_futex_loop",        // >0: queued message, peer alive
+    "cmp rax, -11",                 // -EAGAIN: peer alive, no message queued
+    "je .Lst_mm_futex_loop",
+    "cmp rax, -4",                  // -EINTR: retry
+    "je .Lst_mm_futex_loop",
+    ".Lst_mm_lifeline_eof:",
+    "mov eax, 231",                 // SYS_EXIT_GROUP
+    "xor edi, edi",
+    "syscall",
+    "ud2",
 
     ".Lst_mm_clear_sleep_dispatch:",
     "mov dword ptr [r12 + {OFF_MM_SLEEPING}], 0",
@@ -2174,7 +2225,10 @@ global_asm!(
 
     // Child process: pure-asm bootstrap (zero Rust code, zero glibc/rseq/TLS).
     ".Lsystrap_spawner_child:",
-    // 1. PR_SET_PDEATHSIG(SIGKILL) + verify ppid == warden_pid.
+    // 1. Unless transferable lifeline mode is enabled (`skip_pdeathsig != 0`),
+    //    set PR_SET_PDEATHSIG(SIGKILL) + verify ppid == warden_pid.
+    "cmp dword ptr [r15 + {REQ_SKIP_PDEATHSIG}], 0",
+    "jne .Lst_child_skip_pdeathsig",
     "mov eax, 157",                                 // SYS_PRCTL
     "mov edi, 1",                                   // PR_SET_PDEATHSIG
     "mov esi, 9",                                   // SIGKILL
@@ -2190,6 +2244,7 @@ global_asm!(
     "movsxd rdx, dword ptr [r15 + {REQ_WARDEN_PID}]",
     "cmp rax, rdx",
     "jne .Lst_child_die_102",
+    ".Lst_child_skip_pdeathsig:",
 
     // 2. Probe a free 256 KiB slot inside X86_64_LAYOUT.stub_reserved (256 MiB stride).
     "xor r13d, r13d",
@@ -2554,6 +2609,9 @@ global_asm!(
     OFF_MM_SEQ = const offset_of!(MmReqPage, mm_seq),
     OFF_MM_CMD = const offset_of!(MmReqPage, mm_cmd),
     OFF_MM_SPIN_TSC = const offset_of!(MmReqPage, spin_tsc),
+    OFF_MM_LIFELINE_SEC = const offset_of!(MmReqPage, lifeline_tv_sec),
+    OFF_MM_LIFELINE_NSEC = const offset_of!(MmReqPage, lifeline_tv_nsec),
+    MSG_PEEK_DONTWAIT = const MSG_PEEK_DONTWAIT,
     OFF_MM_ARG0 = const offset_of!(MmReqPage, mm_arg0),
     OFF_MM_ARG1 = const offset_of!(MmReqPage, mm_arg1),
     OFF_MM_ARG2 = const offset_of!(MmReqPage, mm_arg2),
@@ -2663,6 +2721,7 @@ global_asm!(
     REQ_CHILD_SOCK_FD = const offset_of!(SpawnRequest, child_sock_fd),
     REQ_REPLY_FD = const offset_of!(SpawnRequest, reply_fd),
     REQ_MAX_FD_FALLBACK = const offset_of!(SpawnRequest, max_fd_fallback),
+    REQ_SKIP_PDEATHSIG = const offset_of!(SpawnRequest, skip_pdeathsig),
     REQ_PROBE_START_SLOT = const offset_of!(SpawnRequest, probe_start_slot),
     REQ_ENTRY_OFF = const offset_of!(SpawnRequest, entry_off),
     REQ_RESULT = const offset_of!(SpawnRequest, result),
@@ -3084,7 +3143,14 @@ fn build_mm_bpf(
         VCPU_ALLOWED_SYSCALLS_NO_FSGSBASE
     };
     let mut b = BpfBuilder::new();
-    let (mm, vcpu, clone, prctl, write) = (b.label(), b.label(), b.label(), b.label(), b.label());
+    let (mm, vcpu, clone, prctl, write, recvfrom) = (
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+    );
     b.ld(SECCOMP_DATA_IP_HI);
     b.jeq(hi, BpfJump::Next, BpfJump::Trap);
     b.ld(SECCOMP_DATA_IP_LO);
@@ -3127,11 +3193,27 @@ fn build_mm_bpf(
     }
     b.jeq(SYS_CLONE_NR, BpfJump::Label(clone), BpfJump::Next);
     b.jeq(SYS_PWRITE64_NR, BpfJump::Label(write), BpfJump::Next);
+    b.jeq(SYS_RECVFROM_NR, BpfJump::Label(recvfrom), BpfJump::Next);
     b.jeq(SYS_PRCTL_NR, BpfJump::Label(prctl), BpfJump::Trap);
 
     b.bind(write);
     b.ld(SECCOMP_DATA_ARG0_LO);
     b.jeq(STUB_REPLY_FD as u32, BpfJump::Allow, BpfJump::Trap);
+
+    // Lifeline probe: recvfrom(STUB_SOCK_FD=3, buf, len, MSG_PEEK|MSG_DONTWAIT, NULL, NULL).
+    b.bind(recvfrom);
+    b.ld(SECCOMP_DATA_ARG0_LO);
+    b.jeq(STUB_SOCK_FD as u32, BpfJump::Next, BpfJump::Trap);
+    b.ld(SECCOMP_DATA_ARG0_HI);
+    b.jeq(0, BpfJump::Next, BpfJump::Trap);
+    b.ld(SECCOMP_DATA_ARG3_LO);
+    b.jeq(MSG_PEEK_DONTWAIT, BpfJump::Next, BpfJump::Trap);
+    b.ld(SECCOMP_DATA_ARG3_HI);
+    b.jeq(0, BpfJump::Next, BpfJump::Trap);
+    b.ld(SECCOMP_DATA_ARG4_LO);
+    b.jeq(0, BpfJump::Next, BpfJump::Trap);
+    b.ld(SECCOMP_DATA_ARG4_HI);
+    b.jeq(0, BpfJump::Allow, BpfJump::Trap);
 
     b.bind(clone);
     b.ld(SECCOMP_DATA_ARG0_LO);
@@ -3360,6 +3442,64 @@ fn pidfd_send_signal(pidfd: i32, sig: i32) -> Result<(), i32> {
     .map(|_| ())
 }
 
+#[inline]
+fn ns_to_timespec(ns: u64) -> (i64, i64) {
+    ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
+}
+
+/// Non-blocking: has the process behind `pidfd` exited (`POLLIN`)?
+fn pidfd_exited(pidfd: &OwnedFd) -> bool {
+    poll_in(pidfd.as_raw_fd(), 0)
+}
+
+/// Wait up to `timeout_ns` for `fd` to become readable (`POLLIN`).
+fn poll_in(fd: i32, timeout_ns: u64) -> bool {
+    const POLLIN: i16 = 1;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let start = if timeout_ns > 0 {
+        Some(monotonic_nanos())
+    } else {
+        None
+    };
+    loop {
+        let rem_ns = match start {
+            Some(t0) => timeout_ns.saturating_sub(monotonic_nanos().saturating_sub(t0)),
+            None => 0,
+        };
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let ts = Timespec {
+            tv_sec: (rem_ns / 1_000_000_000) as _,
+            tv_nsec: (rem_ns % 1_000_000_000) as _,
+        };
+        // SAFETY: `pfd` and `ts` are valid for the duration of the syscall.
+        let r = sys::decode_ret(unsafe {
+            sys::syscall6(
+                SYS_PPOLL,
+                (&raw mut pfd) as usize,
+                1,
+                (&raw const ts) as usize,
+                0,
+                8,
+                0,
+            )
+        });
+        match r {
+            Err(e) if e == Errno::EINTR.raw() && rem_ns > 0 => continue,
+            Ok(n) if n > 0 => return (pfd.revents & POLLIN) != 0,
+            _ => return false,
+        }
+    }
+}
+
 fn create_socketpair() -> Result<(OwnedFd, OwnedFd), PlatformError> {
     let mut sv = [-1 as c_int; 2];
     // SAFETY: `sv` is a valid writable 2-element `c_int` array.
@@ -3477,7 +3617,7 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
             child_sock_fd: -1,
             reply_fd: -1,
             max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
-            _pad: 0,
+            skip_pdeathsig: 0,
             probe_start_slot: 0,
             entry_off: 0,
             result: 0,
@@ -3544,6 +3684,7 @@ impl StubSpawner {
         reply_fd: i32,
         parent_sock_fd: i32,
         child_sock_fd: i32,
+        skip_pdeathsig: bool,
     ) -> Result<i32, PlatformError> {
         let _guard = self
             .lock
@@ -3563,6 +3704,10 @@ impl StubSpawner {
             core::ptr::write_volatile(&raw mut (*req_ptr).parent_sock_fd, parent_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).child_sock_fd, child_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).max_fd_fallback, fallback_max_close_fd());
+            core::ptr::write_volatile(
+                &raw mut (*req_ptr).skip_pdeathsig,
+                u32::from(skip_pdeathsig),
+            );
             core::ptr::write_volatile(
                 &raw mut (*req_ptr).probe_start_slot,
                 random_probe_start_slot(),
@@ -3947,9 +4092,25 @@ pub struct UsertrapStats {
     pub ud_exits: u64,
 }
 
+/// Live handover state machine for [`StubProcess::handover_state`].
+const HANDOVER_IDLE: u8 = 0;
+const HANDOVER_EXPORTING: u8 = 1;
+const HANDOVER_FENCED: u8 = 2;
+const HANDOVER_COMMITTED: u8 = 3;
+const HANDOVER_STAGED: u8 = 4;
+const HANDOVER_DESTROYING: u8 = 5;
+
 struct StubProcess {
     pid: i32,
     space: SpaceId,
+    /// `true` if this warden spawned the stub child (reaped via `wait4`);
+    /// `false` if this stub was adopted via live handover (reaping is owned by subreaper/init,
+    /// liveness is checked strictly via `pidfd` `POLLIN`).
+    is_child: bool,
+    /// Atomic live-handover state machine (`HANDOVER_*`), transitioned via `compare_exchange`.
+    handover_state: AtomicU8,
+    /// Transferable lifeline probe period (ns), or `0` for `PR_SET_PDEATHSIG` mode.
+    lifeline_ns: u64,
     /// Syscall-site patching state; `None` when patching is off.
     ut: Option<Mutex<Usertrap>>,
     ut_threshold: u32,
@@ -4031,6 +4192,7 @@ impl StubProcess {
         let mm_req_ro = open_readonly_memfd(mm_req_fd.as_raw_fd())?;
 
         let spin_tsc = ns_to_tsc(config.spin_ns);
+        let (lifeline_tv_sec, lifeline_tv_nsec) = ns_to_timespec(config.handover_lifeline_ns);
         let has_fsgsbase = has_kernel_fsgsbase();
         // The patched entry identifies its thread through `rdgsbase`.
         let ut_on = has_fsgsbase && config.patch_threshold != 0;
@@ -4048,6 +4210,9 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).fp_guest_mask, xs.guest_mask);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).fp_ranges, xs.guest_ranges());
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_tsc, spin_tsc);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).lifeline_tv_sec, lifeline_tv_sec);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).lifeline_tv_nsec, lifeline_tv_nsec);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).stub_pid, 0);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).boot_sigmask, ONLY_BOOT_UNMASKED);
             raw_atomic(&raw const (*proc_shm_ptr).proc_state)
                 .store(STATE_BOOTING, Ordering::Relaxed);
@@ -4069,16 +4234,25 @@ impl StubProcess {
             reply_fd.as_raw_fd(),
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
+            config.handover_lifeline_ns > 0,
         )?;
         drop(child_sock);
         drop(mm_req_ro);
 
         // Open `pidfd` immediately while `pid` is owned by us and unreaped.
         let pidfd = try_pidfd_open(pid);
+        // Record `stub_pid` in stub-RO `MmReqPage` for Green's passive import cross-check.
+        // SAFETY: `mm_req_ptr` is mapped and uniquely written by the warden.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).stub_pid, pid as u32);
+        }
 
         let mut stub = Self {
             pid,
             space,
+            is_child: true,
+            handover_state: AtomicU8::new(HANDOVER_IDLE),
+            lifeline_ns: config.handover_lifeline_ns,
             ut: ut_on.then(|| Mutex::new(Usertrap::default())),
             ut_threshold: config.patch_threshold,
             ut_index,
@@ -4426,13 +4600,18 @@ impl StubProcess {
                 return Ok(None);
             }
             waited = true;
-            let own = match vcpu_state.lock_inner().live {
-                Some((sp, s)) if sp == space => self.thread(s).filter(|t| t.owner() == Some(vcpu)),
-                _ => None,
+            let own = if vcpu_state.live_space.load(Ordering::Acquire) == space.0 {
+                let slot = vcpu_state.live_slot.load(Ordering::Relaxed);
+                self.thread(slot).filter(|t| t.owner() == Some(vcpu))
+            } else {
+                None
             };
             if let Some(t) = own
                 && let Some(lease) = self.try_lease(t)
             {
+                if self.is_fenced() {
+                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                }
                 if !lease.thread.ready.load(Ordering::Acquire) {
                     self.ensure_slot0_ready()?;
                 }
@@ -4440,6 +4619,9 @@ impl StubProcess {
             }
 
             let mut pool = self.lock_pool();
+            if self.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
             self.waiters.fetch_add(1, Ordering::SeqCst);
             let step = self.pick_for_run(vcpu, own.is_some(), &pool);
             if let PoolStep::Create(_) = step {
@@ -4449,6 +4631,9 @@ impl StubProcess {
                 PoolStep::Leased(lease) => {
                     self.waiters.fetch_sub(1, Ordering::SeqCst);
                     drop(pool);
+                    if self.is_fenced() {
+                        return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                    }
                     if !lease.thread.ready.load(Ordering::Acquire) {
                         self.ensure_slot0_ready()?;
                     }
@@ -4818,6 +5003,19 @@ impl StubProcess {
         decode_stub_dead_error(code)
     }
 
+    #[inline]
+    fn is_fenced(&self) -> bool {
+        self.handover_state.load(Ordering::Acquire) != HANDOVER_IDLE
+    }
+
+    #[inline]
+    fn skips_teardown(&self) -> bool {
+        matches!(
+            self.handover_state.load(Ordering::Acquire),
+            HANDOVER_COMMITTED | HANDOVER_STAGED
+        )
+    }
+
     /// Send a process-directed `sig` under `reap_lock` (using `pidfd_send_signal` when
     /// available) so a signal can never be delivered to a reaped or reused PID (B5).
     fn send_signal(&self, sig: i32) -> Result<(), i32> {
@@ -4830,12 +5028,16 @@ impl StubProcess {
         }
         if let Some(ref pidfd) = self.pidfd {
             pidfd_send_signal(pidfd.as_raw_fd(), sig)
-        } else {
+        } else if self.is_child {
             sys::kill(self.pid, sig)
+        } else {
+            Err(Errno::ESRCH.raw())
         }
     }
 
     /// Send `sig` to vCPU thread `tid` only, under `reap_lock`.
+    /// On adopted stubs (`!is_child`), verifies `pidfd` is still alive (`POLLIN == 0`)
+    /// before calling `tgkill` so it can never signal a reused PID.
     fn send_thread_signal(&self, tid: i32, sig: i32) -> Result<(), i32> {
         let reaped = self
             .reap_lock
@@ -4844,10 +5046,14 @@ impl StubProcess {
         if *reaped {
             return Err(Errno::ESRCH.raw());
         }
+        if !self.is_child && self.pidfd.as_ref().is_none_or(pidfd_exited) {
+            return Err(Errno::ESRCH.raw());
+        }
         sys::tgkill(self.pid, tid, sig)
     }
 
-    /// Non-blocking check whether the stub child has exited; reaps under `reap_lock` (B5).
+    /// Non-blocking check whether the stub has exited; reaps under `reap_lock` when `is_child`,
+    /// or polls `pidfd` (`POLLIN`) when adopted (`!is_child`, where `wait4` would return `ECHILD`).
     fn poll_stub_exited(&self) -> bool {
         let mut reaped = self
             .reap_lock
@@ -4855,6 +5061,13 @@ impl StubProcess {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *reaped {
             return true;
+        }
+        if !self.is_child {
+            let exited = self.pidfd.as_ref().is_none_or(pidfd_exited);
+            if exited {
+                *reaped = true;
+            }
+            return exited;
         }
         match sys::wait4(self.pid, sys::WNOHANG) {
             Ok((rc, _)) if rc == self.pid => {
@@ -4869,20 +5082,81 @@ impl StubProcess {
         }
     }
 
-    fn write_resume_cmd(&self, t: &StubThread, guest_regs: &UserRegs) {
+    fn write_resume_cmd(&self, t: &StubThread, regs: &UserRegs) {
+        let eflags = eflags::sanitize_for_sigreturn(eflags::DEFAULT_USER_EFLAGS, regs.eflags);
         // SAFETY: Caller holds the lease on `t`, which is parked waiting for a command.
+        // Writing each field directly avoids copying 216 bytes of `UserRegs` onto the stack.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*t.shm).regs, *guest_regs);
+            let dst = &raw mut (*t.shm).regs;
+            core::ptr::write_volatile(&raw mut (*dst).r15, regs.r15);
+            core::ptr::write_volatile(&raw mut (*dst).r14, regs.r14);
+            core::ptr::write_volatile(&raw mut (*dst).r13, regs.r13);
+            core::ptr::write_volatile(&raw mut (*dst).r12, regs.r12);
+            core::ptr::write_volatile(&raw mut (*dst).rbp, regs.rbp);
+            core::ptr::write_volatile(&raw mut (*dst).rbx, regs.rbx);
+            core::ptr::write_volatile(&raw mut (*dst).r11, regs.r11);
+            core::ptr::write_volatile(&raw mut (*dst).r10, regs.r10);
+            core::ptr::write_volatile(&raw mut (*dst).r9, regs.r9);
+            core::ptr::write_volatile(&raw mut (*dst).r8, regs.r8);
+            core::ptr::write_volatile(&raw mut (*dst).rax, regs.rax);
+            core::ptr::write_volatile(&raw mut (*dst).rcx, regs.rcx);
+            core::ptr::write_volatile(&raw mut (*dst).rdx, regs.rdx);
+            core::ptr::write_volatile(&raw mut (*dst).rsi, regs.rsi);
+            core::ptr::write_volatile(&raw mut (*dst).rdi, regs.rdi);
+            core::ptr::write_volatile(&raw mut (*dst).orig_rax, regs.orig_rax);
+            core::ptr::write_volatile(&raw mut (*dst).rip, regs.rip);
+            core::ptr::write_volatile(&raw mut (*dst).cs, USER_CS);
+            core::ptr::write_volatile(&raw mut (*dst).eflags, eflags);
+            core::ptr::write_volatile(&raw mut (*dst).rsp, regs.rsp);
+            core::ptr::write_volatile(&raw mut (*dst).ss, USER_DS);
+            core::ptr::write_volatile(&raw mut (*dst).fs_base, regs.fs_base);
+            core::ptr::write_volatile(&raw mut (*dst).gs_base, regs.gs_base);
+            core::ptr::write_volatile(&raw mut (*dst).ds, USER_DS);
+            core::ptr::write_volatile(&raw mut (*dst).es, USER_DS);
+            core::ptr::write_volatile(&raw mut (*dst).fs, regs.fs);
+            core::ptr::write_volatile(&raw mut (*dst).gs, regs.gs);
             core::ptr::write_volatile(&raw mut (*t.shm).cmd, CMD_RESUME);
         }
     }
 
-    fn read_exit_state(&self, t: &StubThread) -> (UserRegs, u32, i32, i32, u64, u64, u64) {
+    fn read_exit_state(
+        &self,
+        t: &StubThread,
+        regs: &mut UserRegs,
+    ) -> (u32, i32, i32, u64, u64, u64) {
         // SAFETY: `t` published `STATE_STUB_EXIT` after writing `regs` and `sig_*`; raw
-        // volatile reads avoid forming shared references over IPC memory.
+        // volatile reads directly into `regs` avoid forming shared references over IPC memory
+        // and eliminate a 216-byte stack copy.
         unsafe {
+            let src = &raw const (*t.shm).regs;
+            regs.r15 = core::ptr::read_volatile(&raw const (*src).r15);
+            regs.r14 = core::ptr::read_volatile(&raw const (*src).r14);
+            regs.r13 = core::ptr::read_volatile(&raw const (*src).r13);
+            regs.r12 = core::ptr::read_volatile(&raw const (*src).r12);
+            regs.rbp = core::ptr::read_volatile(&raw const (*src).rbp);
+            regs.rbx = core::ptr::read_volatile(&raw const (*src).rbx);
+            regs.r11 = core::ptr::read_volatile(&raw const (*src).r11);
+            regs.r10 = core::ptr::read_volatile(&raw const (*src).r10);
+            regs.r9 = core::ptr::read_volatile(&raw const (*src).r9);
+            regs.r8 = core::ptr::read_volatile(&raw const (*src).r8);
+            regs.rax = core::ptr::read_volatile(&raw const (*src).rax);
+            regs.rcx = core::ptr::read_volatile(&raw const (*src).rcx);
+            regs.rdx = core::ptr::read_volatile(&raw const (*src).rdx);
+            regs.rsi = core::ptr::read_volatile(&raw const (*src).rsi);
+            regs.rdi = core::ptr::read_volatile(&raw const (*src).rdi);
+            regs.orig_rax = core::ptr::read_volatile(&raw const (*src).orig_rax);
+            regs.rip = core::ptr::read_volatile(&raw const (*src).rip);
+            regs.cs = core::ptr::read_volatile(&raw const (*src).cs);
+            regs.eflags = core::ptr::read_volatile(&raw const (*src).eflags);
+            regs.rsp = core::ptr::read_volatile(&raw const (*src).rsp);
+            regs.ss = core::ptr::read_volatile(&raw const (*src).ss);
+            regs.fs_base = core::ptr::read_volatile(&raw const (*src).fs_base);
+            regs.gs_base = core::ptr::read_volatile(&raw const (*src).gs_base);
+            regs.ds = core::ptr::read_volatile(&raw const (*src).ds);
+            regs.es = core::ptr::read_volatile(&raw const (*src).es);
+            regs.fs = core::ptr::read_volatile(&raw const (*src).fs);
+            regs.gs = core::ptr::read_volatile(&raw const (*src).gs);
             (
-                core::ptr::read_volatile(&raw const (*t.shm).regs),
                 core::ptr::read_volatile(&raw const (*t.shm).sig_exit_kind),
                 core::ptr::read_volatile(&raw const (*t.shm).sig_signo),
                 core::ptr::read_volatile(&raw const (*t.shm).sig_code),
@@ -5092,6 +5366,9 @@ impl StubProcess {
     /// running the stub's mm has flushed its TLB, so no stub thread, parked or not, can
     /// touch a guest frame afterwards. Returns false if either step failed.
     fn revoke_guest_memory_and_kill(&self) -> bool {
+        if self.skips_teardown() {
+            return false;
+        }
         let revoked = {
             let mut mm = self.lock_mm();
             self.mm_rpc_locked(&mut mm, CMD_MUNMAP, [0, self.stub_base, 0, 0, 0, 0], None)
@@ -5100,9 +5377,14 @@ impl StubProcess {
         revoked && self.send_signal(SIGKILL).is_ok()
     }
 
-    /// Kill (`SIGKILL`) and synchronously reap (`wait4`) the stub child under `reap_lock`,
-    /// then mark every vCPU slot dead so concurrent waiters return promptly. Idempotent (B5).
+    /// Kill (`SIGKILL`) and synchronously reap (`wait4`) the stub child under `reap_lock`
+    /// (or wait via bounded `pidfd` `POLLIN` for an adopted non-child stub), then mark every
+    /// vCPU slot dead so concurrent waiters return promptly. Idempotent (B5), and a no-op
+    /// when `Committed` or `Staged`.
     fn terminate_and_reap(&self) {
+        if self.skips_teardown() {
+            return;
+        }
         let mut reaped = self
             .reap_lock
             .lock()
@@ -5112,15 +5394,19 @@ impl StubProcess {
         }
         if let Some(ref pidfd) = self.pidfd {
             let _ = pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL);
-        } else {
+        } else if self.is_child {
             let _ = sys::kill(self.pid, SIGKILL);
         }
-        loop {
-            match sys::wait4(self.pid, 0) {
-                Ok((rc, _)) if rc == self.pid => break,
-                Err(e) if e == Errno::EINTR.raw() => continue,
-                _ => break,
+        if self.is_child {
+            loop {
+                match sys::wait4(self.pid, 0) {
+                    Ok((rc, _)) if rc == self.pid => break,
+                    Err(e) if e == Errno::EINTR.raw() => continue,
+                    _ => break,
+                }
             }
+        } else if let Some(ref pidfd) = self.pidfd {
+            let _ = poll_in(pidfd.as_raw_fd(), INTERNAL_RPC_TIMEOUT_NS);
         }
         *reaped = true;
         drop(reaped);
@@ -5416,11 +5702,80 @@ impl StubProcess {
         }
         st
     }
+    /// Restore all patched usertrap pages back to their original backing mappings, unmap
+    /// `USERTRAP_TABLE` and `UT_TRAMP_OFFSET`, close `UT_FD`, and snapshot `u.maps` for
+    /// export. Leaves `u.maps` intact so Blue can re-patch seamlessly on rollback.
+    ///
+    /// Guest-transparency invariant: every quiescent vCPU is stopped at either:
+    /// - `site + 7` (after `mov $nr, %eax; syscall`, whether exited via `SIGSYS`, patched
+    ///   trampoline, or single-step `#UD` fixup in `ut_fix_sigill`), which is still the exact
+    ///   next instruction after `syscall` once the original bytes are restored; or
+    /// - `site` (rewound by `ut_rewind` on a synchronous fault/signal in the trampoline),
+    ///   which re-executes the original `mov $nr, %eax; syscall`.
+    fn ut_unpatch_all_for_export(
+        &self,
+        registry: &BackingRegistry,
+    ) -> Result<Vec<LiveStubUtMapV1>, PlatformError> {
+        let Some(ut) = &self.ut else {
+            return Ok(Vec::new());
+        };
+        let mut u = lock_ut(ut);
+        let pages: Vec<u64> = u.pages.keys().copied().collect();
+        for page in pages {
+            self.ut_restore(&mut u, registry, page)?;
+        }
+        if u.mem.take().is_some() {
+            let mut mm = self.lock_mm();
+            self.mm_rpc_locked(
+                &mut mm,
+                CMD_MUNMAP,
+                [
+                    USERTRAP_TABLE.start,
+                    USERTRAP_TABLE.end - USERTRAP_TABLE.start,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                None,
+            )?;
+            self.mm_rpc_locked(
+                &mut mm,
+                CMD_MUNMAP,
+                [self.stub_base + UT_TRAMP_OFFSET, UT_TRAMP_SIZE, 0, 0, 0, 0],
+                None,
+            )?;
+            self.mm_rpc_locked(&mut mm, CMD_CLOSE, [0, 0, 0, 0, 0, UT_FD], None)?;
+        }
+        u.slot_sites.clear();
+        u.free_pool.clear();
+        u.next_pool = 0;
+        u.hits.clear();
+
+        let mut maps = Vec::with_capacity(u.maps.len());
+        for (&start, e) in &u.maps {
+            let (has_src, region_id, offset) = match e.src {
+                Some((r, o)) => (true, r.0, o),
+                None => (false, 0, 0),
+            };
+            maps.push(LiveStubUtMapV1 {
+                start,
+                end: e.end,
+                prot: prot_to_u8(e.prot),
+                has_src,
+                region_id,
+                offset,
+            });
+        }
+        Ok(maps)
+    }
 }
 
 impl Drop for StubProcess {
     fn drop(&mut self) {
-        self.terminate_and_reap();
+        if !self.skips_teardown() {
+            self.terminate_and_reap();
+        }
         if let Some(ut) = &self.ut {
             for (&page, pp) in &lock_ut(ut).pages {
                 self.ut_index.remove(pp.key, (self.space, page));
@@ -5471,12 +5826,17 @@ impl DyingStubs {
 struct VcpuKickState {
     /// True if a kick is pending (either pre-latched before `run()` or fired during `run()`).
     pending: bool,
-    /// True while a thread is currently inside `Platform::run` for this vCPU.
-    running: bool,
-    /// Stub and thread id currently executing this vCPU. Set only while this vCPU holds
-    /// the thread's lease and ALWAYS cleared before the lease is released (B5 + M1).
-    active: Option<(Arc<StubProcess>, i32)>,
+    /// Raw pointer to the `StubProcess` and thread id currently executing this vCPU.
+    /// Populated ONLY after acquiring the thread's `ThreadLease` from a live
+    /// `&Arc<StubProcess>` owned by `Platform::run`, and ALWAYS cleared under `kick_mu`
+    /// before releasing the lease or returning from `run_in_stub` (`ActiveGuard`, B5 + M1).
+    active: Option<(*const StubProcess, i32)>,
 }
+
+// SAFETY: `active`'s raw pointer is only dereferenced while holding `VcpuState::kick_mu`, and
+// `ActiveGuard` guarantees it is cleared under `kick_mu` before the `ThreadLease` is released
+// and before the backing `Arc<StubProcess>` owned by `Platform::run` can be dropped.
+unsafe impl Send for VcpuKickState {}
 
 struct VcpuInner {
     /// `host_xsave().size`-byte image.
@@ -5487,20 +5847,76 @@ struct VcpuInner {
 }
 
 struct VcpuState {
+    /// True while a thread is currently inside `Platform::run` for this vCPU.
+    running: AtomicBool,
+    /// Atomic mirror of `kick_mu.pending` (always updated under `kick_mu` with Release)
+    /// so `Platform::run` entry skips locking `kick_mu` when no kick is pre-latched.
+    kick_pending: AtomicBool,
     /// Lock order: `vcpu.kick_mu` -> `stub.reap_lock`.
     kick_mu: Mutex<VcpuKickState>,
+    /// Atomic mirror of `inner.fp_dirty_to_stub` (always updated under `inner` with Release)
+    /// so hot `run()` skips locking `inner`.
+    fp_dirty: AtomicBool,
+    /// Atomic mirror of `inner.live.map_or(0, |(s, _)| s.0)` (`SpaceId` starts at 1, never 0;
+    /// always updated under `inner` with Release) so same-space `run()` skips locking `inner`.
+    live_space: AtomicU64,
+    /// Atomic hint mirror of `inner.live.map_or(0, |(_, slot)| slot)` (written with Relaxed
+    /// under `inner` before `live_space.store(..., Release)`) so `lease_for_run` locates the
+    /// vCPU's own thread without locking `inner`.
+    live_slot: AtomicU32,
     /// Leaf lock: never acquires any other lock while held.
     inner: Mutex<VcpuInner>,
+}
+
+struct RunningGuard<'a>(&'a VcpuState);
+
+impl Drop for RunningGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
+struct ActiveGuard<'a> {
+    vcpu: &'a VcpuState,
+    armed: bool,
+}
+
+impl<'a> ActiveGuard<'a> {
+    #[inline]
+    fn new(vcpu: &'a VcpuState) -> Self {
+        Self { vcpu, armed: true }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut ks = self.vcpu.lock_kick();
+        ks.active = None;
+    }
 }
 
 impl VcpuState {
     fn new() -> Self {
         Self {
+            running: AtomicBool::new(false),
+            kick_pending: AtomicBool::new(false),
             kick_mu: Mutex::new(VcpuKickState {
                 pending: false,
-                running: false,
                 active: None,
             }),
+            fp_dirty: AtomicBool::new(false),
+            live_space: AtomicU64::new(0),
+            live_slot: AtomicU32::new(0),
             inner: Mutex::new(VcpuInner {
                 fp: host_xsave().init_image(),
                 fp_dirty_to_stub: false,
@@ -5522,9 +5938,723 @@ impl VcpuState {
     }
 
     fn take_pending_kick(&self) -> bool {
+        if !self.kick_pending.load(Ordering::Acquire) {
+            return false;
+        }
         let mut ks = self.lock_kick();
-        core::mem::take(&mut ks.pending)
+        let was = core::mem::take(&mut ks.pending);
+        if was {
+            self.kick_pending.store(false, Ordering::Release);
+        }
+        was
     }
+}
+
+const MAP_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct MapShard<K, V>(RwLock<Vec<(K, Arc<V>)>>);
+
+/// Cache-line-padded 64-shard map keyed by integer ID (`SpaceId` / `VcpuId`).
+/// Eliminates SipHash overhead and cross-vCPU `RwLock` cache-line bouncing on `Platform::run`.
+struct ShardedMap<K, V> {
+    shards: Box<[MapShard<K, V>]>,
+}
+
+impl<K: Copy + Eq, V> ShardedMap<K, V> {
+    fn new() -> Self {
+        let mut shards = Vec::with_capacity(MAP_SHARDS);
+        for _ in 0..MAP_SHARDS {
+            shards.push(MapShard(RwLock::new(Vec::new())));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: K, idx: usize) -> Option<Arc<V>> {
+        let guard = self.shards[idx & (MAP_SHARDS - 1)]
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (k, v) in guard.iter() {
+            if *k == key {
+                return Some(Arc::clone(v));
+            }
+        }
+        None
+    }
+
+    fn insert(&self, key: K, idx: usize, val: Arc<V>) {
+        let mut guard = self.shards[idx & (MAP_SHARDS - 1)]
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (k, v) in guard.iter_mut() {
+            if *k == key {
+                *v = val;
+                return;
+            }
+        }
+        guard.push((key, val));
+    }
+
+    fn insert_if_absent(&self, key: K, idx: usize, val: Arc<V>) -> bool {
+        let mut guard = self.shards[idx & (MAP_SHARDS - 1)]
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.iter().any(|(k, _)| *k == key) {
+            return false;
+        }
+        guard.push((key, val));
+        true
+    }
+
+    fn remove(&self, key: K, idx: usize) -> Option<Arc<V>> {
+        let mut guard = self.shards[idx & (MAP_SHARDS - 1)]
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = guard.iter().position(|(k, _)| *k == key)?;
+        Some(guard.swap_remove(pos).1)
+    }
+
+    fn values(&self) -> Vec<Arc<V>> {
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let guard = shard
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            out.extend(guard.iter().map(|(_, v)| Arc::clone(v)));
+        }
+        out
+    }
+
+    fn drain_values(&self) -> Vec<Arc<V>> {
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .0
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            out.extend(guard.drain(..).map(|(_, v)| v));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live stub handover (Blue -> Green): wire format, ABI digest, and staging
+// ---------------------------------------------------------------------------
+
+/// Magic header for [`LiveStubExportV1`] binary serialization.
+pub const LIVE_STUB_EXPORT_MAGIC: [u8; 4] = *b"RVLS";
+/// Current wire format version for [`LiveStubExportV1`].
+pub const LIVE_STUB_EXPORT_VERSION: u16 = 1;
+/// Architecture tag for Linux x86-64 (`x86_64`) in [`LiveStubExportV1`].
+pub const LIVE_STUB_ARCH_X86_64: u8 = 2;
+/// Lifeline mode 1: MM-thread timed futex + `recvfrom(MSG_PEEK | MSG_DONTWAIT)` on `parent_sock`.
+pub const LIVE_STUB_LIFELINE_SOCKET_PEEK: u8 = 1;
+/// Exact number of file descriptors transferred per live x86-64 stub space:
+/// `[pidfd, parent_sock, mm_req_fd, rw_shm_fd, reply_fd]`.
+pub const LIVE_STUB_FD_COUNT: usize = 5;
+
+const LIVE_STUB_EXPORT_HEADER_LEN: usize = 92;
+const LIVE_STUB_UT_MAP_LEN: usize = 34;
+const MAX_LIVE_STUB_UT_MAPS: usize = 65_536;
+
+/// One parked vCPU thread slot inside a live x86-64 stub process.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LiveStubSlotV1 {
+    pub index: u32,
+    pub tid: i32,
+}
+
+#[inline]
+fn prot_to_u8(prot: Prot) -> u8 {
+    u8::from(prot.read()) | (u8::from(prot.write()) << 1) | (u8::from(prot.exec()) << 2)
+}
+
+#[inline]
+fn prot_from_u8(bits: u8) -> Option<Prot> {
+    if bits & !0x7 != 0 {
+        return None;
+    }
+    let mut p = Prot::NONE;
+    if bits & 1 != 0 {
+        p = p.union(Prot::READ);
+    }
+    if bits & 2 != 0 {
+        p = p.union(Prot::WRITE);
+    }
+    if bits & 4 != 0 {
+        p = p.union(Prot::EXEC);
+    }
+    Some(p)
+}
+
+/// One guest mapping entry recorded by Blue's `Usertrap` tracker so Green can
+/// re-patch hot syscall sites in pre-existing code VMAs without remapping them.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LiveStubUtMapV1 {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u8,
+    pub has_src: bool,
+    pub region_id: u64,
+    pub offset: u64,
+}
+
+/// Platform-owned wire metadata describing one live x86-64 `SeccompTrapPlatform`
+/// address space exported for Blue -> Green warden handover.
+///
+/// Accompanied by exactly [`LIVE_STUB_FD_COUNT`] (`5`) file descriptors sent over
+/// `SCM_RIGHTS`, indexed by `*_idx` (`pidfd`, `parent_sock`, `mm_req_fd`, `rw_shm_fd`,
+/// `reply_fd`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveStubExportV1 {
+    pub version: u16,
+    pub arch: u8,
+    pub stub_abi_digest: [u8; 32],
+    pub old_space_id: u64,
+    pub stub_pid: i32,
+    pub stub_base: u64,
+    pub mm_seq: u32,
+    pub lifeline_mode: u8,
+    pub pidfd_idx: u32,
+    pub parent_sock_idx: u32,
+    pub mm_req_fd_idx: u32,
+    pub rw_shm_fd_idx: u32,
+    pub reply_fd_idx: u32,
+    pub slots: Vec<LiveStubSlotV1>,
+    pub ut_maps: Vec<LiveStubUtMapV1>,
+}
+
+impl LiveStubExportV1 {
+    /// Deterministically serialize this descriptor into a little-endian byte buffer.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            LIVE_STUB_EXPORT_HEADER_LEN
+                + self.slots.len() * 8
+                + self.ut_maps.len() * LIVE_STUB_UT_MAP_LEN,
+        );
+        out.extend_from_slice(&LIVE_STUB_EXPORT_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.push(self.arch);
+        out.push(self.lifeline_mode);
+        out.extend_from_slice(&self.stub_abi_digest);
+        out.extend_from_slice(&self.old_space_id.to_le_bytes());
+        out.extend_from_slice(&self.stub_pid.to_le_bytes());
+        out.extend_from_slice(&self.mm_seq.to_le_bytes());
+        out.extend_from_slice(&self.stub_base.to_le_bytes());
+        out.extend_from_slice(&self.pidfd_idx.to_le_bytes());
+        out.extend_from_slice(&self.parent_sock_idx.to_le_bytes());
+        out.extend_from_slice(&self.mm_req_fd_idx.to_le_bytes());
+        out.extend_from_slice(&self.rw_shm_fd_idx.to_le_bytes());
+        out.extend_from_slice(&self.reply_fd_idx.to_le_bytes());
+        out.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.ut_maps.len() as u32).to_le_bytes());
+        debug_assert_eq!(out.len(), LIVE_STUB_EXPORT_HEADER_LEN);
+        for slot in &self.slots {
+            out.extend_from_slice(&slot.index.to_le_bytes());
+            out.extend_from_slice(&slot.tid.to_le_bytes());
+        }
+        for m in &self.ut_maps {
+            out.extend_from_slice(&m.start.to_le_bytes());
+            out.extend_from_slice(&m.end.to_le_bytes());
+            out.push(m.prot);
+            out.push(u8::from(m.has_src));
+            out.extend_from_slice(&m.region_id.to_le_bytes());
+            out.extend_from_slice(&m.offset.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize a [`LiveStubExportV1`] from bytes produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PlatformError> {
+        if bytes.len() < LIVE_STUB_EXPORT_HEADER_LEN {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if bytes[0..4] != LIVE_STUB_EXPORT_MAGIC {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let read_u16 = |off: usize| u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
+        let read_u32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let read_i32 = |off: usize| i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let read_u64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+
+        let version = read_u16(4);
+        let arch = bytes[6];
+        let lifeline_mode = bytes[7];
+        let mut stub_abi_digest = [0u8; 32];
+        stub_abi_digest.copy_from_slice(&bytes[8..40]);
+        let old_space_id = read_u64(40);
+        let stub_pid = read_i32(48);
+        let mm_seq = read_u32(52);
+        let stub_base = read_u64(56);
+        let pidfd_idx = read_u32(64);
+        let parent_sock_idx = read_u32(68);
+        let mm_req_fd_idx = read_u32(72);
+        let rw_shm_fd_idx = read_u32(76);
+        let reply_fd_idx = read_u32(80);
+        let slot_count = read_u32(84) as usize;
+        let ut_map_count = read_u32(88) as usize;
+        if slot_count == 0
+            || slot_count as u64 > MAX_VCPU_THREADS
+            || ut_map_count > MAX_LIVE_STUB_UT_MAPS
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let slots_bytes = slot_count
+            .checked_mul(8)
+            .ok_or(PlatformError::InvalidArgument)?;
+        let maps_bytes = ut_map_count
+            .checked_mul(LIVE_STUB_UT_MAP_LEN)
+            .ok_or(PlatformError::InvalidArgument)?;
+        let expected_len = LIVE_STUB_EXPORT_HEADER_LEN
+            .checked_add(slots_bytes)
+            .and_then(|v| v.checked_add(maps_bytes))
+            .ok_or(PlatformError::InvalidArgument)?;
+        if bytes.len() != expected_len {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let mut slots = Vec::with_capacity(slot_count);
+        for i in 0..slot_count {
+            let off = LIVE_STUB_EXPORT_HEADER_LEN + i * 8;
+            slots.push(LiveStubSlotV1 {
+                index: read_u32(off),
+                tid: read_i32(off + 4),
+            });
+        }
+        let maps_base = LIVE_STUB_EXPORT_HEADER_LEN + slots_bytes;
+        let mut ut_maps = Vec::with_capacity(ut_map_count);
+        for i in 0..ut_map_count {
+            let off = maps_base + i * LIVE_STUB_UT_MAP_LEN;
+            let has_src_byte = bytes[off + 17];
+            if has_src_byte > 1 {
+                return Err(PlatformError::InvalidArgument);
+            }
+            ut_maps.push(LiveStubUtMapV1 {
+                start: read_u64(off),
+                end: read_u64(off + 8),
+                prot: bytes[off + 16],
+                has_src: has_src_byte != 0,
+                region_id: read_u64(off + 18),
+                offset: read_u64(off + 26),
+            });
+        }
+        Ok(Self {
+            version,
+            arch,
+            stub_abi_digest,
+            old_space_id,
+            stub_pid,
+            stub_base,
+            mm_seq,
+            lifeline_mode,
+            pidfd_idx,
+            parent_sock_idx,
+            mm_req_fd_idx,
+            rw_shm_fd_idx,
+            reply_fd_idx,
+            slots,
+            ut_maps,
+        })
+    }
+}
+
+/// An adopted live stub space that has been passively validated and mapped by Green
+/// before `Commit`, with zero stub RPCs issued.
+///
+/// Dropping a [`StagedLiveSpace`] before activation closes only Green's duplicated
+/// descriptors and mappings without killing or signalling the live stub, so Blue can
+/// roll back cleanly.
+pub struct StagedLiveSpace {
+    stub: StubProcess,
+}
+
+impl StagedLiveSpace {
+    /// Activate this staged space on `platform` after `Commit`, draining any stale
+    /// `KICK_SIG`, confirming MM-thread liveness, and returning its freshly allocated
+    /// [`SpaceId`].
+    pub fn activate(self, platform: &SeccompTrapPlatform) -> Result<SpaceId, PlatformError> {
+        platform.activate_live_space(self)
+    }
+
+    /// Return the OS PID of the staged stub process.
+    pub fn stub_pid(&self) -> i32 {
+        self.stub.pid
+    }
+}
+
+/// Minimal FIPS 180-4 SHA-256 hasher (zero external dependencies) for `stub_abi_digest`.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (dst, &chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn update_u32(&mut self, v: u32) {
+        self.update(&v.to_le_bytes());
+    }
+
+    fn update_u64(&mut self, v: u64) {
+        self.update(&v.to_le_bytes());
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+        let mut out = [0u8; 32];
+        for (i, &word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Deterministic SHA-256 digest of the sealed x86-64 stub code bytes, layout constants,
+/// command/state/exit opcodes, host XSAVE/FSGSBASE ABI, and BPF templates.
+pub fn stub_abi_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut h = Sha256::new();
+        h.update(b"rvisor-x86_64-systrap-abi-v1");
+        let start = (&raw const __rvisor_stub_code_start) as usize;
+        let end = (&raw const __rvisor_stub_code_end) as usize;
+        let len = end - start;
+        // SAFETY: `start..end` is immutable `.text` embedded in this binary.
+        let code_slice = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
+        h.update_u64(len as u64);
+        h.update(code_slice);
+
+        let (entry_off, mm_off, vcpu_off, end_off) = stub_section_offsets();
+        let has_fsgsbase = has_kernel_fsgsbase();
+        let xs = host_xsave();
+        for v in [
+            entry_off,
+            mm_off,
+            vcpu_off,
+            end_off,
+            STUB_CODE_OFFSET,
+            STUB_CODE_SIZE,
+            MM_REQ_OFFSET,
+            MM_REQ_SIZE as u64,
+            MM_REPLY_SIZE as u64,
+            PROC_SHM_OFFSET,
+            PROC_SHM_SIZE as u64,
+            VCPU_SHM_OFFSET,
+            VCPU_SHM_STRIDE,
+            RW_SHM_SIZE as u64,
+            ALTSTACK_OFFSET,
+            ALTSTACK_STRIDE,
+            MAX_VCPU_THREADS,
+            UT_TRAMP_OFFSET,
+            UT_TRAMP_SIZE,
+            STUB_REGION_SIZE,
+            STUB_SOCK_FD as u64,
+            STUB_REPLY_FD as u64,
+            FD_CACHE_BASE,
+            FD_CACHE_SLOTS as u64,
+            u64::from(has_fsgsbase),
+            xs.size as u64,
+            xs.user_mask,
+            xs.guest_mask,
+            u64::from(host_mxcsr_mask()),
+        ] {
+            h.update_u64(v);
+        }
+        for v in [
+            STATE_BOOTING,
+            STATE_STUB_READY,
+            STATE_WARDEN_CMD,
+            STATE_STUB_RUNNING,
+            STATE_STUB_EXIT,
+            STATE_STUB_DEAD,
+            CMD_RESUME,
+            CMD_MMAP,
+            CMD_MPROTECT,
+            CMD_MUNMAP,
+            CMD_GET_FP,
+            CMD_SET_FP,
+            CMD_DRAIN_KICK,
+            CMD_CLONE_VCPU,
+            CMD_MMAP_INSTALL,
+            CMD_MMAP_FD,
+            CMD_CLOSE,
+            EXIT_SYSCALL,
+            EXIT_FAULT,
+            EXIT_SIGNAL,
+            EXIT_KICKED,
+            EXIT_SYSCALL_PATCHED,
+            KICK_SIG as u32,
+            BOOT_SIG as u32,
+        ] {
+            h.update_u32(v);
+        }
+        let hash_filters = |h: &mut Sha256, insns: &[SockFilter], count: u16| {
+            h.update_u32(u32::from(count));
+            for insn in &insns[..count as usize] {
+                h.update(&insn.code.to_le_bytes());
+                h.update(&[insn.jt, insn.jf]);
+                h.update_u32(insn.k);
+            }
+        };
+        let (mf, mlen) = build_mm_bpf(
+            0,
+            mm_off as u32,
+            vcpu_off as u32,
+            end_off as u32,
+            has_fsgsbase,
+        );
+        let (vf, vlen) = build_vcpu_bpf(0, vcpu_off as u32, end_off as u32);
+        let (sf, slen) =
+            build_standalone_vcpu_bpf(0, vcpu_off as u32, end_off as u32, has_fsgsbase);
+        hash_filters(&mut h, &mf, mlen);
+        hash_filters(&mut h, &vf, vlen);
+        hash_filters(&mut h, &sf, slen);
+        h.finalize()
+    })
+}
+
+fn dup_cloexec_std(fd: i32) -> Result<std::os::fd::OwnedFd, PlatformError> {
+    use std::os::fd::FromRawFd;
+    let dup = sys::fcntl_dupfd_cloexec(fd).map_err(errno_to_platform_error)?;
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` just returned a fresh owned file descriptor.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+}
+
+fn parse_pidfd_pid(pidfd: i32) -> Result<i32, PlatformError> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{pidfd}"))
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .map(str::trim)
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&pid| pid > 0)
+        .ok_or(PlatformError::InvalidArgument)
+}
+
+fn stat_regular_fd(fd: i32, expected_size: usize) -> Result<u64, PlatformError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `fd` is a valid open descriptor owned by the caller; `ManuallyDrop` ensures
+    // `File` never closes it.
+    let file = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let meta = file
+        .metadata()
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    if !meta.file_type().is_file() || meta.len() != expected_size as u64 {
+        return Err(PlatformError::InvalidArgument);
+    }
+    Ok(meta.ino())
+}
+
+fn verify_socket_fd(fd: i32) -> Result<(), PlatformError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileTypeExt;
+    // SAFETY: `fd` is a valid open descriptor owned by the caller; `ManuallyDrop` ensures
+    // `File` never closes it.
+    let file = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let meta = file
+        .metadata()
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    if !meta.file_type().is_socket() {
+        return Err(PlatformError::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn verify_stub_proc_maps(
+    pid: i32,
+    stub_base: u64,
+    mm_req_ino: u64,
+    rw_shm_ino: u64,
+) -> Result<(), PlatformError> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    let code_start = stub_base + STUB_CODE_OFFSET;
+    let code_end = code_start + STUB_CODE_SIZE;
+    let mm_req_start = stub_base + MM_REQ_OFFSET;
+    let mm_req_end = mm_req_start + MM_REQ_SIZE as u64;
+    let rw_shm_start = stub_base + PROC_SHM_OFFSET;
+    let rw_shm_end = rw_shm_start + RW_SHM_SIZE as u64;
+
+    let mut found_code = false;
+    let mut found_mm_req = false;
+    let mut found_rw_shm = false;
+
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        let Some(offset_hex) = fields.next() else {
+            continue;
+        };
+        let Some(_dev) = fields.next() else {
+            continue;
+        };
+        let Some(inode_str) = fields.next() else {
+            continue;
+        };
+        let Some((s_hex, e_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end), Ok(off), Ok(ino)) = (
+            u64::from_str_radix(s_hex, 16),
+            u64::from_str_radix(e_hex, 16),
+            u64::from_str_radix(offset_hex, 16),
+            inode_str.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if start == code_start && end == code_end && perms == "r-xs" && off == 0 {
+            found_code = true;
+        } else if start == mm_req_start
+            && end == mm_req_end
+            && perms == "r--s"
+            && off == 0
+            && ino == mm_req_ino
+        {
+            found_mm_req = true;
+        } else if start == rw_shm_start
+            && end == rw_shm_end
+            && perms == "rw-s"
+            && off == 0
+            && ino == rw_shm_ino
+        {
+            found_rw_shm = true;
+        }
+    }
+
+    if found_code && found_mm_req && found_rw_shm {
+        Ok(())
+    } else {
+        Err(PlatformError::InvalidArgument)
+    }
+}
+
+fn verify_adopted_vcpu_thread(stub_pid: i32, tid: i32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{stub_pid}/task/{tid}/status")) else {
+        return false;
+    };
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::trim)
+            .and_then(|v| v.parse::<i32>().ok())
+    };
+    field("Tgid:") == Some(stub_pid) && field("Pid:") == Some(tid)
 }
 
 // ---------------------------------------------------------------------------
@@ -5562,8 +6692,8 @@ pub struct SeccompTrapPlatform {
     config: SeccompTrapConfig,
     next_space_id: AtomicU64,
     next_vcpu_id: AtomicU32,
-    spaces: RwLock<HashMap<SpaceId, Arc<StubProcess>>>,
-    vcpus: RwLock<HashMap<VcpuId, Arc<VcpuState>>>,
+    spaces: ShardedMap<SpaceId, StubProcess>,
+    vcpus: ShardedMap<VcpuId, VcpuState>,
     ut_index: Arc<UtIndex>,
     dying: DyingStubs,
 }
@@ -5610,8 +6740,8 @@ impl SeccompTrapPlatform {
             config,
             next_space_id: AtomicU64::new(1),
             next_vcpu_id: AtomicU32::new(1),
-            spaces: RwLock::new(HashMap::new()),
-            vcpus: RwLock::new(HashMap::new()),
+            spaces: ShardedMap::new(),
+            vcpus: ShardedMap::new(),
             ut_index: Arc::default(),
             dying: DyingStubs::default(),
         })
@@ -5629,11 +6759,7 @@ impl SeccompTrapPlatform {
 
     /// Return the OS PID of the stub process backing `space`, if it is still alive.
     pub fn stub_pid(&self, space: SpaceId) -> Option<i32> {
-        let guard = self
-            .spaces
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&space).map(|s| s.pid)
+        self.spaces.get(space, space.0 as usize).map(|s| s.pid)
     }
 
     /// Return the exact stub virtual layout and PIC section boundaries for `space`.
@@ -5683,25 +6809,17 @@ impl SeccompTrapPlatform {
             .unwrap_or_default()
     }
 
+    #[inline]
     fn get_space(&self, space: SpaceId) -> Result<Arc<StubProcess>, PlatformError> {
-        let guard = self
-            .spaces
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .get(&space)
-            .cloned()
+        self.spaces
+            .get(space, space.0 as usize)
             .ok_or(PlatformError::InvalidArgument)
     }
 
+    #[inline]
     fn get_vcpu(&self, vcpu: VcpuId) -> Result<Arc<VcpuState>, PlatformError> {
-        let guard = self
-            .vcpus
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .get(&vcpu)
-            .cloned()
+        self.vcpus
+            .get(vcpu, vcpu.0 as usize)
             .ok_or(PlatformError::InvalidArgument)
     }
 
@@ -5716,23 +6834,504 @@ impl SeccompTrapPlatform {
                     vi.fp = fp;
                 }
                 vi.live = None;
+                v.live_space.store(0, Ordering::Release);
             }
         }
+    }
+
+    /// Export a live address space from Blue for Blue -> Green warden handover.
+    ///
+    /// Fences the space (`map`/`protect`/`unmap`/`run`/`get_fp_state`/`destroy_address_space`
+    /// and cross-space FP pulls from this space return `EBUSY`), ensures slot 0 is ready,
+    /// verifies every vCPU thread is idle and parked in `STATE_STUB_READY`, unpatches any
+    /// active `Usertrap` syscall sites (restoring original guest pages while preserving
+    /// `u.maps` for rollback and export), evicts the stub backing-fd cache via `CMD_CLOSE`,
+    /// and duplicates the 5 stub descriptors (`pidfd`, `parent_sock`, `mm_req_fd`,
+    /// `rw_shm_fd`, `reply_fd`) while keeping Blue's originals alive so
+    /// [`Self::abort_space_handoff`] can roll back cleanly.
+    pub fn export_space_live(
+        &self,
+        space: SpaceId,
+    ) -> Result<(LiveStubExportV1, Vec<std::os::fd::OwnedFd>), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub.lifeline_ns == 0 || stub.pidfd.is_none() {
+            return Err(PlatformError::Unsupported);
+        }
+        if let Err(cur) = stub.handover_state.compare_exchange(
+            HANDOVER_IDLE,
+            HANDOVER_EXPORTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            return Err(match cur {
+                HANDOVER_COMMITTED | HANDOVER_STAGED | HANDOVER_DESTROYING => {
+                    PlatformError::InvalidArgument
+                }
+                _ => PlatformError::Backend(Errno::EBUSY.raw()),
+            });
+        }
+
+        let res: Result<(LiveStubExportV1, Vec<std::os::fd::OwnedFd>), PlatformError> = (|| {
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            stub.ensure_slot0_ready()?;
+
+            // Verify no thread is being created and lease every created vCPU thread
+            // exclusively so no concurrent `run()` or `get_fp_state()` can touch any slot.
+            let leases = {
+                let pool = stub.lock_pool();
+                if pool.creating {
+                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                }
+                let mut leases = Vec::new();
+                for t in stub.created_threads() {
+                    let Some(lease) = stub.try_lease(t) else {
+                        return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                    };
+                    leases.push(lease);
+                }
+                leases
+            };
+            if leases.is_empty() {
+                return Err(PlatformError::Backend(Errno::EIO.raw()));
+            }
+            let mut exported_slots = Vec::with_capacity(leases.len());
+            for lease in &leases {
+                let st = lease.thread.state().load(Ordering::Acquire);
+                if st == STATE_STUB_DEAD {
+                    return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+                }
+                if st != STATE_STUB_READY && st != STATE_STUB_EXIT {
+                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                }
+                exported_slots.push(LiveStubSlotV1 {
+                    index: lease.thread.slot,
+                    tid: lease.thread.tid,
+                });
+            }
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+
+            // Restore any usertrap-patched pages back to their original backings and tear
+            // down `USERTRAP_TABLE` / `UT_TRAMP_OFFSET` / `UT_FD` so Green needs zero `ut_fd`.
+            let ut_maps = stub.ut_unpatch_all_for_export(&self.registry)?;
+
+            let mut mm = stub.lock_mm();
+            // Evict every occupied entry in the stub fd cache so Green starts clean.
+            for i in 0..FD_CACHE_SLOTS {
+                if mm.fd_cache[i].take().is_some() {
+                    stub.mm_rpc_locked(
+                        &mut mm,
+                        CMD_CLOSE,
+                        [0, 0, 0, 0, 0, FD_CACHE_BASE + i as u64],
+                        None,
+                    )?;
+                }
+            }
+            mm.next_victim = 0;
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+
+            let pidfd_raw = stub
+                .pidfd
+                .as_ref()
+                .ok_or(PlatformError::Unsupported)?
+                .as_raw_fd();
+
+            let fds = vec![
+                dup_cloexec_std(pidfd_raw)?,
+                dup_cloexec_std(stub.parent_sock.as_raw_fd())?,
+                dup_cloexec_std(stub._mm_req_fd.as_raw_fd())?,
+                dup_cloexec_std(stub._rw_shm_fd.as_raw_fd())?,
+                dup_cloexec_std(stub._reply_fd.as_raw_fd())?,
+            ];
+
+            let export = LiveStubExportV1 {
+                version: LIVE_STUB_EXPORT_VERSION,
+                arch: LIVE_STUB_ARCH_X86_64,
+                stub_abi_digest: stub_abi_digest(),
+                old_space_id: space.0,
+                stub_pid: stub.pid,
+                stub_base: stub.stub_base,
+                mm_seq: mm.mm_seq,
+                lifeline_mode: LIVE_STUB_LIFELINE_SOCKET_PEEK,
+                pidfd_idx: 0,
+                parent_sock_idx: 1,
+                mm_req_fd_idx: 2,
+                rw_shm_fd_idx: 3,
+                reply_fd_idx: 4,
+                slots: exported_slots,
+                ut_maps,
+            };
+            Ok((export, fds))
+        })(
+        );
+
+        if res.is_ok() {
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
+        } else {
+            stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+        }
+        res
+    }
+
+    /// Finalize live handover on Blue after `Commit`: detach `space` from this platform
+    /// and drop Blue's mappings/fds without killing or reaping the live stub.
+    pub fn commit_space_handoff(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_FENCED,
+                HANDOVER_COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let removed = self.spaces.remove(space, space.0 as usize);
+        // Clear any vCPU live-FP pointers referring to `space`.
+        for state in self.vcpus.values() {
+            let mut vi = state.lock_inner();
+            if vi.live.is_some_and(|(s, _)| s == space) {
+                vi.live = None;
+                state.live_space.store(0, Ordering::Release);
+            }
+        }
+        drop(removed);
+        Ok(())
+    }
+
+    /// Roll back a fenced live handover on Blue before `Commit`: clear the fence so Blue
+    /// can resume running `space` seamlessly.
+    pub fn abort_space_handoff(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_FENCED,
+                HANDOVER_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Passively validate and stage a live stub space on Green before `Commit`.
+    ///
+    /// Issues ZERO stub RPCs so Blue's `mm_seq` and slot states remain untouched in case
+    /// of rollback. Dropping the returned [`StagedLiveSpace`] closes only Green's
+    /// descriptors and mappings without harming Blue's live stub.
+    pub fn import_space_live(
+        &self,
+        export: &LiveStubExportV1,
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<StagedLiveSpace, PlatformError> {
+        use std::os::fd::IntoRawFd;
+
+        if export.version != LIVE_STUB_EXPORT_VERSION
+            || export.arch != LIVE_STUB_ARCH_X86_64
+            || export.lifeline_mode != LIVE_STUB_LIFELINE_SOCKET_PEEK
+            || export.stub_abi_digest != stub_abi_digest()
+            || export.stub_pid <= 0
+            || export.slots.is_empty()
+            || export.slots.len() as u64 > MAX_VCPU_THREADS
+            || export.ut_maps.len() > MAX_LIVE_STUB_UT_MAPS
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if !X86_64_LAYOUT
+            .stub_reserved
+            .contains_range(export.stub_base, STUB_REGION_SIZE)
+            || !export.stub_base.is_multiple_of(STUB_BASE_STEP)
+        {
+            return Err(PlatformError::InvalidAddress);
+        }
+        if fds.len() != LIVE_STUB_FD_COUNT {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let indices = [
+            export.pidfd_idx,
+            export.parent_sock_idx,
+            export.mm_req_fd_idx,
+            export.rw_shm_fd_idx,
+            export.reply_fd_idx,
+        ];
+        let mut seen = [false; LIVE_STUB_FD_COUNT];
+        for &idx in &indices {
+            let i = idx as usize;
+            if i >= LIVE_STUB_FD_COUNT || seen[i] {
+                return Err(PlatformError::InvalidArgument);
+            }
+            seen[i] = true;
+        }
+        let mut slots_fd: Vec<Option<OwnedFd>> = fds
+            .into_iter()
+            .map(|f| Some(OwnedFd::new(f.into_raw_fd())))
+            .collect();
+        let pidfd = slots_fd[export.pidfd_idx as usize].take().unwrap();
+        let parent_sock = slots_fd[export.parent_sock_idx as usize].take().unwrap();
+        let mm_req_fd = slots_fd[export.mm_req_fd_idx as usize].take().unwrap();
+        let rw_shm_fd = slots_fd[export.rw_shm_fd_idx as usize].take().unwrap();
+        let reply_fd = slots_fd[export.reply_fd_idx as usize].take().unwrap();
+
+        // 1. Validate pidfd identity and liveness.
+        if parse_pidfd_pid(pidfd.as_raw_fd())? != export.stub_pid {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if pidfd_exited(&pidfd) {
+            return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        }
+
+        // 2. Validate socket fd type.
+        verify_socket_fd(parent_sock.as_raw_fd())?;
+
+        // 3. Validate memfd sizes, types, and exact `/proc/<stub_pid>/maps` inodes/offsets.
+        let mm_req_ino = stat_regular_fd(mm_req_fd.as_raw_fd(), MM_REQ_SIZE)?;
+        let rw_shm_ino = stat_regular_fd(rw_shm_fd.as_raw_fd(), RW_SHM_SIZE)?;
+        let _reply_ino = stat_regular_fd(reply_fd.as_raw_fd(), MM_REPLY_SIZE)?;
+        verify_stub_proc_maps(export.stub_pid, export.stub_base, mm_req_ino, rw_shm_ino)?;
+
+        // 4. Map mm_req, rw_shm, and reply memfds RW (`MAP_SHARED`).
+        let mm_req = SharedMapping::new(&mm_req_fd, MM_REQ_SIZE)?;
+        let rw_shm = SharedMapping::new(&rw_shm_fd, RW_SHM_SIZE)?;
+        let mm_reply = SharedMapping::new(&reply_fd, MM_REPLY_SIZE)?;
+        let mm_req_ptr = mm_req.addr as *mut MmReqPage;
+        let proc_shm_ptr = rw_shm.addr as *mut ProcShm;
+        let vcpu_shm_ptr = (rw_shm.addr + PROC_SHM_SIZE) as *mut VcpuShm;
+
+        // 5. Cross-check stub-RO `MmReqPage` header using raw volatile/atomic reads.
+        // SAFETY: `mm_req_ptr` is a page-aligned live mapping of `MM_REQ_SIZE`.
+        let (ro_mm_seq, ro_stub_pid, ro_ut_shm_base, ro_life_sec, ro_life_nsec) = unsafe {
+            (
+                raw_atomic(&raw const (*mm_req_ptr).mm_seq).load(Ordering::Acquire),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).stub_pid),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).ut_shm_base),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).lifeline_tv_sec),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).lifeline_tv_nsec),
+            )
+        };
+        if ro_mm_seq != export.mm_seq
+            || ro_stub_pid != export.stub_pid as u32
+            || ro_ut_shm_base != export.stub_base + VCPU_SHM_OFFSET
+            || ro_life_sec < 0
+            || !(0..1_000_000_000).contains(&ro_life_nsec)
+            || (ro_life_sec == 0 && ro_life_nsec == 0)
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // 6. Validate optional `ut_maps` (must be sorted, page-aligned, valid guest ranges).
+        let mut parsed_ut_maps = std::collections::BTreeMap::new();
+        let mut prev_end = 0u64;
+        for m in &export.ut_maps {
+            if m.start >= m.end
+                || m.start < prev_end
+                || !m.start.is_multiple_of(X86_64_LAYOUT.page_size)
+                || !m.end.is_multiple_of(X86_64_LAYOUT.page_size)
+            {
+                return Err(PlatformError::InvalidArgument);
+            }
+            validate_guest_range(&X86_64_LAYOUT, GuestRange::new(m.start, m.end - m.start))?;
+            let prot = prot_from_u8(m.prot).ok_or(PlatformError::InvalidArgument)?;
+            let src = m.has_src.then_some((RegionId(m.region_id), m.offset));
+            parsed_ut_maps.insert(
+                m.start,
+                MapEntry {
+                    end: m.end,
+                    src,
+                    prot,
+                },
+            );
+            prev_end = m.end;
+        }
+
+        // 7. Verify every exported vCPU thread slot belongs to `export.stub_pid` and is ready.
+        let thread_slots: Box<[OnceLock<StubThread>]> =
+            (0..MAX_VCPU_THREADS).map(|_| OnceLock::new()).collect();
+        let mut seen_tids = Vec::with_capacity(export.slots.len());
+        for (expected_idx, slot_desc) in export.slots.iter().enumerate() {
+            if slot_desc.index != expected_idx as u32
+                || slot_desc.tid <= 0
+                || seen_tids.contains(&slot_desc.tid)
+            {
+                return Err(PlatformError::InvalidArgument);
+            }
+            seen_tids.push(slot_desc.tid);
+            if !verify_adopted_vcpu_thread(export.stub_pid, slot_desc.tid) {
+                return Err(PlatformError::InvalidArgument);
+            }
+            let shm = vcpu_shm_ptr.wrapping_add(slot_desc.index as usize);
+            // SAFETY: `slot_desc.index < MAX_VCPU_THREADS` lies within `rw_shm`.
+            let state = unsafe { raw_atomic(&raw const (*shm).state) }.load(Ordering::Acquire);
+            if state == STATE_STUB_DEAD {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            if state != STATE_STUB_READY && state != STATE_STUB_EXIT {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
+            let _ = thread_slots[expected_idx].set(StubThread {
+                slot: slot_desc.index,
+                tid: slot_desc.tid,
+                shm,
+                busy: AtomicBool::new(false),
+                ready: AtomicBool::new(true),
+                fp_owner: AtomicU32::new(0),
+                sigsys_exits: AtomicU64::new(0),
+                patched_exits: AtomicU64::new(0),
+                ud_exits: AtomicU64::new(0),
+                backoff: SpinBackoff::default(),
+            });
+        }
+
+        // 8. Re-check stub liveness AFTER verifying all slots (prevents PID-recycling race).
+        if pidfd_exited(&pidfd) {
+            return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        }
+
+        let imported_lifeline_ns = (ro_life_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ro_life_nsec as u64);
+        let ut_on = has_kernel_fsgsbase() && self.config.patch_threshold != 0;
+        let ut = ut_on.then(|| {
+            Mutex::new(Usertrap {
+                maps: parsed_ut_maps,
+                ..Usertrap::default()
+            })
+        });
+
+        let stub = StubProcess {
+            pid: export.stub_pid,
+            space: SpaceId(0),
+            is_child: false,
+            // Staged: dropping before `activate` MUST NOT kill Blue's live stub.
+            handover_state: AtomicU8::new(HANDOVER_STAGED),
+            lifeline_ns: imported_lifeline_ns,
+            ut,
+            ut_threshold: self.config.patch_threshold,
+            ut_index: Arc::clone(&self.ut_index),
+            stub_base: export.stub_base,
+            pidfd: Some(pidfd),
+            reap_lock: Mutex::new(false),
+            spin_tsc: ns_to_tsc(self.config.spin_ns),
+            spin_adaptive: self.config.adaptive,
+            mm_backoff: SpinBackoff::default(),
+            parent_sock,
+            mm_req_ptr,
+            proc_shm_ptr,
+            vcpu_shm_ptr,
+            mm_lock: Mutex::new(MmInner {
+                mm_seq: export.mm_seq,
+                vcpu_bpf_initialized: false,
+                fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
+                next_victim: 0,
+            }),
+            slot0_init_lock: Mutex::new(()),
+            thread_slots,
+            threads: AtomicU32::new(export.slots.len() as u32),
+            pool: Mutex::new(ThreadPool { creating: false }),
+            pool_cv: Condvar::new(),
+            waiters: AtomicUsize::new(0),
+            _mm_req: mm_req,
+            _rw_shm: rw_shm,
+            _mm_reply: mm_reply,
+            _reply_fd: reply_fd,
+            _mm_req_fd: mm_req_fd,
+            _rw_shm_fd: rw_shm_fd,
+        };
+
+        Ok(StagedLiveSpace { stub })
+    }
+
+    /// Activate a [`StagedLiveSpace`] on Green after `Commit`.
+    ///
+    /// Takes teardown ownership, updates stub-RO spin/usertrap/lifeline config from Green,
+    /// drains any stale `KICK_SIG` on every vCPU thread, issues a lightweight no-op MM RPC
+    /// (`mprotect(0, 0, 0)`) to verify lock-step MM-thread liveness, and publishes a fresh
+    /// [`SpaceId`].
+    pub fn activate_live_space(
+        &self,
+        mut staged: StagedLiveSpace,
+    ) -> Result<SpaceId, PlatformError> {
+        drop(self.dying.sweep(None));
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        staged.stub.space = id;
+        if self.config.handover_lifeline_ns > 0 {
+            staged.stub.lifeline_ns = self.config.handover_lifeline_ns;
+        }
+        let stub = Arc::new(staged.stub);
+        // Green now owns teardown after `Commit`.
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_STAGED,
+                HANDOVER_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // Apply Green's spin/usertrap/lifeline settings to stub-RO `MmReqPage`.
+        // Order the two lifeline volatile stores with a Release fence so the non-zero word
+        // lands first; the `CMD_MPROTECT(0, 0, 0)` liveness RPC below immediately wakes
+        // Thread 0 so its next sleep always reads the settled pair.
+        let (life_sec, life_nsec) = ns_to_timespec(stub.lifeline_ns);
+        let ut_on = stub.ut.is_some();
+        // SAFETY: Green is now the sole writer of `MmReqPage` after `Commit`.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).spin_tsc, stub.spin_tsc);
+            core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).ut_on, u32::from(ut_on));
+            if life_sec > 0 {
+                core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).lifeline_tv_sec, life_sec);
+                core::sync::atomic::fence(Ordering::Release);
+                core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).lifeline_tv_nsec, life_nsec);
+            } else {
+                core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).lifeline_tv_nsec, life_nsec);
+                core::sync::atomic::fence(Ordering::Release);
+                core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).lifeline_tv_sec, life_sec);
+            }
+        }
+
+        // Drain any stale `KICK_SIG (64)` left over from Blue on every vCPU thread.
+        for t in stub.created_threads() {
+            stub.rpc_drain_kick(t)?;
+        }
+
+        // Confirm MM thread is live and in lock-step with `mm_seq` via a zero-length mprotect.
+        {
+            let mut mm = stub.lock_mm();
+            stub.mm_rpc_locked(&mut mm, CMD_MPROTECT, [0, 0, 0, 0, 0, 0], None)?;
+        }
+
+        self.spaces.insert(id, id.0 as usize, stub);
+        Ok(id)
     }
 }
 
 impl Drop for SeccompTrapPlatform {
     fn drop(&mut self) {
-        // Kill and synchronously reap all remaining stub processes.
-        let remaining: Vec<Arc<StubProcess>> = {
-            let mut guard = self
-                .spaces
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.drain().map(|(_, s)| s).collect()
-        };
+        // Kill and synchronously reap all remaining non-handed-off stub processes.
+        let remaining = self.spaces.drain_values();
         for stub in remaining {
-            stub.terminate_and_reap();
+            if !stub.skips_teardown() {
+                stub.terminate_and_reap();
+            }
         }
         drop(self.dying.take_all());
     }
@@ -5763,23 +7362,26 @@ impl Platform for SeccompTrapPlatform {
             id,
             Arc::clone(&self.ut_index),
         )?);
-        let mut spaces = self
-            .spaces
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        spaces.insert(id, stub);
+        self.spaces.insert(id, id.0 as usize, stub);
         Ok(id)
     }
 
     fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
-        let removed = {
-            let mut spaces = self
-                .spaces
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            spaces.remove(&space)
-        };
-        let Some(stub) = removed else {
+        let stub = self.get_space(space)?;
+        if let Err(cur) = stub.handover_state.compare_exchange(
+            HANDOVER_IDLE,
+            HANDOVER_DESTROYING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            return Err(match cur {
+                HANDOVER_COMMITTED | HANDOVER_STAGED | HANDOVER_DESTROYING => {
+                    PlatformError::InvalidArgument
+                }
+                _ => PlatformError::Backend(Errno::EBUSY.raw()),
+            });
+        }
+        let Some(stub) = self.spaces.remove(space, space.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
 
@@ -5811,39 +7413,42 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
-        let mut vcpus = self
-            .vcpus
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = Arc::new(VcpuState::new());
         let id = if cfg.id.0 != 0 {
-            if vcpus.contains_key(&cfg.id) {
+            if !self
+                .vcpus
+                .insert_if_absent(cfg.id, cfg.id.0 as usize, state)
+            {
                 return Err(PlatformError::InvalidArgument);
             }
             cfg.id
         } else {
             loop {
                 let cand = VcpuId(self.next_vcpu_id.fetch_add(1, Ordering::Relaxed));
-                if cand.0 != 0 && !vcpus.contains_key(&cand) {
+                if cand.0 != 0
+                    && self
+                        .vcpus
+                        .insert_if_absent(cand, cand.0 as usize, Arc::clone(&state))
+                {
                     break cand;
                 }
             }
         };
-        vcpus.insert(id, Arc::new(VcpuState::new()));
         Ok(id)
     }
 
     fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
-        let removed = {
-            let mut vcpus = self
-                .vcpus
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            vcpus.remove(&vcpu)
-        };
-        let Some(state) = removed else {
+        let Some(state) = self.vcpus.remove(vcpu, vcpu.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
-        let live = state.lock_inner().live.take();
+        let live = {
+            let mut vi = state.lock_inner();
+            let live = vi.live.take();
+            if live.is_some() {
+                state.live_space.store(0, Ordering::Release);
+            }
+            live
+        };
         if let Some((space_id, slot)) = live
             && let Ok(stub) = self.get_space(space_id)
         {
@@ -5861,6 +7466,9 @@ impl Platform for SeccompTrapPlatform {
     ) -> Result<(), PlatformError> {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC!
         // A device descriptor never enters the fd cache: `CMD_MMAP` maps it and closes it.
         let (resolved, region) = match src {
@@ -5923,6 +7531,9 @@ impl Platform for SeccompTrapPlatform {
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         let linux_prot = prot_to_linux(prot) as u64;
         let Some(ut) = &stub.ut else {
             return stub.rpc_mprotect(at.start, at.len, linux_prot);
@@ -5959,6 +7570,9 @@ impl Platform for SeccompTrapPlatform {
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         let Some(ut) = &stub.ut else {
             return stub.rpc_munmap(at.start, at.len);
         };
@@ -5981,29 +7595,28 @@ impl Platform for SeccompTrapPlatform {
     fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
         let vcpu_state = self.get_vcpu(vcpu)?;
         let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
 
         // 1. Mark vCPU running & consume a pre-latched kick (without publishing `active`
         //    yet, preventing cross-vCPU spurious kicks — M1).
+        if vcpu_state
+            .running
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
         {
-            let mut ks = vcpu_state.lock_kick();
-            if ks.running {
-                return Err(PlatformError::InvalidArgument);
-            }
-            if ks.pending {
-                ks.pending = false;
-                return Ok(Exit::Kicked);
-            }
-            ks.running = true;
-        }
-        struct RunningGuard<'a>(&'a VcpuState);
-        impl Drop for RunningGuard<'_> {
-            fn drop(&mut self) {
-                let mut ks = self.0.lock_kick();
-                ks.active = None;
-                ks.running = false;
-            }
+            return Err(PlatformError::InvalidArgument);
         }
         let _running_guard = RunningGuard(&vcpu_state);
+        if vcpu_state.kick_pending.load(Ordering::Acquire) {
+            let mut ks = vcpu_state.lock_kick();
+            if ks.pending {
+                ks.pending = false;
+                vcpu_state.kick_pending.store(false, Ordering::Release);
+                return Ok(Exit::Kicked);
+            }
+        }
 
         // 2. Validate guest registers before touching the stub (M3):
         //    - Reject non-canonical / >= TASK_SIZE_MAX `fs_base` or `gs_base` cleanly.
@@ -6058,11 +7671,20 @@ impl Platform for SeccompTrapPlatform {
         if let Some((space_id, slot)) = live
             && !dirty
             && let Ok(stub) = self.get_space(space_id)
-            && let Some(lease) = stub.lease_if_owner(slot, vcpu, true)
         {
-            let live_fp = stub.rpc_get_fp(lease.thread)?;
-            out[..sz].copy_from_slice(&live_fp);
-            vcpu_state.lock_inner().fp = live_fp;
+            if stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
+            if let Some(lease) = stub.lease_if_owner(slot, vcpu, true) {
+                if stub.is_fenced() {
+                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                }
+                let live_fp = stub.rpc_get_fp(lease.thread)?;
+                out[..sz].copy_from_slice(&live_fp);
+                vcpu_state.lock_inner().fp = live_fp;
+            } else {
+                out[..sz].copy_from_slice(&vcpu_state.lock_inner().fp);
+            }
         } else {
             out[..sz].copy_from_slice(&vcpu_state.lock_inner().fp);
         }
@@ -6078,6 +7700,7 @@ impl Platform for SeccompTrapPlatform {
         let mut vi = vcpu_state.lock_inner();
         xs.filter(data, xs.guest_mask, &mut vi.fp);
         vi.fp_dirty_to_stub = true;
+        vcpu_state.fp_dirty.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -6091,7 +7714,12 @@ impl Platform for SeccompTrapPlatform {
             return Ok(());
         }
         ks.pending = true;
-        if let Some((ref stub, tid)) = ks.active {
+        vcpu_state.kick_pending.store(true, Ordering::Release);
+        if let Some((stub_ptr, tid)) = ks.active {
+            // SAFETY: Holding `kick_mu` guarantees `run_in_stub` cannot release the
+            // `ThreadLease` or return and drop the `Arc<StubProcess>` backing `stub_ptr`
+            // until we release `kick_mu`.
+            let stub = unsafe { &*stub_ptr };
             match stub.send_thread_signal(tid, KICK_SIG) {
                 Ok(()) => {}
                 Err(e) if e == Errno::ESRCH.raw() => {}
@@ -6172,26 +7800,28 @@ impl SeccompTrapPlatform {
     /// Whether the backing page `(region, off)` is mapped writable in another space
     /// (`None` if one of them is busy; the caller holds its own space's state).
     fn ut_writable_elsewhere(&self, me: SpaceId, region: RegionId, off: u64) -> Option<bool> {
-        let spaces = self
-            .spaces
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (&id, stub) in spaces.iter() {
-            if id == me {
-                continue;
-            }
-            let Some(ut) = &stub.ut else {
-                continue;
-            };
-            match ut.try_lock() {
-                Ok(u) if u.writable_alias(region, off, off + 4096) => return Some(true),
-                Ok(_) => {}
-                Err(std::sync::TryLockError::Poisoned(p)) => {
-                    if p.into_inner().writable_alias(region, off, off + 4096) {
-                        return Some(true);
-                    }
+        for shard in self.spaces.shards.iter() {
+            let guard = shard
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(id, ref stub) in guard.iter() {
+                if id == me {
+                    continue;
                 }
-                Err(std::sync::TryLockError::WouldBlock) => return None,
+                let Some(ut) = &stub.ut else {
+                    continue;
+                };
+                match ut.try_lock() {
+                    Ok(u) if u.writable_alias(region, off, off + 4096) => return Some(true),
+                    Ok(_) => {}
+                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                        if p.into_inner().writable_alias(region, off, off + 4096) {
+                            return Some(true);
+                        }
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                }
             }
         }
         Some(false)
@@ -6203,6 +7833,9 @@ impl SeccompTrapPlatform {
             let Ok(stub) = self.get_space(space) else {
                 continue;
             };
+            if stub.is_fenced() {
+                continue;
+            }
             let Some(ut) = &stub.ut else {
                 continue;
             };
@@ -6218,7 +7851,26 @@ impl SeccompTrapPlatform {
 
     /// Pull `vcpu`'s live FP state out of a different space BEFORE leasing a thread in the
     /// target space, eliminating lease-order deadlocks during concurrent A<->B migrations (B6).
+    #[inline]
     fn pull_fp_from_other_space(
+        &self,
+        vcpu: VcpuId,
+        vcpu_state: &VcpuState,
+        target_space: SpaceId,
+    ) -> Result<(), PlatformError> {
+        if vcpu_state.fp_dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let ls = vcpu_state.live_space.load(Ordering::Acquire);
+        if ls == 0 || ls == target_space.0 {
+            return Ok(());
+        }
+        self.pull_fp_from_other_space_slow(vcpu, vcpu_state, target_space)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pull_fp_from_other_space_slow(
         &self,
         vcpu: VcpuId,
         vcpu_state: &VcpuState,
@@ -6240,7 +7892,13 @@ impl SeccompTrapPlatform {
         let Ok(other_stub) = self.get_space(other_space) else {
             return Ok(());
         };
+        if other_stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         if let Some(lease) = other_stub.lease_if_owner(slot, vcpu, true) {
+            if other_stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
             let pulled = other_stub.rpc_get_fp(lease.thread)?;
             other_stub.set_fp_owner(lease.thread, None);
             drop(lease);
@@ -6270,26 +7928,20 @@ impl SeccompTrapPlatform {
             let mut ks = vcpu_state.lock_kick();
             if ks.pending {
                 ks.pending = false;
+                vcpu_state.kick_pending.store(false, Ordering::Release);
                 return Ok(Exit::Kicked);
             }
-            ks.active = Some((Arc::clone(stub), lease.thread.tid));
+            ks.active = Some((core::ptr::from_ref(stub.as_ref()), lease.thread.tid));
         }
-
-        // Prepare sanitized guest registers in shared memory.
-        let mut guest_regs = *regs;
-        guest_regs.eflags =
-            eflags::sanitize_for_sigreturn(eflags::DEFAULT_USER_EFLAGS, guest_regs.eflags);
-        guest_regs.cs = USER_CS;
-        guest_regs.ss = USER_DS;
-        guest_regs.ds = USER_DS;
-        guest_regs.es = USER_DS;
+        // Declared after `lease` so even on unwind `ks.active` is cleared under `kick_mu`
+        // before `lease` is released and before `run_in_stub` returns.
+        let mut active_guard = ActiveGuard::new(vcpu_state);
 
         let t = lease.thread;
-        stub.write_resume_cmd(t, &guest_regs);
+        stub.write_resume_cmd(t, regs);
         stub.signal_cmd(t);
         let result = stub.wait_for_guest_exit(t).and_then(|()| {
-            let (out_regs, exit_kind, signo, code, addr, err, trapno) = stub.read_exit_state(t);
-            *regs = out_regs;
+            let (exit_kind, signo, code, addr, err, trapno) = stub.read_exit_state(t, regs);
             match exit_kind {
                 EXIT_SYSCALL => {
                     t.sigsys_exits.fetch_add(1, Ordering::Relaxed);
@@ -6330,9 +7982,11 @@ impl SeccompTrapPlatform {
         let kick_fired = {
             let mut ks = vcpu_state.lock_kick();
             ks.active = None;
+            active_guard.disarm();
             let was_pending = ks.pending;
             if matches!(result, Ok(Exit::Kicked)) {
                 ks.pending = false;
+                vcpu_state.kick_pending.store(false, Ordering::Release);
             }
             was_pending
         };
@@ -6343,7 +7997,26 @@ impl SeccompTrapPlatform {
         result
     }
 
+    #[inline]
     fn sync_fp_on_thread(
+        &self,
+        vcpu: VcpuId,
+        vcpu_state: &VcpuState,
+        space: SpaceId,
+        stub: &StubProcess,
+        lease: &ThreadLease<'_>,
+    ) -> Result<(), PlatformError> {
+        // Hot path: same vCPU, same thread, FP untouched by warden -> zero syscalls,
+        // zero `vcpu_state.inner` lock, zero XSAVE buffer copy!
+        if lease.thread.owner() == Some(vcpu) && !vcpu_state.fp_dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.sync_fp_on_thread_slow(vcpu, vcpu_state, space, stub, lease)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_fp_on_thread_slow(
         &self,
         vcpu: VcpuId,
         vcpu_state: &VcpuState,
@@ -6354,7 +8027,6 @@ impl SeccompTrapPlatform {
         let current_owner = lease.thread.owner();
         let fp_to_load = {
             let vi = vcpu_state.lock_inner();
-            // Hot path: same vCPU, same thread, FP untouched by warden -> zero syscalls, zero copies!
             if current_owner == Some(vcpu) && !vi.fp_dirty_to_stub {
                 return Ok(());
             }
@@ -6377,6 +8049,11 @@ impl SeccompTrapPlatform {
         vi.fp = fp_to_load;
         vi.fp_dirty_to_stub = false;
         vi.live = Some((space, lease.thread.slot));
+        vcpu_state.fp_dirty.store(false, Ordering::Release);
+        vcpu_state
+            .live_slot
+            .store(lease.thread.slot, Ordering::Relaxed);
+        vcpu_state.live_space.store(space.0, Ordering::Release);
         Ok(())
     }
 }
@@ -6403,7 +8080,8 @@ mod tests {
                         SECCOMP_DATA_ARCH => arch,
                         SECCOMP_DATA_IP_LO => ip_lo,
                         SECCOMP_DATA_IP_HI => ip_hi,
-                        SECCOMP_DATA_ARG0_LO => 0,
+                        SECCOMP_DATA_ARG0_LO | SECCOMP_DATA_ARG0_HI | SECCOMP_DATA_ARG3_LO
+                        | SECCOMP_DATA_ARG3_HI | SECCOMP_DATA_ARG4_LO | SECCOMP_DATA_ARG4_HI => 0,
                         other => panic!("unexpected BPF_LD_W_ABS offset {other}"),
                     };
                     pc += 1;
@@ -6910,5 +8588,190 @@ mod tests {
             Err(Errno::EACCES.raw()),
             "mprotect(PROT_WRITE) on stub_code VMA must fail with EACCES (!VM_MAYWRITE)"
         );
+    }
+
+    #[test]
+    fn mm_bpf_allows_only_lifeline_recvfrom_with_exact_args() {
+        let (_, mm_off, _, _) = stub_section_offsets();
+        let stub_base = STUB_RESERVED_START + (5u64 << STUB_BASE_STEP_SHIFT);
+        let (f, len) = patched_mm_bpf(stub_base, true);
+        let prog = &f[..len as usize];
+        let ip = stub_base + mm_off + 16;
+        let eval_args = |nr: u32, a0: u64, a3: u64, a4: u64| {
+            let mut acc: u32 = 0;
+            let mut pc = 0usize;
+            loop {
+                let insn = prog[pc];
+                match insn.code {
+                    BPF_LD_W_ABS => {
+                        acc = match insn.k {
+                            SECCOMP_DATA_NR => nr,
+                            SECCOMP_DATA_ARCH => AUDIT_ARCH_X86_64,
+                            SECCOMP_DATA_IP_LO => ip as u32,
+                            SECCOMP_DATA_IP_HI => (ip >> 32) as u32,
+                            SECCOMP_DATA_ARG0_LO => a0 as u32,
+                            SECCOMP_DATA_ARG0_HI => (a0 >> 32) as u32,
+                            SECCOMP_DATA_ARG3_LO => a3 as u32,
+                            SECCOMP_DATA_ARG3_HI => (a3 >> 32) as u32,
+                            SECCOMP_DATA_ARG4_LO => a4 as u32,
+                            SECCOMP_DATA_ARG4_HI => (a4 >> 32) as u32,
+                            other => panic!("unexpected offset {other}"),
+                        };
+                        pc += 1;
+                    }
+                    BPF_JMP_JEQ_K => {
+                        pc += 1 + if acc == insn.k { insn.jt } else { insn.jf } as usize;
+                    }
+                    BPF_JMP_JGE_K => {
+                        pc += 1 + if acc >= insn.k { insn.jt } else { insn.jf } as usize;
+                    }
+                    BPF_RET_K => return insn.k,
+                    other => panic!("unexpected opcode {other:#x}"),
+                }
+            }
+        };
+        assert_eq!(
+            eval_args(
+                SYS_RECVFROM_NR,
+                STUB_SOCK_FD as u64,
+                u64::from(MSG_PEEK_DONTWAIT),
+                0
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        // Any deviation in fd, upper 32 bits, flags, or src_addr must trap.
+        assert_eq!(
+            eval_args(SYS_RECVFROM_NR, 4, u64::from(MSG_PEEK_DONTWAIT), 0),
+            SECCOMP_RET_TRAP
+        );
+        assert_eq!(
+            eval_args(
+                SYS_RECVFROM_NR,
+                (1u64 << 32) | STUB_SOCK_FD as u64,
+                u64::from(MSG_PEEK_DONTWAIT),
+                0
+            ),
+            SECCOMP_RET_TRAP
+        );
+        assert_eq!(
+            eval_args(SYS_RECVFROM_NR, STUB_SOCK_FD as u64, 0, 0),
+            SECCOMP_RET_TRAP
+        );
+        assert_eq!(
+            eval_args(
+                SYS_RECVFROM_NR,
+                STUB_SOCK_FD as u64,
+                (1u64 << 32) | u64::from(MSG_PEEK_DONTWAIT),
+                0
+            ),
+            SECCOMP_RET_TRAP
+        );
+        assert_eq!(
+            eval_args(
+                SYS_RECVFROM_NR,
+                STUB_SOCK_FD as u64,
+                u64::from(MSG_PEEK_DONTWAIT),
+                0x1000
+            ),
+            SECCOMP_RET_TRAP
+        );
+    }
+
+    #[test]
+    fn live_stub_export_v1_roundtrip_and_digest_determinism() {
+        let d1 = stub_abi_digest();
+        let d2 = stub_abi_digest();
+        assert_eq!(d1, d2);
+        assert_ne!(d1, [0u8; 32]);
+
+        let export = LiveStubExportV1 {
+            version: LIVE_STUB_EXPORT_VERSION,
+            arch: LIVE_STUB_ARCH_X86_64,
+            stub_abi_digest: d1,
+            old_space_id: 42,
+            stub_pid: 12345,
+            stub_base: STUB_RESERVED_START + (3u64 << STUB_BASE_STEP_SHIFT),
+            mm_seq: 9,
+            lifeline_mode: LIVE_STUB_LIFELINE_SOCKET_PEEK,
+            pidfd_idx: 0,
+            parent_sock_idx: 1,
+            mm_req_fd_idx: 2,
+            rw_shm_fd_idx: 3,
+            reply_fd_idx: 4,
+            slots: vec![
+                LiveStubSlotV1 {
+                    index: 0,
+                    tid: 12346,
+                },
+                LiveStubSlotV1 {
+                    index: 1,
+                    tid: 12347,
+                },
+            ],
+            ut_maps: vec![LiveStubUtMapV1 {
+                start: 0x0040_0000,
+                end: 0x0040_1000,
+                prot: prot_to_u8(Prot::READ.union(Prot::EXEC)),
+                has_src: true,
+                region_id: 7,
+                offset: 0,
+            }],
+        };
+        let bytes = export.to_bytes();
+        let decoded = LiveStubExportV1::from_bytes(&bytes).expect("roundtrip decode");
+        assert_eq!(decoded, export);
+
+        // Corrupt magic and truncated payload must fail cleanly.
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&bad_magic),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(PlatformError::InvalidArgument)
+        );
+
+        let mut empty_slots = export;
+        empty_slots.slots.clear();
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&empty_slots.to_bytes()),
+            Err(PlatformError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn sharded_map_supports_insert_collision_remove_and_drain_across_shards() {
+        let map: ShardedMap<u64, u64> = ShardedMap::new();
+        // Insert 200 keys so multiple keys share each of the 64 shards.
+        for k in 1u64..=200 {
+            assert!(map.insert_if_absent(k, k as usize, Arc::new(k * 10)));
+            assert!(!map.insert_if_absent(k, k as usize, Arc::new(k * 99)));
+            assert_eq!(map.get(k, k as usize).as_deref(), Some(&(k * 10)));
+        }
+        // Overwrite an existing key with `insert`.
+        map.insert(65, 65, Arc::new(6500));
+        assert_eq!(map.get(65, 65).as_deref(), Some(&6500));
+        // Remove half the keys (including collisions inside the same shard).
+        for k in (1u64..=200).step_by(2) {
+            assert_eq!(
+                map.remove(k, k as usize).as_deref(),
+                Some(&(if k == 65 { 6500 } else { k * 10 }))
+            );
+            assert!(map.get(k, k as usize).is_none());
+            assert!(map.remove(k, k as usize).is_none());
+        }
+        let mut snap: Vec<u64> = map.values().into_iter().map(|v| *v).collect();
+        snap.sort_unstable();
+        let expected: Vec<u64> = (2u64..=200).step_by(2).map(|k| k * 10).collect();
+        assert_eq!(snap, expected);
+        for k in (2u64..=200).step_by(2) {
+            assert_eq!(map.get(k, k as usize).as_deref(), Some(&(k * 10)));
+        }
+        let mut drained: Vec<u64> = map.drain_values().into_iter().map(|v| *v).collect();
+        drained.sort_unstable();
+        assert_eq!(drained, expected);
+        assert!(map.drain_values().is_empty());
     }
 }

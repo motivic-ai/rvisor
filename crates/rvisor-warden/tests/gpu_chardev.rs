@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
     SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
     WardenTerminate,
 };
@@ -32,6 +32,10 @@ use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args, run_broker_cli};
+use rvisor_warden_snapshot::{
+    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
+    SnapshotParts as ManifestSnapshotParts,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const BROKER_ENV: &str = "RVISOR_WARDEN_GPU_BROKER";
@@ -568,14 +572,39 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     conn.write_all(&snapshot.encode_frame(2).unwrap()).unwrap();
     match read_frame(&mut conn) {
         WardenControlMessage::Error { message, .. } => assert!(
-            message.contains("snapshots of sandboxes with GPUs are not supported yet"),
+            message.contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU"),
             "{message}"
         ),
         other => panic!("the snapshot must be refused, got {other:?}"),
     }
 
+    let snapshot_gpu_no_mem = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts(SnapshotParts::FILESYSTEM.0 | SnapshotParts::GPU.0),
+    });
+    assert!(
+        snapshot_gpu_no_mem.encode_frame(3).is_err(),
+        "wire protocol must reject SnapshotParts::GPU without SnapshotParts::MEMORY"
+    );
+
+    let snapshot_all = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+    });
+    conn.write_all(&snapshot_all.encode_frame(3).unwrap())
+        .unwrap();
+    match read_frame(&mut conn) {
+        WardenControlMessage::Error { message, .. } => assert!(
+            message.contains("live GPU checkpoint driver unavailable on this host"),
+            "{message}"
+        ),
+        other => panic!("live GPU snapshot without host driver must be refused, got {other:?}"),
+    }
+
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-    conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
+    conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
     let exit = loop {
         if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
             break rec.reason;
@@ -593,6 +622,33 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
 #[test]
 fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-manifest");
+    let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
+    let non_gpu_manifest = SnapshotManifest {
+        format_version: SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 1,
+        min_build: 1,
+        arch: HostArch::X86_64,
+        job_id: JobId::new(1, 2),
+        parts: ManifestSnapshotParts::MEMORY,
+        mode: ManifestSnapshotMode::Full,
+        durable: true,
+        family_id: 1,
+        parent_manifest: None,
+        sandbox_epoch: 1,
+        saved_clocks: SavedClocks::default(),
+        table_entries: Vec::new(),
+        memory_tree_root: None,
+        memory_spaces: Vec::new(),
+        file_contents: Vec::new(),
+        fs_roots: Vec::new(),
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: Vec::new(),
+        guest_cpu: None,
+        guestfs_state: None,
+    };
+    let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
+
     let broker = tmp.0.join("absent.sock");
     let flags = [
         "--gpu-broker",
@@ -601,22 +657,29 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         "0:1",
     ];
     let (mut guard, mut conn, _lines) = control_warden(&tmp, &flags);
-    for mode in [SpawnMode::Resume, SpawnMode::Clone] {
+    for (seq, (mode, job_id)) in [
+        (SpawnMode::Resume, JobId::new(1, 2)),
+        (SpawnMode::Clone, JobId::new(1, 3)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let start = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
-            job_id: JobId::new(1, 2),
+            job_id,
             worker_id: 1,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
-            manifest: BlobId::ZERO,
-            spec_blob: BlobId::ZERO,
+            manifest: manifest_id,
+            spec_blob: rvisor_protocol::BlobId::ZERO,
             mode,
             lease_deadline_ms: 60_000,
         });
-        conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+        conn.write_all(&start.encode_frame((seq + 1) as u64).unwrap())
+            .unwrap();
         match read_frame(&mut conn) {
             WardenControlMessage::Error { message, .. } => {
                 assert!(
-                    message.contains("with GPUs are not supported yet"),
+                    message.contains("manifest has no GPU snapshot metadata for a GPU sandbox"),
                     "{message}"
                 )
             }
@@ -624,6 +687,293 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         }
     }
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-    conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
+    conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
     assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+}
+
+/// Build a minimal valid ELF64 header for x86_64 (`e_type`: `2` = ET_EXEC, `3` = ET_DYN)
+/// with a distinguishing payload trailer.
+fn synthetic_elf64_x86_64(e_type: u16, tag: &[u8]) -> Vec<u8> {
+    let mut buf = vec![0u8; 64 + tag.len()];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    buf[64..].copy_from_slice(tag);
+    buf
+}
+
+fn read_vfs_file(
+    fs: &rvisor_warden::fs_mount::SandboxFs,
+    thread: &rvisor_kernel_table::RegisteredThread,
+    path: &[u8],
+) -> Vec<u8> {
+    let fds = rvisor_kernel_fs::FdTable::new(4);
+    let fd = fs
+        .vfs()
+        .open(
+            thread,
+            fs.fs_ctx(),
+            &fds,
+            path,
+            rvisor_kernel_fs::OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap_or_else(|e| panic!("open {}: {e:?}", String::from_utf8_lossy(path)));
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = fs.vfs().read(thread, &fds, fd, &mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    let _ = fs.vfs().close(thread, &fds, fd);
+    out
+}
+
+#[test]
+fn sandbox_fs_wires_mappable_gpus_and_nvidia_driver_layer_for_empty_and_rvim_image() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
+    use rvisor_kernel_frames::ExtentPool;
+    use rvisor_kernel_fs::StandaloneFileContentHost;
+    use rvisor_kernel_table::QuiescenceDomain;
+    use rvisor_kernel_task::TaskTables;
+    use rvisor_warden::error::WardenError;
+    use rvisor_warden::fs_mount::{RootSource, SandboxFs, SandboxFsConfig};
+    use rvisor_warden::rootfs::RvimExtentImageSource;
+    use rvisor_warden::runtime::ensure_host_initialized;
+    use rvisor_warden_gpu::sandbox::GpuFlags;
+
+    let _ = ensure_host_initialized();
+    let tmp = TempDir::new("rvisor-warden-gpu-driver-layer");
+    let dev = standin_dev(&tmp);
+
+    // Build a validated synthetic host driver layer tree matching DRIVER.
+    let layer_dir = tmp.0.join("driver-layer");
+    let lib_dir = layer_dir.join("usr/lib/x86_64-linux-gnu");
+    let bin_dir = layer_dir.join("usr/bin");
+    fs::create_dir_all(&lib_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    let libcuda_bytes = synthetic_elf64_x86_64(3, b"host-libcuda-fresh");
+    let libnvml_bytes = synthetic_elf64_x86_64(3, b"host-libnvml-fresh");
+    let smi_bytes = synthetic_elf64_x86_64(2, b"host-nvidia-smi-fresh");
+    let libcuda_name = format!("libcuda.so.{DRIVER}");
+    let libnvml_name = format!("libnvidia-ml.so.{DRIVER}");
+    fs::write(lib_dir.join(&libcuda_name), &libcuda_bytes).unwrap();
+    fs::set_permissions(
+        lib_dir.join(&libcuda_name),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(lib_dir.join(&libnvml_name), &libnvml_bytes).unwrap();
+    fs::set_permissions(
+        lib_dir.join(&libnvml_name),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(bin_dir.join("nvidia-smi"), &smi_bytes).unwrap();
+    fs::set_permissions(
+        bin_dir.join("nvidia-smi"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    // Build an RVIM image containing stale copies of libcuda to verify clean replacement.
+    let img_root = tmp.0.join("img-root");
+    let img_lib = img_root.join("usr/lib/x86_64-linux-gnu");
+    fs::create_dir_all(&img_lib).unwrap();
+    fs::write(img_lib.join(&libcuda_name), b"stale-image-libcuda").unwrap();
+    symlink("libcuda.so.000.00.00", img_lib.join("libcuda.so.1")).unwrap();
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let ingested = ingest_dir(
+        store.as_ref(),
+        &img_root,
+        ImageConfig::default(),
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    let rvim_source = Arc::new(RvimExtentImageSource::load(store, &ingested.image_id).unwrap());
+
+    let gpu_spec = nvidia_gpu(3);
+    let make_gpus = |sock: &Path, layer: &Path| {
+        let mut flags = GpuFlags::default();
+        flags
+            .set("--gpu-broker", sock.to_str().unwrap().to_owned())
+            .unwrap();
+        flags.set("--nvidia-driver", DRIVER.to_owned()).unwrap();
+        flags.set("--nvidia-gpu", gpu_spec.clone()).unwrap();
+        flags
+            .set("--nvidia-dev-dir", dev.to_str().unwrap().to_owned())
+            .unwrap();
+        flags
+            .set("--nvidia-driver-layer", layer.to_str().unwrap().to_owned())
+            .unwrap();
+        flags.resolve().unwrap().unwrap()
+    };
+
+    let cases: [(&str, RootSource); 2] = [
+        ("empty", RootSource::Empty),
+        ("rvim-image", RootSource::Image(rvim_source)),
+    ];
+
+    for (label, root) in cases {
+        let broker = Broker::spawn("standin", tmp.0.join(format!("gpuio-{label}.sock")), &dev);
+        let gpus = make_gpus(&broker.socket, &layer_dir);
+
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let pool = Arc::new(ExtentPool::new());
+        let host_cache = StandaloneFileContentHost::new(Arc::clone(&pool));
+        let thread = quiescence.register();
+
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            host_cache,
+            SandboxFsConfig {
+                root,
+                gpus: Some(gpus),
+                ..SandboxFsConfig::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("SandboxFs::build ({label}) failed: {e}"));
+
+        // Live mappable proxy handle wired and tracked_gpu_bytes readable.
+        let installed = fs.installed_gpus().expect("installed_gpus present");
+        assert!(installed.nvidia_proxy().is_some());
+        assert_eq!(fs.tracked_gpu_bytes(), 0);
+
+        // GPU device nodes installed under /dev.
+        for dev_node in [
+            b"/dev/nvidiactl".as_slice(),
+            b"/dev/nvidia0",
+            b"/dev/nvidia-uvm",
+        ] {
+            let st = fs
+                .vfs()
+                .stat(&thread, fs.fs_ctx(), dev_node)
+                .unwrap_or_else(|e| {
+                    panic!("{label}: stat {}: {e:?}", String::from_utf8_lossy(dev_node))
+                });
+            assert_eq!(
+                st.mode & rvisor_kernel_fs::S_IFMT,
+                rvisor_kernel_fs::S_IFCHR
+            );
+        }
+
+        // Driver layer files and SONAME symlinks staged with read-only executable permissions.
+        let guest_libcuda = format!("/usr/lib/x86_64-linux-gnu/{libcuda_name}");
+        assert_eq!(
+            read_vfs_file(&fs, &thread, guest_libcuda.as_bytes()),
+            libcuda_bytes,
+            "{label}: libcuda content mismatch"
+        );
+        let lib_st = fs
+            .vfs()
+            .stat(&thread, fs.fs_ctx(), guest_libcuda.as_bytes())
+            .unwrap();
+        assert_eq!(lib_st.mode & 0o777, 0o444, "{label}: libcuda mode");
+
+        let link1 = fs
+            .vfs()
+            .readlink(
+                &thread,
+                fs.fs_ctx(),
+                b"/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            )
+            .unwrap();
+        assert_eq!(
+            link1,
+            libcuda_name.as_bytes(),
+            "{label}: libcuda.so.1 target"
+        );
+
+        let link0 = fs
+            .vfs()
+            .readlink(
+                &thread,
+                fs.fs_ctx(),
+                b"/usr/lib/x86_64-linux-gnu/libcuda.so",
+            )
+            .unwrap();
+        assert_eq!(link0, b"libcuda.so.1", "{label}: libcuda.so target");
+
+        let guest_libnvml = format!("/usr/lib/x86_64-linux-gnu/{libnvml_name}");
+        assert_eq!(
+            read_vfs_file(&fs, &thread, guest_libnvml.as_bytes()),
+            libnvml_bytes,
+            "{label}: libnvidia-ml content mismatch"
+        );
+        let nvml_link = fs
+            .vfs()
+            .readlink(
+                &thread,
+                fs.fs_ctx(),
+                b"/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+            )
+            .unwrap();
+        assert_eq!(
+            nvml_link,
+            libnvml_name.as_bytes(),
+            "{label}: libnvidia-ml.so.1 target"
+        );
+
+        assert_eq!(
+            read_vfs_file(&fs, &thread, b"/usr/bin/nvidia-smi"),
+            smi_bytes,
+            "{label}: nvidia-smi content mismatch"
+        );
+        let smi_st = fs
+            .vfs()
+            .stat(&thread, fs.fs_ctx(), b"/usr/bin/nvidia-smi")
+            .unwrap();
+        assert_eq!(smi_st.mode & 0o777, 0o555, "{label}: nvidia-smi mode");
+
+        let weak_gpus = Arc::downgrade(fs.installed_gpus().expect("installed_gpus present"));
+        assert!(weak_gpus.upgrade().is_some());
+        fs.teardown(&thread);
+        assert!(
+            weak_gpus.upgrade().is_none(),
+            "{label}: SandboxFs::teardown must synchronously drop installed_gpus handle"
+        );
+        drop(thread);
+        assert!(
+            broker.wait_exit().success(),
+            "{label}: broker must exit after SandboxFs teardown"
+        );
+    }
+
+    // Invalid driver layer (empty directory missing required libcuda) fails cleanly before broker attach.
+    let empty_layer = tmp.0.join("empty-layer");
+    fs::create_dir_all(&empty_layer).unwrap();
+    let bad_gpus = make_gpus(&tmp.0.join("unused.sock"), &empty_layer);
+    let quiescence = QuiescenceDomain::new();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+    let pool = Arc::new(ExtentPool::new());
+    let host_cache = StandaloneFileContentHost::new(Arc::clone(&pool));
+    let thread = quiescence.register();
+    let err = match SandboxFs::build(
+        &thread,
+        &tasks,
+        host_cache,
+        SandboxFsConfig {
+            root: RootSource::Empty,
+            gpus: Some(bad_gpus),
+            ..SandboxFsConfig::default()
+        },
+    ) {
+        Ok(_) => panic!("expected invalid driver layer to fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, WardenError::Gpu(ref msg) if msg.contains("--nvidia-driver-layer")),
+        "expected WardenError::Gpu mentioning --nvidia-driver-layer, got: {err:?}"
+    );
 }

@@ -992,6 +992,7 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-ami",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -1059,6 +1060,7 @@ name = "rvisor-infra-ami"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rvisor-protocol",
  "sha2 0.11.2",
 ]
 
@@ -1378,7 +1380,10 @@ dependencies = [
 name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-image",
  "rvisor-infra-data",
@@ -1407,12 +1412,14 @@ dependencies = [
  "rvisor-worker-switch",
  "sha2 0.11.2",
  "signal-hook",
+ "tar",
 ]
 
 [[package]]
 name = "rvisor-warden-control"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-kernel-core",
  "rvisor-protocol",
 ]
@@ -1522,6 +1529,7 @@ dependencies = [
  "rvisor-infra-registry",
  "rvisor-infra-svid",
  "rvisor-kernel-arch",
+ "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-ring",

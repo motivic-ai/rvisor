@@ -19,9 +19,11 @@ use core::fmt;
 use core::sync::atomic::Ordering;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{SA_NOCLDSTOP, SIGCHLD, SS_DISABLE, SigInfo, SigSet, SignalStack};
+use rvisor_kernel_abi::signal::{
+    SA_NOCLDSTOP, SI_KERNEL, SIGCHLD, SIGCONT, SIGHUP, SS_DISABLE, SigInfo, SigSet, SignalStack,
+};
 use rvisor_kernel_core::HostError;
-use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
+use rvisor_kernel_core::kind::{FsContext, Task, ThreadGroup, WaitQueue};
 use rvisor_kernel_table::{
     DeferredList, GlobalWriteGuard, Handle, ListHead, ListLinks, Plain, PrivateOwner,
     ReadLockToken, RegisteredThread, define_plain,
@@ -341,6 +343,9 @@ pub struct ExitTaskResult {
     pub was_last_in_group: bool,
     /// Encoded Linux `wstatus` recorded on the zombie `ThreadGroup` when `was_last_in_group == true`.
     pub wait_status: i32,
+    /// `true` if this exit newly orphaned a process group containing stopped members
+    /// and sent `SIGHUP` + `SIGCONT` to it (`kill_orphaned_pgrp`).
+    pub orphaned_pgrp_signaled: bool,
 }
 
 /// Child status returned by [`TaskTables::wait_for_child`].
@@ -613,6 +618,7 @@ impl TaskTables {
                 robust_list_len,
                 was_last_in_group: false,
                 wait_status: status.to_wstatus(),
+                orphaned_pgrp_signaled: false,
             };
         };
         let tg = meta.thread_group;
@@ -636,6 +642,7 @@ impl TaskTables {
         let mut items_to_free = Vec::new();
         let mut parent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;
         let mut reparent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;
+        let mut orphaned_pgrps_to_kill: Vec<u32> = Vec::new();
         let mut final_wstatus = status.to_wstatus();
 
         let last_in_group = {
@@ -716,6 +723,40 @@ impl TaskTables {
             }
 
             if remaining == 0 {
+                // Collect process groups that could become newly orphaned by this exit
+                // (our own pgrp and the pgrps of any alive children) BEFORE marking `tg`
+                // zombie and reparenting its children.
+                let mut non_orphaned_before: Vec<u32> = Vec::new();
+                if let Some(ex_links) = self
+                    .tg_tree
+                    .read_with(&pt_guard, &self.thread_groups, tg)
+                    .copied()
+                {
+                    let mut consider = |pgid: u32| {
+                        if pgid != 0
+                            && !non_orphaned_before.contains(&pgid)
+                            && !self.is_orphaned_pgrp_locked(&pt_guard, pgid)
+                        {
+                            non_orphaned_before.push(pgid);
+                        }
+                    };
+                    consider(ex_links.pgid);
+                    let mut child = ex_links.children.head;
+                    while child.is_valid() {
+                        let Some(c_links) = self
+                            .tg_tree
+                            .read_with(&pt_guard, &self.thread_groups, child)
+                            .copied()
+                        else {
+                            break;
+                        };
+                        if self.is_alive_locked(&pt_guard, child) {
+                            consider(c_links.pgid);
+                        }
+                        child = c_links.sibling_links.next;
+                    }
+                }
+
                 // Transition ThreadGroup to ZOMBIE and record final Linux wstatus.
                 let mut exit_signal = SIGCHLD;
                 if let Some(lc) =
@@ -769,6 +810,18 @@ impl TaskTables {
                     }
                 }
 
+                // POSIX / Linux `kill_orphaned_pgrp`: any candidate pgrp that was NOT
+                // orphaned before this exit, IS orphaned now, and has at least one stopped
+                // live member must receive `SIGHUP` followed by `SIGCONT` (sent once
+                // `ProcessTree` is released).
+                for pgid in non_orphaned_before {
+                    if self.is_orphaned_pgrp_locked(&pt_guard, pgid)
+                        && self.pgrp_has_stopped_member_locked(&pt_guard, pgid)
+                    {
+                        orphaned_pgrps_to_kill.push(pgid);
+                    }
+                }
+
                 // Notify our own parent's `child_wait_queue` (LockLevel::WaitQueue = 150 > 70)
                 // and schedule `exit_signal` (`SIGCHLD`) delivery once ProcessTree lock drops.
                 let parent_tg = self
@@ -816,6 +869,10 @@ impl TaskTables {
         if let Some((parent_tg, sig, info)) = parent_sig_notify {
             let _ = self.queue_group_signal(parent_tg, sig, info, thread);
         }
+        let orphaned_pgrp_signaled = !orphaned_pgrps_to_kill.is_empty();
+        for pgid in orphaned_pgrps_to_kill {
+            self.kill_orphaned_pgrp(pgid, thread);
+        }
 
         ExitTaskResult {
             task,
@@ -827,6 +884,7 @@ impl TaskTables {
             robust_list_len,
             was_last_in_group: last_in_group,
             wait_status: final_wstatus,
+            orphaned_pgrp_signaled,
         }
     }
 
@@ -1864,19 +1922,25 @@ impl TaskTables {
         sid
     }
 
-    /// POSIX orphaned process group: no live member of `pgid` has a parent in
+    /// POSIX orphaned process group: no live member of `pgid` has a live parent in
     /// another process group of the same session.
     pub fn is_orphaned_process_group(&self, pgid: u32) -> bool {
         let pt_guard = self.process_tree_lock.read();
+        self.is_orphaned_pgrp_locked(&pt_guard, pgid)
+    }
+
+    fn is_orphaned_pgrp_locked(&self, guard: &impl ReadLockToken, pgid: u32) -> bool {
         let mut orphaned = true;
         self.thread_groups.for_each_live(|tg| {
             if orphaned
-                && let Some(links) = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)
+                && let Some(links) = self.tg_tree.read_with(guard, &self.thread_groups, tg)
                 && links.pgid == pgid
-                && self.is_alive_locked(&pt_guard, tg)
+                && self.is_alive_locked(guard, tg)
+                && links.parent.is_valid()
+                && self.is_alive_locked(guard, links.parent)
                 && let Some(parent) =
                     self.tg_tree
-                        .read_with(&pt_guard, &self.thread_groups, links.parent)
+                        .read_with(guard, &self.thread_groups, links.parent)
                 && parent.sid == links.sid
                 && parent.pgid != pgid
             {
@@ -1884,6 +1948,79 @@ impl TaskTables {
             }
         });
         orphaned
+    }
+
+    /// Returns `true` if any live process in `pgid` is currently in a job-control stop.
+    ///
+    /// Lock order: called under `LockLevel::ProcessTree` (70), briefly acquires
+    /// `LockLevel::ThreadGroupSignal` (80) one thread group at a time.
+    fn pgrp_has_stopped_member_locked(&self, guard: &impl ReadLockToken, pgid: u32) -> bool {
+        let mut has_stopped = false;
+        self.thread_groups.for_each_live(|tg| {
+            if !has_stopped
+                && let Some(links) = self.tg_tree.read_with(guard, &self.thread_groups, tg)
+                && links.pgid == pgid
+                && self.is_alive_locked(guard, tg)
+                && self
+                    .tg_signal_lock
+                    .read(&self.thread_groups, tg)
+                    .is_some_and(|g| g.read(&self.tg_sig_state).stopped & GROUP_STOPPED != 0)
+            {
+                has_stopped = true;
+            }
+        });
+        has_stopped
+    }
+
+    /// Deliver `SIGHUP` followed by `SIGCONT` to every live process in a newly
+    /// orphaned process group containing stopped members (POSIX / Linux
+    /// `kill_orphaned_pgrp`). Must be called with zero kernel locks held.
+    fn kill_orphaned_pgrp(&self, pgid: u32, thread: &RegisteredThread) {
+        let info = SigInfo {
+            code: SI_KERNEL,
+            ..SigInfo::default()
+        };
+        let _ = self.kill_process_group(pgid, SIGHUP, info, thread);
+        let _ = self.kill_process_group(pgid, SIGCONT, info, thread);
+    }
+
+    /// Collect the distinct valid [`FsContext`] handles of all live tasks belonging
+    /// to session `sid` (used by `session_clear_tty`).
+    pub fn session_fs_contexts(
+        &self,
+        sid: u32,
+        thread: &RegisteredThread,
+    ) -> Vec<Handle<FsContext>> {
+        if sid == 0 {
+            return Vec::new();
+        }
+        let tgs: Vec<Handle<ThreadGroup>> = {
+            let pt_guard = self.process_tree_lock.read();
+            let mut out = Vec::new();
+            self.thread_groups.for_each_live(|tg| {
+                if let Some(links) = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)
+                    && links.sid == sid
+                    && self.is_alive_locked(&pt_guard, tg)
+                {
+                    out.push(tg);
+                }
+            });
+            out
+        };
+        let mut contexts = Vec::new();
+        for tg in tgs {
+            if let Some(tasks) = self.thread_group_tasks(tg) {
+                for task in tasks {
+                    if let Some(h) = self.task_handles(thread, task)
+                        && h.fs_context.is_valid()
+                        && !contexts.contains(&h.fs_context)
+                    {
+                        contexts.push(h.fs_context);
+                    }
+                }
+            }
+        }
+        contexts
     }
 
     /// Update `tg`'s process group ID (`setpgid`). Pass `pgid == 0` to set
@@ -1902,6 +2039,67 @@ impl TaskTables {
             .ok_or(Errno::ESRCH)?;
         links.pgid = new_pgid;
         Ok(new_pgid)
+    }
+
+    /// Like [`Self::set_pgid`], and also checks whether moving `tg` newly orphaned
+    /// either its old or new process group while it had stopped members (POSIX /
+    /// Linux `kill_orphaned_pgrp`), sending `SIGHUP` + `SIGCONT` if so.
+    ///
+    /// Returns `(new_pgid, orphaned_pgrp_signaled)`.
+    pub fn set_pgid_with_orphan_check(
+        &self,
+        tg: Handle<ThreadGroup>,
+        pgid: u32,
+        thread: &RegisteredThread,
+    ) -> Result<(u32, bool), Errno> {
+        let (new_pgid, orphaned_to_kill) = {
+            let mut pt_guard = self.process_tree_lock.write();
+            let tgid = self
+                .tg_lifecycle
+                .read_with(&pt_guard, &self.thread_groups, tg)
+                .ok_or(Errno::ESRCH)?
+                .tgid;
+            let new_pgid = if pgid == 0 { tgid } else { pgid };
+            let old_pgid = self
+                .tg_tree
+                .read_with(&pt_guard, &self.thread_groups, tg)
+                .ok_or(Errno::ESRCH)?
+                .pgid;
+
+            let mut candidates: Vec<u32> = Vec::new();
+            if old_pgid != new_pgid {
+                for &cand in &[old_pgid, new_pgid] {
+                    if cand != 0
+                        && !candidates.contains(&cand)
+                        && !self.is_orphaned_pgrp_locked(&pt_guard, cand)
+                    {
+                        candidates.push(cand);
+                    }
+                }
+            }
+
+            let links = self
+                .tg_tree
+                .write_with(&mut pt_guard, &self.thread_groups, tg)
+                .ok_or(Errno::ESRCH)?;
+            links.pgid = new_pgid;
+
+            let mut to_kill = Vec::new();
+            for cand in candidates {
+                if self.is_orphaned_pgrp_locked(&pt_guard, cand)
+                    && self.pgrp_has_stopped_member_locked(&pt_guard, cand)
+                {
+                    to_kill.push(cand);
+                }
+            }
+            (new_pgid, to_kill)
+        };
+
+        let signaled = !orphaned_to_kill.is_empty();
+        for cand in orphaned_to_kill {
+            self.kill_orphaned_pgrp(cand, thread);
+        }
+        Ok((new_pgid, signaled))
     }
 
     /// Create a new session (`setsid`): sets both `sid` and `pgid` to `tg.tgid`.

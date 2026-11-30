@@ -165,11 +165,12 @@ pub fn run_create_scoreboard(cfg: &CreateBenchConfig) -> Result<String, String> 
     let _ = writeln!(
         out,
         "=== rvisor end-to-end create scoreboard (M5 demo 2) ===\n\
-         host: {}/{} ({} CPUs) | guest: static freestanding probe `hello` (write + exit_group) | \
+         host: {}/{} ({} CPUs) | binary_version={} | guest: static freestanding probe `hello` (write + exit_group) | \
          creates={} warmup={} (+1 join create per plane) trials={} | rvisor RVISOR_PLATFORM={} | runsc {} --platform={} | pool_size={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         thread::available_parallelism().map_or(1, |n| n.get()),
+        rvisor_protocol::BINARY_VERSION_TAG,
         cfg.creates,
         cfg.warmup,
         cfg.trials,

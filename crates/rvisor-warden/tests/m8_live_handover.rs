@@ -476,6 +476,7 @@ fn cold_boot(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
         envp: Vec::new(),
         execfn: b"/handover-guest".to_vec(),
         rootfs: None,
+        tty: false,
     }
 }
 

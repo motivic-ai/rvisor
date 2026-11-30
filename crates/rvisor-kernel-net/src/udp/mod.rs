@@ -18,7 +18,7 @@ use crate::wire::ip::{IpAddrBytes, flow_hash_from_tuple};
 use crate::wire::nic::{
     ChecksumMode, NIC_FLAG_EGRESS, NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink,
 };
-use crate::wire::udp::{ParsedUdpDatagram, udp_packet_len, write_ip_udp_into};
+use crate::wire::udp::{ParsedUdpDatagram, udp_packet_len, write_ip_udp_with_tos_into};
 
 /// Maximum queued incoming datagrams per UDP socket before tail-drop.
 pub const MAX_UDP_RX_QUEUE_PACKETS: usize = 256;
@@ -153,7 +153,31 @@ impl UdpRow {
 pub struct UdpRxDatagram {
     pub src: SocketAddr,
     pub dst: SocketAddr,
+    pub ttl: u8,
+    pub tos: u8,
+    pub rx_timestamp_us: u64,
     pub payload: Vec<u8>,
+}
+
+/// Optional per-packet IP header overrides from `sendmsg(2)` control messages.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct UdpSendOverrides {
+    pub ip_ttl: Option<u8>,
+    pub ip_tos: Option<u8>,
+    pub ipv6_hoplimit: Option<u8>,
+    pub ipv6_tclass: Option<u8>,
+}
+
+/// Metadata returned alongside a received UDP datagram for ancillary control messages.
+#[derive(Copy, Clone, Debug)]
+pub struct UdpRecvMeta {
+    pub orig_dst: SocketAddr,
+    /// Actual IP version of the received datagram (`4` or `6`).
+    pub ip_ver: u8,
+    pub ttl: u8,
+    pub tos: u8,
+    pub rx_timestamp_us: u64,
+    pub opts: SocketOptions,
 }
 
 /// Outcome of delivering an incoming UDP datagram to [`UdpTable`].
@@ -198,6 +222,7 @@ pub struct UdpTable {
     sockopts: Vec<SocketOptions>,
     mcast_groups: Vec<Vec<[u8; 4]>>,
     bind_seq: Vec<u64>,
+    last_rx_timestamp_us: Vec<Option<u64>>,
     next_bind_seq: u64,
     free_list: Vec<u32>,
     next_slot: u32,
@@ -218,6 +243,7 @@ impl UdpTable {
             sockopts: Vec::with_capacity(c),
             mcast_groups: Vec::with_capacity(c),
             bind_seq: Vec::with_capacity(c),
+            last_rx_timestamp_us: Vec::with_capacity(c),
             next_bind_seq: 1,
             free_list: Vec::new(),
             next_slot: 0,
@@ -273,6 +299,7 @@ impl UdpTable {
             self.sockopts.push(SocketOptions::default());
             self.mcast_groups.push(Vec::new());
             self.bind_seq.push(0);
+            self.last_rx_timestamp_us.push(None);
             slot
         };
         let prev = self.read_gen(idx);
@@ -308,6 +335,7 @@ impl UdpTable {
         self.rx_queues[idx].clear();
         self.mcast_groups[idx].clear();
         self.bind_seq[idx] = 0;
+        self.last_rx_timestamp_us[idx] = None;
         self.sockopts[idx] = SocketOptions {
             rcvbuf: DEFAULT_UDP_RCVBUF,
             sndbuf: DEFAULT_UDP_RCVBUF,
@@ -457,6 +485,28 @@ impl UdpTable {
         default_local_v6: [u8; 16],
         sink: &mut impl TxFrameSink,
     ) -> Result<usize, Errno> {
+        self.sendto_with_overrides(
+            id,
+            payload,
+            dest,
+            UdpSendOverrides::default(),
+            default_local_v4,
+            default_local_v6,
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sendto_with_overrides(
+        &mut self,
+        id: UdpSocketId,
+        payload: &[u8],
+        dest: Option<SocketAddr>,
+        overrides: UdpSendOverrides,
+        default_local_v4: Ipv4Addr,
+        default_local_v6: [u8; 16],
+        sink: &mut impl TxFrameSink,
+    ) -> Result<usize, Errno> {
         if !self.is_live(id) {
             return Err(Errno::EBADF);
         }
@@ -558,11 +608,28 @@ impl UdpTable {
         let frame_meta = NicFrameMeta::new(nic_flags, 0, total_len as u32);
         let ipv4_id = self.ipv4_id;
         self.ipv4_id = self.ipv4_id.wrapping_add(1);
-        let ttl = if row.ttl == 0 { 64 } else { row.ttl };
+        let o = self.sockopts[idx];
+        let (ttl, tos) = if wire_dst.version == 4 {
+            let ttl = overrides.ip_ttl.unwrap_or_else(|| {
+                if is_v4_multicast {
+                    o.ip_multicast_ttl
+                } else {
+                    o.ip_ttl.clamp(1, 255) as u8
+                }
+            });
+            let tos = overrides.ip_tos.unwrap_or(o.ip_tos);
+            (ttl, tos)
+        } else {
+            let ttl = overrides
+                .ipv6_hoplimit
+                .unwrap_or_else(|| o.ipv6_unicast_hops.clamp(1, 255) as u8);
+            let tos = overrides.ipv6_tclass.unwrap_or(o.ipv6_tclass);
+            (ttl, tos)
+        };
         let csum = self.checksum;
 
         let accepted = sink.emit_in_place(frame_meta, total_len, |dst_buf| {
-            write_ip_udp_into(
+            write_ip_udp_with_tos_into(
                 dst_buf,
                 &src_ip,
                 &wire_dst,
@@ -570,6 +637,7 @@ impl UdpTable {
                 target.port,
                 ipv4_id,
                 ttl,
+                tos,
                 payload,
                 csum,
             );
@@ -586,19 +654,17 @@ impl UdpTable {
         dst: &mut [u8],
         flags: MsgFlags,
     ) -> Result<(usize, SocketAddr, MsgFlags), Errno> {
-        let (n, src, _dst_addr, out_flags, _cmsg_opts) = self.recvfrom_with_meta(id, dst, flags)?;
+        let (n, src, out_flags, _meta) = self.recvfrom_with_meta(id, dst, flags)?;
         Ok((n, src, out_flags))
     }
 
-    /// Receive a UDP datagram along with its original destination address and
-    /// ancillary-cmsg option flags `(ipv6_recvpktinfo, ipv6_recvorigdstaddr, ip_recvorigdstaddr)`.
-    #[allow(clippy::type_complexity)]
+    /// Receive a UDP datagram along with its full ancillary-cmsg metadata ([`UdpRecvMeta`]).
     pub fn recvfrom_with_meta(
         &mut self,
         id: UdpSocketId,
         dst: &mut [u8],
         flags: MsgFlags,
-    ) -> Result<(usize, SocketAddr, SocketAddr, MsgFlags, (bool, bool, bool)), Errno> {
+    ) -> Result<(usize, SocketAddr, MsgFlags, UdpRecvMeta), Errno> {
         if !self.is_live(id) {
             return Err(Errno::EBADF);
         }
@@ -636,6 +702,7 @@ impl UdpTable {
             copy_len
         };
 
+        let ip_ver = dgram.dst.ip.version;
         // Map IPv4 peer address to ::ffff:a.b.c.d for AF_INET6 dual-stack sockets!
         let peer = if row.domain == AF_INET6 as u8 && dgram.src.ip.version == 4 {
             SocketAddr::new(
@@ -656,13 +723,31 @@ impl UdpTable {
         };
 
         let o = self.sockopts[idx];
-        let cmsg_opts = (
-            o.ipv6_recvpktinfo,
-            o.ipv6_recvorigdstaddr,
-            o.ip_recvorigdstaddr,
-        );
+        // Linux `sock_recv_timestamp`: record `sk_stamp` for `SIOCGSTAMP` only when
+        // `SO_TIMESTAMP` is NOT enabled (otherwise the timestamp is delivered via cmsg
+        // and any prior `sk_stamp` is preserved).
+        if !o.timestamp {
+            self.last_rx_timestamp_us[idx] = Some(dgram.rx_timestamp_us.max(1));
+        }
 
-        Ok((ret_len, peer, orig_dst, out_flags, cmsg_opts))
+        let meta = UdpRecvMeta {
+            orig_dst,
+            ip_ver,
+            ttl: dgram.ttl,
+            tos: dgram.tos,
+            rx_timestamp_us: dgram.rx_timestamp_us.max(1),
+            opts: o,
+        };
+
+        Ok((ret_len, peer, out_flags, meta))
+    }
+
+    /// Return the last received datagram timestamp for `SIOCGSTAMP`, if any.
+    pub fn last_rx_timestamp_us(&self, id: UdpSocketId) -> Result<Option<u64>, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        Ok(self.last_rx_timestamp_us[id.index as usize])
     }
 
     /// Check whether UDP socket `id` has an explicit IPv4 multicast send interface
@@ -685,6 +770,16 @@ impl UdpTable {
     pub fn on_udp_datagram(
         &mut self,
         dgram: &ParsedUdpDatagram<'_>,
+        actions: &mut DeferredActions,
+    ) -> UdpDeliverOutcome {
+        self.on_udp_datagram_at(dgram, 1, actions)
+    }
+
+    /// Deliver an incoming UDP datagram with an explicit receive timestamp (`now_us`).
+    pub fn on_udp_datagram_at(
+        &mut self,
+        dgram: &ParsedUdpDatagram<'_>,
+        now_us: u64,
         actions: &mut DeferredActions,
     ) -> UdpDeliverOutcome {
         let is_v4_multicast =
@@ -725,8 +820,8 @@ impl UdpTable {
                     continue;
                 }
                 if self.rx_queues[idx].len() >= MAX_UDP_RX_QUEUE_PACKETS
-                    || row.rx_bytes.saturating_add(dgram.payload.len() as u32)
-                        > row.rcvbuf.max(65_535)
+                    || (!self.rx_queues[idx].is_empty()
+                        && row.rx_bytes.saturating_add(dgram.payload.len() as u32) > row.rcvbuf)
                 {
                     continue;
                 }
@@ -734,6 +829,9 @@ impl UdpTable {
                 self.rx_queues[idx].push_back(UdpRxDatagram {
                     src: SocketAddr::new(dgram.src_ip, dgram.src_port),
                     dst: SocketAddr::new(dgram.dst_ip, dgram.dst_port),
+                    ttl: dgram.ttl,
+                    tos: dgram.dscp_ecn,
+                    rx_timestamp_us: now_us.max(1),
                     payload: dgram.payload.to_vec(),
                 });
                 row.rx_bytes = row.rx_bytes.saturating_add(dgram.payload.len() as u32);
@@ -816,7 +914,8 @@ impl UdpTable {
         let idx = chosen.index as usize;
         let mut row = UdpRow::decode(self.rows.row_bytes(idx));
         if self.rx_queues[idx].len() >= MAX_UDP_RX_QUEUE_PACKETS
-            || row.rx_bytes.saturating_add(dgram.payload.len() as u32) > row.rcvbuf.max(65_535)
+            || (!self.rx_queues[idx].is_empty()
+                && row.rx_bytes.saturating_add(dgram.payload.len() as u32) > row.rcvbuf)
         {
             return UdpDeliverOutcome::QueueFull;
         }
@@ -824,6 +923,9 @@ impl UdpTable {
         self.rx_queues[idx].push_back(UdpRxDatagram {
             src: SocketAddr::new(dgram.src_ip, dgram.src_port),
             dst: SocketAddr::new(dgram.dst_ip, dgram.dst_port),
+            ttl: dgram.ttl,
+            tos: dgram.dscp_ecn,
+            rx_timestamp_us: now_us.max(1),
             payload: dgram.payload.to_vec(),
         });
         row.rx_bytes = row.rx_bytes.saturating_add(dgram.payload.len() as u32);
@@ -1104,6 +1206,7 @@ impl UdpTable {
         let bind_seq: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
         let next_bind_seq = (n as u64) + 1;
         let mcast_groups = vec![Vec::new(); n];
+        let last_rx_timestamp_us = vec![None; n];
 
         Ok(Self {
             headers,
@@ -1112,6 +1215,7 @@ impl UdpTable {
             sockopts,
             mcast_groups,
             bind_seq,
+            last_rx_timestamp_us,
             next_bind_seq,
             free_list,
             next_slot: snap.next_slot,

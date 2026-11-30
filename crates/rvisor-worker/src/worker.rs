@@ -5,7 +5,7 @@
 //! termination routing, drain handling, and exit outbox delivery.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
@@ -47,6 +47,7 @@ use crate::journal::{
     TombstoneRecord, now_unix_ms,
 };
 use crate::net::WorkerNet;
+use crate::pager_hook::PagerLifecycleHook;
 use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
@@ -66,6 +67,12 @@ const EXIT_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// `TerminateStatus::AlreadyExited` replies (entries still in `exit_outbox`
 /// are never evicted).
 const MAX_EXITED_SANDBOXES: usize = 4096;
+
+/// Maximum number of pre-spawn `(JobId, PlacementEpoch)` terminate tombstones
+/// retained in memory so a `TerminateRequest` that beats `SpawnBatch` causes
+/// the late spawn to be refused with `RefusalReason::Tombstoned` (FIFO-evicted
+/// to bound memory against unauthenticated `--listen` peers).
+const MAX_TERMINATE_TOMBSTONES: usize = 8192;
 
 /// Output kept in total for exited jobs; the oldest consoles are dropped beyond it.
 const EXITED_CONSOLE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -300,6 +307,8 @@ struct WorkerState {
     rebalance_notice_received: bool,
     highest_leader_term: LeaderTerm,
     tombstones: HashMap<(RequestId, Attempt), u64>,
+    terminate_tombstones: HashSet<(JobId, PlacementEpoch)>,
+    terminate_tombstone_order: VecDeque<(JobId, PlacementEpoch)>,
     sandboxes: HashMap<JobId, ActiveSandboxEntry>,
     request_index: HashMap<(RequestId, Attempt), RequestOutcome>,
     exited_sandboxes: HashMap<JobId, PlacementEpoch>,
@@ -401,6 +410,20 @@ impl WorkerState {
         });
 
         self.tombstones.len() != tomb_before || self.request_index.len() != req_before
+    }
+
+    fn record_terminate_tombstone(&mut self, job_id: JobId, epoch: PlacementEpoch) {
+        let key = (job_id, epoch);
+        if self.terminate_tombstones.insert(key) {
+            self.terminate_tombstone_order.push_back(key);
+            while self.terminate_tombstones.len() > MAX_TERMINATE_TOMBSTONES {
+                if let Some(oldest) = self.terminate_tombstone_order.pop_front() {
+                    self.terminate_tombstones.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     fn record_exited_sandbox(&mut self, job_id: JobId, epoch: PlacementEpoch) {
@@ -1126,6 +1149,9 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
              (no --cgroup-root configured and no delegated cgroup v2 subtree detected)"
         );
     }
+    if let Some(ref admin_sock) = config.pager_admin_sock {
+        job_lifecycle_hooks.push(Arc::new(PagerLifecycleHook::new(admin_sock.clone())));
+    }
     fs::create_dir_all(&config.blob_dir)?;
     let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
@@ -1407,6 +1433,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         rebalance_notice_received: false,
         highest_leader_term: loaded.highest_leader_term,
         tombstones,
+        terminate_tombstones: HashSet::new(),
+        terminate_tombstone_order: VecDeque::new(),
         sandboxes: recovered_sandboxes,
         request_index,
         exited_sandboxes,
@@ -2133,7 +2161,11 @@ fn check_locked_fence_or_existing(
     let prev_leader_term = state.highest_leader_term;
     let leader_term_advanced = leader_term > prev_leader_term;
 
-    if state.tombstones.contains_key(&key) {
+    if state.tombstones.contains_key(&key)
+        || state
+            .terminate_tombstones
+            .contains(&(item.job_id, item.epoch))
+    {
         if leader_term_advanced {
             state.highest_leader_term = leader_term;
             if let Err(err) = shared.persist_locked(state) {
@@ -2645,6 +2677,7 @@ fn handle_terminate_request(
                     Lookup::Immediate(TerminateStatus::StaleTerm)
                 }
             } else {
+                state.record_terminate_tombstone(req.job_id, req.epoch);
                 Lookup::Immediate(TerminateStatus::NotFound)
             }
         }
@@ -3976,6 +4009,8 @@ mod tests {
             rebalance_notice_received: false,
             highest_leader_term: LeaderTerm(1),
             tombstones: HashMap::new(),
+            terminate_tombstones: HashSet::new(),
+            terminate_tombstone_order: VecDeque::new(),
             sandboxes: HashMap::new(),
             request_index: HashMap::new(),
             exited_sandboxes: HashMap::new(),
@@ -5295,5 +5330,48 @@ mod tests {
 
         let exits = exit_calls.lock().unwrap();
         assert_eq!(*exits, vec![(job_id, attempt.0, epoch)]);
+    }
+
+    #[test]
+    fn terminate_tombstones_bounded_fifo_eviction() {
+        let mut state = test_worker_state(30_000, 2_000);
+        let overflow = 64usize;
+        let total = MAX_TERMINATE_TOMBSTONES + overflow;
+
+        for i in 0..total {
+            let job_id = JobId::new(1, i as u64 + 1);
+            let epoch = PlacementEpoch(1);
+            state.record_terminate_tombstone(job_id, epoch);
+            // Duplicate insert must not grow the queue or evict other entries.
+            state.record_terminate_tombstone(job_id, epoch);
+            assert!(state.terminate_tombstones.len() <= MAX_TERMINATE_TOMBSTONES);
+            assert_eq!(
+                state.terminate_tombstones.len(),
+                state.terminate_tombstone_order.len()
+            );
+        }
+
+        assert_eq!(state.terminate_tombstones.len(), MAX_TERMINATE_TOMBSTONES);
+        assert_eq!(
+            state.terminate_tombstone_order.len(),
+            MAX_TERMINATE_TOMBSTONES
+        );
+
+        // Oldest `overflow` entries were evicted in FIFO order.
+        for i in 0..overflow {
+            assert!(
+                !state
+                    .terminate_tombstones
+                    .contains(&(JobId::new(1, i as u64 + 1), PlacementEpoch(1)))
+            );
+        }
+        // Newest `MAX_TERMINATE_TOMBSTONES` entries remain present.
+        for i in overflow..total {
+            assert!(
+                state
+                    .terminate_tombstones
+                    .contains(&(JobId::new(1, i as u64 + 1), PlacementEpoch(1)))
+            );
+        }
     }
 }

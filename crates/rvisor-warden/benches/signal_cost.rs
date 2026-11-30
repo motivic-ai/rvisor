@@ -71,6 +71,7 @@ fn main() {
                 envp: Vec::new(),
                 execfn: b"/bin/xsave-signals".to_vec(),
                 rootfs: None,
+                tty: false,
             };
             let mut sb = RunningSandbox::launch_on_backend(backend, boot).expect("launch");
             sb.recv_completion_timeout(Duration::from_secs(600))

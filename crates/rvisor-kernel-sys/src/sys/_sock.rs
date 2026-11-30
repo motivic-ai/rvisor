@@ -17,7 +17,7 @@ use rvisor_kernel_fs::{
     EpollEvent, EpollWaitOutcome, FdTable, FileKind, OpenFlags, PATH_MAX, PathHandle, PinnedFile,
     PollEvents, PollFd, PollOutcome, S_ALLPERMS, SelectReady, Vfs,
 };
-use rvisor_kernel_net::abi::PeerCredentials;
+use rvisor_kernel_net::abi::{PeerCredentials, SOL_SOCKET};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_kernel_task::{ClockId, Deadline, TaskTables, WaitKind, WaitResult, WakeKind};
@@ -42,9 +42,19 @@ pub(crate) const ARM64_SYS_SHUTDOWN: usize = 210;
 pub(crate) const ARM64_SYS_SENDMSG: usize = 211;
 pub(crate) const ARM64_SYS_RECVMSG: usize = 212;
 pub(crate) const ARM64_SYS_ACCEPT4: usize = 242;
+pub(crate) const ARM64_SYS_EPOLL_PWAIT2: usize = 441;
 
+/// Linux `SOL_SOCKET` option number for `SO_TYPE`.
+pub(crate) const SO_TYPE: i32 = 3;
 /// Linux `SOL_SOCKET` option number for `SO_ERROR`.
 pub(crate) const SO_ERROR: i32 = 4;
+/// Linux `SOL_SOCKET` option number for `SO_RCVTIMEO`.
+pub(crate) const SO_RCVTIMEO: i32 = 20;
+/// Linux `SOL_SOCKET` option number for `SO_SNDTIMEO`.
+pub(crate) const SO_SNDTIMEO: i32 = 21;
+/// Linux `MSG_ERRQUEUE` (`0x2000`) flag for `recvmsg(2)` / `recvfrom(2)`.
+/// Always non-blocking on Linux even when `MSG_DONTWAIT` is not set.
+pub(crate) const MSG_ERRQUEUE: u32 = 0x2000;
 
 /// Linux `UIO_MAXIOV` (`1024`).
 pub(crate) const UIO_MAXIOV: usize = 1024;
@@ -372,17 +382,67 @@ pub(crate) fn wait_for_fd_readiness(
     wait_outcome
 }
 
+/// Query `SO_RCVTIMEO` (for `PollEvents::IN`) or `SO_SNDTIMEO` (for `PollEvents::OUT`)
+/// on socket `fd` and convert a non-zero `timeval` into a monotonic [`Deadline`].
+///
+/// Returns `None` if `fd` is not a socket, `ctx.net` is absent, or the configured
+/// timeout is zero (`tv_sec == 0 && tv_usec == 0`, meaning infinite wait).
+fn socket_timeout_deadline(
+    ctx: &SyscallCtx<'_>,
+    vfs: &Vfs,
+    fd_table: &FdTable,
+    fd: u32,
+    wanted_events: PollEvents,
+) -> Option<Deadline> {
+    let net = ctx.net?;
+    let optname = if wanted_events.contains(PollEvents::IN) {
+        SO_RCVTIMEO
+    } else if wanted_events.contains(PollEvents::OUT) {
+        SO_SNDTIMEO
+    } else {
+        return None;
+    };
+    let mut tv_buf = [0u8; 16];
+    let n = net
+        .getsockopt(
+            vfs,
+            ctx.thread,
+            fd_table,
+            fd,
+            SOL_SOCKET,
+            optname,
+            &mut tv_buf,
+        )
+        .ok()?;
+    if n < 16 {
+        return None;
+    }
+    let tv_sec = i64::from_ne_bytes(tv_buf[0..8].try_into().unwrap());
+    let tv_usec = i64::from_ne_bytes(tv_buf[8..16].try_into().unwrap());
+    if tv_sec < 0 || tv_usec < 0 || (tv_sec == 0 && tv_usec == 0) {
+        return None;
+    }
+    let ns = (tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((tv_usec as u64).saturating_mul(1_000));
+    Some(
+        ctx.tasks
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, ns),
+    )
+}
+
 /// Unified blocking-I/O retry loop (mirroring `rvisor-kernel-fs/src/pipe.rs`).
 ///
 /// 1. Fast path: runs `op(ctx)` once BEFORE pinning or attaching to wait queues.
 ///    Returns immediately on `Ok`, non-`EAGAIN` error, or `EAGAIN` with `dontwait`/`O_NONBLOCK`.
-/// 2. Blocking path: pins `fd`, attaches to `FileOps::wait_queues` using
-///    `readiness_wake_mask(wanted_events)` (`RDHUP` included ONLY for `PollEvents::IN`),
-///    and loops:
+/// 2. Blocking path: pins `fd`, queries any non-zero `SO_RCVTIMEO`/`SO_SNDTIMEO` deadline,
+///    attaches to `FileOps::wait_queues` using `readiness_wake_mask(wanted_events)` (`RDHUP`
+///    included ONLY for `PollEvents::IN`), and loops:
 ///    - `ticket = prepare_wait(task)`
 ///    - retry `op(ctx)` directly (never skipping `wait_with_ticket` based on noisy `poll_readiness`!)
-///    - on `EAGAIN`, block in `wait_with_ticket(WaitKind::Interruptible, None)` so signals
-///      and transparent STW are always observed immediately with zero busy-spin livelock.
+///    - on `EAGAIN`, block in `wait_with_ticket(WaitKind::Interruptible, deadline)` so signals,
+///      timeouts, and transparent STW are always observed immediately with zero busy-spin livelock.
 pub(crate) fn retry_fd_blocking<'a, T>(
     ctx: &mut SyscallCtx<'a>,
     fd: u32,
@@ -390,21 +450,40 @@ pub(crate) fn retry_fd_blocking<'a, T>(
     dontwait: bool,
     mut op: impl FnMut(&mut SyscallCtx<'a>) -> Result<T, Errno>,
 ) -> Result<T, SyscallOutcome> {
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+
     match op(ctx) {
-        Ok(val) => return Ok(val),
+        Ok(val) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Ok(val);
+        }
         Err(Errno::EAGAIN) => {}
-        Err(err) => return Err(SyscallOutcome::Error(err)),
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Err(SyscallOutcome::Error(err));
+        }
     }
 
     if dontwait {
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
-    let (vfs, fd_table) = require_vfs(ctx).map_err(SyscallOutcome::Error)?;
+    let (vfs, fd_table) = match require_vfs(ctx) {
+        Ok(v) => v,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Err(SyscallOutcome::Error(err));
+        }
+    };
     let tasks = ctx.tasks;
-    let pinned = fd_table
-        .get_and_pin(ctx.thread, vfs.file_table(), fd)
-        .map_err(SyscallOutcome::Error)?;
+    let pinned = match fd_table.get_and_pin(ctx.thread, vfs.file_table(), fd) {
+        Ok(p) => p,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Err(SyscallOutcome::Error(err));
+        }
+    };
     let pinned_guard = PinnedFileGuard::new(vfs, pinned);
     let file_h = pinned_guard.handle();
 
@@ -416,10 +495,12 @@ pub(crate) fn retry_fd_blocking<'a, T>(
     };
     let Some(nonblock) = nonblock else {
         pinned_guard.unpin(ctx.thread);
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EBADF));
     };
     if nonblock {
         pinned_guard.unpin(ctx.thread);
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
@@ -428,14 +509,19 @@ pub(crate) fn retry_fd_blocking<'a, T>(
             Ok(q) => q,
             Err(err) => {
                 pinned_guard.unpin(ctx.thread);
+                clear_matching_restart_record(ctx, current_pc);
                 return Err(SyscallOutcome::Error(err));
             }
         };
 
     if queues.is_empty() {
         pinned_guard.unpin(ctx.thread);
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
+
+    let deadline = resumed_restart_deadline(ctx, current_pc)
+        .or_else(|| socket_timeout_deadline(ctx, vfs, fd_table, fd, wanted_events));
 
     let ready_mask = readiness_wake_mask(wanted_events);
     let task = ctx.owner.handle();
@@ -452,6 +538,7 @@ pub(crate) fn retry_fd_blocking<'a, T>(
             Err(err) => {
                 entries_guard.detach_all(ctx.thread);
                 pinned_guard.unpin(ctx.thread);
+                clear_matching_restart_record(ctx, current_pc);
                 return Err(SyscallOutcome::Error(host_err_to_errno(err)));
             }
         }
@@ -476,12 +563,29 @@ pub(crate) fn retry_fd_blocking<'a, T>(
             break Err(SyscallOutcome::Error(Errno::EAGAIN));
         }
 
-        match tasks.wait_with_ticket(ctx.owner, ctx.thread, ticket, WaitKind::Interruptible, None) {
-            WaitResult::Woken | WaitResult::TimedOut => continue,
+        match tasks.wait_with_ticket(
+            ctx.owner,
+            ctx.thread,
+            ticket,
+            WaitKind::Interruptible,
+            deadline,
+        ) {
+            WaitResult::Woken => continue,
+            WaitResult::TimedOut if deadline.is_some() => match op(ctx) {
+                Ok(val) => break Ok(val),
+                Err(err) => break Err(SyscallOutcome::Error(err)),
+            },
+            WaitResult::TimedOut => continue,
             WaitResult::InterruptedBySignal => {
-                break Err(SyscallOutcome::Restart(RestartKind::Sys));
+                let kind = if deadline.is_some() {
+                    RestartKind::NoHand
+                } else {
+                    RestartKind::Sys
+                };
+                break Err(SyscallOutcome::Restart(kind));
             }
             WaitResult::InterruptedByStop => {
+                arm_stw_deadline_restart(ctx, current_pc, deadline);
                 break Err(SyscallOutcome::Restart(RestartKind::StopTheWorld));
             }
         }
@@ -489,6 +593,12 @@ pub(crate) fn retry_fd_blocking<'a, T>(
 
     entries_guard.detach_all(ctx.thread);
     pinned_guard.unpin(ctx.thread);
+    if !matches!(
+        result,
+        Err(SyscallOutcome::Restart(RestartKind::StopTheWorld))
+    ) {
+        clear_matching_restart_record(ctx, current_pc);
+    }
     result
 }
 
@@ -743,6 +853,14 @@ pub(crate) fn millis_to_deadline(tasks: &TaskTables, timeout_ms: i32) -> Option<
     }
 }
 
+/// Timeout argument for `epoll_wait`/`epoll_pwait` (milliseconds) or
+/// `epoll_pwait2` (nullable guest `struct timespec` pointer).
+#[derive(Copy, Clone)]
+pub(crate) enum EpollTimeout {
+    Millis(i32),
+    TimespecPtr(u64),
+}
+
 /// Shared implementation for `epoll_pwait(2)` and x86-64 `epoll_wait(2)`.
 pub(crate) fn epoll_wait_impl(
     ctx: &mut SyscallCtx<'_>,
@@ -750,6 +868,27 @@ pub(crate) fn epoll_wait_impl(
     events_ptr: u64,
     maxevents: i32,
     timeout_ms: i32,
+    sigmask_ptr: u64,
+    sigsetsize: u64,
+) -> SyscallOutcome {
+    epoll_wait_timeout_impl(
+        ctx,
+        epfd_raw,
+        events_ptr,
+        maxevents,
+        EpollTimeout::Millis(timeout_ms),
+        sigmask_ptr,
+        sigsetsize,
+    )
+}
+
+/// Shared implementation for `epoll_wait(2)`, `epoll_pwait(2)`, and `epoll_pwait2(2)`.
+pub(crate) fn epoll_wait_timeout_impl(
+    ctx: &mut SyscallCtx<'_>,
+    epfd_raw: u64,
+    events_ptr: u64,
+    maxevents: i32,
+    timeout: EpollTimeout,
     sigmask_ptr: u64,
     sigsetsize: u64,
 ) -> SyscallOutcome {
@@ -778,8 +917,38 @@ pub(crate) fn epoll_wait_impl(
     }
 
     let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
-    let deadline = resumed_restart_deadline(ctx, current_pc)
-        .or_else(|| millis_to_deadline(ctx.tasks, timeout_ms));
+    let deadline = match resumed_restart_deadline(ctx, current_pc) {
+        Some(saved) => Some(saved),
+        None => match timeout {
+            EpollTimeout::Millis(timeout_ms) => millis_to_deadline(ctx.tasks, timeout_ms),
+            EpollTimeout::TimespecPtr(0) => None,
+            EpollTimeout::TimespecPtr(ptr) => {
+                let ts = match ctx.read_timespec(ptr) {
+                    Ok(ts) => ts,
+                    Err(err) => {
+                        clear_matching_restart_record(ctx, current_pc);
+                        return err.into();
+                    }
+                };
+                let ns = match rvisor_kernel_task::timespec_to_nanos(ts) {
+                    Ok(ns) => ns,
+                    Err(err) => {
+                        clear_matching_restart_record(ctx, current_pc);
+                        return err.into();
+                    }
+                };
+                if ns == 0 {
+                    Some(Deadline::new(ClockId::Monotonic, 0))
+                } else {
+                    Some(
+                        ctx.tasks
+                            .clock_rebase()
+                            .deadline_after(ClockId::Monotonic, ns),
+                    )
+                }
+            }
+        },
+    };
 
     let installed_sigmask = if sigmask_ptr != 0 {
         if sigsetsize != 8 {
@@ -853,6 +1022,7 @@ pub(crate) fn poll_impl(
     ctx: &mut SyscallCtx<'_>,
     fds_ptr: u64,
     nfds_raw: u64,
+    tmo_p: u64,
     deadline: Option<Deadline>,
     sigmask_ptr: u64,
     sigsetsize: u64,
@@ -930,6 +1100,11 @@ pub(crate) fn poll_impl(
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
+            if tmo_p != 0
+                && let Some(dl) = deadline
+            {
+                write_select_timeout(ctx, tmo_p, SelectTimeout::Nanos, dl);
+            }
             if nfds > 0
                 && let Err(err) = write_pollfds(ctx, fds_ptr, &entries)
             {
@@ -942,6 +1117,11 @@ pub(crate) fn poll_impl(
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
+            if tmo_p != 0
+                && let Some(dl) = deadline
+            {
+                write_select_timeout(ctx, tmo_p, SelectTimeout::Nanos, dl);
+            }
             if nfds > 0
                 && let Err(err) = write_pollfds(ctx, fds_ptr, &entries)
             {
@@ -951,6 +1131,11 @@ pub(crate) fn poll_impl(
         }
         Ok(PollOutcome::InterruptedBySignal) => {
             clear_matching_restart_record(ctx, current_pc);
+            if tmo_p != 0
+                && let Some(dl) = deadline
+            {
+                write_select_timeout(ctx, tmo_p, SelectTimeout::Nanos, dl);
+            }
             SyscallOutcome::Restart(RestartKind::NoHand)
         }
         Ok(PollOutcome::InterruptedByStop) => {
@@ -1021,7 +1206,7 @@ fn read_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout) -> R
 
 /// Linux `poll_select_finish`: the time left is written back to the caller's timeout.
 fn write_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout, deadline: Deadline) {
-    let left = deadline.remaining_nanos();
+    let left = ctx.tasks.clock_rebase().remaining_nanos(deadline);
     let frac = (left % 1_000_000_000) / (1_000_000_000 / unit.per_sec());
     let mut raw = [0u8; 16];
     raw[..8].copy_from_slice(&(left / 1_000_000_000).to_le_bytes());

@@ -1418,6 +1418,102 @@ pub(crate) fn decode_extent_backing(r: &mut BinReader<'_>) -> Result<ExtentBacki
     }
 }
 
+pub(crate) fn validate_wire_str(s: &str) -> Result<(), WireError> {
+    if s.len() > MAX_WIRE_STRING_LEN {
+        return Err(WireError::InvalidField("string exceeds wire max length"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_wire_len(len: usize) -> Result<(), WireError> {
+    if len > MAX_WIRE_VEC_LEN {
+        return Err(WireError::InvalidField("vector length exceeds wire limit"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_extent_wire_limits(ext: &Extent) -> Result<(), WireError> {
+    if let ExtentBacking::External(eref) = &ext.backing {
+        validate_wire_str(&eref.bucket)?;
+        validate_wire_str(&eref.key)?;
+        match &eref.pin {
+            ExternalPin::VersionId(s) | ExternalPin::ETag(s) => validate_wire_str(s)?,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(), WireError> {
+    match resp {
+        VolumeResponse::Unit
+        | VolumeResponse::VolumeCreated { .. }
+        | VolumeResponse::VolumeInfo { .. }
+        | VolumeResponse::Attr { .. }
+        | VolumeResponse::LeasePendingRecall { .. }
+        | VolumeResponse::DirLeaseGranted { .. }
+        | VolumeResponse::DirLeasePendingRecall { .. }
+        | VolumeResponse::PublishDirBatch { .. }
+        | VolumeResponse::Snapshot { .. }
+        | VolumeResponse::ImportBucket { .. }
+        | VolumeResponse::ExportBucket { .. }
+        | VolumeResponse::WritableSharedMmapAllowed { .. } => {}
+        VolumeResponse::SessionOpened { revoked_leases, .. } => {
+            validate_wire_len(revoked_leases.len())?;
+        }
+        VolumeResponse::Getattr { extents, .. } => {
+            validate_wire_len(extents.len())?;
+            for e in extents {
+                validate_extent_wire_limits(e)?;
+            }
+        }
+        VolumeResponse::Readdir { entries } => {
+            validate_wire_len(entries.len())?;
+            for e in entries {
+                validate_wire_str(&e.name)?;
+            }
+        }
+        VolumeResponse::LeaseGranted {
+            extent_versions,
+            extents,
+            ..
+        } => {
+            validate_wire_len(extent_versions.len())?;
+            validate_wire_len(extents.len())?;
+            for e in extents {
+                validate_extent_wire_limits(e)?;
+            }
+        }
+        VolumeResponse::Publish {
+            committed_versions, ..
+        } => {
+            validate_wire_len(committed_versions.len())?;
+        }
+        VolumeResponse::Lock {
+            extent_versions, ..
+        } => {
+            validate_wire_len(extent_versions.len())?;
+        }
+        VolumeResponse::Compact {
+            swapped_offsets,
+            skipped_offsets,
+        } => {
+            validate_wire_len(swapped_offsets.len())?;
+            validate_wire_len(skipped_offsets.len())?;
+        }
+        VolumeResponse::GcRoots(roots) => {
+            validate_wire_len(roots.root_index_blobs.len())?;
+            validate_wire_len(roots.unflushed_tail_blobs.len())?;
+        }
+        VolumeResponse::Recalls { notices } => {
+            validate_wire_len(notices.len())?;
+        }
+        VolumeResponse::AllGcRoots { roots, .. } => {
+            validate_wire_len(roots.len())?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_extent(w: &mut BinWriter, ext: &Extent) -> Result<(), WireError> {
     w.put_u64(ext.file_offset);
     w.put_u64(ext.len);

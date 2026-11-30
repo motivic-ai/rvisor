@@ -30,5 +30,9 @@ rvisor-kernel-platform = { workspace = true }
 name = "guest_data_3col"
 harness = false
 
+[[bench]]
+name = "python_data_3col"
+harness = false
+
 [lints]
 workspace = true

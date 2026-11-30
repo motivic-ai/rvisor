@@ -940,6 +940,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
+        guest_cgroup: None,
         gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
@@ -1055,6 +1056,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
+        guest_cgroup: None,
         gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
@@ -1161,6 +1163,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
+            guest_cgroup: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1253,6 +1256,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
+            guest_cgroup: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1322,6 +1326,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
+            guest_cgroup: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1413,6 +1418,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
+            guest_cgroup: None,
             tty: None,
             gpus: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
@@ -1447,6 +1453,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
+            guest_cgroup: None,
             tty: None,
             gpus: None,
             guest_args: vec![],
@@ -1471,6 +1478,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
+            guest_cgroup: None,
             tty: None,
             gpus: None,
             guest_args: vec![],
@@ -1529,6 +1537,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
+        guest_cgroup: None,
         gpus: None,
     };
     let server_thread = thread::spawn(move || {
@@ -1578,4 +1587,126 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
     drop(conn);
     let outcome = server_thread.join().unwrap().unwrap();
     assert!(outcome.exit_record.is_none());
+}
+
+#[test]
+fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
+    use rvisor_warden::control::run_control_socket_with_fs_launcher;
+    use rvisor_warden::tty::TtySize;
+
+    for want_tty in [false, true] {
+        let tmp = TempDir::new(if want_tty {
+            "rvisor-warden-e2e-tty-on"
+        } else {
+            "rvisor-warden-e2e-tty-off"
+        });
+        let blob_dir = tmp.0.join("blobs");
+        let sock_path = tmp.0.join("warden.sock");
+        let journal_path = tmp.0.join("exit.journal");
+        fs::create_dir_all(&blob_dir).unwrap();
+
+        let store = LocalDirStore::open(&blob_dir).unwrap();
+        let elf = build_minimal_arm64_elf(0x40_0100);
+        let (elf_id, _) = store.put_data(&elf).unwrap();
+        let (spec_id, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image: elf_id,
+                argv: vec!["/init".into()],
+                env: vec![],
+                tty: want_tty,
+            })
+            .unwrap();
+
+        let observed_tty = Arc::new(Mutex::new(None::<Option<TtySize>>));
+        let observed_tty_clone = Arc::clone(&observed_tty);
+        let args = ControlSocketArgs {
+            control_socket: sock_path.clone(),
+            blob_dir: blob_dir.clone(),
+            exit_journal: journal_path.clone(),
+            pager_socket: None,
+            platform: PlatformBackend::Auto,
+            nic_socket: None,
+            data_socket: None,
+            data_worker_socket: None,
+            data_namespace: None,
+            guest_cgroup: None,
+            gpus: None,
+        };
+        let server_thread = thread::spawn(move || {
+            run_control_socket_with_fs_launcher(&args, move |boot, fs| {
+                assert_eq!(boot.tty, want_tty);
+                *observed_tty_clone.lock().unwrap() = Some(fs.tty);
+                let plat = MockPlatform::new();
+                plat.set_fallback(|_regs, kick| {
+                    kick.wait_kicked();
+                    Exit::Kicked
+                });
+                RunningSandbox::launch_with_platform(plat, boot)
+            })
+        });
+
+        let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
+        conn.write_all(
+            &WardenControlMessage::Hello {
+                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+            }
+            .encode_frame(1)
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_warden_frame(&mut conn).1,
+            WardenControlMessage::HelloAck { .. }
+        ));
+
+        conn.write_all(
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id: JobId::new(42, u64::from(want_tty)),
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                spec_blob: spec_id,
+                lease_deadline_ms: 60_000,
+            })
+            .encode_frame(2)
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_warden_frame(&mut conn).1, WardenControlMessage::Ready);
+
+        // Send ConsoleResize (valid and zero-dimension no-op) while running.
+        conn.write_all(
+            &WardenControlMessage::ConsoleResize {
+                rows: 40,
+                cols: 120,
+            }
+            .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 3)
+            .unwrap(),
+        )
+        .unwrap();
+        conn.write_all(
+            &WardenControlMessage::ConsoleResize { rows: 0, cols: 0 }
+                .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 4)
+                .unwrap(),
+        )
+        .unwrap();
+
+        conn.write_all(
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+                .encode_frame(5)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_warden_frame(&mut conn).1,
+            WardenControlMessage::Exited(_)
+        ));
+        drop(conn);
+
+        let outcome = server_thread.join().unwrap().unwrap();
+        assert!(outcome.exit_record.is_some());
+        let expected = want_tty.then(TtySize::default);
+        assert_eq!(*observed_tty.lock().unwrap(), Some(expected));
+    }
 }

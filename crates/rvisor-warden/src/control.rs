@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,13 +22,15 @@ use rvisor_protocol::{
     WardenStartFromManifest, WorkerId,
 };
 use rvisor_warden_control::{
-    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WardenControlServer,
-    WardenTerminate,
+    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WARDEN_BINARY_VERSION,
+    WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
+use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
 
+use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
 use crate::fs_mount::SandboxFsConfig;
@@ -39,6 +41,7 @@ use crate::runtime::{
 };
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
+use crate::tty::TtySize;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -62,7 +65,7 @@ const MAX_WIRE_ERROR_BYTES: usize = 4_096;
 const STOP_HOLD: Duration = Duration::from_secs(5);
 
 /// Warden build number written into captured manifests and checked on restore.
-const SNAPSHOT_BUILD: u32 = 1;
+const SNAPSHOT_BUILD: u32 = WARDEN_BINARY_VERSION as u32;
 
 const HOST_ARCH: HostArch = if cfg!(target_arch = "aarch64") {
     HostArch::Arm64
@@ -154,6 +157,16 @@ where
         .transpose()?;
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
+    if let Some(parent) = args.control_socket.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
+    if let Some(parent) = args.exit_journal.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
@@ -183,14 +196,7 @@ where
                 }
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
-                let start = if args.gpus.is_some() {
-                    Err(WardenError::Gpu(
-                        "restore and clone of sandboxes with GPUs are not supported yet".into(),
-                    ))
-                } else {
-                    start_sandbox_from_manifest(args, &req, &nic, server.lease_fence())
-                };
-                match start {
+                match start_sandbox_from_manifest(args, &req, &nic, server.lease_fence()) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
@@ -304,6 +310,7 @@ where
         identity: start_req,
         snapshotter: sandbox.live_snapshotter(),
         gpus: args.gpus.is_some(),
+        installed_gpus: sandbox.installed_gpus_weak(),
         ending: Arc::clone(&term_state.ending),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
@@ -469,6 +476,13 @@ fn start_sandbox_from_manifest(
     }
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
+    check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
+    let gpu_manifest_validated = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
+        &manifest,
+        args.gpus.as_ref(),
+        store.as_ref(),
+    )?
+    .is_some();
     let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
     let options = match req.mode {
         SpawnMode::Resume if manifest.job_id == req.job_id => {
@@ -480,11 +494,17 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
+    if gpu_manifest_validated {
+        return Err(WardenError::Gpu(
+            crate::gpu_snapshot::probe_live_gpu_checkpoint_driver_unavailable("restore"),
+        ));
+    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
+        guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -511,15 +531,13 @@ where
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    // Seam: `ColdBootSpec::tty` (PR 409) goes here; the terminal is pumped to the
-    // warden's stdin/stdout, 24x80 until resized.
-    let tty = false;
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
-        ..SandboxFsConfig::for_job(req.job_id).with_tty(tty)
+        guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
+        ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)
 }
@@ -570,9 +588,8 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
-        ControlCommand::ConsoleResize { rows, cols } => {
-            // Forward to `RunningSandbox::resize_tty` once kernel #422 lands (#391).
-            let _ = (rows, cols);
+        ControlCommand::ConsoleResize { rows, cols } if rows > 0 && cols > 0 => {
+            sandbox.resize_tty(TtySize { rows, cols });
         }
         _ => {}
     }
@@ -586,6 +603,7 @@ struct SnapshotRunner {
     identity: StartIdentity,
     snapshotter: LiveSnapshotter,
     gpus: bool,
+    installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     ending: Arc<SandboxEnding>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -594,18 +612,28 @@ struct SnapshotRunner {
 impl SnapshotRunner {
     fn start(&mut self, request: WardenSnapshot, client_id: u64, correlation_id: u64) {
         let refusal = if request.epoch != self.identity.epoch {
-            Some("stale placement epoch")
-        } else if request.parts.contains(SnapshotParts::GPU) {
-            Some("GPU snapshots are not supported")
-        } else if self.gpus {
-            Some("snapshots of sandboxes with GPUs are not supported yet")
-        } else if self.busy.swap(true, Ordering::AcqRel) {
-            Some("snapshot already in progress")
+            Some("stale placement epoch".to_owned())
         } else {
-            None
+            let installed = self.installed_gpus.as_ref().and_then(Weak::upgrade);
+            let check = crate::gpu_snapshot::validate_control_snapshot_request(
+                self.gpus,
+                installed.as_deref(),
+                request.parts,
+            );
+            drop(installed);
+            if let Err(msg) = check {
+                Some(msg)
+            } else if self.busy.swap(true, Ordering::AcqRel) {
+                Some("snapshot already in progress".to_owned())
+            } else {
+                None
+            }
         };
         if let Some(msg) = refusal {
-            let err = (warden_error_codes::SNAPSHOT_FAILED, msg.to_owned());
+            let err = (
+                warden_error_codes::SNAPSHOT_FAILED,
+                truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES),
+            );
             let _ = self
                 .server
                 .notify_snapshot_result(client_id, correlation_id, Err(err));
@@ -616,6 +644,7 @@ impl SnapshotRunner {
         let server = self.server.clone();
         let blob_dir = self.blob_dir.clone();
         let snapshotter = self.snapshotter.clone();
+        let has_gpus = self.gpus;
         let busy = Arc::clone(&self.busy);
         let ending = Arc::clone(&self.ending);
         let job_id = self.identity.job_id;
@@ -626,6 +655,7 @@ impl SnapshotRunner {
                 take_snapshot(
                     &blob_dir,
                     &snapshotter,
+                    has_gpus,
                     job_id,
                     request,
                     &ending,
@@ -669,16 +699,25 @@ type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
 fn take_snapshot(
     blob_dir: &Path,
     snapshotter: &LiveSnapshotter,
+    has_gpus: bool,
     job_id: JobId,
     request: WardenSnapshot,
     ending: &SandboxEnding,
     reply: &mut dyn FnMut(SnapshotReply),
 ) {
+    if has_gpus {
+        let msg = crate::gpu_snapshot::probe_live_gpu_checkpoint_driver_unavailable("checkpoint");
+        return reply(Err((
+            warden_error_codes::SNAPSHOT_FAILED,
+            truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES),
+        )));
+    }
     let store: Arc<dyn BlobStore> = match LocalDirStore::open(blob_dir) {
         Ok(store) => Arc::new(store),
         Err(err) => return reply(Err(wire_error(&WardenError::from(err)))),
     };
     let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
+    options.min_build = SNAPSHOT_BUILD;
     options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
     let result = if matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move) {
         let mut replied = false;

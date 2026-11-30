@@ -7,6 +7,7 @@ use rvisor_kernel_arch::arm64::syscall::SYS_WRITEV as SYS_WRITEV_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_WRITEV as SYS_WRITEV_X86_64;
 use rvisor_kernel_core::host;
 
+use crate::sys::_fs::{clamp_write_rlimit_fsize, tri};
 use crate::sys::_sock::{
     MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_exists, queue_sigpipe, vfs_write_blocking,
 };
@@ -102,6 +103,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             .unwrap_or(MAX_SOCK_IO)
             .min(MAX_RW_COUNT)
             .min(MAX_SOCK_IO);
+        let cap = tri!(clamp_write_rlimit_fsize(ctx, vfs, fd_table, fd_u32, None, cap));
         let mut payload = Vec::with_capacity(cap);
         let mut chunk = [0u8; WRITE_CHUNK_SIZE];
         'gather: for (base, len) in iovs {
@@ -124,14 +126,20 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                     break 'gather;
                 };
                 let n = (entry_len - entry_copied).min(WRITE_CHUNK_SIZE);
-                if let Err(err) = ctx.copy_in(addr, &mut chunk[..n]) {
-                    if payload.is_empty() {
-                        return err.into();
+                let copied = match ctx.copy_in_partial(addr, &mut chunk[..n]) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if payload.is_empty() {
+                            return err.into();
+                        }
+                        break 'gather;
                     }
+                };
+                payload.extend_from_slice(&chunk[..copied]);
+                entry_copied += copied;
+                if copied < n {
                     break 'gather;
                 }
-                payload.extend_from_slice(&chunk[..n]);
-                entry_copied += n;
             }
         }
         return match vfs_write_blocking(ctx, vfs, fd_table, fd_u32, &payload) {
@@ -143,7 +151,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let mut chunk = [0u8; WRITE_CHUNK_SIZE];
     let mut total_written = 0usize;
 
-    for (base, len) in iovs {
+    'console: for (base, len) in iovs {
         if len == 0 {
             continue;
         }
@@ -164,16 +172,22 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 };
             };
             let n = (entry_len - entry_written).min(WRITE_CHUNK_SIZE);
-            if let Err(err) = ctx.copy_in(addr, &mut chunk[..n]) {
-                return if total_written == 0 {
-                    err.into()
-                } else {
-                    SyscallOutcome::Return(total_written as u64)
-                };
+            let copied = match ctx.copy_in_partial(addr, &mut chunk[..n]) {
+                Ok(c) => c,
+                Err(err) => {
+                    return if total_written == 0 {
+                        err.into()
+                    } else {
+                        SyscallOutcome::Return(total_written as u64)
+                    };
+                }
+            };
+            host().write_console(&chunk[..copied]);
+            entry_written += copied;
+            total_written += copied;
+            if copied < n {
+                break 'console;
             }
-            host().write_console(&chunk[..n]);
-            entry_written += n;
-            total_written += n;
         }
     }
 

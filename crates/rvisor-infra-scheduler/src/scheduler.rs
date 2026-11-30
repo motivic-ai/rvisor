@@ -536,8 +536,8 @@ enum ExclusionKind {
     /// Permanent spec refusal (`InvalidSpec`); never cleared by capacity telemetry and never
     /// expires. Terminal once every live worker has refused with `InvalidSpec`.
     InvalidSpec,
-    /// Other transient refusal (`Draining`, `StaleLeaseTerm`, `StaleLeaderTerm`, `Tombstoned`,
-    /// or cancel/expiry); expires after exponential backoff `expires_at`.
+    /// Other transient refusal (`Draining`, `StaleLeaseTerm`, `StaleLeaderTerm`,
+    /// or `UnsupportedBuild`); expires after exponential backoff `expires_at`.
     Transient,
 }
 
@@ -2125,6 +2125,25 @@ impl SchedulerServer {
         self.shared.lock_state().worker_table.row_by_id(worker_id)
     }
 
+    /// Return the interned [`rvisor_protocol::GpuSlotClass`] inventory advertised by `worker_id`.
+    pub fn worker_gpu_classes(&self, worker_id: WorkerId) -> Vec<rvisor_protocol::GpuSlotClass> {
+        self.shared
+            .lock_state()
+            .worker_table
+            .worker_gpu_classes(worker_id)
+    }
+
+    /// Return all worker IDs in the columnar [`WorkerTable`] matching `req`.
+    pub fn filter_workers_by_gpu_requirement(
+        &self,
+        req: &crate::gpu_class::GpuClassRequirement,
+    ) -> Vec<WorkerId> {
+        self.shared
+            .lock_state()
+            .worker_table
+            .filter_workers_by_gpu_requirement(req)
+    }
+
     /// Evaluate a batch of placement requests against this scheduler's live columnar
     /// [`WorkerTable`], active [`ReservationTracker`], and live WebAssembly [`PluginHost`].
     pub fn place_batch(&self, requests: &[BatchPlacementRequest]) -> BatchPlacementResult {
@@ -3192,6 +3211,11 @@ fn handle_worker_connection(
             );
             let host_meta = WorkerHostMeta::from_probe(&join_req.probe, lease_expires_at);
             state.worker_table.upsert(row, host_meta);
+            state.worker_table.set_worker_gpu_classes(
+                worker_id,
+                join_req.probe.gpu_count,
+                &join_req.probe.gpu_classes,
+            );
             state.reservations.advance_lease_term(worker_id, lease_term);
             let now = Instant::now();
             state.session_leases.retain(|_, at| now < *at);
@@ -3616,7 +3640,8 @@ fn handle_spawn_admit_reply(
                 job.excluded_workers.clear();
             }
             // No worker will start it: every live worker has refused its spec (a worker also
-            // says `InvalidSpec` for a local read error), or the request has expired.
+            // says `InvalidSpec` for a local read error), or the worker tombstoned the placement
+            // (expired request, cancelled, or terminated before spawn arrived — issue #522).
             AdmitDecision::Refused(reason)
                 if (reason == RefusalReason::InvalidSpec
                     && others.iter().all(|w| {
@@ -3624,8 +3649,7 @@ fn handle_spawn_admit_reply(
                             .get(w)
                             .is_some_and(|e| e.kind == ExclusionKind::InvalidSpec)
                     }))
-                    || (reason == RefusalReason::Tombstoned
-                        && job.request.deadline_unix_ms <= unix_ms()) =>
+                    || reason == RefusalReason::Tombstoned =>
             {
                 if !job.exiting
                     && let Some(a) = job
@@ -3633,7 +3657,14 @@ fn handle_spawn_admit_reply(
                         .as_ref()
                         .filter(|a| !a.admitted && !a.ready)
                 {
-                    let rec = placement_exit(reply.job_id, a, ExitReason::Failed);
+                    let exit_reason = if reason == RefusalReason::Tombstoned
+                        && job.request.deadline_unix_ms > unix_ms()
+                    {
+                        ExitReason::Killed
+                    } else {
+                        ExitReason::Failed
+                    };
+                    let rec = placement_exit(reply.job_id, a, exit_reason);
                     job.exiting = true;
                     refused_for_good = Some((rec, reason));
                 }

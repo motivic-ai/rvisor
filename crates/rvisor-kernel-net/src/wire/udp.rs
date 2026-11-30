@@ -18,6 +18,7 @@ pub struct ParsedUdpDatagram<'a> {
     pub src_port: u16,
     pub dst_port: u16,
     pub ttl: u8,
+    pub dscp_ecn: u8,
     pub checksum: u16,
     pub payload: &'a [u8],
 }
@@ -58,6 +59,7 @@ pub fn parse_udp_from_ip<'a>(
         src_port: u16::from_be_bytes([seg[0], seg[1]]),
         dst_port: u16::from_be_bytes([seg[2], seg[3]]),
         ttl: ip.ttl,
+        dscp_ecn: ip.dscp_ecn,
         checksum,
         payload: &seg[UDP_HDR_LEN..],
     })
@@ -81,7 +83,7 @@ pub const fn udp_packet_len(ip_version: u8, payload_len: usize) -> usize {
     ip_hdr_len + UDP_HDR_LEN + payload_len
 }
 
-/// Write an IPv4 or IPv6 + UDP packet directly into `dst`.
+/// Write an IPv4 or IPv6 + UDP packet directly into `dst` with default TOS/Traffic Class (`0`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn write_ip_udp_into(
@@ -92,6 +94,26 @@ pub fn write_ip_udp_into(
     dst_port: u16,
     ipv4_id: u16,
     ttl: u8,
+    payload: &[u8],
+    csum: ChecksumMode,
+) -> usize {
+    write_ip_udp_with_tos_into(
+        dst, src_ip, dst_ip, src_port, dst_port, ipv4_id, ttl, 0, payload, csum,
+    )
+}
+
+/// Write an IPv4 or IPv6 + UDP packet directly into `dst` with explicit IPv4 TOS / IPv6 Traffic Class.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn write_ip_udp_with_tos_into(
+    dst: &mut [u8],
+    src_ip: &IpAddrBytes,
+    dst_ip: &IpAddrBytes,
+    src_port: u16,
+    dst_port: u16,
+    ipv4_id: u16,
+    ttl: u8,
+    dscp_ecn: u8,
     payload: &[u8],
     csum: ChecksumMode,
 ) -> usize {
@@ -114,7 +136,7 @@ pub fn write_ip_udp_into(
             ipv4_id,
             true,
             ttl,
-            0,
+            dscp_ecn,
             csum,
         );
     } else {
@@ -125,7 +147,7 @@ pub fn write_ip_udp_into(
             IP_PROTO_UDP,
             udp_len,
             ttl,
-            0,
+            dscp_ecn,
         );
     }
 

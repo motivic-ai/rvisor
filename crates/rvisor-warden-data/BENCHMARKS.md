@@ -672,3 +672,102 @@ trial 1 (unix first) shm=BenchSample { ping_p50_us: 0.611, ping_p99_us: 0.721, p
 trial 2 (shm first)  shm=BenchSample { ping_p50_us: 0.611, ping_p99_us: 0.921, ping_mean_us: 0.7026335, ring_b64_mmsgs_s: 6.758649064328399, ring_b64_mib_s: 412.5152016802001, ring_b256_mmsgs_s: 7.0360884273605775, ring_b256_mib_s: 429.4487565527696, queue_b64_mmsgs_s: 3.6159652776934212, queue_b64_mib_s: 220.7010057185926 }
 trial 2 (shm first)  unix=BenchSample { ping_p50_us: 24.646, ping_p99_us: 68.618, ping_mean_us: 25.015022500000004, ring_b64_mmsgs_s: 0.7041306570764658, ring_b64_mib_s: 42.97672467507726, ring_b256_mmsgs_s: 2.351924142214679, ring_b256_mib_s: 143.55005750822016, queue_b64_mmsgs_s: 0.5634495845010514, queue_b64_mib_s: 34.390233429019254 }
 ```
+
+## Python SDK 3-column scoreboard (`native Linux` | `runsc --platform=systrap` | `rvisor --platform=systrap` | `rvisor worker-relay`)
+
+### What it measures
+
+Runs the exact same stock Ubuntu `/usr/bin/python3` (`Python 3.12.3`) and `rvisor` Python SDK (`python/src/rvisor/data.py` + `data_client.py`) script (`/app/bench_guest.py`) from the exact same staged Ubuntu Python rootfs across four columns in rotated order over 3 trials, with a fresh in-memory server process per run:
+
+- **`native Linux`**: host `/usr/bin/python3` connecting directly to `rvisor-infra-data` (`DataServer`) over a Unix socket (`unix://...`).
+- **`runsc --platform=systrap`**: gVisor `runsc` (`--rootless --network=none --ignore-cgroups --platform=systrap --host-uds=open do -root <staged>`) running `/usr/bin/python3` against the same `DataServer` Unix socket.
+- **`rvisor --platform=systrap`**: real `rvisor-warden --platform systrap --rootfs <staged> --data-socket <sock> --data-namespace py-bench`, with the Python SDK auto-detecting `file:///run/rvisor/data` (`S_ISCHR`, `DataFile` + `DataScope`).
+- **`rvisor worker-relay`**: real `rvisor-warden --platform systrap --rootfs <staged> --data-worker-socket <relay.sock> --data-namespace py-bench`, with `/run/rvisor/data` served by `WorkerRelayDataFile` over `rvisor-ring` shared memory to `WorkerDataDaemon` (Ring and Queue; Dict/Counter/Lock are regional-only and marked `—`).
+
+### Command
+
+```
+cargo build --release -p rvisor-warden && timeout 300 cargo bench -p rvisor-warden-data --bench python_data_3col
+```
+
+### Environment
+
+- Branch `data-p23-ubuntu-python-e2e` (base commit `8a612d9fb`), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` / `bench` profile (optimised).
+- `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap`.
+- Stock Ubuntu `/usr/bin/python3` (`Python 3.12.3`).
+- AMD Ryzen 9 9950X3D 16-Core Processor (32 threads), 78 GiB RAM, `x86_64`, Linux `6.18.58.1-microsoft-standard-WSL2`.
+
+### Results (3 rotated trials, median [min-max])
+
+| metric | native Linux | runsc --platform=systrap | rvisor --platform=systrap | rvisor worker-relay |
+|---|---:|---:|---:|---:|
+| Dict put (ops/s) | 8770.1 [7347.0-9204.5] | 2529.3 [2202.9-2626.4] | 5195.4 [4784.2-5258.6] | — |
+| Dict put p50 (us) | 106.0 [105.8-127.8] | 387.3 [360.3-443.7] | 192.2 [183.5-214.6] | — |
+| Dict put p99 (us) | 199.7 [164.3-218.4] | 687.5 [623.0-719.0] | 319.5 [304.7-323.1] | — |
+| Dict get (ops/s) | 8793.7 [7096.7-9394.5] | 2705.1 [2496.2-2722.9] | 5167.5 [4854.1-5413.4] | — |
+| Dict get p50 (us) | 107.4 [101.0-139.5] | 353.5 [351.8-380.1] | 191.4 [169.7-204.1] | — |
+| Dict get p99 (us) | 197.2 [170.3-211.6] | 633.7 [580.9-654.3] | 306.0 [298.1-320.2] | — |
+| Ring append B=64 (msgs/s) | 447634.4 [381094.0-483114.1] | 134826.2 [111147.3-143988.7] | 302772.4 [286761.9-310949.1] | 503739.3 [406764.0-529851.1] |
+| Queue put+get+ack (msgs/s) | 76897.7 [61871.3-79511.7] | 22576.2 [18298.1-25061.4] | 49455.5 [47042.5-51722.7] | 85173.3 [75181.3-87446.5] |
+| Counter add (ops/s) | 9593.7 [8853.8-10134.3] | 2781.8 [2183.1-2917.0] | 5495.8 [5096.1-5682.0] | — |
+| Counter add p50 (us) | 99.7 [95.5-106.2] | 347.5 [331.8-420.4] | 173.8 [163.5-190.8] | — |
+| Counter add p99 (us) | 165.9 [129.9-170.9] | 574.4 [557.5-915.7] | 273.1 [253.5-360.2] | — |
+| Lock acq+rel (ops/s) | 4314.6 [3848.0-4599.7] | 1380.3 [1168.2-1394.5] | 2527.6 [2099.9-2634.3] | — |
+| Lock acq+rel p50 (us) | 222.4 [210.4-249.4] | 704.9 [702.2-812.4] | 400.6 [383.4-479.9] | — |
+| Lock acq+rel p99 (us) | 330.6 [302.2-446.7] | 1211.9 [986.0-1413.1] | 546.8 [531.5-683.7] | — |
+
+### Key takeaways
+
+- Across every primitive with completely disjoint min–max spreads, `rvisor --platform=systrap` over `/run/rvisor/data` (`DataFile` + `DataScope`) outperforms `runsc --platform=systrap` by **1.83×–2.25×** in throughput and cuts p50/p99 latency by roughly **2×** (e.g., Dict put p50 `192.2 us` vs `387.3 us`; p99 `319.5 us` vs `687.5 us`).
+- On the same-worker shared-memory fast path (`rvisor worker-relay` via `WorkerRelayDataFile` + `rvisor-ring`), Python SDK Ring append (`503.7k msgs/s`) and Queue put+get+ack (`85.2k msgs/s`) outperform `runsc --platform=systrap` by **3.74×–3.77×** (disjoint spreads) and exceed native Linux over Unix sockets (`447.6k` and `76.9k msgs/s`) at median (overlapping spreads).
+
+### Raw output
+
+```text
+=== Python SDK data primitives: native Linux | runsc | rvisor | rvisor worker-relay ===
+guest: stock Ubuntu /usr/bin/python3 (Python 3.12.3) + rvisor Python SDK (same staged rootfs & /app/bench_guest.py in every column)
+server: fresh in-memory rvisor-infra-data DataServer (or WorkerDataDaemon for worker-relay) per run
+workload: Dict put/get (500 iters, 64B) | Ring append (200x64 msgs, 64B) | Queue put+get+ack (100x32 msgs, 64B) | Counter add (500 iters) | Lock acq+rel (200 iters)
+runsc: runsc (runsc version release-20261123.2; spec: 1.2.1)
+warden: target/release/rvisor-warden
+host load average at start: 6.44 3.27 3.07 2/1076 1733031
+
+order seed: 1796062533452974975 (set RVISOR_PY_BENCH_SEED to repeat it)
+trial 1 order: rvisor worker-relay -> rvisor --platform=systrap -> native Linux -> runsc --platform=systrap
+  trial 1 | rvisor worker-relay        | Ring append B=64 (msgs/s)=529851.1 | Queue put+get+ack (msgs/s)=87446.5
+  trial 1 | rvisor --platform=systrap  | Dict put (ops/s)=5258.6 | Dict put p50 (us)=183.5 | Dict put p99 (us)=323.1 | Dict get (ops/s)=5413.4 | Dict get p50 (us)=169.7 | Dict get p99 (us)=298.1 | Ring append B=64 (msgs/s)=302772.4 | Queue put+get+ack (msgs/s)=51722.7 | Counter add (ops/s)=5682.0 | Counter add p50 (us)=163.5 | Counter add p99 (us)=253.5 | Lock acq+rel (ops/s)=2634.3 | Lock acq+rel p50 (us)=383.4 | Lock acq+rel p99 (us)=531.5
+  trial 1 | native Linux               | Dict put (ops/s)=9204.5 | Dict put p50 (us)=105.8 | Dict put p99 (us)=164.3 | Dict get (ops/s)=9394.5 | Dict get p50 (us)=101.0 | Dict get p99 (us)=197.2 | Ring append B=64 (msgs/s)=483114.1 | Queue put+get+ack (msgs/s)=79511.7 | Counter add (ops/s)=10134.3 | Counter add p50 (us)=95.5 | Counter add p99 (us)=129.9 | Lock acq+rel (ops/s)=4599.7 | Lock acq+rel p50 (us)=210.4 | Lock acq+rel p99 (us)=302.2
+  trial 1 | runsc --platform=systrap   | Dict put (ops/s)=2626.4 | Dict put p50 (us)=360.3 | Dict put p99 (us)=687.5 | Dict get (ops/s)=2496.2 | Dict get p50 (us)=380.1 | Dict get p99 (us)=654.3 | Ring append B=64 (msgs/s)=143988.7 | Queue put+get+ack (msgs/s)=25061.4 | Counter add (ops/s)=2183.1 | Counter add p50 (us)=420.4 | Counter add p99 (us)=915.7 | Lock acq+rel (ops/s)=1168.2 | Lock acq+rel p50 (us)=812.4 | Lock acq+rel p99 (us)=1413.1
+
+trial 2 order: rvisor --platform=systrap -> native Linux -> runsc --platform=systrap -> rvisor worker-relay
+  trial 2 | rvisor --platform=systrap  | Dict put (ops/s)=4784.2 | Dict put p50 (us)=214.6 | Dict put p99 (us)=319.5 | Dict get (ops/s)=4854.1 | Dict get p50 (us)=204.1 | Dict get p99 (us)=306.0 | Ring append B=64 (msgs/s)=286761.9 | Queue put+get+ack (msgs/s)=47042.5 | Counter add (ops/s)=5096.1 | Counter add p50 (us)=190.8 | Counter add p99 (us)=360.2 | Lock acq+rel (ops/s)=2099.9 | Lock acq+rel p50 (us)=479.9 | Lock acq+rel p99 (us)=683.7
+  trial 2 | native Linux               | Dict put (ops/s)=8770.1 | Dict put p50 (us)=106.0 | Dict put p99 (us)=199.7 | Dict get (ops/s)=8793.7 | Dict get p50 (us)=107.4 | Dict get p99 (us)=170.3 | Ring append B=64 (msgs/s)=447634.4 | Queue put+get+ack (msgs/s)=76897.7 | Counter add (ops/s)=9593.7 | Counter add p50 (us)=99.7 | Counter add p99 (us)=165.9 | Lock acq+rel (ops/s)=4314.6 | Lock acq+rel p50 (us)=222.4 | Lock acq+rel p99 (us)=330.6
+  trial 2 | runsc --platform=systrap   | Dict put (ops/s)=2202.9 | Dict put p50 (us)=443.7 | Dict put p99 (us)=719.0 | Dict get (ops/s)=2705.1 | Dict get p50 (us)=353.5 | Dict get p99 (us)=580.9 | Ring append B=64 (msgs/s)=111147.3 | Queue put+get+ack (msgs/s)=18298.1 | Counter add (ops/s)=2781.8 | Counter add p50 (us)=347.5 | Counter add p99 (us)=557.5 | Lock acq+rel (ops/s)=1380.3 | Lock acq+rel p50 (us)=704.9 | Lock acq+rel p99 (us)=1211.9
+  trial 2 | rvisor worker-relay        | Ring append B=64 (msgs/s)=406764.0 | Queue put+get+ack (msgs/s)=75181.3
+
+trial 3 order: native Linux -> runsc --platform=systrap -> rvisor worker-relay -> rvisor --platform=systrap
+  trial 3 | native Linux               | Dict put (ops/s)=7347.0 | Dict put p50 (us)=127.8 | Dict put p99 (us)=218.4 | Dict get (ops/s)=7096.7 | Dict get p50 (us)=139.5 | Dict get p99 (us)=211.6 | Ring append B=64 (msgs/s)=381094.0 | Queue put+get+ack (msgs/s)=61871.3 | Counter add (ops/s)=8853.8 | Counter add p50 (us)=106.2 | Counter add p99 (us)=170.9 | Lock acq+rel (ops/s)=3848.0 | Lock acq+rel p50 (us)=249.4 | Lock acq+rel p99 (us)=446.7
+  trial 3 | runsc --platform=systrap   | Dict put (ops/s)=2529.3 | Dict put p50 (us)=387.3 | Dict put p99 (us)=623.0 | Dict get (ops/s)=2722.9 | Dict get p50 (us)=351.8 | Dict get p99 (us)=633.7 | Ring append B=64 (msgs/s)=134826.2 | Queue put+get+ack (msgs/s)=22576.2 | Counter add (ops/s)=2917.0 | Counter add p50 (us)=331.8 | Counter add p99 (us)=574.4 | Lock acq+rel (ops/s)=1394.5 | Lock acq+rel p50 (us)=702.2 | Lock acq+rel p99 (us)=986.0
+  trial 3 | rvisor worker-relay        | Ring append B=64 (msgs/s)=503739.3 | Queue put+get+ack (msgs/s)=85173.3
+  trial 3 | rvisor --platform=systrap  | Dict put (ops/s)=5195.4 | Dict put p50 (us)=192.2 | Dict put p99 (us)=304.7 | Dict get (ops/s)=5167.5 | Dict get p50 (us)=191.4 | Dict get p99 (us)=320.2 | Ring append B=64 (msgs/s)=310949.1 | Queue put+get+ack (msgs/s)=49455.5 | Counter add (ops/s)=5495.8 | Counter add p50 (us)=173.8 | Counter add p99 (us)=273.1 | Lock acq+rel (ops/s)=2527.6 | Lock acq+rel p50 (us)=400.6 | Lock acq+rel p99 (us)=546.8
+
+=== Summary: median [min-max] over 3 trials ===
+| metric                       | native Linux | runsc --platform=systrap | rvisor --platform=systrap | rvisor worker-relay |
+|---|---|---|---|---|
+| Dict put (ops/s)             | 8770.1 [7347.0-9204.5] | 2529.3 [2202.9-2626.4] | 5195.4 [4784.2-5258.6] | — |
+| Dict put p50 (us)            | 106.0 [105.8-127.8] | 387.3 [360.3-443.7] | 192.2 [183.5-214.6] | — |
+| Dict put p99 (us)            | 199.7 [164.3-218.4] | 687.5 [623.0-719.0] | 319.5 [304.7-323.1] | — |
+| Dict get (ops/s)             | 8793.7 [7096.7-9394.5] | 2705.1 [2496.2-2722.9] | 5167.5 [4854.1-5413.4] | — |
+| Dict get p50 (us)            | 107.4 [101.0-139.5] | 353.5 [351.8-380.1] | 191.4 [169.7-204.1] | — |
+| Dict get p99 (us)            | 197.2 [170.3-211.6] | 633.7 [580.9-654.3] | 306.0 [298.1-320.2] | — |
+| Ring append B=64 (msgs/s)    | 447634.4 [381094.0-483114.1] | 134826.2 [111147.3-143988.7] | 302772.4 [286761.9-310949.1] | 503739.3 [406764.0-529851.1] |
+| Queue put+get+ack (msgs/s)   | 76897.7 [61871.3-79511.7] | 22576.2 [18298.1-25061.4] | 49455.5 [47042.5-51722.7] | 85173.3 [75181.3-87446.5] |
+| Counter add (ops/s)          | 9593.7 [8853.8-10134.3] | 2781.8 [2183.1-2917.0] | 5495.8 [5096.1-5682.0] | — |
+| Counter add p50 (us)         | 99.7 [95.5-106.2] | 347.5 [331.8-420.4] | 173.8 [163.5-190.8] | — |
+| Counter add p99 (us)         | 165.9 [129.9-170.9] | 574.4 [557.5-915.7] | 273.1 [253.5-360.2] | — |
+| Lock acq+rel (ops/s)         | 4314.6 [3848.0-4599.7] | 1380.3 [1168.2-1394.5] | 2527.6 [2099.9-2634.3] | — |
+| Lock acq+rel p50 (us)        | 222.4 [210.4-249.4] | 704.9 [702.2-812.4] | 400.6 [383.4-479.9] | — |
+| Lock acq+rel p99 (us)        | 330.6 [302.2-446.7] | 1211.9 [986.0-1413.1] | 546.8 [531.5-683.7] | — |
+Note: rvisor worker-relay (WorkerRelayDataFile over rvisor-ring shared memory) serves Ring and Queue; Dict/Counter/Lock are regional-only.
+host load average at end: 5.90 3.26 3.07 3/1140 1734803
+```

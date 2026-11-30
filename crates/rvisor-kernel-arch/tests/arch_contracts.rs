@@ -4,7 +4,11 @@ use core::mem::{align_of, size_of};
 use rvisor_kernel_arch::arm64::{
     ARM64_LAYOUT, Arm64, CpuFeatures, DEFAULT_FP_LAYOUT, FpState, GeneralRegs, Regs, UserPtRegs,
 };
-use rvisor_kernel_arch::{Arch, FpStateLayout};
+use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
+use rvisor_kernel_arch::{
+    AddressRange, AddressSpaceLayout, Arch, FpStateLayout, VDSO_CODE_PAGE_OFFSET,
+    VDSO_GUARD_PAGE_OFFSET, VDSO_VVAR_PAGE_OFFSET,
+};
 
 #[test]
 fn arm64_reg_layouts_match_linux_uapi() {
@@ -76,4 +80,45 @@ fn rule_h2_arm64_layout_invariants() {
     assert!(l.user_mappable.contains(l.default_pie_base));
     assert!(l.default_pie_base < l.default_mmap_top);
     assert!(l.default_mmap_top < l.default_stack_top);
+}
+
+#[test]
+fn rule_h2_vdso_window_page_helpers() {
+    assert_eq!(VDSO_GUARD_PAGE_OFFSET, 1);
+    assert_eq!(VDSO_VVAR_PAGE_OFFSET, 2);
+    assert_eq!(VDSO_CODE_PAGE_OFFSET, 3);
+
+    for l in [ARM64_LAYOUT, X86_64_LAYOUT] {
+        let tramp = l.sigreturn_trampoline_page;
+        let guard = l.vdso_guard_page().expect("vdso guard page");
+        let vvar = l.vvar_page().expect("vvar page");
+        let vdso = l.vdso_page().expect("vdso page");
+
+        assert_eq!(guard - tramp, l.page_size);
+        assert_eq!(vvar - tramp, 2 * l.page_size);
+        assert_eq!(vdso - vvar, l.page_size);
+
+        for addr in [guard, vvar, vdso] {
+            assert_eq!(addr % l.page_size, 0);
+            assert_ne!(addr, tramp);
+            assert!(l.vdso_reserved.contains_range(addr, l.page_size));
+            assert!(!l.is_user_mappable(addr, l.page_size));
+            assert!(l.overlaps_reserved(addr, l.page_size));
+        }
+        assert_ne!(guard, vvar);
+        assert_ne!(guard, vdso);
+        assert_ne!(vvar, vdso);
+    }
+
+    // A layout whose vdso_reserved window is too small returns None for pages that do not fit.
+    let small = AddressSpaceLayout {
+        vdso_reserved: AddressRange::new(
+            ARM64_LAYOUT.sigreturn_trampoline_page,
+            ARM64_LAYOUT.sigreturn_trampoline_page + 2 * ARM64_LAYOUT.page_size,
+        ),
+        ..ARM64_LAYOUT
+    };
+    assert!(small.vdso_guard_page().is_some());
+    assert_eq!(small.vvar_page(), None);
+    assert_eq!(small.vdso_page(), None);
 }

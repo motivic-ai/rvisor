@@ -6,7 +6,7 @@ use rvisor_kernel_fs::PollEvents;
 use rvisor_kernel_net::abi::MsgFlags;
 
 use crate::sys::_sock::{
-    ARM64_SYS_RECVFROM, MAX_SOCK_IO, fd_from_arg, require_net, retry_fd_blocking,
+    ARM64_SYS_RECVFROM, MAX_SOCK_IO, MSG_ERRQUEUE, fd_from_arg, require_net, retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -44,7 +44,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return Errno::EFAULT.into();
     }
     let mut buf = vec![0u8; len];
-    let dontwait = flags.contains(MsgFlags::DONTWAIT);
+    let dontwait = flags.contains(MsgFlags::DONTWAIT) || (flags.bits() & MSG_ERRQUEUE) != 0;
 
     let (n, src_addr, _out_flags) =
         match retry_fd_blocking(ctx, fd, PollEvents::IN, dontwait, |ctx| {

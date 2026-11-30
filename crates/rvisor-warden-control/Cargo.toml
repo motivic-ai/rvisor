@@ -11,5 +11,8 @@ readme.workspace = true
 rvisor-protocol = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [lints]
 workspace = true

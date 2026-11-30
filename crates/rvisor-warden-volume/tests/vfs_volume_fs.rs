@@ -11,10 +11,10 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::FsContext;
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
-    FdTable, MemFs, MountFlags, OpenFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, SeekFrom, UtimeSpec,
-    Vfs,
+    FdTable, MemFs, MountFlags, OpenFlags, RENAME_EXCHANGE, RENAME_NOREPLACE, S_IFDIR, S_IFIFO,
+    S_IFLNK, S_IFMT, S_IFREG, SeekFrom, UtimeSpec, Vfs,
 };
-use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
 };
@@ -2459,4 +2459,1089 @@ fn plain_close_publishes_without_sync_durable_whereas_sync_file_calls_sync_durab
     assert_eq!(sb_b.read_all(rfd2), b"durable-fsync-v2");
     sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd2).unwrap();
     assert!(handle_a.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free assertion + RPC recording + fault-injecting transport wrapper
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RpcTag {
+    Create,
+    Mkdir,
+    Unlink,
+    Rename,
+    Setattr,
+    Truncate,
+    Publish,
+    PublishDirBatch,
+    Other,
+}
+
+fn classify_request(req: &VolumeRequest) -> RpcTag {
+    match req {
+        VolumeRequest::Create { .. } => RpcTag::Create,
+        VolumeRequest::Mkdir { .. } => RpcTag::Mkdir,
+        VolumeRequest::Unlink { .. } => RpcTag::Unlink,
+        VolumeRequest::Rename { .. } => RpcTag::Rename,
+        VolumeRequest::Setattr { .. } => RpcTag::Setattr,
+        VolumeRequest::Truncate { .. } => RpcTag::Truncate,
+        VolumeRequest::Publish { .. } => RpcTag::Publish,
+        VolumeRequest::PublishDirBatch { .. } => RpcTag::PublishDirBatch,
+        _ => RpcTag::Other,
+    }
+}
+
+struct CheckedTransport {
+    server: Arc<SharedMockVolumeServer>,
+    rpcs: Mutex<Vec<RpcTag>>,
+    next_fault: Mutex<Option<(RpcTag, VolumeClientError)>>,
+}
+
+impl CheckedTransport {
+    fn new(server: Arc<SharedMockVolumeServer>) -> Arc<Self> {
+        Arc::new(Self {
+            server,
+            rpcs: Mutex::new(Vec::new()),
+            next_fault: Mutex::new(None),
+        })
+    }
+
+    fn inject_fault(&self, tag: RpcTag, err: VolumeClientError) {
+        *self.next_fault.lock().unwrap() = Some((tag, err));
+    }
+
+    fn take_rpcs(&self) -> Vec<RpcTag> {
+        core::mem::take(&mut *self.rpcs.lock().unwrap())
+    }
+}
+
+struct SharedCheckedTransport(Arc<CheckedTransport>);
+
+impl VolumeTransport for SharedCheckedTransport {
+    fn send_request(
+        &self,
+        envelope: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "VolumeFs must never hold VFS/table locks across volume RPC {:?}",
+            classify_request(&envelope.request)
+        );
+        let tag = classify_request(&envelope.request);
+        self.0.rpcs.lock().unwrap().push(tag);
+        {
+            let mut fault = self.0.next_fault.lock().unwrap();
+            if fault
+                .as_ref()
+                .is_some_and(|(fault_tag, _)| *fault_tag == tag)
+            {
+                let (_, err) = fault.take().unwrap();
+                return Err(err);
+            }
+        }
+        self.0.server.handle(envelope)
+    }
+
+    fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "VolumeFs must never hold VFS/table locks during drain_recalls"
+        );
+        Ok(Vec::new())
+    }
+}
+
+fn mount_checked_volume(
+    sb: &SandboxVfs,
+    mount_path: &[u8],
+    transport: Arc<CheckedTransport>,
+    blobs: &Arc<MockBlobStore>,
+    volume_id: VolumeId,
+    job_id: JobId,
+    acquire_root_dir_lease: bool,
+) -> VolumeFsHandle {
+    sb.vfs.mkdir(&sb.thread, sb.ctx, mount_path, 0o755).unwrap();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(volume_id, job_id, PlacementEpoch(1)),
+        SharedCheckedTransport(transport),
+        Arc::clone(blobs),
+        Arc::clone(blobs),
+    )
+    .unwrap();
+    if acquire_root_dir_lease {
+        mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    }
+    VolumeFs::mount_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        mount_path,
+        mount,
+        MountFlags::EMPTY,
+    )
+    .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: Vfs::fsync and Vfs::fdatasync (Issue #884)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vfs_fsync_and_fdatasync_flush_dirty_writes_and_propagate_errors() {
+    let server = SharedMockVolumeServer::new(1201);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let transport_a = CheckedTransport::new(Arc::clone(&server));
+    let handle_a = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport_a),
+        &blobs,
+        1201,
+        JobId::new(12, 1),
+        true,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1201, JobId::new(12, 2));
+
+    // 1. Create file under dir-lease, write dirty bytes, call Vfs::fsync(datasync=false).
+    // Must flush dir-lease batch, publish dirty bytes, call sync_durable(), and make data
+    // immediately visible to sandbox B BEFORE close().
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/wal.log",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd, b"frame-1-durable")
+            .unwrap(),
+        15
+    );
+    assert_eq!(server.publish_dir_batch_count(), 0);
+    assert_eq!(blobs.sync_durable_count(), 0);
+
+    let _ = transport_a.take_rpcs();
+    sb_a.vfs
+        .fsync(&sb_a.thread, &sb_a.fds, fd as i32, false)
+        .unwrap();
+    let rpcs = transport_a.take_rpcs();
+    assert!(
+        rpcs.contains(&RpcTag::PublishDirBatch),
+        "fsync on unpublished dir-lease file must flush dir batch: {rpcs:?}"
+    );
+    assert_eq!(blobs.sync_durable_count(), 1);
+    assert_eq!(
+        sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, fd).unwrap().size,
+        15
+    );
+
+    // Sandbox B sees frame-1-durable while Sandbox A still holds fd open.
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/wal.log",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), b"frame-1-durable");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+
+    // 2. Append more bytes and call Vfs::fsync(datasync=true) (fdatasync).
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd, b"+frame-2")
+            .unwrap(),
+        8
+    );
+    let _ = transport_a.take_rpcs();
+    sb_a.vfs
+        .fsync(&sb_a.thread, &sb_a.fds, fd as i32, true)
+        .unwrap();
+    let rpcs = transport_a.take_rpcs();
+    assert!(
+        rpcs.contains(&RpcTag::Publish),
+        "fdatasync on published file with dirty bytes must issue Publish RPC: {rpcs:?}"
+    );
+    assert_eq!(blobs.sync_durable_count(), 2);
+    assert_eq!(
+        sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, fd).unwrap().size,
+        23
+    );
+
+    let rfd2 = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/wal.log",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd2), b"frame-1-durable+frame-2");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd2).unwrap();
+
+    // 3. Error propagation from Vfs::fsync: QuotaExceeded -> ENOSPC, Disconnected -> EIO.
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd, b"+err1")
+            .unwrap(),
+        5
+    );
+    transport_a.inject_fault(
+        RpcTag::Publish,
+        VolumeClientError::QuotaExceeded("quota full".into()),
+    );
+    assert_eq!(
+        sb_a.vfs.fsync(&sb_a.thread, &sb_a.fds, fd as i32, false),
+        Err(Errno::ENOSPC)
+    );
+
+    transport_a.inject_fault(
+        RpcTag::Publish,
+        VolumeClientError::BlobIo("backing I/O error".into()),
+    );
+    assert_eq!(
+        sb_a.vfs.fsync(&sb_a.thread, &sb_a.fds, fd as i32, true),
+        Err(Errno::EIO)
+    );
+
+    // Recovery: subsequent fsync succeeds and flushes the dirty bytes.
+    sb_a.vfs
+        .fsync(&sb_a.thread, &sb_a.fds, fd as i32, false)
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+
+    // 4. O_PATH fd on VolumeFs rejected with EBADF.
+    let opath_fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/wal.log",
+            OpenFlags::PATH,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .fsync(&sb_a.thread, &sb_a.fds, opath_fd as i32, false),
+        Err(Errno::EBADF)
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, opath_fd).unwrap();
+    assert!(handle_a.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: Lock-free fallible FsBacking mutation hooks (Issue #719)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn backing_mutation_hooks_run_lock_free_and_propagate_errors_without_phantom_dentries() {
+    let server = SharedMockVolumeServer::new(1301);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1301,
+        JobId::new(13, 1),
+        false,
+    );
+
+    // 1. Create failure (QuotaExceeded -> ENOSPC): no phantom dentry left in VFS.
+    transport.inject_fault(
+        RpcTag::Create,
+        VolumeClientError::QuotaExceeded("volume full".into()),
+    );
+    assert_eq!(
+        sb.vfs.open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/no_space.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        ),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/no_space.txt"),
+        Err(Errno::ENOENT)
+    );
+
+    // 2. Mkdir failure (QuotaExceeded -> ENOSPC): no phantom directory left in VFS.
+    transport.inject_fault(
+        RpcTag::Mkdir,
+        VolumeClientError::QuotaExceeded("inode quota".into()),
+    );
+    assert_eq!(
+        sb.vfs
+            .mkdir(&sb.thread, sb.ctx, b"/vol/no_space_dir", 0o755),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/no_space_dir"),
+        Err(Errno::ENOENT)
+    );
+
+    // 3. Special file mknod (FIFO) rejected with EOPNOTSUPP without phantom dentry.
+    assert_eq!(
+        sb.vfs
+            .mknod(&sb.thread, sb.ctx, b"/vol/my_fifo", S_IFIFO | 0o644, 0),
+        Err(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/my_fifo"),
+        Err(Errno::ENOENT)
+    );
+
+    // 4. Create valid file + directory (CheckedTransport asserts held_lock_count() == 0 on every RPC).
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/a.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd, b"0123456789")
+        .unwrap();
+    sb.vfs.fsync(&sb.thread, &sb.fds, fd as i32, false).unwrap();
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/dir", 0o755)
+        .unwrap();
+
+    // 5. Unlink / rmdir / rename failures (PermissionDenied -> EACCES): entries stay intact.
+    transport.inject_fault(
+        RpcTag::Unlink,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/a.txt"),
+        Err(Errno::EACCES)
+    );
+    assert!(sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").is_ok());
+
+    transport.inject_fault(
+        RpcTag::Unlink,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/dir"),
+        Err(Errno::EACCES)
+    );
+    assert!(sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/dir").is_ok());
+
+    transport.inject_fault(
+        RpcTag::Rename,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs
+            .rename(&sb.thread, sb.ctx, b"/vol/a.txt", b"/vol/b.txt", 0),
+        Err(Errno::EACCES)
+    );
+    assert!(sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").is_ok());
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/b.txt"),
+        Err(Errno::ENOENT)
+    );
+
+    // 6. Metadata mutation failures (chmod, chown, utimens, truncate, ftruncate, O_TRUNC):
+    // exact EACCES returned and local VFS inode metadata stays untouched.
+    let before = sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").unwrap();
+
+    transport.inject_fault(
+        RpcTag::Setattr,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.chmod(&sb.thread, sb.ctx, b"/vol/a.txt", 0o600),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").unwrap().mode,
+        before.mode
+    );
+
+    transport.inject_fault(
+        RpcTag::Setattr,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs
+            .chown(&sb.thread, sb.ctx, b"/vol/a.txt", Some(1234), None, true),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").unwrap().uid,
+        before.uid
+    );
+
+    transport.inject_fault(
+        RpcTag::Setattr,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.utimens(
+            &sb.thread,
+            sb.ctx,
+            b"/vol/a.txt",
+            UtimeSpec::Set(999_000_000),
+            UtimeSpec::Set(999_000_000),
+            true,
+        ),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        sb.vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/a.txt")
+            .unwrap()
+            .mtime_ns,
+        before.mtime_ns
+    );
+
+    transport.inject_fault(
+        RpcTag::Truncate,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.truncate(&sb.thread, sb.ctx, b"/vol/a.txt", 4),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").unwrap().size,
+        10
+    );
+
+    transport.inject_fault(
+        RpcTag::Truncate,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.ftruncate(&sb.thread, &sb.fds, fd, 2),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap().size, 10);
+
+    transport.inject_fault(
+        RpcTag::Truncate,
+        VolumeClientError::PermissionDenied("denied".into()),
+    );
+    assert_eq!(
+        sb.vfs.open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/a.txt",
+            OpenFlags::WRONLY | OpenFlags::TRUNC,
+            0,
+        ),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/a.txt").unwrap().size,
+        10
+    );
+
+    // 7. Happy-path mutations succeed lock-free across all hooks.
+    sb.vfs
+        .chmod(&sb.thread, sb.ctx, b"/vol/a.txt", 0o600)
+        .unwrap();
+    sb.vfs
+        .chown(
+            &sb.thread,
+            sb.ctx,
+            b"/vol/a.txt",
+            Some(1000),
+            Some(1001),
+            true,
+        )
+        .unwrap();
+    sb.vfs
+        .utimens(
+            &sb.thread,
+            sb.ctx,
+            b"/vol/a.txt",
+            UtimeSpec::Set(500_000_000),
+            UtimeSpec::Set(600_000_000),
+            true,
+        )
+        .unwrap();
+    sb.vfs.ftruncate(&sb.thread, &sb.fds, fd, 5).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    sb.vfs
+        .rename(&sb.thread, sb.ctx, b"/vol/a.txt", b"/vol/b.txt", 0)
+        .unwrap();
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/b.txt").unwrap();
+    sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/dir").unwrap();
+
+    assert!(handle.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 14: RENAME_EXCHANGE unsupported & RENAME_NOREPLACE checks backing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_flags_exchange_unsupported_and_noreplace_checks_backing() {
+    let server = SharedMockVolumeServer::new(1401);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let transport_a = CheckedTransport::new(Arc::clone(&server));
+    let handle_a = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport_a),
+        &blobs,
+        1401,
+        JobId::new(14, 1),
+        false,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1401, JobId::new(14, 2));
+
+    let fd1 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/one.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd1, b"one")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd1).unwrap();
+
+    let fd2 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/two.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd2, b"two")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd2).unwrap();
+
+    // RENAME_EXCHANGE -> rejected by VFS on lookup-backed filesystems with EINVAL (0 RPCs),
+    // and both files remain intact.
+    let _ = transport_a.take_rpcs();
+    assert_eq!(
+        sb_a.vfs.rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/one.txt",
+            b"/vol/two.txt",
+            RENAME_EXCHANGE,
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert!(
+        !transport_a.take_rpcs().contains(&RpcTag::Rename),
+        "RENAME_EXCHANGE must not issue a Rename RPC"
+    );
+    let r1 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/one.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(r1), b"one");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, r1).unwrap();
+
+    // Sandbox B creates a remote-only target `/vol/remote_target.txt` uncached in Sandbox A.
+    let fdb = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/remote_target.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_b.vfs
+        .write(&sb_b.thread, &sb_b.fds, fdb, b"remote-dst")
+        .unwrap();
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fdb).unwrap();
+
+    // RENAME_NOREPLACE in Sandbox A must detect the remote-only target and return EEXIST.
+    assert_eq!(
+        sb_a.vfs.rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/one.txt",
+            b"/vol/remote_target.txt",
+            RENAME_NOREPLACE,
+        ),
+        Err(Errno::EEXIST)
+    );
+
+    // Source and remote target both remain intact.
+    let r_src = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/one.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(r_src), b"one");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, r_src).unwrap();
+
+    let r_dst = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/remote_target.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(r_dst), b"remote-dst");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, r_dst).unwrap();
+    assert!(handle_a.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 15: truncate / ftruncate / open(O_TRUNC) issue exactly 1 RPC each
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncate_ftruncate_and_o_trunc_issue_single_rpc_each() {
+    let server = SharedMockVolumeServer::new(1501);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1501,
+        JobId::new(15, 1),
+        false,
+    );
+
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/trunc.bin",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs.write(&sb.thread, &sb.fds, fd, &[0xAB; 64]).unwrap();
+    sb.vfs.fsync(&sb.thread, &sb.fds, fd as i32, false).unwrap();
+
+    // 1. Vfs::truncate -> exactly 1 Truncate RPC (0 Setattr RPCs).
+    let _ = transport.take_rpcs();
+    sb.vfs
+        .truncate(&sb.thread, sb.ctx, b"/vol/trunc.bin", 32)
+        .unwrap();
+    let rpcs = transport.take_rpcs();
+    let trunc_count = rpcs.iter().filter(|&&t| t == RpcTag::Truncate).count();
+    let setattr_count = rpcs.iter().filter(|&&t| t == RpcTag::Setattr).count();
+    assert_eq!(
+        trunc_count, 1,
+        "Vfs::truncate must issue 1 Truncate RPC: {rpcs:?}"
+    );
+    assert_eq!(
+        setattr_count, 0,
+        "Vfs::truncate must not issue Setattr RPC: {rpcs:?}"
+    );
+    assert_eq!(
+        sb.vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/trunc.bin")
+            .unwrap()
+            .size,
+        32
+    );
+
+    // 2. Vfs::ftruncate -> exactly 1 Truncate RPC (0 Setattr RPCs).
+    let _ = transport.take_rpcs();
+    sb.vfs.ftruncate(&sb.thread, &sb.fds, fd, 16).unwrap();
+    let rpcs = transport.take_rpcs();
+    let trunc_count = rpcs.iter().filter(|&&t| t == RpcTag::Truncate).count();
+    let setattr_count = rpcs.iter().filter(|&&t| t == RpcTag::Setattr).count();
+    assert_eq!(
+        trunc_count, 1,
+        "Vfs::ftruncate must issue 1 Truncate RPC: {rpcs:?}"
+    );
+    assert_eq!(
+        setattr_count, 0,
+        "Vfs::ftruncate must not issue Setattr RPC: {rpcs:?}"
+    );
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap().size, 16);
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+
+    // 3. Vfs::open(O_TRUNC) -> exactly 1 Truncate RPC (0 Setattr RPCs).
+    let _ = transport.take_rpcs();
+    let fd2 = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/trunc.bin",
+            OpenFlags::WRONLY | OpenFlags::TRUNC,
+            0,
+        )
+        .unwrap();
+    let rpcs = transport.take_rpcs();
+    let trunc_count = rpcs.iter().filter(|&&t| t == RpcTag::Truncate).count();
+    let setattr_count = rpcs.iter().filter(|&&t| t == RpcTag::Setattr).count();
+    assert_eq!(
+        trunc_count, 1,
+        "open(O_TRUNC) must issue 1 Truncate RPC: {rpcs:?}"
+    );
+    assert_eq!(
+        setattr_count, 0,
+        "open(O_TRUNC) must not issue Setattr RPC: {rpcs:?}"
+    );
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, fd2).unwrap().size, 0);
+    sb.vfs.close(&sb.thread, &sb.fds, fd2).unwrap();
+    assert!(handle.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 16: Local-only symlinks (symlink, readlink, rename, unlink) emit zero mutation RPCs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_symlinks_lifecycle_without_spurious_volume_rpcs() {
+    let server = SharedMockVolumeServer::new(1601);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1601,
+        JobId::new(16, 1),
+        false,
+    );
+
+    let _ = transport.take_rpcs();
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"target.txt", b"/vol/sym_a")
+        .unwrap();
+    assert_eq!(
+        sb.vfs.readlink(&sb.thread, sb.ctx, b"/vol/sym_a").unwrap(),
+        b"target.txt"
+    );
+    sb.vfs
+        .rename(&sb.thread, sb.ctx, b"/vol/sym_a", b"/vol/sym_b", 0)
+        .unwrap();
+    assert_eq!(
+        sb.vfs.readlink(&sb.thread, sb.ctx, b"/vol/sym_b").unwrap(),
+        b"target.txt"
+    );
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/sym_b").unwrap();
+    assert_eq!(
+        sb.vfs.lstat(&sb.thread, sb.ctx, b"/vol/sym_b"),
+        Err(Errno::ENOENT)
+    );
+
+    let rpcs = transport.take_rpcs();
+    assert!(
+        !rpcs.iter().any(|t| matches!(
+            t,
+            RpcTag::Create | RpcTag::Mkdir | RpcTag::Rename | RpcTag::Unlink | RpcTag::Setattr
+        )),
+        "local symlink lifecycle must not emit mutating volume RPCs: {rpcs:?}"
+    );
+    assert!(handle.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 17: Local symlink rename overwriting real file / symlink & real file overwriting symlink
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_symlink_and_real_file_cross_overwrites_stay_consistent() {
+    let server = SharedMockVolumeServer::new(1701);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+
+    let transport_a = CheckedTransport::new(Arc::clone(&server));
+    let handle_a = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport_a),
+        &blobs,
+        1701,
+        JobId::new(17, 1),
+        false,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1701, JobId::new(17, 2));
+
+    // 1. rename(local_symlink, real_file): must unlink the replaced real volume file on the
+    //    server (no ghost file visible to Sandbox B) and clean up replaced_ino locally.
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/real_victim.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd, b"victim-bytes")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+
+    sb_a.vfs
+        .symlink(&sb_a.thread, sb_a.ctx, b"new-target", b"/vol/sym_src")
+        .unwrap();
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/sym_src",
+            b"/vol/real_victim.txt",
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        sb_a.vfs
+            .readlink(&sb_a.thread, sb_a.ctx, b"/vol/real_victim.txt")
+            .unwrap(),
+        b"new-target"
+    );
+    assert_eq!(
+        sb_b.vfs
+            .stat(&sb_b.thread, sb_b.ctx, b"/vol/real_victim.txt"),
+        Err(Errno::ENOENT),
+        "overwritten real volume file must be unlinked on the server"
+    );
+
+    // 2. rename(local_symlink_1, local_symlink_2): replaces destination symlink cleanly.
+    sb_a.vfs
+        .symlink(&sb_a.thread, sb_a.ctx, b"sym2-target", b"/vol/sym_2")
+        .unwrap();
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/sym_2",
+            b"/vol/real_victim.txt",
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_a.vfs
+            .readlink(&sb_a.thread, sb_a.ctx, b"/vol/real_victim.txt")
+            .unwrap(),
+        b"sym2-target"
+    );
+
+    // 3. rename(real_file, local_symlink): replaces local symlink with the real volume file,
+    //    removing the local symlink tracking so both mounts see the real file at the dst path.
+    let fd2 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/real_mover.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd2, b"mover-payload")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd2).unwrap();
+
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/real_mover.txt",
+            b"/vol/real_victim.txt",
+            0,
+        )
+        .unwrap();
+    let rfd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/real_victim.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(rfd_a), b"mover-payload");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, rfd_a).unwrap();
+
+    let rfd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/real_victim.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd_b), b"mover-payload");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd_b).unwrap();
+    assert!(handle_a.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 18: Concurrent renames to the same destination never cross-wire inode mappings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn concurrent_renames_to_same_destination_do_not_cross_wire_inodes() {
+    let server = SharedMockVolumeServer::new(1801);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1801,
+        JobId::new(18, 1),
+        false,
+    );
+
+    for round in 0..16u32 {
+        let path_a = format!("/vol/src_a_{round}.txt");
+        let path_b = format!("/vol/src_b_{round}.txt");
+        let path_dst = format!("/vol/dst_{round}.txt");
+        let payload_a = format!("payload-A-round-{round:02}");
+        let payload_b = format!("payload-B-round-{round:02}!!");
+
+        for (p, data) in [(&path_a, &payload_a), (&path_b, &payload_b)] {
+            let fd = sb
+                .vfs
+                .open(
+                    &sb.thread,
+                    sb.ctx,
+                    &sb.fds,
+                    p.as_bytes(),
+                    OpenFlags::CREAT | OpenFlags::RDWR,
+                    0o644,
+                )
+                .unwrap();
+            sb.vfs
+                .write(&sb.thread, &sb.fds, fd, data.as_bytes())
+                .unwrap();
+            sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+        }
+        let st_a = sb.vfs.stat(&sb.thread, sb.ctx, path_a.as_bytes()).unwrap();
+        let st_b = sb.vfs.stat(&sb.thread, sb.ctx, path_b.as_bytes()).unwrap();
+        assert_ne!(st_a.ino, st_b.ino);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::with_capacity(2);
+        for src in [path_a.clone(), path_b.clone()] {
+            let domain = Arc::clone(&sb.domain);
+            let vfs = Arc::clone(&sb.vfs);
+            let ctx = sb.ctx;
+            let dst = path_dst.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let thread = domain.register();
+                barrier.wait();
+                vfs.rename(&thread, ctx, src.as_bytes(), dst.as_bytes(), 0)
+            }));
+        }
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+
+        let dst_st = sb
+            .vfs
+            .stat(&sb.thread, sb.ctx, path_dst.as_bytes())
+            .unwrap();
+        let rfd = sb
+            .vfs
+            .open(
+                &sb.thread,
+                sb.ctx,
+                &sb.fds,
+                path_dst.as_bytes(),
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        let bytes = sb.read_all(rfd);
+        sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+        if dst_st.ino == st_a.ino {
+            assert_eq!(bytes, payload_a.as_bytes());
+            assert_eq!(handle.resolve_vol_ino(st_a.ino), Some(st_a.ino));
+        } else {
+            assert_eq!(dst_st.ino, st_b.ino);
+            assert_eq!(bytes, payload_b.as_bytes());
+            assert_eq!(handle.resolve_vol_ino(st_b.ino), Some(st_b.ino));
+        }
+    }
+    assert!(handle.take_last_error().is_none());
 }

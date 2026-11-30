@@ -119,8 +119,10 @@ pub const TIOCSCTTY: u64 = 0x540E;
 pub const TIOCGPGRP: u64 = 0x540F;
 pub const TIOCSPGRP: u64 = 0x5410;
 pub const TIOCOUTQ: u64 = 0x5411;
+pub const TIOCSTI: u64 = 0x5412;
 pub const TIOCGWINSZ: u64 = 0x5413;
 pub const TIOCSWINSZ: u64 = 0x5414;
+pub const TIOCMGET: u64 = 0x5415;
 pub const FIONREAD: u64 = 0x541B;
 pub const TIOCNOTTY: u64 = 0x5422;
 pub const TIOCGETD: u64 = 0x5424;
@@ -132,7 +134,19 @@ pub const TCSETSW2: u64 = 0x402C_542C;
 pub const TCSETSF2: u64 = 0x402C_542D;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
+pub const TIOCVHANGUP: u64 = 0x5437;
 pub const TIOCGPTLCK: u64 = 0x8004_5439;
+pub const TIOCGPTPEER: u64 = 0x5441;
+
+// Modem status bits (`uapi/asm-generic/termios.h`) for `TIOCMGET`.
+pub const TIOCM_LE: i32 = 0x001;
+pub const TIOCM_DTR: i32 = 0x002;
+pub const TIOCM_RTS: i32 = 0x004;
+pub const TIOCM_CTS: i32 = 0x020;
+pub const TIOCM_CAR: i32 = 0x040;
+pub const TIOCM_DSR: i32 = 0x100;
+/// Standard modem lines reported active for a PTY (`0x166`).
+pub const PTY_MODEM_BITS: i32 = TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_CAR | TIOCM_DSR;
 
 /// Standard Linux kernel `struct termios` (`36` bytes, identical on x86-64 and arm64).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -827,6 +841,7 @@ struct PtyInner {
     ldisc: LineDiscipline,
     locked: bool,
     master_open: bool,
+    hung_up: bool,
     pts_unpublished: bool,
     slave_open_count: u32,
     slave_ever_opened: bool,
@@ -862,6 +877,7 @@ impl Pty {
                 ldisc: LineDiscipline::new(),
                 locked,
                 master_open: true,
+                hung_up: false,
                 pts_unpublished: false,
                 slave_open_count: 0,
                 slave_ever_opened: false,
@@ -938,13 +954,13 @@ impl Pty {
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.ldisc.master_readable_bytes() > 0 {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         let slave_hup = inner.slave_ever_opened && inner.slave_open_count == 0;
         if slave_hup {
             ev |= PollEvents::HUP;
         } else if inner.ldisc.total_input_bytes() < PTY_BUF_CAPACITY {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
@@ -954,12 +970,12 @@ impl Pty {
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.ldisc.slave_has_readable_data() {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
-        if !inner.master_open {
+        if !inner.master_open || inner.hung_up {
             ev |= PollEvents::HUP;
         } else if inner.ldisc.master_readable_bytes() + 2 <= PTY_BUF_CAPACITY {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
@@ -980,7 +996,7 @@ impl Pty {
             if matches!(r, Ok(n) if n > 0) && inner.master_open {
                 let _ = tasks.wait_table().notify(
                     self.slave_wq,
-                    PollEvents::OUT.bits(),
+                    PollEvents::OUT.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1015,7 +1031,7 @@ impl Pty {
             if echo {
                 let _ = tasks.wait_table().notify(
                     self.master_wq,
-                    PollEvents::IN.bits(),
+                    PollEvents::IN.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1023,7 +1039,7 @@ impl Pty {
             if slave_in && inner.ldisc.slave_should_wake_readers() {
                 let _ = tasks.wait_table().notify(
                     self.slave_wq,
-                    PollEvents::IN.bits(),
+                    PollEvents::IN.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1058,12 +1074,12 @@ impl Pty {
         let res = {
             let _guard = self.lock.write();
             let mut inner = self.inner.lock().unwrap();
-            let master_open = inner.master_open;
+            let master_open = inner.master_open && !inner.hung_up;
             let r = inner.ldisc.read_slave(dst, nonblock, master_open);
             if matches!(r, Ok(n) if n > 0) {
                 let _ = tasks.wait_table().notify(
                     self.master_wq,
-                    PollEvents::OUT.bits(),
+                    PollEvents::OUT.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1093,14 +1109,14 @@ impl Pty {
         let res = {
             let _guard = self.lock.write();
             let mut inner = self.inner.lock().unwrap();
-            if !inner.master_open {
+            if !inner.master_open || inner.hung_up {
                 Err(Errno::EIO)
             } else {
                 let consumed = inner.ldisc.transmit_from_slave(src);
                 if consumed > 0 {
                     let _ = tasks.wait_table().notify(
                         self.master_wq,
-                        PollEvents::IN.bits(),
+                        PollEvents::IN.with_norm_aliases().bits(),
                         thread,
                         &mut deferred,
                     );
@@ -1344,7 +1360,9 @@ impl PtyRegistry {
             let session = std::mem::take(&mut inner.session);
             let _ = self.tasks.wait_table().notify(
                 pty.slave_wq,
-                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR).bits(),
+                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR)
+                    .with_norm_aliases()
+                    .bits(),
                 thread,
                 &mut deferred,
             );
@@ -1427,7 +1445,9 @@ impl PtyRegistry {
             if last {
                 let _ = self.tasks.wait_table().notify(
                     pty.master_wq,
-                    (PollEvents::HUP | PollEvents::IN).bits(),
+                    (PollEvents::HUP | PollEvents::IN)
+                        .with_norm_aliases()
+                        .bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1492,7 +1512,7 @@ impl PtyRegistry {
                     if inner.ldisc.slave_should_wake_readers() {
                         let _ = self.tasks.wait_table().notify(
                             pty.slave_wq,
-                            PollEvents::IN.bits(),
+                            PollEvents::IN.with_norm_aliases().bits(),
                             thread,
                             &mut deferred,
                         );
@@ -1558,7 +1578,7 @@ impl PtyRegistry {
                     if queue != 0 {
                         let _ = self.tasks.wait_table().notify(
                             pty.slave_wq,
-                            PollEvents::OUT.bits(),
+                            PollEvents::OUT.with_norm_aliases().bits(),
                             thread,
                             &mut deferred,
                         );
@@ -1612,8 +1632,9 @@ impl PtyRegistry {
     }
 
     /// `pty_id` stops being a controlling terminal (its session leader exited or
-    /// gave it up): `SIGHUP` to the foreground group, and `SIGCONT` unless `on_exit`.
-    pub fn disassociate(&self, pty_id: u64, on_exit: bool, thread: &RegisteredThread) {
+    /// gave it up): sends `SIGHUP` followed by `SIGCONT` to the foreground process
+    /// group if any.
+    pub fn disassociate(&self, pty_id: u64, _on_exit: bool, thread: &RegisteredThread) {
         let Some(pty) = self.get(pty_id) else {
             return;
         };
@@ -1625,20 +1646,108 @@ impl PtyRegistry {
             let _ = inner.ldisc.set_fg_pgrp(0);
             fg
         };
-        let mut signals = vec![SIGHUP];
-        if !on_exit {
-            signals.push(SIGCONT);
+        if fg <= 0 {
+            return;
         }
-        let events: Vec<_> = signals
-            .into_iter()
-            .map(|signo| PtySignalEvent {
+        let events = [
+            PtySignalEvent {
                 pty_index: pty.index,
                 pgrp: fg,
-                signo,
-            })
-            .collect();
+                signo: SIGHUP,
+            },
+            PtySignalEvent {
+                pty_index: pty.index,
+                pgrp: fg,
+                signo: SIGCONT,
+            },
+        ];
         let sink = self.current_sink();
         deliver_signals_unlocked(&self.tasks, thread, sink.as_ref(), &events);
+    }
+
+    /// `TIOCSTI`: push a single byte into the PTY input queue through the line
+    /// discipline (with echo, reader wakeups, and `ISIG` signal generation).
+    pub fn inject_input_byte(
+        &self,
+        pty_id: u64,
+        byte: u8,
+        thread: &RegisteredThread,
+    ) -> Result<(), Errno> {
+        let pty = self.get(pty_id).ok_or(Errno::EBADF)?;
+        let sink = self.current_sink();
+        match pty.try_write_master(&[byte], thread, &self.tasks, &self.epoll, sink.as_ref()) {
+            Ok(_) | Err(Errno::EAGAIN) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `TIOCVHANGUP`: hang up `pty_id`, disassociate its controlling session, wake
+    /// waiters with `POLLHUP`, and deliver `SIGHUP` + `SIGCONT` to the foreground
+    /// process group (and session leader if distinct). Returns the old session ID
+    /// (`0` if none) so the caller can run `session_clear_tty`.
+    pub fn vhangup(&self, pty_id: u64, thread: &RegisteredThread) -> u32 {
+        let Some(pty) = self.get(pty_id) else {
+            return 0;
+        };
+        let mut deferred = DeferredList::new();
+        let (session, fg) = {
+            let _guard = pty.lock.write();
+            let mut inner = pty.inner.lock().unwrap();
+            inner.hung_up = true;
+            let session = std::mem::take(&mut inner.session);
+            let fg = inner.ldisc.fg_pgrp();
+            let _ = inner.ldisc.set_fg_pgrp(0);
+            let _ = self.tasks.wait_table().notify(
+                pty.slave_wq,
+                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR)
+                    .with_norm_aliases()
+                    .bits(),
+                thread,
+                &mut deferred,
+            );
+            let _ = self.tasks.wait_table().notify(
+                pty.master_wq,
+                PollEvents::HUP.bits(),
+                thread,
+                &mut deferred,
+            );
+            (session, fg)
+        };
+        if !deferred.is_empty() {
+            self.epoll.drain_deferred(thread, &mut deferred);
+        }
+        pty.master_ready(PollEvents::HUP | PollEvents::IN);
+        let sink = self.current_sink();
+        if fg > 0 {
+            let events = [
+                PtySignalEvent {
+                    pty_index: pty.index,
+                    pgrp: fg,
+                    signo: SIGHUP,
+                },
+                PtySignalEvent {
+                    pty_index: pty.index,
+                    pgrp: fg,
+                    signo: SIGCONT,
+                },
+            ];
+            deliver_signals_unlocked(&self.tasks, thread, sink.as_ref(), &events);
+        }
+        if session != 0 && session as i32 != fg {
+            for signo in [SIGHUP, SIGCONT] {
+                let _ = self
+                    .tasks
+                    .kill_process(session, signo, kernel_siginfo(), thread);
+                if let Some(s) = &sink {
+                    s.on_signal(PtySignalEvent {
+                        pty_index: pty.index,
+                        pgrp: session as i32,
+                        signo,
+                    });
+                }
+            }
+        }
+        session
     }
 
     /// Linux `tty_check_change`: a task in a background process group of the

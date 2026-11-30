@@ -4,11 +4,13 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SIGTTOU;
 use rvisor_kernel_fs::{
-    FdTable, PtyIoctl, PtyIoctlResult, TCFLSH, TCGETS, TCGETS2, TCSBRK, TCSBRKP, TCSETS, TCSETS2,
-    TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC, TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPTLCK,
-    TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP,
-    TIOCSPTLCK, TIOCSWINSZ, Termios, Vfs, Winsize,
+    FdTable, O_NOCTTY, OpenFlags, PTY_MODEM_BITS, PtyIoctl, PtyIoctlResult, TCFLSH, TCGETS,
+    TCGETS2, TCSBRK, TCSBRKP, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC,
+    TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER, TIOCGSID, TIOCGWINSZ,
+    TIOCMGET, TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSTI, TIOCSWINSZ,
+    TIOCVHANGUP, Termios, Vfs, Winsize,
 };
+use rvisor_kernel_task::CAP_SYS_ADMIN;
 
 use crate::{RestartKind, SyscallCtx, SyscallOutcome};
 
@@ -36,14 +38,18 @@ pub(crate) const fn is_tty_ioctl(cmd: u64) -> bool {
             | TIOCGPGRP
             | TIOCSPGRP
             | TIOCOUTQ
+            | TIOCSTI
             | TIOCGWINSZ
             | TIOCSWINSZ
+            | TIOCMGET
             | TIOCNOTTY
             | TIOCGETD
             | TIOCGSID
             | TIOCGPTN
             | TIOCSPTLCK
+            | TIOCVHANGUP
             | TIOCGPTLCK
+            | TIOCGPTPEER
     )
 }
 
@@ -199,9 +205,19 @@ fn ioctl(
             if sid != tgid || vfs.controlling_tty(fs_ctx)?.is_some() {
                 return Err(Errno::EPERM);
             }
-            // The guest runs as root: `arg == 1` steals the terminal from its session.
-            if session != 0 && arg != 1 {
-                return Err(Errno::EPERM);
+            // Stealing a controlling terminal from another session requires `arg == 1`
+            // and `CAP_SYS_ADMIN` (Linux `tiocsctty`), and clears `ctty` from all
+            // processes in the previous session (`session_clear_tty`).
+            if session != 0 {
+                if arg != 1
+                    || !ctx
+                        .tasks
+                        .caps(ctx.owner.handle())
+                        .has_effective(CAP_SYS_ADMIN)
+                {
+                    return Err(Errno::EPERM);
+                }
+                vfs.session_clear_tty(session, Some(pty), ctx.thread);
             }
             ptys.set_session(pty, sid, pgid as i32)?;
             vfs.set_controlling_tty(fs_ctx, Some(pty)).map(|()| 0)
@@ -214,9 +230,56 @@ fn ioctl(
             let (tgid, _, sid) = ids(ctx);
             if sid == tgid {
                 ptys.disassociate(pty, false, ctx.thread);
+                vfs.session_clear_tty(sid, Some(pty), ctx.thread);
             }
             vfs.set_controlling_tty(fs_ctx, None).map(|()| 0)
         }
+        TIOCGPTPEER => {
+            if !is_master {
+                return Err(Errno::ENOTTY);
+            }
+            let flags = OpenFlags::from_bits(arg as u32);
+            let (new_fd, pty_id) = vfs.open_pty_peer(ctx.thread, fd_table, fd, flags)?;
+            if (flags.bits() & O_NOCTTY) == 0
+                && let Some(fs_ctx) = ctx.fs_ctx
+            {
+                let (tgid, pgid, sid) = ids(ctx);
+                if sid == tgid
+                    && vfs.controlling_tty(fs_ctx).ok().flatten().is_none()
+                    && ptys.session(pty_id).is_some_and(|(s, _)| s == 0)
+                {
+                    let _ = ptys.set_session(pty_id, sid, pgid as i32);
+                    let _ = vfs.set_controlling_tty(fs_ctx, Some(pty_id));
+                }
+            }
+            Ok(u64::from(new_fd))
+        }
+        TIOCSTI => {
+            if !is_ctty(ctx)
+                && !ctx
+                    .tasks
+                    .caps(ctx.owner.handle())
+                    .has_effective(CAP_SYS_ADMIN)
+            {
+                return Err(Errno::EPERM);
+            }
+            let mut byte = [0u8; 1];
+            ctx.copy_in(arg, &mut byte)?;
+            ptys.inject_input_byte(pty, byte[0], ctx.thread).map(|()| 0)
+        }
+        TIOCVHANGUP => {
+            if !ctx
+                .tasks
+                .caps(ctx.owner.handle())
+                .has_effective(CAP_SYS_ADMIN)
+            {
+                return Err(Errno::EPERM);
+            }
+            let old_session = ptys.vhangup(pty, ctx.thread);
+            vfs.session_clear_tty(old_session, Some(pty), ctx.thread);
+            Ok(0)
+        }
+        TIOCMGET => ctx.write_i32(arg, PTY_MODEM_BITS).map(|()| 0),
         _ => Err(Errno::ENOTTY),
     }
 }

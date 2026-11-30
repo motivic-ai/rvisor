@@ -25,10 +25,13 @@ pub const MAX_REVOKED_SESSIONS: usize = 16_384;
 
 /// Stored byte payload that stays inline (or zero-copy shared slice) for small values and
 /// transparently spills to content-addressed `rvisor-blob` storage for large values.
+///
+/// `Clone` is O(1) (`Arc::clone` / `Copy`) for every variant with zero bulk payload copying,
+/// enabling point-in-time frozen snapshots off the Raft actor thread.
 #[derive(Clone, Debug)]
 pub enum StoredValue {
-    /// Owned small inline bytes.
-    Inline(Vec<u8>),
+    /// Reference-counted inline bytes (`Clone` is O(1)).
+    Inline(Arc<[u8]>),
     /// Zero-copy slice into a shared frame batch buffer (eliminates per-item allocations on
     /// `RingAppend` / `QueuePut` hot paths).
     SharedSlice {
@@ -41,6 +44,26 @@ pub enum StoredValue {
 }
 
 impl StoredValue {
+    /// Construct an inline [`StoredValue`] from a borrowed byte slice.
+    #[inline]
+    pub fn from_slice(data: &[u8]) -> Self {
+        Self::Inline(Arc::from(data))
+    }
+
+    /// Construct a [`StoredValue`] from an owned `Vec<u8>` without copying the underlying buffer
+    /// when `data.len() <= u32::MAX`.
+    #[inline]
+    pub fn from_owned(data: Vec<u8>) -> Self {
+        match u32::try_from(data.len()) {
+            Ok(len) => Self::SharedSlice {
+                buf: Arc::new(data),
+                start: 0,
+                len,
+            },
+            Err(_) => Self::Inline(Arc::from(data)),
+        }
+    }
+
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
@@ -66,7 +89,7 @@ impl StoredValue {
     #[inline]
     pub fn as_inline_slice(&self) -> Option<&[u8]> {
         match self {
-            Self::Inline(v) => Some(v.as_slice()),
+            Self::Inline(v) => Some(v.as_ref()),
             Self::SharedSlice { buf, start, len } => {
                 let s = *start as usize;
                 let e = s + (*len as usize);
@@ -76,13 +99,16 @@ impl StoredValue {
         }
     }
 
-    /// Detach a `SharedSlice` into an owned `Inline` buffer (e.g., on nack so a single redelivered
-    /// item never pins an entire batch buffer in memory).
+    /// Detach a `SharedSlice` into a standalone `Inline` buffer when it slices a sub-range of a
+    /// larger batch buffer (e.g., on nack so a single redelivered item never pins an entire batch
+    /// buffer in memory).
     pub fn detach_owned(&mut self) {
         if let Self::SharedSlice { buf, start, len } = self {
             let s = *start as usize;
             let e = s + (*len as usize);
-            *self = Self::Inline(buf[s..e].to_vec());
+            if s > 0 || e < buf.len() {
+                *self = Self::Inline(Arc::from(&buf[s..e]));
+            }
         }
     }
 }
@@ -126,7 +152,7 @@ impl BlobSpiller {
             let (blob_id, _) = self.store.put_data(&data)?;
             Ok(StoredValue::Spilled { blob_id, len })
         } else {
-            Ok(StoredValue::Inline(data))
+            Ok(StoredValue::from_owned(data))
         }
     }
 
@@ -140,7 +166,7 @@ impl BlobSpiller {
             let (blob_id, _) = self.store.put_data(data)?;
             Ok(StoredValue::Spilled { blob_id, len })
         } else {
-            Ok(StoredValue::Inline(data.to_vec()))
+            Ok(StoredValue::from_slice(data))
         }
     }
 
@@ -170,7 +196,7 @@ impl BlobSpiller {
     #[inline]
     pub fn resolve_to_vec(&self, val: &StoredValue) -> Result<Vec<u8>, DataError> {
         match val {
-            StoredValue::Inline(v) => Ok(v.clone()),
+            StoredValue::Inline(v) => Ok(v.to_vec()),
             StoredValue::SharedSlice { buf, start, len } => {
                 let s = *start as usize;
                 let e = s + (*len as usize);

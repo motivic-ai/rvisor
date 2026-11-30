@@ -3714,3 +3714,487 @@ fn procfs_task_comm_libcuda_syscalls() {
         assert!(env.tasks.exit_task(other.owner, 0, &env.thread));
     });
 }
+
+#[test]
+fn rlimit_fsize_enforced_for_regular_and_extent_files_and_exempt_for_non_regular() {
+    use rvisor_kernel_abi::signal::SIGXFSZ;
+    use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_FSIZE};
+
+    let set_fsize = |env: &mut Env, limit: u64| {
+        let rlim = env.alloc(16);
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&limit.to_le_bytes());
+        raw[8..16].copy_from_slice(&RLIM_INFINITY.to_le_bytes());
+        env.write(rlim, &raw);
+        env.ok("prlimit64", &[0, RLIMIT_FSIZE as u64, rlim, 0]);
+    };
+    let take_sigxfsz = |env: &mut Env| -> bool {
+        let owner = env.owner.as_ref().expect("init owner");
+        let sig = env
+            .tasks
+            .dequeue_deliverable_signal(owner, &env.thread)
+            .map(|d| d.signo);
+        if let Some(s) = sig {
+            assert_eq!(s, SIGXFSZ, "unexpected pending signal {s:?}");
+            true
+        } else {
+            false
+        }
+    };
+    let make_iov = |env: &mut Env, parts: &[(u64, u64)]| -> u64 {
+        let mut raw = Vec::with_capacity(parts.len() * 16);
+        for &(base, len) in parts {
+            raw.extend_from_slice(&base.to_le_bytes());
+            raw.extend_from_slice(&len.to_le_bytes());
+        }
+        env.put(&raw)
+    };
+
+    each_arch(|env| {
+        // Exercise BOTH TmpFs (`FileKind::REGULAR`) and ExtentFs (`FileKind::EXTENT_FILE`).
+        for path in ["/tmp/rlimit_fsize.bin", "/img/rlimit_fsize.bin"] {
+            set_fsize(env, 100);
+            let fd = env.open(path, O_CREAT | O_RDWR, 0o644);
+            let data = env.put(&[b'A'; 128]);
+
+            // 1. Write within limit succeeds without SIGXFSZ.
+            assert_eq!(env.ok("write", &[fd, data, 60]), 60);
+            assert!(!take_sigxfsz(env));
+
+            // 2. Write crossing limit truncates to `limit - offset` (40) without SIGXFSZ.
+            assert_eq!(env.ok("write", &[fd, data, 60]), 40);
+            assert!(!take_sigxfsz(env));
+
+            // 3. Write starting at/past limit returns EFBIG and queues SIGXFSZ.
+            assert_eq!(env.err("write", &[fd, data, 10]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+
+            // 4. Zero-byte write at/past limit returns 0 with no EFBIG and no SIGXFSZ.
+            assert_eq!(env.ok("write", &[fd, data, 0]), 0);
+            assert!(!take_sigxfsz(env));
+
+            // 5. pwrite64 at explicit offset 80 with len 50 truncates to 20 (no SIGXFSZ).
+            assert_eq!(env.ok("pwrite64", &[fd, data, 50, 80]), 20);
+            assert!(!take_sigxfsz(env));
+
+            // 6. pwrite64 at offset 100 with len 10 -> EFBIG + SIGXFSZ; len 0 -> 0.
+            assert_eq!(env.err("pwrite64", &[fd, data, 10, 100]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+            assert_eq!(env.ok("pwrite64", &[fd, data, 0, 100]), 0);
+            assert!(!take_sigxfsz(env));
+
+            // 7. writev & pwritev partial truncation and EFBIG + SIGXFSZ.
+            env.ok("lseek", &[fd, 75, SEEK_SET]);
+            let iov = make_iov(env, &[(data, 15), (data, 30)]);
+            assert_eq!(env.ok("writev", &[fd, iov, 2]), 25);
+            assert!(!take_sigxfsz(env));
+            assert_eq!(env.err("writev", &[fd, iov, 2]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+
+            assert_eq!(env.ok("pwritev", &[fd, iov, 2, 90]), 10);
+            assert!(!take_sigxfsz(env));
+            assert_eq!(env.err("pwritev", &[fd, iov, 2, 100]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+
+            // 8. O_APPEND uses current file size (100) even when fd offset is 0 or pwrite64 offset is 0.
+            let afd = env.open(path, O_WRONLY | O_APPEND, 0);
+            assert_eq!(env.err("write", &[afd, data, 10]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+            assert_eq!(env.err("pwrite64", &[afd, data, 10, 0]), Errno::EFBIG);
+            assert!(take_sigxfsz(env));
+            env.ok("close", &[afd]);
+            env.ok("close", &[fd]);
+        }
+
+        // 9. Non-regular files (pipe and `/dev/null`) are exempt from RLIMIT_FSIZE.
+        set_fsize(env, 16);
+        let big = env.put(&[b'Z'; 200]);
+        let pipe_fds = env.alloc(8);
+        env.ok("pipe2", &[pipe_fds, 0]);
+        let (pr, pw) = (
+            u64::from(env.u32_at(pipe_fds)),
+            u64::from(env.u32_at(pipe_fds + 4)),
+        );
+        assert_eq!(env.ok("write", &[pw, big, 200]), 200);
+        assert!(!take_sigxfsz(env));
+        env.ok("close", &[pr]);
+        env.ok("close", &[pw]);
+
+        let null_fd = env.open("/dev/null", O_WRONLY, 0);
+        assert_eq!(env.ok("write", &[null_fd, big, 200]), 200);
+        assert!(!take_sigxfsz(env));
+        env.ok("close", &[null_fd]);
+
+        // 10. RLIM_INFINITY restores unrestricted writes.
+        set_fsize(env, RLIM_INFINITY);
+        let fd = env.open("/tmp/rlimit_inf.bin", O_CREAT | O_RDWR, 0o644);
+        assert_eq!(env.ok("write", &[fd, big, 200]), 200);
+        assert!(!take_sigxfsz(env));
+        env.ok("close", &[fd]);
+    });
+}
+
+#[test]
+fn partial_write_across_sigsegv_and_sigbus_page_boundaries() {
+    let make_iov = |env: &mut Env, parts: &[(u64, u64)]| -> u64 {
+        let mut raw = Vec::with_capacity(parts.len() * 16);
+        for &(base, len) in parts {
+            raw.extend_from_slice(&base.to_le_bytes());
+            raw.extend_from_slice(&len.to_le_bytes());
+        }
+        env.put(&raw)
+    };
+
+    each_arch(|env| {
+        // --- Case A: SIGSEGV boundary ([valid_page, unmapped_page]) ---
+        let segv_base = env.ok(
+            "mmap",
+            &[
+                0,
+                2 * PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1i64 as u64,
+                0,
+            ],
+        );
+        env.write(segv_base, &[0x33u8; PAGE as usize]);
+        env.ok("munmap", &[segv_base + PAGE, PAGE]);
+
+        // --- Case B: SIGBUS boundary ([valid_page, beyond_eof_mapped_file_page]) ---
+        let src_fd = env.open("/tmp/one_page.bin", O_CREAT | O_RDWR, 0o644);
+        let one_page = vec![0x77u8; PAGE as usize];
+        env.write_fd(src_fd, &one_page);
+        let bus_base = env.ok("mmap", &[0, 2 * PAGE, PROT_READ, MAP_PRIVATE, src_fd, 0]);
+        env.ok("close", &[src_fd]);
+
+        let out_fd = env.open("/tmp/partial_out.bin", O_CREAT | O_RDWR, 0o644);
+
+        for (label, base) in [("SIGSEGV", segv_base), ("SIGBUS", bus_base)] {
+            // write(fd, base, 8192) -> writes valid 4096 bytes.
+            env.ok("lseek", &[out_fd, 0, SEEK_SET]);
+            assert_eq!(env.ok("write", &[out_fd, base, 2 * PAGE]), PAGE, "{label}");
+
+            // pwrite64(fd, base, 8192, 0) -> writes valid 4096 bytes.
+            assert_eq!(
+                env.ok("pwrite64", &[out_fd, base, 2 * PAGE, 0]),
+                PAGE,
+                "{label}"
+            );
+
+            // Unaligned start (base + 2048, len 4096) -> writes 2048 bytes.
+            assert_eq!(
+                env.ok("pwrite64", &[out_fd, base + 2048, PAGE, 0]),
+                2048,
+                "{label}"
+            );
+
+            // writev / pwritev with [{4096 valid}, {4096 valid + 4096 faulting}] -> 8192 bytes!
+            let iov = make_iov(env, &[(base, PAGE), (base, 2 * PAGE)]);
+            env.ok("lseek", &[out_fd, 0, SEEK_SET]);
+            assert_eq!(env.ok("writev", &[out_fd, iov, 2]), 2 * PAGE, "{label}");
+            assert_eq!(env.ok("pwritev", &[out_fd, iov, 2, 0]), 2 * PAGE, "{label}");
+
+            // Faulting at byte 0 still returns -EFAULT for all four syscalls.
+            let bad = base + PAGE;
+            let bad_iov = make_iov(env, &[(bad, PAGE)]);
+            assert_eq!(
+                env.err("write", &[out_fd, bad, PAGE]),
+                Errno::EFAULT,
+                "{label}"
+            );
+            assert_eq!(
+                env.err("pwrite64", &[out_fd, bad, PAGE, 0]),
+                Errno::EFAULT,
+                "{label}"
+            );
+            assert_eq!(
+                env.err("writev", &[out_fd, bad_iov, 1]),
+                Errno::EFAULT,
+                "{label}"
+            );
+            assert_eq!(
+                env.err("pwritev", &[out_fd, bad_iov, 1, 0]),
+                Errno::EFAULT,
+                "{label}"
+            );
+        }
+
+        env.ok("close", &[out_fd]);
+    });
+}
+
+/// Issue #554: `TIOCGPTPEER`, `TIOCSTI`, `TIOCMGET`, and `TIOCVHANGUP` on both
+/// `Arm64` and `X86_64` syscall dispatch tables.
+#[test]
+fn tty_followups_pty_ioctls() {
+    use rvisor_kernel_abi::signal::{SIGCONT, SIGHUP, SIGTSTP};
+    use rvisor_kernel_fs::{
+        PTY_MODEM_BITS, TIOCGPGRP, TIOCGPTPEER, TIOCMGET, TIOCSCTTY, TIOCSPTLCK, TIOCSTI,
+        TIOCVHANGUP,
+    };
+    use rvisor_kernel_task::{CAP_SYS_ADMIN, CapSets};
+
+    const F_GETFL: u64 = 3;
+    const FD_CLOEXEC: u64 = 1;
+
+    each_arch(|env| {
+        // Bind `fs_ctx` into init task handles so `session_clear_tty` can find it.
+        let _ = env.tasks.swap_fs_context(env._task, env.fs_ctx);
+
+        // Open `/dev/ptmx` -> master fd.
+        let ptmx = env.cstr("/dev/ptmx");
+        let master = env.ok("openat", &[AT_FDCWD, ptmx, O_RDWR | O_NONBLOCK, 0]);
+
+        // Locked PTY: `TIOCGPTPEER` returns `EIO`.
+        assert_eq!(
+            env.err(
+                "ioctl",
+                &[master, TIOCGPTPEER, O_RDWR | O_CLOEXEC | O_NONBLOCK]
+            ),
+            Errno::EIO
+        );
+
+        // Unlock PTY via `TIOCSPTLCK(0)`.
+        let zero_ptr = env.put(&0i32.to_le_bytes());
+        env.ok("ioctl", &[master, TIOCSPTLCK, zero_ptr]);
+
+        // `TIOCGPTPEER` opens a slave fd directly with `O_CLOEXEC | O_NONBLOCK`.
+        let peer = env.ok(
+            "ioctl",
+            &[master, TIOCGPTPEER, O_RDWR | O_CLOEXEC | O_NONBLOCK],
+        );
+        assert_eq!(env.ok("fcntl", &[peer, F_GETFD, 0]), FD_CLOEXEC);
+        assert_ne!(env.ok("fcntl", &[peer, F_GETFL, 0]) & O_NONBLOCK, 0);
+
+        // Calling `TIOCGPTPEER` on a slave fd returns `ENOTTY`.
+        assert_eq!(
+            env.err("ioctl", &[peer, TIOCGPTPEER, O_RDWR]),
+            Errno::ENOTTY
+        );
+
+        // Data flows master -> peer slave.
+        let hi = env.put(b"hi\n");
+        assert_eq!(env.ok("write", &[master, hi, 3]), 3);
+        let rbuf = env.alloc(16);
+        let n = env.ok("read", &[peer, rbuf, 16]) as usize;
+        assert_eq!(&env.read(rbuf, n), b"hi\n");
+
+        // `TIOCMGET` writes `PTY_MODEM_BITS` (`0x166`) on both master and slave.
+        for fd in [master, peer] {
+            let mptr = env.alloc(4);
+            env.ok("ioctl", &[fd, TIOCMGET, mptr]);
+            let bits = i32::from_le_bytes(env.read(mptr, 4).try_into().unwrap());
+            assert_eq!(bits, PTY_MODEM_BITS);
+        }
+
+        // `TIOCSTI`: without ctty AND without `CAP_SYS_ADMIN`, returns `EPERM`.
+        // First clear ctty (it was acquired by `TIOCGPTPEER` without `O_NOCTTY` since init is session leader).
+        assert!(env.vfs.controlling_tty(env.fs_ctx).unwrap().is_some());
+        let z_ptr = env.put(b"Z");
+        let nl_ptr = env.put(b"\n");
+        // With ctty (even after dropping `CAP_SYS_ADMIN`), `TIOCSTI` succeeds.
+        let orig_caps = env.tasks.caps(env._task);
+        let no_admin = CapSets {
+            effective: orig_caps.effective & !(1u64 << CAP_SYS_ADMIN),
+            ..orig_caps
+        };
+        env.tasks.set_caps(env._task, no_admin).unwrap();
+        env.ok("ioctl", &[peer, TIOCSTI, z_ptr]);
+        env.ok("ioctl", &[peer, TIOCSTI, nl_ptr]);
+        let n = env.ok("read", &[peer, rbuf, 16]) as usize;
+        assert_eq!(&env.read(rbuf, n), b"Z\n");
+
+        // `TIOCVHANGUP` without `CAP_SYS_ADMIN` returns `EPERM`.
+        assert_eq!(env.err("ioctl", &[peer, TIOCVHANGUP, 0]), Errno::EPERM);
+
+        // Detach ctty temporarily: without ctty and without `CAP_SYS_ADMIN`, `TIOCSTI` returns `EPERM`.
+        env.vfs.set_controlling_tty(env.fs_ctx, None).unwrap();
+        assert_eq!(env.err("ioctl", &[peer, TIOCSTI, z_ptr]), Errno::EPERM);
+
+        // Restore `CAP_SYS_ADMIN`: `TIOCSTI` succeeds even without ctty.
+        env.tasks.set_caps(env._task, orig_caps).unwrap();
+        env.ok("ioctl", &[peer, TIOCSTI, z_ptr]);
+        env.ok("ioctl", &[peer, TIOCSTI, nl_ptr]);
+        let n = env.ok("read", &[peer, rbuf, 16]) as usize;
+        assert_eq!(&env.read(rbuf, n), b"Z\n");
+
+        // Re-attach as ctty, stop group, then `TIOCVHANGUP`: hangs up PTY, clears ctty,
+        // sends `SIGHUP` + `SIGCONT`, and causes slave read=0 / write=EIO.
+        env.ok("ioctl", &[peer, TIOCSCTTY, 1]);
+        env.tasks
+            .notify_group_stopped(env.thread_group, SIGTSTP, &env.thread);
+        assert!(env.tasks.is_group_stopped(env.thread_group));
+        env.ok("ioctl", &[peer, TIOCVHANGUP, 0]);
+        assert!(env.vfs.controlling_tty(env.fs_ctx).unwrap().is_none());
+        assert!(!env.tasks.is_group_stopped(env.thread_group));
+        let pending = env
+            .tasks
+            .pending_signals(env.owner.as_ref().unwrap(), &env.thread);
+        assert!(pending.contains(SIGHUP));
+        // `SIGCONT` cleared the stop (not left pending when already handled).
+        let _ = SIGCONT;
+
+        // `TIOCGPGRP` on hung-up/disassociated slave returns `ENOTTY`.
+        let pgrp_ptr = env.alloc(4);
+        assert_eq!(
+            env.err("ioctl", &[peer, TIOCGPGRP, pgrp_ptr]),
+            Errno::ENOTTY
+        );
+        // Slave read returns EOF (0) and write returns EIO.
+        assert_eq!(env.ok("read", &[peer, rbuf, 16]), 0);
+        assert_eq!(env.err("write", &[peer, z_ptr, 1]), Errno::EIO);
+
+        env.ok("close", &[peer]);
+        env.ok("close", &[master]);
+    });
+}
+
+/// Issue #554: `session_clear_tty` clears `ctty` across all sibling processes in a
+/// session when `TIOCSCTTY(1)` steals the terminal from another session or when
+/// the session leader exits (which also delivers `SIGHUP` + `SIGCONT` to the
+/// foreground process group).
+#[test]
+fn tty_followups_session_clear_tty_on_steal_and_exit() {
+    use rvisor_kernel_abi::signal::{SIGHUP, SIGTSTP};
+    use rvisor_kernel_fs::{TIOCGPGRP, TIOCGPTPEER, TIOCSCTTY, TIOCSPTLCK};
+    use rvisor_kernel_task::ForkOptions;
+
+    each_arch(|env| {
+        let _ = env.tasks.swap_fs_context(env._task, env.fs_ctx);
+
+        // Open and unlock a PTY master + slave peer.
+        let ptmx = env.cstr("/dev/ptmx");
+        let master = env.ok("openat", &[AT_FDCWD, ptmx, O_RDWR | O_NONBLOCK, 0]);
+        let zero_ptr = env.put(&0i32.to_le_bytes());
+        env.ok("ioctl", &[master, TIOCSPTLCK, zero_ptr]);
+        let slave = env.ok("ioctl", &[master, TIOCGPTPEER, O_RDWR | O_NONBLOCK]);
+        let (pty_id, _) = env
+            .vfs
+            .pty_of_fd(&env.thread, &env.fds, slave as u32)
+            .unwrap();
+
+        // Fork session 1 leader (`s1_leader`) and sibling (`s1_sibling`), both in session 1
+        // with cloned `FsContext`s attached to `pty_id`.
+        let s1_leader_fc = env
+            .vfs
+            .fs_contexts()
+            .clone_context(&env.thread, env.vfs.mounts(), env.fs_ctx)
+            .unwrap();
+        let s1_leader = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        fs_context: s1_leader_fc,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let s1_sid = env.tasks.set_sid(s1_leader.thread_group).unwrap();
+        env.vfs
+            .pty_registry()
+            .set_session(pty_id, s1_sid, s1_sid as i32)
+            .unwrap();
+        env.vfs
+            .set_controlling_tty(s1_leader_fc, Some(pty_id))
+            .unwrap();
+
+        let s1_sibling_fc = env
+            .vfs
+            .fs_contexts()
+            .clone_context(&env.thread, env.vfs.mounts(), s1_leader_fc)
+            .unwrap();
+        let s1_sibling = env
+            .tasks
+            .fork_process(
+                &s1_leader.owner,
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        fs_context: s1_sibling_fc,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(
+            env.vfs.controlling_tty(s1_sibling_fc).unwrap(),
+            Some(pty_id)
+        );
+
+        // 1. Steal via `TIOCSCTTY(1)` from `init` (different session, root with `CAP_SYS_ADMIN`).
+        //    First clear `init`'s ctty so `TIOCSCTTY(1)` is allowed to acquire `pty_id`.
+        env.vfs.set_controlling_tty(env.fs_ctx, None).unwrap();
+        env.ok("ioctl", &[slave, TIOCSCTTY, 1]);
+
+        // Sibling in old session 1 must have its `ctty` cleared!
+        assert_eq!(env.vfs.controlling_tty(s1_leader_fc).unwrap(), None);
+        assert_eq!(env.vfs.controlling_tty(s1_sibling_fc).unwrap(), None);
+        // Opening `/dev/tty` with `s1_sibling_fc` now fails with `ENXIO`.
+        assert_eq!(
+            env.vfs.open(
+                &env.thread,
+                s1_sibling_fc,
+                &env.fds,
+                b"/dev/tty",
+                rvisor_kernel_fs::OpenFlags::RDWR,
+                0
+            ),
+            Err(Errno::ENXIO)
+        );
+        // `TIOCGPGRP` on `slave` from a task without ctty fails with `ENOTTY`.
+        let saved_fc = env.fs_ctx;
+        env.fs_ctx = s1_sibling_fc;
+        let pgrp_ptr = env.alloc(4);
+        assert_eq!(
+            env.err("ioctl", &[slave, TIOCGPGRP, pgrp_ptr]),
+            Errno::ENOTTY
+        );
+        env.fs_ctx = saved_fc;
+
+        // 2. Re-attach `pty_id` to session 1, put `s1_sibling` in a job-control stop,
+        //    and simulate session leader exit (`disassociate` + `session_clear_tty`):
+        //    `s1_sibling` must receive `SIGHUP` + `SIGCONT` AND lose its ctty!
+        env.vfs
+            .pty_registry()
+            .set_session(pty_id, s1_sid, s1_sid as i32)
+            .unwrap();
+        env.vfs
+            .set_controlling_tty(s1_leader_fc, Some(pty_id))
+            .unwrap();
+        env.vfs
+            .set_controlling_tty(s1_sibling_fc, Some(pty_id))
+            .unwrap();
+        env.tasks
+            .notify_group_stopped(s1_sibling.thread_group, SIGTSTP, &env.thread);
+        assert!(env.tasks.is_group_stopped(s1_sibling.thread_group));
+
+        env.vfs
+            .pty_registry()
+            .disassociate(pty_id, true, &env.thread);
+        env.vfs.session_clear_tty(s1_sid, Some(pty_id), &env.thread);
+
+        assert_eq!(env.vfs.controlling_tty(s1_sibling_fc).unwrap(), None);
+        assert!(!env.tasks.is_group_stopped(s1_sibling.thread_group));
+        assert!(
+            env.tasks
+                .pending_signals(&s1_sibling.owner, &env.thread)
+                .contains(SIGHUP)
+        );
+
+        env.tasks.exit_task(s1_sibling.owner, 0, &env.thread);
+        env.tasks.exit_task(s1_leader.owner, 0, &env.thread);
+        env.vfs.unpin_fs_context(&env.thread, s1_sibling_fc);
+        env.vfs.unpin_fs_context(&env.thread, s1_leader_fc);
+        env.ok("close", &[slave]);
+        env.ok("close", &[master]);
+    });
+}

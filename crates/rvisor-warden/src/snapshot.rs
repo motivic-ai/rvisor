@@ -192,15 +192,17 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 secrets_provider: None,
             };
             let _vdso_freeze = self.vdso.as_deref().map(GuestVdso::freeze_for_snapshot);
+            let caller_supplied_guestfs = options.guestfs_state.is_some();
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;
+            let capture_parts = options.parts;
             let res = SnapshotEngine::prepare_snapshot_stopped_with(
                 &input,
                 options,
                 &lineage_guard,
                 kick,
                 || {
-                    self.fs_guard.check()?;
+                    self.fs_guard.check_for_parts(capture_parts)?;
                     let alive = self.tasks.alive_tasks();
                     if let Err(err) = check_live_tasks(alive.len()) {
                         stw_err = Some(err);
@@ -224,10 +226,19 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     Ok(vec![(self.as_raw_id, handles.address_space)])
                 },
             );
-            let (frozen, stopped) = match res {
+            let (mut frozen, stopped) = match res {
                 Ok(pair) => pair,
                 Err(err) => return Err(stw_err.unwrap_or(WardenError::Snapshot(err))),
             };
+            if !caller_supplied_guestfs {
+                match self.fs_guard.capture_guestfs_state(&self.tasks) {
+                    Ok(guestfs_state) => frozen.set_guestfs_state(guestfs_state),
+                    Err(err) => {
+                        let _ = stopped.resume();
+                        return Err(WardenError::Snapshot(err));
+                    }
+                }
+            }
             let Some(end) = end else {
                 let _ = stopped.resume();
                 check_live_tasks(frozen.live_tasks_count())?;

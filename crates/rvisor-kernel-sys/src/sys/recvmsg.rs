@@ -12,8 +12,8 @@ use rvisor_kernel_net::sockabi::{
 use rvisor_kernel_table::RegisteredThread;
 
 use crate::sys::_sock::{
-    ARM64_SYS_RECVMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_from_arg,
-    require_net, retry_fd_blocking,
+    ARM64_SYS_RECVMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, MSG_ERRQUEUE, UIO_MAXIOV,
+    fd_from_arg, require_net, retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -98,7 +98,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         0
     };
     let max_rights = max_rights_for_cmsg_buf(cmsg_cap, false);
-    let dontwait = flags.contains(MsgFlags::DONTWAIT);
+    let dontwait = flags.contains(MsgFlags::DONTWAIT) || (flags.bits() & MSG_ERRQUEUE) != 0;
 
     let out = match retry_fd_blocking(ctx, fd, PollEvents::IN, dontwait, |ctx| {
         net.recvmsg(vfs, ctx.thread, fd_table, fd, &mut buf, flags, max_rights)

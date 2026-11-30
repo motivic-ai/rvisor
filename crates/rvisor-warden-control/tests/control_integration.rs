@@ -1044,3 +1044,154 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
         (6, WardenControlMessage::Status(WardenStatus::Running))
     );
 }
+
+#[test]
+fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
+    let tmp = TempDir::new("rvisor-wc-reattach");
+    let job_dir = rvisor_warden_control::WardenJobDir::for_job(&tmp.0, JobId::new(3, 99));
+    job_dir.ensure_dirs().unwrap();
+    let sock_path = job_dir.control_socket_path();
+
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+
+    // Worker A connects, negotiates protocol, starts the sandbox, gets Ready, and disconnects.
+    let mut worker_a = connect_client(&sock_path);
+    write_frame(
+        &mut worker_a,
+        1,
+        &WardenControlMessage::Hello {
+            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut worker_a),
+        (
+            1,
+            WardenControlMessage::HelloAck {
+                negotiated_protocol_version: PROTOCOL_VERSION,
+            }
+        )
+    );
+
+    write_frame(
+        &mut worker_a,
+        2,
+        &WardenControlMessage::StartColdBoot(sample_start(1_000)),
+    )
+    .unwrap();
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::StartColdBoot(_))
+    ));
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut worker_a), (2, WardenControlMessage::Ready));
+    let initial_fence = server.lease_fence().expect("initial lease fence");
+
+    // Simulate Worker A crash/upgrade disconnect.
+    drop(worker_a);
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() > 0 && std::time::Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.connected_clients(), 0);
+    assert_eq!(server.status(), WardenStatus::Running);
+
+    // Worker B connects fresh to the deterministic socket path.
+    let mut worker_b = connect_client(&sock_path);
+    write_frame(
+        &mut worker_b,
+        10,
+        &WardenControlMessage::Hello {
+            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut worker_b),
+        (
+            10,
+            WardenControlMessage::HelloAck {
+                negotiated_protocol_version: PROTOCOL_VERSION,
+            }
+        )
+    );
+
+    write_frame(&mut worker_b, 11, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut worker_b),
+        (11, WardenControlMessage::Status(WardenStatus::Running))
+    );
+
+    // RenewLease extends the monotonic lease fence across the worker handoff.
+    let renew = WardenControlMessage::RenewLease {
+        lease_deadline_ms: 60_000,
+    }
+    .encode_frame_with_version(PROTOCOL_VERSION, 12)
+    .unwrap();
+    worker_b.write_all(&renew).unwrap();
+    assert_eq!(
+        recv_msg(&mut worker_b),
+        (12, WardenControlMessage::RenewLeaseAck)
+    );
+    let renewed_fence = server.lease_fence().expect("renewed lease fence");
+    assert!(
+        renewed_fence.deadline() > initial_fence.deadline(),
+        "RenewLease from Worker B must extend live lease fence"
+    );
+
+    // Worker B disconnects before exit; guest exits while zero clients are connected.
+    drop(worker_b);
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.connected_clients() > 0 && std::time::Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.connected_clients(), 0);
+
+    let rec = sample_exit(0, ExitReason::Exited);
+    server.notify_exited(rec).unwrap();
+    assert_eq!(server.status(), WardenStatus::Exited);
+
+    // Worker C reconnects before server shutdown and recovers Status(Exited) + Exited(rec).
+    let mut worker_c = connect_client(&sock_path);
+    write_frame(&mut worker_c, 20, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut worker_c),
+        (20, WardenControlMessage::Status(WardenStatus::Exited))
+    );
+    assert_eq!(
+        recv_msg(&mut worker_c),
+        (20, WardenControlMessage::Exited(rec))
+    );
+}
+
+#[test]
+fn stale_unix_socket_is_unlinked_on_bind_while_regular_file_is_refused() {
+    let tmp = TempDir::new("rvisor-wc-stale-sock");
+    let sock_path = tmp.0.join("warden.sock");
+
+    // Create a stale socket file by binding a raw UnixListener and dropping it without unlinking.
+    {
+        let _raw = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    }
+    assert!(sock_path.exists());
+
+    // WardenControlServer::bind recovers from the stale socket cleanly.
+    let server = WardenControlServer::bind(&sock_path).expect("bind over stale socket");
+    let mut conn = connect_client(&sock_path);
+    write_frame(&mut conn, 1, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (1, WardenControlMessage::Status(WardenStatus::Idle))
+    );
+    drop(conn);
+    drop(server);
+
+    // A regular file at the socket path must NOT be deleted on bind.
+    let regular_path = tmp.0.join("not-a-socket");
+    fs::write(&regular_path, b"keep-me").unwrap();
+    assert!(WardenControlServer::bind(&regular_path).is_err());
+    assert_eq!(fs::read(&regular_path).unwrap(), b"keep-me");
+}

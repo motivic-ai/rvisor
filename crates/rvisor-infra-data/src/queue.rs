@@ -831,6 +831,34 @@ impl QueueObject {
         total
     }
 
+    /// Capture a point-in-time frozen snapshot with O(1) `Arc::clone` per payload so
+    /// serialization can run off the Raft actor thread.
+    pub fn capture_snapshot(&self) -> FrozenQueue {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut estimated_bytes = 36usize;
+        let mut entries = Vec::with_capacity(g.ready.len() + g.in_flight.len());
+        for entry in &g.ready {
+            estimated_bytes = estimated_bytes
+                .saturating_add(17)
+                .saturating_add(entry.payload.byte_len());
+            entries.push((entry.seq, entry.attempts, entry.payload.clone()));
+        }
+        for inf in g.in_flight.values() {
+            estimated_bytes = estimated_bytes
+                .saturating_add(17)
+                .saturating_add(inf.entry.payload.byte_len());
+            entries.push((inf.entry.seq, inf.entry.attempts, inf.entry.payload.clone()));
+        }
+        FrozenQueue {
+            next_seq: g.next_seq,
+            total_enqueued: g.total_enqueued,
+            total_acked: g.total_acked,
+            total_redelivered: g.total_redelivered,
+            entries,
+            estimated_bytes,
+        }
+    }
+
     /// Encode canonical self-contained binary state for Raft snapshotting.
     ///
     /// Unacknowledged `in_flight` entries are folded back into `ready` ordered by `seq`,
@@ -840,24 +868,7 @@ impl QueueObject {
         spiller: &BlobSpiller,
         w: &mut BinWriter,
     ) -> Result<(), DataError> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        w.write_u64(g.next_seq);
-        w.write_u64(g.total_enqueued);
-        w.write_u64(g.total_acked);
-        w.write_u64(g.total_redelivered);
-
-        let mut all: Vec<&QueueEntry> = Vec::with_capacity(g.ready.len() + g.in_flight.len());
-        all.extend(g.ready.iter());
-        all.extend(g.in_flight.values().map(|inf| &inf.entry));
-        all.sort_unstable_by_key(|e| e.seq);
-
-        w.write_u32(all.len() as u32);
-        for entry in all {
-            w.write_u64(entry.seq);
-            w.write_u32(entry.attempts);
-            spiller.encode_wal_value(&entry.payload, true, w)?;
-        }
-        Ok(())
+        self.capture_snapshot().encode(spiller, w)
     }
 
     /// Restore queue state from a snapshot produced by [`Self::encode_snapshot`].
@@ -901,6 +912,42 @@ impl QueueObject {
     }
 }
 
+/// Point-in-time frozen snapshot of a [`QueueObject`] captured with O(1) `Arc::clone` payload
+/// handles so serialization can execute off the Raft actor thread.
+pub struct FrozenQueue {
+    next_seq: u64,
+    total_enqueued: u64,
+    total_acked: u64,
+    total_redelivered: u64,
+    entries: Vec<(u64, u32, StoredValue)>,
+    estimated_bytes: usize,
+}
+
+impl FrozenQueue {
+    /// Estimated serialized byte length of this frozen queue snapshot.
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
+    /// Encode this frozen queue into the canonical `RVDS` v2 queue body format.
+    pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
+        w.write_u64(self.next_seq);
+        w.write_u64(self.total_enqueued);
+        w.write_u64(self.total_acked);
+        w.write_u64(self.total_redelivered);
+
+        self.entries.sort_unstable_by_key(|e| e.0);
+        w.write_u32(self.entries.len() as u32);
+        for (seq, attempts, payload) in &self.entries {
+            w.write_u64(*seq);
+            w.write_u32(*attempts);
+            spiller.encode_wal_value(payload, true, w)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -927,7 +974,7 @@ mod tests {
 
         fn put(&self, payload: &[u8]) {
             self.queue
-                .put_batch(vec![StoredValue::Inline(payload.to_vec())], &self.clock);
+                .put_batch(vec![StoredValue::from_slice(payload)], &self.clock);
         }
 
         fn get(&self, max_items: u32) -> Vec<u64> {
@@ -1102,11 +1149,9 @@ mod tests {
         assert_eq!(restored.age_ms(), Some(300));
 
         let replayed = Fixture::new(false, 70_000);
-        replayed.queue.commit_put_batch(
-            0,
-            vec![StoredValue::Inline(b"a".to_vec())],
-            &replayed.clock,
-        );
+        replayed
+            .queue
+            .commit_put_batch(0, vec![StoredValue::from_slice(b"a")], &replayed.clock);
         assert_eq!(replayed.age_ms(), Some(0));
         replayed.clock.advance_ms(40);
         assert_eq!(replayed.age_ms(), Some(40));

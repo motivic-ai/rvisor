@@ -2061,11 +2061,10 @@ fn run_fixture<P: Platform + 'static>(
     (exit, console.text())
 }
 
-/// `exit-group` exits while a sibling thread spins in guest code. arm64 systrap
-/// runs one vCPU per address space at a time without preemption (#298), so the
-/// spinner can starve the exiting thread there; x86-64 systrap has one stub
-/// thread per vCPU since #323.
-fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblings: bool) {
+/// Runs every `proc-model` mode, including `exit-group` (which exits while a
+/// sibling thread spins in guest code). Both x86-64 (#323) and arm64 (#322)
+/// systrap run one stub thread per vCPU, so `exit-group` runs on every backend.
+fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>) {
     for (mode, want_exit, want_out) in [
         ("fork", TaskExit::GroupExited(0), "fork ok\n"),
         ("vfork", TaskExit::GroupExited(0), "vfork ok\n"),
@@ -2088,9 +2087,6 @@ fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblin
             "target /dev/fd/0/script K=V\nexec-script ok\n",
         ),
     ] {
-        if mode == "exit-group" && !spinning_siblings {
-            continue;
-        }
         let (exit, out) = run_mode(make(), mode);
         assert_eq!((exit, out.as_str()), (want_exit, want_out), "mode {mode}");
     }
@@ -2174,18 +2170,12 @@ mod live_x86_64 {
 
     #[test]
     fn live_ptrace_process_model() {
-        check_modes(
-            || Arc::new(PtracePlatform::with_registry(reg()).unwrap()),
-            true,
-        );
+        check_modes(|| Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
     }
 
     #[test]
     fn live_systrap_process_model() {
-        check_modes(
-            || Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()),
-            true,
-        );
+        check_modes(|| Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
     }
 
     #[test]
@@ -2198,10 +2188,7 @@ mod live_x86_64 {
             }
             Err(err) => panic!("KvmPlatform::with_registry failed unexpectedly: {err}"),
         }
-        check_modes(
-            || Arc::new(KvmPlatform::with_registry(reg()).unwrap()),
-            true,
-        );
+        check_modes(|| Arc::new(KvmPlatform::with_registry(reg()).unwrap()));
     }
 
     #[test]
@@ -2258,18 +2245,12 @@ mod live_arm64 {
 
     #[test]
     fn live_ptrace_process_model() {
-        check_modes(
-            || Arc::new(PtracePlatform::with_registry(reg()).unwrap()),
-            true,
-        );
+        check_modes(|| Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
     }
 
     #[test]
     fn live_systrap_process_model() {
-        check_modes(
-            || Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()),
-            false,
-        );
+        check_modes(|| Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
     }
 
     #[test]

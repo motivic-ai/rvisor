@@ -8,7 +8,7 @@ use std::fs::File;
 use std::os::unix::io::{AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
@@ -78,6 +78,9 @@ struct OwnedRegion {
     /// Keeps the backing file descriptor open for the lifetime of fd-backed regions
     /// (`SharedMemfd` and `PrivateFile`). `None` for fd-free `PrivateAnon` regions.
     fd: Option<Arc<OwnedFd>>,
+    /// Serializes `lseek(SEEK_DATA / SEEK_HOLE)` calls on the same `SharedMemfd`
+    /// descriptor so concurrent `dirty_pages` callers never race on `f_pos`.
+    seek_lock: Mutex<()>,
 }
 
 /// Exported fd-backed [`LinuxHost`] region for Blue -> Green live handover.
@@ -111,10 +114,12 @@ struct ReadonlySource {
 /// - [`LinuxHost::register_readonly_file`] / [`LinuxHost::register_readonly_path`]
 ///   registers read-only file descriptors so [`Host::map_readonly_private`] maps
 ///   them copy-on-write (`MAP_PRIVATE`) without modifying the underlying file.
-/// - [`Host::dirty_pages`] uses Linux 6.7+ `PAGEMAP_SCAN` ioctl for `SharedMemfd`
-///   and `PrivateAnon` on 4 KiB-page hosts (cached runtime fallback to batched
-///   `pread64` on `< 6.7` kernels or `> 4 KiB` host pages), and batched `pread64`
-///   for `PrivateFile`. See `BENCHMARKS.md`.
+/// - [`Host::dirty_pages`] uses a Linux 6.5+ `cachestat(2)` + `PAGEMAP_SCAN`
+///   hybrid with `lseek(SEEK_DATA / SEEK_HOLE)` fallback for `SharedMemfd` (so
+///   cross-mapping stub writes and swapped-out shmem pages are never missed),
+///   Linux 6.7+ `PAGEMAP_SCAN` ioctl for `PrivateAnon` on 4 KiB-page hosts
+///   (cached runtime fallback to batched `pread64`), and batched `pread64` for
+///   `PrivateFile`. See `BENCHMARKS.md`.
 pub struct LinuxHost {
     registry: Arc<BackingRegistry>,
     page_size: usize,
@@ -122,6 +127,7 @@ pub struct LinuxHost {
     sources: RwLock<HashMap<u64, ReadonlySource>>,
     pagemap_fd: AtomicI32,
     pagemap_scan_state: AtomicU8,
+    cachestat_state: AtomicU8,
     console_sink: RwLock<Option<ConsoleSink>>,
 }
 
@@ -146,6 +152,7 @@ impl LinuxHost {
             sources: RwLock::new(HashMap::new()),
             pagemap_fd: AtomicI32::new(-1),
             pagemap_scan_state: AtomicU8::new(SCAN_STATE_UNKNOWN),
+            cachestat_state: AtomicU8::new(SCAN_STATE_UNKNOWN),
             console_sink: RwLock::new(None),
         }
     }
@@ -167,6 +174,16 @@ impl LinuxHost {
     #[cfg(test)]
     fn with_pagemap_scan_disabled(self) -> Self {
         self.pagemap_scan_state
+            .store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
+        self
+    }
+
+    /// Force the `< 6.5` / `ENOSYS` `lseek(SEEK_DATA / SEEK_HOLE)` fallback path
+    /// for `SharedMemfd` in [`Host::dirty_pages`] by pre-marking `cachestat(2)`
+    /// unsupported. Intended for fallback-path parity testing on Linux 6.5+ hosts.
+    #[cfg(test)]
+    fn with_cachestat_disabled(self) -> Self {
+        self.cachestat_state
             .store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
         self
     }
@@ -370,6 +387,7 @@ impl LinuxHost {
                 fd_offset: exported.fd_offset,
                 source_id: exported.source_id,
                 fd: Some(owned_fd),
+                seek_lock: Mutex::new(()),
             },
         );
         BackingRegistry::reserve_id_up_to(exported.region_id.0);
@@ -488,6 +506,7 @@ impl Host for LinuxHost {
                     fd_offset: 0,
                     source_id: None,
                     fd: None,
+                    seek_lock: Mutex::new(()),
                 },
             );
 
@@ -548,6 +567,7 @@ impl Host for LinuxHost {
                 fd_offset: 0,
                 source_id: None,
                 fd: Some(owned_fd),
+                seek_lock: Mutex::new(()),
             },
         );
 
@@ -625,6 +645,7 @@ impl Host for LinuxHost {
                 fd_offset: offset,
                 source_id: Some(source_id),
                 fd: Some(fd_arc),
+                seek_lock: Mutex::new(()),
             },
         );
 
@@ -738,16 +759,66 @@ impl Host for LinuxHost {
             return Ok(0);
         }
 
-        let pm_fd = self.get_pagemap_fd()?;
         let base_va = owned.base;
         let kind = owned.kind;
         let host_ps = self.page_size;
 
-        // Linux 6.7+ PAGEMAP_SCAN fast path for SharedMemfd and PrivateAnon on
-        // 4 KiB-page hosts (see BENCHMARKS.md). PrivateFile stays on pread64 so
-        // it avoids per-PTE PAGE_IS_FILE folio lookups.
+        // SharedMemfd: `/proc/self/pagemap` only sees PTEs faulted into the warden's
+        // own VMA and misses both cross-mapping (stub-written) pages and swapped-out
+        // shmem pages (`MADV_PAGEOUT` / host reclaim, whose swap entries live in the
+        // memfd xarray rather than process PTEs). Use `cachestat(2)` + `PAGEMAP_SCAN`
+        // fast path when all dirty pages are warden-resident and none are evicted,
+        // falling back to `lseek(SEEK_DATA / SEEK_HOLE)` on the memfd otherwise.
+        if kind == RegionKind::SharedMemfd {
+            let memfd = owned.fd.as_ref().ok_or(HostError::Unsupported)?.as_raw_fd();
+            let byte_start = page_offset
+                .checked_mul(GUEST_PAGE_SIZE)
+                .ok_or(HostError::InvalidArgument)?;
+            let byte_len = page_count
+                .checked_mul(GUEST_PAGE_SIZE)
+                .ok_or(HostError::InvalidArgument)?;
+
+            if self.cachestat_state.load(Ordering::Relaxed) != SCAN_STATE_UNSUPPORTED
+                && let Some(cs) = try_cachestat(
+                    memfd,
+                    byte_start as u64,
+                    byte_len as u64,
+                    &self.cachestat_state,
+                )?
+            {
+                if cs.nr_cache == 0 && cs.nr_evicted == 0 {
+                    return Ok(0);
+                }
+                if cs.nr_evicted == 0
+                    && host_ps == GUEST_PAGE_SIZE
+                    && self.pagemap_scan_state.load(Ordering::Relaxed) != SCAN_STATE_UNSUPPORTED
+                {
+                    let pm_fd = self.get_pagemap_fd()?;
+                    if let Some(pm_count) = try_pagemap_scan(
+                        pm_fd,
+                        base_va + byte_start,
+                        page_count,
+                        bitmap_out,
+                        &self.pagemap_scan_state,
+                    )? {
+                        if pm_count as u64 == cs.nr_cache {
+                            return Ok(pm_count);
+                        }
+                        clear_bitmap_range(bitmap_out, page_count);
+                    }
+                }
+            }
+
+            return scan_memfd_seek_data(memfd, byte_start, byte_len, bitmap_out, &owned.seek_lock);
+        }
+
+        let pm_fd = self.get_pagemap_fd()?;
+
+        // Linux 6.7+ PAGEMAP_SCAN fast path for PrivateAnon on 4 KiB-page hosts
+        // (see BENCHMARKS.md). PrivateFile stays on pread64 so it avoids per-PTE
+        // PAGE_IS_FILE folio lookups.
         if host_ps == GUEST_PAGE_SIZE
-            && matches!(kind, RegionKind::SharedMemfd | RegionKind::PrivateAnon)
+            && kind == RegionKind::PrivateAnon
             && self.pagemap_scan_state.load(Ordering::Relaxed) != SCAN_STATE_UNSUPPORTED
             && let Some(count) = try_pagemap_scan(
                 pm_fd,
@@ -950,6 +1021,85 @@ fn try_pagemap_scan(
     }
 
     Ok(Some(dirty_count))
+}
+
+/// Attempt a Linux 6.5+ `cachestat(2)` query on `memfd`. Returns `Ok(Some(cs))` on
+/// success or `Ok(None)` if the kernel or seccomp profile rejects `cachestat(2)`
+/// (`ENOSYS`, `EPERM`, `EINVAL`), caching `SCAN_STATE_UNSUPPORTED` for future calls.
+fn try_cachestat(
+    memfd: i32,
+    off: u64,
+    len: u64,
+    cachestat_state: &AtomicU8,
+) -> Result<Option<sys::Cachestat>, HostError> {
+    let range = sys::CachestatRange { off, len };
+    let mut cs = sys::Cachestat::default();
+    match sys::cachestat(memfd, &range, &mut cs, 0) {
+        Ok(()) => {
+            if cachestat_state.load(Ordering::Relaxed) == SCAN_STATE_UNKNOWN {
+                cachestat_state.store(SCAN_STATE_SUPPORTED, Ordering::Relaxed);
+            }
+            Ok(Some(cs))
+        }
+        Err(e)
+            if e == Errno::ENOSYS.raw() || e == Errno::EPERM.raw() || e == Errno::EINVAL.raw() =>
+        {
+            cachestat_state.store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
+            Ok(None)
+        }
+        Err(e) => Err(errno_to_host(e)),
+    }
+}
+
+/// Scan a `SharedMemfd` byte range `[byte_start, byte_start + byte_len)` using
+/// `lseek(SEEK_DATA / SEEK_HOLE)` directly on the `memfd` shmem xarray.
+///
+/// Sees both resident pages (from any `MAP_SHARED` mapping, including stub
+/// processes) and swapped-out shmem pages, and works identically on 4 KiB and
+/// `> 4 KiB` host page sizes.
+fn scan_memfd_seek_data(
+    memfd: i32,
+    byte_start: usize,
+    byte_len: usize,
+    bitmap_out: &mut [u64],
+    seek_lock: &Mutex<()>,
+) -> Result<usize, HostError> {
+    let byte_end = byte_start
+        .checked_add(byte_len)
+        .ok_or(HostError::InvalidArgument)?;
+    let end_i64 = i64::try_from(byte_end).map_err(|_| HostError::InvalidArgument)?;
+    let mut cursor = i64::try_from(byte_start).map_err(|_| HostError::InvalidArgument)?;
+    let mut dirty_count = 0usize;
+
+    let _guard = seek_lock.lock().unwrap_or_else(|e| e.into_inner());
+    while cursor < end_i64 {
+        let data_off = match sys::lseek(memfd, cursor, sys::SEEK_DATA) {
+            Ok(off) => off,
+            Err(e) if e == Errno::ENXIO.raw() => break,
+            Err(e) => return Err(errno_to_host(e)),
+        };
+        if data_off >= end_i64 {
+            break;
+        }
+        let hole_off = match sys::lseek(memfd, data_off, sys::SEEK_HOLE) {
+            Ok(off) => off,
+            Err(e) if e == Errno::ENXIO.raw() => end_i64,
+            Err(e) => return Err(errno_to_host(e)),
+        };
+        let clamped_start = (data_off as usize).max(byte_start).min(byte_end);
+        let clamped_end = (hole_off as usize).max(clamped_start).min(byte_end);
+        if clamped_end > clamped_start {
+            let rel_start = (clamped_start - byte_start) / GUEST_PAGE_SIZE;
+            let rel_end = (clamped_end - byte_start) / GUEST_PAGE_SIZE;
+            dirty_count += set_bitmap_range(bitmap_out, rel_start, rel_end);
+        }
+        if hole_off <= data_off || hole_off >= end_i64 {
+            break;
+        }
+        cursor = hole_off;
+    }
+
+    Ok(dirty_count)
 }
 
 #[inline]
@@ -1345,5 +1495,423 @@ mod tests {
 
         // Invalid clock id exercises the fallback path and returns EINVAL.
         assert_eq!(sys::clock_gettime(-1), Err(Errno::EINVAL.raw()));
+    }
+
+    #[test]
+    fn shared_memfd_dirty_pages_sees_cross_mapping_writes_and_punch_hole() {
+        let host_ps = sys::host_page_size();
+        let gp_per_hp = host_ps / GUEST_PAGE_SIZE;
+        let n_host_pages = 130usize;
+        let n_guest_pages = n_host_pages * gp_per_hp;
+        let len = n_host_pages * host_ps;
+
+        for disable_cachestat in [false, true] {
+            let registry = Arc::new(BackingRegistry::new());
+            let mut host = LinuxHost::with_registry(Arc::clone(&registry));
+            if disable_cachestat {
+                host = host.with_cachestat_disabled();
+            }
+
+            let reg = host.alloc_backing(len).expect("alloc_backing");
+            let memfd = registry.get(reg.id).expect("SharedMemfd registered").fd;
+
+            // Map the backing memfd via a second MAP_SHARED mapping (simulating a stub).
+            // SAFETY: `memfd` is a live `len`-byte memfd owned by `reg`.
+            let peer = unsafe {
+                sys::mmap(
+                    0,
+                    len,
+                    (PROT_READ | PROT_WRITE) as usize,
+                    MAP_SHARED as usize,
+                    memfd,
+                    0,
+                )
+            }
+            .expect("peer MAP_SHARED mmap");
+
+            let expected_for =
+                |touched_hp: &[bool], start_gp: usize, count_gp: usize| -> (usize, Vec<u64>) {
+                    let words = count_gp.div_ceil(64);
+                    let mut bm = vec![0u64; words];
+                    let rem = count_gp % 64;
+                    if rem != 0 {
+                        bm[words - 1] = !((1u64 << rem) - 1);
+                    }
+                    let mut count = 0usize;
+                    for idx in 0..count_gp {
+                        let gp = start_gp + idx;
+                        if touched_hp[gp / gp_per_hp] {
+                            bm[idx / 64] |= 1u64 << (idx % 64);
+                            count += 1;
+                        }
+                    }
+                    (count, bm)
+                };
+
+            let assert_dirty =
+                |label: &str, touched_hp: &[bool], start_gp: usize, count_gp: usize| {
+                    let (exp_count, exp_bm) = expected_for(touched_hp, start_gp, count_gp);
+                    let mut bm = vec![u64::MAX; count_gp.div_ceil(64)];
+                    let got = host
+                        .dirty_pages(reg.id, start_gp, count_gp, &mut bm)
+                        .expect("dirty_pages");
+                    assert_eq!(
+                        got, exp_count,
+                        "{label} (disable_cachestat={disable_cachestat}): count mismatch"
+                    );
+                    assert_eq!(
+                        bm, exp_bm,
+                        "{label} (disable_cachestat={disable_cachestat}): bitmap mismatch"
+                    );
+                };
+
+            let mut touched_hp = vec![false; n_host_pages];
+            // Clean before any writes.
+            assert_dirty("clean", &touched_hp, 0, n_guest_pages);
+
+            // Write pages ONLY via the peer mapping (never touching `reg.base`).
+            for &hp in &[0usize, 1, 63, 64, 65, 100, 129] {
+                touched_hp[hp] = true;
+                // SAFETY: `peer` is a live `len`-byte writable mapping.
+                unsafe {
+                    core::ptr::write_volatile((peer + hp * host_ps) as *mut u8, 0x7E);
+                }
+            }
+
+            // Full range (verifies trailing bits outside `0..n_guest_pages` stay set).
+            assert_dirty("cross_map_full", &touched_hp, 0, n_guest_pages);
+            // Non-zero page_offset subrange crossing a 64-bit word boundary.
+            let sub_start = 62 * gp_per_hp;
+            let sub_count = (129 - 62) * gp_per_hp;
+            assert_dirty("cross_map_subrange", &touched_hp, sub_start, sub_count);
+
+            // Punch a hole over host pages 63..66 via `discard_pages`.
+            host.discard_pages(reg.id, 63 * gp_per_hp, 3 * gp_per_hp)
+                .expect("discard_pages subset");
+            touched_hp[63..66].fill(false);
+            assert_dirty("after_subset_punch", &touched_hp, 0, n_guest_pages);
+            assert_dirty("after_subset_punch_sub", &touched_hp, sub_start, sub_count);
+
+            // Punch the entire region and verify 0 dirty pages.
+            host.discard_pages(reg.id, 0, n_guest_pages)
+                .expect("discard_pages all");
+            touched_hp.fill(false);
+            assert_dirty("after_full_punch", &touched_hp, 0, n_guest_pages);
+
+            // SAFETY: `peer` was mapped above with length `len`.
+            unsafe {
+                sys::munmap(peer, len).expect("munmap peer");
+            }
+            host.release_region(reg.id).expect("release_region");
+        }
+    }
+
+    #[test]
+    fn shared_memfd_dirty_pages_survives_madv_pageout_swap() {
+        let host_ps = sys::host_page_size();
+        let gp_per_hp = host_ps / GUEST_PAGE_SIZE;
+        let n_host_pages = 66usize;
+        let n_guest_pages = n_host_pages * gp_per_hp;
+        let len = n_host_pages * host_ps;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let reg = host.alloc_backing(len).expect("alloc_backing");
+
+        let mut touched_hp = vec![false; n_host_pages];
+        for &hp in &[0usize, 5, 31, 32, 63, 64, 65] {
+            touched_hp[hp] = true;
+            // SAFETY: `reg.base` is a live `len`-byte writable mapping.
+            unsafe {
+                core::ptr::write_volatile((reg.base + hp * host_ps) as *mut u8, 0xB4);
+            }
+        }
+
+        let expected_for =
+            |touched: &[bool], start_gp: usize, count_gp: usize| -> (usize, Vec<u64>) {
+                let words = count_gp.div_ceil(64);
+                let mut bm = vec![0u64; words];
+                let rem = count_gp % 64;
+                if rem != 0 {
+                    bm[words - 1] = !((1u64 << rem) - 1);
+                }
+                let mut count = 0usize;
+                for idx in 0..count_gp {
+                    let gp = start_gp + idx;
+                    if touched[gp / gp_per_hp] {
+                        bm[idx / 64] |= 1u64 << (idx % 64);
+                        count += 1;
+                    }
+                }
+                (count, bm)
+            };
+
+        // Reclaim / swap out the SharedMemfd pages via MADV_PAGEOUT.
+        // SAFETY: `[reg.base, reg.base + len)` is a live mapping owned by this test.
+        let pageout_res = unsafe { sys::madvise(reg.base, len, sys::MADV_PAGEOUT) };
+
+        // Full range must still report 100% of touched pages (resident or swapped).
+        let (exp_full_count, exp_full_bm) = expected_for(&touched_hp, 0, n_guest_pages);
+        let mut bm = vec![u64::MAX; n_guest_pages.div_ceil(64)];
+        let got_full = host
+            .dirty_pages(reg.id, 0, n_guest_pages, &mut bm)
+            .expect("dirty_pages after MADV_PAGEOUT");
+        assert_eq!(got_full, exp_full_count);
+        assert_eq!(bm, exp_full_bm);
+
+        // Non-zero page_offset subrange must also match and preserve trailing bits.
+        let sub_start = 30 * gp_per_hp;
+        let sub_count = 35 * gp_per_hp;
+        let (exp_sub_count, exp_sub_bm) = expected_for(&touched_hp, sub_start, sub_count);
+        let mut bm_sub = vec![u64::MAX; sub_count.div_ceil(64)];
+        let got_sub = host
+            .dirty_pages(reg.id, sub_start, sub_count, &mut bm_sub)
+            .expect("dirty_pages subrange after MADV_PAGEOUT");
+        assert_eq!(got_sub, exp_sub_count);
+        assert_eq!(bm_sub, exp_sub_bm);
+
+        // On swap-enabled hosts where MADV_PAGEOUT succeeded, verify that raw
+        // `/proc/self/pagemap` alone would indeed miss swapped-out shmem pages.
+        if pageout_res.is_ok() && host_ps == GUEST_PAGE_SIZE {
+            let pm_fd = host.get_pagemap_fd().expect("pagemap fd");
+            let mut entries = vec![0u64; n_host_pages];
+            let pm_offset = ((reg.base / host_ps) as u64) * 8;
+            read_pagemap_exact(pm_fd, &mut entries, pm_offset).expect("read pagemap");
+            let pm_seen = entries
+                .iter()
+                .filter(|&&e| is_pagemap_entry_dirty(e, RegionKind::SharedMemfd))
+                .count();
+            // Only assert `pm_seen < exp_full_count` if swap actually evicted pages
+            // (on swapless hosts MADV_PAGEOUT succeeds as a no-op and leaves pages resident).
+            let memfd = registry.get(reg.id).expect("memfd").fd;
+            let mut cs = sys::Cachestat::default();
+            let range = sys::CachestatRange {
+                off: 0,
+                len: len as u64,
+            };
+            if sys::cachestat(memfd, &range, &mut cs, 0).is_ok() && cs.nr_evicted > 0 {
+                assert!(
+                    pm_seen < exp_full_count,
+                    "expected raw pagemap ({pm_seen}) to miss evicted shmem pages ({})",
+                    cs.nr_evicted
+                );
+            }
+        }
+
+        // `discard_pages` (`FALLOC_FL_PUNCH_HOLE`) must clear swapped-out pages too.
+        host.discard_pages(reg.id, 31 * gp_per_hp, 2 * gp_per_hp)
+            .expect("discard_pages swapped subset");
+        touched_hp[31] = false;
+        touched_hp[32] = false;
+        let (exp_after_count, exp_after_bm) = expected_for(&touched_hp, 0, n_guest_pages);
+        let mut bm_after = vec![u64::MAX; n_guest_pages.div_ceil(64)];
+        let got_after = host
+            .dirty_pages(reg.id, 0, n_guest_pages, &mut bm_after)
+            .expect("dirty_pages after subset punch");
+        assert_eq!(got_after, exp_after_count);
+        assert_eq!(bm_after, exp_after_bm);
+
+        host.discard_pages(reg.id, 0, n_guest_pages)
+            .expect("discard_pages all");
+        let mut bm_zero = vec![u64::MAX; n_guest_pages.div_ceil(64)];
+        let got_zero = host
+            .dirty_pages(reg.id, 0, n_guest_pages, &mut bm_zero)
+            .expect("dirty_pages after full punch");
+        assert_eq!(got_zero, 0);
+
+        host.release_region(reg.id).expect("release_region");
+    }
+
+    #[test]
+    fn shared_memfd_dirty_pages_concurrent_calls_exact() {
+        let host_ps = sys::host_page_size();
+        let gp_per_hp = host_ps / GUEST_PAGE_SIZE;
+        let n_host_pages = 130usize;
+        let n_guest_pages = n_host_pages * gp_per_hp;
+        let len = n_host_pages * host_ps;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let reg = host.alloc_backing(len).expect("alloc_backing");
+        let memfd = registry.get(reg.id).expect("memfd").fd;
+
+        // Write via a peer MAP_SHARED mapping so all concurrent callers exercise
+        // the `lseek(SEEK_DATA / SEEK_HOLE)` path under `OwnedRegion::seek_lock`.
+        // SAFETY: `memfd` is a live `len`-byte memfd owned by `reg`.
+        let peer = unsafe {
+            sys::mmap(
+                0,
+                len,
+                (PROT_READ | PROT_WRITE) as usize,
+                MAP_SHARED as usize,
+                memfd,
+                0,
+            )
+        }
+        .expect("peer mmap");
+
+        let mut expected_bm = vec![0u64; n_guest_pages.div_ceil(64)];
+        let mut expected_count = 0usize;
+        for hp in (0..n_host_pages).step_by(3) {
+            // SAFETY: `peer` is a live `len`-byte writable mapping.
+            unsafe {
+                core::ptr::write_volatile((peer + hp * host_ps) as *mut u8, 0x3C);
+            }
+            for g in 0..gp_per_hp {
+                let idx = hp * gp_per_hp + g;
+                expected_bm[idx / 64] |= 1u64 << (idx % 64);
+                expected_count += 1;
+            }
+        }
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut bm = vec![0u64; n_guest_pages.div_ceil(64)];
+                    for _ in 0..50 {
+                        bm.fill(u64::MAX);
+                        let got = host
+                            .dirty_pages(reg.id, 0, n_guest_pages, &mut bm)
+                            .expect("concurrent dirty_pages");
+                        assert_eq!(got, expected_count);
+                        // Mask off trailing bits beyond `n_guest_pages` before comparing.
+                        let rem = n_guest_pages % 64;
+                        if rem != 0 {
+                            let last = bm.len() - 1;
+                            assert_eq!(bm[last] >> rem, u64::MAX >> rem);
+                            bm[last] &= (1u64 << rem) - 1;
+                        }
+                        assert_eq!(bm, expected_bm);
+                    }
+                });
+            }
+        });
+
+        // SAFETY: `peer` was mapped above with length `len`.
+        unsafe {
+            sys::munmap(peer, len).expect("munmap peer");
+        }
+        host.release_region(reg.id).expect("release_region");
+    }
+
+    #[test]
+    fn private_anon_pagemap_scan_accurate_across_thp_collapse_and_pageout() {
+        let host_ps = sys::host_page_size();
+        let gp_per_hp = host_ps / GUEST_PAGE_SIZE;
+        // 6 MiB: first 4 MiB is fully touched so a 2 MiB-aligned THP collapse window
+        // always falls 100% inside the touched region regardless of mmap alignment,
+        // while the trailing 2 MiB has sparse touched pages.
+        let two_mib = 2 * 1024 * 1024usize;
+        let len = (3 * two_mib).max(768 * host_ps);
+        let n_host_pages = len / host_ps;
+        let n_guest_pages = len / GUEST_PAGE_SIZE;
+        let hp_4m = (2 * two_mib) / host_ps;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let live_host = LinuxHost::with_registry(Arc::clone(&registry));
+        let fallback_host =
+            LinuxHost::with_registry(Arc::clone(&registry)).with_pagemap_scan_disabled();
+
+        let reg_live = live_host.alloc_region(len).expect("alloc_region live");
+        let reg_fb = fallback_host.alloc_region(len).expect("alloc_region fb");
+
+        // Touch the entire first 4 MiB + a few sparse pages in the trailing 2 MiB.
+        let mut touched_hp = vec![false; n_host_pages];
+        for (hp, slot) in touched_hp.iter_mut().enumerate().take(hp_4m) {
+            *slot = true;
+            // SAFETY: Both regions are `len`-byte writable anonymous mappings.
+            unsafe {
+                core::ptr::write_volatile((reg_live.base + hp * host_ps) as *mut u8, 0xD1);
+                core::ptr::write_volatile((reg_fb.base + hp * host_ps) as *mut u8, 0xD1);
+            }
+        }
+        for &hp in &[hp_4m + 10, hp_4m + 77, n_host_pages - 1] {
+            if hp < n_host_pages {
+                touched_hp[hp] = true;
+                // SAFETY: `hp * host_ps < len`.
+                unsafe {
+                    core::ptr::write_volatile((reg_live.base + hp * host_ps) as *mut u8, 0xD2);
+                    core::ptr::write_volatile((reg_fb.base + hp * host_ps) as *mut u8, 0xD2);
+                }
+            }
+        }
+
+        let assert_parity = |label: &str, touched: &[bool], start_gp: usize, count_gp: usize| {
+            let words = count_gp.div_ceil(64);
+            let mut exp_bm = vec![0u64; words];
+            let rem = count_gp % 64;
+            if rem != 0 {
+                exp_bm[words - 1] = !((1u64 << rem) - 1);
+            }
+            let mut exp_count = 0usize;
+            for idx in 0..count_gp {
+                let gp = start_gp + idx;
+                if touched[gp / gp_per_hp] {
+                    exp_bm[idx / 64] |= 1u64 << (idx % 64);
+                    exp_count += 1;
+                }
+            }
+
+            let mut bm_live = vec![u64::MAX; words];
+            let mut bm_fb = vec![u64::MAX; words];
+            let c_live = live_host
+                .dirty_pages(reg_live.id, start_gp, count_gp, &mut bm_live)
+                .expect("live dirty_pages");
+            let c_fb = fallback_host
+                .dirty_pages(reg_fb.id, start_gp, count_gp, &mut bm_fb)
+                .expect("fb dirty_pages");
+
+            assert_eq!(c_live, exp_count, "{label}: live count mismatch");
+            assert_eq!(c_fb, exp_count, "{label}: fallback count mismatch");
+            assert_eq!(bm_live, exp_bm, "{label}: live bitmap mismatch");
+            assert_eq!(bm_fb, exp_bm, "{label}: fallback bitmap mismatch");
+        };
+
+        // 1. Synchronous 2 MiB THP collapse inside the touched 4 MiB prefix.
+        let collapse_aligned_range = |base: usize| -> (usize, usize) {
+            let aligned = base.next_multiple_of(two_mib);
+            assert!(aligned + two_mib <= base + 2 * two_mib);
+            (aligned, two_mib)
+        };
+        let (a_live, l_live) = collapse_aligned_range(reg_live.base);
+        let (a_fb, l_fb) = collapse_aligned_range(reg_fb.base);
+        // SAFETY: Both `[a_*, a_* + 2 MiB)` lie strictly inside the touched 4 MiB prefix.
+        let r_live = unsafe { sys::madvise(a_live, l_live, sys::MADV_COLLAPSE) };
+        let r_fb = unsafe { sys::madvise(a_fb, l_fb, sys::MADV_COLLAPSE) };
+        match (r_live, r_fb) {
+            (Ok(()), Ok(())) => {
+                assert_parity("thp_collapse_full", &touched_hp, 0, n_guest_pages);
+                // Unaligned subrange [17..300] (283 pages) and an unaligned subrange
+                // strictly inside `reg_live`'s collapsed 2 MiB THP.
+                assert_parity("thp_collapse_sub_17_300", &touched_hp, 17, 300 - 17);
+                let thp_gp = (a_live - reg_live.base) / GUEST_PAGE_SIZE;
+                assert_parity(
+                    "thp_collapse_inside_thp",
+                    &touched_hp,
+                    thp_gp + 17,
+                    300 - 17,
+                );
+            }
+            (Err(e), _) | (_, Err(e))
+                if e == Errno::EINVAL.raw()
+                    || e == Errno::ENOMEM.raw()
+                    || e == Errno::EPERM.raw()
+                    || e == Errno::EOPNOTSUPP.raw() =>
+            {
+                // Kernel/host rejected MADV_COLLAPSE; skip only the collapse check.
+            }
+            (r1, r2) => panic!("unexpected MADV_COLLAPSE result: live={r1:?}, fb={r2:?}"),
+        }
+
+        // 2. MADV_PAGEOUT swap parity between live PAGEMAP_SCAN and pread64 fallback.
+        // SAFETY: Both regions are live anonymous mappings owned by this test.
+        let _ = unsafe { sys::madvise(reg_live.base, len, sys::MADV_PAGEOUT) };
+        let _ = unsafe { sys::madvise(reg_fb.base, len, sys::MADV_PAGEOUT) };
+
+        assert_parity("pageout_full", &touched_hp, 0, n_guest_pages);
+        assert_parity("pageout_sub_17_300", &touched_hp, 17, 300 - 17);
+
+        live_host.release_region(reg_live.id).expect("release live");
+        fallback_host.release_region(reg_fb.id).expect("release fb");
     }
 }

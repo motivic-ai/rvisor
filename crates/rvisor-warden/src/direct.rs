@@ -18,6 +18,7 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
+use crate::cgroup::HostCgroupBridge;
 use crate::cli::{BlobSource, DirectImageArgs, DirectRunArgs};
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFsConfig};
@@ -56,6 +57,7 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
+        guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         ..args
             .net
             .job_id
@@ -324,6 +326,8 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
             data_socket: args.data_socket.clone(),
             data_worker_socket: args.data_worker_socket.clone(),
             data_namespace: args.data_namespace.clone(),
+            gpus: args.gpus.clone(),
+            guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
             ..SandboxFsConfig::default()
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)

@@ -60,7 +60,7 @@ pub mod tables;
 pub mod wait;
 pub mod wait_queue;
 
-pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CapSets, TaskCaps};
+pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CapSets, TaskCaps};
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
     apply_signed_offset, timespec_to_nanos,
@@ -68,11 +68,13 @@ pub use clock::{
 pub use cputime::{CpuTimes, GroupCpuTime, TaskCpuTime, set_user_time_accounting};
 pub use futex::{
     DEFAULT_FUTEX_BUCKETS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
-    FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_TID_MASK,
-    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAITERS, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP,
-    FutexBucketKind, FutexError, FutexKey, FutexMemError, FutexRequeueResult, FutexTable,
-    FutexWaiterKind, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT,
-    RobustListExitReport, RobustListState,
+    FUTEX_CMP_REQUEUE, FUTEX_OP_ADD, FUTEX_OP_ANDN, FUTEX_OP_CMP_EQ, FUTEX_OP_CMP_GE,
+    FUTEX_OP_CMP_GT, FUTEX_OP_CMP_LE, FUTEX_OP_CMP_LT, FUTEX_OP_CMP_NE, FUTEX_OP_OPARG_SHIFT,
+    FUTEX_OP_OR, FUTEX_OP_SET, FUTEX_OP_XOR, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
+    FUTEX_TID_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAITERS, FUTEX_WAKE, FUTEX_WAKE_BITSET,
+    FUTEX_WAKE_OP, FutexBucketKind, FutexError, FutexKey, FutexMemError, FutexRequeueResult,
+    FutexTable, FutexWaiterKind, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT,
+    RobustListExitReport, RobustListState, futex_wake_op_val3,
 };
 pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerValue};
 pub use process::{
@@ -111,9 +113,9 @@ pub use snapshot::{
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
     GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, GroupSignalState, ProcessTreeLinks,
-    SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TASK_FLAG_STOP_REQUESTED, TaskAtomics,
-    TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState, TaskTables, ThreadGroupAtomics,
-    ThreadGroupMeta,
+    SignalFdNotifier, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TASK_FLAG_STOP_REQUESTED,
+    TaskAtomics, TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState, TaskTables,
+    ThreadGroupAtomics, ThreadGroupMeta,
 };
 pub use wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 pub use wait_queue::{

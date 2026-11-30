@@ -2353,18 +2353,15 @@ fn b6_crdt_dirty_gen_preserves_concurrent_writes_during_sync() {
 
     // 1. DictObject dirty_gen tracking
     let dict = DictObject::new(Consistency::Regional, 1);
-    dict.put_batch(
-        vec![(b"k1".to_vec(), StoredValue::Inline(b"v1".to_vec()))],
-        100,
-    );
+    dict.put_batch(vec![(b"k1".to_vec(), StoredValue::from_slice(b"v1"))], 100);
     let (snap_gen, deltas1) = dict.export_dirty_deltas_with_gen(&spiller).unwrap();
     assert_eq!(deltas1.len(), 1);
 
     // Concurrent local writes land BEFORE the network RPC finishes!
     dict.put_batch(
         vec![
-            (b"k1".to_vec(), StoredValue::Inline(b"v2".to_vec())),
-            (b"k2".to_vec(), StoredValue::Inline(b"v3".to_vec())),
+            (b"k1".to_vec(), StoredValue::from_slice(b"v2")),
+            (b"k2".to_vec(), StoredValue::from_slice(b"v3")),
         ],
         200,
     );

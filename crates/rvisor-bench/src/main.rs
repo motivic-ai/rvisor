@@ -7,22 +7,27 @@ use std::time::Duration;
 
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
-    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, JoinReport, JoinTarget,
+    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, GpuBenchConfig,
+    GpuScoreboardReport, GpuSnapshotConfig, GpuSnapshotReport, GpuWorkload, JoinReport, JoinTarget,
     LoadgenConfig, LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig,
-    parse_byte_size, run_create_scoreboard, run_cutover_benchmark, run_drain_scoreboard,
-    run_exec_blue_helper, run_exec_green_helper, run_loadgen, run_null_worker,
+    compare_gpu_reports, compare_gpu_snapshot_reports, parse_byte_size, run_create_scoreboard,
+    run_cutover_benchmark, run_drain_scoreboard, run_exec_blue_helper, run_exec_green_helper,
+    run_gpu_scoreboard, run_gpu_snapshot_scoreboard, run_loadgen, run_null_worker,
     run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
 };
 
 fn print_usage() {
     eprintln!(
-        "Usage: rvisor-bench <subcommand> [options]\n\n\
+        "Usage: rvisor-bench <subcommand> [options]\n\
+         \x20      rvisor-bench -V | --version\n\n\
          Subcommands:\n\
          \x20 list                      List available benchmarks and scoreboards\n\
          \x20 join [options]            Run the worker join scoreboard (--live, --ssh, --json, --save, --compare)\n\
          \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --live, --worker, --jobs, --notice-ms, --json, --save, --compare)\n\
          \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
          \x20 workloads [options]       Run real-workload rows (busybox, glibc, bash prompt) in the same 3 columns\n\
+         \x20 gpu [options]             Run the 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden)\n\
+         \x20 gpu-snapshot [options]    Run the Step 13 GPU snapshot, UUID-remap clone, UVM refusal & handover scoreboard\n\
          \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
          \x20 snapshot [options]        Run the 3-column snapshot size-scaling and multi-clone PSS density scoreboard\n\
          \x20 cutover [options]         Run the hermetic live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd)\n\
@@ -52,6 +57,14 @@ fn print_drain_usage() {
          \x20 --live                    Measure live loopback worker drain over rvisor-protocol\n\
          \x20 --worker <null|real>      Worker kind for --live (default: null)\n\
          \x20 --jobs <n>                Active jobs (default: 100 for --sim/null, 8 for --live --worker real)\n\
+         \x20 --gpu-checkpointable-jobs <n>\n\
+         \x20                           Checkpointable compute-only GPU sandboxes in --sim mode (default: 0)\n\
+         \x20 --gpu-non-checkpointable-jobs <n>\n\
+         \x20                           Non-checkpointable GPU sandboxes (UVM/MIG/graphics) in --sim mode (default: 0)\n\
+         \x20 --gpu-vram-mib <mib>      Simulated VRAM per checkpointable GPU sandbox in MiB (default: 256)\n\
+         \x20 --gpu-checkpoint-bw-mib-s <mib/s>\n\
+         \x20                           Simulated GPU VRAM checkpoint bandwidth in MiB/s (default: 2048)\n\
+         \x20 --with-gpu                Convenience flag: sets 2 checkpointable + 2 non-checkpointable GPU jobs if both are 0\n\
          \x20 --notice-ms <ms>          Spot reclaim notice window in ms (default: 30000)\n\
          \x20 --grace-ms <ms>           Terminate grace window in ms (default: 5000)\n\
          \x20 --bin-dir <dir>           Directory with rvisor-worker and rvisor-warden (default: own dir)\n\
@@ -279,6 +292,7 @@ fn cmd_drain(args: &[String]) {
     let mut cfg = DrainConfig::default();
     let mut jobs_explicit = false;
     let mut worker_explicit = false;
+    let mut with_gpu = false;
     let mut json = false;
     let mut save: Option<PathBuf> = None;
     let mut compare: Option<PathBuf> = None;
@@ -303,6 +317,29 @@ fn cmd_drain(args: &[String]) {
                 cfg.jobs = parse_usize(next_arg(args, &mut i, "--jobs"), "--jobs");
                 jobs_explicit = true;
             }
+            "--gpu-checkpointable-jobs" => {
+                cfg.gpu_checkpointable_jobs = parse_usize(
+                    next_arg(args, &mut i, "--gpu-checkpointable-jobs"),
+                    "--gpu-checkpointable-jobs",
+                );
+            }
+            "--gpu-non-checkpointable-jobs" => {
+                cfg.gpu_non_checkpointable_jobs = parse_usize(
+                    next_arg(args, &mut i, "--gpu-non-checkpointable-jobs"),
+                    "--gpu-non-checkpointable-jobs",
+                );
+            }
+            "--gpu-vram-mib" => {
+                cfg.gpu_vram_mib =
+                    parse_u64(next_arg(args, &mut i, "--gpu-vram-mib"), "--gpu-vram-mib");
+            }
+            "--gpu-checkpoint-bw-mib-s" => {
+                cfg.gpu_checkpoint_bw_mib_s = parse_u64(
+                    next_arg(args, &mut i, "--gpu-checkpoint-bw-mib-s"),
+                    "--gpu-checkpoint-bw-mib-s",
+                );
+            }
+            "--with-gpu" => with_gpu = true,
             "--notice-ms" => {
                 cfg.notice_window_ms =
                     parse_u64(next_arg(args, &mut i, "--notice-ms"), "--notice-ms");
@@ -326,6 +363,11 @@ fn cmd_drain(args: &[String]) {
             }
         }
         i += 1;
+    }
+
+    if with_gpu && cfg.gpu_checkpointable_jobs == 0 && cfg.gpu_non_checkpointable_jobs == 0 {
+        cfg.gpu_checkpointable_jobs = 2;
+        cfg.gpu_non_checkpointable_jobs = 2;
     }
 
     if cfg.sim && worker_explicit {
@@ -934,6 +976,474 @@ fn cmd_cutover(args: &[String]) {
     }
 }
 
+fn print_gpu_usage() {
+    eprintln!(
+        "Usage: rvisor-bench gpu [options]\n\n\
+         Options:\n\
+         \x20 --iters <n>                 Measured runs per workload/column (default: 3, must be >= 1)\n\
+         \x20 --warmup <n>                Unmeasured warm-up runs per workload/column (default: 1)\n\
+         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch\n\
+         \x20 --runsc-bin <path>          Path to runsc binary (auto-detected from PATH)\n\
+         \x20 --runsc-platform <name>     runsc --platform value (default: systrap)\n\
+         \x20 --skip-runsc                Skip runsc --nvproxy column\n\
+         \x20 --warden-bin <path>         Path to rvisor-warden binary (default: sibling of current exe)\n\
+         \x20 --broker-bin <path>         Path to rvisor-warden-gpuio binary (default: sibling of current exe)\n\
+         \x20 --rvisor-platform <name>    rvisor-warden --platform value (default: systrap on x86_64, ptrace on arm64)\n\
+         \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir)\n\
+         \x20 --blob-dir <dir>            Blob directory for --image\n\
+         \x20 --rootfs <dir>              Rootfs directory for rvisor-warden --rootfs\n\
+         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer (requires #1109+ warden)\n\
+         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: none; requires #1109+ warden)\n\
+         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: none; requires #1109+ warden)\n\
+         \x20 --torch-python <path>       Python with CUDA-enabled PyTorch (or TORCH_PYTHON env)\n\
+         \x20 --cold                      Do not hold /dev/nvidia0 open during the run\n\
+         \x20 --require-gpu               Exit non-zero if no /dev/nvidiactl or nvidia module is present\n\
+         \x20 --self-test                 Deterministic offline self-test (no GPU, runsc, or root needed)\n\
+         \x20 --json                      Emit compact JSON report\n\
+         \x20 --save <path>               Save JSON report to path\n\
+         \x20 --compare <path>            Compare against saved JSON baseline"
+    );
+}
+
+#[derive(Debug, PartialEq)]
+enum GpuCliAction {
+    Help,
+    Run {
+        config: Box<GpuBenchConfig>,
+        json: bool,
+        save: Option<PathBuf>,
+        compare: Option<PathBuf>,
+    },
+}
+
+fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliAction, String> {
+    let mut cfg = GpuBenchConfig::default();
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+
+    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires an argument"))
+    };
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(GpuCliAction::Help),
+            "--iters" => {
+                let raw = take_val(args, &mut i, "--iters")?;
+                cfg.iters = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --iters `{raw}`: {e}"))?;
+            }
+            "--warmup" => {
+                let raw = take_val(args, &mut i, "--warmup")?;
+                cfg.warmup = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --warmup `{raw}`: {e}"))?;
+            }
+            "--workloads" => {
+                let raw = take_val(args, &mut i, "--workloads")?;
+                let mut list = Vec::new();
+                for tok in raw.split(',') {
+                    let tok = tok.trim();
+                    if tok.is_empty() {
+                        return Err(format!("invalid --workloads `{raw}`: empty element"));
+                    }
+                    let w = GpuWorkload::parse(tok)?;
+                    if !list.contains(&w) {
+                        list.push(w);
+                    }
+                }
+                if list.is_empty() {
+                    return Err("--workloads requires at least one workload".to_owned());
+                }
+                cfg.workloads = list;
+            }
+            "--runsc-bin" => {
+                cfg.runsc_bin = Some(PathBuf::from(take_val(args, &mut i, "--runsc-bin")?));
+            }
+            "--runsc-platform" => {
+                cfg.runsc_platform = take_val(args, &mut i, "--runsc-platform")?;
+            }
+            "--skip-runsc" => cfg.skip_runsc = true,
+            "--warden-bin" => {
+                cfg.warden_bin = Some(PathBuf::from(take_val(args, &mut i, "--warden-bin")?));
+            }
+            "--broker-bin" => {
+                cfg.broker_bin = Some(PathBuf::from(take_val(args, &mut i, "--broker-bin")?));
+            }
+            "--rvisor-platform" | "--platform" => {
+                let flag = args[i].as_str();
+                cfg.rvisor_platform = take_val(args, &mut i, flag)?;
+            }
+            "--image" => {
+                cfg.image = Some(take_val(args, &mut i, "--image")?);
+            }
+            "--blob-dir" => {
+                cfg.blob_dir = Some(PathBuf::from(take_val(args, &mut i, "--blob-dir")?));
+            }
+            "--rootfs" => {
+                cfg.rootfs = Some(PathBuf::from(take_val(args, &mut i, "--rootfs")?));
+            }
+            "--driver-layer" | "--nvidia-driver-layer" => {
+                let flag = args[i].as_str();
+                cfg.driver_layer = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+            }
+            "--guest-uuid" => {
+                let raw = take_val(args, &mut i, "--guest-uuid")?;
+                if raw.eq_ignore_ascii_case("none") {
+                    cfg.guest_uuid = None;
+                } else {
+                    cfg.guest_uuid = Some(raw);
+                }
+            }
+            "--guest-pci" => {
+                let raw = take_val(args, &mut i, "--guest-pci")?;
+                if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
+                    cfg.guest_pci = None;
+                } else {
+                    cfg.guest_pci = Some(raw);
+                }
+            }
+            "--torch-python" => {
+                cfg.torch_python = Some(PathBuf::from(take_val(args, &mut i, "--torch-python")?));
+            }
+            "--cold" => cfg.cold = true,
+            "--require-gpu" => cfg.require_gpu = true,
+            "--self-test" => cfg.self_test = true,
+            "--json" => json = true,
+            "--save" => save = Some(PathBuf::from(take_val(args, &mut i, "--save")?)),
+            "--compare" => compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?)),
+            other => return Err(format!("unknown `gpu` option: {other}")),
+        }
+        i += 1;
+    }
+
+    if cfg.torch_python.is_none() {
+        cfg.torch_python = torch_env;
+    }
+    cfg.validate()?;
+
+    Ok(GpuCliAction::Run {
+        config: Box::new(cfg),
+        json,
+        save,
+        compare,
+    })
+}
+
+fn cmd_gpu(args: &[String]) {
+    let torch_env = env::var_os("TORCH_PYTHON")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (cfg, json, save, compare) = match parse_gpu_args(args, torch_env) {
+        Ok(GpuCliAction::Help) => {
+            print_gpu_usage();
+            return;
+        }
+        Ok(GpuCliAction::Run {
+            config,
+            json,
+            save,
+            compare,
+        }) => (config, json, save, compare),
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_gpu_usage();
+            process::exit(2);
+        }
+    };
+
+    let report = match run_gpu_scoreboard(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench gpu error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving gpu report: {e}");
+        process::exit(1);
+    }
+
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render_table());
+    }
+
+    if let Some(ref path) = compare {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading gpu baseline `{}`: {e}", path.display());
+                process::exit(1);
+            }
+        };
+        let baseline = match GpuScoreboardReport::from_json(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error parsing gpu baseline `{}`: {e}", path.display());
+                process::exit(1);
+            }
+        };
+        let diff = compare_gpu_reports(&report, &baseline);
+        if json {
+            eprint!("\n{diff}");
+        } else {
+            print!("\n{diff}");
+        }
+    }
+
+    if !report.all_measured_passed {
+        process::exit(1);
+    }
+}
+
+fn print_gpu_snapshot_usage() {
+    eprintln!(
+        "Usage: rvisor-bench gpu-snapshot [options]\n\n\
+         Options:\n\
+         \x20 --vram-sizes <csv>          Comma-separated VRAM sizes (default: 64MiB,256MiB,1GiB)\n\
+         \x20 --runs <n>                  Measured runs per scenario/size (default: 3, must be >= 1)\n\
+         \x20 --warden <path>             Path to rvisor-warden binary\n\
+         \x20 --gpuio-broker <path>       Path to rvisor-warden-gpuio binary\n\
+         \x20 --cuda-probe <path>         Path to CUDA probe binary for snapshot & clone scenarios\n\
+         \x20 --uvm-probe <path>          Path to CUDA+UVM probe binary for refusal & handover scenarios\n\
+         \x20 --gpu-uuids <csv>           Optional comma-separated GPU UUIDs (source,target)\n\
+         \x20 --json [path]               Write JSON report to <path>, or print JSON to stdout if omitted\n\
+         \x20 --save <path>               Save JSON report to <path>\n\
+         \x20 --compare <path>            Compare against saved JSON baseline\n\
+         \x20 --max-regression-pct <pct>  Max allowed p50 latency regression % for --compare (default: 15.0)\n\
+         \x20 --allow-unavailable         Exit 0 with truthful N/A cells when host prerequisites are missing\n\
+         \x20 --require-native            Exit non-zero if any native prerequisite is missing (default)\n\
+         \x20 --self-test                 Deterministic offline verification (no GPU, runsc, or root needed)\n\
+         \x20 -h, --help                  Show this help message"
+    );
+}
+
+#[derive(Debug, PartialEq)]
+enum GpuSnapshotCliAction {
+    Help,
+    Run {
+        config: Box<GpuSnapshotConfig>,
+        json_stdout: bool,
+        json_path: Option<PathBuf>,
+        compare: Option<PathBuf>,
+    },
+}
+
+fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, String> {
+    let mut cfg = GpuSnapshotConfig::default();
+    let mut json_stdout = false;
+    let mut json_path: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+
+    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires an argument"))
+    };
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(GpuSnapshotCliAction::Help),
+            "--vram-sizes" => {
+                let raw = take_val(args, &mut i, "--vram-sizes")?;
+                cfg.vram_sizes = GpuSnapshotConfig::parse_vram_sizes(&raw)?;
+            }
+            "--runs" => {
+                let raw = take_val(args, &mut i, "--runs")?;
+                cfg.runs = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --runs `{raw}`: {e}"))?;
+            }
+            "--warden" | "--warden-bin" => {
+                let flag = args[i].as_str();
+                cfg.warden = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+            }
+            "--gpuio-broker" | "--broker-bin" => {
+                let flag = args[i].as_str();
+                cfg.gpuio_broker = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+            }
+            "--cuda-probe" => {
+                cfg.cuda_probe = Some(PathBuf::from(take_val(args, &mut i, "--cuda-probe")?));
+            }
+            "--uvm-probe" => {
+                cfg.uvm_probe = Some(PathBuf::from(take_val(args, &mut i, "--uvm-probe")?));
+            }
+            "--gpu-uuids" => {
+                let raw = take_val(args, &mut i, "--gpu-uuids")?;
+                let uuids: Vec<String> = raw
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if uuids.is_empty() {
+                    return Err("--gpu-uuids requires at least one UUID".to_owned());
+                }
+                cfg.gpu_uuids = uuids;
+            }
+            "--json" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    i += 1;
+                    json_path = Some(PathBuf::from(next));
+                } else {
+                    json_stdout = true;
+                }
+            }
+            "--save" => {
+                json_path = Some(PathBuf::from(take_val(args, &mut i, "--save")?));
+            }
+            "--compare" => {
+                compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?));
+            }
+            "--max-regression-pct" => {
+                let raw = take_val(args, &mut i, "--max-regression-pct")?;
+                cfg.max_regression_pct = raw
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --max-regression-pct `{raw}`: {e}"))?;
+            }
+            "--allow-unavailable" => cfg.allow_unavailable = true,
+            "--require-native" => cfg.allow_unavailable = false,
+            "--self-test" => cfg.self_test = true,
+            other => return Err(format!("unknown `gpu-snapshot` option: {other}")),
+        }
+        i += 1;
+    }
+
+    cfg.validate()?;
+    Ok(GpuSnapshotCliAction::Run {
+        config: Box::new(cfg),
+        json_stdout,
+        json_path,
+        compare,
+    })
+}
+
+fn cmd_gpu_snapshot(args: &[String]) {
+    let (cfg, json_stdout, json_path, compare) = match parse_gpu_snapshot_args(args) {
+        Ok(GpuSnapshotCliAction::Help) => {
+            print_gpu_snapshot_usage();
+            return;
+        }
+        Ok(GpuSnapshotCliAction::Run {
+            config,
+            json_stdout,
+            json_path,
+            compare,
+        }) => (config, json_stdout, json_path, compare),
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_gpu_snapshot_usage();
+            process::exit(2);
+        }
+    };
+
+    let report = match run_gpu_snapshot_scoreboard(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench gpu-snapshot error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if let Some(ref path) = json_path
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving gpu-snapshot report: {e}");
+        process::exit(1);
+    }
+
+    if json_stdout {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render_table());
+    }
+
+    let mut compare_passed = true;
+    if let Some(ref path) = compare {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "error reading gpu-snapshot baseline `{}`: {e}",
+                    path.display()
+                );
+                process::exit(1);
+            }
+        };
+        let baseline = match GpuSnapshotReport::from_json(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "error parsing gpu-snapshot baseline `{}`: {e}",
+                    path.display()
+                );
+                process::exit(1);
+            }
+        };
+        let cmp = compare_gpu_snapshot_reports(&report, &baseline, cfg.max_regression_pct);
+        if json_stdout {
+            eprint!("\n{}", cmp.summary);
+        } else {
+            print!("\n{}", cmp.summary);
+        }
+        if !cmp.passed() {
+            eprintln!(
+                "gpu-snapshot baseline regression detected: {}",
+                cmp.regressions.join("; ")
+            );
+            compare_passed = false;
+        }
+    }
+
+    let (exit_code, messages) = evaluate_gpu_snapshot_exit_code(&report, &cfg, compare_passed);
+    for msg in messages {
+        eprintln!("{msg}");
+    }
+    if exit_code != 0 {
+        process::exit(exit_code);
+    }
+}
+
+fn evaluate_gpu_snapshot_exit_code(
+    report: &GpuSnapshotReport,
+    cfg: &GpuSnapshotConfig,
+    compare_passed: bool,
+) -> (i32, Vec<String>) {
+    let mut exit_code = if compare_passed { 0 } else { 1 };
+    let mut messages = Vec::new();
+
+    if let Err(errs) = report.validate_invariants() {
+        messages.push(format!(
+            "gpu-snapshot invariant check failed: {}",
+            errs.join("; ")
+        ));
+        exit_code = 1;
+    }
+
+    if !cfg.self_test && !cfg.allow_unavailable && report.has_unavailable() {
+        messages.push(
+            "gpu-snapshot native prerequisites unavailable (pass --allow-unavailable for truthful N/A report or --self-test for offline verification)".to_owned(),
+        );
+        exit_code = 1;
+    }
+
+    (exit_code, messages)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -952,6 +1462,12 @@ fn main() {
             println!("runtime      Three-column runtime scoreboard (native | runsc | rvisor)");
             println!("workloads    Real-workload rows in the same three columns (issue 353)");
             println!(
+                "gpu          Three-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden)"
+            );
+            println!(
+                "gpu-snapshot Step 13 GPU snapshot, UUID-remap clone, UVM refusal & handover scoreboard"
+            );
+            println!(
                 "create       End-to-end create latency through the control plane, with stages"
             );
             println!(
@@ -967,6 +1483,8 @@ fn main() {
         "drain" => cmd_drain(&args),
         "runtime" => cmd_runtime(&args),
         "workloads" => cmd_workloads(&args),
+        "gpu" => cmd_gpu(&args),
+        "gpu-snapshot" => cmd_gpu_snapshot(&args),
         "create" => cmd_create(&args),
         "snapshot" => cmd_snapshot(&args),
         "cutover" => cmd_cutover(&args),
@@ -990,11 +1508,242 @@ fn main() {
         }
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
+        "-V" | "--version" => println!("{}", rvisor_bench::version_string()),
         "-h" | "--help" | "help" => print_usage(),
         other => {
             eprintln!("error: unknown benchmark `{other}`");
             print_usage();
             process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn gpu_cli_defaults_and_flags() {
+        let act = parse_gpu_args(&s(&["gpu"]), None).unwrap();
+        let GpuCliAction::Run {
+            config,
+            json,
+            save,
+            compare,
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(config.iters, 3);
+        assert_eq!(config.warmup, 1);
+        assert!(config.guest_uuid.is_none());
+        assert!(config.guest_pci.is_none());
+        assert!(!config.self_test);
+        assert!(!json);
+        assert!(save.is_none());
+        assert!(compare.is_none());
+
+        let act = parse_gpu_args(
+            &s(&[
+                "gpu",
+                "--iters",
+                "5",
+                "--warmup",
+                "2",
+                "--workloads",
+                "nvidia-smi,cuda_uvm",
+                "--runsc-platform",
+                "kvm",
+                "--skip-runsc",
+                "--rvisor-platform",
+                "ptrace",
+                "--image",
+                "abc123",
+                "--blob-dir",
+                "/tmp/blobs",
+                "--driver-layer",
+                "/tmp/layer",
+                "--guest-uuid",
+                "GPU-00000000-1111-2222-3333-444444444444",
+                "--guest-pci",
+                "none",
+                "--cold",
+                "--require-gpu",
+                "--self-test",
+                "--json",
+                "--save",
+                "/tmp/out.json",
+                "--compare",
+                "/tmp/base.json",
+            ]),
+            Some(PathBuf::from("/env/python")),
+        )
+        .unwrap();
+        let GpuCliAction::Run {
+            config,
+            json,
+            save,
+            compare,
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(config.iters, 5);
+        assert_eq!(config.warmup, 2);
+        assert_eq!(
+            config.workloads,
+            vec![GpuWorkload::NvidiaSmi, GpuWorkload::CudaUvm]
+        );
+        assert_eq!(config.runsc_platform, "kvm");
+        assert!(config.skip_runsc);
+        assert_eq!(config.rvisor_platform, "ptrace");
+        assert_eq!(config.image.as_deref(), Some("abc123"));
+        assert_eq!(config.blob_dir, Some(PathBuf::from("/tmp/blobs")));
+        assert_eq!(config.driver_layer, Some(PathBuf::from("/tmp/layer")));
+        assert_eq!(
+            config.guest_uuid.as_deref(),
+            Some("GPU-00000000-1111-2222-3333-444444444444")
+        );
+        assert!(config.guest_pci.is_none());
+        assert_eq!(config.torch_python, Some(PathBuf::from("/env/python")));
+        assert!(config.cold);
+        assert!(config.require_gpu);
+        assert!(config.self_test);
+        assert!(json);
+        assert_eq!(save, Some(PathBuf::from("/tmp/out.json")));
+        assert_eq!(compare, Some(PathBuf::from("/tmp/base.json")));
+    }
+
+    #[test]
+    fn gpu_cli_rejects_invalid_args() {
+        assert!(parse_gpu_args(&s(&["gpu", "--iters", "0"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--workloads", "nope"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--image", "deadbeef"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--unknown-flag"]), None).is_err());
+        assert_eq!(
+            parse_gpu_args(&s(&["gpu", "--help"]), None).unwrap(),
+            GpuCliAction::Help
+        );
+    }
+
+    #[test]
+    fn gpu_snapshot_cli_defaults_flags_and_errors() {
+        let act = parse_gpu_snapshot_args(&s(&["gpu-snapshot"])).unwrap();
+        let GpuSnapshotCliAction::Run {
+            config,
+            json_stdout,
+            json_path,
+            compare,
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(config.runs, 3);
+        assert_eq!(config.vram_sizes.len(), 3);
+        assert!(!config.allow_unavailable);
+        assert!(!config.self_test);
+        assert!(!json_stdout);
+        assert!(json_path.is_none());
+        assert!(compare.is_none());
+
+        let act = parse_gpu_snapshot_args(&s(&[
+            "gpu-snapshot",
+            "--vram-sizes",
+            "64MiB,512MiB",
+            "--runs",
+            "5",
+            "--warden",
+            "/opt/rvisor-warden",
+            "--gpuio-broker",
+            "/opt/rvisor-warden-gpuio",
+            "--cuda-probe",
+            "/opt/cuda_probe",
+            "--uvm-probe",
+            "/opt/uvm_probe",
+            "--gpu-uuids",
+            "GPU-1,GPU-2",
+            "--json",
+            "/tmp/snap.json",
+            "--compare",
+            "/tmp/base.json",
+            "--allow-unavailable",
+            "--self-test",
+        ]))
+        .unwrap();
+        let GpuSnapshotCliAction::Run {
+            config,
+            json_stdout,
+            json_path,
+            compare,
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(config.vram_sizes, vec![64 * 1024 * 1024, 512 * 1024 * 1024]);
+        assert_eq!(config.runs, 5);
+        assert_eq!(config.warden, Some(PathBuf::from("/opt/rvisor-warden")));
+        assert_eq!(
+            config.gpuio_broker,
+            Some(PathBuf::from("/opt/rvisor-warden-gpuio"))
+        );
+        assert_eq!(config.cuda_probe, Some(PathBuf::from("/opt/cuda_probe")));
+        assert_eq!(config.uvm_probe, Some(PathBuf::from("/opt/uvm_probe")));
+        assert_eq!(config.gpu_uuids, vec!["GPU-1", "GPU-2"]);
+        assert!(config.allow_unavailable);
+        assert!(config.self_test);
+        assert!(!json_stdout);
+        assert_eq!(json_path, Some(PathBuf::from("/tmp/snap.json")));
+        assert_eq!(compare, Some(PathBuf::from("/tmp/base.json")));
+
+        // `--json` with no following path prints JSON to stdout.
+        let act = parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--self-test", "--json"])).unwrap();
+        let GpuSnapshotCliAction::Run {
+            json_stdout,
+            json_path,
+            ..
+        } = act
+        else {
+            panic!("expected Run");
+        };
+        assert!(json_stdout);
+        assert!(json_path.is_none());
+
+        // Invalid flags and values rejected.
+        assert!(parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--runs", "0"])).is_err());
+        assert!(parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--vram-sizes", "0MiB"])).is_err());
+        assert!(parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--bogus"])).is_err());
+        assert_eq!(
+            parse_gpu_snapshot_args(&s(&["gpu-snapshot", "-h"])).unwrap(),
+            GpuSnapshotCliAction::Help
+        );
+    }
+
+    #[test]
+    fn gpu_snapshot_runtime_error_exits_nonzero_even_with_allow_unavailable() {
+        let mut cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            allow_unavailable: true,
+            ..GpuSnapshotConfig::default()
+        };
+        let mut report = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
+        cfg.self_test = false;
+
+        // Pure unavailable (no runtime error) is excused by `--allow-unavailable`.
+        report.live_snapshot_resume[0].unavailable_reason =
+            Some("no NVIDIA GPU detected".to_owned());
+        let (code_unavail, _) = evaluate_gpu_snapshot_exit_code(&report, &cfg, true);
+        assert_eq!(code_unavail, 0);
+
+        // A runtime error MUST fail invariants and exit non-zero even under `--allow-unavailable`.
+        report.uvm_pre_lock_refusal.error = Some("broker exited early with status 1".to_owned());
+        let (code_err, msgs) = evaluate_gpu_snapshot_exit_code(&report, &cfg, true);
+        assert_eq!(code_err, 1);
+        assert!(msgs.iter().any(|m| m.contains("invariant check failed")));
     }
 }

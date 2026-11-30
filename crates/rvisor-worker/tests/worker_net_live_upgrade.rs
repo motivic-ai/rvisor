@@ -1,0 +1,851 @@
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+//! End-to-end integration tests for `rvisor-worker` live self-upgrade (`U5`) wired to
+//! `StandbySwitch` (`WorkerNet` / `StandbyWorkerNet` + `WorkerUpgradeCoordinator`).
+//!
+//! Verifies:
+//! 1. Full two-phase worker + switch handover over `AF_UNIX` `SCM_RIGHTS` with an established
+//!    IPv6 TCP stream between two live sandboxes: zero dropped bytes, zero TCP resets, lease
+//!    renewal on the new worker, and clean egress-block return + ring close on `detach()`.
+//! 2. Atomic rollback on `HandoverAck::Rejected`: standby aborts with zero SHM writes, active
+//!    rolls back to `Active` without stopping its switch, and the live TCP stream continues
+//!    uninterrupted.
+//! 3. Fail-closed rejection on mismatched `tunnel_key` during Phase 1 switch prepare: standby
+//!    returns `SwitchUpgradeError::AuthFailed`, rejects handover, active rolls back cleanly to
+//!    `Active`, and the live TCP stream continues uninterrupted.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::os::fd::AsFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_net::abi::{AF_INET6, Errno};
+use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::stack::NetStack;
+use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
+use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
+use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm, PlacementEpoch};
+use rvisor_ring::{NicFrameMeta as RingNicMeta, RingError};
+use rvisor_worker::live_upgrade::{
+    HandoverAck, HandoverEnvelope, HandoverJobRecord, StandbyHandoverSession, UpgradeError,
+    WorkerUpgradeCoordinator, WorkerUpgradeState, recv_handover_ack, send_handover_ack,
+    send_handover_request,
+};
+use rvisor_worker::net::{NetConfig, WorkerNet};
+use rvisor_worker_switch::{
+    ShmNicError, SwitchUpgradeError, WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle,
+    WardenShmNicPump,
+};
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-worker-net-upgrade-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[inline]
+const fn ring_meta_to_net(m: RingNicMeta) -> NetNicMeta {
+    NetNicMeta::new(m.flags, m.gso_mss, m.payload_len)
+}
+
+#[inline]
+const fn net_meta_to_ring(m: NetNicMeta) -> RingNicMeta {
+    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
+}
+
+struct NetStackNicDriver {
+    stack: Arc<NetStack>,
+    epoch: Instant,
+    pending_tx: Mutex<VecDeque<CapturedFrame>>,
+}
+
+impl NetStackNicDriver {
+    fn new(stack: Arc<NetStack>) -> Self {
+        Self {
+            stack,
+            epoch: Instant::now(),
+            pending_tx: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+}
+
+impl WardenNicDriver for NetStackNicDriver {
+    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+        if frames.is_empty() {
+            return;
+        }
+        let now_us = self.now_us();
+        let batch: Vec<(NetNicMeta, &[u8])> = frames
+            .iter()
+            .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
+            .collect();
+        let _ = self.stack.process_rx_batch(&batch, now_us);
+    }
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let now_us = self.now_us();
+        let mut sink = VecTxSink::new();
+        let _ = self.stack.drain_tx_batch(&mut sink, now_us);
+
+        let mut pending = self.pending_tx.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(sink.frames);
+
+        let mut emitted = 0usize;
+        while let Some(frame) = pending.pop_front() {
+            let meta = net_meta_to_ring(frame.meta);
+            match emit(meta, &frame.bytes) {
+                Ok(()) => emitted += 1,
+                Err(_) => {
+                    pending.push_front(frame);
+                    break;
+                }
+            }
+        }
+        emitted
+    }
+
+    fn poll_timers(&self) {
+        let now_us = self.now_us();
+        let _ = self.stack.poll_timers(now_us);
+    }
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        Some(Duration::from_millis(5))
+    }
+}
+
+struct AttachedSandbox {
+    job_id: JobId,
+    ipv6: Ipv6Addr,
+    driver: Arc<NetStackNicDriver>,
+    pump: WardenShmNicPump,
+}
+
+fn attach_live_sandbox(
+    net: &WorkerNet,
+    tmp: &Path,
+    job_id: JobId,
+    epoch: PlacementEpoch,
+    lease_deadline: Instant,
+) -> AttachedSandbox {
+    let sock_path = tmp.join(format!("warden-{}-{}.nic", job_id.shard, job_id.sequence));
+    let listener = UnixListener::bind(&sock_path).expect("bind warden nic socket");
+    let me = std::process::id();
+
+    let accept_thread = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept worker nic connection");
+        WardenShmNicHandle::attach_from_peer_default(&stream).expect("attach shm nic handle")
+    });
+
+    net.attach(job_id, None, epoch, lease_deadline, &sock_path, me)
+        .expect("WorkerNet::attach");
+    let handle = accept_thread.join().expect("join warden accept thread");
+
+    let stack = Arc::new(NetStack::new_default(SandboxId::new(
+        job_id.shard,
+        job_id.sequence,
+    )));
+    let driver = Arc::new(NetStackNicDriver::new(Arc::clone(&stack)));
+    let pump = WardenShmNicPump::spawn(
+        handle,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .expect("spawn WardenShmNicPump");
+
+    AttachedSandbox {
+        job_id,
+        ipv6: net.sandbox_ipv6(job_id),
+        driver,
+        pump,
+    }
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    pred()
+}
+
+fn establish_tcp(
+    client: &AttachedSandbox,
+    server: &AttachedSandbox,
+    server_port: u16,
+) -> (TcpSocketId, TcpSocketId) {
+    let listen_sock = server.driver.stack.tcp_socket(AF_INET6).unwrap();
+    let bind_addr = NetSocketAddr::v6(server.ipv6.octets(), server_port);
+    server
+        .driver
+        .stack
+        .tcp_bind(listen_sock, bind_addr)
+        .unwrap();
+    server.driver.stack.tcp_listen(listen_sock, 16).unwrap();
+
+    let client_sock = client.driver.stack.tcp_socket(AF_INET6).unwrap();
+    let _ = client
+        .driver
+        .stack
+        .tcp_connect(client_sock, bind_addr, client.driver.now_us())
+        .unwrap();
+    client.pump.wake_tx();
+
+    let mut accepted = None;
+    let ok = wait_until(Duration::from_secs(5), || {
+        if accepted.is_none()
+            && let Ok((sock, _)) = server.driver.stack.tcp_accept(listen_sock)
+        {
+            accepted = Some(sock);
+        }
+        client.pump.wake_tx();
+        server.pump.wake_tx();
+        accepted.is_some()
+            && client.driver.stack.tcp_state(client_sock) == Some(TcpState::Established)
+    });
+    assert!(ok, "TCP handshake did not establish within timeout");
+    (client_sock, accepted.unwrap())
+}
+
+fn transfer_stream(
+    tx: &AttachedSandbox,
+    tx_sock: TcpSocketId,
+    rx: &AttachedSandbox,
+    rx_sock: TcpSocketId,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut sent = 0usize;
+    let mut received = Vec::with_capacity(payload.len());
+    let mut tmp = vec![0u8; 16 * 1024];
+
+    let ok = wait_until(Duration::from_secs(10), || {
+        if sent < payload.len() {
+            match tx
+                .driver
+                .stack
+                .tcp_send(tx_sock, &payload[sent..], tx.driver.now_us())
+            {
+                Ok((n, _)) if n > 0 => {
+                    sent += n;
+                    tx.pump.wake_tx();
+                }
+                Ok(_) | Err(Errno::EAGAIN) => {
+                    tx.pump.wake_tx();
+                }
+                Err(e) => panic!("unexpected tcp_send error: {e:?}"),
+            }
+        }
+        loop {
+            match rx
+                .driver
+                .stack
+                .tcp_recv(rx_sock, &mut tmp, false, rx.driver.now_us())
+            {
+                Ok((n, _)) if n > 0 => {
+                    received.extend_from_slice(&tmp[..n]);
+                    rx.pump.wake_tx();
+                }
+                Ok(_) | Err(Errno::EAGAIN) => break,
+                Err(e) => panic!("unexpected tcp_recv error: {e:?}"),
+            }
+        }
+        sent == payload.len() && received.len() == payload.len()
+    });
+    assert!(
+        ok,
+        "stream transfer timed out: sent={sent}/{}, received={}/{}",
+        payload.len(),
+        received.len(),
+        payload.len()
+    );
+    received
+}
+
+fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut x: u32 = u32::from(seed).wrapping_mul(0x9e37_79b1) ^ 0x1234_5678;
+    for _ in 0..len {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        out.push((x >> 24) as u8);
+    }
+    out
+}
+
+fn test_net_config() -> NetConfig {
+    NetConfig {
+        tenant_id: 42,
+        egress_blocks: vec![
+            (Ipv4Addr::new(198, 51, 100, 10), 10_000, 1024),
+            (Ipv4Addr::new(198, 51, 100, 10), 11_024, 1024),
+            (Ipv4Addr::new(198, 51, 100, 10), 12_048, 1024),
+        ],
+        egress_uplink: rvisor_worker::EgressUplinkMode::None,
+        egress_uplink_allow: Vec::new(),
+        egress_uplink_deny: Vec::new(),
+    }
+}
+
+fn sample_envelope(worker_id: u64, job_a: JobId, job_b: JobId) -> HandoverEnvelope {
+    HandoverEnvelope {
+        worker_id,
+        lease_term: LeaseTerm(7),
+        highest_leader_term: LeaderTerm(19),
+        worker_binary_version: 2026_1130,
+        listen_fd_count: 1,
+        standby_switch_fd_count: 0, // populated automatically by execute_handover_with_net
+        jobs: vec![
+            HandoverJobRecord {
+                job_id: job_a,
+                attempt: 1,
+                epoch: 1,
+                runtime_is_bare: false,
+                warden_pid: std::process::id(),
+                fd_count: 1,
+            },
+            HandoverJobRecord {
+                job_id: job_b,
+                attempt: 1,
+                epoch: 1,
+                runtime_is_bare: false,
+                warden_pid: std::process::id(),
+                fd_count: 1,
+            },
+        ],
+    }
+}
+
+#[test]
+fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
+    let tmp = TempDirGuard::new("commit");
+    let cfg = test_net_config();
+    let worker_id = 77;
+    let region_id = 3;
+    let tunnel_key = [0x55; 32];
+
+    let active_net =
+        WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+    assert_eq!(active_net.free_egress_block_count(), 3);
+
+    let lease = Instant::now() + Duration::from_secs(60);
+    let job_a = JobId::new(1, 101);
+    let job_b = JobId::new(1, 102);
+
+    let sb_a = attach_live_sandbox(&active_net, tmp.path(), job_a, PlacementEpoch(1), lease);
+    let sb_b = attach_live_sandbox(&active_net, tmp.path(), job_b, PlacementEpoch(1), lease);
+    assert_eq!(active_net.attached_sandbox_count(), 2);
+    assert_eq!(active_net.free_egress_block_count(), 1);
+
+    // Establish a live IPv6 TCP stream between sandbox A and sandbox B and exchange data
+    // through the active worker's switch.
+    let (client_sock, server_sock) = establish_tcp(&sb_a, &sb_b, 8080);
+
+    let pre_ab = deterministic_bytes(1, 32 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &pre_ab),
+        pre_ab
+    );
+    let pre_ba = deterministic_bytes(2, 16 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_b, server_sock, &sb_a, client_sock, &pre_ba),
+        pre_ba
+    );
+
+    // Prepare worker handover sockets + dummy listener FD + 2 job control FDs.
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (job_a_ctl, _job_a_peer) = UnixStream::pair().unwrap();
+    let (job_b_ctl, _job_b_peer) = UnixStream::pair().unwrap();
+    let envelope = sample_envelope(worker_id, job_a, job_b);
+
+    let standby_cfg = cfg.clone();
+    let standby_thread = thread::spawn(move || {
+        let session = StandbyHandoverSession::prepare(
+            &standby_handover_sock,
+            Some((&standby_cfg, worker_id, region_id, tunnel_key)),
+        )
+        .expect("standby prepare");
+
+        assert_eq!(session.envelope.standby_switch_fd_count, 1);
+        assert_eq!(session.listen_fds.len(), 1);
+        assert_eq!(session.job_fds.len(), 2);
+        let standby_net = session.standby_net().expect("standby switch prepared");
+        assert_eq!(standby_net.sandbox_count(), 2);
+        assert_eq!(standby_net.shm_port_count(), 2);
+
+        session
+            .accept_and_commit(&standby_handover_sock, std::process::id(), 2026_1201)
+            .expect("standby commit")
+    });
+
+    let mut coordinator = WorkerUpgradeCoordinator::new();
+    coordinator.begin_upgrade().unwrap();
+    let listen_fds = [listener.as_fd()];
+    let job_fds = [job_a_ctl.as_fd(), job_b_ctl.as_fd()];
+
+    let outcome = coordinator
+        .execute_handover_with_net(
+            &active_handover_sock,
+            &envelope,
+            &listen_fds,
+            &job_fds,
+            Some(&active_net),
+            Duration::from_secs(10),
+        )
+        .expect("active execute_handover_with_net");
+
+    assert_eq!(coordinator.state(), WorkerUpgradeState::HandedOff);
+    assert_eq!(
+        outcome.ack,
+        HandoverAck::Accepted {
+            standby_pid: std::process::id(),
+            standby_version: 2026_1201,
+        }
+    );
+    let prep = outcome.switch_prepare.expect("switch prepare summary");
+    assert_eq!(prep.sandbox_count, 2);
+    assert_eq!(prep.shm_port_count, 2);
+    let commit = outcome.switch_commit.expect("switch commit summary");
+    assert_eq!(commit.sandbox_count, 2);
+    assert_eq!(commit.shm_port_count, 2);
+
+    // Active worker's switch is now stopped and has relinquished all sandboxes.
+    assert_eq!(active_net.attached_sandbox_count(), 0);
+    assert_eq!(active_net.switch().registered_sandbox_count(), 0);
+
+    let committed = standby_thread.join().expect("join standby thread");
+    assert_eq!(committed.listen_fds.len(), 1);
+    assert_eq!(committed.job_fds.len(), 2);
+    let new_net = committed.net.expect("standby committed WorkerNet");
+    assert_eq!(new_net.attached_sandbox_count(), 2);
+    assert_eq!(new_net.switch().registered_sandbox_count(), 2);
+    assert_eq!(
+        new_net.free_egress_block_count(),
+        1,
+        "inherited sandboxes' egress blocks must be excluded from free pool"
+    );
+
+    // Stream multiple rounds of bidirectional TCP payload over the EXACT SAME established
+    // TCP connection through the new standby worker's switch: zero drops, zero resets!
+    for round in 0u8..4 {
+        let ab = deterministic_bytes(10 + round * 2, 32 * 1024);
+        assert_eq!(
+            transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &ab),
+            ab,
+            "A->B post-upgrade round {round} mismatch"
+        );
+        let ba = deterministic_bytes(11 + round * 2, 24 * 1024);
+        assert_eq!(
+            transfer_stream(&sb_b, server_sock, &sb_a, client_sock, &ba),
+            ba,
+            "B->A post-upgrade round {round} mismatch"
+        );
+    }
+
+    // Renew leases on the new worker and confirm traffic keeps flowing.
+    new_net.renew(Instant::now() + Duration::from_secs(120));
+    let post_renew = deterministic_bytes(99, 8 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &post_renew),
+        post_renew
+    );
+
+    // Detaching inherited sandboxes cleanly closes their SHM rings and returns egress blocks.
+    new_net.detach(sb_a.job_id);
+    assert_eq!(new_net.attached_sandbox_count(), 1);
+    assert_eq!(new_net.free_egress_block_count(), 2);
+    assert_eq!(new_net.switch().registered_sandbox_count(), 1);
+
+    new_net.detach(sb_b.job_id);
+    assert_eq!(new_net.attached_sandbox_count(), 0);
+    assert_eq!(new_net.free_egress_block_count(), 3);
+    assert_eq!(new_net.switch().registered_sandbox_count(), 0);
+
+    // Explicitly shut down pumps & switches cleanly.
+    drop(sb_a);
+    drop(sb_b);
+    new_net.stop();
+    active_net.stop();
+}
+
+#[test]
+fn atomic_rollback_on_rejected_handover_leaves_tcp_uninterrupted() {
+    let tmp = TempDirGuard::new("rollback");
+    let cfg = test_net_config();
+    let worker_id = 78;
+    let region_id = 3;
+    let tunnel_key = [0x66; 32];
+
+    let active_net =
+        WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+
+    let lease = Instant::now() + Duration::from_secs(60);
+    let job_a = JobId::new(2, 201);
+    let job_b = JobId::new(2, 202);
+
+    let sb_a = attach_live_sandbox(&active_net, tmp.path(), job_a, PlacementEpoch(1), lease);
+    let sb_b = attach_live_sandbox(&active_net, tmp.path(), job_b, PlacementEpoch(1), lease);
+
+    let (client_sock, server_sock) = establish_tcp(&sb_a, &sb_b, 9090);
+    let pre = deterministic_bytes(3, 16 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &pre),
+        pre
+    );
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (job_a_ctl, _job_a_peer) = UnixStream::pair().unwrap();
+    let (job_b_ctl, _job_b_peer) = UnixStream::pair().unwrap();
+    let envelope = sample_envelope(worker_id, job_a, job_b);
+
+    let standby_cfg = cfg.clone();
+    let standby_thread = thread::spawn(move || {
+        let session = StandbyHandoverSession::prepare(
+            &standby_handover_sock,
+            Some((&standby_cfg, worker_id, region_id, tunnel_key)),
+        )
+        .expect("standby prepare");
+
+        let standby_net = session.standby_net().expect("standby switch prepared");
+        assert_eq!(standby_net.sandbox_count(), 2);
+        assert_eq!(standby_net.shm_port_count(), 2);
+
+        // Inject a standby validation failure: abort standby switch (zero SHM writes) and reject.
+        session
+            .reject_and_abort(&standby_handover_sock, "injected fault")
+            .expect("send rejected ack");
+    });
+
+    let mut coordinator = WorkerUpgradeCoordinator::new();
+    coordinator.begin_upgrade().unwrap();
+    let listen_fds = [listener.as_fd()];
+    let job_fds = [job_a_ctl.as_fd(), job_b_ctl.as_fd()];
+
+    let err = coordinator
+        .execute_handover_with_net(
+            &active_handover_sock,
+            &envelope,
+            &listen_fds,
+            &job_fds,
+            Some(&active_net),
+            Duration::from_secs(10),
+        )
+        .expect_err("handover must fail on standby rejection");
+
+    match err {
+        UpgradeError::Rejected { reason } => assert_eq!(reason, "injected fault"),
+        other => panic!("expected UpgradeError::Rejected, got {other:?}"),
+    }
+    standby_thread.join().expect("join standby thread");
+
+    // Coordinator rolled back to Active and active_net NEVER stopped.
+    assert_eq!(coordinator.state(), WorkerUpgradeState::Active);
+    assert_eq!(active_net.attached_sandbox_count(), 2);
+    assert_eq!(active_net.switch().registered_sandbox_count(), 2);
+
+    // The exact same established TCP connection continues streaming uninterrupted.
+    for round in 0u8..3 {
+        let ab = deterministic_bytes(30 + round, 24 * 1024);
+        assert_eq!(
+            transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &ab),
+            ab
+        );
+        let ba = deterministic_bytes(40 + round, 24 * 1024);
+        assert_eq!(
+            transfer_stream(&sb_b, server_sock, &sb_a, client_sock, &ba),
+            ba
+        );
+    }
+
+    drop(sb_a);
+    drop(sb_b);
+    active_net.stop();
+}
+
+#[test]
+fn fail_closed_on_mismatched_tunnel_key_rolls_back_cleanly() {
+    let tmp = TempDirGuard::new("authfail");
+    let cfg = test_net_config();
+    let worker_id = 79;
+    let region_id = 3;
+    let active_key = [0x55; 32];
+    let wrong_standby_key = [0xEE; 32];
+
+    let active_net =
+        WorkerNet::start(&cfg, worker_id, region_id, active_key).expect("start active WorkerNet");
+
+    let lease = Instant::now() + Duration::from_secs(60);
+    let job_a = JobId::new(3, 301);
+    let job_b = JobId::new(3, 302);
+
+    let sb_a = attach_live_sandbox(&active_net, tmp.path(), job_a, PlacementEpoch(1), lease);
+    let sb_b = attach_live_sandbox(&active_net, tmp.path(), job_b, PlacementEpoch(1), lease);
+
+    let (client_sock, server_sock) = establish_tcp(&sb_a, &sb_b, 9091);
+    let pre = deterministic_bytes(5, 16 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &pre),
+        pre
+    );
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (job_a_ctl, _job_a_peer) = UnixStream::pair().unwrap();
+    let (job_b_ctl, _job_b_peer) = UnixStream::pair().unwrap();
+    let envelope = sample_envelope(worker_id, job_a, job_b);
+
+    let standby_cfg = cfg.clone();
+    let standby_thread = thread::spawn(move || {
+        let err = match StandbyHandoverSession::prepare(
+            &standby_handover_sock,
+            Some((&standby_cfg, worker_id, region_id, wrong_standby_key)),
+        ) {
+            Ok(_) => panic!("mismatched tunnel_key must fail Phase 1 prepare"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                UpgradeError::SwitchUpgrade(SwitchUpgradeError::AuthFailed)
+            ),
+            "expected SwitchUpgradeError::AuthFailed, got {err:?}"
+        );
+        send_handover_ack(
+            &standby_handover_sock,
+            &HandoverAck::Rejected {
+                reason: format!("switch prepare failed: {err}"),
+            },
+        )
+        .expect("send rejected ack after auth failure");
+    });
+
+    let mut coordinator = WorkerUpgradeCoordinator::new();
+    coordinator.begin_upgrade().unwrap();
+    let listen_fds = [listener.as_fd()];
+    let job_fds = [job_a_ctl.as_fd(), job_b_ctl.as_fd()];
+
+    let err = coordinator
+        .execute_handover_with_net(
+            &active_handover_sock,
+            &envelope,
+            &listen_fds,
+            &job_fds,
+            Some(&active_net),
+            Duration::from_secs(10),
+        )
+        .expect_err("active handover must fail when standby fails HMAC auth");
+
+    assert!(
+        matches!(
+            err,
+            UpgradeError::Rejected { .. } | UpgradeError::SwitchUpgrade(_)
+        ),
+        "expected Rejected or SwitchUpgrade error, got {err:?}"
+    );
+    standby_thread.join().expect("join standby thread");
+
+    // Active rolled back cleanly to Active and its switch never stopped.
+    assert_eq!(coordinator.state(), WorkerUpgradeState::Active);
+    assert_eq!(active_net.attached_sandbox_count(), 2);
+    assert_eq!(active_net.switch().registered_sandbox_count(), 2);
+
+    // Existing TCP connection continues streaming uninterrupted.
+    let post_ab = deterministic_bytes(51, 24 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_a, client_sock, &sb_b, server_sock, &post_ab),
+        post_ab
+    );
+    let post_ba = deterministic_bytes(52, 24 * 1024);
+    assert_eq!(
+        transfer_stream(&sb_b, server_sock, &sb_a, client_sock, &post_ba),
+        post_ba
+    );
+
+    drop(sb_a);
+    drop(sb_b);
+    active_net.stop();
+}
+
+fn assert_switch_timeout_error(err: UpgradeError) {
+    match err {
+        UpgradeError::SwitchUpgrade(SwitchUpgradeError::Ring(RingError::Io(io_err)))
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected switch socket timeout error, got {other:?}"),
+    }
+}
+
+#[test]
+fn standby_prepare_propagates_handover_timeout_to_switch_socket() {
+    let cfg = test_net_config();
+    let worker_id = 80;
+    let region_id = 3;
+    let tunnel_key = [0x77; 32];
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let (active_switch_sock, standby_switch_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+    let timeout = Duration::from_millis(150);
+    standby_handover_sock
+        .set_read_timeout(Some(timeout))
+        .unwrap();
+    standby_handover_sock
+        .set_write_timeout(Some(timeout))
+        .unwrap();
+
+    let envelope = HandoverEnvelope {
+        worker_id,
+        lease_term: LeaseTerm(1),
+        highest_leader_term: LeaderTerm(1),
+        worker_binary_version: 2026_1130,
+        listen_fd_count: 1,
+        standby_switch_fd_count: 1,
+        jobs: Vec::new(),
+    };
+    let fds = [listener.as_fd(), standby_switch_sock.as_fd()];
+    send_handover_request(&active_handover_sock, &envelope, &fds).unwrap();
+    drop(standby_switch_sock);
+
+    // Keep `active_switch_sock` open without sending Phase 1 prepare.
+    let started = Instant::now();
+    let err = match StandbyHandoverSession::prepare(
+        &standby_handover_sock,
+        Some((&cfg, worker_id, region_id, tunnel_key)),
+    ) {
+        Ok(_) => panic!("standby prepare must time out when active stalls"),
+        Err(err) => err,
+    };
+    let elapsed = started.elapsed();
+
+    assert_switch_timeout_error(err);
+    assert!(
+        elapsed >= timeout && elapsed < Duration::from_secs(2),
+        "expected prepare timeout near {timeout:?}, took {elapsed:?}"
+    );
+
+    drop(active_switch_sock);
+}
+
+#[test]
+fn standby_commit_refreshes_handover_timeout_on_switch_socket() {
+    let cfg = test_net_config();
+    let worker_id = 81;
+    let region_id = 3;
+    let tunnel_key = [0x88; 32];
+
+    let active_net =
+        WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+
+    let (active_handover_sock, standby_handover_sock) = UnixStream::pair().unwrap();
+    let (active_switch_sock, standby_switch_sock) = UnixStream::pair().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+    // Start with a generous timeout during Phase 1 prepare, then shorten it before Phase 2 commit
+    // to verify `accept_and_commit` refreshes timeouts onto `switch_sock`.
+    standby_handover_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    standby_handover_sock
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let envelope = HandoverEnvelope {
+        worker_id,
+        lease_term: LeaseTerm(2),
+        highest_leader_term: LeaderTerm(2),
+        worker_binary_version: 2026_1130,
+        listen_fd_count: 1,
+        standby_switch_fd_count: 1,
+        jobs: Vec::new(),
+    };
+    let fds = [listener.as_fd(), standby_switch_sock.as_fd()];
+    send_handover_request(&active_handover_sock, &envelope, &fds).unwrap();
+    drop(standby_switch_sock);
+
+    let standby_cfg = cfg.clone();
+    let commit_timeout = Duration::from_millis(150);
+    let standby_thread = thread::spawn(move || {
+        let session = StandbyHandoverSession::prepare(
+            &standby_handover_sock,
+            Some((&standby_cfg, worker_id, region_id, tunnel_key)),
+        )
+        .expect("standby prepare");
+
+        standby_handover_sock
+            .set_read_timeout(Some(commit_timeout))
+            .unwrap();
+        standby_handover_sock
+            .set_write_timeout(Some(commit_timeout))
+            .unwrap();
+
+        let started = Instant::now();
+        let err = match session.accept_and_commit(
+            &standby_handover_sock,
+            std::process::id(),
+            2026_1201,
+        ) {
+            Ok(_) => panic!("standby commit must time out when active stalls"),
+            Err(err) => err,
+        };
+        (err, started.elapsed())
+    });
+
+    active_net
+        .prepare_live_upgrade(&active_switch_sock)
+        .expect("active Phase 1 prepare");
+    let ack = recv_handover_ack(&active_handover_sock).expect("receive accepted ack");
+    assert!(matches!(ack, HandoverAck::Accepted { .. }));
+
+    // Hold `active_switch_sock` open without sending Phase 2 commit until standby times out.
+    let (err, elapsed) = standby_thread.join().expect("join standby thread");
+    assert_switch_timeout_error(err);
+    assert!(
+        elapsed >= commit_timeout && elapsed < Duration::from_secs(2),
+        "expected commit timeout near {commit_timeout:?}, took {elapsed:?}"
+    );
+
+    drop(active_switch_sock);
+    active_net.stop();
+}

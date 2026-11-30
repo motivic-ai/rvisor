@@ -58,7 +58,7 @@ pub use server::{
 };
 pub use service::{
     DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
-    DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig,
+    DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, FrozenDataSnapshot,
 };
 pub use tls::{
     DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME, default_tls_server_name,

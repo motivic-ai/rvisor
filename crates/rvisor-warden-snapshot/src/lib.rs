@@ -12,10 +12,12 @@ pub mod error;
 pub mod extent_tree;
 pub mod handover;
 pub mod manifest;
+pub mod migration;
 pub mod passes;
 pub mod profile;
 pub mod restore;
 pub mod schema;
+pub mod template_upgrade;
 
 pub use capture::{
     BackgroundCommitHandle, CaptureInput, CaptureOptions, CleanPageRecord, CommittedSnapshot,
@@ -54,6 +56,18 @@ pub use manifest::{
     SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
     TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
 };
+pub use migration::{
+    CommitEpochGuard, DirtySource, GuestPageRange, InMemoryMigrationTransport,
+    MAX_MIGRATION_FRAME_BYTES, MAX_MIGRATION_MANIFEST_BYTES, MAX_PEER_RANGES, MAX_PINNED_RANGES,
+    MIGRATION_MANIFEST_MAGIC, MIGRATION_MANIFEST_VERSION, MIGRATION_WIRE_MAGIC,
+    MIGRATION_WIRE_VERSION, MigrationCrashInjector, MigrationCrashPoint, MigrationError,
+    MigrationFenceAuthority, MigrationLeaseFence, MigrationMessage, MigrationPhase,
+    MigrationTransport, PeerRangeDescriptor, PeerRangePusher, PeerResidueTracker, PreCopyPolicy,
+    PreCopyRoundStats, PreCopySession, PreCopyStats, PreCopyStopReason, ReleasedPeer,
+    ResiduePullGuard, SourceMigrationCallbacks, SourceMigrationDriver, SourceMigrationOutcome,
+    TargetMigrationCallbacks, TargetMigrationDriver, TargetMigrationOutcome,
+    TransientMigrationManifest, canonicalize_guest_ranges,
+};
 pub use passes::{ExposureTracker, PassMetrics, PassPolicy, PassScheduler, PassTrigger};
 pub use profile::{
     BLOB_PROFILE_MAGIC, BLOB_PROFILE_VERSION, BlobProfile, BlobProfileRecorder, CoalescedBlobRead,
@@ -66,4 +80,11 @@ pub use restore::{
     SnapshotExtentBacking, SnapshotTableTarget, TableTarget, WAN_PRELOAD_MAX_GAP_BYTES,
     WarmPageCache, WarmPageSlice,
 };
-pub use schema::{MigrationRowView, MultiHopSchemaStep, SchemaRegistry, table_schema_digest};
+pub use schema::{
+    MigrationRowView, MultiHopSchemaStep, SchemaActivationPlan, SchemaActivationState,
+    SchemaActivationTransition, SchemaHopSummary, SchemaMigrationAudit, SchemaPhase,
+    SchemaRegistry, table_schema_digest,
+};
+pub use template_upgrade::{
+    ManifestDigest, TemplateUpgradeOptions, TemplateUpgradeResult, upgrade_template_snapshot,
+};

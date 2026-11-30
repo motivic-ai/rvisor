@@ -143,6 +143,11 @@ pub enum ControlError {
         expected: &'static str,
         actual: WardenStatus,
     },
+    /// Operation or snapshot requires a newer warden binary build than the running build.
+    IncompatibleBuild {
+        minimum_build: u64,
+        current_build: u64,
+    },
     /// Control server has been shut down.
     Shutdown,
 }
@@ -160,6 +165,13 @@ impl fmt::Display for ControlError {
                     "invalid warden control state: expected {expected}, actual {actual:?}"
                 )
             }
+            Self::IncompatibleBuild {
+                minimum_build,
+                current_build,
+            } => write!(
+                f,
+                "incompatible warden build: requires at least v{minimum_build}, running v{current_build}"
+            ),
             Self::Shutdown => write!(f, "warden control server has shut down"),
         }
     }
@@ -171,7 +183,10 @@ impl std::error::Error for ControlError {
             Self::Io(err) => Some(err),
             Self::Wire(err) => Some(err),
             Self::Frame(err) => Some(err),
-            Self::InvalidArgument(_) | Self::InvalidState { .. } | Self::Shutdown => None,
+            Self::InvalidArgument(_)
+            | Self::InvalidState { .. }
+            | Self::IncompatibleBuild { .. }
+            | Self::Shutdown => None,
         }
     }
 }

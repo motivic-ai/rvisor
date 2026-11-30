@@ -54,6 +54,7 @@ pub mod ops;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod signalfd;
 pub mod snapshot;
 pub mod sysfs;
 pub mod tmpfs;
@@ -139,15 +140,21 @@ pub use procfs::{
 pub use pty::{
     B38400, CREAD, CS8, DevPtsFs, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ECHONL, FIONREAD, HUPCL,
     ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, IUTF8, IXOFF, IXON, LineDiscipline, NCCS, NOFLSH,
-    OCRNL, ONLCR, ONLRET, ONOCR, OPOST, PTY_BUF_CAPACITY, PTY_CANON_LINE_MAX, Pty, PtyIoctl,
-    PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySignalEvent, PtySignalSink, PtySlaveFileOps,
-    TCFLSH, TCGETS, TCGETS2, TCSBRK, TCSBRKP, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW,
-    TCSETSW2, TCXONC, TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ,
-    TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios,
-    UNIX98_PTY_SLAVE_MAJOR, VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT,
-    VREPRINT, VSTART, VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
+    OCRNL, ONLCR, ONLRET, ONOCR, OPOST, PTY_BUF_CAPACITY, PTY_CANON_LINE_MAX, PTY_MODEM_BITS, Pty,
+    PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySignalEvent, PtySignalSink,
+    PtySlaveFileOps, TCFLSH, TCGETS, TCGETS2, TCSBRK, TCSBRKP, TCSETS, TCSETS2, TCSETSF, TCSETSF2,
+    TCSETSW, TCSETSW2, TCXONC, TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER,
+    TIOCGSID, TIOCGWINSZ, TIOCM_CAR, TIOCM_CTS, TIOCM_DSR, TIOCM_DTR, TIOCM_LE, TIOCM_RTS,
+    TIOCMGET, TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSTI, TIOCSWINSZ,
+    TIOCVHANGUP, TOSTOP, Termios, UNIX98_PTY_SLAVE_MAJOR, VDISCARD, VEOF, VEOL, VEOL2, VERASE,
+    VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART, VSTOP, VSUSP, VSWTC, VTIME, VWERASE,
+    Winsize,
 };
 pub use rvisor_kernel_mm::{DeviceIo, DeviceMapping};
+pub use signalfd::{
+    SFD_CLOEXEC, SFD_NONBLOCK, SIGNALFD_SIGINFO_SIZE, SignalFd, SignalFdStore,
+    encode_signalfd_siginfo,
+};
 pub use snapshot::{
     DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
     FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,

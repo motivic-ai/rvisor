@@ -9,6 +9,7 @@
 //! - Explicit network partition toggle (`set_partitioned`) for testing real TCP partitions.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +17,153 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rvisor_infra_svid::{
+    MtlsClientStream, MtlsServerStream, MtlsTcpAcceptor, MtlsTcpConnector, SvidId,
+    build_mtls_client_config, build_mtls_server_config,
+};
+
+use crate::mtls::{LogMtlsConfig, LogMtlsError, verify_log_peer};
 use crate::raft::wire::{NodeId, RaftRpc, read_raft_frame};
+
+/// Default TLS SNI server name used on outbound Raft peer mTLS 1.3 connections.
+pub const DEFAULT_RAFT_TLS_SERVER_NAME: &str = "rvisor-raft.internal";
+
+type PeerVerifierFn = Arc<dyn Fn(&SvidId) -> Result<(), String> + Send + Sync>;
+
+/// Peer mutual TLS 1.3 configuration for [`TcpTransport`] and [`crate::raft::RaftNode`].
+///
+/// Wraps [`MtlsTcpAcceptor`] and [`MtlsTcpConnector`] from `rvisor-infra-svid` without
+/// hardcoding any service-specific SPIFFE role, so both `rvisor-infra-log` shards and
+/// external consumers (such as `rvisor-infra-data`) can supply their own [`rvisor_infra_svid::PeerPolicy`]
+/// and optional post-handshake [`SvidId`] verifier.
+///
+/// Configure handshake timeouts on the supplied [`MtlsTcpAcceptor`] and [`MtlsTcpConnector`]
+/// via `.with_handshake_timeout(...)` (for example [`crate::mtls::DEFAULT_HANDSHAKE_TIMEOUT`]).
+#[derive(Clone)]
+pub struct RaftPeerMtlsConfig {
+    acceptor: MtlsTcpAcceptor,
+    connector: MtlsTcpConnector,
+    server_name: String,
+    peer_verifier: Option<PeerVerifierFn>,
+}
+
+impl fmt::Debug for RaftPeerMtlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RaftPeerMtlsConfig")
+            .field("acceptor", &self.acceptor)
+            .field("connector", &self.connector)
+            .field("server_name", &self.server_name)
+            .field("has_peer_verifier", &self.peer_verifier.is_some())
+            .finish()
+    }
+}
+
+impl RaftPeerMtlsConfig {
+    /// Create a peer mTLS configuration with an explicit TLS SNI `server_name`.
+    pub fn new(
+        acceptor: MtlsTcpAcceptor,
+        connector: MtlsTcpConnector,
+        server_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            acceptor,
+            connector,
+            server_name: server_name.into(),
+            peer_verifier: None,
+        }
+    }
+
+    /// Create a peer mTLS configuration using [`DEFAULT_RAFT_TLS_SERVER_NAME`] as the TLS SNI.
+    pub fn with_default_server_name(
+        acceptor: MtlsTcpAcceptor,
+        connector: MtlsTcpConnector,
+    ) -> Self {
+        Self::new(acceptor, connector, DEFAULT_RAFT_TLS_SERVER_NAME)
+    }
+
+    /// Override the TLS SNI server name sent on outbound Raft peer connections.
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = server_name.into();
+        self
+    }
+
+    /// Install a post-handshake peer [`SvidId`] verifier run on both accepted inbound
+    /// and connected outbound Raft peer streams. Returning `Err` immediately closes the stream.
+    pub fn with_peer_verifier<F>(mut self, verifier: F) -> Self
+    where
+        F: Fn(&SvidId) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.peer_verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// Build a [`RaftPeerMtlsConfig`] from a [`LogMtlsConfig`], enforcing the configured
+    /// trust domain, region, `allowed_roles`, and optional `expected_shard` on both
+    /// inbound and outbound Raft peer connections.
+    pub fn from_log_mtls(config: &LogMtlsConfig) -> Result<Self, LogMtlsError> {
+        let server_policy = config.peer_policy()?;
+        let client_policy = config.peer_policy()?;
+        let server_cfg = build_mtls_server_config(
+            Arc::clone(&config.resolver),
+            config.trust_bundle.clone(),
+            server_policy,
+        )?;
+        let client_cfg = build_mtls_client_config(
+            Arc::clone(&config.resolver),
+            config.trust_bundle.clone(),
+            client_policy,
+        )?;
+        let acceptor =
+            MtlsTcpAcceptor::new(server_cfg).with_handshake_timeout(config.handshake_timeout);
+        let connector = MtlsTcpConnector::new(client_cfg)
+            .with_connect_timeout(config.handshake_timeout)
+            .with_handshake_timeout(config.handshake_timeout);
+
+        let trust_domain = config.trust_domain.clone();
+        let region = config.region.clone();
+        let expected_shard = config.expected_shard.clone();
+        let allowed_roles = config.allowed_roles.clone();
+
+        Ok(
+            Self::with_default_server_name(acceptor, connector).with_peer_verifier(
+                move |peer_svid| {
+                    verify_log_peer(
+                        peer_svid,
+                        &trust_domain,
+                        &region,
+                        expected_shard.as_deref(),
+                        &allowed_roles,
+                    )
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+                },
+            ),
+        )
+    }
+
+    /// Returns the server-side mTLS 1.3 acceptor.
+    pub fn acceptor(&self) -> &MtlsTcpAcceptor {
+        &self.acceptor
+    }
+
+    /// Returns the client-side mTLS 1.3 connector.
+    pub fn connector(&self) -> &MtlsTcpConnector {
+        &self.connector
+    }
+
+    /// Returns the TLS SNI server name used for outbound peer connections.
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    pub(crate) fn verify_peer(&self, peer_svid: &SvidId) -> Result<(), String> {
+        if let Some(ref verifier) = self.peer_verifier {
+            verifier(peer_svid)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// 4-byte binary magic for lightweight Raft-port shard capability probes (`"RVCP"`).
 ///
@@ -58,12 +205,44 @@ fn local_capability_version(local_addr: SocketAddr) -> u16 {
 ///
 /// Returns `None` (fail-closed) if the peer is unreachable, partitioned, times out, or runs an
 /// older `TcpTransport` that does not understand [`RAFT_CAP_PROBE_MAGIC`].
+#[allow(dead_code)]
 pub(crate) fn probe_peer_capability(addr: SocketAddr, timeout: Duration) -> Option<u16> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    probe_peer_capability_with_mtls(addr, timeout, None)
+}
+
+/// Probe a Raft peer's TCP listener for its advertised shard state-machine capability version,
+/// optionally wrapping the connection in mTLS 1.3 via `mtls`.
+///
+/// Returns `None` (fail-closed) if the peer is unreachable, partitioned, fails TLS handshake
+/// or `peer_verifier`, times out, or does not understand [`RAFT_CAP_PROBE_MAGIC`].
+pub(crate) fn probe_peer_capability_with_mtls(
+    addr: SocketAddr,
+    timeout: Duration,
+    mtls: Option<&RaftPeerMtlsConfig>,
+) -> Option<u16> {
+    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    match mtls {
+        Some(cfg) => {
+            let mut tls = cfg.connector.wrap(stream, &cfg.server_name).ok()?;
+            if cfg.verify_peer(tls.peer_svid()).is_err() {
+                let _ = tls.get_ref().shutdown(Shutdown::Both);
+                return None;
+            }
+            probe_capability_over_stream(&mut tls)
+        }
+        None => {
+            let mut plain = stream;
+            probe_capability_over_stream(&mut plain)
+        }
+    }
+}
+
+fn probe_capability_over_stream<S: Read + Write>(stream: &mut S) -> Option<u16> {
     stream.write_all(&RAFT_CAP_PROBE_MAGIC).ok()?;
+    stream.flush().ok()?;
     let mut reply = [0u8; 6];
     stream.read_exact(&mut reply).ok()?;
     if reply[0..4] != RAFT_CAP_PROBE_MAGIC {
@@ -144,6 +323,7 @@ fn reap_finished_readers(readers: &Mutex<Vec<JoinHandle<()>>>) {
 /// Handle to a Raft node's TCP transport layer.
 pub struct TcpTransport {
     local_addr: SocketAddr,
+    mtls: Option<RaftPeerMtlsConfig>,
     stop: Arc<AtomicBool>,
     partitioned: Arc<AtomicBool>,
     active_streams: ActiveStreamMap,
@@ -168,6 +348,31 @@ impl TcpTransport {
     where
         F: Fn(RaftRpc) -> bool + Send + Sync + 'static,
     {
+        Self::bind_with_optional_mtls(bind_addr, None, on_msg)
+    }
+
+    /// Bind `bind_addr` with peer mTLS 1.3 enabled and spawn the accept loop,
+    /// delivering decoded [`RaftRpc`] frames via `on_msg`.
+    pub fn bind_with_mtls<F>(
+        bind_addr: SocketAddr,
+        mtls: RaftPeerMtlsConfig,
+        on_msg: F,
+    ) -> io::Result<Self>
+    where
+        F: Fn(RaftRpc) -> bool + Send + Sync + 'static,
+    {
+        Self::bind_with_optional_mtls(bind_addr, Some(mtls), on_msg)
+    }
+
+    /// Bind `bind_addr` with optional peer mTLS 1.3 configuration and spawn the accept loop.
+    pub fn bind_with_optional_mtls<F>(
+        bind_addr: SocketAddr,
+        mtls: Option<RaftPeerMtlsConfig>,
+        on_msg: F,
+    ) -> io::Result<Self>
+    where
+        F: Fn(RaftRpc) -> bool + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind(bind_addr)?;
         let local_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -182,6 +387,7 @@ impl TcpTransport {
         let streams_bg = Arc::clone(&active_streams);
         let next_id_bg = Arc::clone(&next_stream_id);
         let readers_bg = Arc::clone(&reader_threads);
+        let mtls_bg = mtls.clone();
 
         let accept_thread = thread::spawn(move || {
             for incoming in listener.incoming() {
@@ -209,9 +415,24 @@ impl TcpTransport {
                 let cb = Arc::clone(&callback);
                 let stop_r = Arc::clone(&stop_bg);
                 let part_r = Arc::clone(&part_bg);
+                let mtls_r = mtls_bg.clone();
                 let h = thread::spawn(move || {
                     let _guard = stream_guard;
-                    read_loop(stream, local_addr, cb, stop_r, part_r);
+                    match mtls_r {
+                        Some(cfg) => {
+                            let Ok(tls_stream) = cfg.acceptor.accept(stream) else {
+                                return;
+                            };
+                            if cfg.verify_peer(tls_stream.peer_svid()).is_err() {
+                                let _ = tls_stream.get_ref().shutdown(Shutdown::Both);
+                                return;
+                            }
+                            read_loop(tls_stream, local_addr, cb, stop_r, part_r);
+                        }
+                        None => {
+                            read_loop(stream, local_addr, cb, stop_r, part_r);
+                        }
+                    }
                 });
                 let mut guard = readers_bg.lock().unwrap_or_else(|e| e.into_inner());
                 guard.push(h);
@@ -220,6 +441,7 @@ impl TcpTransport {
 
         Ok(Self {
             local_addr,
+            mtls,
             stop,
             partitioned,
             active_streams,
@@ -232,6 +454,15 @@ impl TcpTransport {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns `true` if this transport enforces mTLS 1.3 on peer connections.
+    pub fn is_mtls(&self) -> bool {
+        self.mtls.is_some()
+    }
+
+    pub(crate) fn mtls_config(&self) -> Option<&RaftPeerMtlsConfig> {
+        self.mtls.as_ref()
     }
 
     /// Return a shared handle to the partition flag + active socket map so the
@@ -267,6 +498,7 @@ impl TcpTransport {
         let partitioned = Arc::clone(&self.partitioned);
         let streams = Arc::clone(&self.active_streams);
         let next_stream_id = Arc::clone(&self.next_stream_id);
+        let mtls = self.mtls.clone();
         let handle = thread::spawn(move || {
             write_loop(
                 addr,
@@ -277,6 +509,7 @@ impl TcpTransport {
                 streams,
                 next_stream_id,
                 current_stream_id_bg,
+                mtls,
             );
         });
         self.peers.insert(
@@ -425,13 +658,30 @@ fn wake_connect_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-fn read_loop<F>(
-    mut stream: TcpStream,
+trait PeerReadStream: Read + Write {
+    fn set_probe_write_timeout(&self, timeout: Duration);
+}
+
+impl PeerReadStream for TcpStream {
+    fn set_probe_write_timeout(&self, timeout: Duration) {
+        let _ = self.set_write_timeout(Some(timeout));
+    }
+}
+
+impl PeerReadStream for MtlsServerStream {
+    fn set_probe_write_timeout(&self, timeout: Duration) {
+        let _ = self.get_ref().set_write_timeout(Some(timeout));
+    }
+}
+
+fn read_loop<S, F>(
+    mut stream: S,
     local_addr: SocketAddr,
     on_msg: Arc<F>,
     stop: Arc<AtomicBool>,
     partitioned: Arc<AtomicBool>,
 ) where
+    S: PeerReadStream,
     F: Fn(RaftRpc) -> bool + Send + Sync + 'static,
 {
     if stop.load(Ordering::Acquire) || partitioned.load(Ordering::Acquire) {
@@ -449,8 +699,9 @@ fn read_loop<F>(
         let mut reply = [0u8; 6];
         reply[0..4].copy_from_slice(&RAFT_CAP_PROBE_MAGIC);
         reply[4..6].copy_from_slice(&cap.to_le_bytes());
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        stream.set_probe_write_timeout(WRITE_TIMEOUT);
         let _ = stream.write_all(&reply);
+        let _ = stream.flush();
         return;
     }
 
@@ -485,6 +736,34 @@ fn read_loop<F>(
     }
 }
 
+enum OutboundStream {
+    Plain(TcpStream),
+    Mtls(Box<MtlsClientStream>),
+}
+
+impl OutboundStream {
+    fn write_all_and_flush(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf),
+            Self::Mtls(s) => {
+                s.write_all(buf)?;
+                s.flush()
+            }
+        }
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Self::Mtls(s) => {
+                let _ = s.get_ref().shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_loop(
     addr: SocketAddr,
@@ -495,8 +774,9 @@ fn write_loop(
     active_streams: ActiveStreamMap,
     next_stream_id: Arc<AtomicU64>,
     current_stream_id: Arc<AtomicU64>,
+    mtls: Option<RaftPeerMtlsConfig>,
 ) {
-    let mut stream: Option<(TcpStream, Option<ActiveStreamGuard>)> = None;
+    let mut stream: Option<(OutboundStream, Option<ActiveStreamGuard>)> = None;
     let mut coalesced = Vec::with_capacity(COALESCED_INIT_CAP);
 
     while !stop.load(Ordering::Acquire) && !peer_stop.load(Ordering::Acquire) {
@@ -509,7 +789,7 @@ fn write_loop(
         if partitioned.load(Ordering::Acquire) {
             if let Some((s, guard)) = stream.take() {
                 current_stream_id.store(0, Ordering::Release);
-                let _ = s.shutdown(Shutdown::Both);
+                s.shutdown_both();
                 drop(guard);
             }
             // Drain queued frames while partitioned so reconnect starts fresh.
@@ -551,7 +831,29 @@ fn write_loop(
                         drop(guard);
                         break;
                     }
-                    stream = Some((s, guard));
+                    let outbound = match mtls.as_ref() {
+                        Some(cfg) => {
+                            let Ok(tls_stream) = cfg.connector.wrap(s, &cfg.server_name) else {
+                                current_stream_id.store(0, Ordering::Release);
+                                drop(guard);
+                                break;
+                            };
+                            if cfg.verify_peer(tls_stream.peer_svid()).is_err()
+                                || stop.load(Ordering::Acquire)
+                                || peer_stop.load(Ordering::Acquire)
+                                || partitioned.load(Ordering::Acquire)
+                            {
+                                current_stream_id.store(0, Ordering::Release);
+                                let _ = tls_stream.get_ref().shutdown(Shutdown::Both);
+                                drop(tls_stream);
+                                drop(guard);
+                                break;
+                            }
+                            OutboundStream::Mtls(Box::new(tls_stream))
+                        }
+                        None => OutboundStream::Plain(s),
+                    };
+                    stream = Some((outbound, guard));
                 } else {
                     // Peer unreachable or still binding; drop this frame without stalling.
                     break;
@@ -560,14 +862,14 @@ fn write_loop(
 
             if let Some((s, _)) = stream.as_mut() {
                 let write_res = if extra.is_empty() {
-                    s.write_all(&first)
+                    s.write_all_and_flush(&first)
                 } else {
                     coalesced.clear();
                     coalesced.extend_from_slice(&first);
                     for f in &extra {
                         coalesced.extend_from_slice(f);
                     }
-                    let res = s.write_all(&coalesced);
+                    let res = s.write_all_and_flush(&coalesced);
                     if coalesced.capacity() > COALESCED_SHRINK_THRESHOLD {
                         coalesced = Vec::with_capacity(COALESCED_INIT_CAP);
                     }
@@ -578,7 +880,7 @@ fn write_loop(
                 }
                 if let Some((s, guard)) = stream.take() {
                     current_stream_id.store(0, Ordering::Release);
-                    let _ = s.shutdown(Shutdown::Both);
+                    s.shutdown_both();
                     drop(guard);
                 }
                 // Retry once on a fresh socket if the previous cached connection was stale/broken.
@@ -590,7 +892,7 @@ fn write_loop(
 
     if let Some((s, guard)) = stream.take() {
         current_stream_id.store(0, Ordering::Release);
-        let _ = s.shutdown(Shutdown::Both);
+        s.shutdown_both();
         drop(guard);
     }
 }

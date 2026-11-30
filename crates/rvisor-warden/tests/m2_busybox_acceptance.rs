@@ -98,6 +98,7 @@ fn run(root: &RootDir, backend: PlatformBackend, argv: &[&str]) -> (TaskExit, St
         argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
         envp: vec![b"PATH=/bin".to_vec(), b"HOME=/".to_vec()],
         execfn: argv[0].as_bytes().to_vec(),
+        tty: false,
     };
     let fs = SandboxFsConfig::with_root(RootSource::HostDir(root.0.clone()));
     let mut sandbox = RunningSandbox::launch_with_fs(backend, boot, fs).expect("launch busybox");

@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use rvisor_protocol::{
     BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
 };
+use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
@@ -50,6 +51,9 @@ pub struct ControlSocketArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// via `DataScope` (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
+    /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
+    pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
 }
@@ -71,6 +75,9 @@ pub struct DirectRunArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
+    /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
+    pub guest_cgroup: Option<PathBuf>,
     /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
@@ -117,6 +124,11 @@ pub struct DirectImageArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
+    /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
+    pub guest_cgroup: Option<PathBuf>,
+    /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
+    pub gpus: Option<SandboxGpus>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -146,6 +158,7 @@ where
 {
     let mut iter = args.into_iter().map(Into::into).peekable();
 
+    let mut job_dir: Option<PathBuf> = None;
     let mut control_socket: Option<PathBuf> = None;
     let mut blob_dir: Option<PathBuf> = None;
     let mut exit_journal: Option<PathBuf> = None;
@@ -155,6 +168,7 @@ where
     let mut data_socket: Option<PathBuf> = None;
     let mut data_worker_socket: Option<PathBuf> = None;
     let mut data_namespace: Option<String> = None;
+    let mut guest_cgroup: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut tty = false;
     let mut tty_size: Option<PathBuf> = None;
@@ -178,6 +192,11 @@ where
                 "-h" | "--help" => return Ok(WardenCommand::Help),
                 "-V" | "--version" => return Ok(WardenCommand::Version),
                 "--wire-version" => return Ok(WardenCommand::WireVersion),
+                "--job-dir" => {
+                    let val = take_path_value("--job-dir", iter.next())?;
+                    set_once(&mut job_dir, "--job-dir", val)?;
+                    continue;
+                }
                 "--control-socket" => {
                     let val = take_path_value("--control-socket", iter.next())?;
                     set_once(&mut control_socket, "--control-socket", val)?;
@@ -260,6 +279,11 @@ where
                     set_once(&mut nic_socket, "--nic-socket", val)?;
                     continue;
                 }
+                "--guest-cgroup" => {
+                    let val = take_path_value("--guest-cgroup", iter.next())?;
+                    set_once(&mut guest_cgroup, "--guest-cgroup", val)?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -271,7 +295,9 @@ where
             }
         }
 
-        if let Some(val) = split_flag_equals(&arg, "--control-socket=") {
+        if let Some(val) = split_flag_equals(&arg, "--job-dir=") {
+            set_once(&mut job_dir, "--job-dir", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--control-socket=") {
             set_once(&mut control_socket, "--control-socket", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--blob-dir=") {
             set_once(&mut blob_dir, "--blob-dir", val)?;
@@ -305,6 +331,8 @@ where
             set_once(&mut job_id, "--job-id", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--nic-socket=") {
             set_once(&mut nic_socket, "--nic-socket", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--guest-cgroup=") {
+            set_once(&mut guest_cgroup, "--guest-cgroup", val)?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -327,8 +355,10 @@ where
         );
     }
 
-    let has_control_flags =
-        control_socket.is_some() || blob_dir.is_some() || exit_journal.is_some();
+    let has_control_flags = job_dir.is_some()
+        || control_socket.is_some()
+        || blob_dir.is_some()
+        || exit_journal.is_some();
     let platform = match platform {
         None => PlatformBackend::Auto,
         Some(name) => PlatformBackend::parse(&name.to_string_lossy())
@@ -345,6 +375,7 @@ where
 
     if let Some(image) = image {
         if run_elf.is_some()
+            || job_dir.is_some()
             || control_socket.is_some()
             || exit_journal.is_some()
             || rootfs.is_some()
@@ -352,12 +383,9 @@ where
             || tty.is_some()
         {
             return Err(
-                "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
+                "`--image` cannot be combined with `--run`, `--rootfs`, `--job-dir`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
                     .into(),
             );
-        }
-        if gpus.is_some() {
-            return Err("`--image` cannot be combined with GPU flags yet".into());
         }
         if nic_socket.is_some() {
             return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
@@ -389,6 +417,8 @@ where
             data_socket,
             data_worker_socket,
             data_namespace,
+            guest_cgroup,
+            gpus,
             guest_args,
         }));
     }
@@ -396,7 +426,7 @@ where
     if let Some(elf_path) = run_elf {
         if has_control_flags || pager_socket.is_some() {
             return Err(
-                "`--run` cannot be combined with `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
+                "`--run` cannot be combined with `--job-dir`, `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
                     .into(),
             );
         }
@@ -432,6 +462,7 @@ where
             data_socket,
             data_worker_socket,
             data_namespace,
+            guest_cgroup,
             snapshot_roundtrip_dir,
             tty,
             gpus,
@@ -465,9 +496,19 @@ where
 
     if !has_control_flags {
         return Err(
-            "missing required mode: pass `--control-socket <path> --blob-dir <dir> --exit-journal <path>` or `--run <elf-path>`"
+            "missing required mode: pass `--job-dir <dir> --blob-dir <dir>` (or `--control-socket <path> --blob-dir <dir> --exit-journal <path>`) or `--run <elf-path>`"
                 .into(),
         );
+    }
+
+    if let Some(dir) = job_dir {
+        let layout = WardenJobDir::new(dir);
+        if control_socket.is_none() {
+            control_socket = Some(layout.control_socket_path());
+        }
+        if exit_journal.is_none() {
+            exit_journal = Some(layout.exit_journal_path());
+        }
     }
 
     let mut missing = Vec::new();
@@ -497,6 +538,7 @@ where
         data_socket,
         data_worker_socket,
         data_namespace,
+        guest_cgroup,
         gpus,
     }))
 }
@@ -594,23 +636,25 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
+     --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
+     --guest-cgroup <path> mirrors host nested cgroup v2 limits, PSI, and memory.events into /sys/fs/cgroup\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
      with --run the warden connects to it\n\n\
-     GPUs (either mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
+     GPUs (any mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
      --nvidia-gpu minor=<n>,id=<gpu id>,uuid=GPU-<uuid>,pci=<addr>[,pci-id=..][,vram=..][,model=..]\n  \
-     (repeatable) [--nvidia-dev-dir <dir>], or --dxg-adapter <high:low> (repeatable)\n"
+     (repeatable) [--nvidia-dev-dir <dir>] [--nvidia-driver-layer <dir>], or --dxg-adapter <high:low> (repeatable)\n"
 }
 
 /// Version banner printed for `--version`.
 pub fn version_text() -> String {
-    format!("rvisor-warden {}", env!("CARGO_PKG_VERSION"))
+    format!("rvisor-warden {WARDEN_BINARY_VERSION_TAG}")
 }
 
 /// Wire protocol version line printed for `--wire-version`.
@@ -646,6 +690,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 gpus: None,
             })
         );
@@ -673,6 +718,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 snapshot_roundtrip_dir: None,
                 tty: None,
                 gpus: None,
@@ -701,6 +747,7 @@ mod tests {
                 data_socket: Some(PathBuf::from("/tmp/data.sock")),
                 data_worker_socket: None,
                 data_namespace: Some("tenant-a".into()),
+                guest_cgroup: None,
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 tty: None,
                 gpus: None,
@@ -731,6 +778,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
                 tty: None,
                 gpus: None,
                 guest_args: vec![],
@@ -967,6 +1015,8 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
+                gpus: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
         );
@@ -988,8 +1038,62 @@ mod tests {
                 data_socket: Some(PathBuf::from("/tmp/d.sock")),
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
+                gpus: None,
                 guest_args: vec![],
             })
+        );
+        let with_gpu = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--gpu-broker",
+            "/run/gpuio.sock",
+            "--nvidia-driver",
+            "580.196.11",
+            "--nvidia-gpu",
+            "minor=0,id=0x100,uuid=GPU-01020304-0506-0708-090a-0b0c0d0e0f10,pci=0000:01:00.0",
+            "--nvidia-driver-layer",
+            "/var/lib/rvisor/driver-layer",
+        ])
+        .unwrap();
+        let WardenCommand::DirectImage(img_gpu) = with_gpu else {
+            panic!("expected DirectImage");
+        };
+        let gpus = img_gpu.gpus.expect("GPUs parsed for --image");
+        assert_eq!(gpus.broker, PathBuf::from("/run/gpuio.sock"));
+        assert_eq!(
+            gpus.driver_layer(),
+            Some(std::path::Path::new("/var/lib/rvisor/driver-layer"))
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--blob-dir",
+                "/b",
+                "--gpu-broker",
+                "/run/gpuio.sock",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--blob-dir",
+                "/b",
+                "--nvidia-driver-layer",
+                "relative/path",
+                "--gpu-broker",
+                "/run/gpuio.sock",
+                "--nvidia-driver",
+                "580.196.11",
+                "--nvidia-gpu",
+                "minor=0,id=0x100,uuid=GPU-01020304-0506-0708-090a-0b0c0d0e0f10,pci=0000:01:00.0",
+            ])
+            .is_err()
         );
         assert!(parse_args(["--run", "/bin/a", "--data-socket"]).is_err());
         assert!(
@@ -1030,6 +1134,8 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                guest_cgroup: None,
+                gpus: None,
                 guest_args: vec![],
             })
         );
@@ -1087,6 +1193,56 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_job_dir_defaults_and_overrides() {
+        let cmd = parse_args([
+            "--job-dir",
+            "/run/rvisor/jobs/0001-000000000000002a",
+            "--blob-dir",
+            "/var/lib/rvisor/blobs",
+        ])
+        .unwrap();
+        assert_eq!(
+            cmd,
+            WardenCommand::ControlSocket(ControlSocketArgs {
+                control_socket: PathBuf::from("/run/rvisor/jobs/0001-000000000000002a/warden.sock"),
+                blob_dir: PathBuf::from("/var/lib/rvisor/blobs"),
+                exit_journal: PathBuf::from("/run/rvisor/jobs/0001-000000000000002a/exit.journal"),
+                pager_socket: None,
+                platform: PlatformBackend::Auto,
+                nic_socket: None,
+                data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
+                guest_cgroup: None,
+                gpus: None,
+            })
+        );
+
+        let overridden = parse_args([
+            "--job-dir=/run/rvisor/jobs/0001-000000000000002a",
+            "--control-socket=/custom/ctrl.sock",
+            "--exit-journal=/custom/exit.journal",
+            "--blob-dir=/var/lib/rvisor/blobs",
+        ])
+        .unwrap();
+        let WardenCommand::ControlSocket(args) = overridden else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(args.control_socket, PathBuf::from("/custom/ctrl.sock"));
+        assert_eq!(args.exit_journal, PathBuf::from("/custom/exit.journal"));
+
+        // --job-dir without --blob-dir fails; combining with --run or --image fails.
+        assert!(parse_args(["--job-dir", "/tmp/job"]).is_err());
+        assert!(parse_args(["--job-dir", "/tmp/job", "--run", "/bin/a"]).is_err());
+        assert!(parse_args(["--job-dir", "/tmp/a", "--job-dir", "/tmp/b"]).is_err());
+    }
+
+    #[test]
+    fn version_text_uses_monotonic_vn_tag() {
+        assert_eq!(version_text(), "rvisor-warden v1");
     }
 
     #[test]
@@ -1190,6 +1346,79 @@ mod tests {
                 "--data-socket=/tmp/a",
                 "--data-namespace=a",
                 "--data-namespace=b"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_guest_cgroup_flag_in_all_modes_and_rejects_duplicates() {
+        // Control-socket mode: `--guest-cgroup <path>`
+        let WardenCommand::ControlSocket(ctrl) = parse_args([
+            "--job-dir",
+            "/run/rvisor/jobs/job-1",
+            "--blob-dir",
+            "/var/lib/rvisor/blobs",
+            "--guest-cgroup",
+            "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl.guest_cgroup,
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest"
+            ))
+        );
+
+        // Direct run mode: `--guest-cgroup=<path>`
+        let WardenCommand::DirectRun(run) = parse_args([
+            "--run",
+            "/bin/guest",
+            "--guest-cgroup=/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest",
+        ])
+        .unwrap() else {
+            panic!("expected DirectRun");
+        };
+        assert_eq!(
+            run.guest_cgroup,
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest"
+            ))
+        );
+
+        // Direct image mode: `--guest-cgroup <path>`
+        let hex = format!("01{}", "ab".repeat(32));
+        let WardenCommand::DirectImage(img) = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--guest-cgroup",
+            "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(
+            img.guest_cgroup,
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/rvisor.slice/job-1-2-0-3/guest"
+            ))
+        );
+
+        // Missing value, empty value, and duplicates rejected.
+        assert!(parse_args(["--run", "/bin/guest", "--guest-cgroup"]).is_err());
+        assert!(parse_args(["--run", "/bin/guest", "--guest-cgroup", ""]).is_err());
+        assert!(parse_args(["--run", "/bin/guest", "--guest-cgroup="]).is_err());
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--guest-cgroup",
+                "/sys/fs/cgroup/a/guest",
+                "--guest-cgroup=/sys/fs/cgroup/b/guest",
             ])
             .is_err()
         );

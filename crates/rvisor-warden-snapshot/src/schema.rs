@@ -209,13 +209,13 @@ impl TableSchemaUpgrade for ArcTableUpgrade {
 }
 
 #[derive(Clone)]
-enum RegisteredUpgradeKind {
+pub(crate) enum RegisteredUpgradeKind {
     Direct(Arc<dyn TableSchemaUpgrade + Send + Sync>),
     MultiHop(Arc<dyn MultiHopSchemaStep>),
 }
 
 impl RegisteredUpgradeKind {
-    fn plan(
+    pub(crate) fn plan(
         &self,
         source: &TableSchemaDescriptor,
         target: &TableSchemaDescriptor,
@@ -228,20 +228,291 @@ impl RegisteredUpgradeKind {
 }
 
 #[derive(Clone)]
-struct RegisteredStep {
-    from_epoch: u32,
-    to_epoch: u32,
-    target_schema: Option<TableSchemaDescriptor>,
-    kind: RegisteredUpgradeKind,
+pub(crate) struct RegisteredStep {
+    pub(crate) from_epoch: u32,
+    pub(crate) to_epoch: u32,
+    pub(crate) target_schema: Option<TableSchemaDescriptor>,
+    pub(crate) kind: RegisteredUpgradeKind,
+}
+
+// ===========================================================================
+// U4: Add-then-switch schema activation lifecycle & migration audit
+// ===========================================================================
+
+/// Lifecycle phase of an add-then-switch schema feature or column transition
+/// (M8 U4, `contracts.md` §9).
+///
+/// Every non-trivial schema change progresses monotonically across distinct
+/// schema epochs:
+/// `Added` (dual-write / additive) -> `Switched` (active reader/writer switchover)
+/// -> `Retired` (old representation removed).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum SchemaPhase {
+    /// New column/feature is added and populated alongside the old
+    /// representation (dual-write / additive phase).
+    Added = 0,
+    /// Readers and writers have switched to the new column/feature as the
+    /// authoritative representation.
+    Switched = 1,
+    /// Previous representation has been retired once no live build or
+    /// in-flight manifest depends on it.
+    Retired = 2,
+}
+
+impl SchemaPhase {
+    /// Returns `true` iff transitioning directly from `self` to `next` is a
+    /// valid single-step monotonic add-then-switch progression
+    /// (`Added -> Switched` or `Switched -> Retired`).
+    #[inline]
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Added, Self::Switched) | (Self::Switched, Self::Retired)
+        )
+    }
+
+    /// Validate a direct transition from `self` to `next`, rejecting skips
+    /// (such as `Added -> Retired`), duplicates, and downgrades
+    /// (`Switched -> Added`, `Retired -> *`).
+    pub fn validate_transition(
+        self,
+        next: Self,
+        table_name: &str,
+        feature_name: &str,
+        epoch: u32,
+    ) -> Result<(), SnapshotError> {
+        if self.can_transition_to(next) {
+            return Ok(());
+        }
+        Err(SnapshotError::SchemaUpgradeFailed {
+            table_name: table_name.to_owned(),
+            from_epoch: epoch,
+            to_epoch: epoch,
+            reason: format!(
+                "invalid add-then-switch transition for `{feature_name}`: {self:?} -> {next:?} \
+                 (must progress monotonically Added -> Switched -> Retired without skipping or downgrading)"
+            ),
+        })
+    }
+
+    /// Returns `true` when the feature is in the dual-write (`Added`) phase.
+    #[inline]
+    pub const fn is_dual_write(self) -> bool {
+        matches!(self, Self::Added)
+    }
+
+    /// Returns `true` when the feature is in the switched/active (`Switched`) phase.
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Switched)
+    }
+
+    /// Returns `true` when the legacy representation has been retired (`Retired`).
+    #[inline]
+    pub const fn is_retired(self) -> bool {
+        matches!(self, Self::Retired)
+    }
+}
+
+/// One validated add-then-switch lifecycle transition event recorded for a
+/// `(table_name, feature_name)` at a specific `schema_epoch`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaActivationTransition {
+    pub table_name: String,
+    pub feature_name: String,
+    pub epoch: u32,
+    pub phase: SchemaPhase,
+}
+
+/// Validated monotonic add-then-switch activation state for one
+/// `(table_name, feature_name)` pair.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaActivationState {
+    pub table_name: String,
+    pub feature_name: String,
+    pub current_phase: SchemaPhase,
+    pub added_epoch: u32,
+    pub switched_epoch: Option<u32>,
+    pub retired_epoch: Option<u32>,
+    pub history: Vec<(u32, SchemaPhase)>,
+}
+
+impl SchemaActivationState {
+    /// Create a new activation state starting in [`SchemaPhase::Added`] at
+    /// `added_epoch`.
+    pub fn new(
+        table_name: impl Into<String>,
+        feature_name: impl Into<String>,
+        added_epoch: u32,
+    ) -> Self {
+        Self {
+            table_name: table_name.into(),
+            feature_name: feature_name.into(),
+            current_phase: SchemaPhase::Added,
+            added_epoch,
+            switched_epoch: None,
+            retired_epoch: None,
+            history: vec![(added_epoch, SchemaPhase::Added)],
+        }
+    }
+
+    /// Advance this activation to `next_phase` at `epoch`, enforcing:
+    /// - monotonic single-step phase progression (`Added -> Switched -> Retired`), and
+    /// - strictly increasing schema epoch (`epoch > last_epoch`).
+    pub fn advance(&mut self, next_phase: SchemaPhase, epoch: u32) -> Result<(), SnapshotError> {
+        self.current_phase.validate_transition(
+            next_phase,
+            &self.table_name,
+            &self.feature_name,
+            epoch,
+        )?;
+        let last_epoch = self
+            .history
+            .last()
+            .map(|(e, _)| *e)
+            .unwrap_or(self.added_epoch);
+        if epoch <= last_epoch {
+            return Err(SnapshotError::SchemaUpgradeFailed {
+                table_name: self.table_name.clone(),
+                from_epoch: last_epoch,
+                to_epoch: epoch,
+                reason: format!(
+                    "add-then-switch transition `{}` ({:?} -> {:?}) requires strictly increasing \
+                     schema epoch (previous={last_epoch}, new={epoch})",
+                    self.feature_name, self.current_phase, next_phase
+                ),
+            });
+        }
+        self.current_phase = next_phase;
+        match next_phase {
+            SchemaPhase::Added => unreachable!("Added cannot be a target of advance"),
+            SchemaPhase::Switched => self.switched_epoch = Some(epoch),
+            SchemaPhase::Retired => self.retired_epoch = Some(epoch),
+        }
+        self.history.push((epoch, next_phase));
+        Ok(())
+    }
+
+    /// Return the effective [`SchemaPhase`] of this feature at `epoch`, or
+    /// `None` if `epoch < self.added_epoch`.
+    pub fn phase_at_epoch(&self, epoch: u32) -> Option<SchemaPhase> {
+        let mut active: Option<SchemaPhase> = None;
+        for &(entry_epoch, phase) in &self.history {
+            if entry_epoch <= epoch {
+                active = Some(phase);
+            } else {
+                break;
+            }
+        }
+        active
+    }
+}
+
+/// Summary of one hop in a planned schema upgrade chain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaHopSummary {
+    pub from_epoch: u32,
+    pub to_epoch: u32,
+    pub has_target_schema: bool,
+    pub target_schema_digest: Option<u64>,
+}
+
+/// Ordered roll-forward upgrade plan and add-then-switch lifecycle report for
+/// a single table from `from_epoch` to `target_epoch`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaActivationPlan {
+    pub table_name: String,
+    pub from_epoch: u32,
+    pub target_epoch: u32,
+    pub hops: Vec<SchemaHopSummary>,
+    /// All add-then-switch transitions for `table_name` whose epoch falls in
+    /// `(from_epoch, target_epoch]`, ordered by `(epoch, feature_name)`.
+    pub transitions_in_range: Vec<SchemaActivationTransition>,
+    /// Features in [`SchemaPhase::Added`] (dual-write) at `target_epoch`.
+    pub dual_write_features: Vec<String>,
+    /// Features in [`SchemaPhase::Switched`] (active) at `target_epoch`.
+    pub active_features: Vec<String>,
+    /// Features in [`SchemaPhase::Retired`] at `target_epoch`.
+    pub retired_features: Vec<String>,
+}
+
+impl SchemaActivationPlan {
+    /// Number of registered upgrade hops in this plan (`0` when `from_epoch == target_epoch`).
+    #[inline]
+    pub fn step_count(&self) -> usize {
+        self.hops.len()
+    }
+
+    /// Returns `true` when no upgrade hops are needed (`from_epoch == target_epoch`).
+    #[inline]
+    pub fn is_noop(&self) -> bool {
+        self.from_epoch == self.target_epoch
+    }
+}
+
+/// Aggregate migration audit across one or more tables targeting `target_epoch`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaMigrationAudit {
+    pub target_epoch: u32,
+    pub table_plans: Vec<SchemaActivationPlan>,
+    pub total_steps: usize,
+}
+
+impl SchemaMigrationAudit {
+    /// Look up the [`SchemaActivationPlan`] for `table_name`.
+    pub fn table_plan(&self, table_name: &str) -> Option<&SchemaActivationPlan> {
+        self.table_plans.iter().find(|p| p.table_name == table_name)
+    }
+
+    /// All `(table_name, feature_name)` pairs in dual-write (`Added`) phase at `target_epoch`.
+    pub fn all_dual_write_features(&self) -> Vec<(&str, &str)> {
+        self.table_plans
+            .iter()
+            .flat_map(|p| {
+                p.dual_write_features
+                    .iter()
+                    .map(move |f| (p.table_name.as_str(), f.as_str()))
+            })
+            .collect()
+    }
+
+    /// All `(table_name, feature_name)` pairs in active (`Switched`) phase at `target_epoch`.
+    pub fn all_active_features(&self) -> Vec<(&str, &str)> {
+        self.table_plans
+            .iter()
+            .flat_map(|p| {
+                p.active_features
+                    .iter()
+                    .map(move |f| (p.table_name.as_str(), f.as_str()))
+            })
+            .collect()
+    }
+
+    /// All `(table_name, feature_name)` pairs in retired (`Retired`) phase at `target_epoch`.
+    pub fn all_retired_features(&self) -> Vec<(&str, &str)> {
+        self.table_plans
+            .iter()
+            .flat_map(|p| {
+                p.retired_features
+                    .iter()
+                    .map(move |f| (p.table_name.as_str(), f.as_str()))
+            })
+            .collect()
+    }
 }
 
 /// Registry mapping `(table_name, from_schema_epoch)` to registered schema
 /// upgrade steps (supporting single-hop S2 [`TableSchemaUpgrade`],
-/// [`AdditiveZeroUpgrade`], and multi-hop chains `v1 -> v2 -> v3`), plus
-/// `min_build` compatibility enforcement.
+/// [`AdditiveZeroUpgrade`], and multi-hop chains `v1 -> v2 -> v3`),
+/// add-then-switch feature activation states (M8 U4), and `min_build`
+/// compatibility enforcement.
 #[derive(Default)]
 pub struct SchemaRegistry {
     steps: HashMap<(String, u32), RegisteredStep>,
+    /// Validated add-then-switch activation lifecycles keyed by
+    /// `(table_name, feature_name)`.
+    activations: HashMap<(String, String), SchemaActivationState>,
     /// Optional fallback allowing automatic [`AdditiveZeroUpgrade`] when no
     /// explicit step is registered for `(table_name, from_epoch)`.
     fallback_additive_zero: bool,
@@ -423,6 +694,496 @@ impl SchemaRegistry {
             hops: chain,
             cached: RwLock::new(None),
         })))
+    }
+
+    // -----------------------------------------------------------------------
+    // U4: Add-then-switch activation lifecycle & migration audit
+    // -----------------------------------------------------------------------
+
+    /// Enforce roll-forward-only schema compatibility (`contracts.md` §9):
+    /// a build at `target_epoch` can load manifests from any `source_epoch <= target_epoch`
+    /// via chained upgrade steps, and MUST reject `source_epoch > target_epoch`.
+    pub fn check_epoch_roll_forward(
+        table_name: &str,
+        source_epoch: u32,
+        target_epoch: u32,
+    ) -> Result<(), SnapshotError> {
+        if source_epoch > target_epoch {
+            return Err(SnapshotError::SchemaUpgradeFailed {
+                table_name: table_name.to_owned(),
+                from_epoch: source_epoch,
+                to_epoch: target_epoch,
+                reason: format!(
+                    "roll-forward-only violation: cannot downgrade schema epoch {source_epoch} -> {target_epoch}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Register or advance an add-then-switch lifecycle transition for
+    /// `(table_name, feature_name)` at `epoch` (`M8 U4`).
+    ///
+    /// - The first transition for a `(table_name, feature_name)` MUST be
+    ///   [`SchemaPhase::Added`].
+    /// - Subsequent transitions MUST progress monotonically one step at a time
+    ///   (`Added -> Switched -> Retired`) at strictly increasing `epoch`s.
+    /// - Invalid skips (e.g. `Added -> Retired`), downgrades (`Switched -> Added`),
+    ///   or non-increasing epochs return [`SnapshotError::SchemaUpgradeFailed`].
+    pub fn register_activation(
+        &mut self,
+        table_name: impl Into<String>,
+        feature_name: impl Into<String>,
+        epoch: u32,
+        phase: SchemaPhase,
+    ) -> Result<&SchemaActivationState, SnapshotError> {
+        let table = table_name.into();
+        let feature = feature_name.into();
+        let key = (table.clone(), feature.clone());
+
+        if let Some(existing) = self.activations.get_mut(&key) {
+            existing.advance(phase, epoch)?;
+        } else {
+            if phase != SchemaPhase::Added {
+                return Err(SnapshotError::SchemaUpgradeFailed {
+                    table_name: table,
+                    from_epoch: epoch,
+                    to_epoch: epoch,
+                    reason: format!(
+                        "initial add-then-switch activation for `{feature}` must start in \
+                         SchemaPhase::Added (got {phase:?})"
+                    ),
+                });
+            }
+            self.activations.insert(
+                key.clone(),
+                SchemaActivationState::new(table, feature, epoch),
+            );
+        }
+
+        Ok(self
+            .activations
+            .get(&key)
+            .expect("activation just inserted or updated"))
+    }
+
+    /// Look up the registered add-then-switch activation state for
+    /// `(table_name, feature_name)`.
+    pub fn activation_state(
+        &self,
+        table_name: &str,
+        feature_name: &str,
+    ) -> Option<&SchemaActivationState> {
+        self.activations
+            .get(&(table_name.to_owned(), feature_name.to_owned()))
+    }
+
+    /// Return all registered add-then-switch activation states for `table_name`,
+    /// sorted deterministically by `feature_name`.
+    pub fn table_activations(&self, table_name: &str) -> Vec<&SchemaActivationState> {
+        let mut out: Vec<&SchemaActivationState> = self
+            .activations
+            .values()
+            .filter(|a| a.table_name == table_name)
+            .collect();
+        out.sort_by(|a, b| a.feature_name.cmp(&b.feature_name));
+        out
+    }
+
+    /// Compute the exact ordered roll-forward upgrade plan and add-then-switch
+    /// lifecycle report for `table_name` from `from_epoch` to `target_epoch`.
+    ///
+    /// Rejects:
+    /// - downgrades (`from_epoch > target_epoch`),
+    /// - cycles or non-forward hops (`step.to_epoch <= step.from_epoch`),
+    /// - overshooting hops (`step.to_epoch > target_epoch`),
+    /// - missing steps / gaps (`SnapshotError::SchemaUpgradeMissing`), and
+    /// - intermediate multi-hop steps missing `target_schema`.
+    pub fn plan_activation(
+        &self,
+        table_name: &str,
+        from_epoch: u32,
+        target_epoch: u32,
+    ) -> Result<SchemaActivationPlan, SnapshotError> {
+        let chain = self.resolve_roll_forward_chain(table_name, from_epoch, target_epoch)?;
+
+        let hops: Vec<SchemaHopSummary> = chain
+            .iter()
+            .map(|step| SchemaHopSummary {
+                from_epoch: step.from_epoch,
+                to_epoch: step.to_epoch,
+                has_target_schema: step.target_schema.is_some(),
+                target_schema_digest: step.target_schema.as_ref().map(table_schema_digest),
+            })
+            .collect();
+
+        let mut transitions_in_range = Vec::new();
+        let mut dual_write_features = Vec::new();
+        let mut active_features = Vec::new();
+        let mut retired_features = Vec::new();
+
+        for act in self.table_activations(table_name) {
+            for &(t_epoch, phase) in &act.history {
+                if t_epoch > from_epoch && t_epoch <= target_epoch {
+                    transitions_in_range.push(SchemaActivationTransition {
+                        table_name: act.table_name.clone(),
+                        feature_name: act.feature_name.clone(),
+                        epoch: t_epoch,
+                        phase,
+                    });
+                }
+            }
+            if let Some(phase) = act.phase_at_epoch(target_epoch) {
+                match phase {
+                    SchemaPhase::Added => dual_write_features.push(act.feature_name.clone()),
+                    SchemaPhase::Switched => active_features.push(act.feature_name.clone()),
+                    SchemaPhase::Retired => retired_features.push(act.feature_name.clone()),
+                }
+            }
+        }
+        transitions_in_range.sort_by(|a, b| {
+            a.epoch
+                .cmp(&b.epoch)
+                .then_with(|| a.feature_name.cmp(&b.feature_name))
+        });
+
+        Ok(SchemaActivationPlan {
+            table_name: table_name.to_owned(),
+            from_epoch,
+            target_epoch,
+            hops,
+            transitions_in_range,
+            dual_write_features,
+            active_features,
+            retired_features,
+        })
+    }
+
+    /// Audit a multi-table schema migration targeting `target_epoch`, verifying
+    /// roll-forward-only upgrade chains for every `(table_name, from_epoch)` pair.
+    pub fn audit_migration(
+        &self,
+        table_epochs: &[(&str, u32)],
+        target_epoch: u32,
+    ) -> Result<SchemaMigrationAudit, SnapshotError> {
+        let mut table_plans = Vec::with_capacity(table_epochs.len());
+        let mut total_steps = 0usize;
+        for &(table_name, from_epoch) in table_epochs {
+            let plan = self.plan_activation(table_name, from_epoch, target_epoch)?;
+            total_steps = total_steps.saturating_add(plan.step_count());
+            table_plans.push(plan);
+        }
+        Ok(SchemaMigrationAudit {
+            target_epoch,
+            table_plans,
+            total_steps,
+        })
+    }
+
+    /// Resolve a strictly roll-forward upgrade chain (`from_epoch <= target_epoch`)
+    /// for `table_name`, rejecting cycles, downgrades, overshoots, gaps, and
+    /// intermediate steps missing `target_schema`.
+    pub(crate) fn resolve_roll_forward_chain(
+        &self,
+        table_name: &str,
+        from_epoch: u32,
+        target_epoch: u32,
+    ) -> Result<Vec<RegisteredStep>, SnapshotError> {
+        Self::check_epoch_roll_forward(table_name, from_epoch, target_epoch)?;
+        if from_epoch == target_epoch {
+            return Ok(Vec::new());
+        }
+
+        let mut chain: Vec<RegisteredStep> = Vec::new();
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut cursor = from_epoch;
+
+        while cursor != target_epoch {
+            if !visited.insert(cursor) {
+                return Err(SnapshotError::SchemaUpgradeFailed {
+                    table_name: table_name.to_owned(),
+                    from_epoch,
+                    to_epoch: target_epoch,
+                    reason: format!("cycle detected at schema epoch {cursor}"),
+                });
+            }
+            let Some(step) = self.steps.get(&(table_name.to_owned(), cursor)) else {
+                if chain.is_empty() && self.fallback_additive_zero {
+                    return Ok(vec![RegisteredStep {
+                        from_epoch,
+                        to_epoch: target_epoch,
+                        target_schema: None,
+                        kind: RegisteredUpgradeKind::Direct(Arc::new(AdditiveZeroUpgrade::new())),
+                    }]);
+                }
+                return Err(SnapshotError::SchemaUpgradeMissing {
+                    table_name: table_name.to_owned(),
+                    from_epoch,
+                    to_epoch: target_epoch,
+                });
+            };
+            if step.to_epoch <= step.from_epoch {
+                return Err(SnapshotError::SchemaUpgradeFailed {
+                    table_name: table_name.to_owned(),
+                    from_epoch,
+                    to_epoch: target_epoch,
+                    reason: format!(
+                        "non-forward registered step v{} -> v{} violates roll-forward-only invariant",
+                        step.from_epoch, step.to_epoch
+                    ),
+                });
+            }
+            if step.to_epoch > target_epoch {
+                return Err(SnapshotError::SchemaUpgradeFailed {
+                    table_name: table_name.to_owned(),
+                    from_epoch,
+                    to_epoch: target_epoch,
+                    reason: format!(
+                        "registered step v{} -> v{} overshoots target epoch {target_epoch}",
+                        step.from_epoch, step.to_epoch
+                    ),
+                });
+            }
+            cursor = step.to_epoch;
+            chain.push(step.clone());
+        }
+
+        // Validate that every intermediate hop carries its `target_schema`.
+        for hop in &chain[..chain.len().saturating_sub(1)] {
+            if hop.target_schema.is_none() {
+                return Err(SnapshotError::SchemaUpgradeFailed {
+                    table_name: table_name.to_owned(),
+                    from_epoch,
+                    to_epoch: target_epoch,
+                    reason: format!(
+                        "intermediate upgrade step v{} -> v{} is missing target_schema",
+                        hop.from_epoch, hop.to_epoch
+                    ),
+                });
+            }
+        }
+
+        Ok(chain)
+    }
+}
+
+/// Prepared offline multi-hop upgrade executor used by `template_upgrade` to
+/// materialize upgraded `RVTB0001` table images without instantiating live
+/// typed `Table<K>` instances.
+pub(crate) struct OfflineChainExecutor {
+    hops: Vec<RegisteredStep>,
+    schemas: Vec<TableSchemaDescriptor>,
+    hop_plans: Vec<Vec<ColumnUpgradePlan>>,
+    composed_plan: Vec<ColumnUpgradePlan>,
+}
+
+impl OfflineChainExecutor {
+    pub(crate) fn prepare(
+        hops: Vec<RegisteredStep>,
+        source: &TableSchemaDescriptor,
+        final_target: &TableSchemaDescriptor,
+    ) -> Result<Self, PersistError> {
+        let mut schemas = Vec::with_capacity(hops.len() + 1);
+        schemas.push(source.clone());
+        for hop in &hops[..hops.len().saturating_sub(1)] {
+            let inter = hop.target_schema.clone().ok_or_else(|| {
+                PersistError::UnsupportedSchemaUpgrade {
+                    from_version: hop.from_epoch,
+                    to_version: hop.to_epoch,
+                    reason: "missing intermediate target_schema in upgrade chain".into(),
+                }
+            })?;
+            schemas.push(inter);
+        }
+        schemas.push(final_target.clone());
+
+        let mut hop_plans = Vec::with_capacity(hops.len());
+        for (i, hop) in hops.iter().enumerate() {
+            let src_schema = &schemas[i];
+            let dst_schema = &schemas[i + 1];
+            let p = hop.kind.plan(src_schema, dst_schema)?;
+            if p.len() != dst_schema.columns.len() {
+                return Err(PersistError::UnsupportedSchemaUpgrade {
+                    from_version: hop.from_epoch,
+                    to_version: hop.to_epoch,
+                    reason: "upgrade step returned wrong column plan length".into(),
+                });
+            }
+            for (dst_col_idx, plan) in p.iter().enumerate() {
+                match *plan {
+                    ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
+                        let src_col = src_schema.columns.get(source_col_idx).ok_or_else(|| {
+                            PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource source_col_idx {source_col_idx} out of bounds (source has {} columns)",
+                                    src_schema.columns.len()
+                                ),
+                            }
+                        })?;
+                        let dst_col = &dst_schema.columns[dst_col_idx];
+                        if src_col.elem_size != dst_col.elem_size
+                            || src_col.elem_stride != dst_col.elem_stride
+                        {
+                            return Err(PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource layout mismatch for column `{}` (size {}!={} or stride {}!={})",
+                                    dst_col.name,
+                                    src_col.elem_size,
+                                    dst_col.elem_size,
+                                    src_col.elem_stride,
+                                    dst_col.elem_stride
+                                ),
+                            });
+                        }
+                    }
+                    ColumnUpgradePlan::TransformRow => {
+                        if matches!(hop.kind, RegisteredUpgradeKind::Direct(_)) {
+                            return Err(PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: "offline template upgrade TransformRow requires register_multi_hop_step"
+                                    .into(),
+                            });
+                        }
+                    }
+                    ColumnUpgradePlan::ZeroDefault => {}
+                }
+            }
+            hop_plans.push(p);
+        }
+
+        // Compose end-to-end column provenance across all hops.
+        let mut composed_plan = Vec::with_capacity(final_target.columns.len());
+        for final_col in 0..final_target.columns.len() {
+            let mut cur_col = final_col;
+            let mut result_plan: Option<ColumnUpgradePlan> = None;
+            let mut all_direct = true;
+            for hop_idx in (0..hop_plans.len()).rev() {
+                match hop_plans[hop_idx][cur_col] {
+                    ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
+                        cur_col = source_col_idx;
+                    }
+                    ColumnUpgradePlan::ZeroDefault => {
+                        all_direct = false;
+                        result_plan = Some(ColumnUpgradePlan::ZeroDefault);
+                        break;
+                    }
+                    ColumnUpgradePlan::TransformRow => {
+                        all_direct = false;
+                        result_plan = Some(ColumnUpgradePlan::TransformRow);
+                        break;
+                    }
+                }
+            }
+            if all_direct {
+                composed_plan.push(ColumnUpgradePlan::DirectFromSource {
+                    source_col_idx: cur_col,
+                });
+            } else {
+                composed_plan.push(result_plan.unwrap_or(ColumnUpgradePlan::TransformRow));
+            }
+        }
+
+        Ok(Self {
+            hops,
+            schemas,
+            hop_plans,
+            composed_plan,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn composed_plan(&self) -> &[ColumnUpgradePlan] {
+        &self.composed_plan
+    }
+
+    /// Transform a single live row through all hops and populate `dst` for
+    /// `target_col_idx` (whose `composed_plan` is `TransformRow`).
+    pub(crate) fn transform_row(
+        &self,
+        row_index: u32,
+        generation: u32,
+        source_cols: &[&[u8]],
+        target_col_idx: usize,
+        dst: &mut [u8],
+    ) -> Result<(), PersistError> {
+        let mut current_cols: Vec<Vec<u8>> = source_cols.iter().map(|s| s.to_vec()).collect();
+
+        for (hop_idx, hop) in self.hops.iter().enumerate() {
+            let is_last = hop_idx + 1 == self.hops.len();
+            let current_schema = &self.schemas[hop_idx];
+            let next_schema = &self.schemas[hop_idx + 1];
+            let plans = &self.hop_plans[hop_idx];
+
+            if is_last {
+                let target_col = &next_schema.columns[target_col_idx];
+                match plans[target_col_idx] {
+                    ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
+                        let src = &current_cols[source_col_idx];
+                        dst.copy_from_slice(src);
+                    }
+                    ColumnUpgradePlan::ZeroDefault => {
+                        dst.fill(0);
+                    }
+                    ColumnUpgradePlan::TransformRow => {
+                        let slices: Vec<&[u8]> = current_cols.iter().map(Vec::as_slice).collect();
+                        let view = MigrationRowView::from_slices(
+                            current_schema,
+                            row_index,
+                            generation,
+                            slices,
+                        );
+                        match &hop.kind {
+                            RegisteredUpgradeKind::MultiHop(step) => {
+                                step.transform_row(target_col_idx, target_col, &view, dst)?;
+                            }
+                            RegisteredUpgradeKind::Direct(_) => {
+                                return Err(PersistError::UnsupportedSchemaUpgrade {
+                                    from_version: hop.from_epoch,
+                                    to_version: hop.to_epoch,
+                                    reason: "offline template upgrade TransformRow requires register_multi_hop_step"
+                                        .into(),
+                                });
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            let mut next_cols: Vec<Vec<u8>> = Vec::with_capacity(next_schema.columns.len());
+            let slices: Vec<&[u8]> = current_cols.iter().map(Vec::as_slice).collect();
+            let view = MigrationRowView::from_slices(current_schema, row_index, generation, slices);
+            for (c_idx, (col_desc, col_plan)) in next_schema.columns.iter().zip(plans).enumerate() {
+                let mut buf = vec![0u8; col_desc.elem_size as usize];
+                match *col_plan {
+                    ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
+                        buf.copy_from_slice(&current_cols[source_col_idx]);
+                    }
+                    ColumnUpgradePlan::ZeroDefault => {}
+                    ColumnUpgradePlan::TransformRow => match &hop.kind {
+                        RegisteredUpgradeKind::MultiHop(step) => {
+                            step.transform_row(c_idx, col_desc, &view, &mut buf)?;
+                        }
+                        RegisteredUpgradeKind::Direct(_) => {
+                            return Err(PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: "offline template upgrade TransformRow requires register_multi_hop_step"
+                                    .into(),
+                            });
+                        }
+                    },
+                }
+                next_cols.push(buf);
+            }
+            current_cols = next_cols;
+        }
+        Ok(())
     }
 }
 

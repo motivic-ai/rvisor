@@ -719,6 +719,15 @@ impl AttrFileStore {
         self.opens.write().unwrap().remove(&open_id);
     }
 
+    /// Mark an open attribute file description's transaction state as already completed
+    /// (`TxState::Done`), preventing subsequent `write()` calls from re-submitting a
+    /// single-shot transaction after snapshot/restore (`Errno::EBUSY`).
+    pub fn mark_transaction_done(&self, open_id: u64) {
+        if let Some(open_arc) = self.get_open(open_id) {
+            open_arc.lock().unwrap().tx_state = TxState::Done(Vec::new());
+        }
+    }
+
     pub(crate) fn take_open(&self, open_id: u64) -> bool {
         self.opens.write().unwrap().remove(&open_id).is_some()
     }

@@ -2409,3 +2409,63 @@ trial 5: runsc systrap, raw syscall                3696.30 ns/call  (run-loop sy
 - The x86-64 guest vDSO is on by default on all three backends. `clock_gettime` costs 21.2–21.3 ns per call under rvisor, about 3.5 ns more than native (17.7 ns), with spreads well under 1 ns. That is about 98× (`SeccompTrap`), 450× (`Kvm`) and 1,200× (`Ptrace`) less than a trapped call on the same backend, and about 24× less than `runsc --platform=systrap` on this host (509.6 ns).
 - Every sandboxed vDSO trial made 4 run-loop syscall exits in total (musl startup, the result `write`, and `exit_group`) for 2,000,000 `clock_gettime` calls. This matches `tests/vdso_x86_64.rs`, which asserts that 100,000 calls add no exits on each backend.
 - Why `runsc`'s own vDSO costs about 0.5 µs per call here was not investigated (it may fall back to a slower clock source on this WSL2/Hyper-V machine). This is not a claim about `runsc` in general.
+
+---
+
+## 3-Column M6 Demo 1: Stock Ubuntu 24.04 `apt-get` + TLS 1.3 HTTPS (`m6_demo1_ubuntu_apt`)
+
+Head-to-head wall-clock comparison of stock Ubuntu 24.04 `apt-get update`, package installation, and TLS 1.3 HTTPS fetches across three columns on the same host in back-to-back runs:
+1. **native Linux:** unprivileged `unshare -Urmpf --mount-proc` + `chroot` on a fresh copy of `ubuntu-rootfs` (with `/dev/{null,zero,full,random,urandom,tty}` and `/proc` bind-mounted, copy prepared outside the timed window).
+2. **gVisor `runsc`:** `runsc --platform=systrap --rootless --ignore-cgroups --network=host run` on a fresh copy of `ubuntu-rootfs` (copy + OCI `config.json` prepared outside the timed window).
+3. **`rvisor`:** `rvisor-worker --net --egress-uplink host` + `rvisor-warden` (`SeccompTrapPlatform`) with full userspace TCP/IP stack (`rvisor-kernel-net`), shared-memory NIC, virtual `Switch` + DNS proxy (`100.64.0.53` -> `SystemUpstreamResolver`), and `HostSocketUplink` (image ingested once outside the timed window; each trial times `SpawnBatch` -> `Ready` -> `ExitReport` on a fresh sandbox).
+
+Two workloads are measured (3 trials each, alternating all three columns per trial):
+- **Workload B (Hermetic local-mirror HTTP + TLS 1.3 HTTPS):** `apt-get update` + `apt-get install -y hello-rvisor` over local HTTP, verify `/usr/bin/hello-rvisor`, then `apt-get update` + `apt-get install -y hello-rvisor-tls` over local TLS 1.3-only HTTPS (`rustls`), verify `/usr/bin/hello-rvisor-tls`.
+- **Workload A (Real public internet):** `apt-get update` against real `archive.ubuntu.com` / `security.ubuntu.com` (with default `HostSocketUplink` SSRF guardrails active and no `--egress-uplink-allow` overrides), `apt-get install -y --no-install-recommends curl ca-certificates`, and `curl -fsSI https://example.com` (verifying `HTTP/1.1 200` or `HTTP/2 200`).
+
+Both workloads pass identical `apt-get` options across all three columns: `-o APT::Sandbox::User=root`, `-o Acquire::Languages=none`, `-o Dir::Cache::pkgcache=""`, `-o Dir::Cache::srcpkgcache=""` (avoids `msync(2)`, currently `ENOSYS` in `rvisor-kernel-sys`), plus `-o APT::Cache-Start=100000000` (avoids `DynamicMMap` `mremap(2)` growth beyond 24 MiB on full Ubuntu indexes) and `-o Acquire::GzipIndexes=true` on Workload A.
+
+- **Commands:**
+  - Workload B: `cargo test --release -p rvisor-warden --test m6_demo1_ubuntu_apt bench_m6_demo1_hermetic_3col -- --ignored --nocapture`
+  - Workload A: `cargo test --release -p rvisor-warden --test m6_demo1_ubuntu_apt bench_m6_demo1_real_internet_3col -- --ignored --nocapture`
+- **Commit:** `fbdb0507` (branch `net-step2-m6-demo1`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
+- **Comparator:** gVisor `runsc version release-20261123.2`, `--platform=systrap --rootless --ignore-cgroups --network=host`
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**. Shared host; 1-minute load average `5.23` at start and `9.85` at end.
+- **Exit status:** `0` for both commands.
+
+### Raw Output
+
+```text
+=== M6 Demo 1 Workload B (Hermetic HTTP + TLS 1.3 HTTPS apt-get) ===
+trials=3  runsc_version=runsc version release-20261123.2  runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=host  rvisor_platform=systrap
+trial 1: native=687.7 ms | runsc=1656.7 ms | rvisor=1092.2 ms
+trial 2: native=615.7 ms | runsc=1601.3 ms | rvisor=1014.9 ms
+trial 3: native=608.2 ms | runsc=1607.3 ms | rvisor=1075.4 ms
+| Workload B: Hermetic HTTP + TLS 1.3 apt-get (3 trials) | 615.7 ms (608.2..687.7) | 1607.3 ms (1601.3..1656.7) | 1075.4 ms (1014.9..1092.2) |
+
+=== M6 Demo 1 Workload A (Real-Internet apt-get update + install curl ca-certificates + HTTPS example.com) ===
+trials=3  runsc_version=runsc version release-20261123.2  runsc_flags=--platform=systrap --rootless --ignore-cgroups --network=host  rvisor_platform=systrap
+trial 1: native=5967.5 ms | runsc=16274.5 ms | rvisor=17134.0 ms
+trial 2: native=5137.7 ms | runsc=16222.3 ms | rvisor=13114.4 ms
+trial 3: native=34346.5 ms | runsc=31197.9 ms | rvisor=16244.2 ms
+| Workload A: Real-Internet apt-get + curl HTTPS (3 trials) | 5967.5 ms (5137.7..34346.5) | 16274.5 ms (16222.3..31197.9) | 16244.2 ms (13114.4..17134.0) |
+```
+
+### Summary (3 trials: median (min..max))
+
+| Workload | native Linux (`unshare` + `chroot`) | gVisor `runsc` (`systrap`, `--network=host`) | `rvisor` (`systrap`, userspace net + `HostSocketUplink`) |
+|---|---|---|---|
+| Workload B: Hermetic HTTP + TLS 1.3 `apt-get` | `615.7 ms (608.2..687.7)` | `1607.3 ms (1601.3..1656.7)` | `1075.4 ms (1014.9..1092.2)` |
+| Workload A: Real-Internet `apt-get` + `curl` HTTPS | `5967.5 ms (5137.7..34346.5)` | `16274.5 ms (16222.3..31197.9)` | `16244.2 ms (13114.4..17134.0)` |
+
+### Findings & What Was Not Measured
+
+1. **Decided (Workload B — hermetic):** `rvisor` (`1075.4 ms`, range `1014.9..1092.2 ms`) is **1.49× faster** (`-531.9 ms`, `-33.1%`) than `runsc` (`1607.3 ms`, range `1601.3..1656.7 ms`) with disjoint ranges across all 3 trials, even though `rvisor` routes all traffic through its userspace TCP/IP stack, shared-memory NIC, virtual switch, and `HostSocketUplink` while `runsc` uses `--network=host`.
+2. **Not decided on speed (Workload A — real internet):** `rvisor` (`16244.2 ms`, range `13114.4..17134.0 ms`) and `runsc` (`16274.5 ms`, range `16222.3..31197.9 ms`) have overlapping ranges dominated by external Ubuntu mirror / CDN latency (trial 3 spiked on upstream fetches for both native Linux and `runsc`). The workload confirms end-to-end real-internet DNS resolution, HTTP package downloads, `dpkg` + `ca-certificates` installation, and TLS 1.3 HTTPS (`https://example.com`) through `rvisor-worker --net --egress-uplink host` with default SSRF guardrails active.
+3. **Real-internet blockers found and fixed during bring-up:**
+   - `WorkerNet::start` previously wired `NoUpstream` even when `--egress-uplink host` was enabled; added `SystemUpstreamResolver` (forwarding wire DNS queries to `/etc/resolv.conf` nameservers over UDP/53) in `rvisor-worker-switch` and wired it for `EgressUplinkMode::Host`.
+   - Added `IP_RECVERR` (`IPPROTO_IP`, 11) and `IPV6_RECVERR` (`IPPROTO_IPV6`, 25) in `rvisor-kernel-net/src/sockopt/` (glibc 2.39 aborts UDP DNS if `setsockopt(IP_RECVERR)` returns `ENOPROTOOPT`).
+   - `sendmmsg(2)` in `rvisor-kernel-sys/src/sys/sendmmsg.rs` (x86_64 `307`, arm64 `269`, landed on `main` via `#1090`; glibc 2.39 uses `sendmmsg` for parallel `A` + `AAAA` DNS queries without falling back to `sendto`, with regression coverage added in `socket_syscalls.rs`).
+   - Added `ExtentFsBacking::usage()` in `rvisor-kernel-fs/src/extentfs.rs` (reporting 256 MiB / 65,536 inodes free, matching unlimited `TmpFs`, so `statfs` does not report 0 free blocks to `apt-get`).
+4. **Not measured on this host:** `runsc --network=sandbox` (requires privileged/netns setup; only `--network=host` was measured), `runsc --platform=kvm`, `rvisor --platform=kvm`, bare-metal Linux, `arm64`, and an idle host.

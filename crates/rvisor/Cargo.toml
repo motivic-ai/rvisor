@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
+rvisor-infra-ami = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-sdk = { workspace = true }
 

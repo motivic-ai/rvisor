@@ -4,13 +4,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
+
+BINARY_VERSION: int = 1
+BINARY_VERSION_TAG: str = "v1"
+X_RVISOR_BINARY_VERSION_HEADER: str = "X-Rvisor-Binary-Version"
+VERSION_ENDPOINT_PATH: str = "/v1/version"
+SANDBOXES_PATH_PREFIX: str = "/v1/sandboxes/"
+
+MIN_VCPU_MILLIS: int = 125
+MIN_RAM_MIB: int = 256
+MIN_DISK_MIB: int = 10_240
+MAX_REGION_NAME_LEN: int = 32
+MAX_CPU_CAPS: int = 64
+MAX_CPU_TOKEN_LEN: int = 64
+ATTACH_SESSION_ID_HEX_LEN: int = 32
+_U32_MAX: int = 0xFFFF_FFFF
 
 _JOB_ID_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
+_REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\Z")
+_CPU_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
 class JobTier(str, Enum):
@@ -185,6 +203,28 @@ def validate_digest(digest: str, label: str = "digest") -> str:
     return trimmed.lower()
 
 
+def validate_snapshot_manifest_digest(digest: str, label: str = "manifest_digest") -> str:
+    """Validate a non-zero 64-hex-character snapshot manifest digest for path interpolation.
+
+    Rejects non-strings, empty strings, path separators/traversal (`/` or `..`),
+    whitespace, non-hex characters, wrong lengths, and the all-zero digest.
+    """
+    if not isinstance(digest, str):
+        raise ValueError(f"invalid {label} {digest!r} (expected 64-hex string)")
+    if not digest:
+        raise ValueError(f"{label} must not be empty")
+    if "/" in digest or "\\" in digest or ".." in digest:
+        raise ValueError(
+            f"invalid {label} {digest!r}: path separators and traversal are not allowed"
+        )
+    if not _HEX64_RE.match(digest):
+        raise ValueError(f"invalid {label} {digest!r} (expected 64 hex chars)")
+    lowered = digest.lower()
+    if lowered == "0" * 64:
+        raise ValueError(f"{label} must be non-zero")
+    return lowered
+
+
 def parse_kv_lines(text: str) -> dict[str, str]:
     """Parse step-0 `key=value\\n` plain-text responses."""
     out: dict[str, str] = {}
@@ -243,6 +283,359 @@ class HealthStatus:
 
 
 @dataclass(frozen=True)
+class VersionInfo:
+    """Response from `GET /v1/version`."""
+
+    binary_version: int
+    binary_version_tag: str
+    protocol_version: int | None = None
+    record_version: int | None = None
+    header_tag: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, header_tag: str | None = None) -> VersionInfo:
+        raw_ver = data.get("binary_version")
+        if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver < 0:
+            raise ValueError(f"missing or invalid binary_version: {raw_ver!r}")
+        raw_tag = data.get("binary_version_tag")
+        if not isinstance(raw_tag, str) or not raw_tag.strip():
+            raise ValueError(f"missing or invalid binary_version_tag: {raw_tag!r}")
+        return cls(
+            binary_version=raw_ver,
+            binary_version_tag=raw_tag.strip(),
+            protocol_version=_opt_int(data, "protocol_version"),
+            record_version=_opt_int(data, "record_version"),
+            header_tag=header_tag,
+        )
+
+    @classmethod
+    def from_text(cls, text: str, *, header_tag: str | None = None) -> VersionInfo:
+        tag = text.strip()
+        if not tag.startswith("v") or len(tag) < 2 or not (tag[1:].isascii() and tag[1:].isdigit()):
+            raise ValueError(f"invalid plain-text /v1/version payload {tag!r}: expected 'v<N>'")
+        return cls(
+            binary_version=int(tag[1:]),
+            binary_version_tag=tag,
+            header_tag=header_tag,
+        )
+
+
+class GuestArch(str, Enum):
+    """Target guest CPU architecture (`x86_64` or `aarch64`)."""
+
+    X86_64 = "x86_64"
+    AARCH64 = "aarch64"
+
+    @classmethod
+    def coerce(cls, value: str | GuestArch) -> GuestArch:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(f"invalid guest architecture {value!r} (expected 'x86_64' or 'aarch64')")
+        for member in cls:
+            if member.value == value:
+                return member
+        raise ValueError(f"invalid guest architecture {value!r} (expected 'x86_64' or 'aarch64')")
+
+
+class GuestOs(str, Enum):
+    """Target guest operating system (`linux`)."""
+
+    LINUX = "linux"
+
+    @classmethod
+    def coerce(cls, value: str | GuestOs) -> GuestOs:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(f"invalid guest OS {value!r} (expected 'linux')")
+        for member in cls:
+            if member.value == value:
+                return member
+        raise ValueError(f"invalid guest OS {value!r} (expected 'linux')")
+
+
+def _is_ascii_graphic(value: str) -> bool:
+    return bool(value) and all(0x21 <= ord(ch) <= 0x7E for ch in value)
+
+
+def _vcpus_to_millis(value: float, label: str = "vcpus") -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite positive number, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{label} must be finite and positive, got {value!r}")
+    scaled = int(round(f * 1000.0))
+    if scaled < 1 or scaled > _U32_MAX:
+        raise ValueError(f"{label} out of range: {value!r}")
+    return scaled
+
+
+def _cpu_perf_to_hundredths(value: float) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"cpu_perf must be a finite positive number, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"cpu_perf must be finite and strictly positive, got {value!r}")
+    scaled = int(round(f * 100.0))
+    if scaled < 1 or scaled > _U32_MAX:
+        raise ValueError(f"cpu_perf out of range: {value!r}")
+    return scaled
+
+
+def _require_non_bool_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class GpuConstraint:
+    """GPU device requirement for scheduling (`#794`)."""
+
+    kind: str
+    count: int = 1
+
+    def validate(self) -> None:
+        if not isinstance(self.kind, str) or not _is_ascii_graphic(self.kind):
+            raise ValueError(f"invalid gpu kind {self.kind!r} (must be non-empty ASCII graphic)")
+        cnt = _require_non_bool_int(self.count, "gpu.count")
+        if cnt < 1 or cnt > 0xFFFF:
+            raise ValueError(f"invalid gpu count {cnt} (must be 1..65535)")
+
+    def to_dict(self) -> dict[str, Any]:
+        self.validate()
+        return {"kind": self.kind, "count": int(self.count)}
+
+
+@dataclass(frozen=True)
+class SchedulingConstraints:
+    """Canonical `#794` scheduling constraints and resource bounds for `POST /v1/sandboxes`."""
+
+    arch: str | GuestArch | None = None
+    os: str | GuestOs = GuestOs.LINUX
+    cpu_caps: Sequence[str] = ()
+    cpu_perf: float | None = None
+    cpu_class: str | None = None
+    gpu: GpuConstraint | None = None
+    region: str | None = None
+    vcpus: float = 0.125
+    vcpus_limit: float | None = None
+    ram_mib: int = MIN_RAM_MIB
+    ram_mib_limit: int | None = None
+    disk_mib: int = MIN_DISK_MIB
+    sensitive: bool = False
+
+    def validate(self) -> None:
+        if self.arch is not None:
+            GuestArch.coerce(self.arch)
+        GuestOs.coerce(self.os)
+
+        vcpus_millis = _vcpus_to_millis(self.vcpus, "vcpus")
+        if vcpus_millis < MIN_VCPU_MILLIS:
+            raise ValueError(
+                f"vcpu request {vcpus_millis}m is below minimum {MIN_VCPU_MILLIS}m"
+            )
+        if self.vcpus_limit is not None:
+            vcpus_limit_millis = _vcpus_to_millis(self.vcpus_limit, "vcpus_limit")
+            if vcpus_limit_millis < vcpus_millis:
+                raise ValueError(
+                    f"vcpu limit {vcpus_limit_millis}m is below requested {vcpus_millis}m"
+                )
+        else:
+            vcpus_limit_millis = vcpus_millis
+
+        ram_req = _require_non_bool_int(self.ram_mib, "ram_mib")
+        if ram_req < MIN_RAM_MIB:
+            raise ValueError(f"ram request {ram_req} MiB is below minimum {MIN_RAM_MIB} MiB")
+        if self.ram_mib_limit is not None:
+            ram_lim = _require_non_bool_int(self.ram_mib_limit, "ram_mib_limit")
+            if ram_lim < ram_req:
+                raise ValueError(f"ram limit {ram_lim} MiB is below requested {ram_req} MiB")
+        else:
+            ram_lim = ram_req
+
+        disk = _require_non_bool_int(self.disk_mib, "disk_mib")
+        if disk < MIN_DISK_MIB:
+            raise ValueError(f"disk request {disk} MiB is below minimum {MIN_DISK_MIB} MiB")
+
+        if not isinstance(self.sensitive, bool):
+            raise ValueError(f"sensitive must be a bool, got {self.sensitive!r}")
+        if self.sensitive and (vcpus_limit_millis > vcpus_millis or ram_lim > ram_req):
+            raise ValueError(
+                "sensitive sandboxes cannot burst (vcpu and ram limits must equal requested)"
+            )
+
+        if self.gpu is not None:
+            if not isinstance(self.gpu, GpuConstraint):
+                raise ValueError(f"gpu must be a GpuConstraint, got {self.gpu!r}")
+            self.gpu.validate()
+
+        if self.region is not None:
+            if (
+                not isinstance(self.region, str)
+                or len(self.region) > MAX_REGION_NAME_LEN
+                or not _REGION_RE.match(self.region)
+            ):
+                raise ValueError(f"invalid logical region name {self.region!r}")
+
+        if isinstance(self.cpu_caps, (str, bytes)):
+            raise ValueError("cpu_caps must be a sequence of strings, not a bare string/bytes")
+        caps_list = list(self.cpu_caps)
+        if len(caps_list) > MAX_CPU_CAPS:
+            raise ValueError(f"too many cpu_caps: {len(caps_list)} exceeds maximum {MAX_CPU_CAPS}")
+        seen_caps: set[str] = set()
+        for cap in caps_list:
+            if not isinstance(cap, str) or not _CPU_TOKEN_RE.match(cap):
+                raise ValueError(f"invalid cpu capability {cap!r}")
+            if cap in seen_caps:
+                raise ValueError(f"duplicate cpu capability {cap!r}")
+            seen_caps.add(cap)
+
+        if self.cpu_class is not None:
+            if not isinstance(self.cpu_class, str) or not _CPU_TOKEN_RE.match(self.cpu_class):
+                raise ValueError(f"invalid cpu class {self.cpu_class!r}")
+
+        if self.cpu_perf is not None:
+            _cpu_perf_to_hundredths(self.cpu_perf)
+
+    def to_payload_fields(self) -> dict[str, Any]:
+        """Validate and serialize to top-level `POST /v1/sandboxes` JSON fields."""
+        self.validate()
+        out: dict[str, Any] = {}
+        if self.arch is not None:
+            out["arch"] = GuestArch.coerce(self.arch).value
+        out["os"] = GuestOs.coerce(self.os).value
+        caps_list = list(self.cpu_caps)
+        if caps_list:
+            out["cpu_caps"] = caps_list
+        if self.cpu_perf is not None:
+            out["cpu_perf"] = _cpu_perf_to_hundredths(self.cpu_perf) / 100.0
+        if self.cpu_class is not None:
+            out["cpu_class"] = self.cpu_class
+        if self.gpu is not None:
+            out["gpu"] = self.gpu.to_dict()
+        if self.region is not None:
+            out["region"] = self.region
+
+        vcpus_millis = _vcpus_to_millis(self.vcpus, "vcpus")
+        out["vcpus"] = vcpus_millis / 1000.0
+        if self.vcpus_limit is not None:
+            vcpus_limit_millis = _vcpus_to_millis(self.vcpus_limit, "vcpus_limit")
+            if vcpus_limit_millis > vcpus_millis:
+                out["vcpus_limit"] = vcpus_limit_millis / 1000.0
+
+        out["ram_mib"] = int(self.ram_mib)
+        if self.ram_mib_limit is not None and int(self.ram_mib_limit) > int(self.ram_mib):
+            out["ram_mib_limit"] = int(self.ram_mib_limit)
+
+        out["disk_mib"] = int(self.disk_mib)
+        if self.sensitive:
+            out["sensitive"] = True
+        return out
+
+
+class AttachTicketKind(str, Enum):
+    """Interactive attach session kind (`pty` or `exec`)."""
+
+    PTY = "pty"
+    EXEC = "exec"
+
+    @classmethod
+    def coerce(cls, value: str | AttachTicketKind) -> AttachTicketKind:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(f"invalid attach kind {value!r} (expected 'pty' or 'exec')")
+        for member in cls:
+            if member.value == value:
+                return member
+        raise ValueError(f"invalid attach kind {value!r} (expected 'pty' or 'exec')")
+
+
+class AttachTargetKind(str, Enum):
+    """Network hop targeted by a direct interactive attach ticket (`worker` or `edge`)."""
+
+    WORKER = "worker"
+    EDGE = "edge"
+
+    @classmethod
+    def coerce(cls, value: str | AttachTargetKind) -> AttachTargetKind:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(f"invalid attach target kind {value!r} (expected 'worker' or 'edge')")
+        for member in cls:
+            if member.value == value:
+                return member
+        raise ValueError(f"invalid attach target kind {value!r} (expected 'worker' or 'edge')")
+
+
+@dataclass(frozen=True)
+class AttachTicket:
+    """Direct interactive attach ticket returned by `POST /v1/sandboxes/<id>/attach-ticket`."""
+
+    ticket: str
+    target_addr: str
+    target_kind: AttachTargetKind
+    session_id: str
+    expires_at_unix_ms: int
+    fallback_attach_url: str
+
+    def __repr__(self) -> str:
+        return (
+            f"AttachTicket(ticket='[REDACTED]', target_addr={self.target_addr!r}, "
+            f"target_kind={self.target_kind!r}, session_id={self.session_id!r}, "
+            f"expires_at_unix_ms={self.expires_at_unix_ms!r}, "
+            f"fallback_attach_url={self.fallback_attach_url!r})"
+        )
+
+    def validate(self) -> None:
+        if not isinstance(self.ticket, str) or not _is_ascii_graphic(self.ticket):
+            raise ValueError("attach ticket must be non-empty ASCII graphic")
+        if not isinstance(self.target_addr, str) or not _is_ascii_graphic(self.target_addr):
+            raise ValueError("target_addr must be non-empty ASCII graphic")
+        if not isinstance(self.session_id, str) or not _HEX32_RE.match(self.session_id):
+            raise ValueError("session_id must be a 32-character hex string")
+        if not isinstance(self.fallback_attach_url, str) or not self.fallback_attach_url.startswith(
+            SANDBOXES_PATH_PREFIX
+        ):
+            raise ValueError(f"fallback_attach_url must start with {SANDBOXES_PATH_PREFIX!r}")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AttachTicket:
+        ticket = data.get("ticket")
+        target_addr = data.get("target_addr")
+        target_kind_raw = data.get("target_kind")
+        session_id = data.get("session_id")
+        expires_at = data.get("expires_at_unix_ms")
+        fallback = data.get("fallback_attach_url")
+
+        if not isinstance(ticket, str):
+            raise ValueError("missing or invalid 'ticket'")
+        if not isinstance(target_addr, str):
+            raise ValueError("missing or invalid 'target_addr'")
+        target_kind = AttachTargetKind.coerce(target_kind_raw)  # type: ignore[arg-type]
+        if not isinstance(session_id, str):
+            raise ValueError("missing or invalid 'session_id'")
+        if isinstance(expires_at, bool) or not isinstance(expires_at, int) or expires_at < 0:
+            raise ValueError("missing or invalid 'expires_at_unix_ms'")
+        if not isinstance(fallback, str):
+            raise ValueError("missing or invalid 'fallback_attach_url'")
+
+        out = cls(
+            ticket=ticket,
+            target_addr=target_addr,
+            target_kind=target_kind,
+            session_id=session_id,
+            expires_at_unix_ms=expires_at,
+            fallback_attach_url=fallback,
+        )
+        out.validate()
+        return out
+
+
+@dataclass(frozen=True)
 class SandboxExit:
     """Terminal exit record for a sandbox."""
 
@@ -293,6 +686,7 @@ class SandboxInfo:
     exit: SandboxExit | None = None
     batch_start_deadline_unix_ms: int | None = None
     region: str | None = None
+    last_snapshot: str | None = None
 
     @property
     def id(self) -> str:
@@ -363,6 +757,18 @@ class SandboxInfo:
                 exit_count=int(data.get("exit_count", 1)),
             )
 
+        raw_last_snapshot = data.get("last_snapshot")
+        if raw_last_snapshot is None:
+            last_snapshot: str | None = None
+        elif not isinstance(raw_last_snapshot, str):
+            raise ValueError(
+                f"invalid last_snapshot {raw_last_snapshot!r} (expected 64-hex string)"
+            )
+        elif not raw_last_snapshot.strip():
+            last_snapshot = None
+        else:
+            last_snapshot = validate_digest(raw_last_snapshot, "last_snapshot")
+
         return cls(
             job_id=job_id,
             state=state,
@@ -380,6 +786,7 @@ class SandboxInfo:
             exit=exit_info,
             batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
             region=_opt_str(data, "region"),
+            last_snapshot=last_snapshot,
         )
 
     @classmethod
@@ -419,6 +826,8 @@ class SandboxInfo:
             out["image_digest"] = self.image_digest
         if self.region is not None:
             out["region"] = self.region
+        if self.last_snapshot is not None:
+            out["last_snapshot"] = self.last_snapshot
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
         return out
@@ -603,6 +1012,48 @@ class Snapshot:
         if self.captured_parts is not None:
             out["captured_parts"] = self.captured_parts
         return out
+
+
+@dataclass(frozen=True)
+class ApiDeletedSnapshot:
+    """Response from control-plane `DELETE /v1/snapshots/<manifest_hex64>` (Issue #402).
+
+    Distinct from `rvisor.registry.DeleteSnapshotResponse`, which models the registry's
+    `DELETE /v1/snapshots/<id>` response.
+    """
+
+    deleted: bool
+    manifest_digest: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApiDeletedSnapshot:
+        deleted = data.get("deleted")
+        if not isinstance(deleted, bool):
+            raise ValueError("delete snapshot response missing boolean 'deleted'")
+        raw_digest = _opt_str(data, "manifest_digest")
+        if not raw_digest:
+            raise ValueError("delete snapshot response missing 'manifest_digest'")
+        return cls(
+            deleted=deleted,
+            manifest_digest=validate_digest(raw_digest, "manifest_digest"),
+        )
+
+    @classmethod
+    def from_text(cls, text: str) -> ApiDeletedSnapshot:
+        trimmed = text.strip()
+        if not trimmed.startswith("deleted "):
+            raise ValueError(f"unexpected plain-text delete snapshot response: {trimmed!r}")
+        raw_digest = trimmed[len("deleted ") :].strip()
+        return cls(
+            deleted=True,
+            manifest_digest=validate_digest(raw_digest, "manifest_digest"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "deleted": self.deleted,
+            "manifest_digest": self.manifest_digest,
+        }
 
 
 @dataclass(frozen=True)

@@ -1063,8 +1063,10 @@ fn vdso_pages_map_into_every_address_space_and_fork_and_release_cleanly() {
     let _guard = host.shared_guard();
 
     let layout = rvisor_kernel_arch::arm64::ARM64_LAYOUT;
-    let vvar_va = layout.sigreturn_trampoline_page + 2 * PAGE_U64;
-    let vdso_va = layout.sigreturn_trampoline_page + 3 * PAGE_U64;
+    let guard_va = layout.vdso_guard_page().expect("vdso guard page");
+    let vvar_va = layout.vvar_page().expect("vvar page");
+    let vdso_va = layout.vdso_page().expect("vdso page");
+    let reserved_tail_va = layout.sigreturn_trampoline_page + 4 * PAGE_U64;
     let image = vec![0x7F, b'E', b'L', b'F', 2, 1, 1];
     let pool = Arc::new(ExtentPool::new());
     let platform = MockPlatform::new_arm64_ptrace(host);
@@ -1085,13 +1087,24 @@ fn vdso_pages_map_into_every_address_space_and_fork_and_release_cleanly() {
         )
     };
 
-    // Rejected placements: on the trampoline, in user memory, or both pages equal.
+    // Rejected placements: guard page, trampoline, unmapped reserved tail (Page 4+),
+    // user_mappable, swapped slots, or both pages equal.
     for (a, b) in [
+        (guard_va, vdso_va),
+        (vvar_va, guard_va),
         (layout.sigreturn_trampoline_page, vdso_va),
+        (vvar_va, layout.sigreturn_trampoline_page),
+        (reserved_tail_va, vdso_va),
+        (vvar_va, reserved_tail_va),
         (0x0040_0000, vdso_va),
+        (vvar_va, 0x0040_0000),
+        (vdso_va, vvar_va),
         (vdso_va, vdso_va),
     ] {
-        assert!(matches!(new_mm(config(a, b)), Err(MmError::InvalidLayout)));
+        assert!(
+            matches!(new_mm(config(a, b)), Err(MmError::InvalidLayout)),
+            "expected InvalidLayout for vvar={a:#x}, vdso={b:#x}"
+        );
     }
     assert_eq!(pool.live_frames(), 0);
 
@@ -1251,6 +1264,162 @@ fn demand_zero_fault_around_window_growth_bounds_dirty_and_fork_cow() {
     drop(mm1);
 
     mm.destroy_address_space(&thread, as_h).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn prot_write_only_readable_anonymous_cow_and_mprotect() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+
+    // 1. Anonymous PROT_WRITE-only VMA preserves Prot::WRITE (no Prot::READ bit) in VmaEntry,
+    // yet allows guest read faults and copy_in without faulting forever on Prot::NONE.
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            parent,
+            0,
+            2 * PAGE_U64,
+            Prot::WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let vma = mm.lookup_vma(parent, va).unwrap().unwrap();
+    assert_eq!(vma.prot, Prot::WRITE);
+    assert!(!vma.prot.read() && vma.prot.write());
+
+    assert_eq!(
+        mm.handle_fault(parent, va, Access::READ).unwrap(),
+        FaultResolution::Mapped {
+            page_va: va,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    // Re-entering with Access::READ must be AlreadyMapped (no infinite fault loop).
+    assert_eq!(
+        mm.handle_fault(parent, va, Access::READ).unwrap(),
+        FaultResolution::AlreadyMapped {
+            page_va: va,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    mm.write_guest_u64(parent, va, 0xCAFE_BABE_1234_5678)
+        .unwrap();
+    assert_eq!(
+        mm.read_guest_u64(parent, va).unwrap(),
+        0xCAFE_BABE_1234_5678
+    );
+    let mut buf = [0u8; 8];
+    mm.copy_in(parent, va, &mut buf).unwrap();
+    assert_eq!(u64::from_le_bytes(buf), 0xCAFE_BABE_1234_5678);
+
+    // 2. After fork_cow, parent's PROT_WRITE-only page is write-protected to Prot::NONE and
+    // child's is unmapped. A READ fault on either must break CoW and install Prot::WRITE.
+    let child = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(mm.installed_prot(parent, va).unwrap(), Some(Prot::NONE));
+    assert_eq!(mm.installed_prot(child, va).unwrap(), None);
+
+    assert_eq!(
+        mm.handle_fault(parent, va, Access::READ).unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    assert_eq!(
+        mm.handle_fault(child, va, Access::READ).unwrap(),
+        FaultResolution::Mapped {
+            page_va: va,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    assert_eq!(mm.read_guest_u64(child, va).unwrap(), 0xCAFE_BABE_1234_5678);
+
+    // 3. mprotect(PROT_READ|PROT_WRITE -> PROT_WRITE) on a shared CoW page drops installed_prot
+    // to Prot::NONE; a subsequent READ fault must break CoW to Prot::WRITE without looping.
+    let va2 = mm
+        .mmap_anonymous(
+            &thread,
+            parent,
+            0,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    mm.write_guest_u64(parent, va2, 0xDEAD_BEEF_0000_0042)
+        .unwrap();
+    let child2 = mm.fork_cow(&thread, parent).unwrap();
+    mm.mprotect(&thread, parent, va2, PAGE_U64, Prot::WRITE)
+        .unwrap();
+    assert_eq!(mm.installed_prot(parent, va2).unwrap(), Some(Prot::NONE));
+    assert_eq!(
+        mm.handle_fault(parent, va2, Access::READ).unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va2,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    assert_eq!(
+        mm.read_guest_u64(parent, va2).unwrap(),
+        0xDEAD_BEEF_0000_0042
+    );
+
+    // 4. PROT_WRITE|PROT_EXEC (`-wx`) on a shared CoW page: after fork_cow, installed_prot
+    // drops to Prot::EXEC (`--x`); an Access::EXEC stays shared, while an Access::READ must
+    // break CoW and upgrade to PROT_WRITE|PROT_EXEC instead of faulting with SIGSEGV.
+    let wx = Prot::WRITE.union(Prot::EXEC);
+    let va3 = mm
+        .mmap_anonymous(
+            &thread,
+            parent,
+            0,
+            PAGE_U64,
+            wx,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    mm.write_guest_u64(parent, va3, 0x1357_2468_ABCD_EF01)
+        .unwrap();
+    let child3 = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(mm.installed_prot(parent, va3).unwrap(), Some(Prot::EXEC));
+    assert_eq!(
+        mm.handle_fault(parent, va3, Access::EXEC).unwrap(),
+        FaultResolution::AlreadyMapped {
+            page_va: va3,
+            installed_prot: Prot::EXEC,
+        }
+    );
+    assert_eq!(
+        mm.handle_fault(parent, va3, Access::READ).unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va3,
+            installed_prot: wx,
+        }
+    );
+    assert_eq!(
+        mm.handle_fault(child3, va3, Access::READ).unwrap(),
+        FaultResolution::Mapped {
+            page_va: va3,
+            installed_prot: wx,
+        }
+    );
+    assert_eq!(
+        mm.read_guest_u64(child3, va3).unwrap(),
+        0x1357_2468_ABCD_EF01
+    );
+
+    mm.destroy_address_space(&thread, child3).unwrap();
+    mm.destroy_address_space(&thread, child2).unwrap();
+    mm.destroy_address_space(&thread, child).unwrap();
+    mm.destroy_address_space(&thread, parent).unwrap();
     drop(mm);
     assert_eq!(pool.live_frames(), 0);
 }

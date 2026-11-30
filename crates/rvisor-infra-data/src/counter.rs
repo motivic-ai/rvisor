@@ -388,16 +388,25 @@ impl CounterObject {
         12usize.saturating_add(g.slots.len().saturating_mul(20))
     }
 
+    /// Capture a point-in-time frozen snapshot so serialization can run off the Raft actor thread.
+    pub fn capture_snapshot(&self) -> FrozenCounter {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let estimated_bytes = 12usize.saturating_add(g.slots.len().saturating_mul(20));
+        let slots = g
+            .slots
+            .iter()
+            .map(|(&region_id, &(pos, neg))| (region_id, pos, neg))
+            .collect();
+        FrozenCounter {
+            global_value: g.global_value,
+            slots,
+            estimated_bytes,
+        }
+    }
+
     /// Encode canonical binary state for Raft snapshotting.
     pub fn encode_snapshot(&self, w: &mut BinWriter) {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        w.write_i64(g.global_value);
-        w.write_u32(g.slots.len() as u32);
-        for (&region_id, &(pos, neg)) in &g.slots {
-            w.write_u32(region_id);
-            w.write_u64(pos);
-            w.write_u64(neg);
-        }
+        self.capture_snapshot().encode(w);
     }
 
     /// Restore counter state from a snapshot produced by [`Self::encode_snapshot`].
@@ -417,5 +426,31 @@ impl CounterObject {
         g.dirty_gen = 0;
         g.synced_gen = 0;
         Ok(())
+    }
+}
+
+/// Point-in-time frozen snapshot of a [`CounterObject`].
+pub struct FrozenCounter {
+    global_value: i64,
+    slots: Vec<(u32, u64, u64)>,
+    estimated_bytes: usize,
+}
+
+impl FrozenCounter {
+    /// Estimated serialized byte length of this frozen counter snapshot.
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
+    /// Encode this frozen counter into the canonical `RVDS` v2 counter body format.
+    pub fn encode(self, w: &mut BinWriter) {
+        w.write_i64(self.global_value);
+        w.write_u32(self.slots.len() as u32);
+        for (region_id, pos, neg) in self.slots {
+            w.write_u32(region_id);
+            w.write_u64(pos);
+            w.write_u64(neg);
+        }
     }
 }

@@ -1840,6 +1840,7 @@ fn handle_create_sandbox(
                 image: fields.image,
                 region: None,
                 spec_digest: parsed_spec_digest,
+                last_snapshot: None,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
@@ -2708,6 +2709,7 @@ fn handle_fork(
         image: src_image,
         region: None,
         spec_digest: None,
+        last_snapshot: None,
         exit: None,
     };
     let src_resources = state

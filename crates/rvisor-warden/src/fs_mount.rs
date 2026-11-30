@@ -3,10 +3,11 @@
 //! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
 //! or to a guest terminal ([`crate::tty`]) when the config asks for one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -14,26 +15,40 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, WaitQueue};
+#[cfg(target_os = "linux")]
+use rvisor_kernel_core::RegionId;
+use rvisor_kernel_core::kind::{
+    FileContent, FileDescription, FsContext, Mount, ThreadGroup, WaitQueue,
+};
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
-    CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
-    ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, FsContextState,
-    MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
-    Stat, SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, makedev,
+    CgroupConfig, CgroupController, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs,
+    ExtentFsConfig, ExtentImageSource, FD_CLOEXEC, FdTable, FileContentHost, FileKind,
+    FileOpContext, FileOps, FsContextState, MountFlags, OpenFlags, PinnedFile, PollEvents,
+    ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR, Stat, SysFsConfig, TmpFs,
+    TmpFsConfig, UtimeSpec, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
+#[cfg(target_os = "linux")]
+use rvisor_kernel_platform::BackingRegistry;
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
+use rvisor_warden_control::{HostCgroupSnapshot, HostMemoryEvents};
 use rvisor_warden_data::{
     DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile, DataScope, LeaseGuardian,
     WorkerRelayDataFile,
 };
-use rvisor_warden_gpu::sandbox::SandboxGpus;
-use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs, GuestFsConfig};
-use rvisor_warden_snapshot::SnapshotError;
+use rvisor_warden_gpu::chardev::DeviceRegistry;
+use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxDevices, SandboxGpus};
+use rvisor_warden_guestfs::{
+    CustomNodeSpec, GuestFs, GuestFsConfig, GuestFsOpenFd, GuestFsSnapshotState,
+};
+use rvisor_warden_snapshot::{SnapshotError, SnapshotParts};
 
+use crate::cgroup::{
+    HostCgroupBridge, cgroup_config_from_host_snapshot, sync_host_snapshot_into_controller,
+};
 use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
@@ -228,6 +243,10 @@ pub struct SandboxFsConfig {
     /// Optional safety margin override for `data_lease_guardian` (defaults to
     /// `rvisor_warden_data::DEFAULT_SAFETY_MARGIN`).
     pub data_lease_safety_margin: Option<Duration>,
+    /// Optional host nested `<job_cgroup>/guest` directory (`--guest-cgroup <path>` or
+    /// auto-discovered from `/proc/self/cgroup`). When set, `/sys/fs/cgroup` is seeded
+    /// from its limits, PSI, and `memory.events` and exposes a live [`HostCgroupBridge`].
+    pub guest_cgroup_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxFsConfig {
@@ -246,6 +265,7 @@ impl Default for SandboxFsConfig {
             data_namespace: None,
             data_lease_guardian: None,
             data_lease_safety_margin: None,
+            guest_cgroup_dir: None,
         }
     }
 }
@@ -299,8 +319,13 @@ pub struct SandboxFs {
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
     tty: Option<TtyConsole>,
+    devfs_mount: Handle<Mount>,
     guestfs_mount: Handle<Mount>,
+    gpu_file_kind: Option<FileKind>,
     data_file: Option<WardenDataFile>,
+    installed_gpus: Option<Arc<InstalledSandboxGpus>>,
+    cgroup_controller: Option<Arc<CgroupController>>,
+    host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     live: bool,
 }
 
@@ -372,19 +397,29 @@ impl SandboxFs {
             processes,
             guestfs,
             tty: None,
+            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
+            gpu_file_kind: None,
             data_file: None,
+            installed_gpus: None,
+            cgroup_controller: None,
+            host_cgroup_bridge: None,
             live: true,
         };
 
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
+        if let Some(ref gpus) = config.gpus {
+            sandbox.install_nvidia_driver_layer(thread, gpus)?;
+        }
         sandbox.mount_standard(
             thread,
+            tasks,
             config.gpus.as_ref(),
             config.arm64_hwcap,
             config.arm64_hwcap2,
+            config.guest_cgroup_dir.as_deref(),
         )?;
         if config.nic.is_some() {
             sandbox.install_resolv_conf(thread)?;
@@ -467,9 +502,11 @@ impl SandboxFs {
     fn mount_standard(
         &mut self,
         thread: &RegisteredThread,
+        tasks: &Arc<TaskTables>,
         gpus: Option<&SandboxGpus>,
         arm64_hwcap: u64,
         arm64_hwcap2: u64,
+        guest_cgroup_dir: Option<&Path>,
     ) -> Result<(), WardenError> {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
@@ -492,9 +529,33 @@ impl SandboxFs {
         )
         .map_err(fs_err("create /dev/shm"))?;
         if let Some(gpus) = gpus {
-            gpus.install(vfs, thread, &dev).map_err(WardenError::Gpu)?;
+            #[cfg(target_os = "linux")]
+            let registry = BackingRegistry::global();
+            let device_registry = Arc::new(BackingDeviceRegistry {
+                #[cfg(target_os = "linux")]
+                registry: Arc::clone(&registry),
+            });
+            let installed = gpus
+                .install_mappable(vfs, thread, &dev, device_registry)
+                .map_err(WardenError::Gpu)?;
+            #[cfg(target_os = "linux")]
+            if let Some(proxy) = installed.nvidia_proxy() {
+                let resolver_registry = Arc::clone(&registry);
+                proxy
+                    .passthrough()
+                    .broker()
+                    .set_region_resolver(Arc::new(move |region| {
+                        resolve_backing_region(&resolver_registry, region)
+                    }));
+            }
+            self.gpu_file_kind = Some(match gpus.devices {
+                SandboxDevices::Nvidia { .. } => FileKind::GPU_NVIDIA,
+                SandboxDevices::Dxg { .. } => FileKind::GPU_DXG,
+            });
+            self.installed_gpus = Some(Arc::new(installed));
         }
-        vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
+        self.devfs_mount = vfs
+            .mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
         let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
             .map_err(fs_err("create devpts"))?;
@@ -534,8 +595,33 @@ impl SandboxFs {
             .map_err(fs_err("create /proc/net"))?;
         vfs.mount_sysfs(thread, ctx, b"/sys", SysFsConfig::default())
             .map_err(fs_err("mount /sys"))?;
-        vfs.mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", CgroupConfig::default())
+        let host_cgroup_seed = match guest_cgroup_dir {
+            Some(dir) => Some((dir.to_path_buf(), HostCgroupSnapshot::read_from(dir)?)),
+            None => None,
+        };
+        let cgroup_cfg = match &host_cgroup_seed {
+            Some((_, snapshot)) => {
+                cgroup_config_from_host_snapshot(snapshot, Some(Arc::clone(tasks)))
+            }
+            None => CgroupConfig {
+                tasks: Some(Arc::clone(tasks)),
+                ..CgroupConfig::default()
+            },
+        };
+        let cgroupfs = vfs
+            .mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", cgroup_cfg)
             .map_err(fs_err("mount /sys/fs/cgroup"))?;
+        let cgroup_controller = Arc::clone(cgroupfs.controller());
+        if let Some((dir, snapshot)) = host_cgroup_seed {
+            let mut prev_events = HostMemoryEvents::default();
+            sync_host_snapshot_into_controller(&cgroup_controller, &snapshot, &mut prev_events);
+            self.host_cgroup_bridge = Some(Arc::new(HostCgroupBridge::new(
+                dir,
+                Arc::clone(&cgroup_controller),
+                prev_events,
+            )));
+        }
+        self.cgroup_controller = Some(cgroup_controller);
         let tmp = vfs
             .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
             .map_err(fs_err("mount /tmp"))?;
@@ -549,6 +635,59 @@ impl SandboxFs {
             )
             .map_err(fs_err("mount /run/rvisor"))?;
         self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
+        Ok(())
+    }
+
+    fn install_nvidia_driver_layer(
+        &self,
+        thread: &RegisteredThread,
+        gpus: &SandboxGpus,
+    ) -> Result<(), WardenError> {
+        let Some(manifest) = gpus.validate_driver_layer().map_err(WardenError::Gpu)? else {
+            return Ok(());
+        };
+        for entry in &manifest.entries {
+            let guest_path = os_bytes(entry.guest_path.as_os_str());
+            if let Some(slash) = guest_path.iter().rposition(|&b| b == b'/')
+                && slash > 0
+            {
+                self.mkdir_p_checked(thread, &guest_path[..slash])?;
+            }
+            match self.vfs.unlink(thread, self.fs_ctx, &guest_path) {
+                Ok(()) | Err(Errno::ENOENT) => {}
+                Err(errno) => {
+                    return Err(fs_error(format!("unlink {}", show(&guest_path)), errno));
+                }
+            }
+            let data = fs::read(&entry.host_path).map_err(|source| WardenError::Io {
+                context: "failed to read --nvidia-driver-layer file",
+                source,
+            })?;
+            let mode = if entry.executable { 0o555 } else { 0o444 };
+            self.write_file(thread, &guest_path, mode | 0o200, &data)
+                .map_err(|e| fs_error(format!("write {}", show(&guest_path)), e))?;
+            self.vfs
+                .chmod(thread, self.fs_ctx, &guest_path, mode)
+                .map_err(|e| fs_error(format!("chmod {}", show(&guest_path)), e))?;
+
+            for sym in &entry.symlinks {
+                let sym_path = os_bytes(sym.guest_path.as_os_str());
+                if let Some(slash) = sym_path.iter().rposition(|&b| b == b'/')
+                    && slash > 0
+                {
+                    self.mkdir_p_checked(thread, &sym_path[..slash])?;
+                }
+                match self.vfs.unlink(thread, self.fs_ctx, &sym_path) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(errno) => {
+                        return Err(fs_error(format!("unlink {}", show(&sym_path)), errno));
+                    }
+                }
+                self.vfs
+                    .symlink(thread, self.fs_ctx, sym.target.as_bytes(), &sym_path)
+                    .map_err(|e| fs_error(format!("symlink {}", show(&sym_path)), e))?;
+            }
+        }
         Ok(())
     }
 
@@ -749,6 +888,23 @@ impl SandboxFs {
         let _ = self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755);
     }
 
+    fn mkdir_p_checked(&self, thread: &RegisteredThread, dir: &[u8]) -> Result<(), WardenError> {
+        for (i, &b) in dir.iter().enumerate().skip(1) {
+            if b == b'/' {
+                match self.vfs.mkdir(thread, self.fs_ctx, &dir[..i], 0o755) {
+                    Ok(()) | Err(Errno::EEXIST) => {}
+                    Err(errno) => {
+                        return Err(fs_error(format!("mkdir {}", show(&dir[..i])), errno));
+                    }
+                }
+            }
+        }
+        match self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755) {
+            Ok(()) | Err(Errno::EEXIST) => Ok(()),
+            Err(errno) => Err(fs_error(format!("mkdir {}", show(dir)), errno)),
+        }
+    }
+
     /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd,auxv}`.
     pub fn register_init_process(&self, tgid: u32, boot: Option<&ResolvedColdBoot>, auxv: Vec<u8>) {
         let mut info = ProcProcessInfo {
@@ -820,6 +976,21 @@ impl SandboxFs {
     /// Baseline of the guest-visible file state as of now (call once the boot
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
+        let base_fds = if self.guestfs_mount.is_valid() {
+            let thread = self.vfs.quiescence().register();
+            let pin = thread.pin();
+            fd_state(&self.fd_table)
+                .into_iter()
+                .filter(|&(_, file, _)| {
+                    self.vfs
+                        .file_table()
+                        .meta_lockfree(&pin, file)
+                        .is_none_or(|m| m.mount != self.guestfs_mount)
+                })
+                .collect()
+        } else {
+            fd_state(&self.fd_table)
+        };
         FsSnapshotGuard {
             tty: self.tty.is_some(),
             root_empty: self.root_empty,
@@ -827,8 +998,11 @@ impl SandboxFs {
             fs_ctx: self.fs_ctx,
             base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
             fds: Arc::downgrade(&self.fd_table),
-            base_fds: fd_state(&self.fd_table),
+            base_fds,
+            devfs_mount: self.devfs_mount,
             guestfs_mount: self.guestfs_mount,
+            guestfs: Arc::downgrade(&self.guestfs),
+            gpu_file_kind: self.gpu_file_kind,
             tmpfs: self
                 .tmpfs
                 .iter()
@@ -839,6 +1013,184 @@ impl SandboxFs {
 
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Live [`CgroupController`] mounted at `/sys/fs/cgroup`.
+    pub fn cgroup_controller(&self) -> Option<&Arc<CgroupController>> {
+        self.cgroup_controller.as_ref()
+    }
+
+    /// Host-to-guest nested cgroup v2 synchronization bridge, if a host `<job_cgroup>/guest`
+    /// directory was configured or discovered.
+    pub fn host_cgroup_bridge(&self) -> Option<&Arc<HostCgroupBridge>> {
+        self.host_cgroup_bridge.as_ref()
+    }
+
+    /// Restore serialized `/run/rvisor` state (`GuestFsSnapshotState` bytes) into this
+    /// fresh [`SandboxFs`] before firing `record_resume` / `on_clone_restore` (Issue #659):
+    /// - Re-opens every saved `/run/rvisor/*` FD at its exact original FD number
+    ///   (preserving `open_flags`, `O_CLOEXEC`, seek offset, and `dup()` sharing).
+    /// - Restores `/run/rvisor/events` counters + per-open `seen_generation`,
+    ///   `/run/rvisor/lifetime`, `/run/rvisor/signal` registrations, active
+    ///   `/run/rvisor/hold` records, and `/run/rvisor/{snapshot,fork}` transaction state
+    ///   (marking restored transaction FDs as already transacted in `AttrFileStore`).
+    pub fn restore_guestfs_state(
+        &self,
+        thread: &RegisteredThread,
+        thread_group: Handle<ThreadGroup>,
+        tgid: u32,
+        bytes: &[u8],
+    ) -> Result<(), SnapshotError> {
+        let state = GuestFsSnapshotState::decode_bytes(bytes).map_err(|e| {
+            SnapshotError::InvalidManifest(format!("invalid guestfs snapshot state: {e}"))
+        })?;
+
+        // Reject any collision with already-open descriptors (such as console 0/1/2
+        // or already-restored VFS FDs) before opening or installing anything.
+        for saved_fd in &state.open_fds {
+            if self.fd_table.get_fd_flags(saved_fd.fd).is_ok() {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "guestfs snapshot fd {} collides with an already-open descriptor",
+                    saved_fd.fd
+                )));
+            }
+        }
+
+        let mut open_id_map: HashMap<u64, u64> = HashMap::new();
+        let mut opened_files: HashMap<u64, Handle<FileDescription>> = HashMap::new();
+
+        for saved_fd in &state.open_fds {
+            if let Some(&existing_file) = opened_files.get(&saved_fd.desc_id) {
+                let pinned_ok = {
+                    let pin = thread.pin();
+                    self.vfs.file_table().try_pin_external(&pin, existing_file)
+                };
+                if !pinned_ok {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "failed to pin duplicated restored guestfs fd {}",
+                        saved_fd.fd
+                    )));
+                }
+                match self
+                    .fd_table
+                    .install_at(saved_fd.fd, existing_file, saved_fd.cloexec)
+                {
+                    Ok(replaced) => {
+                        if let Some(prev) = replaced {
+                            self.vfs.unpin_file(thread, PinnedFile(prev));
+                        }
+                    }
+                    Err(errno) => {
+                        self.vfs.unpin_file(thread, PinnedFile(existing_file));
+                        return Err(SnapshotError::InvalidManifest(format!(
+                            "failed to install duplicated guestfs fd {}: {errno:?}",
+                            saved_fd.fd
+                        )));
+                    }
+                }
+                continue;
+            }
+
+            let full_path = if saved_fd.rel_path.is_empty() {
+                b"/run/rvisor".to_vec()
+            } else {
+                format!("/run/rvisor/{}", saved_fd.rel_path).into_bytes()
+            };
+            let raw_flags = OpenFlags::from_bits(
+                saved_fd.open_flags
+                    & !(OpenFlags::CREAT.bits() | OpenFlags::EXCL.bits() | OpenFlags::TRUNC.bits()),
+            );
+            let pinned = self
+                .vfs
+                .open_file_description(thread, self.fs_ctx, &full_path, raw_flags, 0)
+                .map_err(|errno| {
+                    SnapshotError::InvalidManifest(format!(
+                        "failed to reopen /run/rvisor/{} for fd {}: {errno:?}",
+                        saved_fd.rel_path, saved_fd.fd
+                    ))
+                })?;
+
+            let file_handle = pinned.handle();
+            let maybe_new_attr_open_id = {
+                let pin = thread.pin();
+                self.vfs
+                    .file_table()
+                    .meta_lockfree(&pin, file_handle)
+                    .map(|meta| {
+                        if let Some(off) = self.vfs.file_table().offset_atomic(&pin, file_handle) {
+                            off.store(saved_fd.offset, Ordering::Release);
+                        }
+                        let is_opath = raw_flags.contains(OpenFlags::PATH);
+                        (meta.kind == FileKind::ATTR.0 && !is_opath).then_some(meta.backend_id)
+                    })
+            };
+            let Some(new_attr_open_id) = maybe_new_attr_open_id else {
+                self.vfs.unpin_file(thread, pinned);
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "reopened guestfs fd {} missing FileDescMeta",
+                    saved_fd.fd
+                )));
+            };
+
+            if let Some(old_open_id) = saved_fd.attr_open_id {
+                let Some(new_open_id) = new_attr_open_id else {
+                    self.vfs.unpin_file(thread, pinned);
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "guestfs fd {} ({:?}) carries attr_open_id {} but did not reopen as non-O_PATH ATTR",
+                        saved_fd.fd, saved_fd.rel_path, old_open_id
+                    )));
+                };
+                open_id_map.insert(old_open_id, new_open_id);
+            }
+
+            match self
+                .fd_table
+                .install_at(saved_fd.fd, file_handle, saved_fd.cloexec)
+            {
+                Ok(replaced) => {
+                    if let Some(prev) = replaced {
+                        self.vfs.unpin_file(thread, PinnedFile(prev));
+                    }
+                }
+                Err(errno) => {
+                    self.vfs.unpin_file(thread, pinned);
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "failed to install restored guestfs fd {}: {errno:?}",
+                        saved_fd.fd
+                    )));
+                }
+            }
+
+            opened_files.insert(saved_fd.desc_id, file_handle);
+        }
+
+        let restored_tx_open_ids = self
+            .guestfs
+            .restore_snapshot_state(&state, &open_id_map, |saved_tgid| {
+                (saved_tgid == tgid).then_some(thread_group)
+            })
+            .map_err(|errno| {
+                SnapshotError::InvalidManifest(format!(
+                    "failed to restore guestfs state: {errno:?}"
+                ))
+            })?;
+        for new_open_id in restored_tx_open_ids {
+            self.vfs.attr_store().mark_transaction_done(new_open_id);
+        }
+
+        Ok(())
+    }
+
+    /// Live installed GPU proxy handle, if this sandbox attached GPUs.
+    pub fn installed_gpus(&self) -> Option<&Arc<InstalledSandboxGpus>> {
+        self.installed_gpus.as_ref()
+    }
+
+    /// Tracked GPU bytes (device VRAM + UVM) across attached GPUs, or `0` when none.
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        self.installed_gpus
+            .as_ref()
+            .map_or(0, |g| g.tracked_gpu_bytes())
     }
 
     /// Guest-visible `/run/rvisor/data` backend, if configured.
@@ -870,6 +1222,7 @@ impl SandboxFs {
         if !std::mem::take(&mut self.live) {
             return;
         }
+        self.installed_gpus = None;
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
@@ -895,6 +1248,50 @@ impl Drop for SandboxFs {
     }
 }
 
+/// Bridges `rvisor-warden-gpu`'s [`DeviceRegistry`] to `BackingRegistry`'s
+/// host character-device table for guest `mmap()` of GPU device nodes.
+struct BackingDeviceRegistry {
+    #[cfg(target_os = "linux")]
+    registry: Arc<BackingRegistry>,
+}
+
+impl DeviceRegistry for BackingDeviceRegistry {
+    #[cfg(target_os = "linux")]
+    fn register(&self, fd: OwnedFd) -> Result<u32, Errno> {
+        self.registry.register_device(fd).map_err(|err| {
+            err.raw_os_error()
+                .filter(|&raw| raw > 0)
+                .map_or(Errno::EINVAL, Errno)
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn register(&self, _fd: OwnedFd) -> Result<u32, Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unregister(&self, device_id: u32) {
+        let _ = self.registry.unregister_device(device_id);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn unregister(&self, _device_id: u32) {}
+}
+
+/// Resolve a kernel [`RegionId`] in `registry` to a fresh [`OwnedFd`] and base
+/// byte offset for `GpuioBrokerTransport::set_region_resolver` (`pin_backing` /
+/// `MapTransient`). Private anonymous regions fail closed (`None`).
+///
+/// Delegates to [`BackingRegistry::dup_backing_fd`], which holds the registry
+/// read lock across `fcntl(F_DUPFD_CLOEXEC)` so any underlying `OwnedFd` guard
+/// remains alive during duplication with no `/proc/self/fd` reopen or TOCTOU
+/// window.
+#[cfg(target_os = "linux")]
+fn resolve_backing_region(registry: &BackingRegistry, region: RegionId) -> Option<(OwnedFd, u64)> {
+    registry.dup_backing_fd(region)
+}
+
 /// Snapshots capture memory and registers, not the VFS, and a restore boots an
 /// empty root with the console on fds 0/1/2. A live snapshot is therefore refused
 /// unless the root is [`RootSource::Empty`] and the init task's fd table (which
@@ -903,15 +1300,13 @@ impl Drop for SandboxFs {
 /// tmpfs file has been mapped (its pages live in a `FileContent` capture skips),
 /// and no advisory file locks (POSIX, OFD, or `flock`) are held.
 ///
-/// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted so a guest can hold
-/// `/run/rvisor/snapshot` open while triggering a snapshot. Note that open
-/// `/run/rvisor/*` FDs, `/run/rvisor/signal` registrations, and `/run/rvisor/hold`
-/// registrations are **not** yet serialized across snapshot/restore (tracked in
-/// issue #659): restored guests start with a fresh `GuestFs` and observe `EBADF`
-/// on pre-snapshot guestfs FD numbers.
+/// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted from the refusal and
+/// serialized into `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
+/// registrations, active `/run/rvisor/hold` records, and pending transaction state
+/// (Issue #659), then restored at their exact original FD numbers on resume/clone.
 ///
-/// Also not caught: a tmpfs overwrite that keeps its size, status flags set on the
-/// console fds, and writes under `/run/rvisor`.
+/// Also not caught: a tmpfs overwrite that keeps its size, and status flags set on
+/// the console fds.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
     tty: bool,
@@ -921,14 +1316,17 @@ pub struct FsSnapshotGuard {
     base_ctx: Option<FsContextState>,
     fds: Weak<FdTable>,
     base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
+    devfs_mount: Handle<Mount>,
     guestfs_mount: Handle<Mount>,
+    guestfs: Weak<GuestFs>,
+    gpu_file_kind: Option<FileKind>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
 }
 
 impl FsSnapshotGuard {
     /// Call with the guest stopped, so the answer still holds at capture.
     pub fn check(&self) -> Result<(), SnapshotError> {
-        match self.uncaptured_state() {
+        match self.uncaptured_state(false) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
@@ -936,7 +1334,122 @@ impl FsSnapshotGuard {
         }
     }
 
-    fn uncaptured_state(&self) -> Option<&'static str> {
+    /// Call with the guest stopped, applying snapshot-parts-aware open FD rules.
+    ///
+    /// When `parts` includes [`SnapshotParts::GPU`], open FDs referring to the
+    /// registered GPU character device nodes installed in `/dev` for this sandbox
+    /// (`/dev/nvidia*` or `/dev/dxg`) are exempted alongside `/run/rvisor`. Every
+    /// other open FD (regular files, pipes, sockets, non-GPU devices) and all
+    /// filesystem/context/tmpfs/lock invariants remain strictly fail-closed.
+    ///
+    /// When `parts` does not include [`SnapshotParts::GPU`], this behaves
+    /// identically to [`Self::check`].
+    pub fn check_for_parts(&self, parts: SnapshotParts) -> Result<(), SnapshotError> {
+        let allow_gpu_dev_fds = parts.contains(SnapshotParts::GPU);
+        match self.uncaptured_state(allow_gpu_dev_fds) {
+            None => Ok(()),
+            Some(why) => Err(SnapshotError::InvalidArgument(format!(
+                "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
+            ))),
+        }
+    }
+
+    /// Capture open `/run/rvisor/*` FDs, `/run/rvisor/signal` registrations, active
+    /// `/run/rvisor/hold` records, and `/run/rvisor/{snapshot,fork}` transaction state
+    /// while the guest is stopped under STW (Issue #659).
+    ///
+    /// Returns `Ok(None)` if the guestfs has no non-default state or open FDs to carry.
+    pub fn capture_guestfs_state(
+        &self,
+        tasks: &TaskTables,
+    ) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let (Some(vfs), Some(fds), Some(guestfs)) = (
+            self.vfs.upgrade(),
+            self.fds.upgrade(),
+            self.guestfs.upgrade(),
+        ) else {
+            return Ok(None);
+        };
+        if !self.guestfs_mount.is_valid() {
+            return Ok(None);
+        }
+
+        let thread = vfs.quiescence().register();
+        let guestfs_fs = guestfs.filesystem();
+        let mut open_fds = Vec::new();
+        let mut desc_ids: HashMap<Handle<FileDescription>, u64> = HashMap::new();
+        let mut next_desc_id: u64 = 1;
+
+        for (fd, file, fd_flags) in fd_state(&fds) {
+            let (dentry, attr_open_id, open_flags, offset) = {
+                let pin = thread.pin();
+                let Some(meta) = vfs.file_table().meta_lockfree(&pin, file) else {
+                    continue;
+                };
+                if meta.mount != self.guestfs_mount {
+                    continue;
+                }
+                let flags = vfs
+                    .file_table()
+                    .status_flags(&pin, file)
+                    .unwrap_or(OpenFlags::RDONLY);
+                let open_flags = flags.bits();
+                let offset = vfs.file_table().offset(&pin, file).unwrap_or(0);
+                let attr_open_id = (meta.kind == FileKind::ATTR.0
+                    && !flags.contains(OpenFlags::PATH))
+                .then_some(meta.backend_id);
+                (meta.dentry, attr_open_id, open_flags, offset)
+            };
+
+            let mut comps =
+                guestfs_fs
+                    .dentry_path_components(&thread, dentry)
+                    .map_err(|errno| {
+                        SnapshotError::InvalidArgument(format!(
+                            "failed to resolve /run/rvisor path for fd {fd}: {errno:?}"
+                        ))
+                    })?;
+            comps.reverse();
+            let rel_path = comps
+                .into_iter()
+                .map(|c| {
+                    String::from_utf8(c).map_err(|_| {
+                        SnapshotError::InvalidArgument(format!(
+                            "non-UTF-8 /run/rvisor path for fd {fd}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join("/");
+
+            let desc_id = *desc_ids.entry(file).or_insert_with(|| {
+                let id = next_desc_id;
+                next_desc_id += 1;
+                id
+            });
+
+            open_fds.push(GuestFsOpenFd {
+                fd,
+                rel_path,
+                open_flags,
+                cloexec: (fd_flags & FD_CLOEXEC) != 0,
+                offset,
+                desc_id,
+                attr_open_id,
+            });
+        }
+
+        let init_tg = tasks.init_thread_group();
+        let state = guestfs
+            .export_snapshot_state(open_fds, |tg| (tg == init_tg && tg.is_valid()).then_some(1));
+        if state.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(state.encode_bytes()))
+        }
+    }
+
+    fn uncaptured_state(&self, allow_gpu_dev_fds: bool) -> Option<&'static str> {
         if self.tty {
             return Some("the sandbox has a terminal");
         }
@@ -948,19 +1461,31 @@ impl FsSnapshotGuard {
         };
         let cur_fds = fd_state(&fds);
         if cur_fds != self.base_fds {
-            // Exempt open FDs mounted on `/run/rvisor` so guest-initiated `/run/rvisor/snapshot`
-            // transactions can proceed. These FDs (along with `/run/rvisor/signal` and
-            // `/run/rvisor/hold` state) are not yet serialized across restore (tracked in #659);
-            // restored guests receive `EBADF` on pre-snapshot guestfs FD numbers.
-            let allowed = self.guestfs_mount.is_valid() && {
+            // Exempt open FDs mounted on `/run/rvisor`: they are captured into
+            // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
+            // registrations, active `/run/rvisor/hold` records, and pending transaction
+            // state, and restored at their exact original FD numbers on resume/clone (#659).
+            //
+            // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
+            // specific registered GPU device nodes installed in `/dev` for this sandbox.
+            let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
+                self.gpu_file_kind.map(FileKind::raw)
+            } else {
+                None
+            };
+            let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
                 let thread = vfs.quiescence().register();
                 let pin = thread.pin();
                 let filtered: Vec<_> = cur_fds
                     .into_iter()
                     .filter(|&(_, file, _)| {
-                        vfs.file_table()
-                            .meta_lockfree(&pin, file)
-                            .is_none_or(|m| m.mount != self.guestfs_mount)
+                        vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
+                            let is_guestfs =
+                                self.guestfs_mount.is_valid() && m.mount == self.guestfs_mount;
+                            let is_gpu_dev = gpu_kind
+                                .is_some_and(|kind| m.mount == self.devfs_mount && m.kind == kind);
+                            !(is_guestfs || is_gpu_dev)
+                        })
                     })
                     .collect();
                 filtered == self.base_fds
@@ -996,7 +1521,10 @@ impl FsSnapshotGuard {
             base_ctx: None,
             fds: Weak::new(),
             base_fds: Vec::new(),
+            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
+            guestfs: Weak::new(),
+            gpu_file_kind: None,
             tmpfs: Vec::new(),
         }
     }
@@ -1548,5 +2076,333 @@ mod tests {
             .flock(fs.fd_table(), 1, LOCK_UN, &spawned.owner, &mut thread)
             .unwrap();
         assert!(guard.check().is_ok(), "flock unlock restores eligibility");
+    }
+
+    #[test]
+    fn guestfs_snapshot_dir_opath_and_dup_correlation() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+        let spawned = tasks
+            .spawn_init_process(&thread, rvisor_kernel_task::TaskHandleSet::default())
+            .unwrap();
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let guard = fs.snapshot_guard();
+
+        let dir_root_fd = fs
+            .vfs()
+            .open(
+                &thread,
+                fs.fs_ctx(),
+                fs.fd_table(),
+                b"/run/rvisor",
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                0,
+            )
+            .unwrap();
+        let dir_meta_fd = fs
+            .vfs()
+            .open(
+                &thread,
+                fs.fs_ctx(),
+                fs.fd_table(),
+                b"/run/rvisor/meta",
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY | OpenFlags::CLOEXEC,
+                0,
+            )
+            .unwrap();
+        let opath_fd = fs
+            .vfs()
+            .open(
+                &thread,
+                fs.fs_ctx(),
+                fs.fd_table(),
+                b"/run/rvisor/events",
+                OpenFlags::RDONLY | OpenFlags::PATH,
+                0,
+            )
+            .unwrap();
+        let hold_fd = fs
+            .vfs()
+            .open(
+                &thread,
+                fs.fs_ctx(),
+                fs.fd_table(),
+                b"/run/rvisor/hold",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        let hold_dup_fd = fs
+            .fd_table()
+            .dup_from(&thread, fs.vfs().file_table(), hold_fd, 0, true)
+            .unwrap();
+
+        let bytes = guard
+            .capture_guestfs_state(&tasks)
+            .expect("capture")
+            .expect("non-empty guestfs state");
+        let decoded = GuestFsSnapshotState::decode_bytes(&bytes).expect("decode");
+        assert_eq!(decoded.open_fds.len(), 5);
+
+        let by_fd = |fd: u32| {
+            decoded
+                .open_fds
+                .iter()
+                .find(|e| e.fd == fd)
+                .expect("fd present")
+        };
+        let e_root = by_fd(dir_root_fd);
+        let e_meta = by_fd(dir_meta_fd);
+        let e_opath = by_fd(opath_fd);
+        let e_hold = by_fd(hold_fd);
+        let e_hold_dup = by_fd(hold_dup_fd);
+
+        assert_eq!(e_root.rel_path, "");
+        assert_eq!(e_meta.rel_path, "meta");
+        assert_eq!(e_opath.rel_path, "events");
+        assert_eq!(e_hold.rel_path, "hold");
+        assert_eq!(e_hold_dup.rel_path, "hold");
+
+        // Independent DIR and O_PATH opens must have attr_open_id == None and distinct desc_ids.
+        assert_eq!(e_root.attr_open_id, None);
+        assert_eq!(e_meta.attr_open_id, None);
+        assert_eq!(e_opath.attr_open_id, None);
+        assert_ne!(e_root.desc_id, e_meta.desc_id);
+        assert_ne!(e_root.desc_id, e_opath.desc_id);
+        assert_ne!(e_meta.desc_id, e_opath.desc_id);
+        assert_ne!(e_root.desc_id, e_hold.desc_id);
+        assert_ne!(e_opath.desc_id, e_hold.desc_id);
+
+        // True dup() of ATTR FD shares desc_id and attr_open_id while preserving per-FD cloexec.
+        assert!(e_hold.attr_open_id.is_some());
+        assert_eq!(e_hold.desc_id, e_hold_dup.desc_id);
+        assert_eq!(e_hold.attr_open_id, e_hold_dup.attr_open_id);
+        assert!(!e_hold.cloexec);
+        assert!(e_hold_dup.cloexec);
+
+        // Restore into a fresh SandboxFs and verify zero false aliasing and true dup() sharing.
+        let fs2 = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        fs2.restore_guestfs_state(&thread, spawned.thread_group, 1, &bytes)
+            .expect("restore");
+
+        let open_map: HashMap<u32, Handle<FileDescription>> =
+            fs2.fd_table().list_open_fds().into_iter().collect();
+        let h_root = open_map[&dir_root_fd];
+        let h_meta = open_map[&dir_meta_fd];
+        let h_opath = open_map[&opath_fd];
+        let h_hold = open_map[&hold_fd];
+        let h_hold_dup = open_map[&hold_dup_fd];
+
+        assert_ne!(h_root, h_meta, "independent dir FDs must not alias");
+        assert_ne!(h_root, h_opath, "dir and O_PATH FDs must not alias");
+        assert_ne!(h_meta, h_opath, "dir and O_PATH FDs must not alias");
+        assert_ne!(h_opath, h_hold, "O_PATH and ATTR FDs must not alias");
+        assert_eq!(
+            h_hold, h_hold_dup,
+            "dup()ed ATTR FDs must share one open file description"
+        );
+
+        assert_eq!(fs2.fd_table().get_fd_flags(dir_root_fd).unwrap(), 0);
+        assert_eq!(
+            fs2.fd_table().get_fd_flags(dir_meta_fd).unwrap(),
+            FD_CLOEXEC
+        );
+        assert_eq!(fs2.fd_table().get_fd_flags(hold_fd).unwrap(), 0);
+        assert_eq!(
+            fs2.fd_table().get_fd_flags(hold_dup_fd).unwrap(),
+            FD_CLOEXEC
+        );
+
+        let resolve_rel = |h: Handle<FileDescription>| -> String {
+            let dentry = {
+                let pin = thread.pin();
+                fs2.vfs()
+                    .file_table()
+                    .meta_lockfree(&pin, h)
+                    .unwrap()
+                    .dentry
+            };
+            let mut comps = fs2
+                .guestfs()
+                .filesystem()
+                .dentry_path_components(&thread, dentry)
+                .unwrap();
+            comps.reverse();
+            comps
+                .into_iter()
+                .map(|c| String::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        assert_eq!(resolve_rel(h_root), "");
+        assert_eq!(resolve_rel(h_meta), "meta");
+        assert_eq!(resolve_rel(h_opath), "events");
+        assert_eq!(resolve_rel(h_hold), "hold");
+
+        let opath_flags = {
+            let pin = thread.pin();
+            fs2.vfs().file_table().status_flags(&pin, h_opath).unwrap()
+        };
+        assert!(opath_flags.contains(OpenFlags::PATH));
+    }
+
+    #[test]
+    fn guestfs_restore_rejects_console_fd_collision_without_clobbering() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+        let spawned = tasks
+            .spawn_init_process(&thread, rvisor_kernel_task::TaskHandleSet::default())
+            .unwrap();
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+
+        let orig_fd0 = fs
+            .fd_table()
+            .list_open_fds()
+            .into_iter()
+            .find(|&(fd, _)| fd == 0)
+            .map(|(_, h)| h)
+            .expect("console fd 0 open");
+
+        let colliding = GuestFsSnapshotState {
+            open_fds: vec![
+                GuestFsOpenFd {
+                    fd: 10,
+                    rel_path: "meta".into(),
+                    open_flags: (OpenFlags::RDONLY | OpenFlags::DIRECTORY).bits(),
+                    cloexec: false,
+                    offset: 0,
+                    desc_id: 1,
+                    attr_open_id: None,
+                },
+                GuestFsOpenFd {
+                    fd: 0,
+                    rel_path: "events".into(),
+                    open_flags: OpenFlags::RDONLY.bits(),
+                    cloexec: false,
+                    offset: 0,
+                    desc_id: 2,
+                    attr_open_id: Some(1),
+                },
+            ],
+            ..GuestFsSnapshotState::default()
+        };
+
+        let err = fs
+            .restore_guestfs_state(&thread, spawned.thread_group, 1, &colliding.encode_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::InvalidManifest(_)),
+            "expected InvalidManifest on fd 0 collision, got: {err:?}"
+        );
+
+        // Console fd 0 must be untouched and fd 10 must not have been installed.
+        let after: HashMap<u32, Handle<FileDescription>> =
+            fs.fd_table().list_open_fds().into_iter().collect();
+        assert_eq!(after.get(&0).copied(), Some(orig_fd0));
+        assert!(!after.contains_key(&10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_backing_region_handles_shared_memfd_private_file_and_fails_closed_on_anon() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        use rvisor_kernel_core::Host;
+        use rvisor_kernel_platform::{BackingEntry, LinuxHost, RegionKind};
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+
+        // 1. SharedMemfd from LinuxHost::alloc_backing resolves RW with offset 0.
+        let backing = host.alloc_backing(4096).expect("alloc_backing");
+        let (owned_fd, offset) =
+            resolve_backing_region(&registry, backing.id).expect("resolve SharedMemfd");
+        assert_eq!(offset, 0);
+        let mut memfd_file = fs::File::from(owned_fd);
+        memfd_file.write_all(b"gpu-pin-ok").expect("write memfd");
+        memfd_file.seek(SeekFrom::Start(0)).expect("seek memfd");
+        let mut buf = [0u8; 10];
+        memfd_file.read_exact(&mut buf).expect("read memfd");
+        assert_eq!(&buf, b"gpu-pin-ok");
+        host.release_region(backing.id).expect("release backing");
+
+        // 2. PrivateFile resolves RO with its exact fd_offset.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rvisor-resolve-backing-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _dir_guard = DirGuard(tmp_dir.clone());
+        let tmp_path = tmp_dir.join("backing.bin");
+        fs::write(&tmp_path, b"0123456789abcdef").expect("write temp file");
+        let ro_file = fs::File::open(&tmp_path).expect("open temp file");
+        let file_region = RegionId(BackingRegistry::next_id());
+        registry.register(
+            file_region,
+            BackingEntry {
+                fd: ro_file.as_raw_fd(),
+                fd_offset: 6,
+                base: 0,
+                len: 10,
+                kind: RegionKind::PrivateFile,
+            },
+        );
+        let (resolved_fd, file_offset) =
+            resolve_backing_region(&registry, file_region).expect("resolve PrivateFile");
+        assert_eq!(file_offset, 6);
+        let mut ro_check = fs::File::from(resolved_fd);
+        ro_check.seek(SeekFrom::Start(file_offset)).expect("seek");
+        let mut tail = [0u8; 4];
+        ro_check.read_exact(&mut tail).expect("read PrivateFile");
+        assert_eq!(&tail, b"6789");
+        registry.unregister(file_region);
+        drop(ro_file);
+
+        // 3. PrivateAnon and unknown regions fail closed (None).
+        let anon_region = RegionId(BackingRegistry::next_id());
+        registry.register(
+            anon_region,
+            BackingEntry {
+                fd: -1,
+                fd_offset: 0,
+                base: 0x1000,
+                len: 4096,
+                kind: RegionKind::PrivateAnon,
+            },
+        );
+        assert!(resolve_backing_region(&registry, anon_region).is_none());
+        registry.unregister(anon_region);
+        assert!(resolve_backing_region(&registry, RegionId(u64::MAX)).is_none());
     }
 }

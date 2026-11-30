@@ -16,7 +16,9 @@ use rvisor_lease::{
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::DataError;
-use crate::proto::{LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, ObjectKind};
+use crate::proto::{
+    BinWriter, LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, ObjectKind,
+};
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::util::Clock;
 
@@ -879,6 +881,12 @@ impl LockObject {
         128usize.saturating_add(g.engine.active_lease_count().saturating_mul(96))
     }
 
+    /// Capture a point-in-time frozen snapshot of the backing [`LeaseEngine`].
+    pub fn capture_snapshot(&self) -> Result<FrozenLock, DataError> {
+        let lease_bytes = self.encode_snapshot()?;
+        Ok(FrozenLock { lease_bytes })
+    }
+
     /// Encode a canonical deterministic binary snapshot directly from [`LeaseEngine::encode_snapshot`].
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -963,5 +971,23 @@ impl LockObject {
             self.cv.notify_all();
         }
         released_any
+    }
+}
+
+/// Point-in-time frozen snapshot of a [`LockObject`].
+pub struct FrozenLock {
+    lease_bytes: Vec<u8>,
+}
+
+impl FrozenLock {
+    /// Exact serialized byte length of this frozen lock snapshot.
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.lease_bytes.len()
+    }
+
+    /// Encode this frozen lock into the canonical `RVDS` v2 lock body format.
+    pub fn encode(self, w: &mut BinWriter) {
+        w.write_raw(&self.lease_bytes);
     }
 }

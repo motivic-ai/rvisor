@@ -31,7 +31,13 @@ pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
         return Err(EDOM);
     }
     target.options_mut().sndtimeo = if tv_sec < 0 {
-        SocketTimeout::default()
+        // Linux `sock_set_timeout` sets `sk_sndtimeo = 0` jiffies on negative `tv_sec`,
+        // causing immediate `EAGAIN` on blocking send/write (whereas `(0, 0)` means
+        // infinite timeout). Store 1 µs so the syscall layer enforces immediate expiry.
+        SocketTimeout {
+            tv_sec: 0,
+            tv_usec: 1,
+        }
     } else {
         SocketTimeout { tv_sec, tv_usec }
     };

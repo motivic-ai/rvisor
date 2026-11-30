@@ -448,6 +448,7 @@ mod linux_x86_64 {
             envp: Vec::new(),
             execfn: format!("/{name}").into_bytes(),
             rootfs: None,
+            tty: false,
         }
     }
 
@@ -456,12 +457,11 @@ mod linux_x86_64 {
     ///    prints `"FORK_RESP:"` + response, and closes the FD.
     /// 2. Opens `/run/rvisor/snapshot`, writes `"action snapshot\nmode full\n"`, and polls
     ///    `read()` (sleeping 5ms on `-EAGAIN`).
-    /// 3. If `read()` succeeds (> 0, parent): prints `"SNAP_RESP:"` + response + `"PARENT_DONE\n"`,
-    ///    closes the FD, and exits 0.
-    /// 4. If `read()` returns exact `-EBADF` (`-9`, expected on restore because open
-    ///    `/run/rvisor/*` FDs are not yet serialized across restore, tracked in #659): opens
-    ///    `/run/rvisor/events`, reads it, prints `"RESTORED_EVENTS:"` + bytes + `"RESTORED_DONE\n"`,
-    ///    and exits 0. Any other negative errno exits 42.
+    /// 3. On BOTH parent and restored/cloned sandboxes (Issue #659), `read(snap_fd)`
+    ///    succeeds on the exact original FD number (never `-EBADF`), prints
+    ///    `"SNAP_RESP:\n"` + response, closes `snap_fd`, then reads `/run/rvisor/events`,
+    ///    prints `"EVENTS:\n"` + events + `"TX_DONE\n"`, and exits 0. Any negative errno
+    ///    other than `-EAGAIN` exits 42.
     fn build_guestfs_snapshot_tx_elf() -> Vec<u8> {
         let mut a = X86Asm::new();
         let path_fork = a.add_rodata(b"/run/rvisor/fork\0");
@@ -471,7 +471,6 @@ mod linux_x86_64 {
         let path_events = a.add_rodata(b"/run/rvisor/events\0");
 
         let lbl_retry = a.label();
-        let lbl_restored = a.label();
         let lbl_fail = a.label();
 
         // Reserve 512-byte stack buffer at [rsp..rsp+512].
@@ -535,8 +534,8 @@ mod linux_x86_64 {
         a.cmp_rax_imm32(0);
         a.jl(lbl_fail);
 
-        // Poll read(snap_fd) until ready (> 0) or exact -EBADF (-9, restored sandbox).
-        // Any other negative errno (e.g. -EIO, -ESRCH) fails with exit 42.
+        // Poll read(snap_fd) until ready (> 0). Any negative errno other than -EAGAIN
+        // (including -EBADF, which must NOT happen after #659) fails with exit 42.
         a.bind(lbl_retry);
         a.mov_imm64(0, SYS_READ);
         a.mov_rr(7, 12);
@@ -546,13 +545,11 @@ mod linux_x86_64 {
         a.cmp_rax_imm32(-11); // -EAGAIN
         let lbl_check_err = a.label();
         a.je(lbl_check_err);
-        a.cmp_rax_imm32(-9); // -EBADF
-        a.je(lbl_restored);
         a.cmp_rax_imm32(0);
         a.jl(lbl_fail);
         a.mov_rr(13, 0); // r13 = bytes read
 
-        // Parent path: print response, close FD, exit 0.
+        // Print transaction response and close original snap_fd.
         a.emit_write_rodata(b"SNAP_RESP:\n");
         a.mov_imm64(0, SYS_WRITE);
         a.mov_imm64(7, 1);
@@ -562,16 +559,8 @@ mod linux_x86_64 {
         a.mov_imm64(0, SYS_CLOSE);
         a.mov_rr(7, 12);
         a.syscall();
-        a.emit_write_rodata(b"PARENT_DONE\n");
-        a.emit_exit(0);
 
-        // Sleep 5ms and retry read() on -EAGAIN.
-        a.bind(lbl_check_err);
-        a.emit_nanosleep_ms(5);
-        a.jmp(lbl_retry);
-
-        // Restored path: open /run/rvisor/events, read & print, exit 0.
-        a.bind(lbl_restored);
+        // Also read /run/rvisor/events and print it.
         a.mov_imm64(0, SYS_OPENAT);
         a.mov_imm64(7, AT_FDCWD);
         a.lea_rodata(6, path_events);
@@ -591,7 +580,7 @@ mod linux_x86_64 {
         a.jl(lbl_fail);
         a.mov_rr(13, 0);
 
-        a.emit_write_rodata(b"RESTORED_EVENTS:\n");
+        a.emit_write_rodata(b"EVENTS:\n");
         a.mov_imm64(0, SYS_WRITE);
         a.mov_imm64(7, 1);
         a.lea_rsp_off(6, 0);
@@ -600,8 +589,13 @@ mod linux_x86_64 {
         a.mov_imm64(0, SYS_CLOSE);
         a.mov_rr(7, 12);
         a.syscall();
-        a.emit_write_rodata(b"RESTORED_DONE\n");
+        a.emit_write_rodata(b"TX_DONE\n");
         a.emit_exit(0);
+
+        // Sleep 5ms and retry read() on -EAGAIN.
+        a.bind(lbl_check_err);
+        a.emit_nanosleep_ms(5);
+        a.jmp(lbl_retry);
 
         a.bind(lbl_fail);
         a.emit_exit(42);
@@ -858,8 +852,8 @@ mod linux_x86_64 {
             "expected parent role in snapshot tx output:\n{parent_out}"
         );
         assert!(
-            parent_out.contains("PARENT_DONE"),
-            "expected PARENT_DONE in output:\n{parent_out}"
+            parent_out.contains("TX_DONE"),
+            "expected TX_DONE in output:\n{parent_out}"
         );
 
         let digest_hex = parent_out
@@ -896,12 +890,16 @@ mod linux_x86_64 {
         );
         let restored_out = console.capture.text();
         assert!(
+            restored_out.contains("SNAP_RESP:") && restored_out.contains("outcome resumed"),
+            "restored guest should read resolved resumed outcome from original snap_fd:\n{restored_out}"
+        );
+        assert!(
             restored_out.contains("resumed 1"),
             "restored guest should observe resumed 1 in /run/rvisor/events:\n{restored_out}"
         );
         assert!(
-            restored_out.contains("RESTORED_DONE"),
-            "expected RESTORED_DONE:\n{restored_out}"
+            restored_out.contains("TX_DONE"),
+            "expected TX_DONE:\n{restored_out}"
         );
     }
 

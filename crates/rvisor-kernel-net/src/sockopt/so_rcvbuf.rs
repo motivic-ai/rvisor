@@ -12,7 +12,9 @@ pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errn
 }
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
-    let req = read_i32(val)?.max(0) as u32;
+    // Linux `sock_setsockopt(SO_RCVBUF)` clamps `val` as unsigned `u32` against
+    // `sysctl_rmem_max`, so `0xffffffff` (`-1i32`) clamps to `MAX_SO_BUF`.
+    let req = read_i32(val)? as u32;
     let effective = req.saturating_mul(2).clamp(MIN_SO_RCVBUF, MAX_SO_BUF);
     target.options_mut().rcvbuf = effective;
     target.options_mut().rcvbuf_locked = true;

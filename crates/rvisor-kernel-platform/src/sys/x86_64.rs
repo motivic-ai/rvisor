@@ -9,6 +9,7 @@ use core::arch::asm;
 pub const SYS_READ: usize = 0;
 pub const SYS_WRITE: usize = 1;
 pub const SYS_CLOSE: usize = 3;
+pub const SYS_LSEEK: usize = 8;
 pub const SYS_MMAP: usize = 9;
 pub const SYS_MPROTECT: usize = 10;
 pub const SYS_MUNMAP: usize = 11;
@@ -38,6 +39,7 @@ pub const SYS_OPENAT: usize = 257;
 pub const SYS_FALLOCATE: usize = 285;
 pub const SYS_GETRANDOM: usize = 318;
 pub const SYS_MEMFD_CREATE: usize = 319;
+pub const SYS_CACHESTAT: usize = 451;
 
 /// Raw 0-argument Linux syscall on `x86_64`.
 ///

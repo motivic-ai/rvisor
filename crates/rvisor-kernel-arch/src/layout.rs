@@ -6,6 +6,27 @@
 //! clone, upgrade, or migrate across platforms without invalidating saved
 //! guest addresses or signal frames.
 
+/// Page index of the unmapped guard page relative to
+/// [`AddressSpaceLayout::sigreturn_trampoline_page`] inside
+/// [`AddressSpaceLayout::vdso_reserved`].
+///
+/// Separates the signal-return trampoline (Page 0) from `vvar` (Page 2).
+pub const VDSO_GUARD_PAGE_OFFSET: u64 = 1;
+
+/// Page index of the read-only `vvar` data page relative to
+/// [`AddressSpaceLayout::sigreturn_trampoline_page`] inside
+/// [`AddressSpaceLayout::vdso_reserved`].
+///
+/// Page 0 is the signal-return trampoline and Page 1 is an unmapped guard page.
+pub const VDSO_VVAR_PAGE_OFFSET: u64 = 2;
+
+/// Page index of the read+exec vDSO ELF64 code page (`AT_SYSINFO_EHDR`) relative
+/// to [`AddressSpaceLayout::sigreturn_trampoline_page`] inside
+/// [`AddressSpaceLayout::vdso_reserved`].
+///
+/// Always sits immediately after `vvar` (`vdso - vvar == page_size`).
+pub const VDSO_CODE_PAGE_OFFSET: u64 = 3;
+
 /// Half-open guest virtual address range `[start, end)`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AddressRange {
@@ -93,5 +114,42 @@ impl AddressSpaceLayout {
         self.low_reserved.overlaps(start, len)
             || self.vdso_reserved.overlaps(start, len)
             || self.stub_reserved.overlaps(start, len)
+    }
+
+    const fn vdso_window_page(&self, page_offset: u64) -> Option<u64> {
+        if self.page_size == 0 {
+            return None;
+        }
+        let Some(offset) = self.page_size.checked_mul(page_offset) else {
+            return None;
+        };
+        let Some(addr) = self.sigreturn_trampoline_page.checked_add(offset) else {
+            return None;
+        };
+        if self.vdso_reserved.contains_range(addr, self.page_size) {
+            Some(addr)
+        } else {
+            None
+        }
+    }
+
+    /// Fixed guest virtual address of the unmapped guard page separating
+    /// `sigreturn_trampoline_page` (Page 0) from `vvar` (Page 2), or `None` if
+    /// `vdso_reserved` is too small to contain it.
+    pub const fn vdso_guard_page(&self) -> Option<u64> {
+        self.vdso_window_page(VDSO_GUARD_PAGE_OFFSET)
+    }
+
+    /// Fixed guest virtual address of the read-only `vvar` data page (Page 2 of
+    /// `vdso_reserved`), or `None` if `vdso_reserved` is too small to contain it.
+    pub const fn vvar_page(&self) -> Option<u64> {
+        self.vdso_window_page(VDSO_VVAR_PAGE_OFFSET)
+    }
+
+    /// Fixed guest virtual address of the read+exec vDSO ELF64 code page
+    /// (`AT_SYSINFO_EHDR`, Page 3 of `vdso_reserved`), or `None` if
+    /// `vdso_reserved` is too small to contain it.
+    pub const fn vdso_page(&self) -> Option<u64> {
+        self.vdso_window_page(VDSO_CODE_PAGE_OFFSET)
     }
 }

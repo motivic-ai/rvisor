@@ -222,6 +222,7 @@ pub struct DensityRow {
 /// Full 3-column snapshot scaling & multi-clone density scoreboard report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotBenchReport {
+    pub binary_version: String,
     pub host_os: &'static str,
     pub host_arch: &'static str,
     pub host_cpus: usize,
@@ -249,8 +250,14 @@ impl SnapshotBenchReport {
         );
         let _ = writeln!(
             out,
-            "host: {}/{} ({} CPUs) | workload: {} | {} | {}\n",
-            self.host_os, self.host_arch, self.host_cpus, self.workload_kind, runsc_hdr, rvisor_hdr
+            "host: {}/{} ({} CPUs) | binary_version: {} | workload: {} | {} | {}\n",
+            self.host_os,
+            self.host_arch,
+            self.host_cpus,
+            self.binary_version,
+            self.workload_kind,
+            runsc_hdr,
+            rvisor_hdr
         );
 
         let _ = writeln!(
@@ -414,7 +421,8 @@ impl SnapshotBenchReport {
         }
 
         format!(
-            "{{\"scoreboard\":\"snapshot\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"runsc_release\":{},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"density_size_bytes\":{},\"scaling\":{{{}}},\"density\":{{{}}}}}",
+            "{{\"scoreboard\":\"snapshot\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"runsc_release\":{},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"density_size_bytes\":{},\"scaling\":{{{}}},\"density\":{{{}}}}}",
+            escape_json(&self.binary_version),
             self.host_os,
             self.host_arch,
             self.host_cpus,
@@ -770,6 +778,7 @@ pub fn run_snapshot_scoreboard(cfg: &SnapshotBenchConfig) -> Result<SnapshotBenc
     }
 
     Ok(SnapshotBenchReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: env::consts::OS,
         host_arch: env::consts::ARCH,
         host_cpus: thread::available_parallelism().map_or(1, |n| n.get()),

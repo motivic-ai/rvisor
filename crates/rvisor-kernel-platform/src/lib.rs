@@ -58,6 +58,13 @@ pub use systrap::{
     stub_abi_digest,
 };
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use systrap::{
+    LIVE_STUB_ARCH_X86_64, LIVE_STUB_EXPORT_MAGIC, LIVE_STUB_EXPORT_VERSION, LIVE_STUB_FD_COUNT,
+    LIVE_STUB_LIFELINE_SOCKET_PEEK, LiveStubExportV1, LiveStubSlotV1, LiveStubUtMapV1,
+    StagedLiveSpace, stub_abi_digest,
+};
+
 pub use vdso::arm64::{
     ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VDSO_VERSION, ARM64_VVAR_PAGE, InstalledArm64Vdso,
     build_arm64_vdso_image, install_arm64_vdso,

@@ -9,7 +9,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{HostError, PlatformError};
 use rvisor_kernel_mm::MmError;
 use rvisor_kernel_sys::{ElfLoadError, RunLoopError};
-use rvisor_warden_control::ControlError;
+use rvisor_warden_control::{CgroupError, ControlError};
 use rvisor_warden_snapshot::SnapshotError;
 
 /// Stable negative error codes emitted in `WardenControlMessage::Error` by `rvisor-warden`.
@@ -78,6 +78,8 @@ pub enum WardenError {
     Internal(String),
     /// The sandbox's GPUs could not be set up; the guest was not started.
     Gpu(String),
+    /// Host nested cgroup v2 discovery or snapshot error.
+    Cgroup(CgroupError),
 }
 
 impl WardenError {
@@ -88,10 +90,17 @@ impl WardenError {
             Self::Image(_) | Self::ImageResolve(_) => warden_error_codes::IMAGE_RESOLVE_FAILED,
             Self::UnsupportedPlatform { .. } => warden_error_codes::UNSUPPORTED_PLATFORM,
             Self::Elf(_) => warden_error_codes::ELF_LOAD_FAILED,
-            Self::Host(_) | Self::Platform(_) | Self::Mm(_) | Self::Fs { .. } | Self::Gpu(_) => {
-                warden_error_codes::RUNTIME_INIT_FAILED
+            Self::Host(_)
+            | Self::Platform(_)
+            | Self::Mm(_)
+            | Self::Fs { .. }
+            | Self::Gpu(_)
+            | Self::Cgroup(_) => warden_error_codes::RUNTIME_INIT_FAILED,
+            Self::Snapshot(_)
+            | Self::SandboxExited
+            | Self::Control(ControlError::IncompatibleBuild { .. }) => {
+                warden_error_codes::SNAPSHOT_FAILED
             }
-            Self::Snapshot(_) | Self::SandboxExited => warden_error_codes::SNAPSHOT_FAILED,
             Self::Cli(_)
             | Self::Io { .. }
             | Self::Control(_)
@@ -128,6 +137,7 @@ impl fmt::Display for WardenError {
             Self::ThreadSpawn(err) => write!(f, "failed to spawn thread: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
             Self::Gpu(msg) => write!(f, "GPU setup failed: {msg}"),
+            Self::Cgroup(err) => write!(f, "host cgroup setup failed: {err}"),
         }
     }
 }
@@ -145,6 +155,7 @@ impl std::error::Error for WardenError {
             Self::RunLoop(err) => Some(err),
             Self::Snapshot(err) => Some(err),
             Self::ThreadSpawn(err) => Some(err),
+            Self::Cgroup(err) => Some(err),
             Self::Cli(_)
             | Self::ImageResolve(_)
             | Self::UnsupportedPlatform { .. }
@@ -208,5 +219,11 @@ impl From<RunLoopError> for WardenError {
 impl From<SnapshotError> for WardenError {
     fn from(err: SnapshotError) -> Self {
         Self::Snapshot(err)
+    }
+}
+
+impl From<CgroupError> for WardenError {
+    fn from(err: CgroupError) -> Self {
+        Self::Cgroup(err)
     }
 }

@@ -5,13 +5,18 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rvisor_protocol::constraints::{
+    AttachTargetKind, AttachTicketRequest, AttachTicketResponse, GpuRequirement, GuestArch,
+    GuestOs, JobSchedulingConstraints, ResourceRange, fields as constraint_fields, from_f32_score,
+    vcpus_f32_to_millis,
+};
 use rvisor_protocol::{
     Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
     RequestId, ShapeClassId, WorkerId,
 };
 
 use crate::error::{Error, Result};
-use crate::json::{JsonObject, JsonValue};
+use crate::json::{JsonNumber, JsonObject, JsonValue};
 
 /// Canonical API URL environment variable.
 pub const ENV_API_URL: &str = "RVISOR_API_URL";
@@ -102,6 +107,36 @@ pub fn parse_request_id(input: &str) -> Result<RequestId> {
 /// Parse a 64-character hex [`Digest`].
 pub fn parse_digest(input: &str) -> Result<Digest> {
     decode_hex::<32>(input, "digest")
+}
+
+/// Validate a non-zero 64-hex-character snapshot manifest digest for path interpolation
+/// (`DELETE /v1/snapshots/<manifest_hex64>`).
+///
+/// Rejects empty strings, path separators/traversal (`/` or `..`), whitespace, non-hex characters,
+/// wrong lengths, and the all-zero digest before any HTTP request is issued.
+pub fn validate_snapshot_manifest_digest(input: &str) -> Result<String> {
+    if input.is_empty() {
+        return Err(Error::InvalidInput(
+            "manifest_digest must not be empty".into(),
+        ));
+    }
+    if input.contains('/') || input.contains('\\') || input.contains("..") {
+        return Err(Error::InvalidInput(format!(
+            "invalid manifest_digest `{input}`: path separators and traversal are not allowed"
+        )));
+    }
+    if input.len() != 64 || !input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidInput(format!(
+            "invalid manifest_digest `{input}`: expected 64 hex chars"
+        )));
+    }
+    let digest = decode_hex::<32>(input, "manifest_digest")?;
+    if digest == [0u8; 32] {
+        return Err(Error::InvalidInput(
+            "manifest_digest must be non-zero".into(),
+        ));
+    }
+    Ok(encode_hex(&digest))
 }
 
 /// Generate a fresh 16-byte [`RequestId`] for idempotent create/fork calls.
@@ -291,6 +326,162 @@ impl HealthResponse {
     }
 }
 
+/// Version metadata returned by `GET /v1/version`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiVersionInfo {
+    pub binary_version: u64,
+    pub binary_version_tag: String,
+    pub protocol_version: Option<u64>,
+    pub record_version: Option<u64>,
+    /// Value of the `X-Rvisor-Binary-Version` response header, if present.
+    pub header_tag: Option<String>,
+}
+
+impl ApiVersionInfo {
+    pub fn from_json_value(val: &JsonValue, header_tag: Option<String>) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for `/v1/version`".into()))?;
+        let binary_version = obj
+            .get(constraint_fields::BINARY_VERSION)
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                Error::Protocol("missing or invalid `binary_version` in `/v1/version`".into())
+            })?;
+        let binary_version_tag = obj
+            .get(constraint_fields::BINARY_VERSION_TAG)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                Error::Protocol("missing or invalid `binary_version_tag` in `/v1/version`".into())
+            })?
+            .to_owned();
+        let protocol_version = obj.get("protocol_version").and_then(JsonValue::as_u64);
+        let record_version = obj.get("record_version").and_then(JsonValue::as_u64);
+        Ok(Self {
+            binary_version,
+            binary_version_tag,
+            protocol_version,
+            record_version,
+            header_tag,
+        })
+    }
+
+    /// Parse a plain-text `/v1/version` response such as `"v1\n"`.
+    pub fn from_text(text: &str, header_tag: Option<String>) -> Result<Self> {
+        let tag = text.trim();
+        let num_str = tag.strip_prefix('v').ok_or_else(|| {
+            Error::Protocol(format!(
+                "invalid plain-text `/v1/version` payload `{tag}`: expected `v<N>`"
+            ))
+        })?;
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Protocol(format!(
+                "invalid plain-text `/v1/version` payload `{tag}`: expected `v<N>`"
+            )));
+        }
+        let binary_version = num_str.parse::<u64>().map_err(|_| {
+            Error::Protocol(format!(
+                "invalid binary version number in `/v1/version` payload `{tag}`"
+            ))
+        })?;
+        Ok(Self {
+            binary_version,
+            binary_version_tag: tag.to_owned(),
+            protocol_version: None,
+            record_version: None,
+            header_tag,
+        })
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            constraint_fields::BINARY_VERSION.into(),
+            JsonValue::from(self.binary_version),
+        );
+        obj.insert(
+            constraint_fields::BINARY_VERSION_TAG.into(),
+            JsonValue::from(self.binary_version_tag.as_str()),
+        );
+        if let Some(v) = self.protocol_version {
+            obj.insert("protocol_version".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.record_version {
+            obj.insert("record_version".into(), JsonValue::from(v));
+        }
+        JsonValue::Object(obj)
+    }
+}
+
+/// Serialize an [`AttachTicketRequest`] to the canonical JSON body for
+/// `POST /v1/sandboxes/<id>/attach-ticket`.
+pub fn attach_ticket_request_to_json(req: &AttachTicketRequest) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert(
+        constraint_fields::ATTACH_KIND.into(),
+        JsonValue::from(req.kind.as_str()),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_OFFSET.into(),
+        JsonValue::from(req.offset),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_KILL_ON_CLOSE.into(),
+        JsonValue::from(req.kill_on_close),
+    );
+    JsonValue::Object(obj)
+}
+
+/// Parse and validate an [`AttachTicketResponse`] from JSON returned by
+/// `POST /v1/sandboxes/<id>/attach-ticket`.
+pub fn attach_ticket_response_from_json(val: &JsonValue) -> Result<AttachTicketResponse> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| Error::Protocol("expected JSON object for attach-ticket response".into()))?;
+    let ticket = obj
+        .get(constraint_fields::ATTACH_TICKET)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| Error::Protocol("missing or invalid `ticket`".into()))?
+        .to_owned();
+    let target_addr = obj
+        .get(constraint_fields::ATTACH_TARGET_ADDR)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| Error::Protocol("missing or invalid `target_addr`".into()))?
+        .to_owned();
+    let target_kind_str = obj
+        .get(constraint_fields::ATTACH_TARGET_KIND)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| Error::Protocol("missing or invalid `target_kind`".into()))?;
+    let target_kind = AttachTargetKind::parse(target_kind_str)
+        .map_err(|e| Error::Protocol(format!("invalid `target_kind`: {e}")))?;
+    let session_id = obj
+        .get(constraint_fields::ATTACH_SESSION_ID)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| Error::Protocol("missing or invalid `session_id`".into()))?
+        .to_owned();
+    let expires_at_unix_ms = obj
+        .get(constraint_fields::ATTACH_EXPIRES_AT_UNIX_MS)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| Error::Protocol("missing or invalid `expires_at_unix_ms`".into()))?;
+    let fallback_attach_url = obj
+        .get(constraint_fields::ATTACH_FALLBACK_ATTACH_URL)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| Error::Protocol("missing or invalid `fallback_attach_url`".into()))?
+        .to_owned();
+
+    let resp = AttachTicketResponse {
+        ticket,
+        target_addr,
+        target_kind,
+        session_id,
+        expires_at_unix_ms,
+        fallback_attach_url,
+    };
+    resp.validate()
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    Ok(resp)
+}
+
 /// Request payload for `POST /v1/sandboxes` and `RVRP` `CreateSandbox` / `RestoreSandbox`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CreateSandboxRequest {
@@ -317,6 +508,8 @@ pub struct CreateSandboxRequest {
     pub deadline_unix_ms: Option<u64>,
     pub wait_ready: Option<bool>,
     pub name: Option<String>,
+    /// Canonical `#794` scheduling constraints and resource bounds.
+    pub constraints: Option<JobSchedulingConstraints>,
 }
 
 impl CreateSandboxRequest {
@@ -460,7 +653,122 @@ impl CreateSandboxRequest {
         self
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn with_constraints(mut self, constraints: JobSchedulingConstraints) -> Self {
+        self.constraints = Some(constraints);
+        self
+    }
+
+    pub fn with_arch(mut self, arch: GuestArch) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .arch = Some(arch);
+        self
+    }
+
+    pub fn with_os(mut self, os: GuestOs) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .os = os;
+        self
+    }
+
+    pub fn with_cpu_caps<I, S>(mut self, caps: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .cpu_caps = caps.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_cpu_perf(mut self, score: f32) -> Self {
+        let hundredths = from_f32_score(score).unwrap_or(0);
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .cpu_perf = Some(hundredths);
+        self
+    }
+
+    pub fn with_cpu_class(mut self, cpu_class: impl Into<String>) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .cpu_class = Some(cpu_class.into());
+        self
+    }
+
+    pub fn with_gpu(mut self, gpu: GpuRequirement) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .gpu = Some(gpu);
+        self
+    }
+
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .region = Some(region.into());
+        self
+    }
+
+    pub fn with_vcpus(mut self, vcpus: f32) -> Self {
+        let millis = vcpus_f32_to_millis(vcpus).unwrap_or(0);
+        let c = self
+            .constraints
+            .get_or_insert_with(JobSchedulingConstraints::default);
+        if c.vcpus_millis.limit == c.vcpus_millis.requested {
+            c.vcpus_millis = ResourceRange::fixed(millis);
+        } else {
+            c.vcpus_millis.requested = millis;
+        }
+        self
+    }
+
+    pub fn with_vcpus_limit(mut self, vcpus_limit: f32) -> Self {
+        let millis = vcpus_f32_to_millis(vcpus_limit).unwrap_or(0);
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .vcpus_millis
+            .limit = millis;
+        self
+    }
+
+    pub fn with_ram_mib(mut self, ram_mib: u64) -> Self {
+        let c = self
+            .constraints
+            .get_or_insert_with(JobSchedulingConstraints::default);
+        if c.ram_mib.limit == c.ram_mib.requested {
+            c.ram_mib = ResourceRange::fixed(ram_mib);
+        } else {
+            c.ram_mib.requested = ram_mib;
+        }
+        self
+    }
+
+    pub fn with_ram_mib_limit(mut self, ram_mib_limit: u64) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .ram_mib
+            .limit = ram_mib_limit;
+        self
+    }
+
+    pub fn with_disk_mib(mut self, disk_mib: u64) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .disk_mib = disk_mib;
+        self
+    }
+
+    pub fn with_sensitive(mut self, sensitive: bool) -> Self {
+        self.constraints
+            .get_or_insert_with(JobSchedulingConstraints::default)
+            .sensitive = sensitive;
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
         if matches!(self.mode, CreateMode::Clone) && self.manifest_digest.is_none() {
             return Err(Error::InvalidInput(
                 "manifest_digest is required when mode is `clone`".into(),
@@ -492,10 +800,20 @@ impl CreateSandboxRequest {
                 ));
             }
         }
+        if let Some(ref c) = self.constraints {
+            if self.cpu_millis.is_some() || self.memory_mib.is_some() {
+                return Err(Error::InvalidInput(
+                    "cannot specify legacy `cpu_millis` or `memory_mib` together with `constraints`"
+                        .into(),
+                ));
+            }
+            c.validate()
+                .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        }
         Ok(())
     }
 
-    pub(crate) fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
+    pub fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
         self.validate()?;
 
         let mut obj = JsonObject::new();
@@ -565,6 +883,85 @@ impl CreateSandboxRequest {
         }
         if let Some(ref name) = self.name {
             obj.insert("name".into(), JsonValue::from(name.as_str()));
+        }
+        if let Some(ref c) = self.constraints {
+            if let Some(arch) = c.arch {
+                obj.insert(
+                    constraint_fields::ARCH.into(),
+                    JsonValue::from(arch.as_str()),
+                );
+            }
+            obj.insert(constraint_fields::OS.into(), JsonValue::from(c.os.as_str()));
+            if !c.cpu_caps.is_empty() {
+                obj.insert(
+                    constraint_fields::CPU_CAPS.into(),
+                    JsonValue::Array(
+                        c.cpu_caps
+                            .iter()
+                            .map(|s| JsonValue::from(s.as_str()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(perf) = c.cpu_perf {
+                obj.insert(
+                    constraint_fields::CPU_PERF.into(),
+                    JsonValue::Number(JsonNumber::Float(f64::from(perf) / 100.0)),
+                );
+            }
+            if let Some(ref cls) = c.cpu_class {
+                obj.insert(
+                    constraint_fields::CPU_CLASS.into(),
+                    JsonValue::from(cls.as_str()),
+                );
+            }
+            if let Some(ref gpu) = c.gpu {
+                let mut gpu_obj = JsonObject::new();
+                gpu_obj.insert(
+                    constraint_fields::GPU_KIND.into(),
+                    JsonValue::from(gpu.kind.as_str()),
+                );
+                gpu_obj.insert(
+                    constraint_fields::GPU_COUNT.into(),
+                    JsonValue::from(u64::from(gpu.count)),
+                );
+                obj.insert(constraint_fields::GPU.into(), JsonValue::Object(gpu_obj));
+            }
+            if let Some(ref region) = c.region {
+                obj.insert(
+                    constraint_fields::REGION.into(),
+                    JsonValue::from(region.as_str()),
+                );
+            }
+            obj.insert(
+                constraint_fields::VCPUS.into(),
+                JsonValue::Number(JsonNumber::Float(
+                    f64::from(c.vcpus_millis.requested) / 1000.0,
+                )),
+            );
+            if c.vcpus_millis.is_burstable() {
+                obj.insert(
+                    constraint_fields::VCPUS_LIMIT.into(),
+                    JsonValue::Number(JsonNumber::Float(f64::from(c.vcpus_millis.limit) / 1000.0)),
+                );
+            }
+            obj.insert(
+                constraint_fields::RAM_MIB.into(),
+                JsonValue::from(c.ram_mib.requested),
+            );
+            if c.ram_mib.is_burstable() {
+                obj.insert(
+                    constraint_fields::RAM_MIB_LIMIT.into(),
+                    JsonValue::from(c.ram_mib.limit),
+                );
+            }
+            obj.insert(
+                constraint_fields::DISK_MIB.into(),
+                JsonValue::from(c.disk_mib),
+            );
+            if c.sensitive {
+                obj.insert(constraint_fields::SENSITIVE.into(), JsonValue::from(true));
+            }
         }
         Ok(JsonValue::Object(obj))
     }
@@ -641,6 +1038,8 @@ pub struct SandboxInfo {
     pub image: Option<String>,
     pub region: Option<String>,
     pub spec_digest: Option<Digest>,
+    /// Latest stop-snapshot 64-hex manifest digest recorded for this sandbox, if any.
+    pub last_snapshot: Option<String>,
     pub exit: Option<SandboxExit>,
 }
 
@@ -722,6 +1121,9 @@ impl SandboxInfo {
         if let Some(d) = self.spec_digest {
             obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
+        if let Some(ref snap) = self.last_snapshot {
+            obj.insert("last_snapshot".into(), JsonValue::from(snap.as_str()));
+        }
         if let Some(ref exit) = self.exit {
             obj.insert("exit".into(), exit.to_json_value());
         }
@@ -796,6 +1198,19 @@ impl SandboxInfo {
             }
             _ => None,
         };
+        let last_snapshot = match obj.get("last_snapshot") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+            Some(JsonValue::String(s)) => {
+                let d = parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?;
+                Some(encode_hex(&d))
+            }
+            Some(_) => {
+                return Err(Error::Protocol(
+                    "invalid `last_snapshot` in sandbox response: expected 64-hex string".into(),
+                ));
+            }
+        };
         let exit = match obj.get("exit") {
             Some(v) if !v.is_null() => Some(SandboxExit::from_json_value(v)?),
             _ => None,
@@ -814,6 +1229,7 @@ impl SandboxInfo {
             image,
             region,
             spec_digest,
+            last_snapshot,
             exit,
         })
     }
@@ -868,6 +1284,13 @@ impl SandboxInfo {
             }
             _ => None,
         };
+        let last_snapshot = match map.get("last_snapshot") {
+            Some(s) if !s.trim().is_empty() => {
+                let d = parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?;
+                Some(encode_hex(&d))
+            }
+            _ => None,
+        };
 
         let exit = if let Some(code_str) = map.get("exit_code") {
             let exit_code = code_str.parse::<i32>().map_err(|_| {
@@ -911,6 +1334,7 @@ impl SandboxInfo {
             image,
             region,
             spec_digest,
+            last_snapshot,
             exit,
         })
     }
@@ -953,6 +1377,9 @@ impl SandboxInfo {
         }
         if let Some(d) = self.spec_digest {
             let _ = writeln!(out, "spec_digest={}", encode_hex(&d));
+        }
+        if let Some(ref snap) = self.last_snapshot {
+            let _ = writeln!(out, "last_snapshot={snap}");
         }
         if let Some(ref exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
@@ -1519,6 +1946,66 @@ impl SnapshotResponse {
             let _ = writeln!(out, "captured_parts={parts}");
         }
         out
+    }
+}
+
+/// Response from control-plane `DELETE /v1/snapshots/<manifest_hex64>` (Issue #402).
+///
+/// Distinct from [`crate::registry::DeleteSnapshotResponse`], which models the registry's
+/// `DELETE /v1/snapshots/<id>` payload (`{"deleted":true,"snapshot_id":"..."}`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiDeletedSnapshot {
+    pub deleted: bool,
+    pub manifest_digest: String,
+}
+
+impl ApiDeletedSnapshot {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert(
+            "manifest_digest".into(),
+            JsonValue::from(self.manifest_digest.as_str()),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for delete snapshot response".into())
+        })?;
+        let deleted = obj
+            .get("deleted")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| {
+                Error::Protocol("missing `deleted` in delete snapshot response".into())
+            })?;
+        let raw_digest = obj
+            .get("manifest_digest")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                Error::Protocol("missing `manifest_digest` in delete snapshot response".into())
+            })?;
+        let digest = parse_digest(raw_digest).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(Self {
+            deleted,
+            manifest_digest: encode_hex(&digest),
+        })
+    }
+
+    /// Parse plain-text `deleted <manifest_hex64>\n` response returned when `Accept` is not JSON.
+    pub fn from_text(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("deleted ").ok_or_else(|| {
+            Error::Protocol(format!(
+                "unexpected plain-text delete snapshot response: `{trimmed}`"
+            ))
+        })?;
+        let digest = parse_digest(rest.trim()).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(Self {
+            deleted: true,
+            manifest_digest: encode_hex(&digest),
+        })
     }
 }
 

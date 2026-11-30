@@ -26,9 +26,13 @@ pub use columns::{
     WARM_FLAG_PERSIST_ACTIVE, WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt,
     seq_in_range, seq_le, seq_lt,
 };
+pub use congestion::{
+    HYSTART_CSS_GROWTH_DIVISOR, HYSTART_CSS_ROUNDS, HYSTART_MAX_RTT_THRESH_US,
+    HYSTART_MIN_RTT_THRESH_US, HYSTART_N_RTT_SAMPLE, HyStartState,
+};
 pub use engine::{
     ControlSocketState, DEFAULT_TCP_SHARDS, SocketAddr, TCP_CONGESTION, TCP_DEFER_ACCEPT,
-    TCP_QUICKACK, TCP_SYNCNT, TcpEngine, TcpEngineSnapshot, TcpSocketId,
+    TCP_LINGER2, TCP_QUICKACK, TCP_SYNCNT, TcpEngine, TcpEngineSnapshot, TcpSocketId,
 };
 pub use flow_map::{CacheAligned, FlowKey, FlowMap};
 pub use rack::SentSegTracker;

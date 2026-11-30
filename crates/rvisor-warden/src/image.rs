@@ -35,6 +35,8 @@ pub struct ResolvedColdBoot {
     pub execfn: Vec<u8>,
     /// `RVIM` image served as the guest's `/` (overrides the launch's `RootSource`).
     pub rootfs: Option<Arc<RvimExtentImageSource>>,
+    /// Whether the sandbox console should be backed by a guest PTY (`ColdBootSpec::tty`).
+    pub tty: bool,
 }
 
 /// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
@@ -67,9 +69,14 @@ pub fn resolve_cold_boot_from_store(
                 envp,
                 execfn,
                 rootfs: None,
+                tty: spec.tty,
             })
         }
-        BlobClass::Index => resolve_image_boot(store, &spec.image, spec.argv, &spec.env),
+        BlobClass::Index => {
+            let mut resolved = resolve_image_boot(store, &spec.image, spec.argv, &spec.env)?;
+            resolved.tty = spec.tty;
+            Ok(resolved)
+        }
     }
 }
 
@@ -112,6 +119,7 @@ pub fn resolve_image_boot(
         envp,
         execfn: resolved_path.into_bytes(),
         rootfs: Some(Arc::new(source)),
+        tty: false,
     })
 }
 
@@ -175,6 +183,7 @@ fn direct_vectors(elf_path: &Path, guest_args: &[OsString]) -> ResolvedColdBoot 
         envp,
         execfn: argv0,
         rootfs: None,
+        tty: false,
     }
 }
 
@@ -340,7 +349,7 @@ mod tests {
             image: elf_id,
             argv: vec!["/bin/spinloop".into(), "--flag".into()],
             env: vec!["A=1".into()],
-            tty: false,
+            tty: true,
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
 
@@ -352,6 +361,7 @@ mod tests {
         );
         assert_eq!(resolved.envp, vec![b"A=1".to_vec()]);
         assert_eq!(resolved.execfn, b"/bin/spinloop".to_vec());
+        assert!(resolved.tty);
     }
 
     #[test]
@@ -381,12 +391,13 @@ mod tests {
             image: ingested.image_id,
             argv: vec![],
             env: vec!["FOO=from_spec".into(), "BAR=2".into()],
-            tty: false,
+            tty: true,
         };
         let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
         let resolved_default = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
         assert!(resolved_default.elf_bytes.is_empty());
         assert!(resolved_default.rootfs.is_some());
+        assert!(resolved_default.tty);
         assert_eq!(
             resolved_default.argv,
             vec![b"/usr/bin/app".to_vec(), b"--default".to_vec()]

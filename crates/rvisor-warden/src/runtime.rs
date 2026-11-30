@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +15,7 @@ use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_fs::CgroupController;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
@@ -26,6 +27,7 @@ use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, Ta
 use rvisor_protocol::{HostArch, JobId, JobTier};
 use rvisor_warden_control::LeaseFence;
 use rvisor_warden_data::{DeadlineBreachEvent, LeaseGuardian, LeaseWatchdogHandle};
+use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group};
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, GuestCpuFeatures,
@@ -33,10 +35,12 @@ use rvisor_warden_snapshot::{
     SnapshotError, SnapshotLineage,
 };
 
+use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost};
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
+    format_blob_id_hex,
 };
 use crate::image::ResolvedColdBoot;
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
@@ -238,8 +242,15 @@ impl LiveSnapshotter {
 }
 
 enum RestoreGuestfsEvent {
-    Resume,
-    Clone { job_id: JobId, epoch: u64 },
+    Resume {
+        job_id: JobId,
+        manifest_hex: String,
+    },
+    Clone {
+        job_id: JobId,
+        epoch: u64,
+        manifest_hex: String,
+    },
 }
 
 /// Default idle wakeup cap for [`LeaseGuardian::spawn_watchdog`] (the watchdog sleeps on a
@@ -256,6 +267,8 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 pub struct RunningSandbox {
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
+    cgroup_controller: Option<Arc<CgroupController>>,
+    host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
     control: TaskControl,
@@ -264,6 +277,7 @@ pub struct RunningSandbox {
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
     tty: Option<TtyHandle>,
+    installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
     lease_guardian: Option<Arc<LeaseGuardian>>,
@@ -910,6 +924,7 @@ impl RunningSandbox {
             data_namespace: fs_override.data_namespace,
             data_lease_guardian: fs_override.data_lease_guardian,
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
+            guest_cgroup_dir: fs_override.guest_cgroup_dir,
             ..SandboxFsConfig::default()
         };
         let fs = match SandboxFs::build(
@@ -931,13 +946,18 @@ impl RunningSandbox {
                 return Err(err);
             }
         };
+        let manifest_hex = format_blob_id_hex(&restored.manifest_id);
         let restore_event = if is_clone {
             RestoreGuestfsEvent::Clone {
                 job_id: restored.effective_job_id,
                 epoch: restored.sandbox_epoch,
+                manifest_hex,
             }
         } else {
-            RestoreGuestfsEvent::Resume
+            RestoreGuestfsEvent::Resume {
+                job_id: restored.effective_job_id,
+                manifest_hex,
+            }
         };
 
         let task_state = match restored.manifest.live_tasks.as_slice() {
@@ -1033,6 +1053,33 @@ impl RunningSandbox {
         let nofile = nofile
             .cur
             .clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
+
+        // Restore `/run/rvisor/*` open FDs, signal registrations, active holds, and
+        // pending transaction state BEFORE applying a potentially lowered `RLIMIT_NOFILE`
+        // and BEFORE `spawn_runner` fires `record_resume` / `on_clone_restore` (Issue #659).
+        if let Some(guestfs_bytes) = restored.manifest.guestfs_state.as_deref() {
+            let _ = fs
+                .fd_table()
+                .set_nofile_limit(rvisor_kernel_fs::MAX_FD_LIMIT);
+            if let Err(err) =
+                fs.restore_guestfs_state(&setup_thread, thread_group, tgid, guestfs_bytes)
+            {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &restored.lazy_backing_files,
+                    &restored.restored_files,
+                    &setup_thread,
+                );
+                fs.teardown(&setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(err));
+            }
+        }
         let _ = fs.fd_table().set_nofile_limit(nofile);
 
         let info = LiveRestoreInfo {
@@ -1137,7 +1184,10 @@ impl RunningSandbox {
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
+        let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
         let guestfs = Arc::clone(fs.guestfs());
+        let cgroup_controller = fs.cgroup_controller().cloned();
+        let host_cgroup_bridge = fs.host_cgroup_bridge().cloned();
         let data_file = fs.data_file().cloned();
         let initial_guardian = data_file.as_ref().and_then(|d| d.guardian().cloned());
 
@@ -1167,15 +1217,35 @@ impl RunningSandbox {
             Arc::clone(&vcpus),
         )));
         // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
-        // (and before spawning the vCPU runner thread). Note: persisting `/run/rvisor/signal`
-        // registrations across snapshot/restore is tracked in #659.
+        // and restoring `GuestFsSnapshotState` (and before spawning the vCPU runner
+        // thread), so restored pending transactions resolve with `resumed`/`cloned`
+        // and guest-registered `/run/rvisor/signal` signals are queued automatically.
         if let Some(ev) = restore_event {
             match ev {
-                RestoreGuestfsEvent::Resume => {
+                RestoreGuestfsEvent::Resume {
+                    job_id,
+                    manifest_hex,
+                } => {
+                    let _ = guestfs.resolve_pending_for_resume(
+                        job_id,
+                        Some(manifest_hex.clone()),
+                        Some(manifest_hex),
+                    );
                     let _ = guestfs.record_resume();
                 }
-                RestoreGuestfsEvent::Clone { job_id, epoch } => {
-                    let _ = guestfs.on_clone_restore(job_id, epoch, None, None);
+                RestoreGuestfsEvent::Clone {
+                    job_id,
+                    epoch,
+                    manifest_hex,
+                } => {
+                    guestfs.apply_clone_identity(job_id, None, None);
+                    let _ = guestfs.resolve_pending_transactions_for_clone(
+                        job_id,
+                        epoch,
+                        Some(manifest_hex.clone()),
+                        Some(manifest_hex),
+                    );
+                    let _ = guestfs.record_clone();
                 }
             }
         }
@@ -1388,6 +1458,8 @@ impl RunningSandbox {
         let mut sandbox = Self {
             quiescence,
             guestfs,
+            cgroup_controller,
+            host_cgroup_bridge,
             data_file,
             exited,
             control,
@@ -1396,6 +1468,7 @@ impl RunningSandbox {
             completed: false,
             live_snapshot,
             tty,
+            installed_gpus,
             guest_tx: None,
             pass_driver: None,
             lease_guardian: None,
@@ -1505,6 +1578,49 @@ impl RunningSandbox {
     /// Read-only accessor to the sandbox's `/run/rvisor` [`GuestFs`] coordinator.
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Live [`CgroupController`] mounted at `/sys/fs/cgroup`.
+    pub fn cgroup_controller(&self) -> Option<&Arc<CgroupController>> {
+        self.cgroup_controller.as_ref()
+    }
+
+    /// Host-to-guest nested cgroup v2 synchronization bridge, if configured or discovered.
+    pub fn host_cgroup_bridge(&self) -> Option<&Arc<HostCgroupBridge>> {
+        self.host_cgroup_bridge.as_ref()
+    }
+
+    /// Tracked GPU bytes (device VRAM + UVM) across attached GPUs, or `0` when none
+    /// or after teardown.
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        self.installed_gpus
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |g| g.tracked_gpu_bytes())
+    }
+
+    /// Pre-lock check for whether the sandbox's current GPU state is eligible for
+    /// GPU checkpointing, returning a human-readable refusal reason if not.
+    ///
+    /// Returns `Ok(())` when no GPUs are attached, and fails closed if a GPU
+    /// sandbox's [`InstalledSandboxGpus`] has already been torn down.
+    pub fn check_gpu_checkpointable(&self) -> Result<(), String> {
+        match &self.installed_gpus {
+            None => Ok(()),
+            Some(weak) => match weak.upgrade() {
+                Some(gpus) => gpus.is_checkpointable(),
+                None => Err("GPU sandbox state is no longer live (torn down)".into()),
+            },
+        }
+    }
+
+    /// Weak handle to the sandbox's installed GPU proxies, if any.
+    ///
+    /// Kept weak so callers such as the control-socket snapshot runner can inspect
+    /// pre-lock GPU checkpointability without extending [`InstalledSandboxGpus`]
+    /// lifetime past `SandboxFs::teardown()`.
+    pub fn installed_gpus_weak(&self) -> Option<Weak<InstalledSandboxGpus>> {
+        self.installed_gpus.clone()
     }
 
     /// Guest-visible `/run/rvisor/data` backend, if configured on this sandbox.
@@ -1623,6 +1739,7 @@ impl RunningSandbox {
             fork_handler,
         )?;
         self.guestfs.set_tx_backend(Arc::clone(&backend) as _);
+        backend.dispatch_pending(&self.guestfs);
         self.guest_tx = Some(handle);
         Ok(backend)
     }

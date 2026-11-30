@@ -5,22 +5,24 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rvisor_protocol::constraints::fields as constraint_fields;
 use rvisor_sdk::{
-    AttachOptions, Client, ClientConfig, CreateCronTriggerRequest, CreateFunctionPoolRequest,
-    CreateSandboxRequest, CreateTenantRequest, CreateWorkflowRequest, CronTrigger, Error,
-    ExecRequest, ForkRequest, FunctionPool, JsonObject, JsonValue, PatchWorkflowRequest,
-    RecordWorkflowStepRequest, SandboxInfo, ServiceAuthMode, ServiceTokenScope, SnapshotMode,
-    SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest, UpdateCronTriggerRequest,
-    UpdateFunctionPoolRequest, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
-    WorkflowDefinition, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus, exit_reason_str,
-    format_job_id, job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
-    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str,
+    ApiVersionInfo, AttachKind, AttachOptions, AttachTicketRequest, AttachTicketResponse, Client,
+    ClientConfig, CreateCronTriggerRequest, CreateFunctionPoolRequest, CreateSandboxRequest,
+    CreateTenantRequest, CreateWorkflowRequest, CronTrigger, Error, ExecRequest, ForkRequest,
+    FunctionPool, GpuRequirement, GuestArch, GuestOs, JobId, JobSchedulingConstraints, JsonObject,
+    JsonValue, PatchWorkflowRequest, RecordWorkflowStepRequest, ResourceRange, SandboxInfo,
+    ServiceAuthMode, ServiceTokenScope, SnapshotMode, SnapshotRequest, StartWorkflowRunRequest,
+    StoreCertificateRequest, UpdateCronTriggerRequest, UpdateFunctionPoolRequest,
+    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, WorkflowDefinition, WorkflowRun,
+    WorkflowRunStatus, WorkflowStepStatus, exit_reason_str, format_job_id, job_runtime_str,
+    job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime, parse_job_tier,
+    parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
 use crate::local::{
-    LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
-    create_api_key_file_if_missing, run_local_smoke,
+    EgressUplinkMode, LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
+    create_api_key_file_if_missing, run_local_smoke, validate_ip_cidr, validate_net_egress_block,
 };
 #[cfg(unix)]
 use crate::shell;
@@ -186,7 +188,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
                 return Ok(EXIT_OK);
             }
             "-V" | "--version" => {
-                println!("rvisor {}", env!("CARGO_PKG_VERSION"));
+                println!("{}", binary_version_line());
                 return Ok(EXIT_OK);
             }
             "--json" => {
@@ -235,6 +237,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
             Ok(EXIT_OK)
         }
         "health" => cmd_health(&mut global, rest),
+        "version" => cmd_version(&mut global, rest),
         "create" => cmd_create(&mut global, rest),
         "ls" | "list" => cmd_ls(&mut global, rest),
         "get" | "inspect" => cmd_get(&mut global, rest),
@@ -243,6 +246,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "exec" => cmd_exec(&mut global, rest),
         "shell" => cmd_shell(&mut global, rest),
         "attach" => cmd_attach(&mut global, rest),
+        "attach-ticket" => cmd_attach_ticket(&mut global, rest),
         "output" => cmd_output(&mut global, rest),
         "snapshot" => cmd_snapshot(&mut global, rest),
         "clone" => cmd_clone(&mut global, rest),
@@ -258,6 +262,10 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "function" | "functions" | "fn" => cmd_function(&mut global, rest),
         "cron" | "crons" => cmd_cron(&mut global, rest),
         "workflow" | "workflows" => cmd_workflow(&mut global, rest),
+        "machines" | "machine" => crate::machines::run(global.json, rest).map_err(|e| CliExit {
+            code: e.code,
+            message: Some(e.message),
+        }),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
         other => Err(CliExit::usage(format!(
@@ -316,14 +324,157 @@ fn cmd_health(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     Ok(EXIT_OK)
 }
 
-fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+fn binary_version_line() -> String {
+    format!("rvisor {}", rvisor_protocol::BINARY_VERSION_TAG)
+}
+
+fn format_version_json(server: &ApiVersionInfo) -> JsonValue {
+    let mut client_obj = JsonObject::new();
+    client_obj.insert(
+        constraint_fields::BINARY_VERSION.into(),
+        JsonValue::from(rvisor_protocol::BINARY_VERSION),
+    );
+    client_obj.insert(
+        constraint_fields::BINARY_VERSION_TAG.into(),
+        JsonValue::from(rvisor_protocol::BINARY_VERSION_TAG),
+    );
+
+    let mut server_obj = match server.to_json_value() {
+        JsonValue::Object(obj) => obj,
+        _ => JsonObject::new(),
+    };
+    if let Some(ref hdr) = server.header_tag {
+        server_obj.insert("header_tag".into(), JsonValue::from(hdr.as_str()));
+    }
+
+    let mut root = JsonObject::new();
+    root.insert("client".into(), JsonValue::Object(client_obj));
+    root.insert("server".into(), JsonValue::Object(server_obj));
+    JsonValue::Object(root)
+}
+
+fn format_version_human(server: &ApiVersionInfo) -> String {
+    let mut server_parts = vec![format!("binary_version={}", server.binary_version)];
+    if let Some(p) = server.protocol_version {
+        server_parts.push(format!("protocol_version={p}"));
+    }
+    if let Some(r) = server.record_version {
+        server_parts.push(format!("record_version={r}"));
+    }
+    if let Some(ref h) = server.header_tag {
+        server_parts.push(format!("header={h}"));
+    }
+    format!(
+        "client: {} (binary_version={})\nserver: {} ({})",
+        rvisor_protocol::BINARY_VERSION_TAG,
+        rvisor_protocol::BINARY_VERSION,
+        server.binary_version_tag,
+        server_parts.join(", ")
+    )
+}
+
+fn cmd_version(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("version");
+            return Ok(EXIT_OK);
+        }
+        if !try_consume_global(args, &mut i, global)? {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `version`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let info = client.version().map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", format_version_json(&info).to_json_string());
+    } else {
+        println!("{}", format_version_human(&info));
+    }
+    Ok(EXIT_OK)
+}
+
+#[derive(Default)]
+struct CreateConstraintFlags {
+    any_set: bool,
+    arch: Option<GuestArch>,
+    os: Option<GuestOs>,
+    cpu_caps: Vec<String>,
+    cpu_perf: Option<u32>,
+    cpu_class: Option<String>,
+    gpu: Option<GpuRequirement>,
+    region: Option<String>,
+    vcpus_millis: Option<u32>,
+    vcpus_millis_limit: Option<u32>,
+    ram_mib: Option<u64>,
+    ram_mib_limit: Option<u64>,
+    disk_mib: Option<u64>,
+    disk_set_by_mib: bool,
+    disk_set_by_gib: bool,
+    sensitive: bool,
+}
+
+fn parse_f64(raw: &str, flag: &str) -> Result<f64, CliExit> {
+    raw.parse::<f64>()
+        .map_err(|_| CliExit::usage(format!("invalid number for {flag}: `{raw}`")))
+}
+
+fn parse_vcpus_millis(raw: &str, flag: &str) -> Result<u32, CliExit> {
+    let val = parse_f64(raw, flag)?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(CliExit::usage(format!(
+            "invalid {flag} `{raw}`: must be finite and > 0"
+        )));
+    }
+    rvisor_protocol::constraints::vcpus_f32_to_millis(val as f32)
+        .map_err(|e| CliExit::usage(format!("invalid {flag} `{raw}`: {e}")))
+}
+
+fn parse_cpu_score_hundredths(raw: &str, flag: &str) -> Result<u32, CliExit> {
+    let val = parse_f64(raw, flag)?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(CliExit::usage(format!(
+            "invalid {flag} `{raw}`: must be finite and > 0"
+        )));
+    }
+    rvisor_protocol::constraints::from_f32_score(val as f32)
+        .map_err(|e| CliExit::usage(format!("invalid {flag} `{raw}`: {e}")))
+}
+
+fn parse_gpu_spec(raw: &str) -> Result<GpuRequirement, CliExit> {
+    let (kind, count) = match raw.split_once(':') {
+        Some((k, c)) => {
+            let count = c.parse::<u16>().map_err(|_| {
+                CliExit::usage(format!(
+                    "invalid GPU count in `--gpu {raw}`: expected `<kind>` or `<kind>:<count>`"
+                ))
+            })?;
+            (k.to_owned(), count)
+        }
+        None => (raw.to_owned(), 1),
+    };
+    let gpu = GpuRequirement { kind, count };
+    gpu.validate().map_err(|e| CliExit::usage(e.to_string()))?;
+    Ok(gpu)
+}
+
+fn parse_create_args(
+    global: &mut GlobalOpts,
+    args: &[String],
+) -> Result<Option<CreateSandboxRequest>, CliExit> {
     let mut req = CreateSandboxRequest::new();
+    let mut cf = CreateConstraintFlags::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_subcommand_help("create");
-                return Ok(EXIT_OK);
+                return Ok(None);
             }
             "--request-id" => {
                 let raw = next_value(args, &mut i, "--request-id")?;
@@ -391,6 +542,104 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
             "--wait" | "--wait-ready" => req.wait_ready = Some(true),
             "--no-wait" => req.wait_ready = Some(false),
+            "--arch" => {
+                let raw = next_value(args, &mut i, "--arch")?;
+                cf.arch = Some(GuestArch::parse(&raw).map_err(|e| CliExit::usage(e.to_string()))?);
+                cf.any_set = true;
+            }
+            "--os" => {
+                let raw = next_value(args, &mut i, "--os")?;
+                cf.os = Some(GuestOs::parse(&raw).map_err(|e| CliExit::usage(e.to_string()))?);
+                cf.any_set = true;
+            }
+            "--cpu-caps" => {
+                let raw = next_value(args, &mut i, "--cpu-caps")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("`--cpu-caps` must not be empty"));
+                }
+                for part in raw.split(',') {
+                    let cap = part.trim();
+                    if cap.is_empty() {
+                        return Err(CliExit::usage(format!(
+                            "invalid --cpu-caps `{raw}`: empty capability entry"
+                        )));
+                    }
+                    cf.cpu_caps.push(cap.to_owned());
+                }
+                cf.any_set = true;
+            }
+            "--cpu-score" | "--cpu-perf" => {
+                let flag = args[i].clone();
+                let raw = next_value(args, &mut i, &flag)?;
+                cf.cpu_perf = Some(parse_cpu_score_hundredths(&raw, &flag)?);
+                cf.any_set = true;
+            }
+            "--cpu" | "--cpu-class" => {
+                let flag = args[i].clone();
+                let raw = next_value(args, &mut i, &flag)?;
+                cf.cpu_class = Some(raw);
+                cf.any_set = true;
+            }
+            "--gpu" => {
+                let raw = next_value(args, &mut i, "--gpu")?;
+                cf.gpu = Some(parse_gpu_spec(&raw)?);
+                cf.any_set = true;
+            }
+            "--region" => {
+                let raw = next_value(args, &mut i, "--region")?;
+                cf.region = Some(raw);
+                cf.any_set = true;
+            }
+            "--vcpus" => {
+                let raw = next_value(args, &mut i, "--vcpus")?;
+                cf.vcpus_millis = Some(parse_vcpus_millis(&raw, "--vcpus")?);
+                cf.any_set = true;
+            }
+            "--vcpus-limit" => {
+                let raw = next_value(args, &mut i, "--vcpus-limit")?;
+                cf.vcpus_millis_limit = Some(parse_vcpus_millis(&raw, "--vcpus-limit")?);
+                cf.any_set = true;
+            }
+            "--ram-mib" => {
+                let raw = next_value(args, &mut i, "--ram-mib")?;
+                cf.ram_mib = Some(parse_u64(&raw, "--ram-mib")?);
+                cf.any_set = true;
+            }
+            "--ram-mib-limit" => {
+                let raw = next_value(args, &mut i, "--ram-mib-limit")?;
+                cf.ram_mib_limit = Some(parse_u64(&raw, "--ram-mib-limit")?);
+                cf.any_set = true;
+            }
+            "--disk-mib" => {
+                if cf.disk_set_by_gib {
+                    return Err(CliExit::usage(
+                        "cannot specify both `--disk-mib` and `--disk-gib`",
+                    ));
+                }
+                let raw = next_value(args, &mut i, "--disk-mib")?;
+                cf.disk_mib = Some(parse_u64(&raw, "--disk-mib")?);
+                cf.disk_set_by_mib = true;
+                cf.any_set = true;
+            }
+            "--disk-gib" => {
+                if cf.disk_set_by_mib {
+                    return Err(CliExit::usage(
+                        "cannot specify both `--disk-mib` and `--disk-gib`",
+                    ));
+                }
+                let raw = next_value(args, &mut i, "--disk-gib")?;
+                let gib = parse_u64(&raw, "--disk-gib")?;
+                let mib = gib
+                    .checked_mul(1024)
+                    .ok_or_else(|| CliExit::usage(format!("`--disk-gib {raw}` overflows MiB")))?;
+                cf.disk_mib = Some(mib);
+                cf.disk_set_by_gib = true;
+                cf.any_set = true;
+            }
+            "--sensitive" => {
+                cf.sensitive = true;
+                cf.any_set = true;
+            }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
                     return Err(CliExit::usage(format!(
@@ -403,6 +652,46 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
         i += 1;
     }
 
+    if cf.any_set {
+        let mut c = JobSchedulingConstraints {
+            arch: cf.arch,
+            cpu_caps: cf.cpu_caps,
+            cpu_perf: cf.cpu_perf,
+            cpu_class: cf.cpu_class,
+            gpu: cf.gpu,
+            region: cf.region,
+            sensitive: cf.sensitive,
+            ..JobSchedulingConstraints::default()
+        };
+        if let Some(os) = cf.os {
+            c.os = os;
+        }
+        c.vcpus_millis = match (cf.vcpus_millis, cf.vcpus_millis_limit) {
+            (Some(req_m), Some(lim_m)) => ResourceRange::burstable(req_m, lim_m),
+            (Some(req_m), None) => ResourceRange::fixed(req_m),
+            (None, Some(lim_m)) => ResourceRange::burstable(c.vcpus_millis.requested, lim_m),
+            (None, None) => c.vcpus_millis,
+        };
+        c.ram_mib = match (cf.ram_mib, cf.ram_mib_limit) {
+            (Some(req_r), Some(lim_r)) => ResourceRange::burstable(req_r, lim_r),
+            (Some(req_r), None) => ResourceRange::fixed(req_r),
+            (None, Some(lim_r)) => ResourceRange::burstable(c.ram_mib.requested, lim_r),
+            (None, None) => c.ram_mib,
+        };
+        if let Some(disk) = cf.disk_mib {
+            c.disk_mib = disk;
+        }
+        req.constraints = Some(c);
+    }
+
+    req.validate().map_err(CliExit::from_sdk)?;
+    Ok(Some(req))
+}
+
+fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(req) = parse_create_args(global, args)? else {
+        return Ok(EXIT_OK);
+    };
     let client = global.build_client()?;
     let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
     print_sandbox(&info, global.json);
@@ -619,9 +908,42 @@ fn cmd_attach(_: &mut GlobalOpts, _: &[String]) -> Result<i32, CliExit> {
 }
 
 #[cfg(unix)]
+fn negotiate_direct_ticket(
+    client: &Client,
+    id: JobId,
+    options: &AttachOptions,
+) -> Result<(), CliExit> {
+    let req = AttachTicketRequest {
+        kind: AttachKind::Pty,
+        offset: options.offset,
+        kill_on_close: options.kill_on_close,
+    };
+    match client.issue_attach_ticket(id, &req) {
+        Ok(ticket) => {
+            eprintln!(
+                "direct attach ticket minted: target={} ({}) expires_at_unix_ms={} fallback={}; using fallback console attach",
+                ticket.target_addr,
+                ticket.target_kind,
+                ticket.expires_at_unix_ms,
+                ticket.fallback_attach_url
+            );
+            Ok(())
+        }
+        Err(Error::NotImplemented { .. }) => {
+            eprintln!(
+                "direct attach tickets are not enabled on this server; falling back to standard console attach"
+            );
+            Ok(())
+        }
+        Err(err) => Err(CliExit::from_console(err)),
+    }
+}
+
+#[cfg(unix)]
 fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut req = CreateSandboxRequest::new().with_wait_ready(true);
     let mut no_tty = false;
+    let mut direct_ticket = false;
     let mut heartbeat_timeout = Some(DEFAULT_HEARTBEAT_TIMEOUT);
     let mut cmd_argv: Option<Vec<String>> = None;
     let mut cmd_env = std::collections::BTreeMap::new();
@@ -672,6 +994,7 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
             }
             "--no-tty" => no_tty = true,
+            "--direct-ticket" => direct_ticket = true,
             "--heartbeat-timeout" => {
                 let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
                 heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
@@ -743,6 +1066,10 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         kill_on_close: true,
         heartbeat_timeout,
     };
+    if direct_ticket && let Err(err) = negotiate_direct_ticket(&client, info.job_id, &options) {
+        ephemeral.terminate();
+        return Err(err);
+    }
     shell::interact(
         &client,
         info.job_id,
@@ -762,6 +1089,7 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
         ..AttachOptions::default()
     };
     let mut no_tty = false;
+    let mut direct_ticket = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -775,6 +1103,7 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
             "--kill-on-close" => options.kill_on_close = true,
             "--no-tty" => no_tty = true,
+            "--direct-ticket" => direct_ticket = true,
             "--heartbeat-timeout" => {
                 let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
                 options.heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
@@ -797,9 +1126,123 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor attach <shard:sequence>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
+    if direct_ticket {
+        negotiate_direct_ticket(&client, id, &options)?;
+    }
     let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
     let raw = !no_tty && shell::stdin_is_tty();
     shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_console)
+}
+
+fn parse_attach_ticket_args(
+    global: &mut GlobalOpts,
+    args: &[String],
+) -> Result<Option<(JobId, AttachTicketRequest)>, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut kind = AttachKind::Pty;
+    let mut offset = 0u64;
+    let mut kill_on_close = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("attach-ticket");
+                return Ok(None);
+            }
+            "--kind" => {
+                let raw = next_value(args, &mut i, "--kind")?;
+                kind = AttachKind::parse(&raw).map_err(|e| CliExit::usage(e.to_string()))?;
+            }
+            "--offset" => {
+                let raw = next_value(args, &mut i, "--offset")?;
+                offset = parse_u64(&raw, "--offset")?;
+            }
+            "--kill-on-close" => kill_on_close = true,
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `attach-ticket`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox attach-ticket <shard:sequence>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    Ok(Some((
+        id,
+        AttachTicketRequest {
+            kind,
+            offset,
+            kill_on_close,
+        },
+    )))
+}
+
+fn format_attach_ticket_json(id: JobId, resp: &AttachTicketResponse) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
+    obj.insert(
+        constraint_fields::ATTACH_TICKET.into(),
+        JsonValue::from(resp.ticket.as_str()),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_TARGET_ADDR.into(),
+        JsonValue::from(resp.target_addr.as_str()),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_TARGET_KIND.into(),
+        JsonValue::from(resp.target_kind.as_str()),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_SESSION_ID.into(),
+        JsonValue::from(resp.session_id.as_str()),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_EXPIRES_AT_UNIX_MS.into(),
+        JsonValue::from(resp.expires_at_unix_ms),
+    );
+    obj.insert(
+        constraint_fields::ATTACH_FALLBACK_ATTACH_URL.into(),
+        JsonValue::from(resp.fallback_attach_url.as_str()),
+    );
+    JsonValue::Object(obj)
+}
+
+fn format_attach_ticket_human(id: JobId, resp: &AttachTicketResponse) -> String {
+    format!(
+        "job_id: {}\ntarget_addr: {}\ntarget_kind: {}\nsession_id: {}\nexpires_at_unix_ms: {}\nfallback_attach_url: {}\nticket: {}",
+        format_job_id(id),
+        resp.target_addr,
+        resp.target_kind,
+        resp.session_id,
+        resp.expires_at_unix_ms,
+        resp.fallback_attach_url,
+        resp.ticket,
+    )
+}
+
+fn cmd_attach_ticket(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some((id, req)) = parse_attach_ticket_args(global, args)? else {
+        return Ok(EXIT_OK);
+    };
+    let client = global.build_client()?;
+    let resp = client
+        .issue_attach_ticket(id, &req)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", format_attach_ticket_json(id, &resp).to_json_string());
+    } else {
+        println!("{}", format_attach_ticket_human(id, &resp));
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
@@ -4188,6 +4631,8 @@ fn parse_local_opts(
     if let Some(ref key) = global.api_key {
         opts.api_key = Some(key.clone());
     }
+    let mut explicit_net = false;
+    let mut explicit_no_net = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -4295,6 +4740,64 @@ fn parse_local_opts(
             "--exit-on-stdin-eof" => {
                 opts.exit_on_stdin_eof = true;
             }
+            "--net" => {
+                explicit_net = true;
+                opts.net = true;
+            }
+            "--no-net" => {
+                explicit_no_net = true;
+                opts.net = false;
+            }
+            "--egress-uplink" => {
+                let raw = next_value(args, &mut i, "--egress-uplink")?;
+                opts.egress_uplink = Some(EgressUplinkMode::parse(&raw).map_err(CliExit::usage)?);
+            }
+            arg if arg.starts_with("--egress-uplink=") => {
+                let raw = &arg["--egress-uplink=".len()..];
+                opts.egress_uplink = Some(EgressUplinkMode::parse(raw).map_err(CliExit::usage)?);
+            }
+            "--egress-uplink-allow" => {
+                let raw = next_value(args, &mut i, "--egress-uplink-allow")?;
+                validate_ip_cidr(&raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-allow: {e}")))?;
+                opts.egress_uplink_allow.push(raw);
+            }
+            arg if arg.starts_with("--egress-uplink-allow=") => {
+                let raw = &arg["--egress-uplink-allow=".len()..];
+                validate_ip_cidr(raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-allow: {e}")))?;
+                opts.egress_uplink_allow.push(raw.to_owned());
+            }
+            "--egress-uplink-deny" => {
+                let raw = next_value(args, &mut i, "--egress-uplink-deny")?;
+                validate_ip_cidr(&raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-deny: {e}")))?;
+                opts.egress_uplink_deny.push(raw);
+            }
+            arg if arg.starts_with("--egress-uplink-deny=") => {
+                let raw = &arg["--egress-uplink-deny=".len()..];
+                validate_ip_cidr(raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-deny: {e}")))?;
+                opts.egress_uplink_deny.push(raw.to_owned());
+            }
+            "--net-tenant" => {
+                let raw = next_value(args, &mut i, "--net-tenant")?;
+                opts.net_tenant = Some(parse_u64(&raw, "--net-tenant")?);
+            }
+            arg if arg.starts_with("--net-tenant=") => {
+                let raw = &arg["--net-tenant=".len()..];
+                opts.net_tenant = Some(parse_u64(raw, "--net-tenant")?);
+            }
+            "--net-egress-block" => {
+                let raw = next_value(args, &mut i, "--net-egress-block")?;
+                validate_net_egress_block(&raw).map_err(CliExit::usage)?;
+                opts.net_egress_blocks.push(raw);
+            }
+            arg if arg.starts_with("--net-egress-block=") => {
+                let raw = &arg["--net-egress-block=".len()..];
+                validate_net_egress_block(raw).map_err(CliExit::usage)?;
+                opts.net_egress_blocks.push(raw.to_owned());
+            }
             "--json" => {
                 global.json = true;
             }
@@ -4306,6 +4809,16 @@ fn parse_local_opts(
         }
         i += 1;
     }
+
+    if explicit_net && explicit_no_net {
+        return Err(CliExit::usage("pass only one of `--net` and `--no-net`"));
+    }
+    if explicit_net && (opts.mode == LocalMode::Sim || opts.worker == WorkerKind::Null) {
+        return Err(CliExit::usage(
+            "worker networking flags (`--net`, `--egress-uplink*`, `--net-tenant`, `--net-egress-block`) require `--worker real` and are not supported with `--worker null` or `--mode sim`",
+        ));
+    }
+    opts.validate_net_options().map_err(CliExit::usage)?;
 
     if let Some(ref path) = opts.api_key_file {
         if opts.api_key.is_some() {
@@ -4492,6 +5005,7 @@ fn print_root_help() {
          \x20 -V, --version                Show version\n\n\
          COMMANDS:\n\
          \x20 health                       Check API health (GET /healthz)\n\
+         \x20 version                      Show client and API binary versions (GET /v1/version)\n\
          \x20 create                       Create or resume a sandbox (POST /v1/sandboxes)\n\
          \x20 ls                           List sandboxes (GET /v1/sandboxes)\n\
          \x20 get <ID>                     Get sandbox details (GET /v1/sandboxes/<id>)\n\
@@ -4500,6 +5014,7 @@ fn print_root_help() {
          \x20 exec <ID> -- <CMD...>        Execute a command in a sandbox (M2+)\n\
          \x20 shell                        Start an ephemeral sandbox and attach this terminal to its console\n\
          \x20 attach <ID>                  Attach this terminal to a running sandbox's console\n\
+         \x20 attach-ticket <ID>           Mint a direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket)\n\
          \x20 output <ID>                  Print what a sandbox has written (GET /v1/sandboxes/<id>/output)\n\
          \x20 snapshot <ID>                Snapshot a sandbox (fork|stop)\n\
          \x20 clone                        Clone a new sandbox from a snapshot manifest digest\n\
@@ -4515,6 +5030,7 @@ fn print_root_help() {
          \x20 function <SUBCMD>            Manage function pools (create|ls|get|update|rm|internal-ls)\n\
          \x20 cron <SUBCMD>                Manage cron triggers (create|ls|get|update|rm|internal-ls)\n\
          \x20 workflow <SUBCMD>            Manage workflow definitions, runs, and durable step checkpoints\n\
+         \x20 machines <SUBCMD>            Inspect Machine Registry, probe host hardware, and run AMI hillclimb (ls|show|cpu-class|check-version|probe|hillclimb)\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\
@@ -4531,6 +5047,7 @@ fn print_root_help() {
 fn print_subcommand_help(cmd: &str) {
     match cmd {
         "health" => println!("Usage: rvisor health [--url URL] [--api-key KEY] [--json]"),
+        "version" => println!("Usage: rvisor version [--url URL] [--api-key KEY] [--json]"),
         "create" => println!(
             "Usage: rvisor create [OPTIONS]\n\n\
              Options:\n\
@@ -4545,11 +5062,26 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --tier <on-demand|spot|batch>           Scheduling tier (default: on-demand)\n\
              \x20 --within-ms <MS>                        Batch start deadline window in ms (required for --tier batch)\n\
              \x20 --preemption-outcome <move|stop|terminate>\n\
-             \x20 --cpu-millis <N>                        CPU allocation in millicores\n\
-             \x20 --memory-mib <N>                        Memory allocation in MiB\n\
+             \x20 --cpu-millis <N>                        Legacy CPU allocation in millicores\n\
+             \x20 --memory-mib <N>                        Legacy memory allocation in MiB\n\
              \x20 --shape-class <N>                       Shape class ID\n\
              \x20 --deadline-unix-ms <MS>                 Request deadline timestamp\n\
-             \x20 --wait | --no-wait                      Wait for readiness (sends ?wait=false for --no-wait)\n\
+             \x20 --name <NAME>                           Optional sandbox name\n\
+             \x20 --wait | --no-wait                      Wait for readiness (sends ?wait=false for --no-wait)\n\n\
+             Scheduling Constraints (#794):\n\
+             \x20 --arch <x86_64|aarch64>                 Target guest CPU architecture\n\
+             \x20 --os <linux>                            Target guest OS (default: linux)\n\
+             \x20 --cpu-caps <CAP1,CAP2>                  Required CPU capabilities (repeatable, comma-separated)\n\
+             \x20 --cpu-score <F64>                       Minimum normalized CPU score (alias: --cpu-perf)\n\
+             \x20 --cpu <CLASS>                           Required CPU microarchitecture class (alias: --cpu-class)\n\
+             \x20 --gpu <KIND[:COUNT]>                    Required GPU kind and optional count (default: 1)\n\
+             \x20 --region <REGION>                       Logical placement region (e.g. us-west)\n\
+             \x20 --vcpus <F64>                           Requested vCPUs (min 0.125)\n\
+             \x20 --vcpus-limit <F64>                     Burst vCPU ceiling (>= --vcpus)\n\
+             \x20 --ram-mib <N>                           Requested RAM in MiB (min 256)\n\
+             \x20 --ram-mib-limit <N>                     Burst RAM ceiling in MiB (>= --ram-mib)\n\
+             \x20 --disk-mib <N> | --disk-gib <N>         Root disk size (min 10240 MiB / 10 GiB)\n\
+             \x20 --sensitive                             Disallow CPU/RAM bursting (limit must equal requested)\n\
              \x20 --json                                  Emit JSON output"
         ),
         "ls" | "list" => println!("Usage: rvisor ls [--url URL] [--api-key KEY] [--json]"),
@@ -4579,6 +5111,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --cpu-millis <N>            CPU allocation in millicores\n\
              \x20 --memory-mib <N>            Memory allocation in MiB\n\
              \x20 --no-tty                    Leave the local terminal in line mode and request `tty=false`\n\
+             \x20 --direct-ticket             Mint a direct attach ticket before attaching (falls back to standard console attach)\n\
              \x20 --heartbeat-timeout <SECS>  Give up on a server that sends heartbeats once it is silent this long\n\
              \x20                             (default 10, 0 = never); a server that sends none is never given up on\n\n\
              Escape (raw mode only): `~.` at the start of a line ends the session and terminates the\n\
@@ -4586,11 +5119,17 @@ fn print_subcommand_help(cmd: &str) {
              or left with `~.`."
         ),
         "attach" => println!(
-            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty] [--heartbeat-timeout SECS]\n\n\
+            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty] [--direct-ticket] [--heartbeat-timeout SECS]\n\n\
              Attaches this terminal to the console of a running sandbox and exits with the status\n\
              of its main process. The sandbox is left alone when the command ends first, unless\n\
-             --kill-on-close is given. --offset replays output from that byte offset. In raw mode\n\
-             `~.` at the start of a line detaches (exit 255) and `~~` sends one `~`."
+             --kill-on-close is given. --offset replays output from that byte offset. --direct-ticket\n\
+             requests a direct attach ticket first and falls back to the standard console attach URL.\n\
+             In raw mode `~.` at the start of a line detaches (exit 255) and `~~` sends one `~`."
+        ),
+        "attach-ticket" => println!(
+            "Usage: rvisor sandbox attach-ticket <shard:sequence> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]\n\n\
+             Mints a short-lived direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket).\n\
+             Prints target_addr, target_kind, session_id, expires_at_unix_ms, fallback_attach_url, and ticket."
         ),
         "output" => println!(
             "Usage: rvisor output <shard:sequence> [--offset N] [--json]\n\n\
@@ -4715,6 +5254,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor workflow run-cancel <NAME> <RUN_ID> [--tenant-id <ID>] [--json]\n\
              \x20 rvisor workflow step <NAME> <RUN_ID> <STEP_KEY> --status pending|running|succeeded|failed [--output-digest <64-HEX>] [--error <TEXT>] [--attempt <N>] [--complete-run succeeded|failed] [--tenant-id <ID>] [--json]"
         ),
+        "machines" | "machine" => crate::machines::print_help(),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\
@@ -4742,6 +5282,13 @@ fn print_subcommand_help(cmd: &str) {
              \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
+             \x20 --net                        Enable virtual-switch networking on --worker real (default: enabled)\n\
+             \x20 --no-net                     Disable virtual-switch networking on --worker real\n\
+             \x20 --egress-uplink <none|host>  Internet egress uplink mode on --worker real (default: host)\n\
+             \x20 --egress-uplink-allow <CIDR> CIDR permitted by host egress uplink (repeatable; requires --egress-uplink host)\n\
+             \x20 --egress-uplink-deny <CIDR>  CIDR denied by host egress uplink (repeatable; requires --egress-uplink host)\n\
+             \x20 --net-tenant <U64>           Default network tenant ID forwarded to rvisor-worker --net-tenant\n\
+             \x20 --net-egress-block <IP:P:N>  Egress port block forwarded to rvisor-worker --net-egress-block (repeatable)\n\
              \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
              \x20 --json                       Emit JSON output (for `local smoke`)"
         ),
@@ -4780,5 +5327,420 @@ mod tests {
                 .expect_err("expected usage error");
             assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_local_net_flags_defaults_and_forwarding() {
+        let mut global = GlobalOpts::default();
+        let default_opts = parse_local_opts(&mut global, &s(&[]), "local up")
+            .unwrap()
+            .unwrap();
+        assert!(default_opts.net);
+        assert_eq!(
+            default_opts.effective_egress_uplink(),
+            Some(EgressUplinkMode::Host)
+        );
+
+        let no_net = parse_local_opts(&mut global, &s(&["--no-net"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert!(!no_net.net);
+        assert_eq!(no_net.effective_egress_uplink(), None);
+
+        let uplink_none = parse_local_opts(
+            &mut global,
+            &s(&["--net", "--egress-uplink", "none"]),
+            "local smoke",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(uplink_none.net);
+        assert_eq!(
+            uplink_none.effective_egress_uplink(),
+            Some(EgressUplinkMode::None)
+        );
+
+        let full = parse_local_opts(
+            &mut global,
+            &s(&[
+                "--mode",
+                "real",
+                "--worker",
+                "real",
+                "--egress-uplink=host",
+                "--egress-uplink-allow",
+                "10.0.0.0/8",
+                "--egress-uplink-allow=2001:db8::/32",
+                "--egress-uplink-deny",
+                "169.254.169.254/32",
+                "--egress-uplink-deny=100.64.0.0/10",
+                "--net-tenant=7",
+                "--net-egress-block",
+                "198.51.100.1:40000:64",
+                "--net-egress-block=198.51.100.2:41000:32",
+            ]),
+            "local up",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(full.net);
+        assert_eq!(full.egress_uplink, Some(EgressUplinkMode::Host));
+        assert_eq!(
+            full.egress_uplink_allow,
+            vec!["10.0.0.0/8", "2001:db8::/32"]
+        );
+        assert_eq!(
+            full.egress_uplink_deny,
+            vec!["169.254.169.254/32", "100.64.0.0/10"]
+        );
+        assert_eq!(full.net_tenant, Some(7));
+        assert_eq!(
+            full.net_egress_blocks,
+            vec!["198.51.100.1:40000:64", "198.51.100.2:41000:32"]
+        );
+
+        // Default --mode sim and --worker null with no explicit net flags succeed.
+        assert!(
+            parse_local_opts(&mut global, &s(&["--mode", "sim"]), "local up")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            parse_local_opts(
+                &mut global,
+                &s(&["--mode", "real", "--worker", "null"]),
+                "local up"
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn parse_local_net_flags_rejects_invalid_combinations() {
+        let mut global = GlobalOpts::default();
+        let cases: &[&[&str]] = &[
+            &["--net", "--no-net"],
+            &["--no-net", "--egress-uplink", "host"],
+            &["--no-net", "--egress-uplink-allow", "1.2.3.4/32"],
+            &["--no-net", "--egress-uplink-deny", "10.0.0.0/8"],
+            &["--no-net", "--net-tenant", "1"],
+            &["--no-net", "--net-egress-block", "198.51.100.1:40000:16"],
+            &[
+                "--egress-uplink",
+                "none",
+                "--egress-uplink-allow",
+                "1.2.3.4/32",
+            ],
+            &[
+                "--egress-uplink",
+                "none",
+                "--egress-uplink-deny",
+                "10.0.0.0/8",
+            ],
+            &["--egress-uplink", "bogus"],
+            &["--egress-uplink-allow", "not-a-cidr"],
+            &["--egress-uplink-deny", "1.2.3.4/33"],
+            &["--net-tenant", "not-a-u64"],
+            &["--net-egress-block", "198.51.100.1:40000:0"],
+            &["--net-egress-block", "bad"],
+            &["--worker", "null", "--net"],
+            &["--worker", "null", "--egress-uplink", "host"],
+            &["--worker", "null", "--net-tenant", "1"],
+            &["--mode", "sim", "--net"],
+            &["--mode", "sim", "--egress-uplink", "host"],
+            &["--mode", "sim", "--egress-uplink-allow", "1.2.3.4/32"],
+        ];
+        for bad in cases {
+            let err = parse_local_opts(&mut global, &s(bad), "local up")
+                .expect_err(&format!("expected usage error for {bad:?}"));
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn binary_version_tag_format_and_dispatch() {
+        assert_eq!(
+            binary_version_line(),
+            format!("rvisor {}", rvisor_protocol::BINARY_VERSION_TAG)
+        );
+        assert_eq!(dispatch(&s(&["-V"])).unwrap(), EXIT_OK);
+        assert_eq!(dispatch(&s(&["--version"])).unwrap(), EXIT_OK);
+    }
+
+    #[test]
+    fn version_output_formatting() {
+        let info = ApiVersionInfo {
+            binary_version: 1,
+            binary_version_tag: "v1".into(),
+            protocol_version: Some(1),
+            record_version: Some(2),
+            header_tag: Some("v1".into()),
+        };
+        let json = format_version_json(&info);
+        let root = json.as_object().expect("root object");
+        let client = root.get("client").and_then(JsonValue::as_object).unwrap();
+        assert_eq!(
+            client.get("binary_version").and_then(JsonValue::as_u64),
+            Some(rvisor_protocol::BINARY_VERSION)
+        );
+        assert_eq!(
+            client.get("binary_version_tag").and_then(JsonValue::as_str),
+            Some(rvisor_protocol::BINARY_VERSION_TAG)
+        );
+        let server = root.get("server").and_then(JsonValue::as_object).unwrap();
+        assert_eq!(
+            server.get("binary_version_tag").and_then(JsonValue::as_str),
+            Some("v1")
+        );
+        assert_eq!(
+            server.get("protocol_version").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            server.get("record_version").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            server.get("header_tag").and_then(JsonValue::as_str),
+            Some("v1")
+        );
+
+        let human = format_version_human(&info);
+        assert!(human.contains("client: v1"));
+        assert!(human.contains("server: v1"));
+        assert!(human.contains("protocol_version=1"));
+        assert!(human.contains("record_version=2"));
+    }
+
+    #[test]
+    fn create_constraints_parse_all_valid_flags() {
+        let mut global = GlobalOpts::default();
+        let req = parse_create_args(
+            &mut global,
+            &s(&[
+                "--arch",
+                "x86_64",
+                "--os",
+                "linux",
+                "--cpu-caps",
+                "avx2,fma",
+                "--cpu-caps",
+                "avx512f",
+                "--cpu-score",
+                "1.75",
+                "--cpu",
+                "zen5",
+                "--gpu",
+                "h100:2",
+                "--region",
+                "us-west",
+                "--vcpus",
+                "1.5",
+                "--vcpus-limit",
+                "4.0",
+                "--ram-mib",
+                "512",
+                "--ram-mib-limit",
+                "2048",
+                "--disk-gib",
+                "20",
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        let c = req.constraints.expect("constraints populated");
+        assert_eq!(c.arch, Some(GuestArch::X86_64));
+        assert_eq!(c.os, GuestOs::Linux);
+        assert_eq!(c.cpu_caps, vec!["avx2", "fma", "avx512f"]);
+        assert_eq!(c.cpu_perf, Some(175));
+        assert_eq!(c.cpu_class.as_deref(), Some("zen5"));
+        assert_eq!(
+            c.gpu,
+            Some(GpuRequirement {
+                kind: "h100".into(),
+                count: 2
+            })
+        );
+        assert_eq!(c.region.as_deref(), Some("us-west"));
+        assert_eq!(c.vcpus_millis, ResourceRange::burstable(1500, 4000));
+        assert_eq!(c.ram_mib, ResourceRange::burstable(512, 2048));
+        assert_eq!(c.disk_mib, 20_480);
+        assert!(!c.sensitive);
+
+        // Aliases, default GPU count, fixed sensitive, and limit-before-request order.
+        let req2 = parse_create_args(
+            &mut global,
+            &s(&[
+                "--arch",
+                "aarch64",
+                "--cpu-perf",
+                "1.25",
+                "--cpu-class",
+                "graviton4",
+                "--gpu",
+                "l4",
+                "--vcpus-limit",
+                "2.0",
+                "--vcpus",
+                "2.0",
+                "--ram-mib-limit",
+                "1024",
+                "--ram-mib",
+                "1024",
+                "--disk-mib",
+                "16384",
+                "--sensitive",
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        let c2 = req2.constraints.expect("constraints populated");
+        assert_eq!(c2.arch, Some(GuestArch::Aarch64));
+        assert_eq!(c2.cpu_perf, Some(125));
+        assert_eq!(c2.cpu_class.as_deref(), Some("graviton4"));
+        assert_eq!(
+            c2.gpu,
+            Some(GpuRequirement {
+                kind: "l4".into(),
+                count: 1
+            })
+        );
+        assert_eq!(c2.vcpus_millis, ResourceRange::fixed(2000));
+        assert_eq!(c2.ram_mib, ResourceRange::fixed(1024));
+        assert_eq!(c2.disk_mib, 16_384);
+        assert!(c2.sensitive);
+
+        // Legacy create without #794 flags leaves constraints as None.
+        let legacy = parse_create_args(
+            &mut global,
+            &s(&["--cpu-millis", "500", "--memory-mib", "256"]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(legacy.constraints.is_none());
+        assert_eq!(legacy.cpu_millis, Some(500));
+        assert_eq!(legacy.memory_mib, Some(256));
+    }
+
+    #[test]
+    fn create_constraints_reject_invalid_edge_cases() {
+        let cases: &[&[&str]] = &[
+            &["--arch", "arm64"],
+            &["--os", "windows"],
+            &["--cpu-caps", ""],
+            &["--cpu-caps", "avx2,"],
+            &["--cpu-caps", "avx2,avx2"],
+            &["--cpu-score", "0"],
+            &["--cpu-score", "-1.5"],
+            &["--cpu-score", "NaN"],
+            &["--cpu-score", "0.001"],
+            &["--cpu-class", "bad class!"],
+            &["--gpu", ""],
+            &["--gpu", "h100:0"],
+            &["--gpu", "h100:abc"],
+            &["--gpu", ":2"],
+            &["--region", "US-WEST"],
+            &["--region", "-west"],
+            &["--vcpus", "0"],
+            &["--vcpus", "-1"],
+            &["--vcpus", "0.05"],
+            &["--vcpus", "2.0", "--vcpus-limit", "1.0"],
+            &["--ram-mib", "64"],
+            &["--ram-mib", "512", "--ram-mib-limit", "256"],
+            &["--disk-mib", "1024"],
+            &["--disk-gib", "5"],
+            &["--disk-mib", "10240", "--disk-gib", "10"],
+            &["--sensitive", "--vcpus", "1.0", "--vcpus-limit", "2.0"],
+            &["--sensitive", "--ram-mib", "512", "--ram-mib-limit", "1024"],
+            &["--cpu-millis", "500", "--vcpus", "1.0"],
+            &["--memory-mib", "512", "--ram-mib", "512"],
+        ];
+        for bad in cases {
+            let mut global = GlobalOpts::default();
+            let err = parse_create_args(&mut global, &s(bad))
+                .expect_err(&format!("expected usage error for {bad:?}"));
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}, err={err:?}");
+        }
+    }
+
+    #[test]
+    fn attach_ticket_parse_and_format() {
+        let mut global = GlobalOpts::default();
+        let (id, req) = parse_attach_ticket_args(&mut global, &s(&["0:42"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, JobId::new(0, 42));
+        assert_eq!(req.kind, AttachKind::Pty);
+        assert_eq!(req.offset, 0);
+        assert!(!req.kill_on_close);
+        assert!(!global.json);
+
+        let (id2, req2) = parse_attach_ticket_args(
+            &mut global,
+            &s(&[
+                "1:7",
+                "--kind",
+                "exec",
+                "--offset",
+                "128",
+                "--kill-on-close",
+                "--json",
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id2, JobId::new(1, 7));
+        assert_eq!(req2.kind, AttachKind::Exec);
+        assert_eq!(req2.offset, 128);
+        assert!(req2.kill_on_close);
+        assert!(global.json);
+
+        for bad in [
+            &[][..],
+            &["not-a-job-id"][..],
+            &["0:1", "--kind", "bogus"][..],
+            &["0:1", "--ttl-secs", "30"][..],
+            &["0:1", "extra"][..],
+        ] {
+            let mut g = GlobalOpts::default();
+            let err = parse_attach_ticket_args(&mut g, &s(bad))
+                .expect_err(&format!("expected usage error for {bad:?}"));
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
+
+        let resp = AttachTicketResponse {
+            ticket: "tok-abc123".into(),
+            target_addr: "127.0.0.1:7443".into(),
+            target_kind: rvisor_sdk::AttachTargetKind::Worker,
+            session_id: "0123456789abcdef0123456789abcdef".into(),
+            expires_at_unix_ms: 1_700_000_000_000,
+            fallback_attach_url: "/v1/sandboxes/0:42/attach".into(),
+        };
+        let json = format_attach_ticket_json(JobId::new(0, 42), &resp);
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.get("job_id").and_then(JsonValue::as_str), Some("0:42"));
+        assert_eq!(
+            obj.get("ticket").and_then(JsonValue::as_str),
+            Some("tok-abc123")
+        );
+        assert_eq!(
+            obj.get("target_addr").and_then(JsonValue::as_str),
+            Some("127.0.0.1:7443")
+        );
+        assert_eq!(
+            obj.get("target_kind").and_then(JsonValue::as_str),
+            Some("worker")
+        );
+        assert_eq!(
+            obj.get("fallback_attach_url").and_then(JsonValue::as_str),
+            Some("/v1/sandboxes/0:42/attach")
+        );
+
+        let human = format_attach_ticket_human(JobId::new(0, 42), &resp);
+        assert!(human.contains("job_id: 0:42"));
+        assert!(human.contains("target_addr: 127.0.0.1:7443"));
+        assert!(human.contains("fallback_attach_url: /v1/sandboxes/0:42/attach"));
+        assert!(human.contains("ticket: tok-abc123"));
     }
 }
