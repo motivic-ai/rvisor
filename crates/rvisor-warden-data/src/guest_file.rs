@@ -559,7 +559,9 @@ impl DataFile {
         Ok(file)
     }
 
-    /// Construct an unscoped [`DataFile`] backed by `socket` without creating a directory entry.
+    /// Construct an unscoped [`DataFile`] backed by the host Unix socket at `socket`, without
+    /// creating a directory entry. Intended for callers (such as `rvisor-warden`) that attach the
+    /// node into an already-mounted [`rvisor_warden_guestfs::GuestFs`] tree.
     pub fn new(vfs: &Vfs, socket: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
         Self::build(vfs, socket.into(), None)
     }
