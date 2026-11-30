@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::JobId;
 use rvisor_warden_gpu::abi::{DriverAbi, DriverSupportStatus, DriverVersion};
 use rvisor_warden_gpu::inventory::{DeviceNode, NvidiaGpu, NvidiaHost, host_gpu_inventory};
+use rvisor_warden_gpu::nvidia::GpuUuid;
 use rvisor_warden_gpu::scrub::GpuSlotKey;
 
 #[cfg(target_os = "linux")]
@@ -225,10 +226,14 @@ pub struct GpuBrokerConfig {
     pub broker_gid: u32,
     /// Maximum time to wait for the broker's `READY` line after `spawn()`.
     pub ready_timeout: Duration,
+    /// Optional absolute host directory containing host-matching NVIDIA userspace
+    /// libraries and tools passed to `rvisor-warden --nvidia-driver-layer <dir>`.
+    pub nvidia_driver_layer: Option<PathBuf>,
 }
 
 impl GpuBrokerConfig {
-    /// Create a configuration with `sysfs_root = "/"` and [`DEFAULT_BROKER_READY_TIMEOUT`].
+    /// Create a configuration with `sysfs_root = "/"`, [`DEFAULT_BROKER_READY_TIMEOUT`],
+    /// and `nvidia_driver_layer = None`.
     pub fn new(
         cgroup_parent: impl Into<PathBuf>,
         state_dir: impl Into<PathBuf>,
@@ -244,6 +249,7 @@ impl GpuBrokerConfig {
             broker_uid,
             broker_gid,
             ready_timeout: DEFAULT_BROKER_READY_TIMEOUT,
+            nvidia_driver_layer: None,
         }
     }
 }
@@ -255,10 +261,12 @@ pub struct WardenGpuFlags {
     pub broker_socket: PathBuf,
     /// `--nvidia-driver <abi_profile_version>` (e.g. `580.196.11`), `None` for `/dev/dxg`.
     pub nvidia_driver: Option<String>,
-    /// Repeatable `--nvidia-gpu minor=...,id=...,uuid=...,pci=...[,pci-id=...][,vram=...][,model=...]`
+    /// Repeatable `--nvidia-gpu minor=...,id=...,uuid=...,pci=...[,pci-id=...][,vram=...][,model=...][,guest-uuid=...][,guest-pci=...][,mig=...]`
     pub nvidia_gpus: Vec<String>,
     /// Optional `--nvidia-dev-dir <dir>` when non-default.
     pub nvidia_dev_dir: Option<PathBuf>,
+    /// Optional `--nvidia-driver-layer <dir>` for staging host-matching NVIDIA userspace libraries.
+    pub nvidia_driver_layer: Option<PathBuf>,
     /// Optional repeatable `--dxg-adapter <high:low>`.
     pub dxg_adapters: Vec<String>,
 }
@@ -283,6 +291,10 @@ impl WardenGpuFlags {
         {
             args.push("--nvidia-dev-dir".to_owned());
             args.push(dev_dir.to_string_lossy().into_owned());
+        }
+        if let Some(ref driver_layer) = self.nvidia_driver_layer {
+            args.push("--nvidia-driver-layer".to_owned());
+            args.push(driver_layer.to_string_lossy().into_owned());
         }
         for adapter in &self.dxg_adapters {
             args.push("--dxg-adapter".to_owned());
@@ -310,6 +322,13 @@ pub struct GpuBrokerHandle {
     pub socket_path: PathBuf,
     pub device_rules: Vec<DeviceRule>,
     pub warden_flags: WardenGpuFlags,
+    /// Whether the assigned GPU configuration is eligible for GPU checkpointing
+    /// (`false` if any assigned slot is a MIG slice or `/dev/dxg`, `true` for
+    /// compute-only whole NVIDIA GPUs).
+    pub is_checkpointable: bool,
+    /// Initial live tracked VRAM exposure bytes at broker launch (`0` until live
+    /// guest allocations are reported via `WorkerShared::update_job_gpu_bytes`).
+    pub initial_gpu_bytes: u64,
 }
 
 /// Result of cleaning up one orphaned broker record during worker restart reconciliation.
@@ -485,7 +504,14 @@ fn validate_pci_bus_location(bus: &str) -> bool {
         && u8::from_str_radix(func, 16).is_ok()
 }
 
-fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, GpuBrokerError> {
+/// Format one `--nvidia-gpu` flag value matching `rvisor-warden` / `SandboxGpus` syntax:
+/// `minor=<n>,id=<id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=...][,vram=...][,model=...][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>]`.
+pub fn format_nvidia_gpu_spec(
+    gpu: &NvidiaGpu,
+    slot: &GpuSlotKey,
+    guest_uuid: Option<GpuUuid>,
+    guest_pci: Option<&str>,
+) -> Result<String, GpuBrokerError> {
     if gpu.device.minor >= 255 {
         return Err(GpuBrokerError::MissingGpuMetadata {
             minor: gpu.device.minor,
@@ -496,6 +522,14 @@ fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, 
         return Err(GpuBrokerError::MissingGpuMetadata {
             minor: gpu.device.minor,
             field: "pci",
+        });
+    }
+    if let Some(gp) = guest_pci
+        && (gp.is_empty() || !validate_pci_bus_location(gp))
+    {
+        return Err(GpuBrokerError::MissingGpuMetadata {
+            minor: gpu.device.minor,
+            field: "guest-pci",
         });
     }
     let rm_gpu_id = gpu.rm_gpu_id.unwrap_or(gpu.device.minor);
@@ -516,7 +550,20 @@ fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, 
         let sanitized = gpu.model.replace(',', " ");
         spec.push_str(&format!(",model={sanitized}"));
     }
+    if let Some(gu) = guest_uuid {
+        spec.push_str(&format!(",guest-uuid={gu}"));
+    }
+    if let Some(gp) = guest_pci {
+        spec.push_str(&format!(",guest-pci={gp}"));
+    }
+    if let (Some(gi), Some(ci)) = (slot.mig_gi_id, slot.mig_ci_id) {
+        spec.push_str(&format!(",mig={gi}:{ci}"));
+    }
     Ok(spec)
+}
+
+fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, GpuBrokerError> {
+    format_nvidia_gpu_spec(gpu, slot, None, None)
 }
 
 fn device_rules_for_nodes(nodes: &[DeviceNode]) -> Vec<DeviceRule> {
@@ -609,6 +656,29 @@ impl GpuBrokerManager {
         &self.config
     }
 
+    /// Alias for [`Self::prepare_and_spawn`] matching the supervisor lifecycle naming.
+    pub fn spawn_for_job(
+        &self,
+        job_id: JobId,
+        slots: &[GpuSlotKey],
+    ) -> Result<GpuBrokerHandle, GpuBrokerError> {
+        self.prepare_and_spawn(job_id, slots)
+    }
+
+    /// Cleanly stop/clean up any previous confined broker for `job_id` (waiting for
+    /// child exit and cgroup teardown) and spawn a fresh confined broker for `slots`.
+    ///
+    /// Used when a warden launch fails before `Ready` so a retry always attaches to a
+    /// freshly initialized broker.
+    pub fn restart_for_job(
+        &self,
+        job_id: JobId,
+        slots: &[GpuSlotKey],
+    ) -> Result<GpuBrokerHandle, GpuBrokerError> {
+        let _ = self.cleanup_job(job_id)?;
+        self.prepare_and_spawn(job_id, slots)
+    }
+
     /// Resolve host GPU inventory, create a per-job device cgroup, spawn an unprivileged
     /// `gpuio` broker inside it, wait for `READY`, persist its state, and return the handle
     /// plus exact `#489` [`WardenGpuFlags`].
@@ -628,55 +698,62 @@ impl GpuBrokerManager {
             host_gpu_inventory(&self.config.sysfs_root).map_err(GpuBrokerError::InventoryRead)?;
 
         let socket_path = self.socket_path(job_id);
-        let (device_nodes, warden_flags) = if let Some(ref mut nv) = inventory.nvidia {
-            check_nvidia_gpu_errors(nv, slots)?;
-            // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
-            let _ = nv.populate_driver_details();
+        let (device_nodes, warden_flags, is_checkpointable) =
+            if let Some(ref mut nv) = inventory.nvidia {
+                check_nvidia_gpu_errors(nv, slots)?;
+                // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
+                let _ = nv.populate_driver_details();
 
-            let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
-            let nodes = nv
-                .broker_nodes(slots)
-                .map_err(GpuBrokerError::BrokerNodes)?;
+                let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
+                let nodes = nv
+                    .broker_nodes(slots)
+                    .map_err(GpuBrokerError::BrokerNodes)?;
 
-            let mut seen_minors = HashSet::new();
-            let mut nvidia_gpus = Vec::new();
-            for slot in slots {
-                if !seen_minors.insert(slot.host_minor) {
-                    continue;
+                let mut seen_minors = HashSet::new();
+                let mut nvidia_gpus = Vec::new();
+                for slot in slots {
+                    if !seen_minors.insert(slot.host_minor) {
+                        continue;
+                    }
+                    let gpu = nv
+                        .gpus
+                        .iter()
+                        .find(|g| g.device.minor == slot.host_minor)
+                        .ok_or_else(|| {
+                            GpuBrokerError::BrokerNodes(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("no GPU with minor {}", slot.host_minor),
+                            ))
+                        })?;
+                    nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
                 }
-                let gpu = nv
-                    .gpus
-                    .iter()
-                    .find(|g| g.device.minor == slot.host_minor)
-                    .ok_or_else(|| {
-                        GpuBrokerError::BrokerNodes(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("no GPU with minor {}", slot.host_minor),
-                        ))
-                    })?;
-                nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
-            }
 
-            let flags = WardenGpuFlags {
-                broker_socket: socket_path.clone(),
-                nvidia_driver: Some(driver_profile),
-                nvidia_gpus,
-                nvidia_dev_dir: None,
-                dxg_adapters: Vec::new(),
+                let is_checkpointable = slots
+                    .iter()
+                    .all(|s| s.mig_gi_id.is_none() && s.mig_ci_id.is_none());
+
+                let flags = WardenGpuFlags {
+                    broker_socket: socket_path.clone(),
+                    nvidia_driver: Some(driver_profile),
+                    nvidia_gpus,
+                    nvidia_dev_dir: None,
+                    nvidia_driver_layer: self.config.nvidia_driver_layer.clone(),
+                    dxg_adapters: Vec::new(),
+                };
+                (nodes, flags, is_checkpointable)
+            } else if let Some(dxg_node) = inventory.dxg {
+                let flags = WardenGpuFlags {
+                    broker_socket: socket_path.clone(),
+                    nvidia_driver: None,
+                    nvidia_gpus: Vec::new(),
+                    nvidia_dev_dir: None,
+                    nvidia_driver_layer: None,
+                    dxg_adapters: Vec::new(),
+                };
+                (vec![dxg_node], flags, false)
+            } else {
+                return Err(GpuBrokerError::NoGpuBackend);
             };
-            (nodes, flags)
-        } else if let Some(dxg_node) = inventory.dxg {
-            let flags = WardenGpuFlags {
-                broker_socket: socket_path.clone(),
-                nvidia_driver: None,
-                nvidia_gpus: Vec::new(),
-                nvidia_dev_dir: None,
-                dxg_adapters: Vec::new(),
-            };
-            (vec![dxg_node], flags)
-        } else {
-            return Err(GpuBrokerError::NoGpuBackend);
-        };
 
         let rules = device_rules_for_nodes(&device_nodes);
         let cgroup_name = cgroup_name_for_job(job_id);
@@ -769,6 +846,8 @@ impl GpuBrokerManager {
             socket_path,
             device_rules: rules,
             warden_flags,
+            is_checkpointable,
+            initial_gpu_bytes: 0,
         })
     }
 
@@ -1157,5 +1236,102 @@ fn wait_for_broker_ready(child: &mut Child, timeout: Duration) -> Result<(), Gpu
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_warden_gpu::inventory::parse_gpu_uuid;
+    use rvisor_warden_gpu::sandbox::{GpuFlags, SandboxDevices};
+
+    fn sample_gpu(minor: u32, uuid: GpuUuid) -> NvidiaGpu {
+        NvidiaGpu {
+            bus_location: "0000:01:00.0".into(),
+            model: "NVIDIA H100 80GB HBM3".into(),
+            uuid: Some(uuid),
+            pci_vendor_id: Some(0x10de),
+            pci_device_id: Some(0x2330),
+            pci_subsystem_vendor_id: None,
+            pci_subsystem_device_id: None,
+            vram_bytes: Some(80 * 1024 * 1024 * 1024),
+            rm_gpu_id: Some(0x100),
+            excluded: false,
+            device: DeviceNode {
+                path: PathBuf::from(format!("/dev/nvidia{minor}")),
+                major: 195,
+                minor,
+                present: true,
+            },
+            caps: Vec::new(),
+            mig_slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn warden_gpu_flags_format_mig_guest_identity_and_driver_layer() {
+        let host_uuid = parse_gpu_uuid("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let guest_uuid = parse_gpu_uuid("GPU-a1a2a3a4-a5a6-a7a8-a9aa-abacadaeafb0").unwrap();
+        let gpu = sample_gpu(0, host_uuid);
+        let mig_slot = GpuSlotKey::mig_slice(0, host_uuid, 2, 1);
+
+        let spec = format_nvidia_gpu_spec(&gpu, &mig_slot, Some(guest_uuid), Some("0000:00:04.0"))
+            .expect("format mig spec");
+        assert!(spec.contains("pci=0000:01:00.0"), "{spec}");
+        assert!(
+            spec.contains("guest-uuid=GPU-a1a2a3a4-a5a6-a7a8-a9aa-abacadaeafb0"),
+            "{spec}"
+        );
+        assert!(spec.contains("guest-pci=0000:00:04.0"), "{spec}");
+        assert!(spec.contains("mig=2:1"), "{spec}");
+
+        let flags = WardenGpuFlags {
+            broker_socket: PathBuf::from("/run/rvisor/gpuio.sock"),
+            nvidia_driver: Some("580.196.11".into()),
+            nvidia_gpus: vec![spec],
+            nvidia_dev_dir: None,
+            nvidia_driver_layer: Some(PathBuf::from("/var/lib/rvisor/nvidia-580")),
+            dxg_adapters: Vec::new(),
+        };
+        let args = flags.to_args();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--nvidia-driver-layer" && w[1] == "/var/lib/rvisor/nvidia-580"),
+            "missing --nvidia-driver-layer in {args:?}"
+        );
+
+        let mut parsed = GpuFlags::default();
+        for pair in args.as_chunks::<2>().0 {
+            parsed.set(&pair[0], pair[1].clone()).unwrap();
+        }
+        let resolved = parsed.resolve().unwrap().unwrap();
+        assert_eq!(
+            resolved.driver_layer(),
+            Some(Path::new("/var/lib/rvisor/nvidia-580"))
+        );
+        let SandboxDevices::Nvidia { gpus, .. } = resolved.devices else {
+            panic!("expected NVIDIA devices");
+        };
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].guest_uuid, Some(guest_uuid));
+        let gp = gpus[0].guest_pci.expect("guest_pci");
+        assert_eq!((gp.domain, gp.bus, gp.slot, gp.function), (0, 0, 4, 0));
+        let mig = gpus[0].mig_slice.as_ref().expect("mig_slice");
+        assert_eq!((mig.gi_id, mig.ci_id), (2, 1));
+    }
+
+    #[test]
+    fn format_nvidia_gpu_spec_rejects_malformed_guest_pci() {
+        let host_uuid = parse_gpu_uuid("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let gpu = sample_gpu(0, host_uuid);
+        let slot = GpuSlotKey::whole_gpu(0, host_uuid);
+        let err = format_nvidia_gpu_spec(&gpu, &slot, None, Some("not-a-pci")).unwrap_err();
+        assert!(matches!(
+            err,
+            GpuBrokerError::MissingGpuMetadata {
+                field: "guest-pci",
+                ..
+            }
+        ));
     }
 }

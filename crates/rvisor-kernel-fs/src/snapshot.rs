@@ -293,6 +293,19 @@ impl VfsSnapshot {
         fs_contexts: &[(u32, Handle<FsContext>)],
         fd_tables: &[(u32, &FdTable)],
     ) -> Result<Self, VfsSnapshotError> {
+        Self::capture_filtered(vfs, thread, fs_contexts, fd_tables, |_, _, _| false)
+    }
+
+    /// Like [`Self::capture`], but skips any `(table_id, fd, file_handle)` for
+    /// which `skip_fd` returns `true` (for example warden-managed console FDs or
+    /// `/run/rvisor/*` guestfs FDs that are serialized by a companion state blob).
+    pub fn capture_filtered(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_contexts: &[(u32, Handle<FsContext>)],
+        fd_tables: &[(u32, &FdTable)],
+        mut skip_fd: impl FnMut(u32, u32, Handle<FileDescription>) -> bool,
+    ) -> Result<Self, VfsSnapshotError> {
         assert_eq!(
             held_lock_count(),
             0,
@@ -415,6 +428,9 @@ impl VfsSnapshot {
             let mut entries = Vec::with_capacity(open_fds.len());
 
             for (fd, fh) in open_fds {
+                if skip_fd(table_id, fd, fh) {
+                    continue;
+                }
                 let fd_flags = fd_table.get_fd_flags(fd).unwrap_or(0) & FD_CLOEXEC;
                 let ofd_id = if let Some(&existing) = ofd_handle_to_id.get(&fh) {
                     existing
@@ -950,6 +966,22 @@ impl VfsSnapshot {
         vfs: &Arc<Vfs>,
         thread: &RegisteredThread,
     ) -> Result<RestoredVfsState, VfsSnapshotError> {
+        self.restore_with_post_root(vfs, thread, |_, _| Ok(()))
+    }
+
+    /// Like [`Self::restore`], invoking `after_root` immediately after the `/`
+    /// mount is attached and before child mounts (such as `/dev/shm` and `/tmp`),
+    /// `CharDev` lookups, and `FsContext` path lookups run.
+    ///
+    /// This lets the warden mount virtual filesystems (`/dev`, `/dev/pts`, `/proc`,
+    /// `/sys`, `/sys/fs/cgroup`, `/run/rvisor`) onto the restored `/` root before
+    /// `/dev/shm` is mounted over `/dev/shm` and `/dev/null` FDs are re-resolved.
+    pub fn restore_with_post_root(
+        &self,
+        vfs: &Arc<Vfs>,
+        thread: &RegisteredThread,
+        after_root: impl FnOnce(&Arc<Vfs>, &RegisteredThread) -> Result<(), VfsSnapshotError>,
+    ) -> Result<RestoredVfsState, VfsSnapshotError> {
         assert_eq!(
             held_lock_count(),
             0,
@@ -959,6 +991,7 @@ impl VfsSnapshot {
 
         let mut guard = RestoreRollbackGuard::new(vfs, thread, self);
         let mut pending_unlinks: Vec<PendingUnlink> = Vec::new();
+        let mut after_root = Some(after_root);
 
         // 1. Restore mounts & inode graphs (holding unlinked-but-open temp names until OFDs pin them).
         for mount_snap in &self.mounts {
@@ -971,8 +1004,16 @@ impl VfsSnapshot {
                 if vfs.mounts().root_mount().is_valid() {
                     return Err(VfsSnapshotError::Errno(Errno::EBUSY));
                 }
-                vfs.mount_root(thread, Arc::clone(&fs), MountFlags(mount_snap.mount_flags))?
+                let h =
+                    vfs.mount_root(thread, Arc::clone(&fs), MountFlags(mount_snap.mount_flags))?;
+                if let Some(hook) = after_root.take() {
+                    hook(vfs, thread)?;
+                }
+                h
             } else {
+                if let Some(hook) = after_root.take() {
+                    hook(vfs, thread)?;
+                }
                 let root_ctx = match guard.temp_root_ctx {
                     Some(c) => c,
                     None => {
@@ -999,6 +1040,9 @@ impl VfsSnapshot {
                 fs,
                 ino_map,
             });
+        }
+        if let Some(hook) = after_root.take() {
+            hook(vfs, thread)?;
         }
 
         // Ensure we have a temporary root FsContext if needed for path lookups.

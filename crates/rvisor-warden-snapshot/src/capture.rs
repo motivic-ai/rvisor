@@ -324,6 +324,10 @@ pub struct CaptureOptions {
     /// Optional guest-visible CPU feature descriptor recorded in
     /// [`SnapshotManifest::guest_cpu`] (Issue #457 / #960).
     pub guest_cpu: Option<GuestCpuFeatures>,
+    /// When `true`, allow multi-thread / multi-process sandboxes whose task tree
+    /// is captured by the caller via `RVPT0001` (`FrozenSnapshot::push_raw_table_blob`)
+    /// rather than failing closed inside STW on `capture_process_snapshot_state`.
+    pub allow_multitask_capture: bool,
 }
 
 impl CaptureOptions {
@@ -349,6 +353,7 @@ impl CaptureOptions {
             layout_profile: None,
             guestfs_state: None,
             guest_cpu: None,
+            allow_multitask_capture: false,
         }
     }
 
@@ -519,6 +524,25 @@ impl Drop for FrozenMemoryGuard {
 /// automatically on completion, error, or drop. Dropping an uncommitted
 /// `FrozenSnapshot` (or failing during commit) automatically rolls back the
 /// drained dirty-page state into `ExtentPool` before releasing frozen holds.
+/// Caller-supplied raw table payload (such as `RVPT0001` `TaskTreeSnapshot` bytes)
+/// committed as a self-contained [`TableImageIndex`] in `manifest.table_entries`.
+struct RawTableBlob {
+    table_name: String,
+    kind_id: u16,
+    schema_version: u32,
+    schema_digest: u64,
+    bytes: Vec<u8>,
+}
+
+/// Caller-supplied filesystem/metadata payload (such as `RVFS0001` `VfsSnapshot` bytes)
+/// committed as a data blob referenced from `manifest.fs_roots`.
+struct FsRootBlob {
+    mount_path: String,
+    fs_kind: String,
+    lease_epoch: u64,
+    bytes: Vec<u8>,
+}
+
 pub struct FrozenSnapshot {
     options: CaptureOptions,
     /// The requested parts, without FILESYSTEM when no filesystem state was given
@@ -528,6 +552,8 @@ pub struct FrozenSnapshot {
     saved_clocks: SavedClocks,
     sandbox_epoch: u64,
     tables: Vec<CapturedTablePayload>,
+    raw_table_blobs: Vec<RawTableBlob>,
+    fs_root_blobs: Vec<FsRootBlob>,
     memory_spaces: Vec<MemorySpaceDesc>,
     file_contents: Vec<FileContentDesc>,
     /// Lazy ranges from `lineage.lazy_backed_ranges` whose exact `(file_content, file_offset)`
@@ -563,6 +589,45 @@ impl FrozenSnapshot {
     /// Attach or replace serialized `/run/rvisor` guestfs state captured at STW time.
     pub fn set_guestfs_state(&mut self, guestfs_state: Option<Vec<u8>>) {
         self.options.guestfs_state = guestfs_state;
+    }
+
+    /// Attach a self-contained raw table payload (e.g. `RVPT0001` `TaskTreeSnapshot` bytes)
+    /// to be committed via [`TableImageIndex::store_full`] into `manifest.table_entries`.
+    pub fn push_raw_table_blob(
+        &mut self,
+        table_name: impl Into<String>,
+        kind_id: u16,
+        schema_version: u32,
+        schema_digest: u64,
+        bytes: Vec<u8>,
+    ) {
+        self.raw_table_blobs.push(RawTableBlob {
+            table_name: table_name.into(),
+            kind_id,
+            schema_version,
+            schema_digest,
+            bytes,
+        });
+    }
+
+    /// Attach a serialized filesystem/metadata payload (e.g. `RVFS0001` `VfsSnapshot` bytes)
+    /// to be committed as a data blob referenced from `manifest.fs_roots`.
+    pub fn push_fs_root_blob(
+        &mut self,
+        mount_path: impl Into<String>,
+        fs_kind: impl Into<String>,
+        lease_epoch: u64,
+        bytes: Vec<u8>,
+    ) {
+        self.fs_root_blobs.push(FsRootBlob {
+            mount_path: mount_path.into(),
+            fs_kind: fs_kind.into(),
+            lease_epoch,
+            bytes,
+        });
+        if self.options.parts.contains(SnapshotParts::FILESYSTEM) {
+            self.captured_parts = self.captured_parts.union(SnapshotParts::FILESYSTEM);
+        }
     }
 
     /// Stop-the-world pause duration in nanoseconds.
@@ -602,6 +667,8 @@ impl FrozenSnapshot {
             saved_clocks,
             sandbox_epoch,
             tables,
+            raw_table_blobs,
+            fs_root_blobs,
             memory_spaces,
             file_contents,
             surviving_lazy_ranges,
@@ -701,6 +768,42 @@ impl FrozenSnapshot {
         }
         lineage.tables = new_table_lineage;
 
+        // 1b. Commit self-contained raw table payloads (e.g. RVPT0001 task tree).
+        for raw in raw_table_blobs {
+            let (idx_obj, idx_blob, data_b, idx_b) = TableImageIndex::store_full(
+                store.as_ref(),
+                options.blob_cap,
+                &raw.table_name,
+                raw.kind_id,
+                raw.schema_version,
+                raw.schema_digest,
+                &raw.bytes,
+            )?;
+            stats.data_bytes_written += data_b;
+            stats.index_bytes_written += idx_b;
+            table_entries.push(TableImageRef {
+                table_name: raw.table_name,
+                kind_id: raw.kind_id,
+                schema_version: raw.schema_version,
+                schema_digest: raw.schema_digest,
+                persist_mode: idx_obj.persist_mode,
+                image_blob: idx_blob,
+            });
+        }
+
+        // 1c. Commit filesystem/metadata root blobs (e.g. RVFS0001 VFS + proc metadata).
+        let mut fs_roots = options.fs_roots.clone();
+        for fsb in fs_root_blobs {
+            let (root_blob, meta) = store.put_data(&fsb.bytes)?;
+            stats.data_bytes_written += meta.size;
+            fs_roots.push(FsRootRef {
+                mount_path: fsb.mount_path,
+                fs_kind: fsb.fs_kind,
+                root_blob,
+                lease_epoch: fsb.lease_epoch,
+            });
+        }
+
         // 2. Commit memory / file extent tree (when MEMORY part is set or file contents exist).
         let memory_tree_root = if options.parts.contains(SnapshotParts::MEMORY) {
             let root = if is_full {
@@ -754,7 +857,7 @@ impl FrozenSnapshot {
             memory_tree_root,
             memory_spaces,
             file_contents,
-            fs_roots: options.fs_roots,
+            fs_roots,
             gpu_meta: options.gpu_meta,
             transient_secrets,
             live_tasks,
@@ -970,12 +1073,26 @@ impl SnapshotEngine {
         let reg_thread = input.tasks.quiescence().register();
         let mut process_states = Vec::new();
         if options.parts.contains(SnapshotParts::MEMORY) {
-            for task_h in input.tasks.alive_tasks() {
-                let state = input
-                    .tasks
-                    .capture_process_snapshot_state(&reg_thread, task_h)
-                    .map_err(SnapshotError::UnsupportedTaskState)?;
-                process_states.push((task_h, state));
+            let alive = input.tasks.alive_tasks();
+            if options.allow_multitask_capture {
+                // Keep legacy single-task `live_tasks` populated when the single-task
+                // capture succeeds (backwards compatibility), and allow multi-thread /
+                // multi-process states to be carried by the caller's `RVPT0001` blob.
+                if alive.len() == 1
+                    && let Ok(state) = input
+                        .tasks
+                        .capture_process_snapshot_state(&reg_thread, alive[0])
+                {
+                    process_states.push((alive[0], state));
+                }
+            } else {
+                for task_h in alive {
+                    let state = input
+                        .tasks
+                        .capture_process_snapshot_state(&reg_thread, task_h)
+                        .map_err(SnapshotError::UnsupportedTaskState)?;
+                    process_states.push((task_h, state));
+                }
             }
         }
 
@@ -1543,6 +1660,8 @@ impl SnapshotEngine {
             saved_clocks,
             sandbox_epoch,
             tables: captured_tables,
+            raw_table_blobs: Vec::new(),
+            fs_root_blobs: Vec::new(),
             memory_spaces,
             file_contents,
             surviving_lazy_ranges,
