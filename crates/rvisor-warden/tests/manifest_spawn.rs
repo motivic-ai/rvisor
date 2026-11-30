@@ -857,6 +857,7 @@ fn worker_config(
         inherit_warden_stdout: false,
         peer_key_file: None,
         cgroup_root: None,
+        pager_admin_sock: None,
         net: None,
         job_lifecycle_hooks: Vec::new(),
     }

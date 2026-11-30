@@ -31,9 +31,10 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
-    FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG,
-    FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP,
-    RLIMIT_NOFILE, RLIMIT_STACK, RLimit, TaskHandleSet, TaskTables,
+    FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMP_REQUEUE, FUTEX_OP_ADD, FUTEX_OP_CMP_EQ,
+    FUTEX_OP_CMP_GT, FUTEX_OP_SET, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_WAIT,
+    FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, RLIMIT_NOFILE, RLIMIT_STACK,
+    RLimit, TaskHandleSet, TaskTables, futex_wake_op_val3,
 };
 
 use common::{PAGE_U64, TestKernelEnv};
@@ -653,8 +654,9 @@ fn futex_value_mismatch_alignment_and_unsupported_ops() {
             err(Errno::EINVAL),
             "zero bitset"
         );
+        const FUTEX_LOCK_PI: u64 = 6;
         assert_eq!(
-            call(&mut env, "futex", a(&[word, u64::from(FUTEX_WAKE_OP), 1])),
+            call(&mut env, "futex", a(&[word, FUTEX_LOCK_PI, 1])),
             err(Errno::ENOSYS)
         );
         assert_eq!(
@@ -703,6 +705,196 @@ fn futex_value_mismatch_alignment_and_unsupported_ops() {
             err(Errno::EINVAL),
             "tv_nsec out of range"
         );
+        env.teardown();
+    }
+}
+
+#[test]
+fn futex_wake_op_end_to_end_cross_thread_and_errors() {
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let page = map_rw(&env, PAGE_U64);
+        let ro_page = map_rw(&env, PAGE_U64);
+        write(&env, ro_page, &42u32.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[ro_page, PAGE_U64, u64::from(PROT_READ)])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: mprotect PROT_READ"
+        );
+
+        let (fa, fb) = (page, page + 64);
+        let wake_op = u64::from(FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG);
+
+        // Alignment, unmapped, read-only, and invalid op/cmp errors.
+        let valid_val3 = u64::from(futex_wake_op_val3(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 0));
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa + 2, wake_op, 1, 1, fb, valid_val3])
+            ),
+            err(Errno::EINVAL),
+            "{arch:?}: misaligned uaddr"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa, wake_op, 1, 1, fb + 2, valid_val3])
+            ),
+            err(Errno::EINVAL),
+            "{arch:?}: misaligned uaddr2"
+        );
+        assert_eq!(
+            call(&mut env, "futex", a(&[fa, wake_op, 1, 1, 0x10, valid_val3])),
+            err(Errno::EFAULT),
+            "{arch:?}: unmapped uaddr2"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa, wake_op, 1, 1, ro_page, valid_val3])
+            ),
+            err(Errno::EFAULT),
+            "{arch:?}: unwritable PROT_READ uaddr2"
+        );
+        assert_eq!(u32_at(&env, ro_page), 42);
+        // Write-only VMA (`PROT_WRITE` without `PROT_READ`) must succeed cleanly on the
+        // first writable fault without spinning `EAGAIN` (and `PROT_NONE` returns `-EFAULT`).
+        let wo_page = map_rw(&env, PAGE_U64);
+        write(&env, wo_page, &7u32.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[wo_page, PAGE_U64, u64::from(PROT_WRITE)])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: mprotect PROT_WRITE"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa, wake_op, 1, 1, wo_page, valid_val3])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: PROT_WRITE-only uaddr2 succeeds"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[wo_page, PAGE_U64, u64::from(PROT_READ | PROT_WRITE)])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: restore PROT_READ|PROT_WRITE on wo_page"
+        );
+        assert_eq!(u32_at(&env, wo_page), 8);
+        assert_eq!(
+            call(&mut env, "mprotect", a(&[wo_page, PAGE_U64, 0])),
+            SyscallOutcome::Return(0),
+            "{arch:?}: mprotect PROT_NONE"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa, wake_op, 1, 1, wo_page, valid_val3])
+            ),
+            err(Errno::EFAULT),
+            "{arch:?}: PROT_NONE uaddr2 returns EFAULT"
+        );
+        let bad_op = u64::from(futex_wake_op_val3(6, 1, FUTEX_OP_CMP_EQ, 0));
+        assert_eq!(
+            call(&mut env, "futex", a(&[fa, wake_op, 1, 1, fb, bad_op])),
+            err(Errno::ENOSYS),
+            "{arch:?}: invalid FUTEX_WAKE_OP op"
+        );
+        let bad_cmp = u64::from(futex_wake_op_val3(FUTEX_OP_SET, 1, 9, 0));
+        assert_eq!(
+            call(&mut env, "futex", a(&[fa, wake_op, 1, 1, fb, bad_cmp])),
+            err(Errno::ENOSYS),
+            "{arch:?}: invalid FUTEX_WAKE_OP cmp"
+        );
+
+        // Cross-thread wake on uaddr + conditional wake on uaddr2 (cmp false vs true),
+        // including val <= 0 / val2 <= 0 clamping to 1 waiter.
+        let mut p1 = spawn_thread(&env);
+        let mut p2 = spawn_thread(&env);
+        let mut p3 = spawn_thread(&env);
+        write(&env, fa, &10u32.to_le_bytes());
+        write(&env, fb, &20u32.to_le_bytes());
+
+        std::thread::scope(|s| {
+            for (peer, addr, expected) in [
+                (&mut p1, fa, 10u32),
+                (&mut p2, fa, 10u32),
+                (&mut p3, fb, 20u32),
+            ] {
+                let mm: &dyn GuestMm = &env.mm;
+                let tasks: &TaskTables = &env.tasks;
+                let as_handle = env.as_handle;
+                let quiescence = Arc::clone(&env.quiescence);
+                s.spawn(move || {
+                    let mut thread = quiescence.register();
+                    let out = with_peer_ctx(mm, tasks, as_handle, peer, &mut thread, |ctx| {
+                        dispatch(
+                            ctx,
+                            "futex",
+                            a(&[
+                                addr,
+                                u64::from(FUTEX_WAIT | FUTEX_PRIVATE_FLAG),
+                                u64::from(expected),
+                            ]),
+                        )
+                    });
+                    assert_eq!(out, SyscallOutcome::Return(0));
+                });
+            }
+            wait_until("three waiters", || {
+                env.tasks.futex_table().live_waiter_count() == 3
+            });
+
+            // 1) cmp false (oldval 20 > 25 is false): updates *fb to 25, wakes 1 on fa (val=0 clamps to 1), 0 on fb.
+            let val3_false = u64::from(futex_wake_op_val3(FUTEX_OP_ADD, 5, FUTEX_OP_CMP_GT, 25));
+            {
+                let mut ctx = main_ctx!(env);
+                assert_eq!(
+                    dispatch(&mut ctx, "futex", a(&[fa, wake_op, 0, 1, fb, val3_false])),
+                    SyscallOutcome::Return(1),
+                    "{arch:?}: cmp false wakes only uaddr waiter"
+                );
+            }
+            assert_eq!(u32_at(&env, fb), 25);
+            wait_until("two waiters left", || {
+                env.tasks.futex_table().live_waiter_count() == 2
+            });
+
+            // 2) cmp true (oldval 25 == 25): sets *fb to -3, wakes remaining waiter on fa and waiter on fb (val2 = -1 clamps to 1).
+            let val3_true = u64::from(futex_wake_op_val3(FUTEX_OP_SET, -3, FUTEX_OP_CMP_EQ, 25));
+            {
+                let mut ctx = main_ctx!(env);
+                assert_eq!(
+                    dispatch(
+                        &mut ctx,
+                        "futex",
+                        a(&[fa, wake_op, 1, (-1i32) as u32 as u64, fb, val3_true])
+                    ),
+                    SyscallOutcome::Return(2),
+                    "{arch:?}: cmp true wakes both uaddr and uaddr2 waiters"
+                );
+            }
+            assert_eq!(u32_at(&env, fb), (-3i32) as u32);
+        });
+        retire(&env, p1);
+        retire(&env, p2);
+        retire(&env, p3);
         env.teardown();
     }
 }
@@ -1634,6 +1826,80 @@ fn sched_yield_affinity_and_getcpu() {
             SyscallOutcome::Return(0)
         );
         assert_eq!((u32_at(&env, buf), u32_at(&env, buf + 4)), (0, 0));
+        env.teardown();
+    }
+}
+
+#[test]
+fn sched_getparam_and_sched_getscheduler() {
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let buf = map_rw(&env, PAGE_U64);
+        let SyscallOutcome::Return(own_tid) = call(&mut env, "gettid", [0; 6]) else {
+            panic!("gettid failed");
+        };
+
+        // sched_getparam: pid == 0 and own pid both write sched_priority = 0.
+        write(&env, buf, &0x5555_5555u32.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "sched_getparam", a(&[0, buf])),
+            SyscallOutcome::Return(0),
+            "{arch:?}: sched_getparam(0)"
+        );
+        assert_eq!(u32_at(&env, buf), 0);
+
+        write(&env, buf, &0xAAAA_AAAAu32.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "sched_getparam", a(&[own_tid, buf])),
+            SyscallOutcome::Return(0),
+            "{arch:?}: sched_getparam(own_tid)"
+        );
+        assert_eq!(u32_at(&env, buf), 0);
+
+        // sched_getparam error cases: missing pid, negative pid, null param, bad ptr.
+        assert_eq!(
+            call(&mut env, "sched_getparam", a(&[777_777, buf])),
+            err(Errno::ESRCH),
+            "{arch:?}: sched_getparam missing pid"
+        );
+        assert_eq!(
+            call(&mut env, "sched_getparam", a(&[(-1i32) as u32 as u64, buf])),
+            err(Errno::EINVAL),
+            "{arch:?}: sched_getparam negative pid"
+        );
+        assert_eq!(
+            call(&mut env, "sched_getparam", a(&[0, 0])),
+            err(Errno::EINVAL),
+            "{arch:?}: sched_getparam null param"
+        );
+        assert_eq!(
+            call(&mut env, "sched_getparam", a(&[0, 0x10])),
+            err(Errno::EFAULT),
+            "{arch:?}: sched_getparam bad ptr"
+        );
+
+        // sched_getscheduler: pid == 0 and own pid return SCHED_OTHER (0).
+        assert_eq!(
+            call(&mut env, "sched_getscheduler", a(&[0])),
+            SyscallOutcome::Return(0),
+            "{arch:?}: sched_getscheduler(0)"
+        );
+        assert_eq!(
+            call(&mut env, "sched_getscheduler", a(&[own_tid])),
+            SyscallOutcome::Return(0),
+            "{arch:?}: sched_getscheduler(own_tid)"
+        );
+        assert_eq!(
+            call(&mut env, "sched_getscheduler", a(&[777_777])),
+            err(Errno::ESRCH),
+            "{arch:?}: sched_getscheduler missing pid"
+        );
+        assert_eq!(
+            call(&mut env, "sched_getscheduler", a(&[(-1i32) as u32 as u64])),
+            err(Errno::EINVAL),
+            "{arch:?}: sched_getscheduler negative pid"
+        );
+
         env.teardown();
     }
 }
