@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     Client, ClientConfig, CreateMode, CreateSandboxRequest, Error, ExecStreamRequest, JobId,
-    JobTier, PreemptionOutcome,
+    JobTier, PreemptionOutcome, SnapshotMode, SnapshotRequest,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_rpc_test_admin";
@@ -194,14 +194,65 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
     assert_eq!(chunks[2].data, b"hello");
     assert_eq!(chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1, 2]);
 
-    // Requests RVRP cannot express (resume) stay on HTTP.
+    // Requests RVRP cannot express (resume without manifest_digest) stay on HTTP.
     let resume = CreateSandboxRequest::resume(JobId::new(0, 999_999_998))
         .with_mode(CreateMode::Resume)
         .with_wait_ready(false);
     let err = client.create_sandbox(&resume).unwrap_err();
     assert!(
         err.to_string().contains("/v1/sandboxes"),
-        "resume went over RVRP: {err}"
+        "resume without manifest_digest went over RVRP: {err}"
+    );
+
+    // Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
+    let clone_req = CreateSandboxRequest::clone_from([0xab; 32])
+        .with_tier(JobTier::Spot)
+        .with_name("cloned-box")
+        .with_wait_ready(false);
+    let clone_err = client.create_sandbox(&clone_req).unwrap_err();
+    assert!(clone_err.is_not_found(), "{clone_err}");
+    assert!(
+        clone_err.to_string().contains("rvrp:RestoreSandbox"),
+        "clone did not route over RVRP RestoreSandbox: {clone_err}"
+    );
+
+    let resume_manifest = CreateSandboxRequest::resume_from(JobId::new(0, 999_999_997), [0xab; 32])
+        .with_wait_ready(false);
+    let resume_err = client.create_sandbox(&resume_manifest).unwrap_err();
+    assert!(resume_err.is_not_found(), "{resume_err}");
+    assert!(
+        resume_err.to_string().contains("rvrp:RestoreSandbox"),
+        "resume with manifest_digest did not route over RVRP RestoreSandbox: {resume_err}"
+    );
+
+    // Snapshot with Fork/Stop routes over RVRP SnapshotSandbox.
+    let snap_pending = client
+        .snapshot_sandbox(created.job_id, &SnapshotRequest::new(SnapshotMode::Fork))
+        .unwrap_err();
+    assert_eq!(snap_pending.status_code(), Some(409), "{snap_pending}");
+    let snap_missing = client
+        .snapshot_sandbox(
+            JobId::new(0, 999_999_996),
+            &SnapshotRequest::new(SnapshotMode::Stop),
+        )
+        .unwrap_err();
+    assert!(snap_missing.is_not_found(), "{snap_missing}");
+    assert!(
+        snap_missing.to_string().contains("rvrp:SnapshotSandbox"),
+        "snapshot did not route over RVRP SnapshotSandbox: {snap_missing}"
+    );
+
+    // Template snapshot mode falls back to HTTP (501) on dual client.
+    let snap_tpl = client
+        .snapshot_sandbox(
+            created.job_id,
+            &SnapshotRequest::new(SnapshotMode::Template),
+        )
+        .unwrap_err();
+    assert!(snap_tpl.is_not_implemented(), "{snap_tpl}");
+    assert!(
+        snap_tpl.to_string().contains("/v1/sandboxes/"),
+        "template snapshot did not fall back to HTTP: {snap_tpl}"
     );
 
     let bad_key = Client::new(
@@ -229,6 +280,13 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
         rpc_only.list_workers(),
         Err(Error::InvalidConfig(_))
     ));
+    let rpc_only_tpl = rpc_only
+        .snapshot_sandbox(
+            created.job_id,
+            &SnapshotRequest::new(SnapshotMode::Template),
+        )
+        .unwrap_err();
+    assert!(rpc_only_tpl.is_not_implemented(), "{rpc_only_tpl}");
     assert!(matches!(http_only.ping(), Err(Error::InvalidConfig(_))));
 
     for _ in 0..64 {

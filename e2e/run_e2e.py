@@ -703,11 +703,18 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
 
     def case_snapshot_and_create_from_snapshot() -> str:
         with rvisor.Sandbox() as sb:
-            snap = sb.snapshot(mode=rvisor.SnapshotMode.TEMPLATE)
+            snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid snapshot: {snap}")
+            if snap.captured_parts is None:
+                raise AssertionError(f"snapshot missing captured_parts: {snap}")
             with rvisor.Sandbox(image=snap) as clone:
-                return f"snapshot={snap.snapshot_id} -> clone={clone.id}"
+                if clone.id == sb.id:
+                    raise AssertionError(f"clone returned identical job_id: {clone.id}")
+                return (
+                    f"snapshot={snap.snapshot_id} (parts={snap.captured_parts}) "
+                    f"-> clone={clone.id}"
+                )
 
     def case_fork_sandbox() -> str:
         with rvisor.Sandbox() as parent:
@@ -719,22 +726,38 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
             finally:
                 child.terminate()
 
-    def case_resume_sandbox() -> str:
+    def case_stop_snapshot_and_resume() -> str:
         sb = rvisor.Sandbox()
-        sb.terminate()
-        sb.wait(timeout=10.0)
-        resumed = rvisor.Sandbox.resume(sb.id)
+        resumed: rvisor.Sandbox | None = None
         try:
+            snap = sb.snapshot(mode=rvisor.SnapshotMode.STOP)
+            if not snap.snapshot_id or not snap.manifest_digest:
+                raise AssertionError(f"invalid stop snapshot: {snap}")
+            status = sb.status()
+            if status.state != "stopped":
+                raise AssertionError(
+                    f"expected state='stopped' after stop snapshot, got {status.state!r}"
+                )
+            resumed = rvisor.Sandbox.resume(sb.id, manifest_digest=snap.manifest_digest)
             if resumed.id != sb.id:
                 raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
-            return f"resumed {resumed.id} (state={resumed.state})"
+            return (
+                f"stopped={sb.id} (digest={snap.manifest_digest[:12]}...) "
+                f"-> resumed={resumed.id} (state={resumed.state})"
+            )
         finally:
-            resumed.terminate()
+            if resumed is not None:
+                resumed.terminate()
+            else:
+                try:
+                    sb.terminate()
+                except Exception:
+                    pass
 
     for name, fn in [
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),
         ("fork_sandbox", case_fork_sandbox),
-        ("resume_sandbox", case_resume_sandbox),
+        ("stop_snapshot_and_resume", case_stop_snapshot_and_resume),
     ]:
         results.append(_run_case("m3", name, fn, strict=strict))
     return results

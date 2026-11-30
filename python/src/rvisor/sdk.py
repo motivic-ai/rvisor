@@ -594,9 +594,12 @@ class Sandbox:
                 spec_digest=spec_digest,
                 image_digest=image_digest,
             )
+            create_mode = CreateMode.CLONE if isinstance(image, Snapshot) else CreateMode.CREATE
+            if isinstance(image, Snapshot):
+                img_name = None
             self._info = self._client.create_sandbox(
                 request_id=request_id,
-                mode=CreateMode.CREATE,
+                mode=create_mode,
                 manifest_digest=m_dig,
                 spec_digest=s_dig,
                 image_digest=i_dig,
@@ -661,25 +664,73 @@ class Sandbox:
         return cls(client=c, _info=info, _track=False)
 
     @classmethod
-    def resume(
+    def clone(
         cls,
-        job_id: str,
+        snapshot: Snapshot | str,
         *,
         request_id: str | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        name: str | None = None,
         wait_ready: bool | None = None,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Resume a previously stopped sandbox by job ID."""
+        """Clone a new sandbox from a `Snapshot` or 64-hex `manifest_digest`."""
+        m_dig = (
+            validate_digest(snapshot.manifest_digest, "manifest_digest")
+            if isinstance(snapshot, Snapshot)
+            else validate_digest(snapshot, "manifest_digest")
+        )
+        c = _get_default_client(client=client, app=app)
+        info = c.create_sandbox(
+            request_id=request_id,
+            mode=CreateMode.CLONE,
+            manifest_digest=m_dig,
+            tier=tier,
+            preemption_outcome=preemption_outcome,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+            name=name,
+            wait_ready=wait_ready,
+        )
+        return cls(app=app, client=c, _info=info, _track=True)
+
+    @classmethod
+    def resume(
+        cls,
+        job_id: str,
+        *,
+        manifest_digest: str | Snapshot | None = None,
+        request_id: str | None = None,
+        tier: str | JobTier = JobTier.ON_DEMAND,
+        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        name: str | None = None,
+        wait_ready: bool | None = None,
+        app: App | None = None,
+        client: Client | None = None,
+    ) -> Sandbox:
+        """Resume a previously stopped sandbox by job ID (and optional manifest digest / `Snapshot`)."""
+        m_dig: str | None = None
+        if isinstance(manifest_digest, Snapshot):
+            m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")
+        elif manifest_digest is not None:
+            m_dig = validate_digest(manifest_digest, "manifest_digest")
         c = _get_default_client(client=client, app=app)
         info = c.create_sandbox(
             request_id=request_id,
             mode=CreateMode.RESUME,
             job_id=validate_job_id(job_id),
+            manifest_digest=m_dig,
             tier=tier,
             preemption_outcome=preemption_outcome,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+            name=name,
             wait_ready=wait_ready,
         )
         return cls(app=app, client=c, _info=info, _track=True)

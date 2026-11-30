@@ -18,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
     Attempt, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue, PlacementEpoch,
-    PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, TerminateResponse,
-    WorkerInfo, encode_hex, generate_request_id, parse_create_mode, parse_job_id, parse_job_tier,
-    parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, SnapshotResponse, TerminateOutcome,
+    TerminateResponse, WorkerInfo, encode_hex, generate_request_id, parse_create_mode,
+    parse_digest, parse_job_id, parse_job_tier, parse_json, parse_kv_lines,
+    parse_preemption_outcome, parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -1324,7 +1325,27 @@ fn handle_create_sandbox(
     }
 
     match fields.mode {
-        CreateMode::Create => {
+        CreateMode::Create | CreateMode::Clone => {
+            if matches!(fields.mode, CreateMode::Clone) {
+                let Some(ref digest) = fields.manifest_digest else {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "manifest_digest is required when mode is `clone`",
+                    );
+                };
+                if let Err(e) = parse_digest(digest) {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            }
             let id = state.alloc_job_id();
             let info = SandboxInfo {
                 job_id: id,
@@ -1362,6 +1383,17 @@ fn handle_create_sandbox(
                     "job_id is required for mode=resume",
                 );
             };
+            if let Some(ref digest) = fields.manifest_digest
+                && let Err(e) = parse_digest(digest)
+            {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &e.to_string(),
+                );
+            }
             let Some(sb) = state.sandboxes.get_mut(&target_id) else {
                 return RawResponse::error(
                     wants_json,
@@ -1945,8 +1977,8 @@ fn handle_snapshot(
         }
     };
     let mode = if body_str.is_empty() {
-        SnapshotMode::Stop
-    } else {
+        SnapshotMode::Fork
+    } else if body_str.starts_with('{') {
         let val = match parse_json(body_str) {
             Ok(v) => v,
             Err(e) => {
@@ -1972,7 +2004,24 @@ fn handle_snapshot(
                     );
                 }
             },
-            None => SnapshotMode::Stop,
+            None => SnapshotMode::Fork,
+        }
+    } else {
+        let kv = parse_kv_lines(body_str);
+        match kv.get("mode") {
+            Some(m) => match SnapshotMode::parse(m) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            },
+            None => SnapshotMode::Fork,
         }
     };
 
@@ -1984,10 +2033,18 @@ fn handle_snapshot(
         sb.state = "stopped".to_owned();
     }
 
-    let mut obj = JsonObject::new();
-    obj.insert("snapshot_id".into(), JsonValue::from(snapshot_id));
-    obj.insert("manifest_digest".into(), JsonValue::from(manifest_digest));
-    RawResponse::json(200, "OK", &JsonValue::Object(obj))
+    let snap = SnapshotResponse {
+        job_id: Some(id),
+        mode: Some(mode),
+        snapshot_id,
+        manifest_digest,
+        captured_parts: Some(3),
+    };
+    if wants_json {
+        RawResponse::json(200, "OK", &snap.to_json_value())
+    } else {
+        RawResponse::text(200, "OK", snap.to_kv_text())
+    }
 }
 
 fn handle_fork(

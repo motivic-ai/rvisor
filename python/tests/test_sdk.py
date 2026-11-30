@@ -612,6 +612,17 @@ class _MockControlPlane:
                             self._send_json(200, self._sandbox_wire(existing), force_close=force_close)
                             return
 
+                        if mode == "clone" and not payload.get("manifest_digest"):
+                            self._send_json(
+                                400,
+                                {
+                                    "error": "invalid_request",
+                                    "message": "manifest_digest is required when mode is `clone`",
+                                },
+                                force_close=force_close,
+                            )
+                            return
+
                         if mode == "resume":
                             jid = payload.get("job_id") or payload.get("sandbox_id")
                             sb = parent.sandboxes.get(jid)
@@ -714,12 +725,24 @@ class _MockControlPlane:
                         return
 
                     if action == "snapshot":
+                        snap_mode = payload.get("mode", "fork")
                         with parent._lock:
                             n = parent._next_snap
                             parent._next_snap += 1
+                            if snap_mode == "stop":
+                                sb["state"] = "stopped"
                         snap_id = f"snap-{n}"
                         digest = f"{n:064x}"
-                        self._send_json(200, {"snapshot_id": snap_id, "manifest_digest": digest})
+                        self._send_json(
+                            200,
+                            {
+                                "job_id": jid,
+                                "mode": snap_mode,
+                                "snapshot_id": snap_id,
+                                "manifest_digest": digest,
+                                "captured_parts": 3,
+                            },
+                        )
                         return
 
                     if action == "fork":
@@ -1146,6 +1169,23 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
             snap = sb1.snapshot(mode=SnapshotMode.TEMPLATE)
             self.assertEqual(snap.snapshot_id, "snap-2")
+            self.assertEqual(snap.captured_parts, 3)
+            self.assertEqual(snap.job_id, sb1.id)
+            self.assertEqual(snap.to_dict()["captured_parts"], 3)
+
+            fork_snap = sb1.snapshot(mode=SnapshotMode.FORK)
+            self.assertEqual(fork_snap.mode, SnapshotMode.FORK)
+            self.assertEqual(sb1.status().state, "running")
+            with rvisor.Sandbox.clone(fork_snap, tier=JobTier.SPOT) as cloned:
+                self.assertNotEqual(cloned.id, sb1.id)
+                self.assertEqual(cloned.info.tier, JobTier.SPOT)
+
+            stop_snap = sb1.snapshot(mode=SnapshotMode.STOP)
+            self.assertEqual(stop_snap.mode, SnapshotMode.STOP)
+            self.assertEqual(sb1.status().state, "stopped")
+            resumed_from_snap = rvisor.Sandbox.resume(sb1.id, manifest_digest=stop_snap)
+            self.assertEqual(resumed_from_snap.id, sb1.id)
+            self.assertEqual(resumed_from_snap.state, "running")
 
             from_snap = rvisor.Sandbox(image=snap)
             self.assertEqual(from_snap.info.manifest_digest, snap.manifest_digest)
