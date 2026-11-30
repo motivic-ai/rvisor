@@ -333,6 +333,7 @@ impl Env {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.vfs),
             fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
@@ -529,6 +530,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("preadv", 69, 295),
         ("pwritev", 70, 296),
         ("sendfile", 71, 40),
+        ("pselect6", 72, 270),
         ("readlinkat", 78, 267),
         ("newfstatat", 79, 262),
         ("fstat", 80, 5),
@@ -547,6 +549,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("lstat", 6),
         ("access", 21),
         ("pipe", 22),
+        ("select", 23),
         ("dup2", 33),
         ("rename", 82),
         ("mkdir", 83),
@@ -1750,6 +1753,257 @@ fn mmap_tmpfs_file_private_shared_devzero_and_errnos() {
     });
 }
 
+/// Linux `generic_copy_file_checks`: file kinds before access modes, the count
+/// shortened to the input's EOF before the same-file overlap check.
+#[test]
+fn copy_file_range_clamps_to_eof_before_the_overlap_check() {
+    each_arch(|env| {
+        env.create("/tmp/c", &[7u8; 100]);
+        let fd = env.open("/tmp/c", O_RDWR, 0);
+        let (pin, pout) = (env.put(&0u64.to_le_bytes()), env.put(&200u64.to_le_bytes()));
+        assert_eq!(
+            env.ok("copy_file_range", &[fd, pin, fd, pout, 1 << 40, 0]),
+            100
+        );
+        let off = |env: &Env, p: u64| u64::from_le_bytes(env.read(p, 8).try_into().unwrap());
+        assert_eq!((off(env, pin), off(env, pout)), (100, 300));
+        assert_eq!(env.ok("lseek", &[fd, 0, SEEK_END]), 300);
+
+        env.write(pin, &0u64.to_le_bytes());
+        env.write(pout, &50u64.to_le_bytes());
+        assert_eq!(
+            env.err("copy_file_range", &[fd, pin, fd, pout, 100, 0]),
+            Errno::EINVAL
+        );
+        env.write(pin, &400u64.to_le_bytes());
+        assert_eq!(env.ok("copy_file_range", &[fd, pin, fd, pout, 100, 0]), 0);
+
+        let dir = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let ro = env.open("/tmp/c", O_RDONLY, 0);
+        assert_eq!(
+            env.err("copy_file_range", &[dir, 0, ro, 0, 1, 0]),
+            Errno::EISDIR
+        );
+        assert_eq!(
+            env.err("copy_file_range", &[ro, 0, ro, 0, 1, 0]),
+            Errno::EBADF
+        );
+        let app = env.open("/tmp/c", O_WRONLY | O_APPEND, 0);
+        assert_eq!(
+            env.err("copy_file_range", &[fd, 0, app, 0, 1, 0]),
+            Errno::EBADF
+        );
+        assert_eq!(
+            env.err("copy_file_range", &[fd, 0, fd, 0, 1, 1]),
+            Errno::EINVAL
+        );
+    });
+}
+
+/// No filesystem stores extended attributes: names in known namespaces read
+/// (and remove) as absent, lists are empty, set is refused, the target must
+/// still resolve, and names and flags are checked as on Linux tmpfs.
+#[test]
+fn xattr_calls_report_no_attributes() {
+    const ENODATA: Errno = Errno(61);
+    each_arch(|env| {
+        env.create("/tmp/x", b"x");
+        let (path, name, buf) = (env.cstr("/tmp/x"), env.cstr("user.a"), env.alloc(64));
+        let fd = env.open("/tmp/x", O_RDONLY, 0);
+        for get in ["getxattr", "lgetxattr"] {
+            assert_eq!(env.err(get, &[path, name, buf, 64]), ENODATA);
+        }
+        assert_eq!(env.err("fgetxattr", &[fd, name, buf, 64]), ENODATA);
+        for list in ["listxattr", "llistxattr"] {
+            assert_eq!(env.ok(list, &[path, buf, 64]), 0);
+        }
+        assert_eq!(env.ok("flistxattr", &[fd, buf, 64]), 0);
+        for change in ["setxattr", "lsetxattr"] {
+            assert_eq!(env.err(change, &[path, name, buf, 1, 0]), Errno::EOPNOTSUPP);
+        }
+        assert_eq!(
+            env.err("fsetxattr", &[fd, name, buf, 1, 0]),
+            Errno::EOPNOTSUPP
+        );
+        assert_eq!(env.err("removexattr", &[path, name]), ENODATA);
+        assert_eq!(env.err("fremovexattr", &[fd, name]), ENODATA);
+        let (empty, long) = (env.cstr(""), env.cstr(&"u".repeat(256)));
+        let (bogus, bare) = (env.cstr("bogus.a"), env.cstr("user."));
+        let acl = env.cstr("system.posix_acl_access");
+        assert_eq!(env.err("getxattr", &[path, empty, buf, 64]), Errno::ERANGE);
+        assert_eq!(env.err("getxattr", &[path, long, buf, 64]), Errno::ERANGE);
+        assert_eq!(
+            env.err("getxattr", &[path, bogus, buf, 64]),
+            Errno::EOPNOTSUPP
+        );
+        assert_eq!(env.err("getxattr", &[path, bare, buf, 64]), Errno::EINVAL);
+        assert_eq!(env.err("getxattr", &[path, acl, buf, 64]), ENODATA);
+        assert_eq!(env.err("getxattr", &[path, BAD, buf, 64]), Errno::EFAULT);
+        assert_eq!(env.err("setxattr", &[path, name, buf, 1, 4]), Errno::EINVAL);
+        assert_eq!(
+            env.err("setxattr", &[path, empty, buf, 1, 0]),
+            Errno::ERANGE
+        );
+        assert_eq!(
+            env.err("setxattr", &[path, name, buf, 65_537, 0]),
+            Errno::E2BIG
+        );
+        assert_eq!(env.err("removexattr", &[path, bogus]), Errno::EOPNOTSUPP);
+        let missing = env.cstr("/tmp/none");
+        assert_eq!(
+            env.err("getxattr", &[missing, name, buf, 64]),
+            Errno::ENOENT
+        );
+        assert_eq!(env.err("fgetxattr", &[999, name, buf, 64]), Errno::EBADF);
+    });
+}
+
+// ============================================================================
+// select and pselect6
+// ============================================================================
+
+fn fd_set(env: &Env, fds: &[u64]) -> u64 {
+    env.put(&fds.iter().fold(0u64, |m, fd| m | 1 << fd).to_le_bytes())
+}
+
+fn fd_bits(env: &Env, set: u64) -> u64 {
+    u64::from_le_bytes(env.read(set, 8).try_into().unwrap())
+}
+
+fn timeout(env: &Env, sec: i64, frac: i64) -> u64 {
+    env.put(&[sec.to_le_bytes(), frac.to_le_bytes()].concat())
+}
+
+fn time_left(env: &Env, ptr: u64) -> (i64, i64) {
+    let raw = env.read(ptr, 16);
+    let word = |i: usize| i64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    (word(0), word(1))
+}
+
+/// Linux `select`/`pselect6`: sets are rewritten with only the ready bits, the
+/// count is the number of bits set, the time left is written back, a zero
+/// timeout polls, and bad sets, counts, timeouts and masks fail.
+fn check_select(env: &mut Env, name: &str, per_sec: i64, sig: impl Fn(&Env) -> u64) {
+    let fds = env.alloc(8);
+    env.ok("pipe2", &[fds, 0]);
+    let r = u64::from(env.u32_at(fds));
+    let w = u64::from(env.u32_at(fds + 4));
+    let nfds = w.max(r) + 1;
+
+    let (rs, ws) = (fd_set(env, &[r]), fd_set(env, &[r, w]));
+    let tmo = timeout(env, 5, 0);
+    let sigarg = sig(env);
+    assert_eq!(env.ok(name, &[nfds, rs, ws, 0, tmo, sigarg]), 1);
+    assert_eq!((fd_bits(env, rs), fd_bits(env, ws)), (0, 1 << w));
+    let (sec, frac) = time_left(env, tmo);
+    assert!(
+        (4..=5).contains(&sec) && (0..per_sec).contains(&frac),
+        "{sec}.{frac}"
+    );
+
+    env.write_fd(w, b"x");
+    let (rs, ws) = (fd_set(env, &[r]), fd_set(env, &[w]));
+    assert_eq!(env.ok(name, &[nfds, rs, ws, 0, 0, sigarg]), 2);
+    assert_eq!((fd_bits(env, rs), fd_bits(env, ws)), (1 << r, 1 << w));
+    env.read_fd(r, 1);
+
+    let rs = fd_set(env, &[r]);
+    let zero = timeout(env, 0, 0);
+    assert_eq!(env.ok(name, &[nfds, rs, 0, 0, zero, sigarg]), 0);
+    assert_eq!(fd_bits(env, rs), 0);
+    let short = timeout(env, 0, per_sec / 100);
+    assert_eq!(
+        env.ok(name, &[nfds, fd_set(env, &[r]), 0, 0, short, sigarg]),
+        0
+    );
+    assert_eq!(time_left(env, short), (0, 0));
+    assert_eq!(env.ok(name, &[0, 0, 0, 0, zero, sigarg]), 0);
+
+    let bad_fd = fd_set(env, &[40]);
+    assert_eq!(
+        env.err(name, &[41, bad_fd, 0, 0, zero, sigarg]),
+        Errno::EBADF
+    );
+    assert_eq!(
+        env.err(name, &[u64::MAX, 0, 0, 0, zero, sigarg]),
+        Errno::EINVAL
+    );
+    let neg = timeout(env, -1, 0);
+    assert_eq!(env.err(name, &[nfds, rs, 0, 0, neg, sigarg]), Errno::EINVAL);
+    let neg_frac = timeout(env, 0, -1);
+    assert_eq!(
+        env.err(name, &[nfds, rs, 0, 0, neg_frac, sigarg]),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        env.ok(name, &[1 << 32, 0, 0, 0, zero, sigarg]),
+        0,
+        "nfds is an int"
+    );
+    // `pselect6` refuses tv_nsec >= 1e9; `select` folds whole seconds out of tv_usec.
+    let over = timeout(env, 0, per_sec + per_sec / 50);
+    if name == "pselect6" {
+        assert_eq!(
+            env.err(name, &[nfds, rs, 0, 0, over, sigarg]),
+            Errno::EINVAL
+        );
+    } else {
+        let started = std::time::Instant::now();
+        assert_eq!(env.ok(name, &[0, 0, 0, 0, over, sigarg]), 0);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1020));
+        assert_eq!(time_left(env, over), (0, 0));
+    }
+    assert_eq!(
+        env.err(name, &[nfds, BAD, 0, 0, zero, sigarg]),
+        Errno::EFAULT
+    );
+}
+
+#[test]
+fn pselect6_and_select_wait_on_fd_sets() {
+    each_arch(|env| {
+        let mask = env.put(&0u64.to_le_bytes());
+        check_select(env, "pselect6", 1_000_000_000, |env| {
+            env.put(&[mask.to_le_bytes(), 8u64.to_le_bytes()].concat())
+        });
+        let bad_len = env.put(&[mask.to_le_bytes(), 7u64.to_le_bytes()].concat());
+        let zero = timeout(env, 0, 0);
+        assert_eq!(
+            env.err("pselect6", &[0, 0, 0, 0, zero, bad_len]),
+            Errno::EINVAL
+        );
+        let no_mask = env.put(&[0u64.to_le_bytes(), 7u64.to_le_bytes()].concat());
+        assert_eq!(env.ok("pselect6", &[0, 0, 0, 0, zero, no_mask]), 0);
+        if env.arch == ArchKind::X86_64 {
+            check_select(env, "select", 1_000_000, |_| 0);
+        }
+    });
+}
+
+/// `ld.so` reserves a library with `MAP_DENYWRITE` (arm64 Ubuntu's 64 KiB `p_align`);
+/// Linux ignores it and the other legacy hint flags on anonymous mappings too.
+#[test]
+fn mmap_anonymous_ignores_denywrite_and_hint_flags() {
+    const MAP_DENYWRITE: u64 = 0x0800;
+    const MAP_NORESERVE: u64 = 0x4000;
+    const MAP_POPULATE: u64 = 0x8000;
+    each_arch(|env| {
+        let reserve = MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE;
+        let SyscallOutcome::Return(va) = mmap(env, 4 * PAGE, 0, reserve, u64::MAX, 0) else {
+            panic!("PROT_NONE MAP_DENYWRITE reservation");
+        };
+        assert!(env.mm.copy_out(env.as_handle, va, b"x").is_err());
+        let hints = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_POPULATE;
+        let SyscallOutcome::Return(rw) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, hints, u64::MAX, 0)
+        else {
+            panic!("MAP_NORESERVE | MAP_POPULATE anonymous mapping");
+        };
+        env.mm.copy_out(env.as_handle, rw, b"ok").unwrap();
+        assert_eq!(env.read(rw, 2), b"ok");
+    });
+}
+
 #[test]
 fn madvise_dontneed_semantics_and_advice_validation() {
     each_arch(|env| {
@@ -2283,6 +2537,7 @@ impl Peer {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.p.vfs),
             fd_table: Some(&self.p.fds),
             fs_ctx: Some(self.p.fs_ctx),
@@ -2829,5 +3084,177 @@ fn renameat2_exchange_swaps_entries_and_rejects_ancestors() {
             rename(env, "/tmp/p1/a", "/tmp/p2/.", RENAME_NOREPLACE),
             SyscallOutcome::Error(Errno::EEXIST)
         );
+    });
+}
+
+#[test]
+fn procfs_task_comm_libcuda_syscalls() {
+    const O_TRUNC: u64 = 0o1000;
+    const PR_GET_NAME: u64 = 16;
+
+    each_arch(|env| {
+        // Mount `/proc` on the test VFS.
+        let proc_dir = env.cstr("/proc");
+        env.ok("mkdirat", &[AT_FDCWD, proc_dir, 0o755]);
+        let _procfs = env
+            .vfs
+            .mount_procfs(
+                &env.thread,
+                env.fs_ctx,
+                b"/proc",
+                rvisor_kernel_fs::ProcFsConfig::default(),
+            )
+            .unwrap();
+
+        // Name the main thread (TID 1), spawn a helper thread (TID 2) in the same thread group,
+        // and spawn a separate process (PID 3, TID 3).
+        env.tasks.set_comm(env._task, b"main_app");
+        let init_owner = env.owner.as_ref().expect("init owner");
+        let worker = env
+            .tasks
+            .clone_thread_with_options(
+                init_owner,
+                rvisor_kernel_task::ThreadCloneOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(worker.tid, 2);
+
+        let other = env
+            .tasks
+            .fork_process(
+                init_owner,
+                rvisor_kernel_task::ForkOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(other.tid, 3);
+        env.tasks.set_comm(other.task, b"other_proc");
+
+        let _tgid_guard = rvisor_kernel_fs::enter_proc_tgid(1);
+
+        // Exact libcuda.so syscall: openat(AT_FDCWD, "/proc/self/task/2/comm",
+        // O_WRONLY|O_CREAT|O_TRUNC, 0666) and write "cuda00001400006".
+        let comm_path = env.cstr("/proc/self/task/2/comm");
+        let fd = env.ok(
+            "openat",
+            &[AT_FDCWD, comm_path, O_WRONLY | O_CREAT | O_TRUNC, 0o666],
+        );
+        let payload = env.put(b"cuda00001400006");
+        assert_eq!(env.ok("write", &[fd, payload, 15]), 15);
+        env.ok("close", &[fd]);
+
+        // Read back via `/proc/self/task/2/comm` and `/proc/1/task/2/comm`.
+        for path in ["/proc/self/task/2/comm", "/proc/1/task/2/comm"] {
+            let p = env.cstr(path);
+            let rfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let buf = env.alloc(64);
+            let n = env.ok("read", &[rfd, buf, 64]) as usize;
+            assert_eq!(&env.read(buf, n), b"cuda00001400006\n");
+            env.ok("close", &[rfd]);
+        }
+
+        // Main thread's `comm` (via `/proc/self/comm` and `prctl(PR_GET_NAME)`) is unchanged.
+        let self_comm = env.cstr("/proc/self/comm");
+        let rfd = env.ok("openat", &[AT_FDCWD, self_comm, O_RDONLY, 0]);
+        let buf = env.alloc(64);
+        let n = env.ok("read", &[rfd, buf, 64]) as usize;
+        assert_eq!(&env.read(buf, n), b"main_app\n");
+        env.ok("close", &[rfd]);
+
+        let pr_buf = env.alloc(16);
+        env.ok("prctl", &[PR_GET_NAME, pr_buf]);
+        assert_eq!(&env.read(pr_buf, 9), b"main_app\0");
+
+        // `newfstatat` / `fstat` return S_IFDIR / S_IFREG appropriately.
+        assert_eq!(env.stat_path("/proc/self/task", 0).0 & S_IFMT, S_IFDIR);
+        assert_eq!(env.stat_path("/proc/self/task/2", 0).0 & S_IFMT, S_IFDIR);
+        assert_eq!(
+            env.stat_path("/proc/self/task/2/comm", 0).0 & S_IFMT,
+            S_IFREG
+        );
+
+        let stat_fd = env.ok("openat", &[AT_FDCWD, comm_path, O_RDONLY, 0]);
+        let st_buf = env.alloc(256);
+        env.ok("fstat", &[stat_fd, st_buf]);
+        let mode_off = match env.arch {
+            ArchKind::Arm64 => 16,
+            ArchKind::X86_64 => 24,
+        };
+        let fstat_mode = u32::from_le_bytes(env.read(st_buf + mode_off, 4).try_into().unwrap());
+        assert_eq!(fstat_mode & S_IFMT, S_IFREG);
+        env.ok("close", &[stat_fd]);
+
+        // `getdents64` on `/proc/self/task` lists live TIDs [1, 2] (not 3).
+        let read_task_tids = |env: &mut Env| -> BTreeSet<String> {
+            let p = env.cstr("/proc/self/task");
+            let dfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let dbuf = env.alloc(4096);
+            let mut names = BTreeSet::new();
+            loop {
+                let n = env.ok("getdents64", &[dfd, dbuf, 4096]) as usize;
+                if n == 0 {
+                    break;
+                }
+                for (_, _, _, name) in parse_dirents(&env.read(dbuf, n)) {
+                    names.insert(name);
+                }
+            }
+            env.ok("close", &[dfd]);
+            names
+        };
+        let tids = read_task_tids(env);
+        assert!(tids.contains("1"));
+        assert!(tids.contains("2"));
+        assert!(!tids.contains("3"));
+
+        // Nonexistent TID and TID belonging to another process return ENOENT.
+        let missing = env.cstr("/proc/self/task/999/comm");
+        assert_eq!(
+            env.err(
+                "openat",
+                &[AT_FDCWD, missing, O_WRONLY | O_CREAT | O_TRUNC, 0o666]
+            ),
+            Errno::ENOENT
+        );
+        let foreign = env.cstr("/proc/self/task/3/comm");
+        assert_eq!(
+            env.err("openat", &[AT_FDCWD, foreign, O_RDONLY, 0]),
+            Errno::ENOENT
+        );
+
+        // Cross-process `comm` writes (`/proc/3/comm` and `/proc/3/task/3/comm`)
+        // must fail with EINVAL and leave process 3's comm unchanged.
+        for other_path in ["/proc/3/comm", "/proc/3/task/3/comm"] {
+            let p = env.cstr(other_path);
+            let wfd = env.ok(
+                "openat",
+                &[AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC, 0o666],
+            );
+            let bad = env.put(b"hijacked");
+            assert_eq!(env.err("write", &[wfd, bad, 8]), Errno::EINVAL);
+            env.ok("close", &[wfd]);
+
+            let rfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let rbuf = env.alloc(64);
+            let n = env.ok("read", &[rfd, rbuf, 64]) as usize;
+            assert_eq!(&env.read(rbuf, n), b"other_proc\n");
+            env.ok("close", &[rfd]);
+        }
+
+        // Exiting worker TID 2 removes it from `getdents64` and makes lookup return ENOENT.
+        assert!(!env.tasks.exit_task(worker.owner, 0, &env.thread));
+        let tids_after = read_task_tids(env);
+        assert!(tids_after.contains("1"));
+        assert!(!tids_after.contains("2"));
+        assert_eq!(
+            env.err(
+                "openat",
+                &[AT_FDCWD, comm_path, O_WRONLY | O_CREAT | O_TRUNC, 0o666]
+            ),
+            Errno::ENOENT
+        );
+
+        assert!(env.tasks.exit_task(other.owner, 0, &env.thread));
     });
 }

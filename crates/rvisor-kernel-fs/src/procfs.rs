@@ -8,7 +8,7 @@
 //!   `/proc/stat`, `/proc/loadavg`, `/proc/mounts` (live [`crate::MountTable`]),
 //!   and `/proc/filesystems`.
 //! - **Dynamic per-process hierarchy:** `/proc/self` (dynamic symlink to caller's live
-//!   TGID) and `/proc/<pid>/{stat,status,comm,cmdline,exe,maps,fd/<n>,limits,mounts,cgroup,oom_score_adj}`
+//!   TGID) and `/proc/<pid>/{stat,status,comm,cmdline,exe,maps,fd/<n>,task/<tid>/{comm,stat,status},limits,mounts,cgroup,oom_score_adj}`
 //!   backed by live [`TaskTables`] + [`ProcProcessProvider`].
 //! - **Bounded cache & clean stale-PID invalidation:** dynamic `/proc/<pid>/*` entries
 //!   revalidate against live [`TaskTables`] on every lookup (`-ENOENT` for stale/reaped
@@ -24,13 +24,15 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
-use rvisor_kernel_core::kind::ThreadGroup;
+use rvisor_kernel_core::kind::{Task, ThreadGroup};
 use rvisor_kernel_frames::PAGE_SIZE;
 use rvisor_kernel_mm::VmaInfo;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
-use crate::abi::{DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG};
+use crate::abi::{
+    DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG, major, minor,
+};
 use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAttr};
 use crate::fd_table::FdTable;
 use crate::fs::{
@@ -59,9 +61,14 @@ const INO_TAG_SHIFT: u32 = 56;
 const TAG_PID_DIR: u8 = 1;
 const TAG_PID_FILE: u8 = 2;
 const TAG_PID_FD_LINK: u8 = 3;
+const TAG_TASK_DIR: u8 = 4;
+const TAG_TASK_FILE: u8 = 5;
 
 /// Maximum FD number representable without aliasing in `/proc/<pid>/fd/<n>` inode encoding.
 pub const MAX_PROC_FD: u32 = (1 << 24) - 1;
+
+/// Maximum PID/TID representable without aliasing in `/proc/<pid>/task/<tid>/*` inode encoding.
+const MAX_PROC_TASK_ID: u32 = (1 << 26) - 1;
 
 const PID_FILE_STAT: u16 = 1;
 const PID_FILE_STATUS: u16 = 2;
@@ -74,7 +81,15 @@ const PID_FILE_LIMITS: u16 = 8;
 const PID_FILE_MOUNTS: u16 = 9;
 const PID_FILE_CGROUP: u16 = 10;
 const PID_FILE_OOM_SCORE_ADJ: u16 = 11;
-const PID_FILE_KIND_COUNT: usize = 12;
+const PID_FILE_AUXV: u16 = 12;
+const PID_FILE_MOUNTINFO: u16 = 13;
+const PID_FILE_TASK_DIR: u16 = 14;
+const PID_FILE_KIND_COUNT: usize = 15;
+
+const TASK_FILE_COMM: u16 = 1;
+const TASK_FILE_STAT: u16 = 2;
+const TASK_FILE_STATUS: u16 = 3;
+const TASK_FILE_KIND_COUNT: usize = 4;
 
 #[inline]
 const fn encode_pid_dir(pid: u32) -> u64 {
@@ -92,12 +107,31 @@ const fn encode_pid_fd_link(pid: u32, fd: u32) -> u64 {
     ((TAG_PID_FD_LINK as u64) << INO_TAG_SHIFT) | ((pid as u64) << 24) | ((fd as u64) & 0xFF_FFFF)
 }
 
+#[inline]
+const fn encode_task_dir(pid: u32, tid: u32) -> u64 {
+    debug_assert!(pid <= MAX_PROC_TASK_ID && tid <= MAX_PROC_TASK_ID);
+    ((TAG_TASK_DIR as u64) << INO_TAG_SHIFT)
+        | (((pid as u64) & 0x3FF_FFFF) << 26)
+        | ((tid as u64) & 0x3FF_FFFF)
+}
+
+#[inline]
+const fn encode_task_file(pid: u32, tid: u32, kind: u16) -> u64 {
+    debug_assert!(pid <= MAX_PROC_TASK_ID && tid <= MAX_PROC_TASK_ID && kind < 16);
+    ((TAG_TASK_FILE as u64) << INO_TAG_SHIFT)
+        | (((pid as u64) & 0x3FF_FFFF) << 30)
+        | (((tid as u64) & 0x3FF_FFFF) << 4)
+        | ((kind as u64) & 0xF)
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum DecodedProcIno {
     Static,
     PidDir(u32),
     PidFile(u32, u16),
     PidFdLink(u32, u32),
+    TaskDir(u32, u32),
+    TaskFile(u32, u32, u16),
 }
 
 #[inline]
@@ -114,6 +148,17 @@ const fn decode_proc_ino(ino: u64) -> DecodedProcIno {
             let pid = ((ino >> 24) & 0xFFFF_FFFF) as u32;
             let fd = (ino & 0xFF_FFFF) as u32;
             DecodedProcIno::PidFdLink(pid, fd)
+        }
+        TAG_TASK_DIR => {
+            let pid = ((ino >> 26) & 0x3FF_FFFF) as u32;
+            let tid = (ino & 0x3FF_FFFF) as u32;
+            DecodedProcIno::TaskDir(pid, tid)
+        }
+        TAG_TASK_FILE => {
+            let pid = ((ino >> 30) & 0x3FF_FFFF) as u32;
+            let tid = ((ino >> 4) & 0x3FF_FFFF) as u32;
+            let kind = (ino & 0xF) as u16;
+            DecodedProcIno::TaskFile(pid, tid, kind)
         }
         _ => DecodedProcIno::Static,
     }
@@ -474,6 +519,9 @@ pub struct ProcProcessInfo {
     pub sig_caught: u64,
     /// Process start time in clock ticks (field 22 of `/proc/<pid>/stat`).
     pub starttime_ticks: u64,
+    /// `/proc/<pid>/auxv`: the `Elf64_auxv_t` pairs the process was started with,
+    /// `AT_NULL` included.
+    pub auxv: Vec<u8>,
 }
 
 impl Default for ProcProcessInfo {
@@ -497,6 +545,7 @@ impl Default for ProcProcessInfo {
             sig_ignored: 0,
             sig_caught: 0,
             starttime_ticks: 0,
+            auxv: Vec::new(),
         }
     }
 }
@@ -675,6 +724,12 @@ pub struct ProcFsConfig {
     pub num_cpus: u32,
     /// Guest architecture reported in `/proc/cpuinfo`.
     pub arch: ProcArch,
+    /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo` `Features:`.
+    /// Only bits in [`rvisor_kernel_arch::arm64::hwcap::GUEST`] are ever emitted.
+    pub arm64_hwcap: u64,
+    /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo` `Features:`.
+    /// Only bits in [`rvisor_kernel_arch::arm64::hwcap2::GUEST`] are ever emitted.
+    pub arm64_hwcap2: u64,
     /// Total guest memory bytes (used when `system_stats` is `None`).
     pub total_memory_bytes: u64,
     /// Kernel banner reported by `/proc/version`.
@@ -704,6 +759,8 @@ impl Default for ProcFsConfig {
         Self {
             num_cpus: 1,
             arch: ProcArch::default(),
+            arm64_hwcap: 0,
+            arm64_hwcap2: 0,
             total_memory_bytes: 512 * 1024 * 1024,
             kernel_version: DEFAULT_PROC_VERSION.to_string(),
             boot_monotonic_ns: None,
@@ -723,9 +780,72 @@ impl Default for ProcFsConfig {
 // Internal shared `ProcContext` & formatting helpers
 // ---------------------------------------------------------------------------
 
+/// Linux `arch/arm64/kernel/cpuinfo.c` `hwcap_str` names for the guest-visible
+/// `AT_HWCAP` allowlist (`rvisor_kernel_arch::arm64::hwcap::GUEST`), in bit order.
+const ARM64_HWCAP_FEATURES: &[(u64, &str)] = &[
+    (rvisor_kernel_arch::arm64::hwcap::FP, "fp"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMD, "asimd"),
+    (rvisor_kernel_arch::arm64::hwcap::EVTSTRM, "evtstrm"),
+    (rvisor_kernel_arch::arm64::hwcap::AES, "aes"),
+    (rvisor_kernel_arch::arm64::hwcap::PMULL, "pmull"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA1, "sha1"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA2, "sha2"),
+    (rvisor_kernel_arch::arm64::hwcap::CRC32, "crc32"),
+    (rvisor_kernel_arch::arm64::hwcap::ATOMICS, "atomics"),
+    (rvisor_kernel_arch::arm64::hwcap::FPHP, "fphp"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDHP, "asimdhp"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDRDM, "asimdrdm"),
+    (rvisor_kernel_arch::arm64::hwcap::JSCVT, "jscvt"),
+    (rvisor_kernel_arch::arm64::hwcap::FCMA, "fcma"),
+    (rvisor_kernel_arch::arm64::hwcap::LRCPC, "lrcpc"),
+    (rvisor_kernel_arch::arm64::hwcap::DCPOP, "dcpop"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA3, "sha3"),
+    (rvisor_kernel_arch::arm64::hwcap::SM3, "sm3"),
+    (rvisor_kernel_arch::arm64::hwcap::SM4, "sm4"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDDP, "asimddp"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA512, "sha512"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDFHM, "asimdfhm"),
+    (rvisor_kernel_arch::arm64::hwcap::DIT, "dit"),
+    (rvisor_kernel_arch::arm64::hwcap::USCAT, "uscat"),
+    (rvisor_kernel_arch::arm64::hwcap::ILRCPC, "ilrcpc"),
+    (rvisor_kernel_arch::arm64::hwcap::FLAGM, "flagm"),
+];
+
+/// Linux `arch/arm64/kernel/cpuinfo.c` `hwcap_str` names for the guest-visible
+/// `AT_HWCAP2` allowlist (`rvisor_kernel_arch::arm64::hwcap2::GUEST`), in bit order.
+const ARM64_HWCAP2_FEATURES: &[(u64, &str)] = &[
+    (rvisor_kernel_arch::arm64::hwcap2::DCPODP, "dcpodp"),
+    (rvisor_kernel_arch::arm64::hwcap2::FLAGM2, "flagm2"),
+    (rvisor_kernel_arch::arm64::hwcap2::FRINT, "frint"),
+    (rvisor_kernel_arch::arm64::hwcap2::I8MM, "i8mm"),
+    (rvisor_kernel_arch::arm64::hwcap2::BF16, "bf16"),
+    (rvisor_kernel_arch::arm64::hwcap2::DGH, "dgh"),
+];
+
+const _: () = {
+    const fn table_mask(table: &[(u64, &str)]) -> u64 {
+        let mut mask = 0u64;
+        let mut prev = 0u64;
+        let mut i = 0;
+        while i < table.len() {
+            let bit = table[i].0;
+            assert!(bit.is_power_of_two());
+            assert!(bit > prev);
+            mask |= bit;
+            prev = bit;
+            i += 1;
+        }
+        mask
+    }
+    assert!(table_mask(ARM64_HWCAP_FEATURES) == rvisor_kernel_arch::arm64::hwcap::GUEST);
+    assert!(table_mask(ARM64_HWCAP2_FEATURES) == rvisor_kernel_arch::arm64::hwcap2::GUEST);
+};
+
 struct ProcContext {
     num_cpus: u32,
     arch: ProcArch,
+    arm64_hwcap: u64,
+    arm64_hwcap2: u64,
     kernel_version: String,
     boot_monotonic_ns: u64,
     boot_realtime_secs: u64,
@@ -740,6 +860,94 @@ struct ProcContext {
 impl ProcContext {
     fn is_pid_live(&self, pid: u32) -> bool {
         pid > 0 && self.tasks.find_thread_group_by_pid(pid).is_some()
+    }
+
+    fn find_task_in_group(
+        &self,
+        thread: &RegisteredThread,
+        pid: u32,
+        tid: u32,
+    ) -> Option<Handle<Task>> {
+        if pid == 0 || tid == 0 || pid > MAX_PROC_TASK_ID || tid > MAX_PROC_TASK_ID {
+            return None;
+        }
+        let task = self.tasks.find_task_by_tid(tid)?;
+        let meta = self.tasks.task_meta(thread, task)?;
+        (meta.tgid == pid).then_some(task)
+    }
+
+    fn live_tids_in_group(&self, thread: &RegisteredThread, pid: u32) -> Option<Vec<u32>> {
+        if pid == 0 || pid > MAX_PROC_TASK_ID {
+            return None;
+        }
+        let tg = self.tasks.find_thread_group_by_pid(pid)?;
+        let tasks = self.tasks.thread_group_tasks(tg)?;
+        let mut tids = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if let Some(meta) = self.tasks.task_meta(thread, task)
+                && meta.tid > 0
+                && meta.tid <= MAX_PROC_TASK_ID
+            {
+                tids.push(meta.tid);
+            }
+        }
+        tids.sort_unstable();
+        tids.dedup();
+        Some(tids)
+    }
+
+    fn task_comm_string(&self, pid: u32, task: Option<Handle<Task>>) -> String {
+        if let Some(t) = task {
+            let raw = self.tasks.comm(t);
+            let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            if len > 0 {
+                let s = String::from_utf8_lossy(&raw[..len]);
+                return truncate_comm(&s);
+            }
+        }
+        truncate_comm(&self.proc_info(pid).comm)
+    }
+
+    fn caller_tgid(&self) -> Option<u32> {
+        if let Some(cb) = &self.current_tgid_fn
+            && let Some(pid) = cb()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+        current_proc_tgid().filter(|&pid| pid > 0)
+    }
+
+    /// Linux `fs/proc/base.c:comm_write` requires `same_thread_group(current, target)`
+    /// and returns `-EINVAL` otherwise (even as root). When a caller TGID is explicitly
+    /// bound (via `current_tgid_fn` or `enter_proc_tgid`), reject cross-thread-group
+    /// `comm` writes; when unbound (unit tests without a bound task context), stay
+    /// permissive.
+    fn check_same_thread_group_comm_write(&self, target_pid: u32) -> Result<(), Errno> {
+        if let Some(caller) = self.caller_tgid()
+            && caller != target_pid
+        {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
+    fn write_task_comm(
+        &self,
+        pid: u32,
+        tid: u32,
+        task: Handle<Task>,
+        data: &[u8],
+    ) -> Result<usize, Errno> {
+        self.check_same_thread_group_comm_write(pid)?;
+        let raw = data.split(|&b| b == 0).next().unwrap_or(data);
+        let s = core::str::from_utf8(raw).map_err(|_| Errno::EINVAL)?;
+        let comm = truncate_comm(s);
+        self.tasks.set_comm(task, comm.as_bytes());
+        if tid == pid {
+            let _ = self.processes.set_comm(pid, comm);
+        }
+        Ok(data.len())
     }
 
     fn live_tgids(
@@ -760,15 +968,7 @@ impl ProcContext {
     }
 
     fn resolve_self_tgid(&self, thread: &RegisteredThread) -> u32 {
-        if let Some(cb) = &self.current_tgid_fn
-            && let Some(pid) = cb()
-            && pid > 0
-        {
-            return pid;
-        }
-        if let Some(pid) = current_proc_tgid()
-            && pid > 0
-        {
+        if let Some(pid) = self.caller_tgid() {
             return pid;
         }
         let init_tg = self.tasks.init_thread_group();
@@ -837,10 +1037,18 @@ impl ProcContext {
     }
 
     fn format_mounts(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
+        self.format_mount_table(thread, out, false);
+    }
+
+    /// `/proc/<pid>/mounts` lines, or `/proc/<pid>/mountinfo` lines when `info`
+    /// (mount ids are table indices; every mount is private and has its fs root at `/`).
+    fn format_mount_table(&self, thread: &RegisteredThread, out: &mut Vec<u8>, info: bool) {
         let Some(provider) = &self.mounts else {
             return;
         };
-        for m in provider.list_mounts(thread) {
+        let mounts = provider.list_mounts(thread);
+        let root_id = mounts.first().map_or(0, |m| m.mount.index);
+        for m in mounts {
             let source = match m.fs_type {
                 "proc" => "proc",
                 "sysfs" => "sysfs",
@@ -866,6 +1074,31 @@ impl ProcContext {
                 opts.push("noexec");
             }
             opts.push("relatime");
+            if info {
+                let parent = if m.parent.is_valid() {
+                    m.parent.index
+                } else {
+                    root_id
+                };
+                let _ = writeln!(
+                    out,
+                    "{} {} {}:{} / {} {} - {} {} {}",
+                    m.mount.index,
+                    parent,
+                    major(m.dev),
+                    minor(m.dev),
+                    m.mountpoint,
+                    opts.join(","),
+                    m.fs_type,
+                    source,
+                    if m.flags.contains(MountFlags::RDONLY) {
+                        "ro"
+                    } else {
+                        "rw"
+                    }
+                );
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "{} {} {} {} 0 0",
@@ -877,16 +1110,30 @@ impl ProcContext {
         }
     }
 
+    fn write_arm64_features(&self, out: &mut Vec<u8>) {
+        let hwcap = self.arm64_hwcap & rvisor_kernel_arch::arm64::hwcap::GUEST;
+        let hwcap2 = self.arm64_hwcap2 & rvisor_kernel_arch::arm64::hwcap2::GUEST;
+        let _ = write!(out, "Features\t:");
+        for &(bit, name) in ARM64_HWCAP_FEATURES {
+            if hwcap & bit != 0 {
+                let _ = write!(out, " {name}");
+            }
+        }
+        for &(bit, name) in ARM64_HWCAP2_FEATURES {
+            if hwcap2 & bit != 0 {
+                let _ = write!(out, " {name}");
+            }
+        }
+        let _ = writeln!(out);
+    }
+
     fn format_cpuinfo(&self, out: &mut Vec<u8>) {
         match self.arch {
             ProcArch::Aarch64 => {
                 for cpu in 0..self.num_cpus {
                     let _ = writeln!(out, "processor\t: {cpu}");
                     let _ = writeln!(out, "BogoMIPS\t: 100.00");
-                    let _ = writeln!(
-                        out,
-                        "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics"
-                    );
+                    self.write_arm64_features(out);
                     let _ = writeln!(out, "CPU implementer\t: 0x41");
                     let _ = writeln!(out, "CPU architecture: 8");
                     let _ = writeln!(out, "CPU variant\t: 0x0");
@@ -1011,11 +1258,13 @@ impl ProcContext {
         }
     }
 
-    /// Standard 52-field Linux `/proc/<pid>/stat` formatter.
-    fn format_pid_stat(
+    /// Standard 52-field Linux `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat` formatter.
+    fn format_task_stat(
         &self,
         thread: &RegisteredThread,
         pid: u32,
+        tid: u32,
+        task: Option<Handle<Task>>,
         out: &mut Vec<u8>,
     ) -> Result<(), Errno> {
         let tg = self
@@ -1023,7 +1272,7 @@ impl ProcContext {
             .find_thread_group_by_pid(pid)
             .ok_or(Errno::ESRCH)?;
         let info = self.proc_info(pid);
-        let comm = truncate_comm(&info.comm);
+        let comm = self.task_comm_string(pid, task);
         let (state_ch, _) = self.task_state_char_and_desc(tg);
         let ppid = self.tasks.thread_group_ppid(tg, thread).unwrap_or(0);
         let (pgid, sid) = self.tasks.thread_group_pgid_sid(tg).unwrap_or((pid, pid));
@@ -1035,7 +1284,7 @@ impl ProcContext {
         // Exact 52 space-separated Linux fields (fields 1..=52).
         let _ = writeln!(
             out,
-            "{pid} ({comm}) {state_ch} {ppid} {pgid} {sid} \
+            "{tid} ({comm}) {state_ch} {ppid} {pgid} {sid} \
              0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {num_threads} \
              0 {starttime} {vsize} {rss_pages} {rsslim} \
              0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 {exit_code}",
@@ -1045,10 +1294,21 @@ impl ProcContext {
         Ok(())
     }
 
-    fn format_pid_status(
+    fn format_pid_stat(
         &self,
         thread: &RegisteredThread,
         pid: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        self.format_task_stat(thread, pid, pid, self.tasks.find_task_by_tid(pid), out)
+    }
+
+    fn format_task_status(
+        &self,
+        thread: &RegisteredThread,
+        pid: u32,
+        tid: u32,
+        task: Option<Handle<Task>>,
         out: &mut Vec<u8>,
     ) -> Result<(), Errno> {
         let tg = self
@@ -1056,7 +1316,7 @@ impl ProcContext {
             .find_thread_group_by_pid(pid)
             .ok_or(Errno::ESRCH)?;
         let info = self.proc_info(pid);
-        let comm = truncate_comm(&info.comm);
+        let comm = self.task_comm_string(pid, task);
         let (state_ch, state_desc) = self.task_state_char_and_desc(tg);
         let ppid = self.tasks.thread_group_ppid(tg, thread).unwrap_or(0);
         let num_threads = self.tasks.thread_group_live_tasks(tg).unwrap_or(1).max(1);
@@ -1069,7 +1329,7 @@ impl ProcContext {
         let _ = writeln!(out, "State:\t{state_ch} ({state_desc})");
         let _ = writeln!(out, "Tgid:\t{pid}");
         let _ = writeln!(out, "Ngid:\t0");
-        let _ = writeln!(out, "Pid:\t{pid}");
+        let _ = writeln!(out, "Pid:\t{tid}");
         let _ = writeln!(out, "PPid:\t{ppid}");
         let _ = writeln!(out, "TracerPid:\t0");
         let _ = writeln!(
@@ -1099,6 +1359,15 @@ impl ProcContext {
         let _ = writeln!(out, "CapAmb:\t0000000000000000");
         let _ = writeln!(out, "Seccomp:\t0");
         Ok(())
+    }
+
+    fn format_pid_status(
+        &self,
+        thread: &RegisteredThread,
+        pid: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        self.format_task_status(thread, pid, pid, self.tasks.find_task_by_tid(pid), out)
     }
 
     fn format_pid_maps(&self, pid: u32, out: &mut Vec<u8>) -> Result<(), Errno> {
@@ -1290,6 +1559,7 @@ impl AttrOps for PidAttrNode {
     fn mode(&self) -> u32 {
         match self.kind {
             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+            PID_FILE_AUXV => 0o400,
             _ => 0o444,
         }
     }
@@ -1315,7 +1585,9 @@ impl AttrOps for PidAttrNode {
             PID_FILE_STAT => self.ctx.format_pid_stat(thread, pid, out),
             PID_FILE_STATUS => self.ctx.format_pid_status(thread, pid, out),
             PID_FILE_COMM => {
-                let comm = truncate_comm(&self.ctx.proc_info(pid).comm);
+                let comm = self
+                    .ctx
+                    .task_comm_string(pid, self.ctx.tasks.find_task_by_tid(pid));
                 let _ = writeln!(out, "{comm}");
                 Ok(())
             }
@@ -1328,9 +1600,20 @@ impl AttrOps for PidAttrNode {
                 Ok(())
             }
             PID_FILE_MAPS => self.ctx.format_pid_maps(pid, out),
+            PID_FILE_AUXV => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ESRCH);
+                }
+                out.extend_from_slice(&self.ctx.proc_info(pid).auxv);
+                Ok(())
+            }
             PID_FILE_LIMITS => self.ctx.format_pid_limits(pid, out),
             PID_FILE_MOUNTS => {
                 self.ctx.format_mounts(thread, out);
+                Ok(())
+            }
+            PID_FILE_MOUNTINFO => {
+                self.ctx.format_mount_table(thread, out, true);
                 Ok(())
             }
             PID_FILE_CGROUP => {
@@ -1356,8 +1639,14 @@ impl AttrOps for PidAttrNode {
         }
         match self.kind {
             PID_FILE_COMM => {
-                let s = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
-                self.ctx.processes.set_comm(pid, truncate_comm(s))?;
+                self.ctx.check_same_thread_group_comm_write(pid)?;
+                let raw = data.split(|&b| b == 0).next().unwrap_or(data);
+                let s = core::str::from_utf8(raw).map_err(|_| Errno::EINVAL)?;
+                let comm = truncate_comm(s);
+                self.ctx.processes.set_comm(pid, comm.clone())?;
+                if let Some(leader) = self.ctx.tasks.find_task_by_tid(pid) {
+                    self.ctx.tasks.set_comm(leader, comm.as_bytes());
+                }
                 Ok(data.len())
             }
             PID_FILE_OOM_SCORE_ADJ => {
@@ -1376,6 +1665,72 @@ impl AttrOps for PidAttrNode {
     }
 }
 
+struct TaskAttrNode {
+    ctx: Arc<ProcContext>,
+    kind: u16,
+}
+
+impl AttrOps for TaskAttrNode {
+    fn mode(&self) -> u32 {
+        match self.kind {
+            TASK_FILE_COMM => 0o644,
+            _ => 0o444,
+        }
+    }
+
+    fn read_mode(&self) -> AttrReadMode {
+        AttrReadMode::FreshOnOffsetZero
+    }
+
+    fn show_with_thread(
+        &self,
+        thread: &RegisteredThread,
+        attr_ctx: &AttrContext,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        let DecodedProcIno::TaskFile(pid, tid, kind) = decode_proc_ino(attr_ctx.ino) else {
+            return Err(Errno::ENOENT);
+        };
+        debug_assert_eq!(kind, self.kind);
+        let task = self
+            .ctx
+            .find_task_in_group(thread, pid, tid)
+            .ok_or(Errno::ESRCH)?;
+        match self.kind {
+            TASK_FILE_COMM => {
+                let comm = self.ctx.task_comm_string(pid, Some(task));
+                let _ = writeln!(out, "{comm}");
+                Ok(())
+            }
+            TASK_FILE_STAT => self.ctx.format_task_stat(thread, pid, tid, Some(task), out),
+            TASK_FILE_STATUS => self
+                .ctx
+                .format_task_status(thread, pid, tid, Some(task), out),
+            _ => Err(Errno::ENOENT),
+        }
+    }
+
+    fn store_with_thread(
+        &self,
+        thread: &RegisteredThread,
+        attr_ctx: &AttrContext,
+        data: &[u8],
+    ) -> Result<usize, Errno> {
+        let DecodedProcIno::TaskFile(pid, tid, kind) = decode_proc_ino(attr_ctx.ino) else {
+            return Err(Errno::ENOENT);
+        };
+        debug_assert_eq!(kind, self.kind);
+        let task = self
+            .ctx
+            .find_task_in_group(thread, pid, tid)
+            .ok_or(Errno::ESRCH)?;
+        match self.kind {
+            TASK_FILE_COMM => self.ctx.write_task_comm(pid, tid, task, data),
+            _ => Err(Errno::EACCES),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `FsBacking` implementation for dynamic `ProcFs`
 // ---------------------------------------------------------------------------
@@ -1387,8 +1742,11 @@ struct ProcFsBacking {
     /// attribute files (indexed by `PID_FILE_*`), bounding `AttrFileStore` to O(1) and
     /// eliminating dynamic node registration races and leaks by construction.
     pid_attr_node_ids: [u64; PID_FILE_KIND_COUNT],
-    /// All static `AttrFileStore` node IDs owned by this `ProcFs` (system-wide + 9 per-PID
-    /// kind handlers) for clean unregistration on `Drop`.
+    /// Static per-kind `AttrFileStore` node IDs registered ONCE for `/proc/<pid>/task/<tid>/*`
+    /// attribute files (indexed by `TASK_FILE_*`).
+    task_attr_node_ids: [u64; TASK_FILE_KIND_COUNT],
+    /// All static `AttrFileStore` node IDs owned by this `ProcFs` (system-wide + per-PID +
+    /// per-task kind handlers) for clean unregistration on `Drop`.
     static_nodes: Mutex<Vec<u64>>,
 }
 
@@ -1419,6 +1777,8 @@ const PID_ATTR_KINDS: &[u16] = &[
     PID_FILE_MOUNTS,
     PID_FILE_CGROUP,
     PID_FILE_OOM_SCORE_ADJ,
+    PID_FILE_AUXV,
+    PID_FILE_MOUNTINFO,
 ];
 
 const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
@@ -1433,6 +1793,17 @@ const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
     (b"mounts", PID_FILE_MOUNTS, DT_REG),
     (b"cgroup", PID_FILE_CGROUP, DT_REG),
     (b"oom_score_adj", PID_FILE_OOM_SCORE_ADJ, DT_REG),
+    (b"auxv", PID_FILE_AUXV, DT_REG),
+    (b"mountinfo", PID_FILE_MOUNTINFO, DT_REG),
+    (b"task", PID_FILE_TASK_DIR, DT_DIR),
+];
+
+const TASK_ATTR_KINDS: &[u16] = &[TASK_FILE_COMM, TASK_FILE_STAT, TASK_FILE_STATUS];
+
+const TASK_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
+    (b"comm", TASK_FILE_COMM, DT_REG),
+    (b"stat", TASK_FILE_STAT, DT_REG),
+    (b"status", TASK_FILE_STATUS, DT_REG),
 ];
 
 impl FsBacking for ProcFsBacking {
@@ -1456,6 +1827,9 @@ impl FsBacking for ProcFsBacking {
             }
             DecodedProcIno::PidFdLink(pid, fd) => {
                 self.ctx.is_pid_live(pid) && self.ctx.resolve_fd_target(thread, pid, fd).is_some()
+            }
+            DecodedProcIno::TaskDir(pid, tid) | DecodedProcIno::TaskFile(pid, tid, _) => {
+                self.ctx.find_task_in_group(thread, pid, tid).is_some()
             }
         }
     }
@@ -1558,6 +1932,18 @@ impl FsBacking for ProcFsBacking {
                         backend_id: 0,
                         symlink_target: None,
                     },
+                    PID_FILE_TASK_DIR => BackingEntry {
+                        ino,
+                        mode: S_IFDIR | 0o555,
+                        uid: 0,
+                        gid: 0,
+                        nlink: 2,
+                        size: 0,
+                        rdev: 0,
+                        file_kind: FileKind::DIRECTORY,
+                        backend_id: 0,
+                        symlink_target: None,
+                    },
                     PID_FILE_EXE => {
                         let target = self
                             .ctx
@@ -1588,6 +1974,7 @@ impl FsBacking for ProcFsBacking {
                         }
                         let perms = match kind {
                             PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+                            PID_FILE_AUXV => 0o400,
                             _ => 0o444,
                         };
                         BackingEntry {
@@ -1637,6 +2024,75 @@ impl FsBacking for ProcFsBacking {
                     file_kind: FileKind::SYMLINK,
                     backend_id: 0,
                     symlink_target: Some(target.into_bytes()),
+                };
+                Ok(Some((
+                    entry,
+                    BackingMetaExtra {
+                        evictable: Some(true),
+                        ..BackingMetaExtra::default()
+                    },
+                )))
+            }
+            // Case 4: `/proc/<pid>/task/<tid>`
+            DecodedProcIno::PidFile(pid, PID_FILE_TASK_DIR) => {
+                let Some(tid) = parse_pid(name) else {
+                    return Ok(None);
+                };
+                if self.ctx.find_task_in_group(thread, pid, tid).is_none() {
+                    return Ok(None);
+                }
+                let entry = BackingEntry {
+                    ino: encode_task_dir(pid, tid),
+                    mode: S_IFDIR | 0o555,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 2,
+                    size: 0,
+                    rdev: 0,
+                    file_kind: FileKind::DIRECTORY,
+                    backend_id: 0,
+                    symlink_target: None,
+                };
+                Ok(Some((
+                    entry,
+                    BackingMetaExtra {
+                        evictable: Some(true),
+                        ..BackingMetaExtra::default()
+                    },
+                )))
+            }
+            // Case 5: `/proc/<pid>/task/<tid>/<file>`
+            DecodedProcIno::TaskDir(pid, tid) => {
+                if self.ctx.find_task_in_group(thread, pid, tid).is_none() {
+                    return Ok(None);
+                }
+                let Some(&(_, kind, _)) = TASK_DIR_ENTRIES.iter().find(|&&(n, _, _)| n == name)
+                else {
+                    return Ok(None);
+                };
+                let node_id = self
+                    .task_attr_node_ids
+                    .get(kind as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if node_id == 0 {
+                    return Ok(None);
+                }
+                let perms = match kind {
+                    TASK_FILE_COMM => 0o644,
+                    _ => 0o444,
+                };
+                let entry = BackingEntry {
+                    ino: encode_task_file(pid, tid, kind),
+                    mode: S_IFREG | perms,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    size: 0,
+                    rdev: 0,
+                    file_kind: FileKind::ATTR,
+                    backend_id: node_id,
+                    symlink_target: None,
                 };
                 Ok(Some((
                     entry,
@@ -1708,6 +2164,34 @@ impl FsBacking for ProcFsBacking {
                     .collect();
                 Ok(Some(entries))
             }
+            DecodedProcIno::PidFile(pid, PID_FILE_TASK_DIR) => {
+                let Some(tids) = self.ctx.live_tids_in_group(thread, pid) else {
+                    return Err(Errno::ENOENT);
+                };
+                let entries = tids
+                    .into_iter()
+                    .map(|tid| Dirent {
+                        ino: encode_task_dir(pid, tid),
+                        d_type: DT_DIR,
+                        name: tid.to_string().into_bytes(),
+                    })
+                    .collect();
+                Ok(Some(entries))
+            }
+            DecodedProcIno::TaskDir(pid, tid) => {
+                if self.ctx.find_task_in_group(thread, pid, tid).is_none() {
+                    return Err(Errno::ENOENT);
+                }
+                let entries = TASK_DIR_ENTRIES
+                    .iter()
+                    .map(|&(name, kind, d_type)| Dirent {
+                        ino: encode_task_file(pid, tid, kind),
+                        d_type,
+                        name: name.to_vec(),
+                    })
+                    .collect();
+                Ok(Some(entries))
+            }
             _ => Ok(None),
         }
     }
@@ -1773,6 +2257,8 @@ impl ProcFs {
         let ctx = Arc::new(ProcContext {
             num_cpus,
             arch: config.arch,
+            arm64_hwcap: config.arm64_hwcap & rvisor_kernel_arch::arm64::hwcap::GUEST,
+            arm64_hwcap2: config.arm64_hwcap2 & rvisor_kernel_arch::arm64::hwcap2::GUEST,
             kernel_version,
             boot_monotonic_ns,
             boot_realtime_secs,
@@ -1785,7 +2271,9 @@ impl ProcFs {
         });
 
         let mut pid_attr_node_ids = [0u64; PID_FILE_KIND_COUNT];
-        let mut initial_static_nodes = Vec::with_capacity(PID_ATTR_KINDS.len() + 8);
+        let mut task_attr_node_ids = [0u64; TASK_FILE_KIND_COUNT];
+        let mut initial_static_nodes =
+            Vec::with_capacity(PID_ATTR_KINDS.len() + TASK_ATTR_KINDS.len() + 8);
         for &kind in PID_ATTR_KINDS {
             let node: Arc<dyn AttrOps> = Arc::new(PidAttrNode {
                 ctx: Arc::clone(&ctx),
@@ -1795,11 +2283,21 @@ impl ProcFs {
             pid_attr_node_ids[kind as usize] = id;
             initial_static_nodes.push(id);
         }
+        for &kind in TASK_ATTR_KINDS {
+            let node: Arc<dyn AttrOps> = Arc::new(TaskAttrNode {
+                ctx: Arc::clone(&ctx),
+                kind,
+            });
+            let id = store.register_node(node);
+            task_attr_node_ids[kind as usize] = id;
+            initial_static_nodes.push(id);
+        }
 
         let backing = Arc::new(ProcFsBacking {
             ctx: Arc::clone(&ctx),
             store,
             pid_attr_node_ids,
+            task_attr_node_ids,
             static_nodes: Mutex::new(initial_static_nodes),
         });
 
@@ -1818,6 +2316,7 @@ impl ProcFs {
         )
         .map_err(host_to_errno)?;
         fs.ensure_next_ino_at_least(STATIC_INO_FIRST);
+        let _ = fs.update_inode_meta(fs.root_inode(), |m| m.mode = S_IFDIR | 0o555);
 
         let root = fs.root_dentry();
 

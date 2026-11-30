@@ -37,6 +37,7 @@ use crate::runtime::{
     LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
     monotonic_nanos, now_unix_ms,
 };
+use crate::snapshot::connect_pager_blob_store;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -116,7 +117,8 @@ impl Drop for ControlCleanupGuard {
 /// Run `rvisor-warden` in standard control-socket mode using the host's native
 /// guest platform backend.
 pub fn run_control_socket(args: &ControlSocketArgs) -> Result<ControlRunOutcome, WardenError> {
-    run_control_socket_with_fs_launcher(args, |boot, fs| {
+    run_control_socket_with_fs_launcher(args, |boot, mut fs| {
+        fs.gpus = args.gpus.clone();
         RunningSandbox::launch_with_fs(args.platform, boot, fs)
     })
 }
@@ -164,7 +166,7 @@ where
         match server.recv_command_timeout(MAX_MONITOR_SLICE) {
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
-                match start_sandbox_from_blob_dir(&args.blob_dir, &req, &mut launcher) {
+                match start_sandbox_from_blob_dir(args, &req, &mut launcher) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
@@ -173,12 +175,19 @@ where
                 }
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
-                match start_sandbox_from_manifest(
-                    args.platform,
-                    &args.blob_dir,
-                    &req,
-                    server.lease_fence(),
-                ) {
+                let start = if args.gpus.is_some() {
+                    Err(WardenError::Gpu(
+                        "restore and clone of sandboxes with GPUs are not supported yet".into(),
+                    ))
+                } else {
+                    start_sandbox_from_manifest(
+                        args.platform,
+                        &args.blob_dir,
+                        &req,
+                        server.lease_fence(),
+                    )
+                };
+                match start {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
@@ -291,6 +300,7 @@ where
         blob_dir: args.blob_dir.clone(),
         identity: start_req,
         snapshotter: sandbox.live_snapshotter(),
+        gpus: args.gpus.is_some(),
         ending: Arc::clone(&term_state.ending),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
@@ -473,14 +483,17 @@ fn start_sandbox_from_manifest(
 }
 
 fn start_sandbox_from_blob_dir<F>(
-    blob_dir: &std::path::Path,
+    args: &ControlSocketArgs,
     req: &WardenStartColdBoot,
     launcher: &mut F,
 ) -> Result<RunningSandbox, WardenError>
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
+    let store: Arc<dyn BlobStore> = match &args.pager_socket {
+        Some(socket) => connect_pager_blob_store(req.job_id, socket)?,
+        None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     launcher(boot, SandboxFsConfig::for_job(req.job_id))
 }
@@ -542,6 +555,7 @@ struct SnapshotRunner {
     blob_dir: PathBuf,
     identity: StartIdentity,
     snapshotter: LiveSnapshotter,
+    gpus: bool,
     ending: Arc<SandboxEnding>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -553,6 +567,8 @@ impl SnapshotRunner {
             Some("stale placement epoch")
         } else if request.parts.contains(SnapshotParts::GPU) {
             Some("GPU snapshots are not supported")
+        } else if self.gpus {
+            Some("snapshots of sandboxes with GPUs are not supported yet")
         } else if self.busy.swap(true, Ordering::AcqRel) {
             Some("snapshot already in progress")
         } else {

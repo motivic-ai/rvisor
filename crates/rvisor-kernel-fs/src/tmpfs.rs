@@ -14,13 +14,18 @@ use rvisor_kernel_core::kind::{Dentry, Inode};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{S_ALLPERMS, S_IFDIR};
-use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
+use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking, FsUsage};
 use crate::memfs::MemFileStore;
 use crate::name::host_to_errno;
 use crate::ops::FileKind;
 
 /// Default `tmpfs` byte cap (`64 MiB`).
 pub const DEFAULT_TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// What `statfs` reports free on a TmpFs without a byte limit (half of the 512 MiB
+/// `/proc/meminfo` reports by default, Linux's default tmpfs size), so `df` lists it.
+const UNLIMITED_REPORTED_FREE_BYTES: u64 = 256 * 1024 * 1024;
+/// What `statfs` reports free on a TmpFs without an inode limit.
+const UNLIMITED_REPORTED_FREE_INODES: u64 = 65_536;
 
 /// Default `tmpfs` inode cap (`65,536` inodes including root).
 pub const DEFAULT_TMPFS_MAX_INODES: u64 = 65_536;
@@ -112,6 +117,30 @@ impl FsBacking for TmpFsBacking {
         false
     }
 
+    fn usage(&self) -> FsUsage {
+        let left = |max: Option<u64>, used: &AtomicU64, unlimited_free: u64| {
+            let used = used.load(Ordering::Acquire);
+            let max = max.unwrap_or(used.saturating_add(unlimited_free));
+            (max, max.saturating_sub(used))
+        };
+        let (total_bytes, free_bytes) = left(
+            self.max_bytes,
+            &self.used_bytes,
+            UNLIMITED_REPORTED_FREE_BYTES,
+        );
+        let (total_inodes, free_inodes) = left(
+            self.max_inodes,
+            &self.used_inodes,
+            UNLIMITED_REPORTED_FREE_INODES,
+        );
+        FsUsage {
+            total_bytes,
+            free_bytes,
+            total_inodes,
+            free_inodes,
+        }
+    }
+
     fn try_reserve_inode(&self) -> Result<(), Errno> {
         let mut cur = self.used_inodes.load(Ordering::Acquire);
         loop {
@@ -192,6 +221,10 @@ impl FsBacking for TmpFsBacking {
         if file_kind == FileKind::REGULAR {
             self.sub_bytes(self.store.remove_buffer(thread, backend_id));
         }
+    }
+
+    fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        Some((self.max_bytes, self.max_inodes))
     }
 }
 

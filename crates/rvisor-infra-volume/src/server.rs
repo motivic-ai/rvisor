@@ -3,19 +3,22 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::BlobId;
 
 use crate::error::VolumeError;
 use crate::proto::{
-    MIN_VOLUME_PROTO_VERSION, SessionId, VOLUME_PROTO_VERSION, VolumeMessage, VolumeRequest,
-    VolumeRequestEnvelope, VolumeResponse, WireVolumeError, negotiate_volume_version,
+    MAX_GC_ROOTS_PAGE, MIN_VOLUME_PROTO_VERSION, SessionId, VOLUME_PROTO_VERSION, VolumeMessage,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, WireVolumeError,
+    negotiate_volume_version,
 };
 use crate::service::VolumeService;
 
@@ -408,6 +411,16 @@ impl VolumeClient {
         })
     }
 
+    /// Connect to a TCP `rvisor-infra-volume` endpoint with a connect timeout.
+    pub fn connect_tcp_timeout(addr: SocketAddr, timeout: Duration) -> Result<Self, VolumeError> {
+        let stream = TcpStream::connect_timeout(&addr, timeout)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self {
+            stream: ClientStream::Tcp(stream),
+            next_corr_id: 1,
+        })
+    }
+
     /// Connect to a Unix domain socket `rvisor-infra-volume` endpoint.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>) -> Result<Self, VolumeError> {
@@ -425,6 +438,73 @@ impl VolumeClient {
             #[cfg(unix)]
             BoundAddress::Unix(p) => Self::connect_unix(p),
         }
+    }
+
+    /// Connect using an address string (`host:port`, `[::1]:port`, `unix:///path`, or `unix:/path`)
+    /// with matching read/write socket timeouts.
+    ///
+    /// For TCP targets, `timeout` is enforced as an overall connect deadline across all resolved
+    /// socket addresses (DNS resolution via `to_socket_addrs` runs first). For Unix domain
+    /// sockets, the local connect is performed directly and `timeout` is applied as the socket
+    /// read/write timeout.
+    pub fn connect_str(addr: &str, timeout: Duration) -> Result<Self, VolumeError> {
+        if addr.is_empty() {
+            return Err(VolumeError::InvalidArgument(
+                "volume server address cannot be empty".into(),
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(VolumeError::InvalidArgument(
+                "volume server connect timeout must be non-zero".into(),
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(path) = addr
+            .strip_prefix("unix://")
+            .or_else(|| addr.strip_prefix("unix:"))
+        {
+            if path.is_empty() {
+                return Err(VolumeError::InvalidArgument(
+                    "unix volume server path cannot be empty".into(),
+                ));
+            }
+            let client = Self::connect_unix(path)?;
+            client.set_timeouts(Some(timeout), Some(timeout))?;
+            return Ok(client);
+        }
+
+        let resolved: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        if resolved.is_empty() {
+            return Err(VolumeError::InvalidArgument(format!(
+                "cannot resolve volume address '{addr}'"
+            )));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut last_err: Option<VolumeError> = None;
+        for sa in resolved {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(last_err.unwrap_or_else(|| {
+                    VolumeError::Io(io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!("connect to volume address '{addr}' timed out"),
+                    ))
+                }));
+            }
+            match Self::connect_tcp_timeout(sa, remaining) {
+                Ok(client) => {
+                    client.set_timeouts(Some(timeout), Some(timeout))?;
+                    return Ok(client);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            VolumeError::InvalidArgument(format!("cannot connect to volume address '{addr}'"))
+        }))
     }
 
     /// Perform protocol version negotiation (`Hello` / `HelloAck`).
@@ -489,5 +569,204 @@ impl VolumeClient {
                 "unexpected reply frame: {other:?}"
             ))),
         }
+    }
+
+    /// Set the underlying socket read timeout.
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<(), VolumeError> {
+        self.stream.set_read_timeout(dur)?;
+        Ok(())
+    }
+
+    /// Set the underlying socket write timeout.
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> Result<(), VolumeError> {
+        self.stream.set_write_timeout(dur)?;
+        Ok(())
+    }
+
+    /// Set both the underlying socket read and write timeouts.
+    pub fn set_timeouts(
+        &self,
+        read: Option<Duration>,
+        write: Option<Duration>,
+    ) -> Result<(), VolumeError> {
+        self.stream.set_read_timeout(read)?;
+        self.stream.set_write_timeout(write)?;
+        Ok(())
+    }
+
+    /// Default maximum retry count when `root_set_epoch` changes mid-walk during a multi-page
+    /// `QueryAllGcRoots` enumeration.
+    pub const DEFAULT_GC_ROOTS_WALK_RETRIES: usize = 3;
+
+    /// Request one validated page of live GC root [`BlobId`]s across all volumes on the server,
+    /// strictly greater than `cursor` and bounded by `limit` (`1..=MAX_GC_ROOTS_PAGE`), returning
+    /// `(roots, has_more, root_set_epoch)`.
+    ///
+    /// Rejects any server response whose length exceeds `limit`, whose IDs are not strictly
+    /// ascending above `cursor`, or that reports `has_more == true` with an empty page.
+    pub fn query_all_gc_roots_page_with_epoch(
+        &mut self,
+        cursor: Option<BlobId>,
+        limit: u32,
+    ) -> Result<(Vec<BlobId>, bool, u64), VolumeError> {
+        if limit == 0 || limit > MAX_GC_ROOTS_PAGE {
+            return Err(VolumeError::InvalidArgument(format!(
+                "QueryAllGcRoots limit {limit} out of range 1..={MAX_GC_ROOTS_PAGE}"
+            )));
+        }
+        let resp = self.call(0, 0, VolumeRequest::QueryAllGcRoots { cursor, limit })?;
+        let VolumeResponse::AllGcRoots {
+            roots,
+            has_more,
+            root_set_epoch,
+        } = resp
+        else {
+            return Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to QueryAllGcRoots: {resp:?}"
+            )));
+        };
+        if roots.len() > limit as usize {
+            return Err(VolumeError::InvalidArgument(format!(
+                "QueryAllGcRoots page len {} exceeds requested limit {limit}",
+                roots.len()
+            )));
+        }
+        let mut prev = cursor;
+        for &id in &roots {
+            if let Some(p) = prev
+                && id <= p
+            {
+                return Err(VolumeError::InvalidArgument(
+                    "QueryAllGcRoots page is not strictly ascending above cursor".into(),
+                ));
+            }
+            prev = Some(id);
+        }
+        if has_more && roots.is_empty() {
+            return Err(VolumeError::InvalidArgument(
+                "QueryAllGcRoots page is empty with has_more=true".into(),
+            ));
+        }
+        Ok((roots, has_more, root_set_epoch))
+    }
+
+    /// Request one validated page of live GC root [`BlobId`]s across all volumes on the server,
+    /// strictly greater than `cursor` and bounded by `limit` (`1..=MAX_GC_ROOTS_PAGE`).
+    ///
+    /// Rejects any server response whose length exceeds `limit`, whose IDs are not strictly
+    /// ascending above `cursor`, or that reports `has_more == true` with an empty page.
+    pub fn query_all_gc_roots_page(
+        &mut self,
+        cursor: Option<BlobId>,
+        limit: u32,
+    ) -> Result<(Vec<BlobId>, bool), VolumeError> {
+        let (roots, has_more, _epoch) = self.query_all_gc_roots_page_with_epoch(cursor, limit)?;
+        Ok((roots, has_more))
+    }
+
+    /// Atomically paginate through all live GC root [`BlobId`]s across every volume hosted by the
+    /// server, enforcing:
+    /// - `page_limit` (`1..=MAX_GC_ROOTS_PAGE`) per RPC,
+    /// - `max_total` as an upper bound on total collected IDs,
+    /// - snapshot consistency via `root_set_epoch`: if any subsequent page reports a different
+    ///   `root_set_epoch` than page 1, torn partial results are discarded and the walk restarts
+    ///   from `cursor = None` up to `max_retries` times before failing closed, and
+    /// - an optional whole-walk `deadline` (updating socket read/write timeouts to the remaining
+    ///   budget before every page RPC so a slow or trickling server cannot stall GC indefinitely).
+    pub fn query_all_gc_roots_paged_with_deadline(
+        &mut self,
+        max_total: usize,
+        page_limit: u32,
+        max_retries: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<BlobId>, VolumeError> {
+        let mut attempts = 0usize;
+        loop {
+            let mut all = Vec::new();
+            let mut cursor = None;
+            let mut expected_epoch: Option<u64> = None;
+
+            loop {
+                if let Some(dl) = deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(VolumeError::Io(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "QueryAllGcRoots walk exceeded deadline",
+                        )));
+                    }
+                    self.set_timeouts(Some(remaining), Some(remaining))?;
+                }
+
+                let (roots, has_more, epoch) =
+                    self.query_all_gc_roots_page_with_epoch(cursor, page_limit)?;
+                match expected_epoch {
+                    None => expected_epoch = Some(epoch),
+                    Some(exp) if exp != epoch => break,
+                    Some(_) => {}
+                }
+
+                if all.len().saturating_add(roots.len()) > max_total {
+                    return Err(VolumeError::InvalidArgument(format!(
+                        "QueryAllGcRoots walk exceeds max_total {max_total}"
+                    )));
+                }
+                if !has_more {
+                    all.extend(roots);
+                    return Ok(all);
+                }
+                let Some(&last) = roots.last() else {
+                    return Err(VolumeError::InvalidArgument(
+                        "QueryAllGcRoots page is empty with has_more=true".into(),
+                    ));
+                };
+                cursor = Some(last);
+                all.extend(roots);
+            }
+
+            if attempts >= max_retries {
+                return Err(VolumeError::InvalidArgument(format!(
+                    "QueryAllGcRoots root_set_epoch changed mid-walk across {} attempts (max_retries={max_retries}); failing closed",
+                    attempts + 1
+                )));
+            }
+            attempts += 1;
+        }
+    }
+
+    /// Atomically paginate through all live GC root [`BlobId`]s across every volume hosted by the
+    /// server using `page_limit` (`1..=MAX_GC_ROOTS_PAGE`) per RPC, enforcing `max_total` and
+    /// retrying from `cursor = None` up to `max_retries` times if `root_set_epoch` changes
+    /// mid-walk.
+    pub fn query_all_gc_roots_paged(
+        &mut self,
+        max_total: usize,
+        page_limit: u32,
+        max_retries: usize,
+    ) -> Result<Vec<BlobId>, VolumeError> {
+        self.query_all_gc_roots_paged_with_deadline(max_total, page_limit, max_retries, None)
+    }
+
+    /// Paginate through all live GC root [`BlobId`]s across every volume hosted by the server
+    /// using `page_limit` (`1..=MAX_GC_ROOTS_PAGE`) per RPC, enforcing `max_total` as an upper
+    /// bound on total collected IDs and [`Self::DEFAULT_GC_ROOTS_WALK_RETRIES`] retries on
+    /// concurrent `root_set_epoch` changes.
+    pub fn query_all_gc_roots_with_page_limit(
+        &mut self,
+        page_limit: u32,
+        max_total: usize,
+    ) -> Result<Vec<BlobId>, VolumeError> {
+        self.query_all_gc_roots_paged(max_total, page_limit, Self::DEFAULT_GC_ROOTS_WALK_RETRIES)
+    }
+
+    /// Paginate through all live GC root [`BlobId`]s across every volume hosted by the server
+    /// using [`MAX_GC_ROOTS_PAGE`] per RPC, enforcing `max_total` (see
+    /// [`crate::DEFAULT_MAX_VOLUME_GC_ROOTS`]).
+    pub fn query_all_gc_roots(&mut self, max_total: usize) -> Result<Vec<BlobId>, VolumeError> {
+        self.query_all_gc_roots_paged(
+            max_total,
+            MAX_GC_ROOTS_PAGE,
+            Self::DEFAULT_GC_ROOTS_WALK_RETRIES,
+        )
     }
 }

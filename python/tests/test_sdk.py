@@ -13,6 +13,7 @@ import json
 import os
 import select
 import socket
+import tempfile
 import threading
 import time
 from typing import Any
@@ -613,6 +614,17 @@ class _MockControlPlane:
                             self._send_json(200, self._sandbox_wire(existing), force_close=force_close)
                             return
 
+                        if mode == "clone" and not payload.get("manifest_digest"):
+                            self._send_json(
+                                400,
+                                {
+                                    "error": "invalid_request",
+                                    "message": "manifest_digest is required when mode is `clone`",
+                                },
+                                force_close=force_close,
+                            )
+                            return
+
                         if mode == "resume":
                             jid = payload.get("job_id") or payload.get("sandbox_id")
                             sb = parent.sandboxes.get(jid)
@@ -719,12 +731,24 @@ class _MockControlPlane:
                         return
 
                     if action == "snapshot":
+                        snap_mode = payload.get("mode", "fork")
                         with parent._lock:
                             n = parent._next_snap
                             parent._next_snap += 1
+                            if snap_mode == "stop":
+                                sb["state"] = "stopped"
                         snap_id = f"snap-{n}"
                         digest = f"{n:064x}"
-                        self._send_json(200, {"snapshot_id": snap_id, "manifest_digest": digest})
+                        self._send_json(
+                            200,
+                            {
+                                "job_id": jid,
+                                "mode": snap_mode,
+                                "snapshot_id": snap_id,
+                                "manifest_digest": digest,
+                                "captured_parts": 3,
+                            },
+                        )
                         return
 
                     if action == "fork":
@@ -1050,6 +1074,23 @@ class TestTypesAndConfig(unittest.TestCase):
         with self.assertRaises(rvisor.ConfigurationError):
             resolve_api_url(None, env)
 
+    def test_api_key_file_after_api_key(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-sdk-key-") as tmp:
+            good = os.path.join(tmp, "good.key")
+            bad = os.path.join(tmp, "bad.key")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("file-key\n")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("two keys\n")
+            self.assertEqual(resolve_api_key(None, {"RVISOR_API_KEY_FILE": good}), "file-key")
+            self.assertEqual(
+                resolve_api_key(None, {"RVISOR_API_KEY_FILE": good, "RVISOR_API_KEY": "env-key"}),
+                "env-key",
+            )
+            for path in (bad, os.path.join(tmp, "missing.key")):
+                with self.assertRaises(rvisor.ConfigurationError):
+                    resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
+
     def test_types_aliases_and_kv_parser(self) -> None:
         sb = SandboxInfo.from_dict({"sandbox_id": "2:99", "state": "running", "tier": "spot"})
         self.assertEqual(sb.id, "2:99")
@@ -1169,6 +1210,23 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
             snap = sb1.snapshot(mode=SnapshotMode.TEMPLATE)
             self.assertEqual(snap.snapshot_id, "snap-2")
+            self.assertEqual(snap.captured_parts, 3)
+            self.assertEqual(snap.job_id, sb1.id)
+            self.assertEqual(snap.to_dict()["captured_parts"], 3)
+
+            fork_snap = sb1.snapshot(mode=SnapshotMode.FORK)
+            self.assertEqual(fork_snap.mode, SnapshotMode.FORK)
+            self.assertEqual(sb1.status().state, "running")
+            with rvisor.Sandbox.clone(fork_snap, tier=JobTier.SPOT) as cloned:
+                self.assertNotEqual(cloned.id, sb1.id)
+                self.assertEqual(cloned.info.tier, JobTier.SPOT)
+
+            stop_snap = sb1.snapshot(mode=SnapshotMode.STOP)
+            self.assertEqual(stop_snap.mode, SnapshotMode.STOP)
+            self.assertEqual(sb1.status().state, "stopped")
+            resumed_from_snap = rvisor.Sandbox.resume(sb1.id, manifest_digest=stop_snap)
+            self.assertEqual(resumed_from_snap.id, sb1.id)
+            self.assertEqual(resumed_from_snap.state, "running")
 
             from_snap = rvisor.Sandbox(image=snap)
             self.assertEqual(from_snap.info.manifest_digest, snap.manifest_digest)
@@ -1875,6 +1933,69 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertIn("simulated bench boom", res_fail["rvisor_bench_error"])
             self.assertIn("simulated bench boom", res_fail["rvisor"]["reason"])
             self.assertIn("simulated bench boom", mod._format_runtime_table(res_fail))
+
+    def test_inline_spec_create_argv_env_tty(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        class _CaptureHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append(body)
+                resp = json.dumps(
+                    {
+                        "job_id": "0:9",
+                        "state": "running",
+                        "image": body.get("image"),
+                        "spec_digest": "cd" * 32,
+                    }
+                ).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with rvisor.Client(url=url) as client:
+                info = client.create_sandbox(
+                    image="ubuntu",
+                    argv=["/bin/bash", "-i"],
+                    env={"TERM": "xterm-256color"},
+                    tty=True,
+                    wait_ready=True,
+                )
+                self.assertEqual(info.job_id, "0:9")
+                self.assertEqual(info.image, "ubuntu")
+                self.assertEqual(info.spec_digest, "cd" * 32)
+                self.assertEqual(captured[-1]["image"], "ubuntu")
+                self.assertEqual(captured[-1]["argv"], ["/bin/bash", "-i"])
+                self.assertEqual(captured[-1]["env"], {"TERM": "xterm-256color"})
+                self.assertIs(captured[-1]["tty"], True)
+
+                sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait_ready=True)
+                self.assertEqual(sb.id, "0:9")
+                self.assertIs(captured[-1]["tty"], False)
+
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", spec_digest="ab" * 32, tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", argv="/bin/bash")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":

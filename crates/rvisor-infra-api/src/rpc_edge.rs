@@ -1058,6 +1058,39 @@ fn any_channel_matches_signer_key(ctx: &RequestContext, state: &ApiState) -> boo
     false
 }
 
+fn any_channel_matches_router_token(ctx: &RequestContext, state: &ApiState) -> bool {
+    if state.router_tokens.is_empty() {
+        return false;
+    }
+    if let Some(ref raw) = ctx.auth_token
+        && state
+            .router_tokens
+            .authenticate(trim_ascii_ows(raw))
+            .is_some()
+    {
+        return true;
+    }
+    for (k, v) in &ctx.metadata {
+        if !k.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let trimmed = trim_ascii_ows(v);
+        if state.router_tokens.authenticate(trimmed).is_some() {
+            return true;
+        }
+        if let Some((scheme, rest)) = trimmed.split_once([' ', '\t'])
+            && scheme.eq_ignore_ascii_case("bearer")
+            && state
+                .router_tokens
+                .authenticate(trim_ascii_ows(rest))
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_rpc_token(ctx: &RequestContext) -> Result<Option<&str>, RpcError> {
     let mut auth_meta = ctx
         .metadata
@@ -1104,6 +1137,12 @@ fn authenticate_rpc(ctx: &RequestContext, state: &ApiState) -> Result<AuthIdenti
         return Err(RpcError::new(
             StatusCode::Unauthenticated,
             "ingress signer token is not accepted on SDK RPC edge",
+        ));
+    }
+    if any_channel_matches_router_token(ctx, state) {
+        return Err(RpcError::new(
+            StatusCode::PermissionDenied,
+            "scoped router credential is not accepted on SDK RPC edge",
         ));
     }
 
@@ -1330,15 +1369,21 @@ mod tests {
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
             service_tokens: crate::service_auth::ServiceTokenStore::new(),
+            router_tokens: crate::router_tokens::RouterTokenStore::new(),
+            functions: Arc::new(crate::functions::FunctionPoolStore::default()),
+            workflows: crate::workflows::WorkflowStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
+            cron_triggers: crate::cron::CronTriggerStore::new(),
             membership: None,
             worker_rpc_timeout: Duration::from_secs(1),
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,
             enable_batch_tier: false,
             stop: Arc::new(AtomicBool::new(false)),
+            attaches: crate::console::AttachSlots::new(1),
+            peer_key: None,
         }
     }
 
@@ -1453,6 +1498,32 @@ mod tests {
                 StatusCode::Unauthenticated,
                 "expected rejection for metadata={bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rpc_auth_rejects_scoped_router_tokens_in_open_and_authenticated_modes() {
+        for admin in [None, Some("admin-secret")] {
+            let state = make_state(admin, None);
+            let issued = state
+                .router_tokens
+                .issue(10, "svc-a", "router-1", 1_700_000_000_000)
+                .expect("issue router token");
+            let tok = issued.token.as_str();
+            let bearer = format!("Bearer {tok}");
+
+            for ctx in [
+                make_ctx(Some(tok), vec![]),
+                make_ctx(None, vec![("authorization", &bearer)]),
+                make_ctx(None, vec![("authorization", tok)]),
+                make_ctx(Some("other"), vec![("authorization", &bearer)]),
+            ] {
+                assert_eq!(
+                    authenticate_rpc(&ctx, &state).unwrap_err().code,
+                    StatusCode::PermissionDenied,
+                    "router token must be rejected on RVRP (admin={admin:?})"
+                );
+            }
         }
     }
 }

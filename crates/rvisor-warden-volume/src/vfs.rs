@@ -1,0 +1,1947 @@
+//! Guest VFS [`Filesystem`] adapter ([`VolumeFs`]) for [`SharedVolumeMount`].
+//!
+//! Mounts any [`SharedVolumeMount<T, U, R>`] directly inside [`rvisor_kernel_fs::Vfs`] so
+//! guest POSIX syscalls (`open`, `read`, `pread`, `write`, `pwrite`, `lseek`, `close` with
+//! close-to-open publish, `fstat`, `stat`, `readdir`, `mkdir`, `rmdir`, `unlink`, `rename`,
+//! `truncate`, `ftruncate`, `chmod`, `chown`, `utimens`, and local `symlink`/`readlink`)
+//! execute directly against a shared volume with `#![forbid(unsafe_code)]`.
+//!
+//! # Multi-mount dispatch
+//!
+//! [`Vfs::register_file_ops`] maps one [`FileOps`] implementation per [`rvisor_kernel_fs::FileKind`].
+//! [`VolumeFs`] uses [`VOLUME_FILE_KIND`] (`CUSTOM_BASE + 20`, non-colliding with console `+0`,
+//! nvidia `+16`, and dxg `+17`) backed by [`VolumeFsRegistry`]. Each mounted [`VolumeFs`]
+//! receives a unique 24-bit `mount_id` packed into the upper bits of regular-file
+//! `InodeMeta::backend_id` (`(mount_id << 40) | local_token`), so multiple independent
+//! shared volumes can be mounted simultaneously inside the same [`Vfs`] (and across
+//! independent sandbox [`Vfs`] instances) with O(1) dispatch and zero collisions.
+//!
+//! # Known `FsBacking` / protocol v1 limitations
+//!
+//! - **Interim `DentryRow` write-lock-across-RPC and void-hook limitation:** In
+//!   `rvisor-kernel-fs`, [`FsBacking::on_entry_created`], [`FsBacking::on_entry_removed`],
+//!   and [`FsBacking::on_entry_renamed`] are currently void "leaf-lock-only" callbacks
+//!   invoked while holding `LockLevel::DentryRow` write guards (two `DentryRow` write guards
+//!   simultaneously during cross-directory `rename`), and [`FsBacking::on_metadata_changed`]
+//!   is also a void hook. Consequently:
+//!   1. Synchronous [`SharedVolumeMount`] RPCs issued inside `on_entry_created`,
+//!      `on_entry_removed`, and `on_entry_renamed` currently execute under `DentryRow` write
+//!      locks (an interim adapter limitation pending fallible, lock-free `FsBacking`
+//!      mutation hooks from the `kernel` swath).
+//!   2. Volume RPC errors in those void hooks (such as quota exhaustion on `mkdir` or
+//!      `create`) cannot be propagated directly back to the calling `Vfs` method and can
+//!      leave a phantom dentry in the local VFS cache until revalidation. Any error is
+//!      recorded in [`VolumeFs::last_error`] (retrievable via [`VolumeFs::take_last_error`])
+//!      so callers and diagnostics can observe and reconcile it.
+//! - **Volume wire protocol v1 omissions:** `VolumeRequest` does not yet include `Symlink`
+//!   or `Link` (hardlink) RPCs:
+//!   - Symlinks created via `Vfs::symlink` are kept locally in the mount's `Filesystem` table
+//!     and merged during `readdir`.
+//!   - Hardlinks (`Vfs::link` / `Filesystem::link_inode`) are detected in `on_entry_created`
+//!     and record [`VolumeClientError::Unsupported`] (`EOPNOTSUPP`) in
+//!     [`VolumeFs::last_error`] without issuing `mount.create(...)` or corrupting the
+//!     existing inode's volume mappings.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::HostError;
+use rvisor_kernel_core::kind::{Dentry, FileContent, FsContext, Inode, Mount};
+use rvisor_kernel_fs::abi::{is_dir, is_reg, is_symlink};
+use rvisor_kernel_fs::{
+    BackingEntry, BackingMetaExtra, CreateInodeSpec, DT_DIR, DT_LNK, DT_REG, Dirent,
+    FileKind as FsFileKind, FileOpContext, FileOps, Filesystem, FilesystemConfig, FsBacking,
+    InodeMeta, MountFlags, OpenFlags as FsOpenFlags, PollEvents, S_IFDIR, S_IFLNK, S_IFREG,
+    SeekFrom, Stat, Vfs,
+};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+
+use crate::error::VolumeClientError;
+use crate::mount::SharedVolumeMount;
+use crate::proto::{
+    DirEntry, FileKind as VolFileKind, InodeAttr, InodeId, OpenFlags as VolOpenFlags, OpenHandle,
+    ROOT_INODE,
+};
+use crate::recall::RecallOutcome;
+use crate::snapshot::VolumeMountSnapshot;
+use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
+
+/// Non-colliding custom [`rvisor_kernel_fs::FileKind`] for shared-volume regular files.
+///
+/// Verified non-colliding with console (`+0`), nvidia (`+16`), and dxg (`+17`).
+pub const VOLUME_FILE_KIND: FsFileKind = FsFileKind(FsFileKind::CUSTOM_BASE + 20);
+
+/// Default filesystem type label reported for mounted [`VolumeFs`] instances.
+pub const DEFAULT_VOLUME_FS_TYPE: &str = "rvisor-volume";
+
+/// Local VFS inode counter floor so locally allocated VFS inode numbers (`open(O_CREAT)`,
+/// `mkdir`, `symlink`) never collide with volume-assigned [`InodeId`]s.
+const LOCAL_INO_BASE: u64 = 1u64 << 62;
+
+/// Bit shift placing the 24-bit `mount_id` into `InodeMeta::backend_id`.
+const MOUNT_ID_SHIFT: u32 = 40;
+
+/// Mask covering the 40-bit per-mount local backend token.
+const LOCAL_TOKEN_MASK: u64 = (1u64 << MOUNT_ID_SHIFT) - 1;
+
+/// Global monotonic allocator for [`VolumeFs`] mount IDs (`1..2^24`).
+static NEXT_MOUNT_ID: AtomicU32 = AtomicU32::new(1);
+
+// ---------------------------------------------------------------------------
+// Error & metadata conversion helpers
+// ---------------------------------------------------------------------------
+
+/// Map a [`VolumeClientError`] to the corresponding Linux [`Errno`].
+pub fn volume_err_to_errno(err: VolumeClientError) -> Errno {
+    match err {
+        VolumeClientError::NoSuchVolume(_) | VolumeClientError::NotFound(_) => Errno::ENOENT,
+        VolumeClientError::AlreadyExists(_) => Errno::EEXIST,
+        VolumeClientError::NotDir(_) => Errno::ENOTDIR,
+        VolumeClientError::IsDir(_) => Errno::EISDIR,
+        VolumeClientError::NotEmpty(_) => Errno::ENOTEMPTY,
+        VolumeClientError::LoopDetected { .. } => Errno::EINVAL,
+        VolumeClientError::SharedMmapRefused | VolumeClientError::Unsupported(_) => {
+            Errno::EOPNOTSUPP
+        }
+        VolumeClientError::QuotaExceeded(_) => Errno::ENOSPC,
+        VolumeClientError::PermissionDenied(_) => Errno::EACCES,
+        VolumeClientError::InvalidArgument(_) => Errno::EINVAL,
+        VolumeClientError::InvalidHandle(_) => Errno::EBADF,
+        VolumeClientError::LeasePendingRecall { .. }
+        | VolumeClientError::DirLeasePendingRecall { .. }
+        | VolumeClientError::LockContended { .. } => Errno::EAGAIN,
+        VolumeClientError::Timeout => Errno::ETIMEDOUT,
+        VolumeClientError::StaleSession(_)
+        | VolumeClientError::StalePlacementEpoch { .. }
+        | VolumeClientError::StaleLeaseEpoch { .. }
+        | VolumeClientError::ExtentVersionConflict { .. }
+        | VolumeClientError::LeaseRevoked { .. }
+        | VolumeClientError::LeaseRequired { .. }
+        | VolumeClientError::Disconnected(_)
+        | VolumeClientError::BlobIo(_)
+        | VolumeClientError::ExternalPinMismatch(_)
+        | VolumeClientError::UnexpectedResponse(_)
+        | VolumeClientError::Wire(_)
+        | VolumeClientError::Ring(_)
+        | VolumeClientError::NotLeader(_) => Errno::EIO,
+        VolumeClientError::Remote { code, .. } => match code {
+            crate::error::wire_code::NO_SUCH_VOLUME | crate::error::wire_code::NOT_FOUND => {
+                Errno::ENOENT
+            }
+            crate::error::wire_code::ALREADY_EXISTS => Errno::EEXIST,
+            crate::error::wire_code::NOT_DIR => Errno::ENOTDIR,
+            crate::error::wire_code::IS_DIR => Errno::EISDIR,
+            crate::error::wire_code::NOT_EMPTY => Errno::ENOTEMPTY,
+            crate::error::wire_code::QUOTA_EXCEEDED => Errno::ENOSPC,
+            crate::error::wire_code::PERMISSION_DENIED => Errno::EACCES,
+            crate::error::wire_code::INVALID_ARGUMENT | crate::error::wire_code::LOOP_DETECTED => {
+                Errno::EINVAL
+            }
+            crate::error::wire_code::EXCLUSIVE_LEASE_REQUIRED => Errno::EOPNOTSUPP,
+            crate::error::wire_code::LEASE_PENDING_RECALL
+            | crate::error::wire_code::DIR_LEASE_PENDING_RECALL => Errno::EAGAIN,
+            _ => Errno::EIO,
+        },
+    }
+}
+
+fn host_err_to_errno(err: HostError) -> Errno {
+    match err {
+        HostError::OutOfMemory => Errno::ENOMEM,
+        _ => Errno::EIO,
+    }
+}
+
+fn vol_kind_to_mode_type(kind: VolFileKind) -> u32 {
+    match kind {
+        VolFileKind::Regular => S_IFREG,
+        VolFileKind::Directory => S_IFDIR,
+        VolFileKind::Symlink => S_IFLNK,
+    }
+}
+
+fn vol_kind_to_fs_file_kind(kind: VolFileKind) -> FsFileKind {
+    match kind {
+        VolFileKind::Regular => VOLUME_FILE_KIND,
+        VolFileKind::Directory => FsFileKind::DIRECTORY,
+        VolFileKind::Symlink => FsFileKind::SYMLINK,
+    }
+}
+
+fn vol_kind_to_dtype(kind: VolFileKind) -> u8 {
+    match kind {
+        VolFileKind::Regular => DT_REG,
+        VolFileKind::Directory => DT_DIR,
+        VolFileKind::Symlink => DT_LNK,
+    }
+}
+
+fn full_posix_mode(kind: VolFileKind, perms: u32) -> u32 {
+    vol_kind_to_mode_type(kind) | (perms & 0o7777)
+}
+
+fn ms_to_ns(unix_ms: u64) -> u64 {
+    unix_ms.saturating_mul(1_000_000)
+}
+
+fn attr_to_stat(dev: u64, attr: &InodeAttr) -> Stat {
+    let atime_ns = ms_to_ns(attr.atime_unix_ms);
+    let mtime_ns = ms_to_ns(attr.mtime_unix_ms);
+    Stat {
+        dev,
+        ino: attr.inode,
+        mode: full_posix_mode(attr.kind, attr.mode),
+        nlink: attr.nlink,
+        uid: attr.uid,
+        gid: attr.gid,
+        rdev: 0,
+        size: attr.size,
+        blksize: 4096,
+        blocks: attr.size.div_ceil(512),
+        atime_ns,
+        mtime_ns,
+        ctime_ns: mtime_ns,
+    }
+}
+
+fn pack_backend_id(mount_id: u32, local_token: u64) -> u64 {
+    ((u64::from(mount_id)) << MOUNT_ID_SHIFT) | (local_token & LOCAL_TOKEN_MASK)
+}
+
+fn unpack_mount_id(backend_id: u64) -> u32 {
+    (backend_id >> MOUNT_ID_SHIFT) as u32
+}
+
+// ---------------------------------------------------------------------------
+// Type-erased SharedVolumeMount operations trait
+// ---------------------------------------------------------------------------
+
+trait VolumeMountOps: Send + Sync {
+    fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr, VolumeClientError>;
+    fn readdir(&self, dir: InodeId) -> Result<Vec<DirEntry>, VolumeClientError>;
+    fn getattr(&self, inode: InodeId) -> Result<InodeAttr, VolumeClientError>;
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(
+        &self,
+        inode: InodeId,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        mtime_unix_ms: Option<u64>,
+        atime_unix_ms: Option<u64>,
+    ) -> Result<InodeAttr, VolumeClientError>;
+    fn create(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr, VolumeClientError>;
+    fn mkdir(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr, VolumeClientError>;
+    fn unlink(&self, parent: InodeId, name: &str, is_dir: bool) -> Result<(), VolumeClientError>;
+    fn rename(
+        &self,
+        old_parent: InodeId,
+        old_name: &str,
+        new_parent: InodeId,
+        new_name: &str,
+    ) -> Result<InodeAttr, VolumeClientError>;
+    fn open(&self, inode: InodeId, flags: VolOpenFlags) -> Result<OpenHandle, VolumeClientError>;
+    fn read(
+        &self,
+        handle: OpenHandle,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, VolumeClientError>;
+    fn write(
+        &self,
+        handle: OpenHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, VolumeClientError>;
+    fn write_append(
+        &self,
+        handle: OpenHandle,
+        vol_ino: InodeId,
+        data: &[u8],
+    ) -> Result<(usize, u64), VolumeClientError>;
+    fn close(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
+    fn fsync(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
+    fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError>;
+    fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError>;
+    fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError>;
+    fn dirty_bytes(&self, inode: InodeId) -> u64;
+    fn effective_attr(&self, attr: InodeAttr) -> InodeAttr;
+    fn truncate(&self, inode: InodeId, new_size: u64) -> Result<InodeAttr, VolumeClientError>;
+    fn poll_and_handle_recalls(
+        &self,
+        poll_service: bool,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError>;
+    fn export_mount_state(&self) -> VolumeMountSnapshot;
+}
+
+impl<T, U, R> VolumeMountOps for SharedVolumeMount<T, U, R>
+where
+    T: VolumeTransport + 'static,
+    U: BlobUploader + 'static,
+    R: BlobReader + 'static,
+{
+    fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::lookup(self, parent, name)
+    }
+
+    fn readdir(&self, dir: InodeId) -> Result<Vec<DirEntry>, VolumeClientError> {
+        SharedVolumeMount::readdir(self, dir)
+    }
+
+    fn getattr(&self, inode: InodeId) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::getattr(self, inode)
+    }
+
+    fn setattr(
+        &self,
+        inode: InodeId,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        mtime_unix_ms: Option<u64>,
+        atime_unix_ms: Option<u64>,
+    ) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::setattr(
+            self,
+            inode,
+            mode,
+            uid,
+            gid,
+            size,
+            mtime_unix_ms,
+            atime_unix_ms,
+        )
+    }
+
+    fn create(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::create(self, parent, name, mode, uid, gid)
+    }
+
+    fn mkdir(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::mkdir(self, parent, name, mode, uid, gid)
+    }
+
+    fn unlink(&self, parent: InodeId, name: &str, is_dir: bool) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::unlink(self, parent, name, is_dir)
+    }
+
+    fn rename(
+        &self,
+        old_parent: InodeId,
+        old_name: &str,
+        new_parent: InodeId,
+        new_name: &str,
+    ) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::rename(self, old_parent, old_name, new_parent, new_name)
+    }
+
+    fn open(&self, inode: InodeId, flags: VolOpenFlags) -> Result<OpenHandle, VolumeClientError> {
+        SharedVolumeMount::open(self, inode, flags)
+    }
+
+    fn read(
+        &self,
+        handle: OpenHandle,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        SharedVolumeMount::read(self, handle, offset, len)
+    }
+
+    fn write(
+        &self,
+        handle: OpenHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, VolumeClientError> {
+        SharedVolumeMount::write(self, handle, offset, data)
+    }
+
+    fn write_append(
+        &self,
+        handle: OpenHandle,
+        _vol_ino: InodeId,
+        data: &[u8],
+    ) -> Result<(usize, u64), VolumeClientError> {
+        SharedVolumeMount::write_append(self, handle, data)
+    }
+
+    fn close(&self, handle: OpenHandle) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::close(self, handle)
+    }
+
+    fn fsync(&self, handle: OpenHandle) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::fsync(self, handle)
+    }
+
+    fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::fsync_file(self, inode)
+    }
+
+    fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
+        SharedVolumeMount::fsync_dir(self, dir_inode)
+    }
+
+    fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError> {
+        SharedVolumeMount::publish_dirty(self, inode)
+    }
+
+    fn dirty_bytes(&self, inode: InodeId) -> u64 {
+        SharedVolumeMount::dirty_bytes(self, inode)
+    }
+
+    fn effective_attr(&self, attr: InodeAttr) -> InodeAttr {
+        if self.file_lease(attr.inode).is_some() || self.dirty_bytes(attr.inode) > 0 {
+            SharedVolumeMount::getattr(self, attr.inode).unwrap_or(attr)
+        } else {
+            attr
+        }
+    }
+
+    fn truncate(&self, inode: InodeId, new_size: u64) -> Result<InodeAttr, VolumeClientError> {
+        SharedVolumeMount::truncate(self, inode, new_size)
+    }
+
+    fn poll_and_handle_recalls(
+        &self,
+        poll_service: bool,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        SharedVolumeMount::poll_and_handle_recalls(self, poll_service)
+    }
+
+    fn export_mount_state(&self) -> VolumeMountSnapshot {
+        SharedVolumeMount::export_mount_state(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration & internal per-mount state
+// ---------------------------------------------------------------------------
+
+/// Configuration for constructing a [`VolumeFs`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeFsConfig {
+    /// Filesystem type name reported by [`Filesystem::fs_type`].
+    pub fs_type: &'static str,
+    /// When `true` (default), cached dentries revalidate against the volume on lookup so
+    /// cross-sandbox creates, unlinks, renames, and size/mtime updates are observed
+    /// immediately.
+    pub revalidate_dentries: bool,
+    /// When `true`, uses compact [`FilesystemConfig::compact`] table sizes.
+    pub compact_tables: bool,
+}
+
+impl Default for VolumeFsConfig {
+    fn default() -> Self {
+        Self {
+            fs_type: DEFAULT_VOLUME_FS_TYPE,
+            revalidate_dentries: true,
+            compact_tables: false,
+        }
+    }
+}
+
+impl VolumeFsConfig {
+    pub fn compact() -> Self {
+        Self {
+            compact_tables: true,
+            ..Self::default()
+        }
+    }
+
+    pub const fn with_revalidate_dentries(mut self, revalidate: bool) -> Self {
+        self.revalidate_dentries = revalidate;
+        self
+    }
+
+    pub const fn with_fs_type(mut self, fs_type: &'static str) -> Self {
+        self.fs_type = fs_type;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedEntryMeta {
+    /// Currently registered live VFS `Handle<Inode>` owning this `entry_meta` slot
+    /// (`None` while a cold `lookup_with_thread` is in flight before `on_inode_materialized`).
+    inode: Option<Handle<Inode>>,
+    vol_ino: InodeId,
+    parent_vol_ino: InodeId,
+    name: String,
+    attr: InodeAttr,
+}
+
+#[derive(Default)]
+struct InodeMapState {
+    /// Maps VFS `InodeMeta::ino` -> volume `InodeId`.
+    vfs_to_vol: HashMap<u64, InodeId>,
+    /// Reverse index of volume `InodeId` -> active VFS `InodeMeta::ino`s (typically 1;
+    /// at most 2 briefly during a `revalidate` overlap between a locally-created inode
+    /// and a re-materialized one). Enables O(1) updates in `update_cached_attr_for_vol_ino`.
+    vol_to_vfs: HashMap<InodeId, Vec<u64>>,
+    /// Maps packed regular-file `InodeMeta::backend_id` -> volume `InodeId`.
+    backend_to_vol: HashMap<u64, InodeId>,
+    /// Reverse cache of volume `InodeId` -> packed `backend_id` (for regular files).
+    vol_to_backend: HashMap<InodeId, u64>,
+    /// Live materialized VFS `Handle<Inode>`s per volume `InodeId`.
+    /// Prevents a stale purged inode's `on_inode_free_with_thread` from removing mappings
+    /// still owned by a newly re-materialized inode, and ensures remotely-unlinked inodes
+    /// (`nlink > 0` on purge) release their map entries once their last live handle frees.
+    live_vol_inodes: HashMap<InodeId, HashSet<Handle<Inode>>>,
+    /// Cached parent + name + last observed attributes per VFS `ino` (for `revalidate`).
+    entry_meta: HashMap<u64, CachedEntryMeta>,
+    /// Local-only symlinks (until volume wire protocol adds a `Symlink` RPC).
+    local_symlinks: HashSet<u64>,
+    /// Prepared directory non-emptiness results for `rmdir` / dir-replacing `rename`.
+    dir_non_empty: HashMap<u64, bool>,
+}
+
+impl InodeMapState {
+    fn link_vfs_to_vol(&mut self, vfs_ino: u64, vol_ino: InodeId) {
+        if let Some(prev_vol) = self.vfs_to_vol.insert(vfs_ino, vol_ino)
+            && prev_vol != vol_ino
+        {
+            self.unlink_vol_to_vfs(prev_vol, vfs_ino);
+        }
+        let entries = self.vol_to_vfs.entry(vol_ino).or_default();
+        if !entries.contains(&vfs_ino) {
+            entries.push(vfs_ino);
+        }
+    }
+
+    fn unlink_vol_to_vfs(&mut self, vol_ino: InodeId, vfs_ino: u64) {
+        if let Some(entries) = self.vol_to_vfs.get_mut(&vol_ino) {
+            entries.retain(|&id| id != vfs_ino);
+            if entries.is_empty() {
+                self.vol_to_vfs.remove(&vol_ino);
+            }
+        }
+    }
+
+    fn register_live_inode(&mut self, vol_ino: InodeId, inode: Handle<Inode>) {
+        if inode.is_valid() {
+            self.live_vol_inodes
+                .entry(vol_ino)
+                .or_default()
+                .insert(inode);
+        }
+    }
+
+    /// Remove `inode` from `live_vol_inodes[vol_ino]`; returns `true` if no live VFS
+    /// handles remain for `vol_ino`.
+    fn unregister_live_inode(&mut self, vol_ino: InodeId, inode: Handle<Inode>) -> bool {
+        let Some(set) = self.live_vol_inodes.get_mut(&vol_ino) else {
+            return true;
+        };
+        set.remove(&inode);
+        if set.is_empty() {
+            self.live_vol_inodes.remove(&vol_ino);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct VolumeFsState {
+    mount_id: u32,
+    config: VolumeFsConfig,
+    mount: Arc<dyn VolumeMountOps>,
+    next_local_token: AtomicU64,
+    table: RwLock<InodeMapState>,
+    /// Per-`vol_ino` serialization locks for atomic `O_APPEND` writes and concurrent
+    /// open/flush/release lease transitions on the same inode.
+    /// Always acquired strictly outside `table`, `mounts`, `opens`, and
+    /// `SharedVolumeMount::cache`.
+    inode_io_locks: Mutex<HashMap<InodeId, Arc<Mutex<()>>>>,
+    last_error: Mutex<Option<VolumeClientError>>,
+}
+
+impl VolumeFsState {
+    fn new(mount_id: u32, config: VolumeFsConfig, mount: Arc<dyn VolumeMountOps>) -> Self {
+        let mut table = InodeMapState::default();
+        table.link_vfs_to_vol(ROOT_INODE, ROOT_INODE);
+        Self {
+            mount_id,
+            config,
+            mount,
+            next_local_token: AtomicU64::new(1),
+            table: RwLock::new(table),
+            inode_io_locks: Mutex::new(HashMap::new()),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    fn inode_io_lock(&self, vol_ino: InodeId) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .inode_io_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(vol_ino)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn prune_inode_io_lock(&self, vol_ino: InodeId) {
+        let mut guard = self
+            .inode_io_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&vol_ino)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            guard.remove(&vol_ino);
+        }
+    }
+
+    fn alloc_pending_backend_id(&self) -> u64 {
+        let token = self.next_local_token.fetch_add(1, Ordering::Relaxed);
+        pack_backend_id(self.mount_id, token)
+    }
+
+    fn get_or_alloc_backend_id(&self, vol_ino: InodeId) -> u64 {
+        {
+            let guard = self.table.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&bid) = guard.vol_to_backend.get(&vol_ino) {
+                return bid;
+            }
+        }
+        let mut guard = self.table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&bid) = guard.vol_to_backend.get(&vol_ino) {
+            return bid;
+        }
+        let bid = self.alloc_pending_backend_id();
+        guard.vol_to_backend.insert(vol_ino, bid);
+        guard.backend_to_vol.insert(bid, vol_ino);
+        bid
+    }
+
+    fn resolve_vol_ino(&self, vfs_ino: u64) -> Option<InodeId> {
+        if vfs_ino == ROOT_INODE {
+            return Some(ROOT_INODE);
+        }
+        let guard = self.table.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&vol_ino) = guard.vfs_to_vol.get(&vfs_ino) {
+            return Some(vol_ino);
+        }
+        if vfs_ino < LOCAL_INO_BASE {
+            Some(vfs_ino)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_backend_id(&self, backend_id: u64) -> Option<InodeId> {
+        let guard = self.table.read().unwrap_or_else(|e| e.into_inner());
+        guard.backend_to_vol.get(&backend_id).copied()
+    }
+
+    fn record_error(&self, err: VolumeClientError) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    }
+
+    fn update_cached_attr_for_vol_ino(&self, vol_ino: InodeId, attr: &InodeAttr) {
+        let mut guard = self.table.write().unwrap_or_else(|e| e.into_inner());
+        let Some(vfs_inos) = guard.vol_to_vfs.get(&vol_ino).cloned() else {
+            return;
+        };
+        for vfs_ino in vfs_inos {
+            if let Some(entry) = guard.entry_meta.get_mut(&vfs_ino)
+                && entry.vol_ino == vol_ino
+            {
+                entry.attr = attr.clone();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open file state & multi-mount FileOps dispatcher (`VolumeFsRegistry`)
+// ---------------------------------------------------------------------------
+
+struct OpenVolumeFile {
+    state: Arc<VolumeFsState>,
+    vol_ino: InodeId,
+    handle: OpenHandle,
+    closed: AtomicBool,
+}
+
+impl OpenVolumeFile {
+    fn close_once(&self) -> Result<(), VolumeClientError> {
+        if self
+            .closed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.state.mount.close(self.handle)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Shared [`FileOps`] dispatcher supporting multiple mounted [`VolumeFs`] instances
+/// inside a single [`Vfs`] (or across multiple [`Vfs`] instances).
+///
+/// Registered under [`VOLUME_FILE_KIND`]. Callers may use [`VolumeFsRegistry::global`]
+/// (the default used by [`VolumeFs::mount_at`]) or create an isolated registry with
+/// [`VolumeFsRegistry::new`].
+pub struct VolumeFsRegistry {
+    mounts: RwLock<HashMap<u32, Arc<VolumeFsState>>>,
+    opens: RwLock<HashMap<u64, Arc<OpenVolumeFile>>>,
+    registered_vfs: Mutex<Vec<Weak<Vfs>>>,
+    next_open_token: AtomicU64,
+}
+
+impl VolumeFsRegistry {
+    /// Create a new isolated [`VolumeFsRegistry`].
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mounts: RwLock::new(HashMap::new()),
+            opens: RwLock::new(HashMap::new()),
+            registered_vfs: Mutex::new(Vec::new()),
+            next_open_token: AtomicU64::new(1),
+        })
+    }
+
+    /// Return the process-wide default [`VolumeFsRegistry`].
+    ///
+    /// Sharing this registry across [`VolumeFs::mount_at`] calls allows mounting multiple
+    /// shared volumes into the same [`Vfs`] without colliding on [`VOLUME_FILE_KIND`].
+    pub fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<VolumeFsRegistry>> = OnceLock::new();
+        Arc::clone(GLOBAL.get_or_init(Self::new))
+    }
+
+    /// Register this dispatcher on `vfs` under [`VOLUME_FILE_KIND`].
+    ///
+    /// Returns `Ok(())` if `self` is already registered on `vfs`, or `Err(Errno::EEXIST)`
+    /// if a different [`FileOps`] handler already occupies [`VOLUME_FILE_KIND`] on `vfs`.
+    pub fn try_register_with_vfs(self: &Arc<Self>, vfs: &Arc<Vfs>) -> Result<(), Errno> {
+        let mut reg = self
+            .registered_vfs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        let target = Arc::as_ptr(vfs);
+        if reg.iter().any(|w| std::ptr::eq(w.as_ptr(), target)) {
+            return Ok(());
+        }
+        vfs.try_register_file_ops(VOLUME_FILE_KIND, Arc::clone(self) as Arc<dyn FileOps>)?;
+        reg.push(Arc::downgrade(vfs));
+        Ok(())
+    }
+
+    /// Register this dispatcher on `vfs` under [`VOLUME_FILE_KIND`].
+    ///
+    /// Prefer [`Self::try_register_with_vfs`] when mounting multiple volumes onto the same
+    /// [`Vfs`] (so re-registration with the same registry is idempotent and collisions with a
+    /// distinct dispatcher fail cleanly with `Errno::EEXIST`).
+    pub fn register_with_vfs(self: &Arc<Self>, vfs: &Vfs) {
+        vfs.register_file_ops(VOLUME_FILE_KIND, Arc::clone(self) as Arc<dyn FileOps>);
+    }
+
+    fn register_mount(&self, state: Arc<VolumeFsState>) {
+        self.mounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(state.mount_id, state);
+    }
+
+    fn unregister_mount(&self, mount_id: u32) {
+        self.mounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mount_id);
+    }
+
+    fn get_mount(&self, mount_id: u32) -> Result<Arc<VolumeFsState>, Errno> {
+        self.mounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&mount_id)
+            .cloned()
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn get_open(&self, open_token: u64) -> Result<Arc<OpenVolumeFile>, Errno> {
+        self.opens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&open_token)
+            .cloned()
+            .ok_or(Errno::EBADF)
+    }
+
+    fn sync_vfs_inode_after_write(&self, ctx: &FileOpContext<'_>, open: &OpenVolumeFile) {
+        if let Ok(attr) = open.state.mount.getattr(open.vol_ino) {
+            open.state
+                .update_cached_attr_for_vol_ino(open.vol_ino, &attr);
+            if let Some(fs) = ctx.fs {
+                let mtime_ns = ms_to_ns(attr.mtime_unix_ms);
+                let _ = fs.update_inode_meta(ctx.inode, |m| {
+                    m.size = attr.size;
+                    m.mtime_ns = mtime_ns;
+                    m.ctime_ns = mtime_ns;
+                });
+            }
+        }
+    }
+}
+
+impl FileOps for VolumeFsRegistry {
+    fn on_open(
+        &self,
+        _thread: &RegisteredThread,
+        inode_backend_id: u64,
+        flags: FsOpenFlags,
+    ) -> Result<(u64, u64), Errno> {
+        let mount_id = unpack_mount_id(inode_backend_id);
+        let state = self.get_mount(mount_id)?;
+        let vol_ino = state
+            .resolve_backend_id(inode_backend_id)
+            .ok_or(Errno::ENOENT)?;
+
+        // Note: `Vfs::open_target_pinned` already invokes `FsBacking::truncate_inode(..., 0)`
+        // for `O_TRUNC` on regular files before calling `on_open`, so we pass `truncate: false`
+        // here to avoid issuing a redundant `Truncate` RPC.
+        let vol_flags = VolOpenFlags {
+            read: flags.is_readable(),
+            write: flags.is_writable(),
+            truncate: false,
+            append: flags.contains(FsOpenFlags::APPEND),
+            requested_lease: None,
+        };
+        let handle = {
+            let io_lock = state.inode_io_lock(vol_ino);
+            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .mount
+                .open(vol_ino, vol_flags)
+                .map_err(volume_err_to_errno)?
+        };
+
+        let open_token = self.next_open_token.fetch_add(1, Ordering::Relaxed);
+        let open_file = Arc::new(OpenVolumeFile {
+            state,
+            vol_ino,
+            handle,
+            closed: AtomicBool::new(false),
+        });
+        self.opens
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(open_token, open_file);
+
+        Ok((open_token, inode_backend_id))
+    }
+
+    fn abort_open(&self, _thread: &RegisteredThread, backend_id: u64, _backend_aux: u64) {
+        let open = self
+            .opens
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&backend_id);
+        if let Some(open) = open {
+            let _ = open.close_once();
+        }
+    }
+
+    fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        let open = self.get_open(ctx.backend_id)?;
+        let off = ctx.offset.load(Ordering::Acquire);
+        let bytes = open
+            .state
+            .mount
+            .read(open.handle, off, buf.len())
+            .map_err(volume_err_to_errno)?;
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        ctx.offset
+            .store(off.saturating_add(n as u64), Ordering::Release);
+        Ok(n)
+    }
+
+    fn pread(&self, ctx: &FileOpContext<'_>, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        let open = self.get_open(ctx.backend_id)?;
+        let bytes = open
+            .state
+            .mount
+            .read(open.handle, offset, buf.len())
+            .map_err(volume_err_to_errno)?;
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
+        let open = self.get_open(ctx.backend_id)?;
+        let (written, new_end) = if ctx.flags.contains(FsOpenFlags::APPEND) {
+            let io_lock = open.state.inode_io_lock(open.vol_ino);
+            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (written, new_end) = open
+                .state
+                .mount
+                .write_append(open.handle, open.vol_ino, data)
+                .map_err(volume_err_to_errno)?;
+            ctx.offset.store(new_end, Ordering::Release);
+            (written, new_end)
+        } else {
+            let off = ctx.offset.load(Ordering::Acquire);
+            let written = open
+                .state
+                .mount
+                .write(open.handle, off, data)
+                .map_err(volume_err_to_errno)?;
+            let new_end = off.saturating_add(written as u64);
+            ctx.offset.store(new_end, Ordering::Release);
+            (written, new_end)
+        };
+        let _ = new_end;
+        self.sync_vfs_inode_after_write(ctx, &open);
+        Ok(written)
+    }
+
+    fn pwrite(&self, ctx: &FileOpContext<'_>, offset: u64, data: &[u8]) -> Result<usize, Errno> {
+        if !ctx.flags.is_writable() {
+            return Err(Errno::EBADF);
+        }
+        let open = self.get_open(ctx.backend_id)?;
+        let written = open
+            .state
+            .mount
+            .write(open.handle, offset, data)
+            .map_err(volume_err_to_errno)?;
+        self.sync_vfs_inode_after_write(ctx, &open);
+        Ok(written)
+    }
+
+    fn lseek(&self, ctx: &FileOpContext<'_>, whence: SeekFrom) -> Result<u64, Errno> {
+        if ctx.flags.contains(FsOpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
+        let cur = ctx.offset.load(Ordering::Acquire);
+        let next = match whence {
+            SeekFrom::Start(pos) => pos,
+            SeekFrom::Current(delta) => cur.checked_add_signed(delta).ok_or(Errno::EINVAL)?,
+            SeekFrom::End(delta) => {
+                let open = self.get_open(ctx.backend_id)?;
+                let len = open
+                    .state
+                    .mount
+                    .getattr(open.vol_ino)
+                    .map_err(volume_err_to_errno)?
+                    .size;
+                len.checked_add_signed(delta).ok_or(Errno::EINVAL)?
+            }
+        };
+        ctx.offset.store(next, Ordering::Release);
+        Ok(next)
+    }
+
+    fn poll_readiness(&self, _ctx: &FileOpContext<'_>) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT
+    }
+
+    fn flush(&self, ctx: &FileOpContext<'_>) -> Result<(), Errno> {
+        if ctx.flags.contains(FsOpenFlags::PATH) || !ctx.flags.is_writable() {
+            return Ok(());
+        }
+        let Ok(open) = self.get_open(ctx.backend_id) else {
+            return Ok(());
+        };
+        // Close-to-open publish on `close(2)` outside `table` and `SharedVolumeMount::cache`
+        // locks so publish errors propagate directly to the guest `close(2)` return value,
+        // serialized per `vol_ino` so concurrent `close(2)` / `O_APPEND` on the same file
+        // cannot race two `Publish` RPCs with stale extent base versions.
+        {
+            let io_lock = open.state.inode_io_lock(open.vol_ino);
+            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            open.state
+                .mount
+                .fsync(open.handle)
+                .map_err(volume_err_to_errno)?;
+            if open.state.mount.dirty_bytes(open.vol_ino) > 0 {
+                open.state
+                    .mount
+                    .publish_dirty(open.vol_ino)
+                    .map_err(volume_err_to_errno)?;
+            }
+        }
+        self.sync_vfs_inode_after_write(ctx, &open);
+        Ok(())
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        if ctx.flags.contains(FsOpenFlags::PATH) {
+            return;
+        }
+        let open = self
+            .opens
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ctx.backend_id);
+        if let Some(open) = open {
+            let io_lock = open.state.inode_io_lock(open.vol_ino);
+            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = open.close_once() {
+                open.state.record_error(err);
+            }
+        }
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        let dev = ctx.fs.map_or(0, |f| f.id().raw());
+        let attr = if ctx.flags.contains(FsOpenFlags::PATH) {
+            let mount_id = unpack_mount_id(ctx.backend_id);
+            let state = self.get_mount(mount_id)?;
+            let vol_ino = state
+                .resolve_backend_id(ctx.backend_id)
+                .ok_or(Errno::ENOENT)?;
+            state.mount.getattr(vol_ino).map_err(volume_err_to_errno)?
+        } else {
+            let open = self.get_open(ctx.backend_id)?;
+            open.state
+                .mount
+                .getattr(open.vol_ino)
+                .map_err(volume_err_to_errno)?
+        };
+        let mut st = attr_to_stat(dev, &attr);
+        // Match the VFS `InodeMeta::ino` so `stat(path).ino == fstat(fd).ino` holds for
+        // locally-created files (`LOCAL_INO_BASE + k`) as well as looked-up files.
+        if let Some(fs) = ctx.fs
+            && let Ok(vfs_st) = fs.stat_inode(ctx.inode)
+        {
+            st.ino = vfs_st.ino;
+        }
+        Ok(st)
+    }
+
+    fn readdir(&self, ctx: &FileOpContext<'_>, _max_entries: usize) -> Result<Vec<Dirent>, Errno> {
+        if ctx.flags.contains(FsOpenFlags::PATH) {
+            return Err(Errno::EBADF);
+        }
+        Err(Errno::ENOTDIR)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FsBacking implementation
+// ---------------------------------------------------------------------------
+
+struct VolumeFsBacking {
+    state: Arc<VolumeFsState>,
+    registry: Arc<VolumeFsRegistry>,
+}
+
+impl Drop for VolumeFsBacking {
+    fn drop(&mut self) {
+        self.registry.unregister_mount(self.state.mount_id);
+    }
+}
+
+impl FsBacking for VolumeFsBacking {
+    fn supports_lookup_miss(&self) -> bool {
+        true
+    }
+
+    fn allows_namespace_mutations(&self) -> bool {
+        true
+    }
+
+    fn needs_revalidate(&self) -> bool {
+        self.state.config.revalidate_dentries
+    }
+
+    fn revalidate(&self, _thread: &RegisteredThread, ino: u64) -> bool {
+        if ino == ROOT_INODE {
+            return true;
+        }
+        let cached = {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            if guard.local_symlinks.contains(&ino) {
+                return true;
+            }
+            guard.entry_meta.get(&ino).cloned()
+        };
+        let Some(cached) = cached else {
+            return false;
+        };
+        match self.state.mount.lookup(cached.parent_vol_ino, &cached.name) {
+            Ok(raw_fresh) => {
+                let fresh = self.state.mount.effective_attr(raw_fresh);
+                fresh.inode == cached.vol_ino
+                    && fresh.kind == cached.attr.kind
+                    && fresh.size == cached.attr.size
+                    && fresh.mtime_unix_ms == cached.attr.mtime_unix_ms
+                    && fresh.mode == cached.attr.mode
+                    && fresh.uid == cached.attr.uid
+                    && fresh.gid == cached.attr.gid
+                    && fresh.nlink == cached.attr.nlink
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn lookup_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        parent_ino: u64,
+        name: &[u8],
+    ) -> Result<Option<(BackingEntry, BackingMetaExtra)>, Errno> {
+        let Ok(name_str) = core::str::from_utf8(name) else {
+            return Ok(None);
+        };
+        let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
+            return Ok(None);
+        };
+        let attr = match self.state.mount.lookup(parent_vol_ino, name_str) {
+            Ok(a) => self.state.mount.effective_attr(a),
+            Err(VolumeClientError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(volume_err_to_errno(e)),
+        };
+
+        let backend_id = if attr.kind == VolFileKind::Regular {
+            self.state.get_or_alloc_backend_id(attr.inode)
+        } else {
+            0
+        };
+
+        {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            guard.link_vfs_to_vol(attr.inode, attr.inode);
+            let preserved_inode = guard
+                .entry_meta
+                .get(&attr.inode)
+                .filter(|prev| {
+                    prev.vol_ino == attr.inode
+                        && prev.parent_vol_ino == parent_vol_ino
+                        && prev.name == name_str
+                        && prev.attr == attr
+                })
+                .and_then(|prev| prev.inode);
+            guard.entry_meta.insert(
+                attr.inode,
+                CachedEntryMeta {
+                    inode: preserved_inode,
+                    vol_ino: attr.inode,
+                    parent_vol_ino,
+                    name: name_str.to_owned(),
+                    attr: attr.clone(),
+                },
+            );
+        }
+
+        let entry = BackingEntry {
+            ino: attr.inode,
+            mode: full_posix_mode(attr.kind, attr.mode),
+            uid: attr.uid,
+            gid: attr.gid,
+            nlink: attr.nlink,
+            size: attr.size,
+            rdev: 0,
+            file_kind: vol_kind_to_fs_file_kind(attr.kind),
+            backend_id,
+            symlink_target: None,
+        };
+        let atime_ns = ms_to_ns(attr.atime_unix_ms);
+        let mtime_ns = ms_to_ns(attr.mtime_unix_ms);
+        let extra = BackingMetaExtra {
+            atime_ns: Some(atime_ns),
+            mtime_ns: Some(mtime_ns),
+            ctime_ns: Some(mtime_ns),
+            content: Handle::INVALID,
+            existing_inode: None,
+            evictable: Some(true),
+        };
+        Ok(Some((entry, extra)))
+    }
+
+    fn on_inode_materialized(&self, ino: u64, inode: Handle<Inode>) {
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        let vol_ino = if let Some(meta) = guard.entry_meta.get_mut(&ino) {
+            meta.inode = Some(inode);
+            Some(meta.vol_ino)
+        } else {
+            guard.vfs_to_vol.get(&ino).copied()
+        };
+        if let Some(vol_ino) = vol_ino {
+            guard.register_live_inode(vol_ino, inode);
+        }
+    }
+
+    fn readdir_entries(
+        &self,
+        _thread: &RegisteredThread,
+        dir_ino: u64,
+        cached: &[Dirent],
+    ) -> Result<Option<Vec<Dirent>>, Errno> {
+        let Some(dir_vol_ino) = self.state.resolve_vol_ino(dir_ino) else {
+            return Ok(None);
+        };
+        let entries = self
+            .state
+            .mount
+            .readdir(dir_vol_ino)
+            .map_err(volume_err_to_errno)?;
+        let mut out: Vec<Dirent> = entries
+            .into_iter()
+            .map(|e| Dirent {
+                ino: e.inode,
+                d_type: vol_kind_to_dtype(e.kind),
+                name: e.name.into_bytes(),
+            })
+            .collect();
+
+        // Merge any local-only symlinks not stored on the volume service.
+        let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.local_symlinks.is_empty() {
+            for c in cached {
+                if guard.local_symlinks.contains(&c.ino)
+                    && !out.iter().any(|existing| existing.name == c.name)
+                {
+                    out.push(c.clone());
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn prepare_regular_file(
+        &self,
+        _thread: &RegisteredThread,
+        mode_perms: u32,
+    ) -> Result<Option<(CreateInodeSpec, Handle<FileContent>)>, Errno> {
+        let backend_id = self.state.alloc_pending_backend_id();
+        let spec = CreateInodeSpec {
+            mode: S_IFREG | (mode_perms & 0o7777),
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            file_kind: VOLUME_FILE_KIND,
+            backend_id,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(true),
+            explicit_ino: None,
+            content: Handle::INVALID,
+        };
+        Ok(Some((spec, Handle::INVALID)))
+    }
+
+    fn abort_regular_file(
+        &self,
+        _thread: &RegisteredThread,
+        spec: &CreateInodeSpec,
+        _content: Handle<FileContent>,
+    ) {
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(vol_ino) = guard.backend_to_vol.remove(&spec.backend_id) {
+            guard.vol_to_backend.remove(&vol_ino);
+        }
+    }
+
+    fn exists_in_backing(&self, parent_ino: u64, name: &[u8]) -> Result<bool, Errno> {
+        let Ok(name_str) = core::str::from_utf8(name) else {
+            return Ok(false);
+        };
+        let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
+            return Ok(false);
+        };
+        match self.state.mount.lookup(parent_vol_ino, name_str) {
+            Ok(_) => Ok(true),
+            Err(VolumeClientError::NotFound(_)) => Ok(false),
+            Err(e) => Err(volume_err_to_errno(e)),
+        }
+    }
+
+    fn prepare_dir_emptiness(&self, dir_ino: u64) -> Result<(), Errno> {
+        let Some(dir_vol_ino) = self.state.resolve_vol_ino(dir_ino) else {
+            return Ok(());
+        };
+        let entries = self
+            .state
+            .mount
+            .readdir(dir_vol_ino)
+            .map_err(volume_err_to_errno)?;
+        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        guard.dir_non_empty.insert(dir_ino, !entries.is_empty());
+        Ok(())
+    }
+
+    fn dir_has_live_backing_children(&self, dir_ino: u64) -> Result<bool, Errno> {
+        let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.dir_non_empty.get(&dir_ino).copied().unwrap_or(false))
+    }
+
+    /// Interim adapter hook: `rvisor-kernel-fs` currently invokes `on_entry_created` as a
+    /// void callback while holding a `LockLevel::DentryRow` write guard (pending fallible,
+    /// lock-free `FsBacking` mutation hooks from the `kernel` swath). RPC failures cannot be
+    /// returned to the caller and are recorded in [`VolumeFs::last_error`].
+    fn on_entry_created(
+        &self,
+        parent_ino: u64,
+        name: &[u8],
+        child_ino: u64,
+        child_inode: Handle<Inode>,
+        mode: u32,
+        backend_id: u64,
+    ) {
+        if is_symlink(mode) {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            guard.local_symlinks.insert(child_ino);
+            return;
+        }
+        // Detect `Filesystem::link_inode` (hardlink to an already-existing inode):
+        // `child_ino` or `backend_id` is already mapped in `table`. Volume wire protocol v1
+        // has no `Link` RPC, so we must NOT call `mount.create(...)` or overwrite the
+        // existing inode's mappings.
+        {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            let already_mapped = guard.vfs_to_vol.contains_key(&child_ino)
+                || guard.entry_meta.contains_key(&child_ino)
+                || (backend_id != 0 && guard.backend_to_vol.contains_key(&backend_id));
+            if already_mapped {
+                drop(guard);
+                self.state.record_error(VolumeClientError::Unsupported(
+                    "hardlinks are not supported by volume protocol v1".into(),
+                ));
+                return;
+            }
+        }
+        let Ok(name_str) = core::str::from_utf8(name) else {
+            self.state
+                .record_error(VolumeClientError::InvalidArgument("non-UTF-8 name".into()));
+            return;
+        };
+        let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
+            self.state
+                .record_error(VolumeClientError::NotFound(format!("parent {parent_ino}")));
+            return;
+        };
+        let perms = mode & 0o7777;
+        let result = if is_dir(mode) {
+            self.state
+                .mount
+                .mkdir(parent_vol_ino, name_str, perms, 0, 0)
+        } else if is_reg(mode) {
+            self.state
+                .mount
+                .create(parent_vol_ino, name_str, perms, 0, 0)
+        } else {
+            return;
+        };
+
+        match result {
+            Ok(attr) => {
+                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+                guard.link_vfs_to_vol(child_ino, attr.inode);
+                guard.register_live_inode(attr.inode, child_inode);
+                if is_reg(mode) && backend_id != 0 {
+                    guard.backend_to_vol.insert(backend_id, attr.inode);
+                    guard.vol_to_backend.insert(attr.inode, backend_id);
+                }
+                guard.entry_meta.insert(
+                    child_ino,
+                    CachedEntryMeta {
+                        inode: child_inode.is_valid().then_some(child_inode),
+                        vol_ino: attr.inode,
+                        parent_vol_ino,
+                        name: name_str.to_owned(),
+                        attr,
+                    },
+                );
+            }
+            Err(err) => {
+                self.state.record_error(err);
+            }
+        }
+    }
+
+    /// Interim adapter hook: `rvisor-kernel-fs` currently invokes `on_entry_removed` as a
+    /// void callback while holding a `LockLevel::DentryRow` write guard (pending fallible,
+    /// lock-free `FsBacking` mutation hooks from the `kernel` swath). RPC failures cannot be
+    /// returned to the caller and are recorded in [`VolumeFs::last_error`].
+    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], child_ino: u64, is_dir: bool) {
+        {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            if guard.local_symlinks.remove(&child_ino) {
+                return;
+            }
+            guard.entry_meta.remove(&child_ino);
+            guard.dir_non_empty.remove(&child_ino);
+        }
+        let Ok(name_str) = core::str::from_utf8(name) else {
+            self.state
+                .record_error(VolumeClientError::InvalidArgument("non-UTF-8 name".into()));
+            return;
+        };
+        let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
+            return;
+        };
+        if let Err(err) = self.state.mount.unlink(parent_vol_ino, name_str, is_dir) {
+            self.state.record_error(err);
+        }
+    }
+
+    /// Interim adapter hook: `rvisor-kernel-fs` currently invokes `on_entry_renamed` as a
+    /// void callback while holding `LockLevel::DentryRow` write guards (two simultaneously
+    /// during cross-directory renames), pending fallible, lock-free `FsBacking` mutation
+    /// hooks from the `kernel` swath. RPC failures cannot be returned to the caller and are
+    /// recorded in [`VolumeFs::last_error`].
+    fn on_entry_renamed(
+        &self,
+        old_parent_ino: u64,
+        old_name: &[u8],
+        new_parent_ino: u64,
+        new_name: &[u8],
+        moved_ino: u64,
+        replaced_ino: Option<u64>,
+        _is_dir: bool,
+    ) {
+        {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            if guard.local_symlinks.contains(&moved_ino) {
+                return;
+            }
+        }
+        let (Ok(old_name_str), Ok(new_name_str)) = (
+            core::str::from_utf8(old_name),
+            core::str::from_utf8(new_name),
+        ) else {
+            self.state
+                .record_error(VolumeClientError::InvalidArgument("non-UTF-8 name".into()));
+            return;
+        };
+        let (Some(old_parent_vol), Some(new_parent_vol)) = (
+            self.state.resolve_vol_ino(old_parent_ino),
+            self.state.resolve_vol_ino(new_parent_ino),
+        ) else {
+            return;
+        };
+        match self
+            .state
+            .mount
+            .rename(old_parent_vol, old_name_str, new_parent_vol, new_name_str)
+        {
+            Ok(attr) => {
+                let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(r_ino) = replaced_ino {
+                    guard.entry_meta.remove(&r_ino);
+                    guard.dir_non_empty.remove(&r_ino);
+                }
+                let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
+                guard.link_vfs_to_vol(moved_ino, attr.inode);
+                guard.entry_meta.insert(
+                    moved_ino,
+                    CachedEntryMeta {
+                        inode: prev_inode,
+                        vol_ino: attr.inode,
+                        parent_vol_ino: new_parent_vol,
+                        name: new_name_str.to_owned(),
+                        attr,
+                    },
+                );
+            }
+            Err(err) => {
+                self.state.record_error(err);
+            }
+        }
+    }
+
+    fn on_metadata_changed(
+        &self,
+        _thread: &RegisteredThread,
+        _fs: &Filesystem,
+        ino: u64,
+        _dentry: Option<Handle<Dentry>>,
+        meta: &InodeMeta,
+    ) {
+        {
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+            if guard.local_symlinks.contains(&ino) {
+                return;
+            }
+        }
+        let Some(vol_ino) = self.state.resolve_vol_ino(ino) else {
+            return;
+        };
+        match self.state.mount.setattr(
+            vol_ino,
+            Some(meta.mode & 0o7777),
+            Some(meta.uid),
+            Some(meta.gid),
+            None,
+            Some(meta.mtime_ns / 1_000_000),
+            Some(meta.atime_ns / 1_000_000),
+        ) {
+            Ok(attr) => {
+                self.state.update_cached_attr_for_vol_ino(vol_ino, &attr);
+            }
+            Err(err) => {
+                self.state.record_error(err);
+            }
+        }
+    }
+
+    fn truncate_inode(
+        &self,
+        _thread: &RegisteredThread,
+        fs: &Filesystem,
+        inode: Handle<Inode>,
+        ino: u64,
+        _backend_id: u64,
+        new_len: u64,
+    ) -> Result<bool, Errno> {
+        let Some(vol_ino) = self.state.resolve_vol_ino(ino) else {
+            return Err(Errno::ENOENT);
+        };
+        let attr = self
+            .state
+            .mount
+            .truncate(vol_ino, new_len)
+            .map_err(volume_err_to_errno)?;
+        let mtime_ns = ms_to_ns(attr.mtime_unix_ms);
+        fs.update_inode_meta(inode, |m| {
+            m.size = attr.size;
+            m.mtime_ns = mtime_ns;
+            m.ctime_ns = mtime_ns;
+        })?;
+        self.state.update_cached_attr_for_vol_ino(vol_ino, &attr);
+        Ok(true)
+    }
+
+    fn on_inode_free_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        ino: u64,
+        inode: Handle<Inode>,
+        file_kind: FsFileKind,
+        backend_id: u64,
+        nlink: u32,
+    ) {
+        let prune_vol_ino = {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+
+            // Resolve `vol_ino` from `entry_meta`, `backend_to_vol`, or `vfs_to_vol` before
+            // removing anything.
+            let vol_ino = guard
+                .entry_meta
+                .get(&ino)
+                .filter(|e| e.inode == Some(inode))
+                .map(|e| e.vol_ino)
+                .or_else(|| {
+                    (backend_id != 0)
+                        .then(|| guard.backend_to_vol.get(&backend_id).copied())
+                        .flatten()
+                })
+                .or_else(|| guard.vfs_to_vol.get(&ino).copied());
+
+            // Only remove `entry_meta[ino]` if `inode` is still the registered live owner;
+            // never clobber a newly re-materialized inode sharing the same `ino` after a
+            // `revalidate` purge.
+            let owns_entry_meta = guard
+                .entry_meta
+                .get(&ino)
+                .is_some_and(|e| e.inode == Some(inode));
+            if owns_entry_meta {
+                guard.entry_meta.remove(&ino);
+                guard.dir_non_empty.remove(&ino);
+            }
+            guard.local_symlinks.remove(&ino);
+
+            // Check whether any other live VFS inode handle still references `vol_ino`.
+            let no_live_vol_handles = match vol_ino {
+                Some(v_ino) => guard.unregister_live_inode(v_ino, inode),
+                None => true,
+            };
+
+            // Clean up `vfs_to_vol` / `vol_to_vfs` when this `ino` is no longer backed by
+            // a live re-materialized entry (either we owned `entry_meta[ino]`, or `entry_meta`
+            // is absent and no live handle owns it, or `ino` is a local-only inode).
+            let entry_meta_owned_by_other = guard.entry_meta.contains_key(&ino);
+            if !entry_meta_owned_by_other
+                && (nlink == 0 || ino >= LOCAL_INO_BASE || no_live_vol_handles)
+            {
+                if let Some(removed_vol) = guard.vfs_to_vol.remove(&ino) {
+                    guard.unlink_vol_to_vfs(removed_vol, ino);
+                } else if let Some(v_ino) = vol_ino {
+                    guard.unlink_vol_to_vfs(v_ino, ino);
+                }
+            }
+
+            // Clean up `backend_to_vol` / `vol_to_backend` once no live VFS inode handle
+            // remains for `vol_ino` (covering both `nlink == 0` local unlinks AND `nlink > 0`
+            // remote unlinks purged by `revalidate`, without breaking a still-live
+            // re-materialized inode sharing the same `backend_id`).
+            if file_kind == VOLUME_FILE_KIND
+                && backend_id != 0
+                && no_live_vol_handles
+                && let Some(mapped_vol) = guard.backend_to_vol.remove(&backend_id)
+                && guard.vol_to_backend.get(&mapped_vol) == Some(&backend_id)
+            {
+                guard.vol_to_backend.remove(&mapped_vol);
+            }
+
+            if no_live_vol_handles { vol_ino } else { None }
+        };
+
+        if let Some(v_ino) = prune_vol_ino {
+            self.state.prune_inode_io_lock(v_ino);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public VolumeFs & VolumeFsHandle API
+// ---------------------------------------------------------------------------
+
+/// Guest VFS [`Filesystem`] adapter backed by a [`SharedVolumeMount`].
+pub struct VolumeFs {
+    fs: Arc<Filesystem>,
+    state: Arc<VolumeFsState>,
+    registry: Arc<VolumeFsRegistry>,
+}
+
+/// Handle returned by [`VolumeFs::mount_at`] tying a mounted [`VolumeFs`] to its
+/// VFS [`Mount`] handle and mountpoint path.
+pub struct VolumeFsHandle {
+    volume_fs: Arc<VolumeFs>,
+    mount: Handle<Mount>,
+    mount_path: Vec<u8>,
+}
+
+impl VolumeFsHandle {
+    /// Return the underlying [`VolumeFs`] adapter.
+    #[inline]
+    pub fn volume_fs(&self) -> &Arc<VolumeFs> {
+        &self.volume_fs
+    }
+
+    /// Return the VFS [`Handle<Mount>`] for this mountpoint.
+    #[inline]
+    pub const fn mount_handle(&self) -> Handle<Mount> {
+        self.mount
+    }
+
+    /// Return the guest path where this volume was mounted.
+    #[inline]
+    pub fn mount_path(&self) -> &[u8] {
+        &self.mount_path
+    }
+
+    /// Return the underlying [`Filesystem`].
+    #[inline]
+    pub fn filesystem(&self) -> Arc<Filesystem> {
+        self.volume_fs.filesystem()
+    }
+
+    /// Flush the volume root directory lease (if any) and publish any pending dirty data
+    /// for `inode`.
+    pub fn sync_file(&self, inode: InodeId) -> Result<(), VolumeClientError> {
+        self.volume_fs.sync_file(inode)
+    }
+
+    /// Flush any pending directory batch under `dir_inode` (defaulting to `ROOT_INODE` if
+    /// called via [`Self::sync_root`]).
+    pub fn sync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
+        self.volume_fs.sync_dir(dir_inode)
+    }
+
+    /// Flush pending directory mutations on the volume root directory.
+    pub fn sync_root(&self) -> Result<u32, VolumeClientError> {
+        self.volume_fs.sync_dir(ROOT_INODE)
+    }
+
+    /// Drain and handle any pending file or directory lease recalls.
+    pub fn poll_and_handle_recalls(
+        &self,
+        poll_service: bool,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        self.volume_fs.poll_and_handle_recalls(poll_service)
+    }
+
+    /// Capture a clone/resume [`VolumeMountSnapshot`] from the underlying mount.
+    pub fn export_mount_state(&self) -> VolumeMountSnapshot {
+        self.volume_fs.export_mount_state()
+    }
+
+    /// Return and clear the most recent error recorded by a void `FsBacking` hook, if any.
+    pub fn take_last_error(&self) -> Option<VolumeClientError> {
+        self.volume_fs.take_last_error()
+    }
+
+    /// Unmount this volume from `vfs` at its original mountpoint path.
+    pub fn unmount(
+        self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+    ) -> Result<(), Errno> {
+        self.volume_fs
+            .unmount(vfs, thread, fs_ctx, &self.mount_path)
+    }
+}
+
+impl VolumeFs {
+    /// Construct a [`VolumeFs`] using the process-wide [`VolumeFsRegistry::global`] and
+    /// default [`VolumeFsConfig`].
+    pub fn new<T, U, R>(
+        quiescence: Arc<QuiescenceDomain>,
+        thread: &RegisteredThread,
+        mount: SharedVolumeMount<T, U, R>,
+    ) -> Result<Arc<Self>, Errno>
+    where
+        T: VolumeTransport + 'static,
+        U: BlobUploader + 'static,
+        R: BlobReader + 'static,
+    {
+        Self::new_with_options(
+            quiescence,
+            thread,
+            Arc::new(mount),
+            VolumeFsConfig::default(),
+            VolumeFsRegistry::global(),
+        )
+    }
+
+    /// Construct a [`VolumeFs`] from an `Arc<SharedVolumeMount<T, U, R>>`, explicit
+    /// [`VolumeFsConfig`], and [`VolumeFsRegistry`].
+    pub fn new_with_options<T, U, R>(
+        quiescence: Arc<QuiescenceDomain>,
+        thread: &RegisteredThread,
+        mount: Arc<SharedVolumeMount<T, U, R>>,
+        config: VolumeFsConfig,
+        registry: Arc<VolumeFsRegistry>,
+    ) -> Result<Arc<Self>, Errno>
+    where
+        T: VolumeTransport + 'static,
+        U: BlobUploader + 'static,
+        R: BlobReader + 'static,
+    {
+        let mount_id = NEXT_MOUNT_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur != 0 && cur < (1u32 << 24)).then_some(cur + 1)
+            })
+            .map_err(|_| Errno::ENOSPC)?;
+
+        let state = Arc::new(VolumeFsState::new(
+            mount_id,
+            config.clone(),
+            mount as Arc<dyn VolumeMountOps>,
+        ));
+        registry.register_mount(Arc::clone(&state));
+
+        let backing: Arc<dyn FsBacking> = Arc::new(VolumeFsBacking {
+            state: Arc::clone(&state),
+            registry: Arc::clone(&registry),
+        });
+
+        let mut fs_cfg = if config.compact_tables {
+            FilesystemConfig::compact(config.fs_type)
+        } else {
+            FilesystemConfig {
+                fs_type: config.fs_type,
+                ..FilesystemConfig::default()
+            }
+        };
+        fs_cfg.default_evictable = true;
+
+        let fs = Filesystem::new(quiescence, thread, fs_cfg, Some(backing))
+            .map_err(host_err_to_errno)?;
+        fs.ensure_next_ino_at_least(LOCAL_INO_BASE);
+
+        Ok(Arc::new(Self {
+            fs,
+            state,
+            registry,
+        }))
+    }
+
+    /// Register this mount's [`VolumeFsRegistry`] on `vfs` under [`VOLUME_FILE_KIND`].
+    pub fn register_with_vfs(&self, vfs: &Vfs) {
+        self.registry.register_with_vfs(vfs);
+    }
+
+    /// Construct a [`VolumeFs`], register [`VOLUME_FILE_KIND`] on `vfs`, and mount it at
+    /// `mount_path`.
+    pub fn mount_at<T, U, R>(
+        vfs: &Arc<Vfs>,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mount_path: &[u8],
+        mount: SharedVolumeMount<T, U, R>,
+        flags: MountFlags,
+    ) -> Result<VolumeFsHandle, Errno>
+    where
+        T: VolumeTransport + 'static,
+        U: BlobUploader + 'static,
+        R: BlobReader + 'static,
+    {
+        Self::mount_shared_at(
+            vfs,
+            thread,
+            fs_ctx,
+            mount_path,
+            Arc::new(mount),
+            flags,
+            VolumeFsConfig::default(),
+            VolumeFsRegistry::global(),
+        )
+    }
+
+    /// Construct and mount an `Arc<SharedVolumeMount<T, U, R>>` with explicit
+    /// [`VolumeFsConfig`] and [`VolumeFsRegistry`] (allowing the caller to retain a typed
+    /// `Arc<SharedVolumeMount<T, U, R>>` handle alongside the mounted [`VolumeFsHandle`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_shared_at<T, U, R>(
+        vfs: &Arc<Vfs>,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mount_path: &[u8],
+        mount: Arc<SharedVolumeMount<T, U, R>>,
+        flags: MountFlags,
+        config: VolumeFsConfig,
+        registry: Arc<VolumeFsRegistry>,
+    ) -> Result<VolumeFsHandle, Errno>
+    where
+        T: VolumeTransport + 'static,
+        U: BlobUploader + 'static,
+        R: BlobReader + 'static,
+    {
+        registry.try_register_with_vfs(vfs)?;
+        let volume_fs = Self::new_with_options(
+            Arc::clone(vfs.quiescence()),
+            thread,
+            mount,
+            config,
+            registry,
+        )?;
+        let mount_handle =
+            vfs.mount_at(thread, fs_ctx, mount_path, volume_fs.filesystem(), flags)?;
+        Ok(VolumeFsHandle {
+            volume_fs,
+            mount: mount_handle,
+            mount_path: mount_path.to_vec(),
+        })
+    }
+
+    /// Return the underlying [`Filesystem`] handle.
+    #[inline]
+    pub fn filesystem(&self) -> Arc<Filesystem> {
+        Arc::clone(&self.fs)
+    }
+
+    /// Return the unique mount ID assigned to this [`VolumeFs`].
+    #[inline]
+    pub fn mount_id(&self) -> u32 {
+        self.state.mount_id
+    }
+
+    /// Return the [`VolumeFsConfig`] used to create this mount.
+    #[inline]
+    pub fn config(&self) -> &VolumeFsConfig {
+        &self.state.config
+    }
+
+    /// Synchronize a specific volume inode (`fsync_file`).
+    pub fn sync_file(&self, inode: InodeId) -> Result<(), VolumeClientError> {
+        self.state.mount.fsync_file(inode)
+    }
+
+    /// Flush any pending directory-lease batch on `dir_inode` (`fsync_dir`).
+    pub fn sync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
+        self.state.mount.fsync_dir(dir_inode)
+    }
+
+    /// Flush pending directory-lease operations on the volume root directory.
+    pub fn sync_mount(&self) -> Result<u32, VolumeClientError> {
+        self.state.mount.fsync_dir(ROOT_INODE)
+    }
+
+    /// Drain pushed recall notices (and optionally poll the volume service) and handle them.
+    pub fn poll_and_handle_recalls(
+        &self,
+        poll_service: bool,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        self.state.mount.poll_and_handle_recalls(poll_service)
+    }
+
+    /// Capture a [`VolumeMountSnapshot`] of the underlying [`SharedVolumeMount`].
+    pub fn export_mount_state(&self) -> VolumeMountSnapshot {
+        self.state.mount.export_mount_state()
+    }
+
+    /// Return the most recent error recorded inside a void `FsBacking` hook, if any.
+    pub fn last_error(&self) -> Option<VolumeClientError> {
+        self.state
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Take and clear the most recent error recorded inside a void `FsBacking` hook.
+    pub fn take_last_error(&self) -> Option<VolumeClientError> {
+        self.state
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Unmount this filesystem from `vfs` at `mount_path`.
+    pub fn unmount(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mount_path: &[u8],
+    ) -> Result<(), Errno> {
+        vfs.umount_at(thread, fs_ctx, mount_path)
+    }
+}

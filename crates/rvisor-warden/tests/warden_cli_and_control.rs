@@ -929,7 +929,9 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
+        gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1037,7 +1039,9 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
+        gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1136,7 +1140,9 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1221,7 +1227,9 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1283,7 +1291,9 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1371,7 +1381,9 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
+            net: Default::default(),
         },
         move |boot| {
             assert_eq!(
@@ -1399,7 +1411,9 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
             guest_args: vec![],
+            net: Default::default(),
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_segv), boot),
     )
@@ -1417,7 +1431,9 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
             guest_args: vec![],
+            net: Default::default(),
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_panic), boot),
     );
@@ -1465,7 +1481,9 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
+        gpus: None,
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {

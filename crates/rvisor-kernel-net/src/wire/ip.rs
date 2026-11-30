@@ -543,6 +543,15 @@ impl Ipv4Reassembler {
         self.total_buffered_bytes
     }
 
+    /// Earliest expiry timestamp across buffered IPv4 fragment reassembly contexts.
+    pub fn next_expiry_us(&self) -> Option<u64> {
+        let timeout = self.timeout_us;
+        self.contexts
+            .values()
+            .map(|ctx| ctx.created_us.saturating_add(timeout))
+            .min()
+    }
+
     /// Evict expired reassembly contexts.
     pub fn expire(&mut self, now_us: u64) -> usize {
         let timeout = self.timeout_us;

@@ -9,14 +9,72 @@
 //! - Explicit network partition toggle (`set_partitioned`) for testing real TCP partitions.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::raft::wire::{NodeId, RaftRpc, read_raft_frame};
+
+/// 4-byte binary magic for lightweight Raft-port shard capability probes (`"RVCP"`).
+///
+/// An older (pre-#401) `TcpTransport` rejects `"RVCP"` as an unknown Raft frame magic
+/// and closes the connection, causing [`probe_peer_capability`] to fail closed (`None`).
+pub(crate) const RAFT_CAP_PROBE_MAGIC: [u8; 4] = *b"RVCP";
+
+fn local_capability_registry() -> &'static Mutex<HashMap<SocketAddr, u16>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<SocketAddr, u16>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register the shard state-machine capability version advertised by the Raft listener
+/// bound at `local_addr`.
+pub(crate) fn set_local_capability_version(local_addr: SocketAddr, version: u16) {
+    local_capability_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(local_addr, version);
+}
+
+fn clear_local_capability_version(local_addr: SocketAddr) {
+    local_capability_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&local_addr);
+}
+
+fn local_capability_version(local_addr: SocketAddr) -> u16 {
+    local_capability_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&local_addr)
+        .copied()
+        .unwrap_or(crate::log::CURRENT_SHARD_SM_VERSION)
+}
+
+/// Probe a Raft peer's TCP listener for its advertised shard state-machine capability version.
+///
+/// Returns `None` (fail-closed) if the peer is unreachable, partitioned, times out, or runs an
+/// older `TcpTransport` that does not understand [`RAFT_CAP_PROBE_MAGIC`].
+pub(crate) fn probe_peer_capability(addr: SocketAddr, timeout: Duration) -> Option<u16> {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream.write_all(&RAFT_CAP_PROBE_MAGIC).ok()?;
+    let mut reply = [0u8; 6];
+    stream.read_exact(&mut reply).ok()?;
+    if reply[0..4] != RAFT_CAP_PROBE_MAGIC {
+        return None;
+    }
+    let version = u16::from_le_bytes([reply[4], reply[5]]);
+    if version < crate::log::SHARD_SM_VERSION_V1 {
+        return None;
+    }
+    Some(version)
+}
 
 const PEER_OUTBOUND_QUEUE_CAP: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -153,7 +211,7 @@ impl TcpTransport {
                 let part_r = Arc::clone(&part_bg);
                 let h = thread::spawn(move || {
                     let _guard = stream_guard;
-                    read_loop(stream, cb, stop_r, part_r);
+                    read_loop(stream, local_addr, cb, stop_r, part_r);
                 });
                 let mut guard = readers_bg.lock().unwrap_or_else(|e| e.into_inner());
                 guard.push(h);
@@ -274,7 +332,10 @@ impl TcpTransport {
 
     /// Immediately tear down the listener, close all active sockets, and join all threads.
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        let was_stopped = self.stop.swap(true, Ordering::AcqRel);
+        if !was_stopped {
+            clear_local_capability_version(self.local_addr);
+        }
 
         // Close all outbound channel senders first so writer threads unblock on `recv()`.
         let mut peer_handles = Vec::with_capacity(self.peers.len());
@@ -366,12 +427,49 @@ fn wake_connect_addr(addr: SocketAddr) -> SocketAddr {
 
 fn read_loop<F>(
     mut stream: TcpStream,
+    local_addr: SocketAddr,
     on_msg: Arc<F>,
     stop: Arc<AtomicBool>,
     partitioned: Arc<AtomicBool>,
 ) where
     F: Fn(RaftRpc) -> bool + Send + Sync + 'static,
 {
+    if stop.load(Ordering::Acquire) || partitioned.load(Ordering::Acquire) {
+        return;
+    }
+    let mut prefix = [0u8; 4];
+    if stream.read_exact(&mut prefix).is_err() {
+        return;
+    }
+    if stop.load(Ordering::Acquire) || partitioned.load(Ordering::Acquire) {
+        return;
+    }
+    if prefix == RAFT_CAP_PROBE_MAGIC {
+        let cap = local_capability_version(local_addr);
+        let mut reply = [0u8; 6];
+        reply[0..4].copy_from_slice(&RAFT_CAP_PROBE_MAGIC);
+        reply[4..6].copy_from_slice(&cap.to_le_bytes());
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let _ = stream.write_all(&reply);
+        return;
+    }
+
+    // Normal Raft peer stream: feed the already-read 4-byte prefix into the first frame.
+    {
+        let mut first_reader = Read::chain(&prefix[..], &mut stream);
+        match read_raft_frame(&mut first_reader) {
+            Ok(msg) => {
+                if partitioned.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if !on_msg(msg) {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
     while !stop.load(Ordering::Acquire) && !partitioned.load(Ordering::Acquire) {
         match read_raft_frame(&mut stream) {
             Ok(msg) => {
@@ -520,6 +618,7 @@ mod tests {
             candidate_id: 1,
             last_log_index: 0,
             last_log_term: LeaderTerm(0),
+            force: false,
         };
         let frame = rpc.encode_frame().expect("encode");
 

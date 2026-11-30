@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use rvisor_sdk::{
-    ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_URL, ENV_GATEWAY_URL,
-    ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, Error,
-    ExecRequest, ExitReason, JobId, JobTier, JsonNumber, JsonObject, JsonValue, PreemptionOutcome,
-    SnapshotMode, decode_hex, encode_hex, format_job_id, generate_request_id, job_tier_str,
-    parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_json,
-    parse_preemption_outcome, parse_request_id, resolve_api_key_with, resolve_api_url_with,
+    ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL,
+    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
+    Error, ExecRequest, ExitReason, JobId, JobTier, JsonNumber, JsonObject, JsonValue,
+    PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, format_job_id, generate_request_id,
+    job_tier_str, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier,
+    parse_json, parse_preemption_outcome, parse_request_id, resolve_api_key_with,
+    resolve_api_url_with,
 };
 
 #[test]
@@ -145,6 +146,36 @@ fn env_resolution_follows_canonical_precedence() {
 }
 
 #[test]
+fn api_key_file_env_is_read_after_api_key_env() {
+    let dir = std::env::temp_dir().join(format!("rvisor-sdk-key-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    std::fs::write(path("good.key"), "file-key\n").unwrap();
+    std::fs::write(path("bad.key"), "two keys\n").unwrap();
+    let cfg = |vars: &[(&str, String)]| {
+        let mut map = BTreeMap::from([(ENV_API_URL, "http://api.example:8080".to_owned())]);
+        map.extend(vars.iter().cloned());
+        ClientConfig::from_env_with(|k| map.get(k).cloned(), None, None)
+    };
+
+    let from_file = cfg(&[(ENV_API_KEY_FILE, path("good.key"))]).unwrap();
+    assert_eq!(from_file.api_key.as_deref(), Some("file-key"));
+    let env_wins = cfg(&[
+        (ENV_API_KEY_FILE, path("good.key")),
+        (ENV_API_KEY, "env-key".to_owned()),
+    ])
+    .unwrap();
+    assert_eq!(env_wins.api_key.as_deref(), Some("env-key"));
+    for bad in ["bad.key", "missing.key"] {
+        assert!(matches!(
+            cfg(&[(ENV_API_KEY_FILE, path(bad))]),
+            Err(Error::InvalidConfig(_))
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rpc_env_resolution() {
     let env = BTreeMap::from([
         (ENV_API_URL, "http://api.example:8080".to_owned()),
@@ -194,6 +225,7 @@ fn ids_hex_and_enums_roundtrip() {
     assert_eq!(decode_hex::<2>("AbCd", "test").unwrap(), [0xab, 0xcd]);
 
     assert_eq!(parse_create_mode("create").unwrap(), CreateMode::Create);
+    assert_eq!(parse_create_mode("CLONE").unwrap(), CreateMode::Clone);
     assert_eq!(parse_create_mode("RESUME").unwrap(), CreateMode::Resume);
     assert!(parse_create_mode("other").is_err());
 
@@ -272,6 +304,34 @@ fn request_validation_and_config_errors() {
         client.create_sandbox(&resume_without_id),
         Err(Error::InvalidInput(_))
     ));
+
+    let clone_without_digest = CreateSandboxRequest::new().with_mode(CreateMode::Clone);
+    assert!(matches!(
+        client.create_sandbox(&clone_without_digest),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // SnapshotResponse JSON & KV roundtrip (both full M3 fields and legacy minimal fields).
+    let snap_full = rvisor_sdk::SnapshotResponse::from_json_value(
+        &parse_json(
+            r#"{"job_id":"1:9","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_full.job_id, Some(JobId::new(1, 9)));
+    assert_eq!(snap_full.mode, Some(SnapshotMode::Fork));
+    assert_eq!(snap_full.captured_parts, Some(3));
+    let snap_kv = rvisor_sdk::SnapshotResponse::from_kv_text(&snap_full.to_kv_text()).unwrap();
+    assert_eq!(snap_kv, snap_full);
+
+    let snap_legacy = rvisor_sdk::SnapshotResponse::from_json_value(
+        &parse_json(r#"{"snapshot_id":"s1","manifest_digest":"cd"}"#).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_legacy.job_id, None);
+    assert_eq!(snap_legacy.mode, None);
+    assert_eq!(snap_legacy.captured_parts, None);
 
     // IPv6 loopback and default port 80 URLs parse cleanly.
     assert_eq!(
@@ -439,6 +499,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         network_id: 9,
         port: Some(8080),
         tls_mode: Some("terminate".into()),
+        auth_mode: None,
         cert_id: None,
         directory_version: 3,
         updated_at_unix_ms: 999,

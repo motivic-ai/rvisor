@@ -23,6 +23,14 @@ pub const MIN_VOLUME_PROTO_VERSION: u16 = 1;
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
+/// Maximum number of [`BlobId`]s returned by a single [`VolumeRequest::QueryAllGcRoots`] page
+/// (33 bytes each, ~2.16 MiB per frame).
+pub const MAX_GC_ROOTS_PAGE: u32 = 65_536;
+
+/// Default total [`BlobId`] cap enforced by [`crate::VolumeClient::query_all_gc_roots`] across a
+/// paginated walk (~550 MiB of IDs).
+pub const DEFAULT_MAX_VOLUME_GC_ROOTS: usize = 1 << 24;
+
 /// Required extent offset alignment in bytes (4 KiB).
 pub const EXTENT_ALIGN: u64 = 4096;
 
@@ -672,6 +680,10 @@ pub enum VolumeRequest {
     QueryGcRoots {
         volume_id: VolumeId,
     },
+    QueryAllGcRoots {
+        cursor: Option<BlobId>,
+        limit: u32,
+    },
     PollRecalls {
         volume_id: VolumeId,
         job_id: JobId,
@@ -764,6 +776,11 @@ pub enum VolumeResponse {
         rewritten_snapshots: u64,
     },
     GcRoots(VolumeGcRoots),
+    AllGcRoots {
+        roots: Vec<BlobId>,
+        has_more: bool,
+        root_set_epoch: u64,
+    },
     Recalls {
         notices: Vec<RecallNotice>,
     },
@@ -2035,6 +2052,14 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
             w.put_u16(29);
             w.put_u64(*inode);
         }
+        VolumeRequest::QueryAllGcRoots { cursor, limit } => {
+            w.put_u16(30);
+            w.put_bool(cursor.is_some());
+            if let Some(id) = cursor {
+                w.put_blob_id(id);
+            }
+            w.put_u32(*limit);
+        }
     }
     Ok(())
 }
@@ -2254,6 +2279,16 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
         29 => Ok(VolumeRequest::CheckWritableSharedMmap {
             inode: r.get_u64()?,
         }),
+        30 => {
+            let has_cursor = r.get_bool()?;
+            let cursor = if has_cursor {
+                Some(r.get_blob_id()?)
+            } else {
+                None
+            };
+            let limit = r.get_u32()?;
+            Ok(VolumeRequest::QueryAllGcRoots { cursor, limit })
+        }
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_request",
             value: u64::from(other),
@@ -2453,6 +2488,19 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             w.put_bool(*allowed);
             w.put_opt_u64(*holder_epoch);
         }
+        VolumeResponse::AllGcRoots {
+            roots,
+            has_more,
+            root_set_epoch,
+        } => {
+            w.put_u16(22);
+            w.put_len(roots.len())?;
+            for id in roots {
+                w.put_blob_id(id);
+            }
+            w.put_bool(*has_more);
+            w.put_u64(*root_set_epoch);
+        }
     }
     Ok(())
 }
@@ -2611,6 +2659,20 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
             allowed: r.get_bool()?,
             holder_epoch: r.get_opt_u64()?,
         }),
+        22 => {
+            let n = r.get_len(BlobId::WIRE_LEN)?;
+            let mut roots = Vec::with_capacity(n);
+            for _ in 0..n {
+                roots.push(r.get_blob_id()?);
+            }
+            let has_more = r.get_bool()?;
+            let root_set_epoch = r.get_u64()?;
+            Ok(VolumeResponse::AllGcRoots {
+                roots,
+                has_more,
+                root_set_epoch,
+            })
+        }
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",
             value: u64::from(other),
@@ -2680,6 +2742,27 @@ mod tests {
                 root_index_blobs: vec![blob_id],
                 unflushed_tail_blobs: vec![blob_id],
             }))),
+            VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 0,
+                request: VolumeRequest::QueryAllGcRoots {
+                    cursor: None,
+                    limit: 128,
+                },
+            }),
+            VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 1,
+                request: VolumeRequest::QueryAllGcRoots {
+                    cursor: Some(blob_id),
+                    limit: MAX_GC_ROOTS_PAGE,
+                },
+            }),
+            VolumeMessage::Response(Ok(VolumeResponse::AllGcRoots {
+                roots: vec![blob_id],
+                has_more: true,
+                root_set_epoch: 7,
+            })),
             VolumeMessage::Response(Err(WireVolumeError {
                 code: 11,
                 message: "stale lease epoch".into(),

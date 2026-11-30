@@ -1464,9 +1464,8 @@ fn unix_socket_and_standalone_binary_lifecycle() {
         .expect("put");
     drop(client);
 
-    // Send SIGTERM to our exact spawned child PID and verify SIGTERM termination + post-SIGTERM
-    // WAL recovery!
-    use std::os::unix::process::ExitStatusExt;
+    // Send SIGTERM to our exact spawned child PID and verify a clean exit + post-SIGTERM WAL
+    // recovery!
     let pid_str = guard.pid().to_string();
     let kill_status = Command::new("kill")
         .args(["-TERM", &pid_str])
@@ -1476,11 +1475,7 @@ fn unix_socket_and_standalone_binary_lifecycle() {
     let status = guard
         .wait_with_timeout(Duration::from_secs(30))
         .expect("binary should exit promptly on SIGTERM");
-    assert_eq!(
-        status.signal(),
-        Some(15),
-        "expected SIGTERM (signal 15), got {status:?}"
-    );
+    assert_eq!(status.code(), Some(0), "SIGTERM is a clean stop");
 
     // Reopen WAL + blobs from the same state_dir and verify durable write survived SIGTERM!
     let log_after = Arc::new(
@@ -3851,7 +3846,8 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
         );
     }
 
-    // State MUST be 100% unmutated!
+    // The log refused every frame before writing it, so state is unmutated now and after a
+    // restart. A sync that fails after the write is covered by `service::tests`.
     assert_eq!(c.counter_get(cnt.object_id, false).unwrap(), 0);
     let d_got = c.dict_get(dict.object_id, &["k5", "k6"], false).unwrap();
     assert!(d_got[0].is_none() && d_got[1].is_none());
@@ -3962,6 +3958,50 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
     let tail_after_reopen = log3.replay_from(1).unwrap();
     assert_eq!(tail_after_reopen.len(), 1);
     assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
+}
+
+/// `Draining` means the server is going away: a lock deleted under a waiting acquire answers
+/// `Cancelled` instead.
+#[test]
+fn a_lock_closed_under_a_waiting_acquire_is_cancelled_not_draining() {
+    use rvisor_infra_data::lock::LockObject;
+    use std::sync::atomic::AtomicBool;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let wait_on_closed = |shutdown: bool| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let lock = Arc::new(LockObject::new(ObjectKind::Lock, 10_000));
+        lock.acquire(
+            "h1",
+            LockMode::Exclusive,
+            10_000,
+            0,
+            clock.as_ref(),
+            &flag,
+            None,
+        )
+        .unwrap();
+        let waiter = {
+            let (lock, clock, flag) = (Arc::clone(&lock), Arc::clone(&clock), Arc::clone(&flag));
+            thread::spawn(move || {
+                lock.acquire(
+                    "h2",
+                    LockMode::Exclusive,
+                    10_000,
+                    5_000,
+                    clock.as_ref(),
+                    &flag,
+                    None,
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(40));
+        flag.store(shutdown, Ordering::SeqCst);
+        lock.close_and_wake();
+        waiter.join().unwrap().unwrap_err().status_code()
+    };
+    assert_eq!(wait_on_closed(false), StatusCode::Cancelled);
+    assert_eq!(wait_on_closed(true), StatusCode::Draining);
 }
 
 fn queue_stats_v1_body(c: &mut DataClient, object_id: u64) -> Vec<u8> {

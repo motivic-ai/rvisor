@@ -17,11 +17,14 @@ pub mod abi;
 #[cfg(target_os = "linux")]
 pub mod broker_transport;
 pub mod chardev;
+pub mod cuda_checkpoint;
+pub mod driver_layer;
 pub mod dxg;
 pub mod inventory;
 pub mod nvidia;
 pub mod object_tree;
 pub mod passthrough;
 pub mod pinned;
+pub mod sandbox;
 pub mod scrub;
 pub mod snapshot;

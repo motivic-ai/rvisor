@@ -74,9 +74,10 @@ class PreemptionOutcome(str, Enum):
 
 
 class CreateMode(str, Enum):
-    """Create or resume mode for `POST /v1/sandboxes`."""
+    """Create, clone, or resume mode for `POST /v1/sandboxes`."""
 
     CREATE = "create"
+    CLONE = "clone"
     RESUME = "resume"
 
     @classmethod
@@ -87,7 +88,9 @@ class CreateMode(str, Enum):
         for member in cls:
             if member.value == normalized:
                 return member
-        raise ValueError(f"invalid CreateMode {value!r} (expected 'create' or 'resume')")
+        raise ValueError(
+            f"invalid CreateMode {value!r} (expected 'create', 'clone', or 'resume')"
+        )
 
 
 class SnapshotMode(str, Enum):
@@ -288,6 +291,7 @@ class SandboxInfo:
     image_digest: str | None = None
     exit: SandboxExit | None = None
     batch_start_deadline_unix_ms: int | None = None
+    region: str | None = None
 
     @property
     def id(self) -> str:
@@ -307,6 +311,22 @@ class SandboxInfo:
             "stopped",
             "failed",
         )
+
+    @property
+    def is_region_blackout(self) -> bool:
+        return self.state.lower() == "region_blackout"
+
+    @property
+    def is_missing(self) -> bool:
+        return self.state.lower() == "missing"
+
+    @property
+    def is_unavailable(self) -> bool:
+        return self.is_region_blackout or self.is_missing
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.is_exited or self.is_missing
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
@@ -349,6 +369,7 @@ class SandboxInfo:
             image_digest=_opt_str(data, "image_digest"),
             exit=exit_info,
             batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
+            region=_opt_str(data, "region"),
         )
 
     @classmethod
@@ -384,6 +405,8 @@ class SandboxInfo:
             out["spec_digest"] = self.spec_digest
         if self.image_digest is not None:
             out["image_digest"] = self.image_digest
+        if self.region is not None:
+            out["region"] = self.region
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
         return out
@@ -503,17 +526,22 @@ class ExecResult:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Snapshot descriptor returned by `POST /v1/sandboxes/<id>/snapshot`."""
+    """Snapshot descriptor returned by `POST /v1/sandboxes/<id>/snapshot` or `RVRP` `SnapshotSandbox`."""
 
     snapshot_id: str
     manifest_digest: str
     source_job_id: str | None = None
     mode: SnapshotMode | None = None
+    captured_parts: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def id(self) -> str:
         return self.snapshot_id
+
+    @property
+    def job_id(self) -> str | None:
+        return self.source_job_id
 
     @classmethod
     def from_dict(
@@ -523,16 +551,36 @@ class Snapshot:
         source_job_id: str | None = None,
         mode: SnapshotMode | None = None,
     ) -> Snapshot:
-        snap_id = _opt_str(data, "snapshot_id")
         digest = _opt_str(data, "manifest_digest")
+        snap_id = _opt_str(data, "snapshot_id") or digest
         if not snap_id or not digest:
             raise ValueError("snapshot response missing 'snapshot_id' or 'manifest_digest'")
+        resolved_job_id = source_job_id or _opt_str(data, "job_id", "source_job_id")
+        resolved_mode = mode
+        if resolved_mode is None:
+            raw_mode = _opt_str(data, "mode")
+            if raw_mode:
+                resolved_mode = SnapshotMode.coerce(raw_mode)
         return cls(
             snapshot_id=snap_id,
             manifest_digest=digest,
-            source_job_id=source_job_id,
-            mode=mode,
+            source_job_id=resolved_job_id,
+            mode=resolved_mode,
+            captured_parts=_opt_int(data, "captured_parts"),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "snapshot_id": self.snapshot_id,
+            "manifest_digest": self.manifest_digest,
+        }
+        if self.source_job_id is not None:
+            out["job_id"] = self.source_job_id
+        if self.mode is not None:
+            out["mode"] = self.mode.value
+        if self.captured_parts is not None:
+            out["captured_parts"] = self.captured_parts
+        return out
 
 
 @dataclass(frozen=True)
@@ -545,6 +593,8 @@ class FrontendSandboxesSummary:
     running: int
     exited: int
     shard_count: int = 1
+    region_blackout: int = 0
+    missing: int = 0
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesSummary:
@@ -556,6 +606,8 @@ class FrontendSandboxesSummary:
             running=_opt_int(data, "running") or 0,
             exited=_opt_int(data, "exited") or 0,
             shard_count=1 if sc is None else sc,
+            region_blackout=_opt_int(data, "region_blackout") or 0,
+            missing=_opt_int(data, "missing") or 0,
         )
 
 
@@ -990,6 +1042,29 @@ class TenantRecord:
         )
 
 
+class ServiceAuthMode(str, Enum):
+    """Authentication mode for an ingress target (`public` or `bearer_token`)."""
+
+    PUBLIC = "public"
+    BEARER_TOKEN = "bearer_token"
+
+    @classmethod
+    def coerce(cls, value: str | ServiceAuthMode) -> ServiceAuthMode:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(
+                f"invalid ServiceAuthMode {value!r} (expected 'public' or 'bearer_token')"
+            )
+        normalized = value.strip().lower()
+        for member in cls:
+            if member.value == normalized:
+                return member
+        raise ValueError(
+            f"invalid ServiceAuthMode {value!r} (expected 'public' or 'bearer_token')"
+        )
+
+
 @dataclass(frozen=True)
 class IngressRouteRecord:
     """Ingress route record returned by `POST /v1/ingress/routes`."""
@@ -1007,6 +1082,7 @@ class IngressRouteRecord:
     cert_id: int | None
     directory_version: int
     updated_at_unix_ms: int = 0
+    auth_mode: ServiceAuthMode | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IngressRouteRecord:
@@ -1019,6 +1095,7 @@ class IngressRouteRecord:
         target = raw_target if isinstance(raw_target, Mapping) else {}
         raw_jid = _opt_str(target, "job_id")
         nid = _opt_int(target, "network_id")
+        raw_am = _opt_str(target, "auth_mode")
         return cls(
             hostname=host,
             tenant_id=tenant_id,
@@ -1033,6 +1110,7 @@ class IngressRouteRecord:
             cert_id=_opt_int(data, "cert_id"),
             directory_version=_opt_int(data, "directory_version") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+            auth_mode=ServiceAuthMode.coerce(raw_am) if raw_am else None,
         )
 
 
@@ -1071,12 +1149,15 @@ class IngressLookupResponse:
     port: int | None = None
     cert_id: int | None = None
     ownership_state: str | None = None
+    service_id: str | None = None
+    auth_mode: ServiceAuthMode | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IngressLookupResponse:
         raw_target = data.get("target")
         target = raw_target if isinstance(raw_target, Mapping) else {}
         raw_jid = _opt_str(target, "job_id")
+        raw_am = _opt_str(target, "auth_mode")
         return cls(
             routable=bool(_opt_bool(data, "routable")),
             hostname=_opt_str(data, "hostname") or "",
@@ -1089,6 +1170,8 @@ class IngressLookupResponse:
             port=_opt_int(target, "port"),
             cert_id=_opt_int(data, "cert_id"),
             ownership_state=_opt_str(data, "ownership_state"),
+            service_id=_opt_str(target, "service_id"),
+            auth_mode=ServiceAuthMode.coerce(raw_am) if raw_am else None,
         )
 
 
@@ -1118,4 +1201,265 @@ class CustomDomainRecord:
             owner_since_unix_ms=_opt_int(data, "owner_since_unix_ms"),
             directory_version=_opt_int(data, "directory_version") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class ServiceTokenMetadata:
+    """Non-secret metadata for a service or workspace bearer token."""
+
+    token_id: str
+    tenant_id: int
+    scope: str
+    label: str = ""
+    created_at_unix_ms: int = 0
+    service_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ServiceTokenMetadata:
+        token_id = _opt_str(data, "token_id")
+        if not token_id:
+            raise ValueError("service token metadata missing 'token_id'")
+        tid = _opt_int(data, "tenant_id")
+        if tid is None:
+            raise ValueError("service token metadata missing 'tenant_id'")
+        scope = _opt_str(data, "scope")
+        if scope not in ("workspace", "service"):
+            raise ValueError(f"invalid service token scope {scope!r}")
+        service_id = _opt_str(data, "service_id")
+        if scope == "service" and not service_id:
+            raise ValueError("service-scoped token metadata missing 'service_id'")
+        return cls(
+            token_id=token_id,
+            tenant_id=tid,
+            scope=scope,
+            label=_opt_str(data, "label") or "",
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+            service_id=service_id if scope == "service" else None,
+        )
+
+
+@dataclass(frozen=True)
+class IssuedServiceToken:
+    """Newly issued service bearer token; plaintext `token` is redacted in `repr()`."""
+
+    metadata: ServiceTokenMetadata
+    token: str
+
+    @property
+    def token_id(self) -> str:
+        return self.metadata.token_id
+
+    @property
+    def tenant_id(self) -> int:
+        return self.metadata.tenant_id
+
+    @property
+    def scope(self) -> str:
+        return self.metadata.scope
+
+    @property
+    def service_id(self) -> str | None:
+        return self.metadata.service_id
+
+    @property
+    def label(self) -> str:
+        return self.metadata.label
+
+    @property
+    def created_at_unix_ms(self) -> int:
+        return self.metadata.created_at_unix_ms
+
+    def __repr__(self) -> str:
+        return f"IssuedServiceToken(metadata={self.metadata!r}, token='[REDACTED]')"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IssuedServiceToken:
+        metadata = ServiceTokenMetadata.from_dict(data)
+        token = _opt_str(data, "token")
+        if not token:
+            raise ValueError("issued service token missing 'token'")
+        return cls(metadata=metadata, token=token)
+
+
+@dataclass(frozen=True)
+class ServiceTokenList:
+    """Response from `GET /v1/services/<service_id>/tokens` or `GET /v1/service-tokens`."""
+
+    tenant_id: int
+    tokens: tuple[ServiceTokenMetadata, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ServiceTokenList:
+        tid = _opt_int(data, "tenant_id")
+        if tid is None:
+            raise ValueError("service token list missing 'tenant_id'")
+        raw_items = data.get("tokens")
+        if not isinstance(raw_items, list):
+            raise ValueError("service token list missing 'tokens' array")
+        return cls(
+            tenant_id=tid,
+            tokens=tuple(ServiceTokenMetadata.from_dict(item) for item in raw_items),
+        )
+
+
+@dataclass(frozen=True)
+class RevokedServiceToken:
+    """Response from `DELETE /v1/services/<id>/tokens/<tid>` or `/v1/service-tokens/<tid>`."""
+
+    revoked: bool
+    token_id: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RevokedServiceToken:
+        token_id = _opt_str(data, "token_id")
+        if not token_id:
+            raise ValueError("revoked service token response missing 'token_id'")
+        return cls(
+            revoked=bool(_opt_bool(data, "revoked")),
+            token_id=token_id,
+        )
+
+
+def validate_ingress_segment(value: str, field_name: str = "segment") -> str:
+    """Strictly validate an ingress URL path segment (hostname or ACME token).
+
+    Rejects empty strings, leading/trailing/embedded whitespace, control
+    characters, path separators, query/fragment delimiters, and `..` traversal.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a str, got {type(value).__name__}")
+    if not value:
+        raise ValueError(f"{field_name} must not be empty")
+    if value in (".", "..") or ".." in value:
+        raise ValueError(f"{field_name} must not contain '.' or '..' path traversal")
+    for ch in value:
+        code = ord(ch)
+        if code <= 0x20 or code >= 0x7F or ch in "/\\?#%&":
+            raise ValueError(
+                f"{field_name} contains forbidden URL, whitespace, or control characters"
+            )
+    return value
+
+
+@dataclass(frozen=True)
+class AcmeChallenge:
+    """ACME HTTP-01 challenge record from `PUT` / `GET /v1/ingress/acme/<host>/<token>`."""
+
+    hostname: str
+    token: str
+    key_authorization: str
+    directory_version: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AcmeChallenge:
+        host = _opt_str(data, "hostname")
+        token = _opt_str(data, "token")
+        key_auth = _opt_str(data, "key_authorization")
+        if not host or not token or not key_auth:
+            raise ValueError(
+                "ACME challenge record missing 'hostname', 'token', or 'key_authorization'"
+            )
+        return cls(
+            hostname=host,
+            token=token,
+            key_authorization=key_auth,
+            directory_version=_opt_int(data, "directory_version") or 0,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hostname": self.hostname,
+            "token": self.token,
+            "key_authorization": self.key_authorization,
+            "directory_version": self.directory_version,
+        }
+
+
+@dataclass(frozen=True)
+class StoreCertificateRequest:
+    """Request payload for `POST /v1/ingress/certs` with redacted `private_key` in `repr()`."""
+
+    cert_id: int
+    cert_chain_pem: str
+    private_key: str
+    hostname: str | None = None
+    is_wildcard: bool = False
+    tenant_id: int | None = None
+    expires_at_unix_ms: int | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"StoreCertificateRequest(cert_id={self.cert_id!r}, "
+            f"cert_chain_pem={self.cert_chain_pem!r}, "
+            f"private_key='<redacted>', "
+            f"hostname={self.hostname!r}, "
+            f"is_wildcard={self.is_wildcard!r}, "
+            f"tenant_id={self.tenant_id!r}, "
+            f"expires_at_unix_ms={self.expires_at_unix_ms!r})"
+        )
+
+
+@dataclass(frozen=True)
+class CertificateMetadata:
+    """Non-secret metadata for a stored ingress TLS certificate."""
+
+    tenant_id: int
+    cert_id: int
+    hostname: str | None
+    is_wildcard: bool
+    cert_chain_pem: str
+    created_at_unix_ms: int = 0
+    expires_at_unix_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CertificateMetadata:
+        tid = _opt_int(data, "tenant_id")
+        cid = _opt_int(data, "cert_id")
+        pem = _opt_str(data, "cert_chain_pem")
+        if tid is None or cid is None or pem is None:
+            raise ValueError(
+                "certificate metadata missing 'tenant_id', 'cert_id', or 'cert_chain_pem'"
+            )
+        return cls(
+            tenant_id=tid,
+            cert_id=cid,
+            hostname=_opt_str(data, "hostname"),
+            is_wildcard=bool(_opt_bool(data, "is_wildcard")),
+            cert_chain_pem=pem,
+            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
+            expires_at_unix_ms=_opt_int(data, "expires_at_unix_ms"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "tenant_id": self.tenant_id,
+            "cert_id": self.cert_id,
+            "is_wildcard": self.is_wildcard,
+            "cert_chain_pem": self.cert_chain_pem,
+            "created_at_unix_ms": self.created_at_unix_ms,
+        }
+        if self.hostname is not None:
+            out["hostname"] = self.hostname
+        if self.expires_at_unix_ms is not None:
+            out["expires_at_unix_ms"] = self.expires_at_unix_ms
+        return out
+
+
+@dataclass(frozen=True)
+class CertificateList:
+    """Response from `GET /v1/ingress/certs`."""
+
+    tenant_id: int
+    certificates: tuple[CertificateMetadata, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CertificateList:
+        raw_items = data.get("certificates")
+        if not isinstance(raw_items, list):
+            raise ValueError("certificate list response missing 'certificates' array")
+        tid = _opt_int(data, "tenant_id")
+        return cls(
+            tenant_id=1 if tid is None else tid,
+            certificates=tuple(CertificateMetadata.from_dict(item) for item in raw_items),
         )

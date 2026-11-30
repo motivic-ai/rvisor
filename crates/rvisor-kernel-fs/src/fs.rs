@@ -194,9 +194,23 @@ pub struct BackingMetaExtra {
     pub evictable: Option<bool>,
 }
 
+/// Capacity and use of a filesystem as `statfs(2)` reports it; all zero for a
+/// filesystem with no limits (Linux `tmpfs` mounted with `size=0` reports the same).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FsUsage {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub total_inodes: u64,
+    pub free_inodes: u64,
+}
+
 /// Optional read-through backing store / inode-cleanup hook (used by `F2`
 /// extentfs / image mounts, `MemFs`, `AttrTree`, `ProcFs`, and evictable-cache tests).
 pub trait FsBacking: Send + Sync {
+    fn usage(&self) -> FsUsage {
+        FsUsage::default()
+    }
+
     /// Returns `true` if [`Self::lookup`] can materialize entries absent from the
     /// in-memory dentry cache (e.g., lazy read-through image / extent filesystems).
     ///
@@ -430,6 +444,11 @@ pub trait FsBacking: Send + Sync {
     /// negative `delta` releases bytes.
     fn adjust_bytes(&self, _delta: i64) -> Result<(), Errno> {
         Ok(())
+    }
+
+    /// Optional `tmpfs` quota limits `(max_bytes, max_inodes)` for VFS snapshotting.
+    fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        None
     }
 }
 
@@ -977,6 +996,10 @@ impl Filesystem {
     #[inline]
     pub fn alloc_next_ino(&self) -> u64 {
         self.next_ino.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn usage(&self) -> FsUsage {
+        self.backing.as_ref().map(|b| b.usage()).unwrap_or_default()
     }
 
     #[inline]
@@ -4060,5 +4083,43 @@ impl Filesystem {
         self.dentries.flush_for_snapshot(thread);
         self.inodes.flush_for_snapshot(thread);
         self.strings.flush_for_snapshot(thread);
+    }
+
+    /// Return `tmpfs` quota limits `(max_bytes, max_inodes)` if this filesystem has a `TmpFs` backing.
+    pub(crate) fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        self.backing.as_ref().and_then(|b| b.tmpfs_limits())
+    }
+
+    /// Snapshot direct cached child dentries `(name, dentry, inode)` of `dir` for VFS snapshotting.
+    /// Acquires `DentryRow` read lock briefly and drops it before returning.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn list_children_dentries(
+        &self,
+        thread: &RegisteredThread,
+        dir: Handle<Dentry>,
+    ) -> Result<Vec<(Vec<u8>, Handle<Dentry>, Handle<Inode>)>, Errno> {
+        let guard = self
+            .dentry_lock
+            .read(&self.dentries, dir)
+            .ok_or(Errno::ENOENT)?;
+        let pin = thread.pin();
+        let list = guard.read(&self.dir_state).children;
+        let mut out = Vec::with_capacity(list.len() as usize);
+        let mut cur = list.head;
+        while cur.is_valid() {
+            let next = self
+                .sibling_links
+                .read(&guard, &self.parent_owner, &self.dentries, cur)
+                .next;
+            if let Some(c_cold) = self.dentry_cold.get(&pin, &self.dentries, cur) {
+                let c_name_h = c_cold.name.load(Ordering::Acquire);
+                let c_ino_h = c_cold.inode.load(Ordering::Acquire);
+                if let Some(name) = self.strings.read_to_vec(&pin, c_name_h) {
+                    out.push((name, cur, c_ino_h));
+                }
+            }
+            cur = next;
+        }
+        Ok(out)
     }
 }

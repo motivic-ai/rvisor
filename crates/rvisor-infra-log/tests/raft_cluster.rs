@@ -21,7 +21,7 @@ use rvisor_infra_log::raft::{
     NoopStateMachine, RaftConfig, RaftError, RaftNode, RaftRpc, ReplicatedLog, ReplicatedShardLog,
     ShardStateMachine, StateMachine, WalDurability, read_raft_frame, write_raft_frame,
 };
-use rvisor_infra_log::{ExitOutcome, JobState};
+use rvisor_infra_log::{ExitOutcome, JobState, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
     HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm, PlacementEpoch,
@@ -1284,4 +1284,659 @@ fn cluster_lease_reads_are_off_by_default_and_margin_is_checked() {
         RaftNode::spawn(rcfg, NoopStateMachine, Some(bound)),
         Err(RaftError::InvalidConfig(_))
     ));
+}
+
+/// Issue #426: planned leadership transfer completes well under an election timeout, drops the
+/// old leader's lease, rejects non-leader/self calls, and resumes proposals after timeout.
+#[test]
+fn cluster_leadership_transfer_is_fast_and_resumes_after_timeout() {
+    let nodes = spawn_noop_cluster(|c| {
+        c.election_timeout_min_ms = 500;
+        c.election_timeout_max_ms = 750;
+        c.heartbeat_interval_ms = 25;
+        c.lease_reads = true;
+        c.lease_margin_ms = 30;
+    });
+    let old = wait_noop_leader(&nodes, None);
+    let old_id = old.node_id();
+    old.propose(b"before-transfer".to_vec()).expect("commit");
+
+    // Wait for lease to establish on old leader.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !old.has_lease() {
+        assert!(Instant::now() < deadline, "leader never got a lease");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let followers: Vec<NodeId> = nodes.keys().copied().filter(|&id| id != old_id).collect();
+    let target = followers[0];
+    let other = followers[1];
+
+    // Follower and self transfers are refused immediately.
+    assert!(matches!(
+        nodes[&target].transfer_leadership(None, Duration::from_secs(1)),
+        Err(RaftError::NotLeader { .. })
+    ));
+    assert!(matches!(
+        old.transfer_leadership(Some(old_id), Duration::from_secs(1)),
+        Err(RaftError::InvalidConfig(_))
+    ));
+
+    // Explicit target transfer completes well under the 500 ms minimum election timeout.
+    let t0 = Instant::now();
+    let elected = old
+        .transfer_leadership(Some(target), Duration::from_secs(2))
+        .expect("transfer to explicit target");
+    let elapsed = t0.elapsed();
+    assert_eq!(elected, target);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "transfer took {elapsed:?}, expected well below 500 ms election timeout"
+    );
+    assert!(!old.has_lease(), "old leader must no longer hold a lease");
+
+    // New leader commits immediately.
+    let new_leader = &nodes[&target];
+    new_leader
+        .propose(b"after-explicit-transfer".to_vec())
+        .expect("new leader commits");
+
+    // Auto-select (`None`) transfer hands off cleanly to another caught-up voter.
+    let elected2 = new_leader
+        .transfer_leadership(None, Duration::from_secs(2))
+        .expect("transfer with target=None");
+    assert_ne!(elected2, target);
+    let leader2 = &nodes[&elected2];
+    leader2
+        .propose(b"after-auto-transfer".to_vec())
+        .expect("second leader commits");
+
+    // Transfer to a partitioned target times out, and the leader resumes accepting proposals.
+    let dead_target = if other != elected2 { other } else { old_id };
+    nodes[&dead_target].set_partitioned(true);
+    let res = leader2.transfer_leadership(Some(dead_target), Duration::from_millis(80));
+    assert!(
+        matches!(res, Err(RaftError::Timeout)),
+        "transfer to partitioned target must time out, got {res:?}"
+    );
+    leader2
+        .propose(b"after-timeout-abort".to_vec())
+        .expect("leader resumes proposals after transfer timeout");
+    nodes[&dead_target].set_partitioned(false);
+}
+
+#[test]
+fn mixed_version_raft_cluster_gates_stop_and_manifest_owner_until_all_voters_upgrade() {
+    let temp_dir = TempDirGuard::new("mixed-ver-401");
+    let shard_id: ShardId = 3;
+    let ids: [NodeId; 3] = [1, 2, 3];
+
+    let mut bounds: Vec<BoundRaftNode<ShardStateMachine>> = Vec::with_capacity(3);
+    let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
+    for &id in &ids {
+        let b = ReplicatedShardLog::bind_ephemeral().expect("bind ephemeral");
+        addrs.push((id, b.addr));
+        bounds.push(b);
+    }
+    let node3_addr = addrs[2].1;
+    let cluster_cfg = ClusterConfig::voters_only(addrs);
+
+    let mut nodes: HashMap<NodeId, Arc<ReplicatedShardLog>> = HashMap::new();
+    for (id, b) in ids.into_iter().zip(bounds) {
+        let state_dir = Some(temp_dir.path().join(format!("node-{id}")));
+        let raft_cfg =
+            RaftConfig::new(id, cluster_cfg.clone(), WalDurability::Fdatasync, state_dir);
+        let supported = if id == 3 {
+            SHARD_SM_VERSION_V1
+        } else {
+            SHARD_SM_VERSION_V2
+        };
+        let node = ReplicatedShardLog::spawn_with_version(shard_id, raft_cfg, Some(b), supported)
+            .expect("spawn mixed-version replica");
+        nodes.insert(id, Arc::new(node));
+    }
+
+    let wait_leader_v2 =
+        |nodes: &HashMap<NodeId, Arc<ReplicatedShardLog>>| -> Arc<ReplicatedShardLog> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(l) = nodes
+                    .iter()
+                    .filter(|&(&id, n)| id != 3 && n.is_leader())
+                    .map(|(_, n)| n)
+                    .max_by_key(|n| n.leader_term())
+                {
+                    return Arc::clone(l);
+                }
+                if let Some(n3) = nodes.get(&3)
+                    && n3.is_leader()
+                {
+                    // Partition the simulated v1 node briefly so a v2 node takes leadership.
+                    n3.set_partitioned(true);
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for v2 leader");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    let leader = wait_leader_v2(&nodes);
+    nodes[&3].set_partitioned(false);
+
+    // Unknown voters default to V1 (fail-closed).
+    assert_eq!(leader.effective_version(), SHARD_SM_VERSION_V1);
+
+    // Even after reporting both v2 nodes as V2, node 3 is V1 so effective_version stays V1.
+    leader.report_voter_version(1, SHARD_SM_VERSION_V2);
+    leader.report_voter_version(2, SHARD_SM_VERSION_V2);
+    leader.report_voter_version(3, SHARD_SM_VERSION_V1);
+    assert_eq!(leader.effective_version(), SHARD_SM_VERSION_V1);
+
+    // Create and place a job.
+    let create_out = leader
+        .append_creates(1_000, vec![make_request(shard_id, 1, 60_000, 0)])
+        .expect("create job");
+    let job_id = match create_out.items[0] {
+        CreateBatchItem::Created(id) => id,
+        ref other => panic!("expected Created, got {other:?}"),
+    };
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            42,
+            100,
+        ))
+        .expect("place job");
+
+    // Wait for all 3 replicas (including v1 node 3) to apply the placement.
+    let target_idx = leader.commit_index();
+    let wait_applied = |nodes: &HashMap<NodeId, Arc<ReplicatedShardLog>>, target: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if nodes.values().all(|n| n.applied_index() >= target) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for all nodes to apply index {target}");
+    };
+    wait_applied(&nodes, target_idx);
+
+    let commit_before_refusals = leader.commit_index();
+
+    // 1. record_manifest_owner MUST be refused BEFORE proposing to Raft.
+    let manifest = [0xAB; 32];
+    let err = leader
+        .record_manifest_owner(job_id, manifest)
+        .expect_err("v1 effective_version must refuse record_manifest_owner");
+    assert!(
+        matches!(err, RaftError::StateMachine(ref msg) if msg.contains("shard capability unsupported")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        leader.commit_index(),
+        commit_before_refusals,
+        "refused record_manifest_owner must not propose a Raft entry"
+    );
+
+    // 2. Stop (ExitReason::Moved without open move intent) MUST return NonTerminalMoved
+    // without proposing to Raft, leaving the job live on all 3 replicas.
+    let stop_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 2_000,
+    };
+    assert_eq!(
+        leader
+            .append_exit(stop_exit)
+            .expect("v1 Moved exit returns NonTerminalMoved"),
+        ExitOutcome::NonTerminalMoved { record: stop_exit }
+    );
+    assert_eq!(
+        leader.commit_index(),
+        commit_before_refusals,
+        "v1 NonTerminalMoved must not propose a Raft entry"
+    );
+
+    // Verify all 3 replicas are bit-for-bit identical (zero divergence).
+    let snap1 = nodes[&1]
+        .snapshot_state()
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+    let snap2 = nodes[&2]
+        .snapshot_state()
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+    let snap3 = nodes[&3]
+        .snapshot_state()
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+    assert_eq!(snap1, snap2, "node 1 and node 2 diverged at v1");
+    assert_eq!(snap1, snap3, "node 1 and v1 node 3 diverged at v1");
+    assert_eq!(
+        nodes[&1]
+            .snapshot_state()
+            .unwrap()
+            .job(job_id)
+            .unwrap()
+            .state,
+        JobState::Placed
+    );
+
+    // 3. Upgrade node 3 from v1 to v2 on the same durable state dir and address.
+    nodes.remove(&3).unwrap().shutdown();
+    let bound3 =
+        BoundRaftNode::<ShardStateMachine>::bind(node3_addr).expect("rebind node 3 raft addr");
+    let raft_cfg3 = RaftConfig::new(
+        3,
+        cluster_cfg.clone(),
+        WalDurability::Fdatasync,
+        Some(temp_dir.path().join("node-3")),
+    );
+    let upgraded3 = Arc::new(
+        ReplicatedShardLog::spawn_with_version(
+            shard_id,
+            raft_cfg3,
+            Some(bound3),
+            SHARD_SM_VERSION_V2,
+        )
+        .expect("respawn upgraded node 3"),
+    );
+    nodes.insert(3, upgraded3);
+
+    // Report node 3 as V2 -> effective_version rises to V2.
+    leader.report_voter_version(3, SHARD_SM_VERSION_V2);
+    assert_eq!(leader.effective_version(), SHARD_SM_VERSION_V2);
+
+    // Both record_manifest_owner and stop exit now commit cleanly across all 3 nodes.
+    leader
+        .record_manifest_owner(job_id, manifest)
+        .expect("record_manifest_owner at v2");
+    assert!(matches!(
+        leader.append_exit(stop_exit).expect("stop exit at v2"),
+        ExitOutcome::Recorded {
+            record,
+            exit_count: 1,
+            ..
+        } if record == stop_exit
+    ));
+
+    let target_v2 = leader.commit_index();
+    wait_applied(&nodes, target_v2);
+
+    // Verify all 3 replicas transitioned to V2 and are bit-for-bit identical.
+    for (&id, n) in &nodes {
+        assert_eq!(
+            n.applied_state_machine_version().unwrap(),
+            SHARD_SM_VERSION_V2,
+            "node {id} did not activate SM v2"
+        );
+        let state = n.snapshot_state().unwrap();
+        assert!(
+            state.manifest_owned(77, &manifest),
+            "node {id} missing manifest owner"
+        );
+        let entry = state.job(job_id).unwrap();
+        assert_eq!(entry.state, JobState::Exited, "node {id} job not stopped");
+        assert_eq!(
+            entry.last_exit.map(|e| e.reason),
+            Some(ExitReason::Moved),
+            "node {id} last_exit reason mismatch"
+        );
+    }
+    let snap1_v2 = nodes[&1]
+        .snapshot_state()
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+    let snap2_v2 = nodes[&2]
+        .snapshot_state()
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+    let snap3_v2 = nodes[&3]
+        .snapshot_state()
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+    assert_eq!(snap1_v2, snap2_v2, "node 1 and node 2 diverged at v2");
+    assert_eq!(
+        snap1_v2, snap3_v2,
+        "node 1 and upgraded node 3 diverged at v2"
+    );
+
+    // 4. Once V2 is activated, add_learner / promote_learner MUST refuse V1 or unknown-version
+    // replicas with UnsupportedCapability, while admitting a V2 replica keeps effective_version
+    // at V2.
+    let bound4_v1 = ReplicatedShardLog::bind_ephemeral().expect("bind v1 node 4");
+    let addr4_v1 = bound4_v1.addr;
+    let mut cfg4_v1 = cluster_cfg.clone();
+    cfg4_v1.learners.push(4);
+    cfg4_v1.addrs.push((4, addr4_v1));
+    let node4_v1 = Arc::new(
+        ReplicatedShardLog::spawn_with_version(
+            shard_id,
+            RaftConfig::new(
+                4,
+                cfg4_v1,
+                WalDurability::Fdatasync,
+                Some(temp_dir.path().join("node-4-v1")),
+            ),
+            Some(bound4_v1),
+            SHARD_SM_VERSION_V1,
+        )
+        .expect("spawn v1 learner candidate 4"),
+    );
+    let err_v1 = leader
+        .add_learner(4, addr4_v1)
+        .expect_err("active V2 shard must refuse add_learner of V1 replica");
+    assert!(
+        matches!(err_v1, RaftError::StateMachine(ref m) if m.contains("shard capability unsupported")),
+        "expected UnsupportedCapability for V1 learner, got: {err_v1:?}"
+    );
+    node4_v1.shutdown();
+
+    // Unknown/unreachable address also fails closed with UnsupportedCapability.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let err_unknown = leader
+        .add_learner(5, closed_addr)
+        .expect_err("active V2 shard must refuse add_learner of unreachable/unknown replica");
+    assert!(
+        matches!(err_unknown, RaftError::StateMachine(ref m) if m.contains("shard capability unsupported")),
+        "expected UnsupportedCapability for unknown learner, got: {err_unknown:?}"
+    );
+
+    // A V2 learner is automatically probed via RVCP, admitted, and promoted while keeping V2.
+    let bound4 = ReplicatedShardLog::bind_ephemeral().expect("bind v2 node 4");
+    let addr4 = bound4.addr;
+    let mut cfg4 = cluster_cfg;
+    cfg4.learners.push(4);
+    cfg4.addrs.push((4, addr4));
+    let raft_cfg4 = RaftConfig::new(
+        4,
+        cfg4,
+        WalDurability::Fdatasync,
+        Some(temp_dir.path().join("node-4-v2")),
+    );
+    let node4 = Arc::new(
+        ReplicatedShardLog::spawn_with_version(
+            shard_id,
+            raft_cfg4,
+            Some(bound4),
+            SHARD_SM_VERSION_V2,
+        )
+        .expect("spawn v2 learner node 4"),
+    );
+    nodes.insert(4, node4);
+    let add_idx = leader.add_learner(4, addr4).expect("add v2 learner 4");
+    leader
+        .wait_learner_caught_up(4, add_idx, Duration::from_secs(10))
+        .expect("learner 4 caught up");
+    leader.promote_learner(4).expect("promote v2 learner 4");
+    assert_eq!(
+        leader.effective_version(),
+        SHARD_SM_VERSION_V2,
+        "promoting a V2 voter must keep effective_version at V2"
+    );
+    leader
+        .record_manifest_owner(job_id, [0xCD; 32])
+        .expect("v2 proposal must succeed after promoting V2 voter");
+
+    for (_, n) in nodes {
+        n.shutdown();
+    }
+}
+
+#[test]
+fn promote_learner_refuses_v1_learner_added_before_v2_activation() {
+    let temp_dir = TempDirGuard::new("promote_v1_after_v2");
+    let shard_id: ShardId = 13;
+    let ids: [NodeId; 3] = [1, 2, 3];
+    let mut bounds = Vec::with_capacity(3);
+    let mut addrs = Vec::with_capacity(3);
+    for &id in &ids {
+        let b = ReplicatedShardLog::bind_ephemeral().expect("bind voter");
+        addrs.push((id, b.addr));
+        bounds.push(b);
+    }
+    let cluster_cfg = ClusterConfig::voters_only(addrs);
+    let mut nodes: HashMap<NodeId, Arc<ReplicatedShardLog>> = HashMap::new();
+    for (id, b) in ids.into_iter().zip(bounds) {
+        let cfg = RaftConfig::new(
+            id,
+            cluster_cfg.clone(),
+            WalDurability::WriteOnly,
+            Some(temp_dir.path().join(format!("node-{id}"))),
+        );
+        nodes.insert(
+            id,
+            Arc::new(ReplicatedShardLog::spawn(shard_id, cfg, Some(b)).expect("spawn v2 voter")),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let leader = loop {
+        if let Some(l) = nodes.values().find(|n| n.is_leader()) {
+            break Arc::clone(l);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for leader");
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    // Add a V1 learner BEFORE V2 is activated (applied_sm_version is still V1).
+    let bound4 = ReplicatedShardLog::bind_ephemeral().expect("bind v1 learner");
+    let addr4 = bound4.addr;
+    let mut cfg4 = cluster_cfg;
+    cfg4.learners.push(4);
+    cfg4.addrs.push((4, addr4));
+    let learner4 = Arc::new(
+        ReplicatedShardLog::spawn_with_version(
+            shard_id,
+            RaftConfig::new(
+                4,
+                cfg4,
+                WalDurability::WriteOnly,
+                Some(temp_dir.path().join("node-4-v1")),
+            ),
+            Some(bound4),
+            SHARD_SM_VERSION_V1,
+        )
+        .expect("spawn v1 learner"),
+    );
+    let add_idx = leader
+        .add_learner(4, addr4)
+        .expect("add v1 learner while cluster applied version is still V1");
+    leader
+        .wait_learner_caught_up(4, add_idx, Duration::from_secs(10))
+        .expect("v1 learner caught up");
+
+    // Now activate V2 across the 3 V2 voters.
+    assert_eq!(
+        leader
+            .ensure_effective_version_activated()
+            .expect("activate v2"),
+        SHARD_SM_VERSION_V2
+    );
+
+    // Promoting the V1 learner MUST now be refused with UnsupportedCapability.
+    let err = leader
+        .promote_learner(4)
+        .expect_err("promote_learner must refuse V1 learner once V2 is active");
+    assert!(
+        matches!(err, RaftError::StateMachine(ref m) if m.contains("shard capability unsupported")),
+        "expected UnsupportedCapability on promote_learner, got: {err:?}"
+    );
+
+    learner4.shutdown();
+    for (_, n) in nodes {
+        n.shutdown();
+    }
+}
+
+#[test]
+fn homogeneous_v2_raft_shard_auto_discovers_capabilities_and_survives_leader_failover() {
+    let temp_dir = TempDirGuard::new("homogeneous_v2_auto_failover");
+    let shard_id: ShardId = 14;
+    let ids: [NodeId; 3] = [1, 2, 3];
+    let mut bounds = Vec::with_capacity(3);
+    let mut addrs = Vec::with_capacity(3);
+    for &id in &ids {
+        let b = ReplicatedShardLog::bind_ephemeral().expect("bind voter");
+        addrs.push((id, b.addr));
+        bounds.push(b);
+    }
+    let cluster_cfg = ClusterConfig::voters_only(addrs);
+    let mut nodes: HashMap<NodeId, Arc<ReplicatedShardLog>> = HashMap::new();
+    for (id, b) in ids.into_iter().zip(bounds) {
+        let cfg = RaftConfig::new(
+            id,
+            cluster_cfg.clone(),
+            WalDurability::Fdatasync,
+            Some(temp_dir.path().join(format!("node-{id}"))),
+        );
+        // Default ReplicatedShardLog::spawn — NO manual report_voter_version calls!
+        nodes.insert(
+            id,
+            Arc::new(ReplicatedShardLog::spawn(shard_id, cfg, Some(b)).expect("spawn v2 node")),
+        );
+    }
+
+    let wait_leader =
+        |nodes: &HashMap<NodeId, Arc<ReplicatedShardLog>>| -> (NodeId, Arc<ReplicatedShardLog>) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some((&id, l)) = nodes
+                    .iter()
+                    .filter(|(_, n)| n.is_leader())
+                    .max_by_key(|(_, n)| n.leader_term())
+                {
+                    return (id, Arc::clone(l));
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for leader");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    let (leader1_id, leader1) = wait_leader(&nodes);
+
+    // Automatic RVCP peer discovery MUST report V2 out of the box.
+    assert_eq!(
+        leader1.effective_version(),
+        SHARD_SM_VERSION_V2,
+        "homogeneous 3-node v2 cluster must auto-discover effective_version == V2"
+    );
+
+    // Commit a create, placement, manifest owner, and stop exit on leader1.
+    let out1 = leader1
+        .append_creates(1_000, vec![make_request(shard_id, 1, 60_000, 0)])
+        .expect("create job 1");
+    let job1 = match out1.items[0] {
+        CreateBatchItem::Created(id) => id,
+        ref other => panic!("expected Created, got {other:?}"),
+    };
+    leader1
+        .append_placement(PlacementRecord::assigned(
+            job1,
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place job 1");
+    leader1
+        .record_manifest_owner(job1, [0xAA; 32])
+        .expect("record_manifest_owner on leader1");
+    let stop1 = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: job1,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 2_000,
+    };
+    assert!(matches!(
+        leader1.append_exit(stop1).expect("stop job 1"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    let target1 = leader1.commit_index();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if nodes.values().all(|n| n.applied_index() >= target1) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Kill leader1 and fail over to a remaining follower.
+    nodes.remove(&leader1_id).unwrap().kill();
+    let (leader2_id, leader2) = wait_leader(&nodes);
+    assert_ne!(leader2_id, leader1_id);
+
+    // Even with leader1 dead (unreachable to probes!), leader2 MUST stay at V2 because
+    // SetStateMachineVersion(V2) is durably applied in the Raft state machine.
+    assert_eq!(
+        leader2.applied_state_machine_version().unwrap(),
+        SHARD_SM_VERSION_V2
+    );
+    assert_eq!(
+        leader2.effective_version(),
+        SHARD_SM_VERSION_V2,
+        "leader failover must never regress effective_version back to V1"
+    );
+
+    // Commit a second job + manifest owner + stop exit on leader2 after failover.
+    let out2 = leader2
+        .append_creates(3_000, vec![make_request(shard_id, 2, 60_000, 0)])
+        .expect("create job 2");
+    let job2 = match out2.items[0] {
+        CreateBatchItem::Created(id) => id,
+        ref other => panic!("expected Created, got {other:?}"),
+    };
+    leader2
+        .append_placement(PlacementRecord::assigned(
+            job2,
+            20,
+            Attempt(1),
+            PlacementEpoch(1),
+            2,
+            200,
+        ))
+        .expect("place job 2");
+    leader2
+        .record_manifest_owner(job2, [0xBB; 32])
+        .expect("record_manifest_owner on leader2 after failover");
+    let stop2 = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: job2,
+        worker_id: 20,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 4_000,
+    };
+    assert!(matches!(
+        leader2.append_exit(stop2).expect("stop job 2"),
+        ExitOutcome::Recorded { .. }
+    ));
+
+    for (_, n) in nodes {
+        n.shutdown();
+    }
 }
