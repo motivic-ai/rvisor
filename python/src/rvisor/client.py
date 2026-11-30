@@ -21,9 +21,12 @@ from .errors import (
 from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
 from .transport import HttpTransport, RawHttpResponse
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -42,6 +45,7 @@ from .types import (
     SandboxInfo,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -49,6 +53,7 @@ from .types import (
     WorkerInfo,
     parse_kv_lines,
     validate_digest,
+    validate_ingress_segment,
     validate_job_id,
     validate_path_segment,
     validate_request_id,
@@ -1017,6 +1022,142 @@ class Client:
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/ingress/domains/<host>/revoke")
         return CustomDomainRecord.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # M6 Ingress TLS Certificates & ACME HTTP-01 Challenges
+    # ------------------------------------------------------------------
+
+    def set_acme_http01(
+        self,
+        hostname: str,
+        token: str,
+        key_authorization: str,
+    ) -> AcmeChallenge:
+        """Publish an ACME HTTP-01 challenge (`PUT /v1/ingress/acme/<host>/<token>`)."""
+        host = validate_ingress_segment(hostname, "hostname")
+        tok = validate_ingress_segment(token, "token")
+        if not isinstance(key_authorization, str) or not key_authorization.strip():
+            raise ValueError("key_authorization must be a non-empty string")
+        resp = self._request(
+            "PUT",
+            f"/v1/ingress/acme/{host}/{tok}",
+            json_body={"key_authorization": key_authorization},
+            idempotent=True,
+        )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PUT /v1/ingress/acme/<host>/<token>")
+        return AcmeChallenge.from_dict(parsed)
+
+    def lookup_acme_http01(self, hostname: str, token: str) -> AcmeChallenge:
+        """Look up an ACME HTTP-01 challenge (`GET /v1/ingress/acme/<host>/<token>`, admin/edge)."""
+        host = validate_ingress_segment(hostname, "hostname")
+        tok = validate_ingress_segment(token, "token")
+        resp = self._request("GET", f"/v1/ingress/acme/{host}/{tok}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/acme/<host>/<token>")
+        return AcmeChallenge.from_dict(parsed)
+
+    def store_cert(
+        self,
+        cert_id: int | StoreCertificateRequest,
+        cert_chain_pem: str | None = None,
+        private_key: str | None = None,
+        *,
+        hostname: str | None = None,
+        is_wildcard: bool = False,
+        tenant_id: int | None = None,
+        expires_at_unix_ms: int | None = None,
+    ) -> CertificateMetadata:
+        """Store an ingress TLS certificate (`POST /v1/ingress/certs`)."""
+        if isinstance(cert_id, StoreCertificateRequest):
+            req = cert_id
+            cid_val = req.cert_id
+            pem_val = req.cert_chain_pem
+            key_val = req.private_key
+            host_val = req.hostname
+            wildcard_val = req.is_wildcard
+            tid_val = req.tenant_id
+            exp_val = req.expires_at_unix_ms
+        else:
+            cid_val = cert_id
+            pem_val = cert_chain_pem
+            key_val = private_key
+            host_val = hostname
+            wildcard_val = is_wildcard
+            tid_val = tenant_id
+            exp_val = expires_at_unix_ms
+
+        cid = self._validate_u64(cid_val, "cert_id", non_zero=True)
+        if not isinstance(pem_val, str) or not pem_val.strip():
+            raise ValueError("cert_chain_pem must be a non-empty string")
+        if not isinstance(key_val, str) or not key_val.strip():
+            raise ValueError("private_key must be a non-empty string")
+
+        payload: dict[str, Any] = {
+            "cert_id": cid,
+            "cert_chain_pem": pem_val,
+            "private_key": key_val,
+        }
+        if host_val is not None:
+            payload["hostname"] = validate_ingress_segment(host_val, "hostname")
+        if wildcard_val:
+            payload["is_wildcard"] = True
+        if tid_val is not None:
+            payload["tenant_id"] = self._validate_u64(tid_val, "tenant_id", non_zero=True)
+        if exp_val is not None:
+            payload["expires_at_unix_ms"] = self._validate_u64(exp_val, "expires_at_unix_ms")
+
+        resp = self._request("POST", "/v1/ingress/certs", json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/ingress/certs")
+        return CertificateMetadata.from_dict(parsed)
+
+    def list_certs(self, *, tenant_id: int | None = None) -> CertificateList:
+        """List stored ingress TLS certificate metadata (`GET /v1/ingress/certs`).
+
+        Pass ``tenant_id=0`` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to list
+        platform wildcard certificates.
+        """
+        if tenant_id is not None:
+            tid = self._validate_u64(tenant_id, "tenant_id")
+            path = f"/v1/ingress/certs?tenant_id={tid}"
+        else:
+            path = "/v1/ingress/certs"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/certs")
+        return CertificateList.from_dict(parsed)
+
+    def get_cert(
+        self,
+        cert_id: int,
+        *,
+        tenant_id: int | None = None,
+    ) -> CertificateMetadata:
+        """Fetch metadata for one stored ingress TLS certificate (`GET /v1/ingress/certs/<id>`).
+
+        Pass ``tenant_id=0`` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to fetch
+        a platform wildcard certificate.
+        """
+        cid = self._validate_u64(cert_id, "cert_id", non_zero=True)
+        if tenant_id is not None:
+            tid = self._validate_u64(tenant_id, "tenant_id")
+            path = f"/v1/ingress/certs/{cid}?tenant_id={tid}"
+        else:
+            path = f"/v1/ingress/certs/{cid}"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/certs/<id>")
+        return CertificateMetadata.from_dict(parsed)
+
+    store_ingress_cert = store_cert
+    list_ingress_certs = list_certs
+    get_ingress_cert = get_cert
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:

@@ -8,8 +8,8 @@ use std::time::Duration;
 use rvisor_sdk::{
     AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
     ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest,
-    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
-    job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
+    StoreCertificateRequest, UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str,
+    format_job_id, job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
@@ -2050,8 +2050,307 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             }
             Ok(EXIT_OK)
         }
+        "acme-set" => {
+            let mut positionals: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--" {
+                    positionals.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if rest[i].starts_with('-') {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `ingress acme-set`: `{}`",
+                        rest[i]
+                    )));
+                }
+                positionals.push(rest[i].clone());
+                i += 1;
+            }
+            if positionals.len() != 3 {
+                return Err(CliExit::usage(
+                    "`ingress acme-set` requires <HOSTNAME> <TOKEN> <KEY_AUTHORIZATION>",
+                ));
+            }
+            let client = global.build_client()?;
+            let rec = client
+                .set_acme_http01(&positionals[0], &positionals[1], &positionals[2])
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("token: {}", rec.token);
+                println!("key_authorization: {}", rec.key_authorization);
+                println!("directory_version: {}", rec.directory_version);
+            }
+            Ok(EXIT_OK)
+        }
+        "acme-get" => {
+            let mut positionals: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--" {
+                    positionals.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                if rest[i].starts_with('-') {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `ingress acme-get`: `{}`",
+                        rest[i]
+                    )));
+                }
+                positionals.push(rest[i].clone());
+                i += 1;
+            }
+            if positionals.len() != 2 {
+                return Err(CliExit::usage(
+                    "`ingress acme-get` requires <HOSTNAME> <TOKEN>",
+                ));
+            }
+            let client = global.build_client()?;
+            let rec = client
+                .lookup_acme_http01(&positionals[0], &positionals[1])
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", rec.to_json_value().to_json_string());
+            } else {
+                println!("hostname: {}", rec.hostname);
+                println!("token: {}", rec.token);
+                println!("key_authorization: {}", rec.key_authorization);
+                println!("directory_version: {}", rec.directory_version);
+            }
+            Ok(EXIT_OK)
+        }
+        "cert-store" => {
+            let mut cert_id: Option<u64> = None;
+            let mut cert_file: Option<String> = None;
+            let mut cert_pem: Option<String> = None;
+            let mut key_file: Option<String> = None;
+            let mut key_pem: Option<String> = None;
+            let mut hostname: Option<String> = None;
+            let mut wildcard = false;
+            let mut tenant_id: Option<u64> = None;
+            let mut expires_at_unix_ms: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--cert-file" => cert_file = Some(next_value(rest, &mut i, "--cert-file")?),
+                    "--cert-pem" => cert_pem = Some(next_value(rest, &mut i, "--cert-pem")?),
+                    "--key-file" => key_file = Some(next_value(rest, &mut i, "--key-file")?),
+                    "--key-pem" => key_pem = Some(next_value(rest, &mut i, "--key-pem")?),
+                    "--hostname" => hostname = Some(next_value(rest, &mut i, "--hostname")?),
+                    "--wildcard" => wildcard = true,
+                    "--tenant" | "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant")?);
+                    }
+                    "--expires-at-unix-ms" => {
+                        let raw = next_value(rest, &mut i, "--expires-at-unix-ms")?;
+                        expires_at_unix_ms = Some(parse_u64(&raw, "--expires-at-unix-ms")?);
+                    }
+                    arg if !arg.starts_with('-') && cert_id.is_none() => {
+                        cert_id = Some(parse_u64(arg, "<CERT_ID>")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress cert-store`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let cert_id = cert_id.ok_or_else(|| {
+                CliExit::usage(
+                    "`ingress cert-store` requires <CERT_ID> --cert-file <PATH> --key-file <PATH>",
+                )
+            })?;
+            let cert_chain = match (cert_file, cert_pem) {
+                (Some(_), Some(_)) => {
+                    return Err(CliExit::usage("pass only one of --cert-file or --cert-pem"));
+                }
+                (Some(path), None) => std::fs::read_to_string(&path).map_err(|err| {
+                    CliExit::err(format!("failed to read --cert-file `{path}`: {err}"))
+                })?,
+                (None, Some(pem)) => pem,
+                (None, None) => {
+                    return Err(CliExit::usage(
+                        "`ingress cert-store` requires --cert-file <PATH> (or --cert-pem <PEM>)",
+                    ));
+                }
+            };
+            let private_key = match (key_file, key_pem) {
+                (Some(_), Some(_)) => {
+                    return Err(CliExit::usage("pass only one of --key-file or --key-pem"));
+                }
+                (Some(path), None) => std::fs::read_to_string(&path).map_err(|err| {
+                    CliExit::err(format!("failed to read --key-file `{path}`: {err}"))
+                })?,
+                (None, Some(pem)) => pem,
+                (None, None) => {
+                    return Err(CliExit::usage(
+                        "`ingress cert-store` requires --key-file <PATH> (or --key-pem <PEM>)",
+                    ));
+                }
+            };
+            let mut req = StoreCertificateRequest::new(cert_id, cert_chain, private_key);
+            if let Some(host) = hostname {
+                req = req.hostname(host);
+            }
+            if wildcard {
+                req = req.wildcard(true);
+            }
+            if let Some(tid) = tenant_id {
+                req = req.tenant_id(tid);
+            }
+            if let Some(exp) = expires_at_unix_ms {
+                req = req.expires_at_unix_ms(exp);
+            }
+            let client = global.build_client()?;
+            let meta = client.store_ingress_cert(&req).map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", meta.to_json_value().to_json_string());
+            } else {
+                println!(
+                    "cert_id={} tenant_id={} hostname={} wildcard={} created_at_unix_ms={}{}",
+                    meta.cert_id,
+                    meta.tenant_id,
+                    meta.hostname.as_deref().unwrap_or("-"),
+                    meta.is_wildcard,
+                    meta.created_at_unix_ms,
+                    meta.expires_at_unix_ms
+                        .map_or_else(String::new, |exp| format!(" expires_at_unix_ms={exp}"))
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "cert-list" => {
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant" | "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress cert-list`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let client = global.build_client()?;
+            let list = client
+                .list_ingress_certs(tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", list.to_json_value().to_json_string());
+            } else if list.certificates.is_empty() {
+                println!("no certificates for tenant {}", list.tenant_id);
+            } else {
+                for meta in &list.certificates {
+                    println!(
+                        "cert_id={} tenant_id={} hostname={} wildcard={} created_at_unix_ms={}{}",
+                        meta.cert_id,
+                        meta.tenant_id,
+                        meta.hostname.as_deref().unwrap_or("-"),
+                        meta.is_wildcard,
+                        meta.created_at_unix_ms,
+                        meta.expires_at_unix_ms
+                            .map_or_else(String::new, |exp| format!(" expires_at_unix_ms={exp}"))
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "cert-get" => {
+            let mut cert_id: Option<u64> = None;
+            let mut tenant_id: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-h" | "--help") {
+                    print_subcommand_help("ingress");
+                    return Ok(EXIT_OK);
+                }
+                if try_consume_global(rest, &mut i, global)? {
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--tenant" | "--tenant-id" => {
+                        let raw = next_value(rest, &mut i, "--tenant")?;
+                        tenant_id = Some(parse_u64(&raw, "--tenant")?);
+                    }
+                    arg if !arg.starts_with('-') && cert_id.is_none() => {
+                        cert_id = Some(parse_u64(arg, "<CERT_ID>")?);
+                    }
+                    other => {
+                        return Err(CliExit::usage(format!(
+                            "unexpected argument for `ingress cert-get`: `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let cert_id =
+                cert_id.ok_or_else(|| CliExit::usage("`ingress cert-get` requires <CERT_ID>"))?;
+            let client = global.build_client()?;
+            let meta = client
+                .get_ingress_cert(cert_id, tenant_id)
+                .map_err(CliExit::from_sdk)?;
+            if global.json {
+                println!("{}", meta.to_json_value().to_json_string());
+            } else {
+                println!("cert_id: {}", meta.cert_id);
+                println!("tenant_id: {}", meta.tenant_id);
+                if let Some(ref host) = meta.hostname {
+                    println!("hostname: {host}");
+                }
+                println!("is_wildcard: {}", meta.is_wildcard);
+                println!("created_at_unix_ms: {}", meta.created_at_unix_ms);
+                if let Some(exp) = meta.expires_at_unix_ms {
+                    println!("expires_at_unix_ms: {exp}");
+                }
+                println!("cert_chain_pem_bytes: {}", meta.cert_chain_pem.len());
+            }
+            Ok(EXIT_OK)
+        }
         other => Err(CliExit::usage(format!(
-            "unknown `ingress` subcommand `{other}` (expected `route-set`, `route-delete`, `lookup`, `domain-register`, `domain-get`, `domain-verify`, or `domain-revoke`)"
+            "unknown `ingress` subcommand `{other}` (expected `route-set`, `route-delete`, `lookup`, `domain-register`, `domain-get`, `domain-verify`, `domain-revoke`, `acme-set`, `acme-get`, `cert-store`, `cert-list`, or `cert-get`)"
         ))),
     }
 }
@@ -2529,7 +2828,12 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor ingress domain-register <HOSTNAME> [--json]\n\
              \x20 rvisor ingress domain-get <HOSTNAME> [--json]\n\
              \x20 rvisor ingress domain-verify <HOSTNAME> --txt-token <TOKEN> [--json]\n\
-             \x20 rvisor ingress domain-revoke <HOSTNAME> [--json]"
+             \x20 rvisor ingress domain-revoke <HOSTNAME> [--json]\n\
+             \x20 rvisor ingress acme-set <HOSTNAME> <TOKEN> <KEY_AUTHORIZATION> [--json]\n\
+             \x20 rvisor ingress acme-get <HOSTNAME> <TOKEN> [--json]\n\
+             \x20 rvisor ingress cert-store <CERT_ID> --cert-file <PATH> --key-file <PATH> [--hostname <HOST>] [--wildcard] [--tenant <ID>] [--expires-at-unix-ms <MS>] [--json]\n\
+             \x20 rvisor ingress cert-list [--tenant <ID>] [--json]\n\
+             \x20 rvisor ingress cert-get <CERT_ID> [--tenant <ID>] [--json]"
         ),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
