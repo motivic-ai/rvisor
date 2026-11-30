@@ -970,7 +970,10 @@ version = "0.1.0"
 dependencies = [
  "rvisor-blob",
  "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-protocol",
+ "rvisor-warden-snapshot",
 ]
 
 [[package]]

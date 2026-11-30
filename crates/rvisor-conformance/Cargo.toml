@@ -12,5 +12,10 @@ rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-kernel-sys = { workspace = true }
 
+[dev-dependencies]
+rvisor-warden-snapshot = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-task = { workspace = true }
+
 [lints]
 workspace = true

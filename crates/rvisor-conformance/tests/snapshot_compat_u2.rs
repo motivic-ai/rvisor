@@ -1,0 +1,1226 @@
+#![forbid(unsafe_code)]
+
+//! M8 Package U2 — Snapshot Format Compatibility Corpus & Live Restore-on-HEAD
+//! Conformance Suite (`rvisor-conformance`).
+//!
+//! Verifies backward compatibility and corruption/version rejection across:
+//! - Committed golden `RVSM` `SnapshotManifest` wire fixtures (v1 no-tasks,
+//!   v1 with-tasks rejection, v2 live task + inline `parent_manifest` GC
+//!   independence per Issue #100, v99 future version rejection).
+//! - Deterministic `table_schema_digest` stability, `TableImageIndex`
+//!   `IndexEnvelope::refs` GC-rooting, and multi-hop `SchemaRegistry` upgrades
+//!   (`v1 -> v2 -> v3`) preserving `ColumnUpgradePlan::DirectFromSource`.
+//! - Live `rvisor-warden` snapshot capture -> on-disk manifest verification ->
+//!   fresh-process restore-on-HEAD -> mutated-version restore rejection.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
+use rvisor_kernel_table::{
+    ColumnDescriptor, ColumnKind, ColumnUpgradePlan, Handle, PersistError, TableSchemaDescriptor,
+};
+use rvisor_kernel_task::{
+    PlainSigAction, ProcessSnapshotState, QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord,
+    TASK_COMM_LEN, TaskFpState, TaskGeneralRegs, TaskPrivateState,
+};
+use rvisor_protocol::{BlobClass, BlobTag, HashAlgorithm, HostArch, JobId};
+use rvisor_warden_snapshot::{
+    CapturedTaskState, FileContentDesc, FsRootRef, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
+    MigrationRowView, MultiHopSchemaStep, SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION,
+    SavedClocks, SchemaRegistry, SnapshotError, SnapshotManifest, SnapshotMode, SnapshotParts,
+    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc, table_schema_digest,
+};
+
+// ---------------------------------------------------------------------------
+// Shared test helpers (fresh PID+counter temp dirs, deterministic fixtures)
+// ---------------------------------------------------------------------------
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn corpus_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("snapshot_corpus")
+}
+
+fn regen_enabled() -> bool {
+    std::env::var_os("RVISOR_REGEN_SNAPSHOT_CORPUS").is_some()
+}
+
+fn det_blob(class: BlobClass, seed: u8) -> BlobId {
+    let mut digest = [0u8; 32];
+    for (i, b) in digest.iter_mut().enumerate() {
+        *b = seed.wrapping_add((i as u8).wrapping_mul(13));
+    }
+    BlobId::new(BlobTag::new(HashAlgorithm::Sha256Leaf, class), digest)
+}
+
+fn expected_v1_no_tasks_manifest() -> SnapshotManifest {
+    SnapshotManifest {
+        format_version: MIN_SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 1,
+        min_build: 1,
+        arch: HostArch::X86_64,
+        job_id: JobId::new(1001, 42),
+        parts: SnapshotParts::FS_AND_MEMORY,
+        mode: SnapshotMode::Full,
+        durable: true,
+        family_id: 77,
+        parent_manifest: None,
+        sandbox_epoch: 3,
+        saved_clocks: SavedClocks {
+            monotonic_ns: 1_234_567_890,
+            realtime_ns: 1_700_000_000_000_000_000,
+            boottime_ns: 1_234_567_890,
+        },
+        table_entries: vec![TableImageRef {
+            table_name: "u2_compat_table".into(),
+            kind_id: 7,
+            schema_version: 1,
+            schema_digest: GOLDEN_SCHEMA_DIGEST_V1,
+            persist_mode: TablePersistMode::Full,
+            image_blob: det_blob(BlobClass::Index, 0x11),
+        }],
+        memory_tree_root: Some(det_blob(BlobClass::Index, 0x22)),
+        memory_spaces: vec![MemorySpaceDesc {
+            object_id: 1,
+            brk_start: 0x0060_0000,
+            brk_current: 0x0060_4000,
+            vmas: vec![VmaSnapshotDesc {
+                start: 0x0040_0000,
+                len: 0x0000_2000,
+                prot: 0x5,
+                kind: 1,
+                flags: 0x2,
+                file_object_id: None,
+                file_offset: 0,
+            }],
+        }],
+        file_contents: vec![FileContentDesc {
+            object_id: 10,
+            size: 4096,
+        }],
+        fs_roots: vec![FsRootRef {
+            mount_path: "/".into(),
+            fs_kind: "extentfs".into(),
+            root_blob: det_blob(BlobClass::Index, 0x33),
+            lease_epoch: 0,
+        }],
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: Vec::new(),
+    }
+}
+
+fn expected_v2_live_task_manifest() -> SnapshotManifest {
+    let mut general_regs = TaskGeneralRegs {
+        x: [0u64; 31],
+        sp: 0x7fff_ff00_0ff0,
+        pc: 0x0040_1080,
+        pstate: 0x0000_0246,
+        tpidr_el0: 0x0070_0000,
+        orig_x0: 35,
+    };
+    general_regs.x[0] = 0x1122_3344_5566_7788;
+    general_regs.x[1] = 0xCAFE_BABE_DEAD_BEEF;
+    general_regs.x[14] = 0x0123_4567_89AB_CDEF;
+
+    let mut fp_state = TaskFpState {
+        vregs: [[0u64; 2]; 32],
+        fpsr: 0x0000_1F80,
+        fpcr: 0x0000_037F,
+        reserved: [0, 0],
+    };
+    fp_state.vregs[0] = [0x1011_1213_1415_1617, 0x1819_1A1B_1C1D_1E1F];
+    fp_state.vregs[7] = [0x7071_7273_7475_7677, 0x7879_7A7B_7C7D_7E7F];
+
+    let restart_record = RestartRecord {
+        pinned_fd0: Handle::from_raw_parts(3, 1),
+        pinned_fd1: Handle::from_raw_parts(0, 0),
+        pinned_wait_queue: Handle::from_raw_parts(5, 1),
+        pinned_aux: 0x42,
+        bytes_transferred: 0,
+        deadline_nanos: 9_876_543_210,
+        syscall_nr: 35,
+        saved_sigmask: 1 << 9,
+        args: [0x7fff_0000, 0, 0, 0, 0, 0],
+        clock_id: 1,
+        flags: 0,
+        restart_kind: 1,
+        phase: 0,
+    };
+
+    let mut private_state = TaskPrivateState::initial();
+    private_state.clear_child_tid = 0x0070_0100;
+    private_state.sigaltstack_sp = 0x1000_0000;
+    private_state.sigaltstack_size = 0x8000;
+    private_state.blocked_mask = 1 << 9;
+    private_state.saved_sigmask = 0;
+    private_state.sigaltstack_flags = 0;
+    private_state.has_saved_sigmask = 0;
+
+    let mut limits = [RLimit::default(); RLIM_NLIMITS];
+    limits[7] = RLimit {
+        cur: 4096,
+        max: 4096,
+    };
+    let mut comm = [0u8; TASK_COMM_LEN];
+    comm[..8].copy_from_slice(b"u2-guest");
+
+    let mut pending_fields = [0u8; 112];
+    pending_fields[0] = 0x5A;
+    let process = ProcessSnapshotState {
+        actions: vec![(
+            15,
+            PlainSigAction {
+                handler: 0x0040_1200,
+                flags: 0x0C00_0000,
+                restorer: 0x0040_1280,
+                mask: 0,
+            },
+        )],
+        task_pending: vec![QueuedSigInfo {
+            signo: 10,
+            errno: 0,
+            code: 0,
+            _pad: 0,
+            fields: pending_fields,
+        }],
+        group_pending: Vec::new(),
+        limits,
+        dumpable: 1,
+        comm,
+        pdeathsig: 0,
+        child_subreaper: false,
+        next_tid: 2,
+    };
+
+    SnapshotManifest {
+        format_version: SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 2,
+        min_build: 1,
+        arch: HostArch::X86_64,
+        job_id: JobId::new(2002, 99),
+        parts: SnapshotParts::FS_AND_MEMORY,
+        mode: SnapshotMode::Delta,
+        durable: true,
+        family_id: 88,
+        parent_manifest: Some(det_blob(BlobClass::Index, 0xAA)),
+        sandbox_epoch: 5,
+        saved_clocks: SavedClocks {
+            monotonic_ns: 2_345_678_901,
+            realtime_ns: 1_700_000_005_000_000_000,
+            boottime_ns: 2_345_678_901,
+        },
+        table_entries: vec![TableImageRef {
+            table_name: "u2_compat_table".into(),
+            kind_id: 7,
+            schema_version: 2,
+            schema_digest: GOLDEN_SCHEMA_DIGEST_V2,
+            persist_mode: TablePersistMode::Delta,
+            image_blob: det_blob(BlobClass::Index, 0x44),
+        }],
+        memory_tree_root: Some(det_blob(BlobClass::Index, 0x55)),
+        memory_spaces: vec![MemorySpaceDesc {
+            object_id: 1,
+            brk_start: 0x0060_0000,
+            brk_current: 0x0060_8000,
+            vmas: vec![VmaSnapshotDesc {
+                start: 0x0040_0000,
+                len: 0x0000_4000,
+                prot: 0x5,
+                kind: 1,
+                flags: 0x2,
+                file_object_id: None,
+                file_offset: 0,
+            }],
+        }],
+        file_contents: Vec::new(),
+        fs_roots: vec![FsRootRef {
+            mount_path: "/".into(),
+            fs_kind: "extentfs".into(),
+            root_blob: det_blob(BlobClass::Index, 0x66),
+            lease_epoch: 4,
+        }],
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: vec![CapturedTaskState {
+            tid: 1,
+            tgid: 1,
+            address_space_object_id: 1,
+            general_regs,
+            fp_state,
+            restart_record,
+            private_state,
+            process,
+        }],
+    }
+}
+
+/// Patch the 2-byte little-endian `format_version` (bytes `4..6`) and optional
+/// `flags` (bytes `6..8`) inside an `IndexEnvelope` whose payload starts with `"RVSM"`.
+fn patch_rvsm_header(
+    base: &IndexEnvelope,
+    new_version: u16,
+    extra_flags: u16,
+    trailing: &[u8],
+) -> Vec<u8> {
+    let mut payload = base.payload.clone();
+    assert_eq!(&payload[0..4], &SNAPSHOT_MANIFEST_MAGIC);
+    payload[4..6].copy_from_slice(&new_version.to_le_bytes());
+    let orig_flags = u16::from_le_bytes([payload[6], payload[7]]);
+    payload[6..8].copy_from_slice(&(orig_flags | extra_flags).to_le_bytes());
+    payload.extend_from_slice(trailing);
+    let env = IndexEnvelope::new(IndexKind::Manifest, base.refs.clone(), payload);
+    env.encode().expect("encode patched IndexEnvelope")
+}
+
+fn load_or_regen_fixture(name: &str, build_bytes: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+    let path = corpus_dir().join(name);
+    if regen_enabled() {
+        let bytes = build_bytes();
+        fs::create_dir_all(corpus_dir()).expect("create snapshot_corpus dir");
+        fs::write(&path, &bytes).expect("write regenerated golden fixture");
+        return bytes;
+    }
+    fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "missing committed golden snapshot fixture {}: {e}",
+            path.display()
+        )
+    })
+}
+
+fn store_raw_manifest_envelope(store: &LocalDirStore, raw: &[u8]) -> BlobId {
+    let env = IndexEnvelope::decode(raw).expect("decode committed IndexEnvelope");
+    assert_eq!(env.kind, IndexKind::Manifest);
+    let (id, _) = store.put_index(&env).expect("put_index into LocalDirStore");
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Golden Schema Digests & Multi-Hop Upgrade Types
+// ---------------------------------------------------------------------------
+
+// Pinned golden FNV-1a digests for `u2_schema_v1`, `u2_schema_v2`, `u2_schema_v3`.
+// Any accidental change to `table_schema_digest` fails `u2_schema_digest_stability_and_multihop_upgrade`.
+const GOLDEN_SCHEMA_DIGEST_V1: u64 = 0x299e_32d4_604d_759b;
+const GOLDEN_SCHEMA_DIGEST_V2: u64 = 0xcd2e_970c_1229_2701;
+const GOLDEN_SCHEMA_DIGEST_V3: u64 = 0x7425_e47f_7e0b_4c8d;
+
+fn col_desc(id: u32, name: &str, elem_size: u32, schema_version: u32) -> ColumnDescriptor {
+    ColumnDescriptor {
+        column_id: id,
+        name: name.to_owned(),
+        kind: ColumnKind::Guarded,
+        elem_size,
+        elem_stride: elem_size,
+        schema_version,
+        persisted: true,
+        direct_map_compatible: true,
+    }
+}
+
+fn u2_schema_v1() -> TableSchemaDescriptor {
+    TableSchemaDescriptor {
+        kind_id: 7,
+        kind_name: "u2_compat_table".to_owned(),
+        schema_version: 1,
+        chunk_shift: 4,
+        header: ColumnDescriptor::header(1),
+        columns: vec![col_desc(1, "id", 8, 1), col_desc(2, "flags", 4, 1)],
+    }
+}
+
+fn u2_schema_v2() -> TableSchemaDescriptor {
+    TableSchemaDescriptor {
+        kind_id: 7,
+        kind_name: "u2_compat_table".to_owned(),
+        schema_version: 2,
+        chunk_shift: 4,
+        header: ColumnDescriptor::header(2),
+        columns: vec![
+            col_desc(1, "id", 8, 1),
+            col_desc(2, "flags", 4, 1),
+            col_desc(3, "scaled", 8, 2),
+        ],
+    }
+}
+
+fn u2_schema_v3() -> TableSchemaDescriptor {
+    TableSchemaDescriptor {
+        kind_id: 7,
+        kind_name: "u2_compat_table".to_owned(),
+        schema_version: 3,
+        chunk_shift: 4,
+        header: ColumnDescriptor::header(3),
+        columns: vec![
+            col_desc(1, "id", 8, 1),
+            col_desc(2, "flags", 4, 1),
+            col_desc(3, "scaled", 8, 3),
+            col_desc(4, "tag", 4, 3),
+        ],
+    }
+}
+
+struct U2StepV1ToV2;
+
+impl MultiHopSchemaStep for U2StepV1ToV2 {
+    fn plan(
+        &self,
+        source: &TableSchemaDescriptor,
+        target: &TableSchemaDescriptor,
+    ) -> Result<Vec<ColumnUpgradePlan>, PersistError> {
+        let mut plans = Vec::with_capacity(target.columns.len());
+        for col in &target.columns {
+            match col.name.as_str() {
+                "id" | "flags" => {
+                    let src_idx = source
+                        .column_index_by_name(&col.name)
+                        .expect("source column exists");
+                    plans.push(ColumnUpgradePlan::DirectFromSource {
+                        source_col_idx: src_idx,
+                    });
+                }
+                "scaled" => plans.push(ColumnUpgradePlan::TransformRow),
+                other => {
+                    return Err(PersistError::UnsupportedSchemaUpgrade {
+                        from_version: source.schema_version,
+                        to_version: target.schema_version,
+                        reason: format!("unexpected v2 column {other}"),
+                    });
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    fn transform_row(
+        &self,
+        _target_col_idx: usize,
+        target_col: &ColumnDescriptor,
+        source_row: &MigrationRowView<'_>,
+        dst: &mut [u8],
+    ) -> Result<(), PersistError> {
+        assert_eq!(target_col.name, "scaled");
+        let id_bytes = source_row
+            .column_bytes_by_name("id")
+            .expect("id column present");
+        let id = u64::from_le_bytes(id_bytes.try_into().expect("8-byte id"));
+        dst.copy_from_slice(&(id.wrapping_mul(3).wrapping_add(7)).to_le_bytes());
+        Ok(())
+    }
+}
+
+struct U2StepV2ToV3;
+
+impl MultiHopSchemaStep for U2StepV2ToV3 {
+    fn plan(
+        &self,
+        source: &TableSchemaDescriptor,
+        target: &TableSchemaDescriptor,
+    ) -> Result<Vec<ColumnUpgradePlan>, PersistError> {
+        let mut plans = Vec::with_capacity(target.columns.len());
+        for col in &target.columns {
+            match col.name.as_str() {
+                "id" | "flags" => {
+                    let src_idx = source
+                        .column_index_by_name(&col.name)
+                        .expect("source column exists");
+                    plans.push(ColumnUpgradePlan::DirectFromSource {
+                        source_col_idx: src_idx,
+                    });
+                }
+                "scaled" => plans.push(ColumnUpgradePlan::TransformRow),
+                "tag" => plans.push(ColumnUpgradePlan::ZeroDefault),
+                other => {
+                    return Err(PersistError::UnsupportedSchemaUpgrade {
+                        from_version: source.schema_version,
+                        to_version: target.schema_version,
+                        reason: format!("unexpected v3 column {other}"),
+                    });
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    fn transform_row(
+        &self,
+        _target_col_idx: usize,
+        target_col: &ColumnDescriptor,
+        source_row: &MigrationRowView<'_>,
+        dst: &mut [u8],
+    ) -> Result<(), PersistError> {
+        assert_eq!(target_col.name, "scaled");
+        let prev_bytes = source_row
+            .column_bytes_by_name("scaled")
+            .expect("scaled column present");
+        let prev = u64::from_le_bytes(prev_bytes.try_into().expect("8-byte scaled"));
+        dst.copy_from_slice(&(prev.wrapping_add(100)).to_le_bytes());
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Corpus Compatibility Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn u2_corpus_v1_no_tasks_loads_on_head() {
+    let expected = expected_v1_no_tasks_manifest();
+    let raw = load_or_regen_fixture("manifest_v1_no_tasks.bin", || {
+        expected.encode().expect("encode v1 no-tasks manifest")
+    });
+
+    let dir = TempDirGuard::new("rvisor-u2-v1-no-tasks");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+    let blob_id = store_raw_manifest_envelope(&store, &raw);
+
+    let loaded = SnapshotManifest::load(&store, &blob_id)
+        .expect("v1 manifest with zero live tasks must load on HEAD");
+    assert_eq!(loaded.format_version, MIN_SNAPSHOT_MANIFEST_VERSION);
+    assert_eq!(loaded.job_id, expected.job_id);
+    assert_eq!(loaded.arch, expected.arch);
+    assert_eq!(loaded.memory_tree_root, expected.memory_tree_root);
+    assert_eq!(loaded.fs_roots, expected.fs_roots);
+    assert!(
+        loaded.live_tasks.is_empty(),
+        "v1 corpus has zero live tasks"
+    );
+    assert_eq!(loaded, expected);
+}
+
+#[test]
+fn u2_corpus_v1_with_tasks_rejected() {
+    const MANIFEST_FLAG_HAS_LIVE_TASKS: u16 = 1 << 1;
+    let raw = load_or_regen_fixture("manifest_v1_with_tasks.bin", || {
+        let base = expected_v1_no_tasks_manifest()
+            .to_envelope()
+            .expect("encode base v1 envelope");
+        // Claim 1 live task in a v1 manifest (pre-v2 lacked ProcessSnapshotState).
+        patch_rvsm_header(
+            &base,
+            MIN_SNAPSHOT_MANIFEST_VERSION,
+            MANIFEST_FLAG_HAS_LIVE_TASKS,
+            &1u32.to_le_bytes(),
+        )
+    });
+
+    let dir = TempDirGuard::new("rvisor-u2-v1-with-tasks");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+    let blob_id = store_raw_manifest_envelope(&store, &raw);
+
+    let err = SnapshotManifest::load(&store, &blob_id)
+        .expect_err("v1 manifest claiming live tasks MUST be rejected on HEAD");
+    match err {
+        SnapshotError::InvalidManifest(msg) => {
+            assert!(
+                msg.contains("version 1") && msg.contains("signal"),
+                "expected explicit v1 signal-state rejection, got: {msg}"
+            );
+        }
+        other => panic!("expected SnapshotError::InvalidManifest, got {other:?}"),
+    }
+}
+
+#[test]
+fn u2_corpus_v2_live_task_loads_and_roundtrips_with_inline_parent() {
+    let expected = expected_v2_live_task_manifest();
+    let raw = load_or_regen_fixture("manifest_v2_live_task.bin", || {
+        expected.encode().expect("encode v2 live-task manifest")
+    });
+
+    let dir = TempDirGuard::new("rvisor-u2-v2-live-task");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+    let blob_id = store_raw_manifest_envelope(&store, &raw);
+
+    // Verify Issue #100 GC independence: parent_manifest is inline and NEVER in IndexEnvelope::refs.
+    let env = store.get_index(&blob_id).expect("get_index v2 manifest");
+    assert_eq!(&env.payload[0..4], &SNAPSHOT_MANIFEST_MAGIC);
+    let parent_id = expected
+        .parent_manifest
+        .expect("v2 corpus has inline parent_manifest");
+    assert!(
+        !env.refs.contains(&parent_id),
+        "parent_manifest {parent_id:?} must NOT appear in IndexEnvelope::refs (Issue #100)"
+    );
+    assert!(
+        env.refs
+            .contains(&expected.memory_tree_root.expect("memory_tree_root")),
+        "memory_tree_root must be GC-rooted in IndexEnvelope::refs"
+    );
+    assert!(
+        env.refs.contains(&expected.fs_roots[0].root_blob),
+        "fs_root.root_blob must be GC-rooted in IndexEnvelope::refs"
+    );
+
+    // Decode via SnapshotManifest::load and verify live task registers + ProcessSnapshotState.
+    let loaded =
+        SnapshotManifest::load(&store, &blob_id).expect("v2 live-task manifest must load on HEAD");
+    assert_eq!(loaded, expected);
+    assert_eq!(loaded.format_version, SNAPSHOT_MANIFEST_VERSION);
+    assert_eq!(loaded.parent_manifest, Some(parent_id));
+    assert_eq!(loaded.live_tasks.len(), 1);
+    let task = &loaded.live_tasks[0];
+    assert_eq!(task.general_regs.x[0], 0x1122_3344_5566_7788);
+    assert_eq!(task.general_regs.pc, 0x0040_1080);
+    assert_eq!(task.process.actions.len(), 1);
+    assert_eq!(task.process.actions[0].0, 15);
+    assert_eq!(task.process.task_pending.len(), 1);
+    assert_eq!(task.process.task_pending[0].signo, 10);
+    assert_eq!(task.process.limits[7].cur, 4096);
+
+    // Re-encode via SnapshotManifest::commit and assert semantic + exact wire equality.
+    let (re_id, _) = loaded.commit(&store).expect("re-commit v2 manifest");
+    assert_eq!(re_id, blob_id, "re-committed manifest BlobId must match");
+    let re_wire = loaded.encode().expect("re-encode v2 manifest");
+    assert_eq!(re_wire, raw, "re-encoded v2 manifest wire bytes must match");
+    let reloaded = SnapshotManifest::load(&store, &re_id).expect("reload re-committed manifest");
+    assert_eq!(reloaded, loaded);
+}
+
+#[test]
+fn u2_corpus_future_and_zero_versions_rejected() {
+    let raw_v99 = load_or_regen_fixture("manifest_v99_future.bin", || {
+        let base = expected_v1_no_tasks_manifest()
+            .to_envelope()
+            .expect("encode base v1 envelope");
+        patch_rvsm_header(&base, 99, 0, &[])
+    });
+
+    let dir = TempDirGuard::new("rvisor-u2-bad-versions");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+
+    // 1. Committed future wire version 99 must be rejected cleanly.
+    let id_v99 = store_raw_manifest_envelope(&store, &raw_v99);
+    let err_v99 = SnapshotManifest::load(&store, &id_v99)
+        .expect_err("future version 99 manifest must be rejected");
+    assert!(
+        matches!(&err_v99, SnapshotError::InvalidManifest(msg) if msg.contains("99")),
+        "expected InvalidManifest mentioning version 99, got {err_v99:?}"
+    );
+
+    // 2. Wire version 0 must be rejected cleanly.
+    let base_env = expected_v1_no_tasks_manifest()
+        .to_envelope()
+        .expect("base envelope");
+    let raw_v0 = patch_rvsm_header(&base_env, 0, 0, &[]);
+    let err_v0 = SnapshotManifest::decode(&raw_v0).expect_err("version 0 must be rejected");
+    assert!(
+        matches!(&err_v0, SnapshotError::InvalidManifest(msg) if msg.contains("version 0")),
+        "expected InvalidManifest mentioning version 0, got {err_v0:?}"
+    );
+
+    // 3. Bad magic must be rejected cleanly.
+    let mut bad_payload = base_env.payload.clone();
+    bad_payload[0..4].copy_from_slice(b"XXXX");
+    let bad_magic_env = IndexEnvelope::new(IndexKind::Manifest, base_env.refs.clone(), bad_payload);
+    let err_magic =
+        SnapshotManifest::from_envelope(&bad_magic_env).expect_err("bad magic must be rejected");
+    assert!(
+        matches!(&err_magic, SnapshotError::InvalidManifest(msg) if msg.contains("magic")),
+        "expected InvalidManifest mentioning magic, got {err_magic:?}"
+    );
+
+    // 4. Truncated payloads at multiple cut points must return Err without panicking.
+    for cut in [0usize, 1, 3, 4, 6, 8, 16, 40, base_env.payload.len() - 1] {
+        let trunc_env = IndexEnvelope::new(
+            IndexKind::Manifest,
+            base_env.refs.clone(),
+            base_env.payload[..cut].to_vec(),
+        );
+        assert!(
+            SnapshotManifest::from_envelope(&trunc_env).is_err(),
+            "truncated payload of length {cut} must be rejected"
+        );
+    }
+
+    // 5. Truncated IndexEnvelope bytes must return Err without panicking.
+    for cut in [0usize, 1, 4, 12, raw_v99.len() / 2] {
+        assert!(
+            SnapshotManifest::decode(&raw_v99[..cut]).is_err(),
+            "truncated envelope of length {cut} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn u2_schema_digest_stability_and_multihop_upgrade() {
+    let v1 = u2_schema_v1();
+    let v2 = u2_schema_v2();
+    let v3 = u2_schema_v3();
+
+    let d1 = table_schema_digest(&v1);
+    let d2 = table_schema_digest(&v2);
+    let d3 = table_schema_digest(&v3);
+
+    if regen_enabled() {
+        eprintln!(
+            "GOLDEN_SCHEMA_DIGEST_V1 = {d1:#018x}\nGOLDEN_SCHEMA_DIGEST_V2 = {d2:#018x}\nGOLDEN_SCHEMA_DIGEST_V3 = {d3:#018x}"
+        );
+    } else {
+        assert_eq!(
+            d1, GOLDEN_SCHEMA_DIGEST_V1,
+            "v1 table_schema_digest drifted! got {d1:#018x}"
+        );
+        assert_eq!(
+            d2, GOLDEN_SCHEMA_DIGEST_V2,
+            "v2 table_schema_digest drifted! got {d2:#018x}"
+        );
+        assert_eq!(
+            d3, GOLDEN_SCHEMA_DIGEST_V3,
+            "v3 table_schema_digest drifted! got {d3:#018x}"
+        );
+    }
+    assert_ne!(d1, d2);
+    assert_ne!(d2, d3);
+    assert_ne!(d1, d3);
+
+    // Build compatibility checks.
+    assert!(SchemaRegistry::check_build_compat(1, 1).is_ok());
+    assert!(SchemaRegistry::check_build_compat(1, 5).is_ok());
+    assert!(matches!(
+        SchemaRegistry::check_build_compat(5, 1),
+        Err(SnapshotError::IncompatibleBuild {
+            required: 5,
+            current: 1
+        })
+    ));
+
+    // Multi-hop v1 -> v2 -> v3 upgrade preserving unchanged columns via DirectFromSource.
+    let mut reg = SchemaRegistry::new();
+    reg.register_multi_hop_step(
+        "u2_compat_table",
+        1,
+        2,
+        Some(v2.clone()),
+        Box::new(U2StepV1ToV2),
+    );
+    reg.register_multi_hop_step(
+        "u2_compat_table",
+        2,
+        3,
+        Some(v3.clone()),
+        Box::new(U2StepV2ToV3),
+    );
+
+    assert!(
+        reg.resolve_upgrade("u2_compat_table", 3, 3)
+            .expect("same-epoch resolve")
+            .is_none()
+    );
+    assert!(matches!(
+        reg.resolve_upgrade("u2_compat_table", 1, 99),
+        Err(SnapshotError::SchemaUpgradeMissing {
+            from_epoch: 1,
+            to_epoch: 99,
+            ..
+        })
+    ));
+
+    let chained = reg
+        .resolve_upgrade("u2_compat_table", 1, 3)
+        .expect("resolve v1 -> v2 -> v3")
+        .expect("non-trivial upgrade");
+    let plans = chained.plan(&v1, &v3).expect("plan v1 -> v2 -> v3");
+    assert_eq!(
+        plans,
+        vec![
+            ColumnUpgradePlan::DirectFromSource { source_col_idx: 0 },
+            ColumnUpgradePlan::DirectFromSource { source_col_idx: 1 },
+            ColumnUpgradePlan::TransformRow,
+            ColumnUpgradePlan::ZeroDefault,
+        ],
+        "unchanged columns must stay DirectFromSource across multi-hop v1 -> v2 -> v3"
+    );
+
+    // Verify TableImageIndex GC-rooting (`IndexEnvelope::refs`) and base + delta round-trip.
+    let dir = TempDirGuard::new("rvisor-u2-table-index");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+    let base_bytes = vec![0xABu8; 4096];
+    let delta_bytes = vec![0xCDu8; 1024];
+
+    let (base_idx, base_id, _, _) =
+        TableImageIndex::store_full(&store, 2048, "u2_compat_table", 7, 1, d1, &base_bytes)
+            .expect("store_full TableImageIndex");
+    assert_eq!(base_idx.base_slices.len(), 2);
+
+    let (delta_idx, delta_id, _, _) = base_idx
+        .append_delta(&store, 2048, &delta_bytes)
+        .expect("append_delta TableImageIndex");
+    assert_eq!(delta_idx.delta_layers.len(), 1);
+
+    let env = store
+        .get_index(&delta_id)
+        .expect("get_index TableImageIndex");
+    assert_eq!(env.kind, IndexKind::TableImageIndex);
+    for slice in delta_idx
+        .base_slices
+        .iter()
+        .chain(delta_idx.delta_layers.iter().flatten())
+    {
+        assert!(
+            env.refs.contains(&slice.blob_id),
+            "TableImageIndex slice blob {:?} must be GC-rooted in IndexEnvelope::refs",
+            slice.blob_id
+        );
+    }
+
+    let loaded_base =
+        TableImageIndex::load_from(&store, &base_id).expect("load_from base TableImageIndex");
+    assert_eq!(
+        loaded_base
+            .load_base_bytes(&store)
+            .expect("load base bytes"),
+        base_bytes
+    );
+
+    let loaded_delta =
+        TableImageIndex::load_from(&store, &delta_id).expect("load_from delta TableImageIndex");
+    assert_eq!(loaded_delta, delta_idx);
+    assert_eq!(
+        loaded_delta
+            .load_base_bytes(&store)
+            .expect("load base bytes from delta index"),
+        base_bytes
+    );
+    assert_eq!(
+        loaded_delta
+            .load_delta_layers(&store)
+            .expect("load delta layers"),
+        vec![delta_bytes]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Live `rvisor-warden` Capture -> Corpus Verification -> Fresh Restore-on-HEAD
+// ---------------------------------------------------------------------------
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod live_warden {
+    use super::*;
+
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::OnceLock;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rvisor_blob::ColdBootSpec;
+    use rvisor_protocol::{
+        Attempt, ExitReason, ExitRecord, FrameHeader, PlacementEpoch,
+        SnapshotMode as ProtoSnapshotMode, SnapshotParts as ProtoSnapshotParts, SpawnMode,
+        WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
+        WardenTerminate,
+    };
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    fn target_profile_dir() -> PathBuf {
+        let exe = std::env::current_exe().expect("current_exe");
+        for ancestor in exe.ancestors().skip(1) {
+            if matches!(
+                ancestor.file_name().and_then(|s| s.to_str()),
+                Some("debug" | "release")
+            ) {
+                return ancestor.to_path_buf();
+            }
+        }
+        if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            return PathBuf::from(dir).join("debug");
+        }
+        workspace_root().join("target").join("debug")
+    }
+
+    fn warden_bin() -> PathBuf {
+        static BUILT: OnceLock<()> = OnceLock::new();
+        let profile_dir = target_profile_dir();
+        let candidate = profile_dir.join("rvisor-warden");
+        if !candidate.is_file() {
+            BUILT.get_or_init(|| {
+                if profile_dir.join("rvisor-warden").is_file() {
+                    return;
+                }
+                let mut cmd = Command::new("cargo");
+                cmd.current_dir(workspace_root())
+                    .args(["build", "-p", "rvisor-warden"]);
+                if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+                    cmd.arg("--release");
+                }
+                let status = cmd.status().expect("invoke cargo build -p rvisor-warden");
+                assert!(
+                    status.success(),
+                    "failed to build rvisor-warden binary (exit {status})"
+                );
+            });
+        }
+        assert!(
+            candidate.is_file(),
+            "expected rvisor-warden binary at {}",
+            candidate.display()
+        );
+        candidate
+    }
+
+    fn fixture_arch_config() -> (&'static str, &'static str, &'static str) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            (
+                "RVISOR_FIXTURES_DIR",
+                "aarch64-linux-musl",
+                "aarch64-unknown-linux-musl",
+            )
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            (
+                "RVISOR_X86_64_FIXTURES_DIR",
+                "x86_64-linux-musl",
+                "x86_64-unknown-linux-musl",
+            )
+        }
+    }
+
+    fn load_spinloop_fixture() -> Vec<u8> {
+        let (env_var, subdir, target_triple) = fixture_arch_config();
+        if let Some(dir) = std::env::var_os(env_var) {
+            let p = PathBuf::from(dir).join("spinloop");
+            if p.is_file() {
+                return fs::read(&p).expect("read spinloop from env dir");
+            }
+        }
+        let root = workspace_root();
+        let prebuilt = root.join("target/fixtures").join(subdir).join("spinloop");
+        if prebuilt.is_file() {
+            return fs::read(&prebuilt).expect("read prebuilt spinloop");
+        }
+        let tmp = TempDirGuard::new("rvisor-u2-spinloop-build");
+        let out = tmp.path().join("spinloop");
+        let status = Command::new("rustc")
+            .current_dir(&root)
+            .args([
+                "--edition=2024",
+                "--target",
+                target_triple,
+                "-C",
+                "linker=rust-lld",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-O",
+                "-o",
+            ])
+            .arg(&out)
+            .arg(root.join("fixtures/spinloop.rs"))
+            .status()
+            .expect("invoke rustc to compile spinloop fixture");
+        assert!(
+            status.success(),
+            "compiling spinloop fixture for {target_triple} failed (exit {status})"
+        );
+        fs::read(&out).expect("read compiled spinloop")
+    }
+
+    struct WardenProc {
+        child: Option<Child>,
+        conn: UnixStream,
+        stdout: PathBuf,
+    }
+
+    impl WardenProc {
+        fn spawn(dir: &Path, name: &str, blob_dir: &Path) -> Self {
+            let sock = dir.join(format!("{name}.sock"));
+            let stdout = dir.join(format!("{name}.out"));
+            let journal = dir.join(format!("{name}.exit"));
+            let child = Command::new(warden_bin())
+                .arg("--control-socket")
+                .arg(&sock)
+                .arg("--blob-dir")
+                .arg(blob_dir)
+                .arg("--exit-journal")
+                .arg(&journal)
+                .stdin(Stdio::null())
+                .stdout(fs::File::create(&stdout).expect("create warden stdout"))
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn rvisor-warden");
+            let mut child = Some(child);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let conn = loop {
+                match UnixStream::connect(&sock) {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => {
+                        if let Some(mut c) = child.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        panic!("warden {name} never bound {}: {e}", sock.display());
+                    }
+                }
+            };
+            conn.set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set read timeout");
+            Self {
+                child,
+                conn,
+                stdout,
+            }
+        }
+
+        fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+            self.conn
+                .write_all(&msg.encode_frame(corr).expect("encode control frame"))
+                .expect("write control frame");
+        }
+
+        fn try_recv(&mut self) -> Option<(u64, WardenControlMessage)> {
+            let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+            match self.conn.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return None,
+                Err(e) => panic!("read warden control header: {e}"),
+            }
+            let h = FrameHeader::decode(&hdr).expect("decode control frame header");
+            let mut frame = hdr.to_vec();
+            frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+            self.conn
+                .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
+                .expect("read control frame payload");
+            let (h, msg) =
+                WardenControlMessage::decode_frame(&frame).expect("decode control frame");
+            Some((h.correlation_id, msg))
+        }
+
+        fn recv(&mut self) -> (u64, WardenControlMessage) {
+            self.try_recv().expect("warden closed control socket")
+        }
+
+        fn wait_guest_ready(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !fs::read_to_string(&self.stdout).is_ok_and(|out| out.contains("ready")) {
+                assert!(
+                    Instant::now() < deadline,
+                    "guest never printed `ready` to stdout"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn terminate_and_wait(mut self) -> Option<ExitRecord> {
+            self.send(
+                &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+                99,
+            );
+            let rec = loop {
+                match self.try_recv() {
+                    None => break None,
+                    Some((_, WardenControlMessage::Exited(rec))) => break Some(rec),
+                    Some(_) => {}
+                }
+            };
+            let mut child = self.child.take().expect("child present");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(s) = child.try_wait().expect("try_wait warden") {
+                    break s;
+                }
+                assert!(Instant::now() < deadline, "warden did not exit cleanly");
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(status.success(), "warden exited with {status}");
+            rec
+        }
+    }
+
+    impl Drop for WardenProc {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn u2_live_warden_snapshot_capture_and_fresh_restore() {
+        let dir = TempDirGuard::new("rvisor-u2-live-warden");
+        let blob_dir = dir.path().join("blobs");
+        let store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");
+
+        let (image, _) = store
+            .put_data(&load_spinloop_fixture())
+            .expect("store spinloop fixture");
+        let (spec_blob, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv: vec!["spinloop".into()],
+                env: Vec::new(),
+            })
+            .expect("store ColdBootSpec");
+
+        let job_id = JobId::new(82, 1);
+        let epoch1 = PlacementEpoch(1);
+
+        // 1. Cold-boot live `rvisor-warden`, wait for guest `ready` (SIGTERM handler installed),
+        //    and capture a live snapshot into `blob_dir`.
+        let mut orig = WardenProc::spawn(dir.path(), "orig", &blob_dir);
+        orig.send(
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: epoch1,
+                spec_blob,
+                lease_deadline_ms: 60_000,
+            }),
+            1,
+        );
+        match orig.recv() {
+            (1, WardenControlMessage::Ready) => {}
+            other => panic!("expected Ready from cold boot, got {other:?}"),
+        }
+        orig.wait_guest_ready();
+
+        orig.send(
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: epoch1,
+                mode: ProtoSnapshotMode::Fork,
+                parts: ProtoSnapshotParts::FS_AND_MEMORY,
+            }),
+            2,
+        );
+        let manifest_id = match orig.recv() {
+            (2, WardenControlMessage::SnapshotCommitted(done)) => {
+                assert_eq!(done.captured_parts, ProtoSnapshotParts::FS_AND_MEMORY);
+                assert!(done.bytes_written > 0);
+                done.manifest
+            }
+            other => panic!("expected SnapshotCommitted, got {other:?}"),
+        };
+
+        // Terminate original warden and confirm clean exit 0.
+        let orig_exit = orig
+            .terminate_and_wait()
+            .expect("original warden emitted Exited");
+        assert_eq!(orig_exit.reason, ExitReason::Exited);
+        assert_eq!(orig_exit.exit_code, 0);
+
+        // 2. Inspect the on-disk captured manifest envelope & verify RVSM header + version.
+        let captured_env = store
+            .get_index(&manifest_id)
+            .expect("read captured manifest envelope");
+        assert_eq!(captured_env.kind, IndexKind::Manifest);
+        assert_eq!(&captured_env.payload[0..4], &SNAPSHOT_MANIFEST_MAGIC);
+        let wire_ver = u16::from_le_bytes([captured_env.payload[4], captured_env.payload[5]]);
+        assert_eq!(wire_ver, SNAPSHOT_MANIFEST_VERSION);
+        let parsed = SnapshotManifest::from_envelope(&captured_env)
+            .expect("captured manifest must decode cleanly on HEAD");
+        assert_eq!(parsed.job_id, job_id);
+        assert_eq!(parsed.live_tasks.len(), 1);
+
+        // 3. Fresh `rvisor-warden` process restores from `manifest_id` on HEAD and exits 0
+        //    on SIGTERM (proving live task + signal handler state survived capture & restore).
+        let epoch2 = PlacementEpoch(2);
+        let mut restored = WardenProc::spawn(dir.path(), "restored", &blob_dir);
+        restored.send(
+            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: epoch2,
+                manifest: manifest_id,
+                spec_blob: BlobId::ZERO,
+                mode: SpawnMode::Resume,
+                lease_deadline_ms: 60_000,
+            }),
+            10,
+        );
+        match restored.recv() {
+            (10, WardenControlMessage::Ready) => {}
+            other => panic!("expected Ready from restored warden, got {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+        let restored_exit = restored
+            .terminate_and_wait()
+            .expect("restored warden emitted Exited");
+        assert_eq!(restored_exit.job_id, job_id);
+        assert_eq!(restored_exit.epoch, epoch2);
+        assert_eq!(restored_exit.reason, ExitReason::Exited);
+        assert_eq!(
+            restored_exit.exit_code, 0,
+            "restored spinloop must catch SIGTERM and exit 0"
+        );
+
+        // 4. Mutate the captured manifest's wire version to unsupported v99 in a separate
+        //    blob store copy and verify a fresh `rvisor-warden` rejects restore cleanly!
+        let bad_blob_dir = dir.path().join("blobs-mutated");
+        let bad_store = LocalDirStore::open(&bad_blob_dir).expect("open mutated LocalDirStore");
+        let mutated_raw = patch_rvsm_header(&captured_env, 99, 0, &[]);
+        let mutated_id = store_raw_manifest_envelope(&bad_store, &mutated_raw);
+
+        let mut bad_warden = WardenProc::spawn(dir.path(), "mutated", &bad_blob_dir);
+        bad_warden.send(
+            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(3),
+                manifest: mutated_id,
+                spec_blob: BlobId::ZERO,
+                mode: SpawnMode::Resume,
+                lease_deadline_ms: 60_000,
+            }),
+            20,
+        );
+        match bad_warden.recv() {
+            (20, WardenControlMessage::Error { message, .. }) => {
+                assert!(
+                    message.contains("99") || message.contains("unsupported"),
+                    "expected unsupported version error from warden, got: {message}"
+                );
+            }
+            other => panic!("expected Error rejecting v99 manifest, got {other:?}"),
+        }
+        assert!(
+            bad_warden.terminate_and_wait().is_none(),
+            "idle warden after rejected StartFromManifest should exit cleanly without Exited"
+        );
+    }
+}
