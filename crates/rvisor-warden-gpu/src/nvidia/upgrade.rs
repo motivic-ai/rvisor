@@ -57,6 +57,9 @@ pub struct OsDescPinUpgradeEntry {
 /// Complete, self-contained [`NvidiaProxy`] state snapshot handed from Warden A
 /// to Warden B during a zero-downtime `rvisor-warden-gpuio` `AttachStandby` ->
 /// `CommitActive` -> `Detach` upgrade.
+///
+/// Diagnostic `denied` ioctl telemetry counters are intentionally reset to
+/// empty on the new warden rather than transferred across upgrades.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NvidiaUpgradeState {
     pub assigned_gpus: Vec<AssignedGpu>,
@@ -177,7 +180,7 @@ impl NvidiaUpgradeState {
             )));
         }
 
-        let gpu_count = dec.len(NV_MAX_DEVICES, "assigned_gpus")?;
+        let gpu_count = dec.len(NV_MAX_DEVICES, 77, "assigned_gpus")?;
         let mut assigned_gpus = Vec::with_capacity(gpu_count);
         for _ in 0..gpu_count {
             assigned_gpus.push(decode_assigned_gpu(&mut dec)?);
@@ -204,7 +207,7 @@ impl NvidiaUpgradeState {
             }
         };
 
-        let fd_count = dec.len(MAX_UPGRADE_FDS, "open_fds")?;
+        let fd_count = dec.len(MAX_UPGRADE_FDS, 22, "open_fds")?;
         let mut open_fds = Vec::with_capacity(fd_count);
         for _ in 0..fd_count {
             open_fds.push(decode_passthrough_fd(&mut dec)?);
@@ -214,13 +217,13 @@ impl NvidiaUpgradeState {
 
         let uvm_initialized_with_sharing = dec.bool()?;
 
-        let sharing_count = dec.len(MAX_UPGRADE_FDS, "uvm_sharing_added")?;
+        let sharing_count = dec.len(MAX_UPGRADE_FDS, 4, "uvm_sharing_added")?;
         let mut uvm_sharing_added = Vec::with_capacity(sharing_count);
         for _ in 0..sharing_count {
             uvm_sharing_added.push(GuestFd(dec.u32()?));
         }
 
-        let inst_count = dec.len(NV_MAX_DEVICES, "device_instances")?;
+        let inst_count = dec.len(NV_MAX_DEVICES, 8, "device_instances")?;
         let mut device_instances = BTreeMap::new();
         for _ in 0..inst_count {
             let vidx = dec.u32()?;
@@ -232,7 +235,7 @@ impl NvidiaUpgradeState {
             }
         }
 
-        let mmap_count = dec.len(MAX_UPGRADE_FDS, "mmap_contexts")?;
+        let mmap_count = dec.len(MAX_UPGRADE_FDS, 12, "mmap_contexts")?;
         let mut mmap_contexts = BTreeMap::new();
         for _ in 0..mmap_count {
             let gfd = GuestFd(dec.u32()?);
@@ -245,7 +248,7 @@ impl NvidiaUpgradeState {
             }
         }
 
-        let client_fd_count = dec.len(MAX_UPGRADE_OBJECTS, "client_fds")?;
+        let client_fd_count = dec.len(MAX_UPGRADE_OBJECTS, 8, "client_fds")?;
         let mut client_fds = BTreeMap::new();
         for _ in 0..client_fd_count {
             let client = dec.u32()?;
@@ -259,12 +262,12 @@ impl NvidiaUpgradeState {
 
         let pinned_extents = decode_pinned_snapshot(&mut dec)?;
 
-        let os_pin_count = dec.len(MAX_UPGRADE_PINS, "os_desc_pins")?;
+        let os_pin_count = dec.len(MAX_UPGRADE_PINS, 20, "os_desc_pins")?;
         let mut os_desc_pins = Vec::with_capacity(os_pin_count);
         for _ in 0..os_pin_count {
             let pin_id = PinId(dec.u64()?);
             let mapping = TransientMapId(dec.u64()?);
-            let owner_count = dec.len(MAX_UPGRADE_OWNERS, "os_desc owners")?;
+            let owner_count = dec.len(MAX_UPGRADE_OWNERS, 8, "os_desc owners")?;
             let mut owners = Vec::with_capacity(owner_count);
             for _ in 0..owner_count {
                 owners.push((dec.u32()?, dec.u32()?));
@@ -345,16 +348,18 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         match self.export_upgrade_state_locked() {
             Ok(state) => Ok(state),
             Err(e) => {
-                tracker.clear_fence();
+                tracker.clear_upgrade_fence();
                 Err(e)
             }
         }
     }
 
-    /// Clears the quiesce fence set by [`Self::quiesce_and_export_upgrade_state`]
-    /// when a standby handover is aborted before broker `CommitActive`.
+    /// Clears the upgrade quiesce fence set by
+    /// [`Self::quiesce_and_export_upgrade_state`] when a standby handover is
+    /// aborted before broker `CommitActive`. Does not clear a concurrent
+    /// lease-deadline fence.
     pub fn resume_after_aborted_upgrade(&self) {
-        self.passthrough.in_flight_tracker().clear_fence();
+        self.passthrough.in_flight_tracker().clear_upgrade_fence();
     }
 
     /// Exports a consistent [`NvidiaUpgradeState`] from an already-quiesced
@@ -508,6 +513,27 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let mut fd_by_guest: BTreeMap<GuestFd, VirtualDeviceKind> = BTreeMap::new();
         let mut open_broker_fds: BTreeSet<BrokerFdId> = BTreeSet::new();
         for fd in &state.open_fds {
+            if (fd.capabilities.0 & !state.capabilities.0) != 0 {
+                return Err(invalid_upgrade(format!(
+                    "open_fd guest_fd {} capabilities {:#x} exceed proxy capabilities {:#x}",
+                    fd.guest_fd.0, fd.capabilities.0, state.capabilities.0
+                )));
+            }
+            if let VirtualDeviceKind::NvidiaGpu { virtual_minor } = fd.device_kind {
+                if (virtual_minor as usize) >= state.assigned_gpus.len() {
+                    return Err(invalid_upgrade(format!(
+                        "open_fd guest_fd {} virtual_minor {virtual_minor} out of range (assigned_gpus={})",
+                        fd.guest_fd.0,
+                        state.assigned_gpus.len()
+                    )));
+                }
+                if fd.virtual_minor != virtual_minor {
+                    return Err(invalid_upgrade(format!(
+                        "open_fd guest_fd {} virtual_minor {} disagrees with device_kind virtual_minor {virtual_minor}",
+                        fd.guest_fd.0, fd.virtual_minor
+                    )));
+                }
+            }
             fd_by_guest.insert(fd.guest_fd, fd.device_kind);
             open_broker_fds.insert(fd.broker_fd);
         }
@@ -526,6 +552,24 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     return Err(invalid_upgrade(format!(
                         "RootClient 0x{:x} must not have a parent",
                         entry.client.0
+                    )));
+                }
+            } else {
+                if entry.parent.is_none() {
+                    return Err(invalid_upgrade(format!(
+                        "non-RootClient object (0x{:x}, 0x{:x}) must have a parent",
+                        entry.client.0, entry.object.0
+                    )));
+                }
+                if let RmObjectKind::Device { virtual_gpu_index }
+                | RmObjectKind::SubDevice { virtual_gpu_index } = entry.kind
+                    && (virtual_gpu_index as usize) >= state.assigned_gpus.len()
+                {
+                    return Err(invalid_upgrade(format!(
+                        "RM object (0x{:x}, 0x{:x}) virtual_gpu_index {virtual_gpu_index} out of range (assigned_gpus={})",
+                        entry.client.0,
+                        entry.object.0,
+                        state.assigned_gpus.len()
                     )));
                 }
             }
@@ -846,18 +890,31 @@ impl<'a> WireDecoder<'a> {
         Ok(u64::from_le_bytes(self.fixed::<8>()?))
     }
 
-    fn len(&mut self, cap: usize, label: &str) -> Result<usize, PassthroughError> {
+    fn len(
+        &mut self,
+        cap: usize,
+        min_item_bytes: usize,
+        label: &str,
+    ) -> Result<usize, PassthroughError> {
         let n = self.u32()? as usize;
         if n > cap {
             return Err(invalid_upgrade(format!(
                 "upgrade state {label} length {n} exceeds cap {cap}"
             )));
         }
+        if n.checked_mul(min_item_bytes)
+            .is_none_or(|need| need > self.remaining())
+        {
+            return Err(invalid_upgrade(format!(
+                "upgrade state {label} length {n} requires more than remaining {} byte(s)",
+                self.remaining()
+            )));
+        }
         Ok(n)
     }
 
     fn string(&mut self, label: &str) -> Result<String, PassthroughError> {
-        let n = self.len(MAX_UPGRADE_STR_BYTES, label)?;
+        let n = self.len(MAX_UPGRADE_STR_BYTES, 1, label)?;
         let raw = self.take(n)?;
         let s = std::str::from_utf8(raw)
             .map_err(|_| invalid_upgrade(format!("non-UTF-8 string in {label}")))?;
@@ -1059,7 +1116,7 @@ fn encode_object_tree(
 fn decode_object_tree(dec: &mut WireDecoder<'_>) -> Result<RmObjectTreeSnapshot, PassthroughError> {
     let total_device_vram_bytes = dec.u64()?;
     let total_uvm_bytes = dec.u64()?;
-    let count = dec.len(MAX_UPGRADE_OBJECTS, "object_tree")?;
+    let count = dec.len(MAX_UPGRADE_OBJECTS, 14, "object_tree")?;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let client = RmClientHandle(dec.u32()?);
@@ -1070,7 +1127,7 @@ fn decode_object_tree(dec: &mut WireDecoder<'_>) -> Result<RmObjectTreeSnapshot,
             tag => return Err(invalid_upgrade(format!("invalid parent tag {tag}"))),
         };
         let kind = decode_rm_kind(dec)?;
-        let dep_count = dec.len(MAX_UPGRADE_DEPS, "extra_deps")?;
+        let dep_count = dec.len(MAX_UPGRADE_DEPS, 8, "extra_deps")?;
         let mut extra_deps = Vec::with_capacity(dep_count);
         for _ in 0..dep_count {
             extra_deps.push((RmClientHandle(dec.u32()?), RmObjectHandle(dec.u32()?)));
@@ -1200,7 +1257,7 @@ fn decode_pinned_snapshot(
     dec: &mut WireDecoder<'_>,
 ) -> Result<PinnedExtentSnapshot, PassthroughError> {
     let next_pin_id = dec.u64()?;
-    let count = dec.len(MAX_UPGRADE_PINS, "pinned_extents")?;
+    let count = dec.len(MAX_UPGRADE_PINS, 61, "pinned_extents")?;
     let mut pins = Vec::with_capacity(count);
     for _ in 0..count {
         let id = PinId(dec.u64()?);

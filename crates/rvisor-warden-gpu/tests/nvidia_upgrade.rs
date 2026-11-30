@@ -591,6 +591,141 @@ fn quiesce_abort_resumes_warden_a_and_armed_snapshot_gate_refuses_export() {
 }
 
 #[test]
+fn snapshot_gate_armed_ioctl_does_not_deadlock_wait_quiesced_drain() {
+    let driver = Arc::new(FakeRm::new());
+    let proxy = Arc::new(
+        NvidiaProxy::with_driver_version_str(
+            SharedFakeRm(driver),
+            vec![assigned_host_config()],
+            CapabilityMask::DEFAULT_COMPUTE,
+            DRIVER_VERSION,
+            false,
+        )
+        .unwrap(),
+    );
+    let ctl = proxy.open_ctl(0).unwrap();
+
+    // Arm the snapshot gate as the snapshot coordinator does before draining in-flight ioctls.
+    proxy.arm_gate_after_locks(true).unwrap();
+
+    let p = Arc::clone(&proxy);
+    let ctl_fd = ctl.guest_fd;
+    let parked = std::thread::spawn(move || {
+        let mem = PinnedGuestMem::new(RegionId(7), 0x1000, 0x4000);
+        // State-creating RM_ALLOC must park on SnapshotGate BEFORE entering InFlightTracker.
+        alloc_root_client(&p, ctl_fd, &mem)
+    });
+
+    // Give the guest thread time to enter `gate.enter_operation` and park.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while proxy.gate().held_waiter_count() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "guest ioctl did not park on armed snapshot gate"
+        );
+        std::thread::yield_now();
+    }
+
+    // Must drain immediately with zero in-flight operations (no deadlock with parked waiter).
+    assert_eq!(proxy.passthrough().in_flight_tracker().in_flight_count(), 0);
+    proxy
+        .passthrough()
+        .in_flight_tracker()
+        .wait_quiesced_drain(Duration::from_millis(200))
+        .expect("wait_quiesced_drain must not deadlock on gate-parked state-creating ioctl");
+
+    proxy.open_gate();
+    let client = parked.join().unwrap();
+    assert_ne!(client, 0);
+}
+
+#[test]
+fn concurrent_lease_fence_survives_upgrade_abort_and_drain_timeout() {
+    let driver = Arc::new(FakeRm::new());
+    let proxy = Arc::new(
+        NvidiaProxy::with_driver_version_str(
+            SharedFakeRm(driver),
+            vec![assigned_host_config()],
+            CapabilityMask::DEFAULT_COMPUTE,
+            DRIVER_VERSION,
+            false,
+        )
+        .unwrap(),
+    );
+    let _ctl = proxy.open_ctl(0).unwrap();
+    let tracker = proxy.passthrough().in_flight_tracker();
+
+    // Case A: lease fence fires after quiesce_and_export_upgrade_state succeeds,
+    // then coordinator aborts handover via resume_after_aborted_upgrade().
+    let _exported = proxy
+        .quiesce_and_export_upgrade_state(Duration::from_secs(1))
+        .unwrap();
+    assert!(tracker.is_upgrade_fenced());
+    assert!(!tracker.is_lease_fenced());
+
+    proxy.trigger_lease_fence();
+    assert!(tracker.is_lease_fenced());
+    assert!(tracker.is_upgrade_fenced());
+
+    proxy.resume_after_aborted_upgrade();
+    assert!(!tracker.is_upgrade_fenced());
+    assert!(
+        tracker.is_lease_fenced(),
+        "resume_after_aborted_upgrade must never clear a concurrent lease fence"
+    );
+    assert!(tracker.is_fenced());
+    assert!(matches!(proxy.open_ctl(0), Err(PassthroughError::Fenced)));
+
+    // Clear lease fence and confirm normal operation resumes.
+    proxy.clear_lease_fence();
+    assert!(!tracker.is_fenced());
+    let _ctl2 = proxy.open_ctl(0).unwrap();
+
+    // Case B: lease fence fires while fence_and_drain is blocked waiting for an
+    // in-flight op; fence_and_drain must abort immediately with Fenced, clear
+    // UPGRADE_FENCE, and preserve LEASE_FENCE.
+    let guard = tracker.enter().unwrap();
+    let p = Arc::clone(&proxy);
+    let started = std::time::Instant::now();
+    let handle =
+        std::thread::spawn(move || p.quiesce_and_export_upgrade_state(Duration::from_secs(5)));
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !tracker.is_upgrade_fenced() {
+        assert!(std::time::Instant::now() < wait_deadline);
+        std::thread::yield_now();
+    }
+    proxy.trigger_lease_fence();
+    let res = handle.join().unwrap();
+    assert!(
+        matches!(res, Err(PassthroughError::Fenced)),
+        "expected Fenced on concurrent lease fence during drain, got {res:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "fence_and_drain must wake immediately on lease fence instead of waiting for timeout"
+    );
+    assert!(!tracker.is_upgrade_fenced());
+    assert!(tracker.is_lease_fenced());
+    drop(guard);
+
+    proxy.clear_lease_fence();
+    assert!(!tracker.is_fenced());
+
+    // Case C: pure drain timeout clears UPGRADE_FENCE cleanly when no lease fence fired.
+    let guard2 = tracker.enter().unwrap();
+    let err = proxy
+        .quiesce_and_export_upgrade_state(Duration::from_millis(20))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PassthroughError::DrainTimedOut { remaining: 1 }
+    ));
+    assert!(!tracker.is_upgrade_fenced());
+    assert!(!tracker.is_fenced());
+    drop(guard2);
+}
+
+#[test]
 fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
     let driver = Arc::new(FakeRm::new());
     let proxy = NvidiaProxy::with_driver_version_str(
@@ -620,6 +755,42 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
     let mut trailing = wire.clone();
     trailing.push(0);
     assert!(NvidiaUpgradeState::decode(&trailing).is_err());
+
+    // 1b. Crafted tiny payloads declaring huge vector counts must be rejected
+    // upfront against remaining bytes before any Vec::with_capacity allocation.
+    {
+        // Header + 0 GPUs + caps(0) + driver_abi(None) + open_fds_count = 65_536.
+        let mut oom_fds = Vec::new();
+        oom_fds.extend_from_slice(b"RVNVUPG\0");
+        oom_fds.extend_from_slice(&1u32.to_le_bytes());
+        oom_fds.extend_from_slice(&0u32.to_le_bytes()); // assigned_gpus
+        oom_fds.extend_from_slice(&0u32.to_le_bytes()); // capabilities
+        oom_fds.push(0u8); // driver_abi = None
+        oom_fds.extend_from_slice(&65_536u32.to_le_bytes()); // open_fds
+        let err = NvidiaUpgradeState::decode(&oom_fds).unwrap_err();
+        assert!(
+            err.to_string().contains("remaining"),
+            "expected remaining-bytes rejection for open_fds DoS payload, got: {err}"
+        );
+
+        // Header + 0 GPUs + caps(0) + driver_abi(None) + 0 open_fds
+        // + object_tree totals(0,0) + object_tree count = 1_048_576.
+        let mut oom_objs = Vec::new();
+        oom_objs.extend_from_slice(b"RVNVUPG\0");
+        oom_objs.extend_from_slice(&1u32.to_le_bytes());
+        oom_objs.extend_from_slice(&0u32.to_le_bytes()); // assigned_gpus
+        oom_objs.extend_from_slice(&0u32.to_le_bytes()); // capabilities
+        oom_objs.push(0u8); // driver_abi = None
+        oom_objs.extend_from_slice(&0u32.to_le_bytes()); // open_fds
+        oom_objs.extend_from_slice(&0u64.to_le_bytes()); // total_device_vram_bytes
+        oom_objs.extend_from_slice(&0u64.to_le_bytes()); // total_uvm_bytes
+        oom_objs.extend_from_slice(&1_048_576u32.to_le_bytes()); // object_tree count
+        let err = NvidiaUpgradeState::decode(&oom_objs).unwrap_err();
+        assert!(
+            err.to_string().contains("remaining"),
+            "expected remaining-bytes rejection for object_tree DoS payload, got: {err}"
+        );
+    }
 
     let expect_reject = |label: &str, state: NvidiaUpgradeState| {
         let res = NvidiaProxy::from_upgrade_state(
@@ -696,6 +867,71 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         extra_deps: Vec::new(),
     });
     expect_reject("RootClient object != client", s);
+
+    // 6b. Tightened cross-table validation: FD capabilities superset, GPU
+    // minor out-of-range or mismatched, non-RootClient missing parent, and
+    // Device/SubDevice virtual_gpu_index out of range.
+    let mut s = base.clone();
+    s.open_fds[0].capabilities = CapabilityMask(s.capabilities.0 | (1 << 30));
+    expect_reject("open_fd capabilities superset of proxy", s);
+
+    let mut s = base.clone();
+    s.open_fds.push(PassthroughFd {
+        guest_fd: GuestFd(5555),
+        broker_fd: BrokerFdId(5555),
+        device_kind: VirtualDeviceKind::NvidiaGpu { virtual_minor: 99 },
+        virtual_minor: 99,
+        capabilities: CapabilityMask::DEFAULT_COMPUTE,
+        open_flags: 0,
+        non_savable: false,
+    });
+    expect_reject("open_fd NvidiaGpu virtual_minor out of range", s);
+
+    let mut s = base.clone();
+    s.open_fds.push(PassthroughFd {
+        guest_fd: GuestFd(5556),
+        broker_fd: BrokerFdId(5556),
+        device_kind: VirtualDeviceKind::NvidiaGpu { virtual_minor: 0 },
+        virtual_minor: 1,
+        capabilities: CapabilityMask::DEFAULT_COMPUTE,
+        open_flags: 0,
+        non_savable: false,
+    });
+    expect_reject("open_fd NvidiaGpu virtual_minor mismatch", s);
+
+    let mut s = base.clone();
+    s.object_tree.entries.push(RmObjectSnapshotEntry {
+        client: RmClientHandle(c1),
+        object: RmObjectHandle(0x5001),
+        parent: None,
+        kind: RmObjectKind::ComputeContext,
+        extra_deps: Vec::new(),
+    });
+    expect_reject("non-RootClient with parent: None", s);
+
+    let mut s = base.clone();
+    s.object_tree.entries.push(RmObjectSnapshotEntry {
+        client: RmClientHandle(c1),
+        object: RmObjectHandle(0x5002),
+        parent: Some(RmObjectHandle(c1)),
+        kind: RmObjectKind::Device {
+            virtual_gpu_index: 99,
+        },
+        extra_deps: Vec::new(),
+    });
+    expect_reject("Device virtual_gpu_index out of range", s);
+
+    let mut s = base.clone();
+    s.object_tree.entries.push(RmObjectSnapshotEntry {
+        client: RmClientHandle(c1),
+        object: RmObjectHandle(0x5003),
+        parent: Some(RmObjectHandle(c1)),
+        kind: RmObjectKind::SubDevice {
+            virtual_gpu_index: 99,
+        },
+        extra_deps: Vec::new(),
+    });
+    expect_reject("SubDevice virtual_gpu_index out of range", s);
 
     // 7. uvm_sharing_added pointing to unknown FD or non-UVM FD or duplicate.
     let mut s = base.clone();

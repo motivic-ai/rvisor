@@ -1692,7 +1692,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         if self.passthrough.role() != crate::passthrough::BrokerRole::Active {
             return Err(PassthroughError::StandbyRoleViolation("ioctl"));
         }
-        let _in_flight = self.passthrough.in_flight_tracker().enter()?;
         let res = self.ioctl_inner(
             caller,
             guest_fd,
@@ -1773,6 +1772,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         let creates_state = is_state_creating_ioctl(request, device_kind);
         let _gate_guard = self.gate.enter_operation(helper_bypass, creates_state)?;
+        let _in_flight = self.passthrough.in_flight_tracker().enter()?;
 
         if caller == IoctlCaller::Guest
             && let Some(fd) = &entry
