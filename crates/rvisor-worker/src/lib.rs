@@ -52,7 +52,7 @@ pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
 };
-pub use net::NetConfig;
+pub use net::{EgressUplinkMode, NetConfig};
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{

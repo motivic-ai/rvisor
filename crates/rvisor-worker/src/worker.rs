@@ -883,9 +883,10 @@ impl WorkerShared {
             console
         };
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
+        // Before the failure report reaches the control plane, mirroring `record_sandbox_exit`.
+        self.detach_net(job_id);
         let _ = reply_writer.send(&failed_event, correlation_id);
         self.outbox_cv.notify_all();
-        self.detach_net(job_id);
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
