@@ -16,6 +16,7 @@
 //! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
 
 mod backend;
+mod console;
 pub mod cron;
 pub mod directory;
 pub mod functions;
@@ -164,6 +165,9 @@ pub struct ApiConfig {
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
     pub default_wait_timeout_ms: u64,
+    /// Key shared with workers (`--peer-key-file`) that signs console requests to their
+    /// `--listen` port; without one they are sent unsigned, which only a loopback worker serves.
+    pub peer_key: Option<Vec<u8>>,
     /// Accept `"tier":"batch"` creates. Off by default (interim rollout gate): turn it on only once
     /// every log replica, scheduler and API front runs a build at or after `c468eec`.
     pub enable_batch_tier: bool,
@@ -207,6 +211,7 @@ impl fmt::Debug for ApiConfig {
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
+            .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
             .field("enable_batch_tier", &self.enable_batch_tier)
             .finish()
     }
@@ -239,8 +244,15 @@ impl ApiConfig {
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+            peer_key: None,
             enable_batch_tier: false,
         }
+    }
+
+    /// Set the key shared with workers that signs console requests.
+    pub fn with_peer_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.peer_key = key;
+        self
     }
 
     /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
@@ -480,6 +492,11 @@ impl ApiServer {
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
+            attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            peer_key: config
+                .peer_key
+                .as_deref()
+                .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
         });
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
@@ -545,12 +562,16 @@ impl ApiServer {
                                     let _slot = ClientSlotGuard {
                                         active_clients: client_slots,
                                     };
-                                    http::serve_connection(
-                                        stream,
-                                        &client_stop,
-                                        request_read_timeout,
-                                        |req| dispatch_request(req, &client_state),
-                                    );
+                                    if let Some((upgrade, stream, buffered)) =
+                                        http::serve_connection(
+                                            stream,
+                                            &client_stop,
+                                            request_read_timeout,
+                                            |req| dispatch_request(req, &client_state),
+                                        )
+                                    {
+                                        console::relay(*upgrade, stream, buffered, &client_state);
+                                    }
                                 });
                             if spawn_res.is_err() {
                                 let (lock, cv) = &*accept_clients;
