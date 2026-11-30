@@ -37,6 +37,7 @@ pub mod recall;
 pub mod session;
 pub mod snapshot;
 pub mod transport;
+pub mod vfs;
 
 pub use cache::{ActiveFileLease, DirtyPage, InodeCacheEntry, PAGE_SIZE};
 pub use dir_lease::{DirLeaseConfig, DirLeaseManager, MAX_SERVER_DIR_BATCH_OPS, SnapshotDirLease};
@@ -65,6 +66,10 @@ pub use snapshot::{
 pub use transport::{
     BlobReader, BlobUploader, RelayVolumeTransport, RingVolumePeer, RingVolumeTransport,
     VolumeTransport,
+};
+pub use vfs::{
+    DEFAULT_VOLUME_FS_TYPE, VOLUME_FILE_KIND, VolumeFs, VolumeFsConfig, VolumeFsHandle,
+    VolumeFsRegistry, volume_err_to_errno,
 };
 
 /// Kernel lock level corresponding to directory-lease local metadata state.
