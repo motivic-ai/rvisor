@@ -2,11 +2,11 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{CreateMode, JobId};
+use rvisor_protocol::{Digest, JobId};
 use rvisor_rpc::edge::{
     self, ExecStreamChunk, ExecStreamRequest, GetSandboxRequest, ListSandboxesRequest,
-    METHOD_CREATE_SANDBOX, METHOD_GET_SANDBOX, METHOD_LIST_SANDBOXES, METHOD_TERMINATE_SANDBOX,
-    SandboxRecord, TerminateSandboxRequest,
+    METHOD_CREATE_SANDBOX, METHOD_GET_SANDBOX, METHOD_LIST_SANDBOXES, METHOD_RESTORE_SANDBOX,
+    METHOD_SNAPSHOT_SANDBOX, METHOD_TERMINATE_SANDBOX, SandboxRecord, TerminateSandboxRequest,
 };
 
 use crate::console::{AttachOptions, CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput};
@@ -19,13 +19,13 @@ use crate::ingress_certs::{
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::rpc::{
     RpcSettings, RpcTransport, info_from_create, info_from_record, is_rpc_url, proto_error,
-    terminate_outcome, to_rpc_preemption, to_rpc_tier,
+    terminate_outcome, to_rpc_preemption, to_rpc_snapshot_mode, to_rpc_tier,
 };
 use crate::types::{
-    AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
-    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY,
-    ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT,
-    ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
+    AliasBinding, AliasListResponse, ApiKeyMetadata, CreateMode, CreateSandboxRequest,
+    CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse,
+    ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL,
+    ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
     FrontendQuotasResponse, FrontendSandboxResponse, FrontendSandboxesResponse,
     FrontendWorkersResponse, HealthResponse, IngressLookupResponse, IngressRouteRecord,
     IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot,
@@ -371,31 +371,59 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes`
+    /// `POST /v1/sandboxes` (or `RVRP` `CreateSandbox` / `RestoreSandbox`).
     ///
     /// Automatically generates a fresh 16-byte `request_id` if none was set on `req`,
     /// sending it both in the JSON payload and as the `Idempotency-Key` header.
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
+        req.validate()?;
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
         if let Some(rpc) = &self.rpc
             && let Some(tier) = to_rpc_tier(req.tier)
-            && rpc_can_create(req)
         {
-            let body = edge::CreateSandboxRequest {
-                request_id,
-                spec_digest: req.spec_digest.unwrap_or_default(),
-                image_digest: req.image_digest.unwrap_or_default(),
-                tier,
-                preemption: to_rpc_preemption(req.preemption_outcome),
-                wait_ready: req.wait_ready.unwrap_or(false),
-                cpu_millis: req.cpu_millis.unwrap_or(0),
-                memory_mib: req.memory_mib.unwrap_or(0),
-                name: String::new(),
+            if rpc_can_create(req) {
+                let body = edge::CreateSandboxRequest {
+                    request_id,
+                    spec_digest: req.spec_digest.unwrap_or_default(),
+                    image_digest: req.image_digest.unwrap_or_default(),
+                    tier,
+                    preemption: to_rpc_preemption(req.preemption_outcome),
+                    wait_ready: req.wait_ready.unwrap_or(false),
+                    cpu_millis: req.cpu_millis.unwrap_or(0),
+                    memory_mib: req.memory_mib.unwrap_or(0),
+                    name: req.name.clone().unwrap_or_default(),
+                }
+                .encode();
+                let raw = rpc.call(METHOD_CREATE_SANDBOX, &body, "CreateSandbox")?;
+                let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
+                return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
             }
-            .encode();
-            let raw = rpc.call(METHOD_CREATE_SANDBOX, &body, "CreateSandbox")?;
-            let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-            return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+            if rpc_can_restore(req) {
+                let (mode, job_id) = match req.mode {
+                    CreateMode::Clone => (edge::RestoreMode::Clone, JobId::ZERO),
+                    CreateMode::Resume => {
+                        (edge::RestoreMode::Resume, req.job_id.unwrap_or(JobId::ZERO))
+                    }
+                    CreateMode::Create => unreachable!(),
+                };
+                let body = edge::RestoreSandboxRequest {
+                    request_id,
+                    manifest_digest: req.manifest_digest.unwrap_or_default(),
+                    mode,
+                    job_shard: job_id.shard,
+                    job_seq: job_id.sequence,
+                    tier,
+                    preemption: to_rpc_preemption(req.preemption_outcome),
+                    wait_ready: req.wait_ready.unwrap_or(false),
+                    cpu_millis: req.cpu_millis.unwrap_or(0),
+                    memory_mib: req.memory_mib.unwrap_or(0),
+                    name: req.name.clone().unwrap_or_default(),
+                }
+                .encode();
+                let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
+                let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
+                return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+            }
         }
         let idempotency_key = encode_hex(&request_id);
         let payload = req.to_json_value(request_id)?.to_json_string();
@@ -413,6 +441,24 @@ impl Client {
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         parse_sandbox_response(&resp)
+    }
+
+    /// Create a new sandbox cloned from `manifest_digest` (`mode="clone"`).
+    pub fn clone_sandbox(&self, manifest_digest: Digest) -> Result<SandboxInfo> {
+        self.create_sandbox(&CreateSandboxRequest::clone_from(manifest_digest))
+    }
+
+    /// Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
+    pub fn resume_sandbox(
+        &self,
+        id: JobId,
+        manifest_digest: Option<Digest>,
+    ) -> Result<SandboxInfo> {
+        let mut req = CreateSandboxRequest::resume(id);
+        if let Some(d) = manifest_digest {
+            req.manifest_digest = Some(d);
+        }
+        self.create_sandbox(&req)
     }
 
     /// `GET /v1/sandboxes/<shard>:<sequence>`
@@ -633,8 +679,36 @@ impl Client {
         ExecResponse::from_json_value(&val)
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/snapshot` (M2+; returns [`Error::NotImplemented`] on `501`).
+    /// `POST /v1/sandboxes/<shard>:<sequence>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
     pub fn snapshot_sandbox(&self, id: JobId, req: &SnapshotRequest) -> Result<SnapshotResponse> {
+        if let Some(rpc) = &self.rpc {
+            if let Some(rpc_mode) = to_rpc_snapshot_mode(req.mode) {
+                let body = edge::SnapshotSandboxRequest {
+                    job_shard: id.shard,
+                    job_seq: id.sequence,
+                    mode: rpc_mode,
+                }
+                .encode();
+                let raw = rpc.call(METHOD_SNAPSHOT_SANDBOX, &body, "SnapshotSandbox")?;
+                let resp = edge::SnapshotSandboxResponse::decode(&raw).map_err(proto_error)?;
+                let digest = encode_hex(&resp.manifest_digest);
+                return Ok(SnapshotResponse {
+                    job_id: Some(JobId::new(resp.job_shard, resp.job_seq)),
+                    mode: Some(req.mode),
+                    snapshot_id: digest.clone(),
+                    manifest_digest: digest,
+                    captured_parts: Some(resp.captured_parts),
+                });
+            } else if self.http.is_none() {
+                return Err(Error::NotImplemented {
+                    path: "rvrp:SnapshotSandbox".into(),
+                    message: format!(
+                        "snapshot mode `{}` is not supported over RVRP",
+                        req.mode.as_str()
+                    ),
+                });
+            }
+        }
         let path = format!("/v1/sandboxes/{}/snapshot", format_job_id(id));
         let payload = req.to_json_value().to_json_string();
         let headers = [("Content-Type", "application/json")];
@@ -642,8 +716,13 @@ impl Client {
             .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200, 201])?;
-        let val = parse_json(resp.body_str()?.trim())?;
-        SnapshotResponse::from_json_value(&val)
+        let text = resp.body_str()?.trim();
+        if text.starts_with('{') {
+            let val = parse_json(text)?;
+            SnapshotResponse::from_json_value(&val)
+        } else {
+            SnapshotResponse::from_kv_text(text)
+        }
     }
 
     /// `POST /v1/sandboxes/<shard>:<sequence>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
@@ -1059,12 +1138,35 @@ impl Client {
     }
 }
 
-/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, deadline,
-/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP.
+/// `RVRP` `CreateSandbox` carries no resume/clone mode, manifest digest, shape class, deadline,
+/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP or
+/// route to `RestoreSandbox`.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
         && req.job_id.is_none()
         && req.manifest_digest.is_none()
+        && req.shape_class.is_none()
+        && req.deadline_unix_ms.is_none()
+        && req.within_ms.is_none()
+        && req.argv.is_none()
+        && req.env.is_none()
+        && req.tty.is_none()
+}
+
+/// `RVRP` `RestoreSandbox` handles `clone` and `resume` requests that carry a `manifest_digest`
+/// and no HTTP-only fields (`spec_digest`, `image_digest`, `image`, `shape_class`,
+/// `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`).
+fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
+    let valid_mode_and_id = match req.mode {
+        CreateMode::Clone => req.job_id.is_none(),
+        CreateMode::Resume => req.job_id.is_some_and(|id| !id.is_zero()),
+        CreateMode::Create => false,
+    };
+    valid_mode_and_id
+        && req.manifest_digest.is_some()
+        && req.spec_digest.is_none()
+        && req.image_digest.is_none()
+        && req.image.is_none()
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
         && req.within_ms.is_none()

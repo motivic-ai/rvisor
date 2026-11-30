@@ -21,7 +21,7 @@ use rvisor_rpc::{
 };
 
 use crate::error::{Error, Result};
-use crate::types::{SandboxExit, SandboxInfo, TerminateOutcome};
+use crate::types::{SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome};
 
 const MAX_POOL_SIZE: usize = 16;
 
@@ -305,6 +305,14 @@ pub(crate) const fn to_rpc_preemption(p: PreemptionOutcome) -> edge::PreemptionO
         PreemptionOutcome::Move => edge::PreemptionOutcome::Move,
         PreemptionOutcome::Stop => edge::PreemptionOutcome::Stop,
         PreemptionOutcome::Terminate => edge::PreemptionOutcome::Terminate,
+    }
+}
+
+pub(crate) const fn to_rpc_snapshot_mode(m: SnapshotMode) -> Option<edge::SnapshotMode> {
+    match m {
+        SnapshotMode::Fork => Some(edge::SnapshotMode::Fork),
+        SnapshotMode::Stop => Some(edge::SnapshotMode::Stop),
+        SnapshotMode::Template | SnapshotMode::Pass => None,
     }
 }
 
