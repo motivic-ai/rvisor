@@ -47,6 +47,7 @@ use rvisor_warden::live_stub_handover::{
 use rvisor_warden_snapshot::{
     CrashInjector, CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, ExternalFdKind,
     HandoverEnvelope, HandoverMessage, HandoverMetadata, HandoverTransport, LeaseFence,
+    TableImageDescriptor,
 };
 
 const PAGE: u64 = 4096;
@@ -127,10 +128,10 @@ fn init_guest_regs() -> TargetRegs {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        regs.x[0] = DATA_VA;
-        regs.x[1] = CANARY_A;
-        regs.x[2] = 0;
-        regs.x[4] = CANARY_B;
+        regs.pt.x[0] = DATA_VA;
+        regs.pt.x[1] = CANARY_A;
+        regs.pt.x[2] = 0;
+        regs.pt.x[4] = CANARY_B;
     }
     regs
 }
@@ -142,7 +143,7 @@ fn guest_counter(regs: &TargetRegs) -> u64 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        regs.x[2]
+        regs.pt.x[2]
     }
 }
 
@@ -162,7 +163,7 @@ fn assert_trap2_regs(regs: &TargetRegs) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        assert_eq!(regs.x[3], CANARY_A, "guest must read CANARY_A intact");
+        assert_eq!(regs.pt.x[3], CANARY_A, "guest must read CANARY_A intact");
     }
 }
 
@@ -798,7 +799,174 @@ fn live_stub_handover_malformed_envelope_and_abi_digest_rejections() {
         send_prepare_and_expect_green_reject(dup_fd_env, fds);
     }
 
-    // 5. ABI digest mismatch in `LiveStubExportV1`.
+    // 5. Unexpected non-empty `envelope.tables`.
+    {
+        let export_bytes = real_export.to_bytes();
+        let export_fd = create_payload_fd(&export_bytes).expect("create_payload_fd");
+        let table_fd = create_payload_fd(b"unexpected-table").expect("table fd");
+        let mut fds = vec![export_fd, table_fd];
+        let mut external_fds = Vec::new();
+        for idx in 0..LIVE_STUB_FD_COUNT {
+            let dummy = create_payload_fd(&[idx as u8]).expect("dummy fd");
+            let fd_index = fds.len() as u32;
+            fds.push(dummy);
+            external_fds.push(ExternalFdDescriptor {
+                kind: ExternalFdKind::CustomPipe,
+                logical_id: idx as u32,
+                label: EXTERNAL_FD_LABEL_LIVE_STUB_FD.to_owned(),
+                fd_index,
+            });
+        }
+        let unexpected_tables_env = HandoverEnvelope {
+            metadata: base_metadata(4005),
+            tables: vec![TableImageDescriptor {
+                table_name: "Task".to_owned(),
+                schema_epoch: 1,
+                schema_digest: 0x1234,
+                byte_len: 16,
+                fd_index: 1,
+            }],
+            extents: vec![ExtentPayloadDescriptor {
+                object_id: real_export.old_space_id,
+                label: EXTENT_LABEL_LIVE_STUB_EXPORT.to_owned(),
+                byte_len: export_bytes.len() as u64,
+                fd_index: 0,
+                sha256: None,
+            }],
+            external_fds,
+            manifest_id: None,
+            inline_payload: valid_inline.clone(),
+            expected_fd_count: fds.len() as u32,
+        };
+        send_prepare_and_expect_green_reject(unexpected_tables_env, fds);
+    }
+
+    // 6. Unknown extent label alongside the required `live_stub_export_v1` extent.
+    {
+        let export_bytes = real_export.to_bytes();
+        let export_fd = create_payload_fd(&export_bytes).expect("create_payload_fd");
+        let extra_extent_fd = create_payload_fd(b"extra-extent").expect("extra extent fd");
+        let mut fds = vec![export_fd, extra_extent_fd];
+        let mut external_fds = Vec::new();
+        for idx in 0..LIVE_STUB_FD_COUNT {
+            let dummy = create_payload_fd(&[idx as u8]).expect("dummy fd");
+            let fd_index = fds.len() as u32;
+            fds.push(dummy);
+            external_fds.push(ExternalFdDescriptor {
+                kind: ExternalFdKind::CustomPipe,
+                logical_id: idx as u32,
+                label: EXTERNAL_FD_LABEL_LIVE_STUB_FD.to_owned(),
+                fd_index,
+            });
+        }
+        let unknown_extent_env = HandoverEnvelope {
+            metadata: base_metadata(4006),
+            tables: Vec::new(),
+            extents: vec![
+                ExtentPayloadDescriptor {
+                    object_id: real_export.old_space_id,
+                    label: EXTENT_LABEL_LIVE_STUB_EXPORT.to_owned(),
+                    byte_len: export_bytes.len() as u64,
+                    fd_index: 0,
+                    sha256: None,
+                },
+                ExtentPayloadDescriptor {
+                    object_id: 99,
+                    label: "unknown_extent_label".to_owned(),
+                    byte_len: 12,
+                    fd_index: 1,
+                    sha256: None,
+                },
+            ],
+            external_fds,
+            manifest_id: None,
+            inline_payload: valid_inline.clone(),
+            expected_fd_count: fds.len() as u32,
+        };
+        send_prepare_and_expect_green_reject(unknown_extent_env, fds);
+    }
+
+    // 7. Unknown external FD label alongside the required `live_stub_fd` descriptors.
+    {
+        let export_bytes = real_export.to_bytes();
+        let export_fd = create_payload_fd(&export_bytes).expect("create_payload_fd");
+        let mut fds = vec![export_fd];
+        let mut external_fds = Vec::new();
+        for idx in 0..LIVE_STUB_FD_COUNT {
+            let dummy = create_payload_fd(&[idx as u8]).expect("dummy fd");
+            let fd_index = fds.len() as u32;
+            fds.push(dummy);
+            external_fds.push(ExternalFdDescriptor {
+                kind: ExternalFdKind::CustomPipe,
+                logical_id: idx as u32,
+                label: EXTERNAL_FD_LABEL_LIVE_STUB_FD.to_owned(),
+                fd_index,
+            });
+        }
+        let extra_ext_fd = create_payload_fd(b"extra-ext-fd").expect("extra ext fd");
+        let extra_fd_index = fds.len() as u32;
+        fds.push(extra_ext_fd);
+        external_fds.push(ExternalFdDescriptor {
+            kind: ExternalFdKind::CustomPipe,
+            logical_id: 0,
+            label: "unknown_external_fd_label".to_owned(),
+            fd_index: extra_fd_index,
+        });
+        let unknown_ext_fd_env = HandoverEnvelope {
+            metadata: base_metadata(4007),
+            tables: Vec::new(),
+            extents: vec![ExtentPayloadDescriptor {
+                object_id: real_export.old_space_id,
+                label: EXTENT_LABEL_LIVE_STUB_EXPORT.to_owned(),
+                byte_len: export_bytes.len() as u64,
+                fd_index: 0,
+                sha256: None,
+            }],
+            external_fds,
+            manifest_id: None,
+            inline_payload: valid_inline.clone(),
+            expected_fd_count: fds.len() as u32,
+        };
+        send_prepare_and_expect_green_reject(unknown_ext_fd_env, fds);
+    }
+
+    // 8. Unconsumed trailing FD in `fd_slots`.
+    {
+        let export_bytes = real_export.to_bytes();
+        let export_fd = create_payload_fd(&export_bytes).expect("create_payload_fd");
+        let mut fds = vec![export_fd];
+        let mut external_fds = Vec::new();
+        for idx in 0..LIVE_STUB_FD_COUNT {
+            let dummy = create_payload_fd(&[idx as u8]).expect("dummy fd");
+            let fd_index = fds.len() as u32;
+            fds.push(dummy);
+            external_fds.push(ExternalFdDescriptor {
+                kind: ExternalFdKind::CustomPipe,
+                logical_id: idx as u32,
+                label: EXTERNAL_FD_LABEL_LIVE_STUB_FD.to_owned(),
+                fd_index,
+            });
+        }
+        fds.push(create_payload_fd(b"unreferenced-fd").expect("unreferenced fd"));
+        let unconsumed_fd_env = HandoverEnvelope {
+            metadata: base_metadata(4008),
+            tables: Vec::new(),
+            extents: vec![ExtentPayloadDescriptor {
+                object_id: real_export.old_space_id,
+                label: EXTENT_LABEL_LIVE_STUB_EXPORT.to_owned(),
+                byte_len: export_bytes.len() as u64,
+                fd_index: 0,
+                sha256: None,
+            }],
+            external_fds,
+            manifest_id: None,
+            inline_payload: valid_inline.clone(),
+            expected_fd_count: fds.len() as u32,
+        };
+        send_prepare_and_expect_green_reject(unconsumed_fd_env, fds);
+    }
+
+    // 9. ABI digest mismatch in `LiveStubExportV1`.
     {
         real_export.stub_abi_digest[0] ^= 0xFF;
         let bad_digest_bytes = real_export.to_bytes();
@@ -819,7 +987,7 @@ fn live_stub_handover_malformed_envelope_and_abi_digest_rejections() {
             });
         }
         let bad_digest_env = HandoverEnvelope {
-            metadata: base_metadata(4005),
+            metadata: base_metadata(4009),
             tables: Vec::new(),
             extents: vec![ExtentPayloadDescriptor {
                 object_id: real_export.old_space_id,

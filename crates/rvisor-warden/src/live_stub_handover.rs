@@ -755,6 +755,12 @@ pub fn handover_live_stub_green(
                     fds.len()
                 )));
             }
+            if !envelope.tables.is_empty() {
+                return Err(HandoverError::InvalidEnvelope(format!(
+                    "unexpected non-empty tables in live stub handover envelope ({} table descriptors)",
+                    envelope.tables.len()
+                )));
+            }
 
             let inline_meta = LiveStubHandoverInlineMeta::decode(&envelope.inline_payload)?;
             if inline_meta.stub_fd_count as usize != LIVE_STUB_FD_COUNT {
@@ -766,11 +772,15 @@ pub fn handover_live_stub_green(
 
             let mut fd_slots: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
 
-            // 1. Read and decode the `LiveStubExportV1` extent payload.
+            // 1. Read and decode the `LiveStubExportV1` extent payload (rejecting any
+            //    unknown extent labels fail-closed).
             let mut export_bytes_opt: Option<Vec<u8>> = None;
             for desc in &envelope.extents {
                 if desc.label != EXTENT_LABEL_LIVE_STUB_EXPORT {
-                    continue;
+                    return Err(HandoverError::InvalidEnvelope(format!(
+                        "unexpected extent label `{}` in live stub handover envelope",
+                        desc.label
+                    )));
                 }
                 if export_bytes_opt.is_some() {
                     return Err(HandoverError::InvalidEnvelope(format!(
@@ -810,44 +820,105 @@ pub fn handover_live_stub_green(
             }
             self.old_space_id = Some(SpaceId(export.old_space_id));
 
-            // 2. Collect exported live stub FDs in exact `0..LIVE_STUB_FD_COUNT` order.
+            // 2. Collect exported live stub FDs, optional `LinuxHost` fd-backed regions,
+            //    and optional `BackingRegistry` device FDs in a single fail-closed pass
+            //    rejecting any unknown external FD label.
             let mut stub_fd_slots: Vec<Option<OwnedFd>> =
                 (0..LIVE_STUB_FD_COUNT).map(|_| None).collect();
             let mut seen_stub_logical_ids = BTreeSet::new();
+            let mut region_fds: BTreeMap<u32, OwnedFd> = BTreeMap::new();
+            let mut seen_device_ids = BTreeSet::new();
+            let mut device_fds: Vec<(u32, OwnedFd)> = Vec::new();
+
             for ext in &envelope.external_fds {
-                if ext.label != EXTERNAL_FD_LABEL_LIVE_STUB_FD {
-                    continue;
+                match ext.label.as_str() {
+                    EXTERNAL_FD_LABEL_LIVE_STUB_FD => {
+                        if ext.kind != ExternalFdKind::CustomPipe {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "unexpected ExternalFdKind {:?} for `{EXTERNAL_FD_LABEL_LIVE_STUB_FD}`",
+                                ext.kind
+                            )));
+                        }
+                        if !seen_stub_logical_ids.insert(ext.logical_id) {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "duplicate live stub FD logical_id {}",
+                                ext.logical_id
+                            )));
+                        }
+                        let slot_idx = ext.logical_id as usize;
+                        if slot_idx >= LIVE_STUB_FD_COUNT {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "live stub FD logical_id {} out of range 0..{LIVE_STUB_FD_COUNT}",
+                                ext.logical_id
+                            )));
+                        }
+                        let fd = fd_slots
+                            .get_mut(ext.fd_index as usize)
+                            .and_then(Option::take)
+                            .ok_or_else(|| {
+                                HandoverError::InvalidEnvelope(format!(
+                                    "missing live stub fd_index {}",
+                                    ext.fd_index
+                                ))
+                            })?;
+                        stub_fd_slots[slot_idx] = Some(fd);
+                    }
+                    EXTERNAL_FD_LABEL_BACKING_REGION => {
+                        if ext.kind != ExternalFdKind::CustomPipe {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "unexpected ExternalFdKind {:?} for `{EXTERNAL_FD_LABEL_BACKING_REGION}`",
+                                ext.kind
+                            )));
+                        }
+                        if region_fds.contains_key(&ext.logical_id) {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "duplicate backing region logical_id {}",
+                                ext.logical_id
+                            )));
+                        }
+                        let fd = fd_slots
+                            .get_mut(ext.fd_index as usize)
+                            .and_then(Option::take)
+                            .ok_or_else(|| {
+                                HandoverError::InvalidEnvelope(format!(
+                                    "missing backing region fd_index {}",
+                                    ext.fd_index
+                                ))
+                            })?;
+                        region_fds.insert(ext.logical_id, fd);
+                    }
+                    EXTERNAL_FD_LABEL_BACKING_DEVICE => {
+                        if ext.kind != ExternalFdKind::CustomPipe {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "unexpected ExternalFdKind {:?} for `{EXTERNAL_FD_LABEL_BACKING_DEVICE}`",
+                                ext.kind
+                            )));
+                        }
+                        if !seen_device_ids.insert(ext.logical_id) {
+                            return Err(HandoverError::InvalidEnvelope(format!(
+                                "duplicate backing device logical_id {}",
+                                ext.logical_id
+                            )));
+                        }
+                        let fd = fd_slots
+                            .get_mut(ext.fd_index as usize)
+                            .and_then(Option::take)
+                            .ok_or_else(|| {
+                                HandoverError::InvalidEnvelope(format!(
+                                    "missing backing device fd_index {}",
+                                    ext.fd_index
+                                ))
+                            })?;
+                        device_fds.push((ext.logical_id, fd));
+                    }
+                    other => {
+                        return Err(HandoverError::InvalidEnvelope(format!(
+                            "unexpected external FD label `{other}` in live stub handover envelope"
+                        )));
+                    }
                 }
-                if ext.kind != ExternalFdKind::CustomPipe {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "unexpected ExternalFdKind {:?} for `{EXTERNAL_FD_LABEL_LIVE_STUB_FD}`",
-                        ext.kind
-                    )));
-                }
-                if !seen_stub_logical_ids.insert(ext.logical_id) {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "duplicate live stub FD logical_id {}",
-                        ext.logical_id
-                    )));
-                }
-                let slot_idx = ext.logical_id as usize;
-                if slot_idx >= LIVE_STUB_FD_COUNT {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "live stub FD logical_id {} out of range 0..{LIVE_STUB_FD_COUNT}",
-                        ext.logical_id
-                    )));
-                }
-                let fd = fd_slots
-                    .get_mut(ext.fd_index as usize)
-                    .and_then(Option::take)
-                    .ok_or_else(|| {
-                        HandoverError::InvalidEnvelope(format!(
-                            "missing live stub fd_index {}",
-                            ext.fd_index
-                        ))
-                    })?;
-                stub_fd_slots[slot_idx] = Some(fd);
             }
+
             if seen_stub_logical_ids.len() != LIVE_STUB_FD_COUNT {
                 return Err(HandoverError::InvalidEnvelope(format!(
                     "live stub FD count mismatch: expected {LIVE_STUB_FD_COUNT}, envelope carries {}",
@@ -866,35 +937,6 @@ pub fn handover_live_stub_green(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
-            // 3. Collect and import optional `LinuxHost` fd-backed regions.
-            let mut region_fds: BTreeMap<u32, OwnedFd> = BTreeMap::new();
-            for ext in &envelope.external_fds {
-                if ext.label != EXTERNAL_FD_LABEL_BACKING_REGION {
-                    continue;
-                }
-                if ext.kind != ExternalFdKind::CustomPipe {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "unexpected ExternalFdKind {:?} for `{EXTERNAL_FD_LABEL_BACKING_REGION}`",
-                        ext.kind
-                    )));
-                }
-                if region_fds.contains_key(&ext.logical_id) {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "duplicate backing region logical_id {}",
-                        ext.logical_id
-                    )));
-                }
-                let fd = fd_slots
-                    .get_mut(ext.fd_index as usize)
-                    .and_then(Option::take)
-                    .ok_or_else(|| {
-                        HandoverError::InvalidEnvelope(format!(
-                            "missing backing region fd_index {}",
-                            ext.fd_index
-                        ))
-                    })?;
-                region_fds.insert(ext.logical_id, fd);
-            }
             if region_fds.len() != inline_meta.regions.len() {
                 return Err(HandoverError::InvalidEnvelope(format!(
                     "backing region FD count mismatch: inline metadata declares {}, envelope carries {}",
@@ -903,41 +945,19 @@ pub fn handover_live_stub_green(
                 )));
             }
 
-            // 4. Collect optional `BackingRegistry` device FDs.
-            let mut seen_device_ids = BTreeSet::new();
-            let mut device_fds: Vec<(u32, OwnedFd)> = Vec::new();
-            for ext in &envelope.external_fds {
-                if ext.label != EXTERNAL_FD_LABEL_BACKING_DEVICE {
-                    continue;
-                }
-                if ext.kind != ExternalFdKind::CustomPipe {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "unexpected ExternalFdKind {:?} for `{EXTERNAL_FD_LABEL_BACKING_DEVICE}`",
-                        ext.kind
-                    )));
-                }
-                if !seen_device_ids.insert(ext.logical_id) {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "duplicate backing device logical_id {}",
-                        ext.logical_id
-                    )));
-                }
-                let fd = fd_slots
-                    .get_mut(ext.fd_index as usize)
-                    .and_then(Option::take)
-                    .ok_or_else(|| {
-                        HandoverError::InvalidEnvelope(format!(
-                            "missing backing device fd_index {}",
-                            ext.fd_index
-                        ))
-                    })?;
-                device_fds.push((ext.logical_id, fd));
-            }
             if device_fds.len() != inline_meta.device_fd_count as usize {
                 return Err(HandoverError::InvalidEnvelope(format!(
                     "backing device FD count mismatch: inline metadata declares {}, envelope carries {}",
                     inline_meta.device_fd_count,
                     device_fds.len()
+                )));
+            }
+
+            // 3. Verify every transferred FD in `fd_slots` was consumed.
+            if !fd_slots.iter().all(Option::is_none) {
+                let unconsumed = fd_slots.iter().filter(|slot| slot.is_some()).count();
+                return Err(HandoverError::InvalidEnvelope(format!(
+                    "live stub handover envelope left {unconsumed} unconsumed FD(s)"
                 )));
             }
 
