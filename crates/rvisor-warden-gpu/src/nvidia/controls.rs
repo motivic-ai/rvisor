@@ -23,12 +23,14 @@ use crate::abi::structs::{
     Nv0000CtrlGpuGetProbedIdsParamsV580, Nv0000CtrlGpuGetUuidFromGpuIdParams,
     Nv0000CtrlGpuGetUuidInfoParams, Nv0000CtrlGpuQueryDrainStateParams,
     Nv0000CtrlGpuWaitAttachIdParams, Nv0000CtrlSystemGetBuildVersionParams,
-    Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000SyncGpuBoostGroupConfig,
-    Nv0000SyncGpuBoostGroupInfoParams, Nv0041CtrlGetSurfaceInfoParams,
-    Nv0080CtrlFifoGetChannellistParams, Nv0080CtrlGpuGetClasslistParams,
-    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlBusGetInfoV2Params,
-    Nv2080CtrlFifoDisableChannelsParams, Nv2080CtrlGpuGetGidInfoParams, Nv2080CtrlGpuGetIdParams,
-    Nv2080CtrlGrGetInfoParams, Nvos54Parameters, NvxxxxCtrlXxxInfo,
+    Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000CtrlSystemGetP2pCapsParams,
+    Nv0000SyncGpuBoostGroupConfig, Nv0000SyncGpuBoostGroupInfoParams,
+    Nv0041CtrlGetSurfaceInfoParams, Nv0080CtrlFifoGetChannellistParams,
+    Nv0080CtrlGpuGetClasslistParams, Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams,
+    Nv2080CtrlBusGetInfoV2Params, Nv2080CtrlFifoDisableChannelsParams,
+    Nv2080CtrlGpuExecRegOpsParams, Nv2080CtrlGpuGetGidInfoParams, Nv2080CtrlGpuGetIdParams,
+    Nv2080CtrlGpuRegOp, Nv2080CtrlGrGetInfoParams, Nvc637CtrlGetUuidParams,
+    Nvc638CtrlGetUuidParams, Nvos54Parameters, NvxxxxCtrlXxxInfo,
 };
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
@@ -94,6 +96,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         };
         let r = match p.cmd {
             c::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS => self.attached_ids(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS => self.device_ids(&call, mem),
             c::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => self.probed_ids(&call, mem),
             c::NV0000_CTRL_CMD_GPU_GET_ID_INFO => self.id_info(&call, mem),
             c::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => self.id_info_v2(&call, mem),
@@ -150,9 +153,27 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             c::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => self.build_version(&call, mem),
             c::NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO => self.boost_groups(&call, mem),
             c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => self.active_devices(&call, mem),
+            c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS => self.p2p_caps(&call, mem),
             c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX => self.p2p_matrix(&call, mem),
+            c::NV2080_CTRL_CMD_GPU_EXEC_REG_OPS => self.exec_reg_ops(&call, mem),
             c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS => self.nvlink_status(&call, mem),
             c::NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO => self.fabric_probe(&call, mem),
+            c::NVC637_CTRL_CMD_GET_UUID => self.mig_get_uuid(
+                &call,
+                mem,
+                Nvc637CtrlGetUuidParams::C_NAME,
+                Nvc637CtrlGetUuidParams::SIZE,
+                offset_of!(Nvc637CtrlGetUuidParams, uuid),
+                offset_of!(Nvc637CtrlGetUuidParams, uuid_str),
+            ),
+            c::NVC638_CTRL_CMD_GET_UUID => self.mig_get_uuid(
+                &call,
+                mem,
+                Nvc638CtrlGetUuidParams::C_NAME,
+                Nvc638CtrlGetUuidParams::SIZE,
+                offset_of!(Nvc638CtrlGetUuidParams, uuid),
+                offset_of!(Nvc638CtrlGetUuidParams, uuid_str),
+            ),
             // The subdevice's GPU id, shown virtual.
             c::NV2080_CTRL_CMD_GPU_GET_ID => {
                 type P = Nv2080CtrlGpuGetIdParams;
@@ -365,6 +386,36 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         self.run_nested(call, mem, Ok(guest), |out| {
             let v = self.virtual_ids(&ids(out));
             put_ids(out, &v);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS`: 32-bit device-instance mask filtered to the
+    /// sandbox's assigned virtual device instances `0..N`.
+    fn device_ids<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        let guest = self.control_params(call, mem, "NV0000_CTRL_GPU_GET_DEVICE_IDS_PARAMS", 4)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let host_mask = u32_at(out, 0);
+            let mut guest_mask = 0u32;
+            if host_mask != 0 {
+                let instances = self
+                    .device_instances
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for g in &self.assigned_gpus {
+                    if g.virtual_index >= 32 {
+                        continue;
+                    }
+                    let present = match instances.get(&g.virtual_index).copied() {
+                        Some(host_inst) => host_inst < 32 && (host_mask & (1u32 << host_inst)) != 0,
+                        None => true,
+                    };
+                    if present {
+                        guest_mask |= 1u32 << g.virtual_index;
+                    }
+                }
+            }
+            put_u32(out, 0, guest_mask);
             Ok(0)
         })
     }
@@ -692,6 +743,204 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 out[base + i * D::SIZE..base + (i + 1) * D::SIZE].copy_from_slice(d);
             }
             put_u32(out, offset_of!(P, num_devices), kept.len() as u32);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS`: translates `gpuIds[0..gpuCount]` to host GPU
+    /// IDs and stages the optional `busPeerIds` and `busEgmPeerIds` `gpuCount x gpuCount`
+    /// output arrays. gVisor `frontend.go` `ctrlClientSystemGetP2PCaps`.
+    fn p2p_caps<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlSystemGetP2pCapsParams;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        let q = P::from_bytes(&guest).map_err(super::staged::abi_err)?;
+        let count = q.gpu_count as usize;
+        if count > q.gpu_ids.len() {
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_INVALID_ARGUMENT);
+        }
+        let ids_off = offset_of!(P, gpu_ids);
+        let mut nested = guest.clone();
+        for i in 0..count {
+            let off = ids_off + 4 * i;
+            match self.by_virtual_id(u32_at(&guest, off)) {
+                Ok(g) => put_u32(&mut nested, off, g.host_gpu_id),
+                Err(status) => return self.control_status(call.addr, mem, call.primary, status),
+            }
+        }
+        let peer_bytes = count * count * 4;
+        let ptr_fields = [offset_of!(P, bus_peer_ids), offset_of!(P, bus_egm_peer_ids)];
+        let mut block = StagedBlock::new(call.primary.to_vec());
+        let at = block.push(PARAMS_OFF, &nested);
+        let mut arrays = Vec::new();
+        for &field in &ptr_fields {
+            let ptr = read_u64(&guest, field);
+            if ptr == 0 || peer_bytes == 0 {
+                block.bytes[at + field..at + field + 8].fill(0);
+                continue;
+            }
+            let buf = read_guest(mem, ptr, peer_bytes)?;
+            arrays.push((ptr, block.push(at + field, &buf)));
+        }
+        let ret = self
+            .passthrough
+            .dispatch_block(call.fd, call.request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if u32_at(&block.bytes, STATUS_OFF) == 0 {
+            for &(ptr, off) in &arrays {
+                mem.write_bytes(ptr, &block.bytes[off..off + peer_bytes])?;
+            }
+            let mut out = block.bytes[at..at + P::SIZE].to_vec();
+            let ids_len = 4 * q.gpu_ids.len();
+            out[ids_off..ids_off + ids_len].copy_from_slice(&guest[ids_off..ids_off + ids_len]);
+            for &field in &ptr_fields {
+                out[field..field + 8].copy_from_slice(&guest[field..field + 8]);
+            }
+            mem.write_bytes(call.p.params.0, &out)?;
+        }
+        mem.write_bytes(call.addr, &block.bytes[..call.primary.len()])?;
+        Ok(ret)
+    }
+
+    /// `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS` (`PROFILING` capability): stages `regOps`
+    /// (`regOpCount` entries of `NV2080_CTRL_GPU_REG_OP`) and validates that
+    /// `hClientTarget`, when non-zero, belongs to this sandbox.
+    fn exec_reg_ops<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv2080CtrlGpuExecRegOpsParams;
+        if call.spec.struct_name() != Some(P::C_NAME) {
+            return Err(invalid(format!(
+                "{}: ABI table struct {:?} does not match {}",
+                call.spec.name(),
+                call.spec.struct_name(),
+                P::C_NAME
+            )));
+        }
+        if call.p.params_size as usize != P::SIZE || call.p.params.0 == 0 {
+            return Err(invalid(format!(
+                "{}: paramsSize {} must be {}, with parameters",
+                call.spec.name(),
+                call.p.params_size,
+                P::SIZE
+            )));
+        }
+        let guest = read_guest(mem, call.p.params.0, P::SIZE)?;
+        let q = P::from_bytes(&guest).map_err(super::staged::abi_err)?;
+        if q.h_client_target.0 != 0 {
+            self.require_client(q.h_client_target.0)?;
+        }
+        let cap = (call.spec.max_payload as usize).min(crate::abi::MAX_IOCTL_PAYLOAD_SIZE as usize);
+        let Some(bytes) = (q.reg_op_count as usize).checked_mul(Nv2080CtrlGpuRegOp::SIZE) else {
+            self.record_denied(super::DeniedCall::Control(call.p.cmd));
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_INVALID_ARGUMENT);
+        };
+        if bytes > cap {
+            self.record_denied(super::DeniedCall::Control(call.p.cmd));
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_INVALID_ARGUMENT);
+        }
+        if bytes > 0 && q.reg_ops.0 == 0 {
+            return Err(invalid(
+                "NV2080_CTRL_CMD_GPU_EXEC_REG_OPS: null regOps with non-zero regOpCount".into(),
+            ));
+        }
+        let reg_ops_off = offset_of!(P, reg_ops);
+        let mut block = StagedBlock::new(call.primary.to_vec());
+        let at = block.push(PARAMS_OFF, &guest);
+        let staged_ops = if bytes == 0 {
+            block.bytes[at + reg_ops_off..at + reg_ops_off + 8].fill(0);
+            None
+        } else {
+            let buf = read_guest(mem, q.reg_ops.0, bytes)?;
+            Some(block.push(at + reg_ops_off, &buf))
+        };
+        let ret = self
+            .passthrough
+            .dispatch_block(call.fd, call.request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if u32_at(&block.bytes, STATUS_OFF) == 0 {
+            if let Some(off) = staged_ops {
+                mem.write_bytes(q.reg_ops.0, &block.bytes[off..off + bytes])?;
+            }
+            let mut out = block.bytes[at..at + P::SIZE].to_vec();
+            out[reg_ops_off..reg_ops_off + 8].copy_from_slice(&guest[reg_ops_off..reg_ops_off + 8]);
+            mem.write_bytes(call.p.params.0, &out)?;
+        }
+        mem.write_bytes(call.addr, &block.bytes[..call.primary.len()])?;
+        Ok(ret)
+    }
+
+    /// `NVC637_CTRL_CMD_GET_UUID` / `NVC638_CTRL_CMD_GET_UUID` (`MIG` capability):
+    /// verifies the target object is a tracked MIG GI/CI subscription on an assigned MIG
+    /// slice and rewrites the returned binary and string UUIDs to the assigned `mig_uuid`.
+    fn mig_get_uuid<M: GuestMemory>(
+        &self,
+        call: &Call<'_>,
+        mem: &M,
+        c_name: &str,
+        size: usize,
+        uuid_off: usize,
+        uuid_str_off: usize,
+    ) -> Result<i32> {
+        let guest = self.control_params(call, mem, c_name, size)?;
+        let is_ci = call.p.cmd == c::NVC638_CTRL_CMD_GET_UUID;
+        let mig_uuid = self
+            .with_object_tree(|t| {
+                let obj = t.get(
+                    RmClientHandle(call.p.h_client.0),
+                    RmObjectHandle(call.p.h_object.0),
+                )?;
+                let RmObjectKind::MigPartitionRef { gi_id, ci_id } = obj.kind else {
+                    return None;
+                };
+                if is_ci != (ci_id != u32::MAX) {
+                    return None;
+                }
+                let subdev_slot = if is_ci {
+                    let gi_node = t.get_by_slot(obj.parent?)?;
+                    if !matches!(gi_node.kind, RmObjectKind::MigPartitionRef { .. }) {
+                        return None;
+                    }
+                    gi_node.parent?
+                } else {
+                    obj.parent?
+                };
+                let RmObjectKind::SubDevice { virtual_gpu_index } =
+                    t.get_by_slot(subdev_slot)?.kind
+                else {
+                    return None;
+                };
+                Some((virtual_gpu_index, gi_id, ci_id))
+            })
+            .and_then(|(gpu_idx, gi_id, ci_id)| {
+                let mig = self
+                    .assigned_gpus
+                    .get(gpu_idx as usize)?
+                    .mig_slice
+                    .as_ref()?;
+                if mig.gi_id != gi_id || (is_ci && mig.ci_id != ci_id) {
+                    return None;
+                }
+                Some(mig.mig_uuid)
+            });
+        let Some(mig_uuid) = mig_uuid else {
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_OBJECT_NOT_FOUND);
+        };
+        self.run_nested(call, mem, Ok(guest), |out| {
+            out[uuid_off..uuid_off + 16].copy_from_slice(&mig_uuid.0);
+            let prefix = if out[uuid_str_off..].starts_with(b"GPU-") {
+                "GPU-"
+            } else {
+                "MIG-"
+            };
+            let formatted = mig_uuid.to_string();
+            let suffix = formatted.strip_prefix("GPU-").unwrap_or(&formatted);
+            let text = format!("{prefix}{suffix}");
+            let str_slice = &mut out[uuid_str_off..uuid_str_off + 41];
+            str_slice.fill(0);
+            let copy_len = text.len().min(40);
+            str_slice[..copy_len].copy_from_slice(&text.as_bytes()[..copy_len]);
             Ok(0)
         })
     }

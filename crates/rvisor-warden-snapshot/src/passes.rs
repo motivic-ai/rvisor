@@ -431,11 +431,24 @@ impl PassScheduler {
         now_ns: u64,
         execute_pass: impl FnOnce(SnapshotMode) -> Result<CommittedSnapshot, SnapshotError>,
     ) -> Result<Option<PassMetrics>, SnapshotError> {
+        self.maybe_run_pass_with_mode(now_ns, None, execute_pass)
+    }
+
+    /// Like [`Self::maybe_run_pass`], with an optional `force_mode` override
+    /// (for example `Some(SnapshotMode::Full)` on the initial baseline pass) so
+    /// `consecutive_deltas` and the recorded [`PassMetrics::mode`] accurately
+    /// reflect the executed mode.
+    pub fn maybe_run_pass_with_mode(
+        &mut self,
+        now_ns: u64,
+        force_mode: Option<SnapshotMode>,
+        execute_pass: impl FnOnce(SnapshotMode) -> Result<CommittedSnapshot, SnapshotError>,
+    ) -> Result<Option<PassMetrics>, SnapshotError> {
         let trigger = self.should_trigger(now_ns);
         if !trigger.should_run() {
             return Ok(None);
         }
-        let mode = self.next_pass_mode();
+        let mode = force_mode.unwrap_or_else(|| self.next_pass_mode());
         let in_flight = self.tracker.dirty_bytes_since_pass();
         self.tracker.set_in_flight_uncommitted_bytes(in_flight);
 

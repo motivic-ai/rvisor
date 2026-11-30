@@ -17,8 +17,8 @@ use crate::abi::structs::{
     NvChannelGroupAllocationParameters, NvChannelGroupAllocationParametersV615,
     NvChannelGroupAllocationParametersV620, NvCtxshareAllocationParameters,
     NvCtxshareAllocationParametersV620, NvMemoryAllocationParams, NvMemoryVirtualAllocationParams,
-    NvVaspaceAllocationParameters, NvVaspaceAllocationParametersV580, Nvos00Parameters,
-    Nvos21Parameters, Nvos64Parameters, RsAccessMask,
+    NvVaspaceAllocationParameters, NvVaspaceAllocationParametersV580, Nvc637AllocationParameters,
+    Nvc638AllocationParameters, Nvos00Parameters, Nvos21Parameters, Nvos64Parameters, RsAccessMask,
 };
 use crate::abi::{ClassId, DriverAbi, HandlerKind, IoctlKind, RmAllocSpec};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -249,6 +249,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 event_params,
             ),
             _ if event_params.is_some() => self.deny_alloc(addr, mem, &primary, &h, class),
+            IoctlKind::Custom(HandlerKind::RmAllocMigPartition) => {
+                self.rm_alloc_mig_partition(fd, request, addr, mem, fds, primary, &h, spec)
+            }
+            IoctlKind::Custom(HandlerKind::RmAllocMigExecPartition) => {
+                self.rm_alloc_mig_exec_partition(fd, request, addr, mem, fds, primary, &h, spec)
+            }
             IoctlKind::Simple { .. }
             | IoctlKind::Custom(
                 HandlerKind::RmAllocRootClient
@@ -534,6 +540,208 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         Ok(ret)
     }
 
+    /// `AMPERE_SMC_PARTITION_REF` (`NVC637_ALLOCATION_PARAMETERS`): MIG GPU Instance
+    /// subscription. Enforces that the parent is a subdevice of an assigned MIG GPU,
+    /// `swizzId` matches the assigned `gi_id`, and `capDescriptor` is the assigned GI
+    /// `/dev/nvidia-caps/nvidia-cap<N>` descriptor.
+    #[allow(clippy::too_many_arguments)]
+    fn rm_alloc_mig_partition<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        mem: &M,
+        fds: &dyn GuestFdTable,
+        primary: Vec<u8>,
+        h: &AllocHeader,
+        spec: &RmAllocSpec,
+    ) -> Result<i32> {
+        type P = Nvc637AllocationParameters;
+        if spec.struct_name() != Some(P::C_NAME) || spec.max_payload as usize != P::SIZE {
+            return Err(invalid(format!("{}: ABI table layout drift", spec.name())));
+        }
+        if h.rights != 0 || h.params == 0 {
+            return Err(invalid(
+                "AMPERE_SMC_PARTITION_REF needs pAllocParms and no pRightsRequested".into(),
+            ));
+        }
+        self.precheck_parent(h.root, h.parent)?;
+        let gpu_index = self.with_object_tree(|t| {
+            match t
+                .get(RmClientHandle(h.root), RmObjectHandle(h.parent))?
+                .kind
+            {
+                RmObjectKind::SubDevice { virtual_gpu_index } => Some(virtual_gpu_index),
+                _ => None,
+            }
+        });
+        let Some(gpu_index) = gpu_index else {
+            return Err(invalid(format!(
+                "AMPERE_SMC_PARTITION_REF parent 0x{:x} is not a subdevice",
+                h.parent
+            )));
+        };
+        let mig = self
+            .assigned_gpus
+            .get(gpu_index as usize)
+            .and_then(|g| g.mig_slice.as_ref())
+            .ok_or_else(|| {
+                PassthroughError::DeviceNotAssigned(format!(
+                    "GPU {gpu_index} has no assigned MIG slice"
+                ))
+            })?;
+        let nested = read_guest(mem, h.params, P::SIZE)?;
+        let n = P::from_bytes(&nested).map_err(abi_err)?;
+        if n.swizz_id != mig.gi_id {
+            return Err(PassthroughError::DeviceNotAssigned(format!(
+                "MIG GI swizzId {} (assigned GI {})",
+                n.swizz_id, mig.gi_id
+            )));
+        }
+        let raw_cap = i32::try_from(n.cap_descriptor)
+            .ok()
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "AMPERE_SMC_PARTITION_REF: invalid capDescriptor {:#x}",
+                    n.cap_descriptor
+                ))
+            })?;
+        let cap_fd = self.embedded_fd(fds, raw_cap, FdClass::MigCap(mig.gi_cap_minor))?;
+        let gi_id = mig.gi_id;
+        let mut staged = StagedIoctl {
+            fd_patch: Some(FdPatch {
+                offset: staged_nested_offset(primary.len()) + offset_of!(P, cap_descriptor),
+                fd: cap_fd,
+            }),
+            primary,
+            nested: Some((h.params_off, nested)),
+        };
+        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if read_u32(&staged.primary, h.status_off) == 0 {
+            let new = read_u32(&staged.primary, h.new_off);
+            let kind = RmObjectKind::MigPartitionRef {
+                gi_id,
+                ci_id: u32::MAX,
+            };
+            if let Err(e) = self.track_alloc(h.root, h.parent, new, Some(kind), &[]) {
+                self.free_untracked(fd, h.root, new);
+                return Err(e);
+            }
+        }
+        if let Some((_, nested)) = &staged.nested {
+            mem.write_bytes(h.params, nested)?;
+        }
+        mem.write_bytes(addr, &staged.primary)?;
+        Ok(ret)
+    }
+
+    /// `AMPERE_SMC_EXEC_PARTITION_REF` (`NVC638_ALLOCATION_PARAMETERS`): MIG Compute
+    /// Instance subscription. Enforces that the parent is a tracked GI subscription on an
+    /// assigned MIG GPU, `execPartitionId` matches the assigned `ci_id`, and
+    /// `capDescriptor` is the assigned CI `/dev/nvidia-caps/nvidia-cap<N>` descriptor.
+    #[allow(clippy::too_many_arguments)]
+    fn rm_alloc_mig_exec_partition<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        mem: &M,
+        fds: &dyn GuestFdTable,
+        primary: Vec<u8>,
+        h: &AllocHeader,
+        spec: &RmAllocSpec,
+    ) -> Result<i32> {
+        type P = Nvc638AllocationParameters;
+        if spec.struct_name() != Some(P::C_NAME) || spec.max_payload as usize != P::SIZE {
+            return Err(invalid(format!("{}: ABI table layout drift", spec.name())));
+        }
+        if h.rights != 0 || h.params == 0 {
+            return Err(invalid(
+                "AMPERE_SMC_EXEC_PARTITION_REF needs pAllocParms and no pRightsRequested".into(),
+            ));
+        }
+        self.precheck_parent(h.root, h.parent)?;
+        let parent_gi = self.with_object_tree(|t| {
+            let gi_node = t.get(RmClientHandle(h.root), RmObjectHandle(h.parent))?;
+            let RmObjectKind::MigPartitionRef { gi_id, ci_id } = gi_node.kind else {
+                return None;
+            };
+            if ci_id != u32::MAX {
+                return None;
+            }
+            let subdev_slot = gi_node.parent?;
+            let RmObjectKind::SubDevice { virtual_gpu_index } = t.get_by_slot(subdev_slot)?.kind
+            else {
+                return None;
+            };
+            Some((virtual_gpu_index, gi_id))
+        });
+        let Some((gpu_index, parent_gi_id)) = parent_gi else {
+            return Err(invalid(format!(
+                "AMPERE_SMC_EXEC_PARTITION_REF parent 0x{:x} is not a MIG GI subscription",
+                h.parent
+            )));
+        };
+        let mig = self
+            .assigned_gpus
+            .get(gpu_index as usize)
+            .and_then(|g| g.mig_slice.as_ref())
+            .filter(|m| m.gi_id == parent_gi_id)
+            .ok_or_else(|| {
+                PassthroughError::DeviceNotAssigned(format!(
+                    "GPU {gpu_index} MIG GI {parent_gi_id} not assigned"
+                ))
+            })?;
+        let nested = read_guest(mem, h.params, P::SIZE)?;
+        let n = P::from_bytes(&nested).map_err(abi_err)?;
+        if n.exec_partition_id != mig.ci_id {
+            return Err(PassthroughError::DeviceNotAssigned(format!(
+                "MIG CI execPartitionId {} (assigned CI {})",
+                n.exec_partition_id, mig.ci_id
+            )));
+        }
+        let raw_cap = i32::try_from(n.cap_descriptor)
+            .ok()
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "AMPERE_SMC_EXEC_PARTITION_REF: invalid capDescriptor {:#x}",
+                    n.cap_descriptor
+                ))
+            })?;
+        let cap_fd = self.embedded_fd(fds, raw_cap, FdClass::MigCap(mig.ci_cap_minor))?;
+        let (gi_id, ci_id) = (mig.gi_id, mig.ci_id);
+        let mut staged = StagedIoctl {
+            fd_patch: Some(FdPatch {
+                offset: staged_nested_offset(primary.len()) + offset_of!(P, cap_descriptor),
+                fd: cap_fd,
+            }),
+            primary,
+            nested: Some((h.params_off, nested)),
+        };
+        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if read_u32(&staged.primary, h.status_off) == 0 {
+            let new = read_u32(&staged.primary, h.new_off);
+            let kind = RmObjectKind::MigPartitionRef { gi_id, ci_id };
+            if let Err(e) = self.track_alloc(h.root, h.parent, new, Some(kind), &[]) {
+                self.free_untracked(fd, h.root, new);
+                return Err(e);
+            }
+        }
+        if let Some((_, nested)) = &staged.nested {
+            mem.write_bytes(h.params, nested)?;
+        }
+        mem.write_bytes(addr, &staged.primary)?;
+        Ok(ret)
+    }
+
     /// Real-layout `NV_ESC_RM_FREE`. gVisor `frontend.go` `rmFree`.
     pub(super) fn rm_free<M: GuestMemory>(
         &self,
@@ -616,7 +824,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Records an object the driver just created (`kind` `None`: a root client). A node
     /// already under that handle is stale, since the driver considered the handle free.
-    fn track_alloc(
+    pub(super) fn track_alloc(
         &self,
         client: u32,
         parent: u32,
