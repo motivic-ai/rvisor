@@ -1361,3 +1361,37 @@ fn proc_fd_links_to_pathless_files() {
     env.ok("close", &[r]);
     env.ok("close", &[r2]);
 }
+
+#[test]
+fn proc_maps_shows_write_only_and_mapping_is_readable() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let va = env.ok(
+            "mmap",
+            &[
+                0,
+                PAGE,
+                PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1i64 as u64,
+                0,
+            ],
+        );
+        // Guest write + read through syscalls on a PROT_WRITE-only mapping must succeed.
+        let fd = env.open("/tmp/wo_check", O_CREAT | O_RDWR);
+        env.mm.copy_out(env.as_handle, va, b"writeonly!").unwrap();
+        assert_eq!(env.ok("write", &[fd, va, 10]), 10);
+        env.ok("close", &[fd]);
+        assert_eq!(env.contents("/tmp/wo_check"), "writeonly!");
+
+        // `/proc/self/maps` must still display `-w-p`, NOT `rw-p`.
+        let maps = env.contents("/proc/self/maps");
+        let prefix = format!("{va:x}-{:x} ", va + PAGE);
+        let line = maps
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("{arch:?}: missing {prefix} in:\n{maps}"));
+        let perms = line.split_whitespace().nth(1).unwrap();
+        assert_eq!(perms, "-w-p", "{arch:?}: unexpected perms in line: {line}");
+    }
+}
