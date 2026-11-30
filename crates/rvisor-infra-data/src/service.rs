@@ -71,6 +71,20 @@ const WAL_CMD_SESSION_OPEN: u8 = 21;
 const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
 
+/// Default automatic Raft log compaction threshold in applied log payload bytes (64 MiB).
+/// Set [`DataServiceConfig::raft_compact_bytes`] to `0` to disable automatic Raft log compaction.
+pub const DEFAULT_RAFT_COMPACT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default automatic Raft log compaction threshold in applied log entries since the last
+/// snapshot (50,000 entries). Ignored when `raft_compact_bytes == 0`; set to `0` to trigger
+/// solely on `raft_compact_bytes`.
+pub const DEFAULT_RAFT_COMPACT_ENTRIES: u64 = 50_000;
+
+/// Default number of trailing Raft log entries kept uncompacted when computing the compaction
+/// target index so healthy slightly-lagging followers avoid spurious `InstallSnapshot` RPCs
+/// when the underlying log supports partial prefix compaction.
+pub const DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES: u64 = 256;
+
 /// Configuration for [`DataService`].
 #[derive(Clone, Debug)]
 pub struct DataServiceConfig {
@@ -79,6 +93,19 @@ pub struct DataServiceConfig {
     pub server_id: u64,
     pub blob_spill_threshold: usize,
     pub remote_regions: HashMap<String, String>,
+    /// Automatic Raft log compaction threshold in applied log bytes since the last snapshot.
+    /// Defaults to [`DEFAULT_RAFT_COMPACT_BYTES`] (64 MiB). Setting this to `0` disables
+    /// automatic Raft log compaction completely.
+    pub raft_compact_bytes: u64,
+    /// Automatic Raft log compaction threshold in applied log entries since the last snapshot.
+    /// Defaults to [`DEFAULT_RAFT_COMPACT_ENTRIES`] (50,000). Setting this to `0` disables the
+    /// entry-count trigger (byte-threshold compaction remains active while
+    /// `raft_compact_bytes > 0`).
+    pub raft_compact_entries: u64,
+    /// Trailing entries to leave uncompacted when computing the target compaction index
+    /// (`applied_index.saturating_sub(raft_compact_trailing_entries)`). Defaults to
+    /// [`DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES`] (256).
+    pub raft_compact_trailing_entries: u64,
 }
 
 impl Default for DataServiceConfig {
@@ -89,6 +116,9 @@ impl Default for DataServiceConfig {
             server_id: generate_server_id(),
             blob_spill_threshold: DEFAULT_BLOB_SPILL_THRESHOLD,
             remote_regions: HashMap::new(),
+            raft_compact_bytes: DEFAULT_RAFT_COMPACT_BYTES,
+            raft_compact_entries: DEFAULT_RAFT_COMPACT_ENTRIES,
+            raft_compact_trailing_entries: DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES,
         }
     }
 }
@@ -410,6 +440,12 @@ struct CatalogState {
     by_name: HashMap<(String, String), u64, FastBuildHasher>,
 }
 
+struct RaftCompactionTracker {
+    last_snapshot_index: u64,
+    bytes_at_last_snapshot: u64,
+    next_retry_at: Option<Instant>,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -426,6 +462,8 @@ pub struct DataService {
     synced_leader_term: AtomicU64,
     /// Serializes leader-takeover linearization + state sync across concurrent RPCs.
     failover_sync_mu: Mutex<()>,
+    /// Tracks automatic Raft log compaction baseline and serializes background compactions.
+    raft_compaction: Mutex<RaftCompactionTracker>,
     /// Active in-flight cancellable streams scoped by `(conn_id, stream_id)`.
     inflight_streams: Mutex<HashMap<(u64, u64), Arc<AtomicBool>, FastBuildHasher>>,
     /// Fast-path hint indicating whether any object with `durable_default == true` exists.
@@ -444,6 +482,7 @@ impl DataService {
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
         let remote_regions = RemoteRegionPool::new(cfg.remote_regions.clone());
+        let initial_snap_index = log.compaction_status().map_or(0, |(_, snap, _)| snap);
 
         let svc = Self {
             cfg,
@@ -460,6 +499,11 @@ impl DataService {
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
             failover_sync_mu: Mutex::new(()),
+            raft_compaction: Mutex::new(RaftCompactionTracker {
+                last_snapshot_index: initial_snap_index,
+                bytes_at_last_snapshot: 0,
+                next_retry_at: None,
+            }),
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
             any_durable_default: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
@@ -773,7 +817,87 @@ impl DataService {
         Ok(())
     }
 
-    /// Periodic maintenance tick: expire local async ring waiters, sessions + ephemeral objects,
+    /// Trigger automatic Raft log compaction when applied log bytes or entries since the last
+    /// snapshot exceed `cfg.raft_compact_bytes` / `cfg.raft_compact_entries`.
+    ///
+    /// Safe to invoke on both Raft leaders and followers without holding any `DataService` object
+    /// or catalog locks. Returns `true` if a compaction succeeded.
+    pub fn maybe_compact_raft_log(&self) -> bool {
+        if self.cfg.raft_compact_bytes == 0 || !self.log.is_replicated() || self.is_shutdown() {
+            return false;
+        }
+        let Some((applied_index, snapshot_index, applied_bytes)) = self.log.compaction_status()
+        else {
+            return false;
+        };
+        if applied_index <= snapshot_index {
+            return false;
+        }
+
+        let Ok(mut tracker) = self.raft_compaction.try_lock() else {
+            return false;
+        };
+
+        if snapshot_index > tracker.last_snapshot_index {
+            tracker.last_snapshot_index = snapshot_index;
+            tracker.bytes_at_last_snapshot = applied_bytes;
+            tracker.next_retry_at = None;
+        }
+
+        if let Some(retry_at) = tracker.next_retry_at
+            && Instant::now() < retry_at
+        {
+            return false;
+        }
+
+        let uncompacted_entries = applied_index.saturating_sub(snapshot_index);
+        let uncompacted_bytes = applied_bytes.saturating_sub(tracker.bytes_at_last_snapshot);
+
+        let bytes_exceeded = uncompacted_bytes >= self.cfg.raft_compact_bytes;
+        let entries_exceeded = self.cfg.raft_compact_entries > 0
+            && uncompacted_entries >= self.cfg.raft_compact_entries;
+
+        if !bytes_exceeded && !entries_exceeded {
+            return false;
+        }
+
+        let mut target = applied_index.saturating_sub(self.cfg.raft_compact_trailing_entries);
+        if target <= snapshot_index {
+            if bytes_exceeded {
+                target = applied_index;
+            } else {
+                return false;
+            }
+        }
+        let target = target.min(applied_index);
+        if target <= snapshot_index {
+            return false;
+        }
+
+        match self.log.compact_up_to(target) {
+            Ok(()) => {
+                let (new_snap, new_bytes) = self
+                    .log
+                    .compaction_status()
+                    .map_or((target, applied_bytes), |(_, s, b)| (s, b));
+                tracker.last_snapshot_index = new_snap.max(target);
+                tracker.bytes_at_last_snapshot = applied_bytes.min(new_bytes);
+                tracker.next_retry_at = None;
+                true
+            }
+            Err(DataError::Draining(_)) => {
+                tracker.next_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                false
+            }
+            Err(_) => {
+                tracker.next_retry_at = Some(Instant::now() + Duration::from_millis(250));
+                false
+            }
+        }
+    }
+
+    /// Periodic maintenance tick: expire local async ring waiters, run automatic Raft log
+    /// compaction (leaders and followers), plus leader-only session + ephemeral object expiry,
     /// queue visibility timeouts, and lock TTL leases.
     pub fn tick_reaper(&self) {
         // Reap local async ring long-poll waiters (timeouts and cancellations) on every node
@@ -797,6 +921,11 @@ impl DataService {
                 }
             }
         }
+
+        // Automatic Raft log compaction runs on BOTH leaders and followers before the
+        // leader-only session/TTL reaping gate, without holding any DataService object or
+        // catalog locks.
+        self.maybe_compact_raft_log();
 
         // Only a Raft leader that has synced its term reaps replicated state: until then its
         // local session expiries and object set may predate committed heartbeats.

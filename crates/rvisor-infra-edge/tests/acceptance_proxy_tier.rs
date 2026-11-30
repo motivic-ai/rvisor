@@ -31,6 +31,7 @@ use rvisor_infra_edge::proxy_tier::{
 use rvisor_infra_edge::router::{
     EdgeRouter, EdgeRouterConfig, InMemoryDirectory, LookupResult, RouteAction, SandboxLocation,
 };
+use rvisor_infra_edge::service_domains::{ServiceUrlSpec, format_service_label};
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_infra_edge::tunnel::decode_intra_region_frame;
 use rvisor_protocol::{JobId, PlacementEpoch};
@@ -150,11 +151,20 @@ fn issue101_domain_isolation_wildcard_custom_ownership_acme_and_dangling_cname_d
         Err(DomainError::DomainOverlapWithPlatform { .. })
     ));
 
-    // 1b. Single-label wildcard validation and >63-byte deterministic SHA-256 truncation rule.
+    // 1b. Single-label wildcard validation and >63-byte deterministic SHA-256 truncation rule
+    // (unified with `service_domains::format_service_label`: `tenant--[env--]app[--member]`).
     let short_host = domains
         .wildcard_hostname_for(Some("chat"), "llm", "acme")
         .unwrap();
-    assert_eq!(short_host, "chat--llm--acme.rvisorapps.dev");
+    assert_eq!(short_host, "acme--llm--chat.rvisorapps.dev");
+    assert_eq!(
+        derive_service_label(Some("chat"), "llm", "acme").unwrap(),
+        format_service_label(&ServiceUrlSpec::new("acme", None, "llm", "chat")).unwrap(),
+    );
+    assert_eq!(
+        domains.wildcard_hostname_for(None, "llm", "acme").unwrap(),
+        "acme--llm.rvisorapps.dev",
+    );
 
     let long_label_1 = derive_service_label(
         Some("streaming-inference-middleware-endpoint"),
@@ -171,6 +181,26 @@ fn issue101_domain_isolation_wildcard_custom_ownership_acme_and_dangling_cname_d
     assert!(long_label_1.len() <= 63 && is_valid_dns_label(&long_label_1));
     assert!(long_label_2.len() <= 63 && is_valid_dns_label(&long_label_2));
     assert_ne!(long_label_1, long_label_2);
+    assert_eq!(
+        long_label_1,
+        format_service_label(&ServiceUrlSpec::new(
+            "very-long-tenant-org-identifier-001",
+            None,
+            "flagship-customer-assistant",
+            "streaming-inference-middleware-endpoint",
+        ))
+        .unwrap(),
+    );
+    assert_eq!(
+        long_label_2,
+        format_service_label(&ServiceUrlSpec::new(
+            "very-long-tenant-org-identifier-002",
+            None,
+            "flagship-customer-assistant",
+            "streaming-inference-middleware-endpoint",
+        ))
+        .unwrap(),
+    );
 
     assert!(matches!(
         domains.validate_wildcard_hostname("two.labels.rvisorapps.dev"),

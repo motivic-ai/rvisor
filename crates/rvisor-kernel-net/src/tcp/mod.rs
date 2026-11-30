@@ -33,7 +33,7 @@ pub use rack::SentSegTracker;
 pub use sack::{OooQueue, OooSegment, SackScoreboard};
 pub use shard::{
     DEFAULT_DELACK_US, DEFAULT_INITIAL_RTO_US, DEFAULT_MAX_RTO_US, DEFAULT_MIN_RTO_US,
-    DEFAULT_TIMEWAIT_US, EPIPE, ETIMEDOUT, SegmentOutcome, ShardSnapshot, TcpConfig, TcpProcEntry,
-    TcpShard,
+    DEFAULT_TIMEWAIT_US, EPIPE, ETIMEDOUT, LossEvent, LossEventKind, RecoveryStats, SegmentOutcome,
+    ShardSnapshot, TcpConfig, TcpProcEntry, TcpShard,
 };
 pub use syn_cookie::{DecodedSynCookie, SYN_COOKIE_MSS_TABLE, SynCookieSecret};

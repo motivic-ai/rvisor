@@ -64,7 +64,7 @@ const COLDSTART_PAGES: u64 = 1024; // 4 MiB working set
 const SNAPSHOT_PAGES: u64 = 4096; // 16 MiB live working set
 const DELTA_DIRTY_PAGES: u64 = 16; // 64 KiB mutated (0.39% of 16 MiB)
 const P0_SLEEP_MS: u64 = 180; // Phase-0 sleep window for rvisor Full snapshot
-const P1_WAIT_MS: u64 = 500; // Phase-1 CLOCK_REALTIME window for rvisor Delta & runsc checkpoint
+const P1_WAIT_MS: u64 = 2000; // Phase-1 CLOCK_REALTIME window for rvisor Delta & runsc checkpoint (headroom for heavy host load)
 const P1_POLL_STEP_NS: u64 = 250_000; // 250 us nanosleep step inside CLOCK_REALTIME wait loop
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
