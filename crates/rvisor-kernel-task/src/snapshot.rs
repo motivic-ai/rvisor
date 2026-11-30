@@ -2049,6 +2049,12 @@ fn restore_task_fields(
         st.deferred = DeferredList::new();
     }
     tables.set_blocked_mask(owner, SigSet(snap.private_state.blocked_mask));
+    if let Some(a) = tables.task_atomics.get_guarded(&tables.tasks, task) {
+        a.robust_list_head
+            .store(snap.private_state.robust_list_head, Ordering::Release);
+        a.robust_list_len
+            .store(snap.private_state.robust_list_len, Ordering::Release);
+    }
     Ok(())
 }
 

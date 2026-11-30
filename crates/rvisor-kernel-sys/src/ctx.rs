@@ -16,7 +16,7 @@ use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, ProcMemory, Vfs};
 use rvisor_kernel_mm::{
     DeviceMapping, FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager,
-    PinnedGuestBacking, ResolvedGuestWord, VmaInfo, prot_from_abi,
+    PinnedGuestBacking, ResolvedGuestWord, SharedFutexBacking, VmaInfo, prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -227,6 +227,17 @@ pub trait GuestMm: Send + Sync {
     /// Resolve the guest `u32` at `uaddr` to its resident backing (`None` if not
     /// resident) for a futex value check. Call with no kernel lock held.
     /// The default (no extent-backed memory) fails futex value checks with `EINVAL`.
+    /// Resolve the stable backing identity for a non-private (`!FUTEX_PRIVATE_FLAG`)
+    /// futex at `uaddr`. Returns `Ok(None)` if an anonymous `MAP_SHARED` page is not
+    /// yet materialized (fault in outside all locks and retry).
+    fn resolve_shared_futex_key(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _uaddr: u64,
+    ) -> Result<Option<SharedFutexBacking>, MmError> {
+        Err(MmError::Unsupported)
+    }
+
     fn resolve_guest_word(
         &self,
         _as_handle: Handle<AddressSpace>,
@@ -529,6 +540,15 @@ impl<P: Platform> GuestMm for MmManager<P> {
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         MmManager::dec_ref(self, thread, as_handle).map(|_| ())
+    }
+
+    #[inline]
+    fn resolve_shared_futex_key(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+    ) -> Result<Option<SharedFutexBacking>, MmError> {
+        MmManager::resolve_shared_futex_key(self, as_handle, uaddr)
     }
 
     #[inline]

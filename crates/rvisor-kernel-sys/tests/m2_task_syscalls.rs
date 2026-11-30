@@ -545,7 +545,7 @@ fn futex_wait_and_wake_across_two_host_threads() {
             let woke = dispatch(
                 &mut main_ctx!(env),
                 "futex",
-                a(&[word, u64::from(FUTEX_WAKE), 1]),
+                a(&[word, u64::from(FUTEX_WAKE | FUTEX_PRIVATE_FLAG), 1]),
             );
             assert_eq!(
                 woke,
@@ -654,9 +654,9 @@ fn futex_value_mismatch_alignment_and_unsupported_ops() {
             err(Errno::EINVAL),
             "zero bitset"
         );
-        const FUTEX_LOCK_PI: u64 = 6;
+        const FUTEX_WAIT_REQUEUE_PI: u64 = 11;
         assert_eq!(
-            call(&mut env, "futex", a(&[word, FUTEX_LOCK_PI, 1])),
+            call(&mut env, "futex", a(&[word, FUTEX_WAIT_REQUEUE_PI, 1])),
             err(Errno::ENOSYS)
         );
         assert_eq!(
@@ -1114,8 +1114,9 @@ fn robust_list_set_and_get() {
                 "get_robust_list",
                 a(&[u64::from(peer.tid), buf, buf + 8])
             ),
-            err(Errno::EPERM)
+            SyscallOutcome::Return(0)
         );
+        assert_eq!((u64_at(&env, buf), u64_at(&env, buf + 8)), (0, 0));
         assert_eq!(
             call(&mut env, "get_robust_list", a(&[999_999, buf, buf + 8])),
             err(Errno::ESRCH)

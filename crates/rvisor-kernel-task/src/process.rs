@@ -2256,10 +2256,28 @@ impl TaskTables {
         if len != crate::futex::ROBUST_LIST_HEAD_SIZE {
             return Err(Errno::EINVAL);
         }
+        let task = owner.handle();
         let st = self.private_state_mut(owner);
         st.robust_list_head = head;
         st.robust_list_len = len;
+        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, task) {
+            a.robust_list_head.store(head, Ordering::Release);
+            a.robust_list_len.store(len, Ordering::Release);
+        }
         Ok(())
+    }
+
+    /// Clear a task's robust futex list (e.g. on `execve`).
+    #[inline]
+    pub fn clear_robust_list(&self, owner: &mut PrivateOwner<Task>) {
+        let task = owner.handle();
+        let st = self.private_state_mut(owner);
+        st.robust_list_head = 0;
+        st.robust_list_len = 0;
+        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, task) {
+            a.robust_list_head.store(0, Ordering::Release);
+            a.robust_list_len.store(0, Ordering::Release);
+        }
     }
 
     /// Read a task's registered `(robust_list_head, robust_list_len)` (`get_robust_list(2)`).
@@ -2267,5 +2285,14 @@ impl TaskTables {
     pub fn get_robust_list(&self, owner: &PrivateOwner<Task>) -> (u64, u64) {
         let st = self.private_state(owner);
         (st.robust_list_head, st.robust_list_len)
+    }
+
+    /// Read any live task's registered `(robust_list_head, robust_list_len)` lock-free.
+    #[inline]
+    pub fn get_robust_list_for_task(&self, task: Handle<Task>) -> Option<(u64, u64)> {
+        let a = self.task_atomics.get_guarded(&self.tasks, task)?;
+        let len = a.robust_list_len.load(Ordering::Acquire);
+        let head = a.robust_list_head.load(Ordering::Acquire);
+        Some((head, len))
     }
 }
