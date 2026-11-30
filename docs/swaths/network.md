@@ -3,14 +3,12 @@
 **Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across every crate root, test, benchmark, and evaluation harness)
 **Permanent test suite on `main`:** 0 ignored tests across the 3 crates (`cargo test -p rvisor-kernel-net -p rvisor-worker-switch -p rvisor-infra-edge` and `cargo xtask check`). See `docs/roadmap/network.md` for live Phase 2 priorities, in-flight PRs, decisions, and traps; this handbook documents the merged contracts and history other swaths rely on.
 
-**Cross-swath tracking issues** (updated 2026-11-30 against `origin/main` `a5f2e658`):
-- `#799` (`[to:control]`) — Phase 2 alignment: `rvisor-infra-svid` SPIFFE URIs & internal mTLS 1.3, signed direct-attach tickets (`control_stream.rs`), `rvisor-worker` live `SCM_RIGHTS` upgrade <-> `StandbySwitch` (`#707`, merged), and `JobId` `region_id` bits + confirmed Region `Blackout` eviction signal
-- `#800` (`[to:kernel]`) — M8 network integration into `RVHO` handover (`#671`) and `/etc/resolv.conf` copy-up seam on `--nic-socket` attach
-- `#12` (`[to:control]`) — open: `rvisor-worker --net` NIC handover (PR `#486`, rebasing onto `main`), `export_sandbox_state` / `import_sandbox_state` across switch restarts/moves, `egress_block_used` in exit record
-- `#494` / `#249` (`[to:kernel]`) — PR `#265` (`rvisor-warden` `NetSubsystem` + `--nic-socket`) merged on `main`; warden commit of PR `#486` follows
-- `#192` (`[to:devex]`) — `cargo xtask bench net` runs `guest_tcp_3col` (`#345`); warden binary rows (`#334`) rebasing onto `main`
-- `#356` (`[to:all]`) — `rvisor shell`: network's part is `eth0` through the real worker (`#486`), unprivileged internet egress (`#411`), and `/etc/resolv.conf` (`#800`)
-- Closed: `#11`, `#13`, `#55`, `#101`, `#105`, `#278`, `#319`, `#373`, `#429`, `#433` (`#692`/`#684`), `#451` (`#517`), `#481` (`#656`), `#524` (`#566`), `#527` (`#535`), `#550` (`#549`)
+**Cross-swath tracking issues** (updated 2026-11-30 against `origin/main` `42bd35ab`):
+- `#799` (`[to:control]`) — Phase 2 alignment: SVID mTLS (`#954`), `AttachProxy` (`#938`), and `RegionState::Blackout` (`#919`) merged on `main`; `StandbySwitch` (`#707`) wired into `rvisor-worker` live `SCM_RIGHTS` upgrade remains
+- `#12` (`[to:control]`) — open: `rvisor-worker --net` (`#486`, merged); `SpawnItem::tenant_id` + `--egress-uplink host` (`#977`, in review); `export_sandbox_state` / `import_sandbox_state` across switch restarts/moves, `egress_block_used` in exit record
+- `#192` (`[to:devex]`) — `cargo xtask bench net` runs `guest_tcp_3col` (`#345`) with `rvisor-warden` binary rows (`#334`, merged)
+- `#356` (`[to:all]`) — `rvisor shell`: network's part is `eth0` through the real worker (`#486`, merged), `/etc/resolv.conf` (`#986`, merged), unprivileged internet egress (`#411` + `#977`), and M6 Demo 1
+- Closed: `#11`, `#13`, `#55`, `#101`, `#105`, `#278`, `#319`, `#373`, `#429`, `#433` (`#692`/`#684`), `#451` (`#517`), `#481` (`#656`), `#524` (`#566`), `#527` (`#535`), `#550` (`#549`), `#800` (`#922`/`#986`), `#930`, `#931`, `#969`, `#970`, `#1059`
 
 ## Merged Packages & Deliverables
 
@@ -83,7 +81,7 @@ Full provenance, exact commands, machine specs, `[min–max]` spreads, and raw o
 - **T10 egress port blocks (`bench-t10`):** `Leased-Chunk+Detach` at 50k creates/s uses `679` IPv4s (vs `3,274`), `0.39 MB` edge table (vs `48.0 MB`), `112.9` writes/s (vs `5,000`), `0 ms` wait.
 - **Switch & Virtual NIC (`nic_ring_bench`, `switch_loop_bench`, `egress_uplink_3col`):** `SharedMemNicPort` `103.73–219.12 Gbps` (`0.21 us p50` RTT, `11.5x` UDS); event-driven `Switch::run` `0.000%` idle CPU @ 100 sandboxes, `9.4–11.0 Gbps` bulk; `HostSocketUplink` connect p50 `245 us` (vs `runsc` `351 us`), `4.2 Gbit/s` up / `1.1 Gbit/s` down.
 - **Two-machine `m7i.xlarge` `RVTN` v2 tunnel with `UDP_SEGMENT` / `UDP_GRO` (`#550`, `#549`):** **4.38 [4.06–4.41] Gbit/s** (**90.5%** of native UDP `4.84` Gbit/s, up from `2.38` Gbit/s baseline), loss **0.00% [0.00–0.81%]** (vs `6.03%`), switch CPU `3.28 -> 1.92` and edge CPU `3.27 -> 1.72` s/GB.
-- **3-column live guest TCP (`guest_tcp_3col`, in-process harness vs `runsc release-20261123.2 --platform=systrap`):** In-sandbox loopback `SeccompTrap` **23.24 us** p50 (**6.5x** faster than `runsc` `151.47 us`; native `11.06 us`) and **1,809 Mbps** (**13.4x** `runsc` `135 Mbps`); 4-layer live guest through NAT + `WardenShmNicPump` + `Switch` HMAC + `EdgeUdpNode` **296–314 us** p50 / `~725–740 Mbps` bidirectional HMAC-SHA256.
+- **3-column live guest TCP (`guest_tcp_3col`, quiet x86-64 `c8i.2xlarge` nested KVM `#1059` vs `runsc release-20261123.2 --platform=systrap`):** Loopback `rvisor-warden (SeccompTrap)` **15.74 us** p50 / **6,497.0 Mbps** (vs `runsc` **48.79 us** / **163.5 Mbps**; native **3.20 us** / **34,321.2 Mbps**); Layer 2 `rvisor (SeccompTrap)` **69.64 us** / **3,982.0 Mbps** beats `runsc --network=sandbox` (**98.59 us** / **3,793.5 Mbps**) on both RTT and bulk; `rvisor-warden` Layer 2 **92.73 us** / **3,406.8 Mbps** (`SeccompTrap`) and **120.04 us** / **1,943.2 Mbps** (nested `Kvm`); Layer 4 full HMAC-SHA256 **133.55 us** / **1,745.2 Mbps** (`SeccompTrap`), **`0 / 0`** retransmits across every row. `l2_wakeup_bench` (`#1059` Cell 1) settles `WardenNicPumpConfig::rx_spin = 0` as the dense default (`30.12 us` p50, `0.090%` idle, `7.27%` trickle vs `31.88%` at `25 us` spin) with `rx_spin = 25 us` (`4.71 us` p50) as the latency opt-in. `EdgeTunNode` M6 Demo 3 (`live_tun_egress_and_move`, `#1059` Cell 3) passed **3 / 3** in `0.28s` on AWS Linux `7.0.0-1018-aws`.
 - **Unprivileged internet egress (`rvisor_worker_switch::uplink`, `#411`):**
   ```rust
   let uplink = rvisor_worker_switch::HostSocketUplink::attach(
