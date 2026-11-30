@@ -24,6 +24,7 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
+use rvisor_warden_gpu::sandbox::SandboxGpus;
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
 use rvisor_warden_snapshot::SnapshotError;
 
@@ -64,6 +65,8 @@ pub struct SandboxFsConfig {
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`.
     pub guest: GuestFsConfig,
+    /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
+    pub gpus: Option<SandboxGpus>,
     /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
@@ -76,6 +79,7 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+            gpus: None,
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
         }
@@ -195,7 +199,12 @@ impl SandboxFs {
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
-        sandbox.mount_standard(thread, config.arm64_hwcap, config.arm64_hwcap2)?;
+        sandbox.mount_standard(
+            thread,
+            config.gpus.as_ref(),
+            config.arm64_hwcap,
+            config.arm64_hwcap2,
+        )?;
         sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
@@ -204,6 +213,7 @@ impl SandboxFs {
     fn mount_standard(
         &mut self,
         thread: &RegisteredThread,
+        gpus: Option<&SandboxGpus>,
         arm64_hwcap: u64,
         arm64_hwcap2: u64,
     ) -> Result<(), WardenError> {
@@ -227,6 +237,9 @@ impl SandboxFs {
             false,
         )
         .map_err(fs_err("create /dev/shm"))?;
+        if let Some(gpus) = gpus {
+            gpus.install(vfs, thread, &dev).map_err(WardenError::Gpu)?;
+        }
         vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
         let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())

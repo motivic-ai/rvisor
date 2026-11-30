@@ -76,6 +76,8 @@ pub enum WardenError {
     ThreadSpawn(io::Error),
     /// Unexpected internal error.
     Internal(String),
+    /// The sandbox's GPUs could not be set up; the guest was not started.
+    Gpu(String),
 }
 
 impl WardenError {
@@ -86,7 +88,7 @@ impl WardenError {
             Self::Image(_) | Self::ImageResolve(_) => warden_error_codes::IMAGE_RESOLVE_FAILED,
             Self::UnsupportedPlatform { .. } => warden_error_codes::UNSUPPORTED_PLATFORM,
             Self::Elf(_) => warden_error_codes::ELF_LOAD_FAILED,
-            Self::Host(_) | Self::Platform(_) | Self::Mm(_) | Self::Fs { .. } => {
+            Self::Host(_) | Self::Platform(_) | Self::Mm(_) | Self::Fs { .. } | Self::Gpu(_) => {
                 warden_error_codes::RUNTIME_INIT_FAILED
             }
             Self::Snapshot(_) | Self::SandboxExited => warden_error_codes::SNAPSHOT_FAILED,
@@ -125,6 +127,7 @@ impl fmt::Display for WardenError {
             Self::SandboxExited => write!(f, "sandbox has already exited"),
             Self::ThreadSpawn(err) => write!(f, "failed to spawn thread: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
+            Self::Gpu(msg) => write!(f, "GPU setup failed: {msg}"),
         }
     }
 }
@@ -148,7 +151,8 @@ impl std::error::Error for WardenError {
             | Self::Host(_)
             | Self::Fs { .. }
             | Self::SandboxExited
-            | Self::Internal(_) => None,
+            | Self::Internal(_)
+            | Self::Gpu(_) => None,
         }
     }
 }

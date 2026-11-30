@@ -1327,6 +1327,8 @@ dependencies = [
  "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "rvisor-warden-gpu",
+ "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
  "rvisor-worker",
