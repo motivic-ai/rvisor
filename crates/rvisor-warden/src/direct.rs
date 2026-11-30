@@ -48,8 +48,13 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
     let host_tty = args.tty.and_then(|_| HostTerminal::enter());
     let fs = SandboxFsConfig {
         stderr_passthrough: true,
+        root,
         tty: host_tty.as_ref().and_then(HostTerminal::size).or(args.tty),
-        ..SandboxFsConfig::with_root(root)
+        nic_socket: args.net.nic_socket.clone(),
+        ..args
+            .net
+            .job_id
+            .map_or_else(SandboxFsConfig::default, SandboxFsConfig::for_job)
     };
     run_direct_inner(args, host_tty.as_ref(), |boot| {
         RunningSandbox::launch_with_fs(args.platform, boot, fs.clone())

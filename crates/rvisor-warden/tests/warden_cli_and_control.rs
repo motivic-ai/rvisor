@@ -1378,6 +1378,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             platform: PlatformBackend::Auto,
             tty: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
+            net: Default::default(),
         },
         move |boot| {
             assert_eq!(
@@ -1407,6 +1408,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             platform: PlatformBackend::Auto,
             tty: None,
             guest_args: vec![],
+            net: Default::default(),
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_segv), boot),
     )
@@ -1426,6 +1428,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             platform: PlatformBackend::Auto,
             tty: None,
             guest_args: vec![],
+            net: Default::default(),
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_panic), boot),
     );

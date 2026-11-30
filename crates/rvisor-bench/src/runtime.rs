@@ -2168,18 +2168,9 @@ pub(crate) struct RunscCheckpointSample {
     pub(crate) checkpoint_bytes: u64,
 }
 
-/// Run `samples` checkpoint/restore cycles of the static probe under `runsc`, each in its own
-/// bundle and `--root`, inside `unshare -Urm` (see [`measure_runsc_snapshot_restore`]).
-pub(crate) fn runsc_checkpoint_restore_samples(
-    runsc_path: &Path,
-    platform: &str,
-    bin_path: &Path,
-    pages: usize,
-    naps: u64,
-    samples: usize,
-    tmp_dir: &Path,
-) -> Result<Vec<RunscCheckpointSample>, String> {
-    let oci_config = format!(
+/// Build a minimal rootless OCI `config.json` for `probe snapshot <pages> <naps>`.
+pub(crate) fn runsc_oci_config(pages: usize, naps: u64) -> String {
+    format!(
         concat!(
             "{{\n",
             "  \"ociVersion\": \"1.0.0\",\n",
@@ -2212,7 +2203,47 @@ pub(crate) fn runsc_checkpoint_restore_samples(
         ),
         pages = pages,
         naps = naps
-    );
+    )
+}
+
+/// Run `samples` checkpoint/restore cycles of the static probe under `runsc`, each in its own
+/// bundle and `--root`, inside `unshare -Urm` (see [`measure_runsc_snapshot_restore`]).
+pub(crate) fn runsc_checkpoint_restore_samples(
+    runsc_path: &Path,
+    platform: &str,
+    bin_path: &Path,
+    pages: usize,
+    naps: u64,
+    samples: usize,
+    tmp_dir: &Path,
+) -> Result<Vec<RunscCheckpointSample>, String> {
+    runsc_checkpoint_restore_samples_with_timeout(
+        runsc_path,
+        platform,
+        bin_path,
+        pages,
+        naps,
+        samples,
+        tmp_dir,
+        Duration::from_secs(20),
+    )
+}
+
+/// Same as [`runsc_checkpoint_restore_samples`] with an explicit per-sample timeout
+/// (used for large dirty memory sizes such as 64 MiB / 256 MiB / 4 GiB).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn runsc_checkpoint_restore_samples_with_timeout(
+    runsc_path: &Path,
+    platform: &str,
+    bin_path: &Path,
+    pages: usize,
+    naps: u64,
+    samples: usize,
+    tmp_dir: &Path,
+    timeout: Duration,
+) -> Result<Vec<RunscCheckpointSample>, String> {
+    let oci_config = runsc_oci_config(pages, naps);
+    let wait_iters = (timeout.as_secs().max(10) * 100).max(2500);
 
     const SCRIPT: &str = r#"
 set -eu
@@ -2224,6 +2255,7 @@ CKPT="$5"
 OUT1="$6"
 OUT2="$7"
 ERRF="$8"
+WAIT_ITERS="$9"
 C1="rvb-src"
 C2="rvb-dst"
 cleanup() {
@@ -2237,12 +2269,12 @@ trap cleanup EXIT
 
 READY=0
 i=0
-while [ "$i" -lt 2500 ]; do
+while [ "$i" -lt "$WAIT_ITERS" ]; do
   if grep -q "ready" "$OUT1" 2>/dev/null; then
     READY=1
     break
   fi
-  sleep 0.002
+  sleep 0.005
   i=$((i + 1))
 done
 if [ "$READY" -ne 1 ]; then
@@ -2311,9 +2343,10 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
             .arg(&ckpt_dir)
             .arg(&out1)
             .arg(&out2)
-            .arg(&errf);
+            .arg(&errf)
+            .arg(wait_iters.to_string());
 
-        match run_cmd_capture(cmd, Duration::from_secs(20)) {
+        match run_cmd_capture(cmd, timeout) {
             Ok((stdout, _)) => {
                 let ckpt_ns = parse_kv_f64(&stdout, "ckpt_ns=");
                 let rest_ns = parse_kv_f64(&stdout, "restore_ns=");
@@ -2446,7 +2479,7 @@ fn measure_rvisor_snapshot_restore(
     )
 }
 
-fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
+pub(crate) fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
     for line in stdout.lines() {
         for tok in line.split_whitespace() {
             if let Some(val) = tok.strip_prefix(prefix)
