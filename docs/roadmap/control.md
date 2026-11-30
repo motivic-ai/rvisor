@@ -28,7 +28,7 @@ Merged since the first version of this file: #428 (`JobTier::Batch` deferral, 50
 
 ## In flight
 
-State at 02:39Z on 2026-11-30.
+State at 03:06Z on 2026-11-30.
 
 ### Queued in merge queue / ready for orchestrator queue
 
@@ -38,17 +38,17 @@ State at 02:39Z on 2026-11-30.
 | #434 | `control-raft-followups` | `[control]` issue #301 / #480: `RaftError::OutcomeUnknown`, heartbeat replies off the fsync path, opt-in leader lease, `rvisor-infra-volume` / `rvisor-infra-data` arms acked by storage, data, and network. | **In merge queue** (`CLEAN`, both CI legs green). |
 | #355 | `control-api-clone` | `[contract][control][devex]` snapshot, resume, and clone through the API (`RVRP` methods 6/7), manifest owner records in the log, clone/resume rows in `cargo xtask bench create`; follow-ups are #400–#403. | **In merge queue** (`CLEAN`, both CI legs green, reviewed by control lead). |
 | #575 | `control-scoped-router-token` | `[control]` Closes #433: per-`(tenant_id, service_id)` scoped router credentials (`/v1/internal/services/<id>/router-tokens`), scoped ingress routes, RVRP open-mode rejection, auto-revocation on service delete. | **In merge queue** (`CLEAN`, both CI legs green, independently approved). |
+| #409 | `control-create-spec` | `[storage][control]` `POST /v1/sandboxes` accepts `image`, `argv`, `env`, `tty`, writes `ColdBootSpec` (`--blob-dir`, `--image-alias`); `ColdBootSpec::tty`. | **In merge queue** (`CLEAN`, both CI legs green, approved by control reviewer & storage lead). |
+| #603 | `control-bare-followups` | `[control]` Part of #420 (items 1 & 3): `HostedJob.runtime` forces `PreemptionOutcome::Terminate` for `JobRuntime::Bare` on drain; `runtime` (`"rvisor"` / `"bare"`) exposed on create, `GET /v1/sandboxes/<id>`, and `GET /v1/sandboxes`. | **In merge queue** (`CLEAN`, both CI legs green, approved by control lead). |
+| #588 | `control-batch-deadline` | `[control]` Fix #428 batch `deadline_unix_ms`: default `JobTier::Batch` `deadline_unix_ms` to `batch_start_deadline_unix_ms + 300 s`, reject explicit `< batch_start_deadline_unix_ms` with `400`. | **In merge queue** (`CLEAN`, both CI legs green, approved by control lead). |
+| #611 | `control-functions` | `[control]` Part of #538: `QueueSignalPoller` in `rvisor-infra-autoscaler` polls real `rvisor-infra-data` `Opcode::QueueStatsV2` (leader-only, no `FLAG_STALE_OK`) into `PoolLoad::Function` / `PoolSignals` / `PoolAutoscaler` with real data-server integration tests. | **In merge queue** (`CLEAN`, both CI legs green, approved by control lead). |
 | #396 | `control-console` | `[contract][control]` console for issue #356: worker stdin/stdout pipes + 1 MiB ring, `GET /v1/sandboxes/<id>/attach` (`rvisor-console/1`) & `/output`, peer MAC (`--peer-key-file`), quiet-session heartbeats, `503` busy/restart handling. | Approved by orchestrator's reviewer and control lead; both PR checks green (`CLEAN`). Ejected from merge queue solely by unrelated arm64 systrap fd-count flake (#544/#553, fixed by #567); orchestrator notified to re-queue. |
 
-### Open PRs — reviewed & approved, awaiting CI to enqueue
+### Open PRs — reviewed & approved, awaiting CI or base merge
 
 | PR | Branch | What | State |
 |---|---|---|---|
-| #409 | `control-create-spec` | `[storage][control]` `POST /v1/sandboxes` accepts `image`, `argv`, `env`, `tty`, writes `ColdBootSpec` (`--blob-dir`, `--image-alias`); `ColdBootSpec::tty`. | Approved by control reviewer & storage lead; x86_64 green, awaiting arm64 flake rerun. |
-| #569 | `control-cpu-fingerprint` | `[control]` Part of #519: arm64 `HostProbe::cpu_fingerprint` hashes `rvisor_kernel_arch::arm64::features::host_cpu_features().guest_view()` (exhaustive destructuring, LE encoding, unit + live arm64 tests). | Approved by control lead; x86_64 green, awaiting arm64 flake rerun. |
-| #588 | `control-batch-deadline` | `[control]` Fix #428 batch `deadline_unix_ms`: default `JobTier::Batch` `deadline_unix_ms` to `batch_start_deadline_unix_ms + 300 s`, reject explicit `< batch_start_deadline_unix_ms` with `400`. | Approved by control lead; arm64 green, awaiting x86_64. |
-| #603 | `control-bare-followups` | `[control]` Part of #420 (items 1 & 3): `HostedJob.runtime` forces `PreemptionOutcome::Terminate` for `JobRuntime::Bare` on drain; `runtime` (`"rvisor"` / `"bare"`) exposed on create, `GET /v1/sandboxes/<id>`, and `GET /v1/sandboxes`. | Approved by control lead; x86_64 green, awaiting arm64. |
-| #611 | `control-functions` | `[control]` Part of #538: `QueueSignalPoller` in `rvisor-infra-autoscaler` polls real `rvisor-infra-data` `Opcode::QueueStatsV2` (leader-only, no `FLAG_STALE_OK`) into `PoolLoad::Function` / `PoolSignals` / `PoolAutoscaler` with real data-server integration tests. | Approved by control lead; arm64 running, x86_64 queued. |
+| #569 | `control-cpu-fingerprint` | `[control]` Part of #519: arm64 `HostProbe::cpu_fingerprint` hashes `rvisor_kernel_arch::arm64::features::host_cpu_features().guest_view()` (exhaustive destructuring, LE encoding, unit + live arm64 tests). | Approved by control lead; x86_64 green, awaiting arm64 rerun (unrelated kernel futex timeout). |
 | #462 | `control-empty-spec` | `[control]` issues #338 item 1 and #393 finding 2: placed jobs always reach a terminal record; terminate of a placed job ends in an exit record. | Approved once re-merged onto `main` after #432 lands (arm departure sweep in `retire_worker_session`). |
 
 ### Reviewed & locally green branches — ready to open PRs once base merges
@@ -85,7 +85,7 @@ Not measured on a quiet machine: everything except the 3-machine Raft row. The c
    - Open and land `[contract][control]` `control-console-resize` (`WardenControlMessage::ConsoleResize`) once #396 lands, plus `control-console-followups` (#539–#542).
    - Waits on others: kernel's pty (#422) keyed on `ColdBootSpec::tty` and `ConsoleResize` (#391); storage + kernel #273 (image as `/`); devex's `rvisor shell` (#547, #380 in merge queue). Then one end-to-end test with the real warden and the Ubuntu fixture.
 2. **Land the queued/open control PRs and stacked branches above.**
-   - Enqueue #409, #569, #588, #603, #611 as soon as their remaining CI legs pass.
+   - Enqueue #569 as soon as its arm64 rerun passes (`#432`, `#434`, `#355`, `#575`, `#409`, `#603`, `#588`, `#611` are already in the merge queue).
    - Re-merge #462 (`control-empty-spec`) onto `main` after #432 lands (arm departure sweep in `retire_worker_session`), then enqueue.
    - Open and land `control-raft-transfer` (#426) once #434 lands, and `control-worker-seam-cgroup` (#464, seam for #469 & #331) once #396 lands.
 3. **Worker seam users & smaller worker/scheduler/log asks:**
