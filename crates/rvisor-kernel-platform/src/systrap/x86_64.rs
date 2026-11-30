@@ -74,7 +74,10 @@
 //!   memory only drive spinning and wakeups.
 //! - Backing fds are sent to the stub once and kept at warden-chosen fd numbers
 //!   (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`); the stub always receives `SCM_RIGHTS` on
-//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer.
+//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer. A device
+//!   descriptor (`MapSource::Device`) is never cached: it goes with each `CMD_MMAP`,
+//!   which maps fd 0 and closes it, so a stub never holds one after its `map` returns
+//!   (a `recvmsg` that fails or returns 0 kills the stub).
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
 //!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), sent with `tgkill` to the
 //!   kicked vCPU's own thread (tid read from `/proc/<pid>/task`, never from shared
@@ -105,15 +108,12 @@
 //!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
 //!     a mapping, are not seen by the copy until the page's mapping changes. Known cases:
 //!     (1) kernel-mm `write_file` (`write(2)`) and `ftruncate`'s end-of-file tail zeroing
-//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`; (2) a private page
-//!     that is writable and executable in its VMA but mapped `R|X` here because kernel-mm
-//!     write-protected it (fork, or a live snapshot's `write_protect_address_space`) and
-//!     it is unshared again: once a hot site in it is patched, anything kernel-mm
-//!     `copy_out`/`zero_user` writes into that page (syscall out-buffers, signal frames,
-//!     `clear_child_tid`, robust-futex words) goes to the unshared frame in place and does
-//!     not reach the guest. The guest's own writes to such a page fault and drop the
-//!     patch. The platform sees installed protections, not VMA protections. Case (2)'s fix
-//!     belongs in kernel-mm; case (1) needs a `Platform` hook that kernel-mm calls (issue 360).
+//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`. These need a
+//!     `Platform` hook that kernel-mm calls (issue 360). Kernel writes through `copy_out`
+//!     and `zero_user` are not affected: before writing an executable page that the
+//!     writing space has installed without write (fork or a live snapshot write-protected
+//!     it), or a `MAP_SHARED` one it has not installed, kernel-mm takes a write fault, and
+//!     its `protect` or writable `map` drops the copy.
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
@@ -125,16 +125,10 @@
 //!   - The patched path saves registers exactly as a trap reports them (`rcx` = return
 //!     `rip`, `r11` = rflags, `orig_rax` = `rax` = `nr`), publishes `EXIT_SYSCALL_PATCHED`
 //!     and runs the same bounded-spin-then-futex command loop with `r13 = 0` (FP state is
-//!     in registers: `CMD_GET_FP` is `fxsave64`, `CMD_SET_FP` is `xrstor64` with
-//!     `XSTATE_BV = 3`). Resume restores everything with a short stack at the top of the
+//!     in registers: `CMD_GET_FP` is `xsave64`, `CMD_SET_FP` is `xrstor64`; see the FP
+//!     state item below). Resume restores everything with a short stack at the top of the
 //!     thread's own page and `jmp gs:[ut_ret]`; a non-virtual `gs_base` or `TF` resumes
 //!     through `ud2` -> signal handler -> `rt_sigreturn` instead.
-//!   - Patched-mode `CMD_SET_FP` first clamps MXCSR in `fp_buf` with the hardware mask
-//!     from the RO page, as the frame path clamps with the frame's mask; a thread racing
-//!     that buffer can still `#GP` its own stub on either path. `XSTATE_BV = 3` puts every
-//!     other enabled XSAVE component, PKRU included, in its init state on both paths;
-//!     `FpState` carries none of them (the PKRU part is from the SDM, not observed: the
-//!     development host has no PKU).
 //!   - Signals are unblocked on the patched path. `KICK_SIG` landing in stub code is
 //!     latched in `VcpuShm::ut_kick` and reported as `Exit::Kicked` at the next resume (or
 //!     cleared by `CMD_DRAIN_KICK`); from the command loop's return to the guest (the latch
@@ -146,6 +140,17 @@
 //!     `%gs` aimed at another thread's `VcpuShm`), which only misroutes its space's
 //!     syscalls or kills its own stub. The patched path adds no syscall:
 //!     it only reaches the vCPU-window `futex` the trap path already uses.
+//! - FP state is the standard-format XSAVE image of `crate::xsave` (the stub's own signal
+//!   frame layout, capped at [`FP_BUF_MAX`] bytes), moved through `VcpuShm::fp_buf` only
+//!   at start-up, vCPU switches and `set_fp_state`/`get_fp_state`. `CMD_GET_FP` copies the
+//!   frame's first `fp_size` bytes (patched mode: `xsave64` with `fp_user_mask`);
+//!   the warden then zeroes every component whose `xstate_bv` bit is clear. `CMD_SET_FP`
+//!   copies only the `fp_ranges` holding x87, SSE, AVX, AVX-512 and APX registers into the
+//!   frame, merges `xstate_bv` within `fp_guest_mask` and clamps MXCSR, so the frame's
+//!   `_fpx_sw_bytes`, header and every other component (PKRU) stay as the kernel wrote
+//!   them (patched mode: the stub cleans the header and `xrstor64`s with RFBM =
+//!   `fp_guest_mask`). Sizes, masks and ranges come from the read-only page. A thread
+//!   racing `fp_buf` or the frame can still fault its own stub.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -164,8 +169,8 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, Timespec};
 use rvisor_kernel_arch::x86_64::{
-    FP_XSTATE_MAGIC1, FXSAVE_FP_LAYOUT, FpState, USER_CS, USER_DS, USERTRAP_TABLE, UserRegs,
-    X86_64_LAYOUT, eflags, is_canonical_user_addr,
+    FpState, USER_CS, USER_DS, USERTRAP_TABLE, UserRegs, X86_64_LAYOUT, eflags,
+    is_canonical_user_addr,
 };
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
@@ -175,8 +180,11 @@ use rvisor_kernel_core::{
 
 use super::SeccompTrapConfig;
 use crate::host::{BackingRegistry, OwnedFd, RegionKind};
-use crate::ptrace::{prot_to_linux, resolve_map_source, validate_guest_range};
+use crate::ptrace::{
+    prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
+};
 use crate::sys;
+use crate::xsave::HostXsave;
 
 // ---------------------------------------------------------------------------
 // Stub virtual address layout inside X86_64_LAYOUT.stub_reserved
@@ -248,6 +256,11 @@ const UT_MEM_SIZE: u64 = UT_MEM_POOL_OFF + UT_POOL_PAGES * 4096;
 const UT_FD: u64 = 15;
 /// Top of the patched path's small stack inside the thread's own [`VcpuShm`] page.
 const UT_STACK_TOP: u64 = VCPU_SHM_STRIDE;
+/// Largest FP image `VcpuShm::fp_buf` holds: x87 through AVX-512, PKRU and AMX `XTILECFG`
+/// (2816 bytes) fit; components ending above it are left out of the image.
+const FP_BUF_MAX: usize = 3072;
+/// Entries of `MmReqPage::fp_ranges` (`HostXsave::guest_ranges`).
+const FP_RANGES: usize = 6;
 /// `test r11, imm32` mask: zero iff `r11` is a page offset inside the `VcpuShm` array.
 const UT_SHM_OFF_MASK: i64 = !((MAX_VCPU_THREADS - 1) << 12) as i64;
 /// Highest syscall number a patched site may carry (encoded in bits 48..64 of `rcx`).
@@ -642,10 +655,19 @@ struct MmReqPage {
     vcpu_bpf_filters: [SockFilter; MAX_BPF_INSNS],
     /// `stub_base + VCPU_SHM_OFFSET`: the patched entry checks `%gs` against it.
     ut_shm_base: u64,
-    /// `XRSTOR` is available (patched-mode `CMD_SET_FP` resets extended state with it).
+    /// The host enables `XSAVE`: FP images carry an XSAVE header.
     has_xsave: u32,
-    /// Hardware `MXCSR_MASK`: patched-mode `CMD_SET_FP` clamps `fp_buf`'s MXCSR with it.
+    /// Hardware `MXCSR_MASK`: `CMD_SET_FP` clamps MXCSR with it.
     mxcsr_mask: u32,
+    /// Image size `CMD_GET_FP` copies (at most [`FP_BUF_MAX`]).
+    fp_size: u32,
+    _pad_fp: u32,
+    /// Components of an image (patched-mode `xsave64` RFBM).
+    fp_user_mask: u64,
+    /// Components `CMD_SET_FP` loads from `fp_buf`.
+    fp_guest_mask: u64,
+    /// `(offset, len)` byte ranges `CMD_SET_FP` copies into the frame.
+    fp_ranges: [[u32; 2]; FP_RANGES],
 }
 
 /// Linux `stack_t`.
@@ -722,10 +744,8 @@ struct VcpuShm {
     regs: UserRegs,
     _pad_after_regs: [u8; 0x200 - (0x0c0 + UserRegs::SIZE)],
 
-    // 512-byte FXSAVE transfer buffer (0x200..0x400), then the XSAVE header that
-    // patched-mode `XRSTOR` reads (0x400..0x440). The patched path's stack ends the page.
-    fp_buf: [u8; 512],
-    fp_xhdr: [u8; 64],
+    // XSAVE image transfer buffer (0x200..0xe00). The patched path's stack ends the page.
+    fp_buf: [u8; FP_BUF_MAX],
 }
 
 /// Request block shared between callers and the raw-cloned process-lifetime
@@ -776,7 +796,7 @@ const _: () = {
     assert!(offset_of!(VcpuShm, regs) == 0x0c0);
     assert!(offset_of!(VcpuShm, fp_buf) == 0x200);
     assert!(offset_of!(VcpuShm, ut_ret) == 0x040);
-    assert!(offset_of!(VcpuShm, fp_xhdr) == 0x400);
+    assert!(offset_of!(VcpuShm, fp_buf) + FP_BUF_MAX + 512 <= VCPU_SHM_STRIDE as usize);
     assert!(offset_of!(MmReqPage, ut_on) == 0x00c);
 
     assert!(offset_of!(SpawnRequest, state) == 0);
@@ -1257,13 +1277,11 @@ global_asm!(
     "syscall",
     "jmp .Lst_mm_done_zero",
 
+    // The msghdr lives on a guest-writable stack: a failed `recvmsg` may leave the fd
+    // queued (the next request would get it) and an empty one may install it on fd 0.
+    // Either way the socket is out of step with the requests, so die.
     ".Lst_mm_mmap_recv_err:",
-    "test rax, rax",
-    "jnz .Lst_mm_mmap_store_err",
-    "mov rax, -5",                                  // -EIO on EOF
-    ".Lst_mm_mmap_store_err:",
-    "add rsp, 128",
-    "jmp .Lst_mm_err",
+    "jmp .Lst_mm_fatal",
 
     ".Lst_mm_mmap_bad_cmsg:",
     "add rsp, 128",
@@ -1678,110 +1696,81 @@ global_asm!(
     ".Lst_cmd_return_resume:",
     "ret",
 
-    // --- CMD_GET_FP ---
+    // --- CMD_GET_FP: the image into fp_buf (the warden drops what xstate_bv leaves out) ---
     ".Lst_cmd_get_fp:",
     "test r13, r13",                                // patched mode: FP state is in registers
     "jz .Lst_cmd_get_fp_hw",
-    "mov r9, qword ptr [r13 + {UC_FPREGS}]",
-    "test r9, r9",
-    "jz .Lst_cmd_get_fp_default",
-
-    // Copy 416 bytes (fcw..xmm15) from ucontext->fpstate into shm.fp_buf, zero bytes 416..512.
-    "mov rsi, r9",
+    "mov rsi, qword ptr [r13 + {UC_FPREGS}]",
+    "test rsi, rsi",
+    "jz .Lst_cmd_get_fp_hw",
     "lea rdi, [r12 + {OFF_FP_BUF}]",
-    "mov ecx, 52",                                  // 52 * 8 = 416 bytes
-    "rep movsq",
-    "xor eax, eax",
-    "mov ecx, 12",                                  // 12 * 8 = 96 bytes (_reserved + sw_reserved)
-    "rep stosq",
-
-    // If XSAVE frame (`magic1 == FP_XSTATE_MAGIC1`), inspect `xstate_bv` at +512:
-    // clear SSE/x87 regions that are in architectural init state.
-    "cmp dword ptr [r9 + 464], {FP_XSTATE_MAGIC1}",
-    "jne .Lst_cmd_get_fp_ok",
-    "mov r8, qword ptr [r9 + 512]",                 // xstate_bv
-    "test r8, 2",                                   // XFEATURE_MASK_SSE
-    "jnz .Lst_cmd_get_fp_check_x87",
-    "lea rdi, [r12 + {OFF_FP_BUF} + 160]",
-    "xor eax, eax",
-    "mov ecx, 32",                                  // 16 * 16 = 256 bytes xmm_space
-    "rep stosq",
-    ".Lst_cmd_get_fp_check_x87:",
-    "test r8, 1",                                   // XFEATURE_MASK_FP
-    "jnz .Lst_cmd_get_fp_ok",
-    "mov qword ptr [r12 + {OFF_FP_BUF} + 0], 0x037f",
-    "mov qword ptr [r12 + {OFF_FP_BUF} + 8], 0",
-    "mov qword ptr [r12 + {OFF_FP_BUF} + 16], 0",
-    "lea rdi, [r12 + {OFF_FP_BUF} + 32]",
-    "xor eax, eax",
-    "mov ecx, 16",                                  // 8 * 16 = 128 bytes st_space
-    "rep stosq",
+    "mov ecx, dword ptr [rbx + {MM_REQ_FP_SIZE}]",  // the frame's xstate_size, <= FP_BUF_MAX
+    "rep movsb",
     "jmp .Lst_cmd_get_fp_ok",
 
-    ".Lst_cmd_get_fp_default:",
-    "lea rdi, [r12 + {OFF_FP_BUF}]",
-    "xor eax, eax",
-    "mov ecx, 64",
-    "rep stosq",
-    "mov word ptr [r12 + {OFF_FP_BUF} + 0], 0x037f",
-    "mov dword ptr [r12 + {OFF_FP_BUF} + 24], 0x1f80",
-    "mov dword ptr [r12 + {OFF_FP_BUF} + 28], 0xffff",
-
     ".Lst_cmd_get_fp_hw:",
+    "cmp dword ptr [rbx + {MM_REQ_HAS_XSAVE}], 0",
+    "je 1f",
+    "mov eax, dword ptr [rbx + {MM_REQ_FP_USER_MASK}]",
+    "mov edx, dword ptr [rbx + {MM_REQ_FP_USER_MASK} + 4]",
+    "xsave64 [r12 + {OFF_FP_BUF}]",
+    "jmp .Lst_cmd_get_fp_ok",
+    "1:",
     "fxsave64 [r12 + {OFF_FP_BUF}]",
-    "lea rdi, [r12 + {OFF_FP_BUF} + 416]",
-    "xor eax, eax",
-    "mov ecx, 12",                                  // zero 416..512 like the frame path
-    "rep stosq",
 
     ".Lst_cmd_get_fp_ok:",
     "mov qword ptr [r12 + {OFF_RPC_RET}], 0",
     "jmp .Lst_cmd_reply_ready",
 
-    // --- CMD_SET_FP ---
+    // --- CMD_SET_FP: load the vector components of fp_buf, keep everything else ---
     ".Lst_cmd_set_fp:",
     "test r13, r13",
     "jz .Lst_cmd_set_fp_hw",
     "mov r9, qword ptr [r13 + {UC_FPREGS}]",
     "test r9, r9",
     "jz .Lst_cmd_set_fp_err",
-
-    // Preserve hardware mxcsr_mask and Linux _fpx_sw_bytes (464..512).
-    "mov r8d, dword ptr [r9 + 28]",
-    "test r8d, r8d",
-    "jnz .Lst_cmd_set_fp_copy",
-    "mov r8d, 0xffbf",
-    ".Lst_cmd_set_fp_copy:",
-    "lea rsi, [r12 + {OFF_FP_BUF}]",
-    "mov rdi, r9",
-    "mov ecx, 52",                                  // 416 bytes (fcw..xmm15)
-    "rep movsq",
-    "and dword ptr [r9 + 24], r8d",                 // clamp mxcsr to hw mxcsr_mask
-    "mov dword ptr [r9 + 28], r8d",                 // keep hw mxcsr_mask
-    // M5: If XSAVE frame, overwrite `xstate_bv = 3` (FP | SSE) — NOT `or ..., 3` —
-    // so XRSTOR cleanly initializes upper YMM/ZMM/K extended vector registers
-    // instead of leaking the previous vCPU's AVX/AVX-512 state.
-    "cmp dword ptr [r9 + 464], {FP_XSTATE_MAGIC1}",
-    "jne .Lst_cmd_set_fp_ok",
-    "mov qword ptr [r9 + 512], 3",
+    "xor r10d, r10d",
+    "2:",
+    "mov ecx, dword ptr [rbx + r10 + {MM_REQ_FP_RANGES}]",
+    "lea rsi, [r12 + rcx + {OFF_FP_BUF}]",
+    "lea rdi, [r9 + rcx]",
+    "mov ecx, dword ptr [rbx + r10 + {MM_REQ_FP_RANGES} + 4]",
+    "rep movsb",
+    "add r10d, 8",
+    "cmp r10d, {FP_RANGES} * 8",
+    "jb 2b",
+    "mov eax, dword ptr [rbx + {MM_REQ_MXCSR_MASK}]",
+    "and dword ptr [r9 + 24], eax",                 // clamp mxcsr to hw mxcsr_mask
+    "mov dword ptr [r9 + 28], eax",
+    "cmp dword ptr [rbx + {MM_REQ_HAS_XSAVE}], 0",
+    "je .Lst_cmd_set_fp_ok",
+    // xstate_bv = frame & ~guest | fp_buf & guest
+    "mov rax, qword ptr [rbx + {MM_REQ_FP_GUEST_MASK}]",
+    "mov rcx, qword ptr [r12 + {OFF_FP_BUF} + 512]",
+    "and rcx, rax",
+    "not rax",
+    "and rax, qword ptr [r9 + 512]",
+    "or rax, rcx",
+    "mov qword ptr [r9 + 512], rax",
     ".Lst_cmd_set_fp_ok:",
     "mov qword ptr [r12 + {OFF_RPC_RET}], 0",
     "jmp .Lst_cmd_reply_ready",
 
-    // Patched mode: load x87/SSE from fp_buf and reset every other XSAVE component
-    // (XSTATE_BV = FP | SSE), as the frame path's `xstate_bv = 3` does.
+    // Patched mode: a clean header, then XRSTOR with RFBM = fp_guest_mask leaves the
+    // other components (PKRU) as they are.
     ".Lst_cmd_set_fp_hw:",
     "mov eax, dword ptr [rbx + {MM_REQ_MXCSR_MASK}]",
     "and dword ptr [r12 + {OFF_FP_BUF} + 24], eax",  // clamp mxcsr to hw mxcsr_mask
     "cmp dword ptr [rbx + {MM_REQ_HAS_XSAVE}], 0",
     "je 1f",
-    "lea rdi, [r12 + {OFF_FP_XHDR}]",
+    "mov rax, qword ptr [rbx + {MM_REQ_FP_GUEST_MASK}]",
+    "and qword ptr [r12 + {OFF_FP_BUF} + 512], rax",
+    "lea rdi, [r12 + {OFF_FP_BUF} + 520]",
     "xor eax, eax",
-    "mov ecx, 8",
+    "mov ecx, 7",                                   // xcomp_bv and the reserved words
     "rep stosq",
-    "mov qword ptr [r12 + {OFF_FP_XHDR}], 3",
-    "mov eax, -1",
-    "mov edx, -1",
+    "mov eax, dword ptr [rbx + {MM_REQ_FP_GUEST_MASK}]",
+    "mov edx, dword ptr [rbx + {MM_REQ_FP_GUEST_MASK} + 4]",
     "xrstor64 [r12 + {OFF_FP_BUF}]",
     "jmp .Lst_cmd_set_fp_ok",
     "1:",
@@ -2358,7 +2347,6 @@ global_asm!(
     STUB_SOCK_FD = const STUB_SOCK_FD,
     STUB_SOCK_FD_NEXT = const (STUB_REPLY_FD + 1),
     STUB_REPLY_FD = const STUB_REPLY_FD,
-    FP_XSTATE_MAGIC1 = const FP_XSTATE_MAGIC1,
     AUDIT_ARCH_X86_64 = const AUDIT_ARCH_X86_64,
     SYS_SECCOMP = const SYS_SECCOMP,
     X86_TRAP_PF = const X86_TRAP_PF,
@@ -2468,7 +2456,6 @@ global_asm!(
     OFF_SIG_ERR = const offset_of!(VcpuShm, sig_err),
     OFF_SIG_TRAPNO = const offset_of!(VcpuShm, sig_trapno),
     OFF_FP_BUF = const offset_of!(VcpuShm, fp_buf),
-    OFF_FP_XHDR = const offset_of!(VcpuShm, fp_xhdr),
     OFF_UT_RET = const offset_of!(VcpuShm, ut_ret),
     OFF_UT_KICK = const offset_of!(VcpuShm, ut_kick),
     UT_STACK_TOP = const UT_STACK_TOP,
@@ -2483,6 +2470,11 @@ global_asm!(
     MM_REQ_UT_SHM_BASE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, ut_shm_base)),
     MM_REQ_HAS_XSAVE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, has_xsave)),
     MM_REQ_MXCSR_MASK = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, mxcsr_mask)),
+    MM_REQ_FP_SIZE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, fp_size)),
+    MM_REQ_FP_USER_MASK = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, fp_user_mask)),
+    MM_REQ_FP_GUEST_MASK = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, fp_guest_mask)),
+    MM_REQ_FP_RANGES = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, fp_ranges)),
+    FP_RANGES = const FP_RANGES,
 
     OFF_REGS_R15 = const (offset_of!(VcpuShm, regs) + offset_of!(UserRegs, r15)),
     OFF_REGS_R14 = const (offset_of!(VcpuShm, regs) + offset_of!(UserRegs, r14)),
@@ -2691,6 +2683,12 @@ fn has_kernel_fsgsbase() -> bool {
     })
 }
 
+/// The host's XSAVE layout as far as it fits `VcpuShm::fp_buf`.
+fn host_xsave() -> &'static HostXsave {
+    static XS: OnceLock<HostXsave> = OnceLock::new();
+    XS.get_or_init(|| HostXsave::detect(FP_BUF_MAX))
+}
+
 /// Detect host hardware `MXCSR_MASK` via `fxsave64` so `set_fp_state` can never `#GP`.
 fn host_mxcsr_mask() -> u32 {
     static CACHED: OnceLock<u32> = OnceLock::new();
@@ -2791,7 +2789,14 @@ fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
     })
     .map_err(errno_to_platform_error)?;
 
-    let _ = CODE_FD.set(fd);
+    // Re-open `O_RDONLY | O_CLOEXEC` before caching so `MAP_SHARED | PROT_READ | PROT_EXEC`
+    // in the stub clears `VM_MAYWRITE` without hitting `shmem_mmap`'s `F_SEAL_WRITE` `-EPERM`
+    // check on Linux kernels before 6.12/6.13 (issue #581), while keeping both the seals and
+    // `!VM_MAYWRITE` (`mprotect(..., PROT_WRITE) == EACCES`) intact.
+    let ro_fd = open_readonly_memfd(fd.as_raw_fd())?;
+    drop(fd);
+
+    let _ = CODE_FD.set(ro_fd);
     Ok(CODE_FD.get().expect("stub code memfd initialized"))
 }
 
@@ -3776,11 +3781,13 @@ impl StubProcess {
             raw_atomic(&raw const (*mm_req_ptr).mm_seq).store(0, Ordering::Relaxed);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).has_fsgsbase, u32::from(has_fsgsbase));
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).ut_on, u32::from(ut_on));
-            core::ptr::write_volatile(
-                &raw mut (*mm_req_ptr).has_xsave,
-                u32::from(std::is_x86_feature_detected!("xsave")),
-            );
+            let xs = host_xsave();
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).has_xsave, u32::from(xs.has_header()));
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).mxcsr_mask, host_mxcsr_mask());
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).fp_size, xs.size as u32);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).fp_user_mask, xs.user_mask);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).fp_guest_mask, xs.guest_mask);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).fp_ranges, xs.guest_ranges());
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_tsc, spin_tsc);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).boot_sigmask, ONLY_BOOT_UNMASKED);
             raw_atomic(&raw const (*proc_shm_ptr).proc_state)
@@ -4667,7 +4674,7 @@ impl StubProcess {
         Ok(())
     }
 
-    fn rpc_get_fp(&self, t: &StubThread) -> Result<FpState, PlatformError> {
+    fn rpc_get_fp(&self, t: &StubThread) -> Result<Vec<u8>, PlatformError> {
         // SAFETY: Caller holds the lease on `t`, which is parked in its command loop.
         unsafe {
             core::ptr::write_volatile(&raw mut (*t.shm).cmd, CMD_GET_FP);
@@ -4676,25 +4683,26 @@ impl StubProcess {
         self.signal_cmd(t);
         self.wait_for_stub_ready(t)?;
         // SAFETY: `t` published `STATE_STUB_READY` after writing `fp_buf`.
-        let (ret, fp_bytes) = unsafe {
+        let (ret, raw) = unsafe {
             (
                 core::ptr::read_volatile(&raw const (*t.shm).rpc_ret),
                 core::ptr::read_volatile(&raw const (*t.shm).fp_buf),
             )
         };
         decode_rpc_i64(ret)?;
-        Ok(FpState::from_le_bytes(&fp_bytes))
+        let xs = host_xsave();
+        let mut image = vec![0u8; xs.size];
+        xs.filter(&raw, xs.user_mask, &mut image);
+        Ok(image)
     }
 
-    fn rpc_set_fp(&self, t: &StubThread, fp: &FpState) -> Result<(), PlatformError> {
-        let mut sanitized = *fp;
-        sanitized.sanitize_mxcsr();
-        sanitized.mxcsr &= host_mxcsr_mask();
-        sanitized._reserved = [0; 12];
-        sanitized.sw_reserved = [0; 12];
+    fn rpc_set_fp(&self, t: &StubThread, image: &[u8]) -> Result<(), PlatformError> {
+        let xs = host_xsave();
+        let mut buf = [0u8; FP_BUF_MAX];
+        xs.filter(image, xs.guest_mask, &mut buf);
         // SAFETY: Caller holds the lease on `t`, which is parked in its command loop.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*t.shm).fp_buf, sanitized.to_le_bytes());
+            core::ptr::write_volatile(&raw mut (*t.shm).fp_buf, buf);
             core::ptr::write_volatile(&raw mut (*t.shm).cmd, CMD_SET_FP);
             core::ptr::write_volatile(&raw mut (*t.shm).rpc_ret, 0);
         }
@@ -5108,7 +5116,8 @@ struct VcpuKickState {
 }
 
 struct VcpuInner {
-    fp: FpState,
+    /// `host_xsave().size`-byte image.
+    fp: Vec<u8>,
     fp_dirty_to_stub: bool,
     /// `(space, slot)` of the vCPU thread whose signal frame holds this vCPU's live FP state.
     live: Option<(SpaceId, u32)>,
@@ -5130,7 +5139,7 @@ impl VcpuState {
                 active: None,
             }),
             inner: Mutex::new(VcpuInner {
-                fp: FpState::default_user(),
+                fp: host_xsave().init_image(),
                 fp_dirty_to_stub: false,
                 live: None,
             }),
@@ -5334,7 +5343,7 @@ impl SeccompTrapPlatform {
     }
 
     /// Store FP state pulled off `(space, slot)` into `owner`'s cache, if still live there.
-    fn store_pulled_fp(&self, owner: VcpuId, space: SpaceId, slot: u32, fp: Option<FpState>) {
+    fn store_pulled_fp(&self, owner: VcpuId, space: SpaceId, slot: u32, fp: Option<Vec<u8>>) {
         if let Ok(v) = self.get_vcpu(owner) {
             let mut vi = v.lock_inner();
             if vi.live == Some((space, slot)) {
@@ -5373,9 +5382,9 @@ impl Platform for SeccompTrapPlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: true,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: true,
-            fp_state: FXSAVE_FP_LAYOUT,
+            fp_state: host_xsave().layout(),
         }
     }
 
@@ -5490,10 +5499,16 @@ impl Platform for SeccompTrapPlatform {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC!
-        let resolved = resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?;
-        let region = match src {
-            MapSource::Extents(run) => Some(run.region),
-            MapSource::Device(_) => None,
+        // A device descriptor never enters the fd cache: `CMD_MMAP` maps it and closes it.
+        let (resolved, region) = match src {
+            MapSource::Extents(run) => (
+                resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?,
+                Some(run.region),
+            ),
+            MapSource::Device(dev) => (
+                resolve_device_range(&self.registry, &X86_64_LAYOUT, at, dev)?,
+                None,
+            ),
         };
         let cache_key = region.zip(resolved._fd_guard.as_ref());
         let mut ut = stub.ut.as_ref().map(lock_ut);
@@ -5519,8 +5534,10 @@ impl Platform for SeccompTrapPlatform {
                     let _ = stub.ut_restore(u, &self.registry, page);
                 }
             }
-            u.remove(at.start, end);
+            // On failure keep the old entries: the old mapping may still be there, and a
+            // stale entry only makes `writable_alias` more conservative.
             if res.is_ok() {
+                u.remove(at.start, end);
                 let src = match src {
                     MapSource::Extents(run) => Some((run.region, run.offset)),
                     MapSource::Device(_) => None,
@@ -5665,51 +5682,38 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
-        let sz = FXSAVE_FP_LAYOUT.size as usize;
+        let sz = host_xsave().size;
         if out.len() < sz {
             return Err(PlatformError::InvalidArgument);
         }
         let vcpu_state = self.get_vcpu(vcpu)?;
-        let (live, dirty, cached_fp) = {
+        let (live, dirty) = {
             let vi = vcpu_state.lock_inner();
-            (vi.live, vi.fp_dirty_to_stub, vi.fp)
+            (vi.live, vi.fp_dirty_to_stub)
         };
 
-        let fp = if let Some((space_id, slot)) = live
+        if let Some((space_id, slot)) = live
             && !dirty
             && let Ok(stub) = self.get_space(space_id)
             && let Some(lease) = stub.lease_if_owner(slot, vcpu, true)
         {
             let live_fp = stub.rpc_get_fp(lease.thread)?;
+            out[..sz].copy_from_slice(&live_fp);
             vcpu_state.lock_inner().fp = live_fp;
-            live_fp
-        } else if live.is_some() {
-            vcpu_state.lock_inner().fp
         } else {
-            cached_fp
-        };
-
-        out[..sz].copy_from_slice(&fp.to_le_bytes());
+            out[..sz].copy_from_slice(&vcpu_state.lock_inner().fp);
+        }
         Ok(())
     }
 
     fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
-        let sz = FXSAVE_FP_LAYOUT.size as usize;
-        if data.len() < sz {
+        let xs = host_xsave();
+        if data.len() < xs.size {
             return Err(PlatformError::InvalidArgument);
         }
         let vcpu_state = self.get_vcpu(vcpu)?;
-        let fp_arr: &[u8; FpState::FXSAVE_SIZE] = data[..sz]
-            .try_into()
-            .map_err(|_| PlatformError::InvalidArgument)?;
-        let mut fp = FpState::from_le_bytes(fp_arr);
-        fp.sanitize_mxcsr();
-        fp.mxcsr &= host_mxcsr_mask();
-        fp._reserved = [0; 12];
-        fp.sw_reserved = [0; 12];
-
         let mut vi = vcpu_state.lock_inner();
-        vi.fp = fp;
+        xs.filter(data, xs.guest_mask, &mut vi.fp);
         vi.fp_dirty_to_stub = true;
         Ok(())
     }
@@ -5991,7 +5995,7 @@ impl SeccompTrapPlatform {
             if current_owner == Some(vcpu) && !vi.fp_dirty_to_stub {
                 return Ok(());
             }
-            vi.fp
+            vi.fp.clone()
         };
 
         // 1. If a DIFFERENT vCPU owns this thread's FPU, save its live FP state first.
@@ -6003,7 +6007,7 @@ impl SeccompTrapPlatform {
             self.store_pulled_fp(other, space, lease.thread.slot, Some(saved));
         }
 
-        // 2. Push `vcpu`'s FP state into this thread (overwriting `xstate_bv = 3` cleanly).
+        // 2. Push `vcpu`'s FP state into this thread.
         stub.rpc_set_fp(lease.thread, &fp_to_load)?;
         stub.set_fp_owner(lease.thread, Some(vcpu));
         let mut vi = vcpu_state.lock_inner();
@@ -6417,5 +6421,61 @@ mod tests {
         for opt in [1u32, 38, 0x5967_7a00] {
             assert_eq!(eval_arg0(157, opt), SECCOMP_RET_TRAP);
         }
+    }
+
+    #[test]
+    fn stub_code_memfd_is_readonly_and_sealed_for_pre_6_13_map_shared() {
+        const F_GETFL: usize = 3;
+        const F_GET_SEALS: usize = 1034;
+        const O_ACCMODE: usize = 3;
+
+        let fd = stub_code_memfd().expect("stub_code_memfd").as_raw_fd();
+        // SAFETY: `fd` is the live cached stub-code memfd.
+        let fl = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GETFL, 0)
+        })
+        .expect("fcntl(F_GETFL)");
+        assert_eq!(
+            fl & O_ACCMODE,
+            sys::O_RDONLY,
+            "stub_code_memfd must be O_RDONLY so MAP_SHARED clears VM_MAYWRITE on Linux < 6.13 (#581)"
+        );
+
+        // SAFETY: `fd` is a sealed memfd.
+        let seals = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GET_SEALS, 0)
+        })
+        .expect("fcntl(F_GET_SEALS)");
+        let want_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+        assert_eq!(seals & want_seals, want_seals);
+
+        // SAFETY: `MAP_SHARED | PROT_READ | PROT_EXEC` of the O_RDONLY sealed memfd at an
+        // OS-chosen address; unmapped before returning.
+        let addr = unsafe {
+            sys::mmap(
+                0,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_EXEC) as usize,
+                MAP_SHARED as usize,
+                fd,
+                0,
+            )
+        }
+        .expect("MAP_SHARED PROT_READ|PROT_EXEC of O_RDONLY sealed stub_code_memfd");
+        // SAFETY: `addr` is our fresh shared mapping of `STUB_CODE_SIZE`.
+        let prot_res = unsafe {
+            sys::mprotect(
+                addr,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_WRITE) as usize,
+            )
+        };
+        // SAFETY: unmap the temporary test mapping.
+        let _ = unsafe { sys::munmap(addr, STUB_CODE_SIZE as usize) };
+        assert_eq!(
+            prot_res,
+            Err(Errno::EACCES.raw()),
+            "mprotect(PROT_WRITE) on stub_code VMA must fail with EACCES (!VM_MAYWRITE)"
+        );
     }
 }

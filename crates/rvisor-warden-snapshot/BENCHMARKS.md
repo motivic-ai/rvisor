@@ -569,3 +569,358 @@ Mapped   | Total STW (med [spread])   | First pwrite (med [spread])
 64 KiB   |     9.5 us [4.1..21.4] |      9.6 us [5.5..31.8]
 4096 KiB |    85.7 us [70.6..108.1] |    916.1 us [609.6..101065.4]
 ```
+
+## S3 + NVMe parameter sweep (Open Decision #4, M3 Decision 3 / M4): local baseline
+
+Harness: `benches/snapshot_s3_nvme_sweep.rs`. It sweeps `blob_cap` (Suite 1), restore
+`fetch_unit_pages` (Suite 2) and `BlobProfile` preload `max_gap_bytes` (Suite 3) on three
+columns: `LocalDirStore` | `MockS3` | `AWS S3`. This section is the **local baseline only**.
+The `AWS S3` column was not run (`RVISOR_S3_BUCKET` unset), and the `LocalDirStore` column
+ran on a WSL2 virtual disk, not NVMe. Real NVMe and real S3 numbers wait on the rented
+hardware offered in #229. **Nothing is decided here.** The observations below are interim.
+
+### How to run
+
+```sh
+cargo bench -p rvisor-warden-snapshot --bench snapshot_s3_nvme_sweep
+```
+
+| Variable | Effect |
+|---|---|
+| `RVISOR_BENCH_NVME_DIR` | Parent directory for the `LocalDirStore` column (point it at the NVMe mount). The default is `std::env::temp_dir()`. A fresh unique subdirectory is always created and removed on drop. |
+| `RVISOR_BENCH_WORKING_SET_MIB` | Working set `W` in MiB. Default `64`, minimum `4`. `256` and up work; the bench host keeps two copies of guest memory, so memory use is about `2 x W` per `blob_cap` step. |
+| `RVISOR_S3_BUCKET` + `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` + `AWS_REGION` (+ optional `AWS_SESSION_TOKEN`) | Turns on the `AWS S3` column (HTTPS, `RustlsHttpTransport`, 10 s connect / 60 s I/O timeouts). If the bucket is unset, the bench prints `AWS S3: empty, not run: RVISOR_S3_BUCKET unset`. If the bucket is set and any required variable is missing, it exits 1 and names the missing variable(s). Objects go under `rvisor-bench/<random 16 hex>/` and are deleted by a `Drop` guard: first a batch delete of the tracked keys, then a retried `purge_prefix` over the run prefix. Errors are reduced to the HTTP status and S3 error code. Bucket, endpoint, keys, tokens and request IDs are never printed. |
+
+What each suite measures (`W` = 64 MiB here): 75 % unique patterned pages, 12.5 % a 2 MiB block repeated, 12.5 % zero pages.
+
+1. **Suite 1, `blob_cap` 2 / 4 / 8 / 16 MiB.** A Full snapshot of `W`, then a Delta after 5 % of
+   pages (3.2 MiB, contiguous) are rewritten. Reports stored bytes, dedupe, data blobs,
+   Delta write amplification, wall time for each commit, and (S3 columns) the wire-level
+   request count for each commit from `S3RequestCounter`.
+2. **Suite 2, `fetch_unit_pages` 16 / 64 / 128 / 256 (64 KiB / 256 KiB / 512 KiB / 1 MiB).** A lazy
+   `RestoreOptions::resume` of the 8 MiB-`blob_cap` Full, then cold 4 KiB faults through the
+   `SnapshotExtentBacking` (`copy_in`). The sequential pass covers 16 MiB. The random pass is
+   256 seeded pages over the unique region in one fresh restore per `fetch_unit`. Reports blob
+   reads, read amplification, and wall time or per-fault p50 / p95.
+3. **Suite 3, `max_gap_bytes` 0 / 64 KiB / 256 KiB.** `WarmPageCache::preload_from_profile_with_gap`
+   of 256 single-page profile entries spaced by 16 / 32 / 128 KiB gaps. Reports range GETs
+   (`PreloadReport::blob_reads`), the `GetObject` count seen on the wire (S3 columns), bytes
+   fetched, and wall time.
+
+Each invocation runs every cell once. The spread below is across 3 back-to-back invocations.
+
+### Environment
+
+- **Machine / CPU:** AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 threads, `x86_64`), 78 GiB RAM visible to the VM
+- **OS / Kernel:** Ubuntu 24.04.3 LTS under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Storage under `LocalDirStore`:** ext4 on a WSL2 virtual disk (`temp_dir()`; `RVISOR_BENCH_NVME_DIR` unset). This is not raw NVMe.
+- **`MockS3`:** the in-process `rvisor_blob::MockS3Server` (HTTP/1.1 on `127.0.0.1:0`, unversioned) driven through `S3Store` + `PlainHttpTransport`. It counts requests correctly. Its timings are loopback plus the mock's own handling and say nothing about S3 latency.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (optimized)
+- **Commit measured:** `09f6019f` (branch `kernel-s3-nvme-sweep`, on top of `main` `68dd5580`)
+- **Command:** `timeout 240 cargo bench -p rvisor-warden-snapshot --bench snapshot_s3_nvme_sweep`, run 3 times back to back on 2026-11-30 between 04:23:25Z and 04:23:36Z with `RVISOR_S3_BUCKET`, `RVISOR_BENCH_NVME_DIR` and `RVISOR_BENCH_WORKING_SET_MIB` unset. All 3 exited 0.
+- **Load:** the host is shared with other agents' builds, so timing columns move between runs.
+
+> **Not run / not verified here:** the `AWS S3` column (no bucket); real NVMe (`LocalDirStore` ran on a WSL2 virtual disk); `W` = 256 MiB or more (only the default 64 MiB was run); `arm64`; bare metal. Per AGENTS.md, a cell with no measurement stays empty and is never filled from another host.
+
+### Deterministic columns (identical in all 3 runs)
+
+| blob_cap | Stored | Dedupe | Data blobs | Full S3 requests | Delta write amp | Delta S3 requests |
+|---|---|---|---|---|---|---|
+| 2 MiB | 50.00 MiB | 1.28x | 25 | 30 PUT | 1.001x | 825 (4 PUT, 821 GET) |
+| 4 MiB | 52.00 MiB | 1.23x | 13 | 16 PUT | 1.000x | 824 (3 PUT, 821 GET) |
+| 8 MiB | 56.00 MiB | 1.14x | 7 | 9 PUT | 1.000x | 824 (3 PUT, 821 GET) |
+| 16 MiB | 56.00 MiB | 1.14x | 4 | 6 PUT | 1.000x | 824 (3 PUT, 821 GET) |
+
+| fetch_unit | Seq 16 MiB blob reads | Seq read amp | Random 256-fault blob reads |
+|---|---|---|---|
+| 64 KiB / 16p | 256 | 1.00x | 219 |
+| 256 KiB / 64p | 64 | 1.00x | 149 |
+| 512 KiB / 128p | 32 | 1.00x | 109 |
+| 1 MiB / 256p | 16 | 1.00x | 78 |
+
+| Stride gap | max_gap 0 | max_gap 64 KiB | max_gap 256 KiB |
+|---|---|---|---|
+| 16 KiB | 256 GETs, 1.00 MiB | 5 GETs, 4.92 MiB | 5 GETs, 4.92 MiB |
+| 32 KiB | 256 GETs, 1.00 MiB | 9 GETs, 8.72 MiB | 9 GETs, 8.72 MiB |
+| 128 KiB | 256 GETs, 1.00 MiB | 256 GETs, 1.00 MiB | 33 GETs, 28.88 MiB |
+
+`PreloadReport::blob_reads` matches the wire `GetObject` count in every cell except the first
+preload of a run, which has one more GET (257). That extra GET is the extent-tree index blob.
+
+### Timing spread, min..max over 3 runs (ms unless noted)
+
+| Cell | LocalDirStore | MockS3 | AWS S3 |
+|---|---|---|---|
+| Full, 2 MiB cap | 95.8..133.1 | 135.3..209.9 | empty: not run |
+| Full, 4 MiB cap | 85.3..126.3 | 142.2..208.1 | empty: not run |
+| Full, 8 MiB cap | 68.3..101.7 | 148.5..155.0 | empty: not run |
+| Full, 16 MiB cap | 61.8..121.8 | 161.7..190.4 | empty: not run |
+| Delta 5 %, 2 MiB cap | 6.5..13.6 | 217.0..348.5 | empty: not run |
+| Delta 5 %, 4 MiB cap | 6.8..9.1 | 219.1..249.6 | empty: not run |
+| Delta 5 %, 8 MiB cap | 8.0..15.2 | 219.0..262.5 | empty: not run |
+| Delta 5 %, 16 MiB cap | 7.4..14.6 | 226.5..324.2 | empty: not run |
+| Seq 16 MiB, 16p | 5.4..10.0 | 78.4..143.1 | empty: not run |
+| Seq 16 MiB, 64p | 3.8..7.0 | 27.9..32.6 | empty: not run |
+| Seq 16 MiB, 128p | 3.7..4.9 | 18.8..22.6 | empty: not run |
+| Seq 16 MiB, 256p | 3.9..7.9 | 14.8..18.4 | empty: not run |
+| Random p50 / p95 (us), 16p | 9.9..20.6 / 12.8..33.0 | 286.0..355.3 / 345.2..507.2 | empty: not run |
+| Random p50 / p95 (us), 64p | 23.8..47.5 / 41.6..75.4 | 362.5..399.0 / 478.0..539.3 | empty: not run |
+| Random p50 / p95 (us), 128p | 1.3..4.3 / 74.0..190.5 | 2.7..4.2 / 558.5..793.6 | empty: not run |
+| Random p50 / p95 (us), 256p | 1.2..1.9 / 153.0..248.9 | 2.1..3.8 / 772.0..1469.3 | empty: not run |
+| Preload, 16 KiB stride, gap 0 | 1.05..1.61 | 65.5..84.1 | empty: not run |
+| Preload, 16 KiB stride, gap 64 KiB | 0.49..0.89 | 3.59..4.15 | empty: not run |
+| Preload, 16 KiB stride, gap 256 KiB | 0.28..0.66 | 3.38..3.63 | empty: not run |
+| Preload, 32 KiB stride, gap 0 | 0.96..1.28 | 65.1..71.3 | empty: not run |
+| Preload, 32 KiB stride, gap 64 KiB | 0.61..1.04 | 6.36..6.53 | empty: not run |
+| Preload, 32 KiB stride, gap 256 KiB | 0.44..0.90 | 5.86..7.13 | empty: not run |
+| Preload, 128 KiB stride, gap 0 | 1.02..1.25 | 64.9..71.7 | empty: not run |
+| Preload, 128 KiB stride, gap 64 KiB | 0.96..1.16 | 66.7..96.5 | empty: not run |
+| Preload, 128 KiB stride, gap 256 KiB | 2.61..4.41 | 20.4..247.6 | empty: not run |
+
+### Interim observations (not decisions)
+
+- **`blob_cap` and dedupe.** Blob dedupe is per whole content-addressed blob. In this
+  workload, only a cap no larger than the 2 MiB repeat period dedupes the repeated region
+  completely: stored bytes are 50 / 52 / 56 / 56 MiB for caps 2 / 4 / 8 / 16 MiB. The cost is
+  more PUTs per Full: 30 / 16 / 9 / 6. Full commit time on both local columns falls or stays
+  flat as the cap grows, but adjacent caps have overlapping spreads. Which cap wins depends
+  on per-PUT cost on real S3 versus the dedupe the fleet actually sees. That needs #229
+  hardware and real images.
+- **Delta commit on an object store costs one GET per dirty page.** Every cap shows Delta
+  write amplification of 1.000x, but on the S3 columns the Delta issues **821 GETs** for
+  819 dirty pages, plus 3-4 PUTs. The GETs come from false-dirty filtering
+  (`CaptureOptions::filter_false_dirty`, default on): each candidate dirty page is compared
+  against its base backing with a ranged read (`page_matches_backing`, in `capture.rs`).
+  MockS3 Delta wall time (217-349 ms for 3.2 MiB) is about 820 x the mock's ~0.3 ms
+  per-GET cost, which is consistent with the GETs being issued one at a time. On real S3 the
+  Delta would cost about 821 x the per-GET latency, independent of `blob_cap`. This is the
+  first thing to measure on #229 hardware. Possible fixes for the kernel lead: batch or
+  coalesce the comparison reads by base blob, compare against a page hash kept in the extent
+  tree, or turn the filter off for remote stores.
+- **`fetch_unit`.** Sequential read amplification is 1.00x at every unit. Blob reads fall
+  from 256 to 16 as the unit grows. On MockS3, sequential wall time falls with them
+  (78-143 ms at 64 KiB, 15-18 ms at 1 MiB); on LocalDirStore it is flat (4-10 ms). For
+  random faults, a bigger unit means fewer blob reads (219 down to 78 for 256 faults over
+  48 MiB) and a lower p50, because later faults land in units already fetched. It also
+  means a higher p95, since each miss moves more bytes (MockS3 p95: 345-507 us at 64 KiB,
+  772-1469 us at 1 MiB). Where the crossover sits depends on real S3 first-byte latency and
+  bandwidth, which wait on #229.
+- **Gap coalescing.** For 16 KiB and 32 KiB strides, `max_gap_bytes = 64 KiB` already cuts 256
+  GETs to 5 or 9, at 4.9x or 8.7x the bytes. 256 KiB gives the same counts for those strides.
+  For a 128 KiB stride, only 256 KiB coalesces (33 GETs, 28.9x the bytes). On MockS3,
+  coalescing cuts preload time from 65-84 ms to 3.4-4.2 ms for the 16 KiB stride. The
+  128 KiB / 256 KiB MockS3 cell spread (20-248 ms) is wider than any gap, so it decides
+  nothing.
+- **Pending (#229):** run the same command with `RVISOR_BENCH_NVME_DIR` on a real NVMe mount,
+  `RVISOR_BENCH_WORKING_SET_MIB=256`, and the AWS variables set, 3 times in one session, and
+  add those runs here as new columns from that host.
+
+### Raw output (3 runs, commit `09f6019f`)
+
+```text
+##### run 1 04:23:25Z
+=== rvisor-warden-snapshot S3 + NVMe Parameter Sweep (Open Decision #4) ===
+Working set: 64 MiB (75% unique, 12.5% repeated 2 MiB blocks, 12.5% zero-folded; 5% delta dirty)
+LocalDirStore: temp_dir
+MockS3: embedded MockS3Server (127.0.0.1 ephemeral port, HTTP/1.1, prefix rvisor-bench/50044d010dbbc56e/)
+AWS S3: empty, not run: RVISOR_S3_BUCKET unset
+
+--- Suite 1a: blob_cap storage and dedupe (LocalDirStore; content-addressed, same on every backend) ---
+blob_cap |    Logical |     Stored |  Dedupe | DataBlobs | UniqueBlobs | DeltaDirty | DeltaAmp
+---------+------------+------------+---------+-----------+-------------+------------+---------
+2 MiB    |   64.0 MiB |  50.00 MiB |   1.28x |        25 |          27 |   3.20 MiB |   1.001x
+4 MiB    |   64.0 MiB |  52.00 MiB |   1.23x |        13 |          15 |   3.20 MiB |   1.000x
+8 MiB    |   64.0 MiB |  56.00 MiB |   1.14x |         7 |           9 |   3.20 MiB |   1.000x
+16 MiB   |   64.0 MiB |  56.00 MiB |   1.14x |         4 |           6 |   3.20 MiB |   1.000x
+
+--- Suite 1b: blob_cap Full commit wall time (effective upload MiB/s of stored bytes) ---
+blob_cap | LocalDirStore               | MockS3                      | AWS S3                     
+---------+-----------------------------+-----------------------------+----------------------------
+2 MiB    |   106.77 ms (  468.3 MiB/s) |   135.33 ms (  369.5 MiB/s) | —                          
+4 MiB    |   100.99 ms (  514.9 MiB/s) |   144.86 ms (  359.0 MiB/s) | —                          
+8 MiB    |    79.66 ms (  703.0 MiB/s) |   148.47 ms (  377.2 MiB/s) | —                          
+16 MiB   |    78.32 ms (  715.1 MiB/s) |   161.69 ms (  346.3 MiB/s) | —                          
+
+--- Suite 1c: blob_cap 5% dirty Delta commit wall time ---
+blob_cap |    LocalDirStore |           MockS3 |           AWS S3
+---------+------------------+------------------+-----------------
+2 MiB    |          6.45 ms |        216.99 ms |                —
+4 MiB    |          6.81 ms |        219.06 ms |                —
+8 MiB    |          8.03 ms |        218.95 ms |                —
+16 MiB   |          7.42 ms |        226.49 ms |                —
+
+--- Suite 1d: S3 requests per commit (wire-level S3RequestCounter; no LocalDirStore column) ---
+blob_cap | MockS3 Full                    | MockS3 Delta                   | AWS S3 Full                    | AWS S3 Delta                  
+---------+--------------------------------+--------------------------------+--------------------------------+-------------------------------
+2 MiB    | 30 (PUT 30 GET 0 HEAD 0)       | 825 (PUT 4 GET 821 HEAD 0)     | —                              | —                             
+4 MiB    | 16 (PUT 16 GET 0 HEAD 0)       | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+8 MiB    | 9 (PUT 9 GET 0 HEAD 0)         | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+16 MiB   | 6 (PUT 6 GET 0 HEAD 0)         | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          5.39 ms |         78.35 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          3.83 ms |         27.90 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          3.65 ms |         18.81 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          3.91 ms |         14.81 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads from LocalDirStore) ---
+fetch_unit      | BlobReads | LocalDirStore        | MockS3               | AWS S3              
+----------------+-----------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |     9.9 /    12.8 us |   286.0 /   345.2 us | —                   
+256 KiB / 64p   |       149 |    23.8 /    41.6 us |   362.5 /   478.0 us | —                   
+512 KiB / 128p  |       109 |     1.3 /    74.0 us |     2.7 /   558.5 us | —                   
+1 MiB / 256p    |        78 |     1.2 /   153.0 us |     2.1 /   789.6 us | —                   
+
+--- Suite 3: BlobProfile max_gap_bytes coalescing (256 strided 4 KiB pages; RangeGETs/Fetched from LocalDirStore) ---
+StrideGap | max_gap  | RangeGETs |    Fetched |  S3 GETs |    LocalDirStore |           MockS3 |           AWS S3
+----------+----------+-----------+------------+----------+------------------+------------------+-----------------
+16 KiB    | 0        |       256 |   1.00 MiB |      257 |          1.05 ms |         65.54 ms |                —
+16 KiB    | 64 KiB   |         5 |   4.92 MiB |        5 |          0.49 ms |          3.59 ms |                —
+16 KiB    | 256 KiB  |         5 |   4.92 MiB |        5 |          0.28 ms |          3.38 ms |                —
+32 KiB    | 0        |       256 |   1.00 MiB |      256 |          0.96 ms |         65.09 ms |                —
+32 KiB    | 64 KiB   |         9 |   8.72 MiB |        9 |          0.65 ms |          6.53 ms |                —
+32 KiB    | 256 KiB  |         9 |   8.72 MiB |        9 |          0.44 ms |          6.06 ms |                —
+128 KiB   | 0        |       256 |   1.00 MiB |      256 |          1.02 ms |         64.85 ms |                —
+128 KiB   | 64 KiB   |       256 |   1.00 MiB |      256 |          0.96 ms |         66.66 ms |                —
+128 KiB   | 256 KiB  |        33 |  28.88 MiB |       33 |          2.61 ms |         20.37 ms |                —
+EXIT=0
+##### run 2 04:23:28Z
+=== rvisor-warden-snapshot S3 + NVMe Parameter Sweep (Open Decision #4) ===
+Working set: 64 MiB (75% unique, 12.5% repeated 2 MiB blocks, 12.5% zero-folded; 5% delta dirty)
+LocalDirStore: temp_dir
+MockS3: embedded MockS3Server (127.0.0.1 ephemeral port, HTTP/1.1, prefix rvisor-bench/51cab42e2fe0ad14/)
+AWS S3: empty, not run: RVISOR_S3_BUCKET unset
+
+--- Suite 1a: blob_cap storage and dedupe (LocalDirStore; content-addressed, same on every backend) ---
+blob_cap |    Logical |     Stored |  Dedupe | DataBlobs | UniqueBlobs | DeltaDirty | DeltaAmp
+---------+------------+------------+---------+-----------+-------------+------------+---------
+2 MiB    |   64.0 MiB |  50.00 MiB |   1.28x |        25 |          27 |   3.20 MiB |   1.001x
+4 MiB    |   64.0 MiB |  52.00 MiB |   1.23x |        13 |          15 |   3.20 MiB |   1.000x
+8 MiB    |   64.0 MiB |  56.00 MiB |   1.14x |         7 |           9 |   3.20 MiB |   1.000x
+16 MiB   |   64.0 MiB |  56.00 MiB |   1.14x |         4 |           6 |   3.20 MiB |   1.000x
+
+--- Suite 1b: blob_cap Full commit wall time (effective upload MiB/s of stored bytes) ---
+blob_cap | LocalDirStore               | MockS3                      | AWS S3                     
+---------+-----------------------------+-----------------------------+----------------------------
+2 MiB    |    95.83 ms (  521.8 MiB/s) |   142.20 ms (  351.6 MiB/s) | —                          
+4 MiB    |    85.25 ms (  610.0 MiB/s) |   142.23 ms (  365.6 MiB/s) | —                          
+8 MiB    |    68.26 ms (  820.4 MiB/s) |   155.02 ms (  361.3 MiB/s) | —                          
+16 MiB   |    61.78 ms (  906.4 MiB/s) |   190.35 ms (  294.2 MiB/s) | —                          
+
+--- Suite 1c: blob_cap 5% dirty Delta commit wall time ---
+blob_cap |    LocalDirStore |           MockS3 |           AWS S3
+---------+------------------+------------------+-----------------
+2 MiB    |          8.28 ms |        217.75 ms |                —
+4 MiB    |          8.74 ms |        220.05 ms |                —
+8 MiB    |          8.60 ms |        262.50 ms |                —
+16 MiB   |          8.81 ms |        324.22 ms |                —
+
+--- Suite 1d: S3 requests per commit (wire-level S3RequestCounter; no LocalDirStore column) ---
+blob_cap | MockS3 Full                    | MockS3 Delta                   | AWS S3 Full                    | AWS S3 Delta                  
+---------+--------------------------------+--------------------------------+--------------------------------+-------------------------------
+2 MiB    | 30 (PUT 30 GET 0 HEAD 0)       | 825 (PUT 4 GET 821 HEAD 0)     | —                              | —                             
+4 MiB    | 16 (PUT 16 GET 0 HEAD 0)       | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+8 MiB    | 9 (PUT 9 GET 0 HEAD 0)         | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+16 MiB   | 6 (PUT 6 GET 0 HEAD 0)         | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          5.53 ms |        143.07 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          4.26 ms |         32.51 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          4.37 ms |         22.63 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          4.39 ms |         18.39 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads from LocalDirStore) ---
+fetch_unit      | BlobReads | LocalDirStore        | MockS3               | AWS S3              
+----------------+-----------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |    12.5 /    15.1 us |   355.3 /   507.2 us | —                   
+256 KiB / 64p   |       149 |    32.9 /    47.0 us |   399.0 /   539.3 us | —                   
+512 KiB / 128p  |       109 |     1.8 /    88.7 us |     4.2 /   793.6 us | —                   
+1 MiB / 256p    |        78 |     1.6 /   167.7 us |     3.8 /  1469.3 us | —                   
+
+--- Suite 3: BlobProfile max_gap_bytes coalescing (256 strided 4 KiB pages; RangeGETs/Fetched from LocalDirStore) ---
+StrideGap | max_gap  | RangeGETs |    Fetched |  S3 GETs |    LocalDirStore |           MockS3 |           AWS S3
+----------+----------+-----------+------------+----------+------------------+------------------+-----------------
+16 KiB    | 0        |       256 |   1.00 MiB |      257 |          1.08 ms |         84.06 ms |                —
+16 KiB    | 64 KiB   |         5 |   4.92 MiB |        5 |          0.51 ms |          3.72 ms |                —
+16 KiB    | 256 KiB  |         5 |   4.92 MiB |        5 |          0.29 ms |          3.51 ms |                —
+32 KiB    | 0        |       256 |   1.00 MiB |      256 |          0.98 ms |         71.31 ms |                —
+32 KiB    | 64 KiB   |         9 |   8.72 MiB |        9 |          0.61 ms |          6.37 ms |                —
+32 KiB    | 256 KiB  |         9 |   8.72 MiB |        9 |          0.55 ms |          7.13 ms |                —
+128 KiB   | 0        |       256 |   1.00 MiB |      256 |          1.05 ms |         71.72 ms |                —
+128 KiB   | 64 KiB   |       256 |   1.00 MiB |      256 |          0.99 ms |         96.49 ms |                —
+128 KiB   | 256 KiB  |        33 |  28.88 MiB |       33 |          2.78 ms |         38.94 ms |                —
+EXIT=0
+##### run 3 04:23:32Z
+=== rvisor-warden-snapshot S3 + NVMe Parameter Sweep (Open Decision #4) ===
+Working set: 64 MiB (75% unique, 12.5% repeated 2 MiB blocks, 12.5% zero-folded; 5% delta dirty)
+LocalDirStore: temp_dir
+MockS3: embedded MockS3Server (127.0.0.1 ephemeral port, HTTP/1.1, prefix rvisor-bench/87f139ff41b7adae/)
+AWS S3: empty, not run: RVISOR_S3_BUCKET unset
+
+--- Suite 1a: blob_cap storage and dedupe (LocalDirStore; content-addressed, same on every backend) ---
+blob_cap |    Logical |     Stored |  Dedupe | DataBlobs | UniqueBlobs | DeltaDirty | DeltaAmp
+---------+------------+------------+---------+-----------+-------------+------------+---------
+2 MiB    |   64.0 MiB |  50.00 MiB |   1.28x |        25 |          27 |   3.20 MiB |   1.001x
+4 MiB    |   64.0 MiB |  52.00 MiB |   1.23x |        13 |          15 |   3.20 MiB |   1.000x
+8 MiB    |   64.0 MiB |  56.00 MiB |   1.14x |         7 |           9 |   3.20 MiB |   1.000x
+16 MiB   |   64.0 MiB |  56.00 MiB |   1.14x |         4 |           6 |   3.20 MiB |   1.000x
+
+--- Suite 1b: blob_cap Full commit wall time (effective upload MiB/s of stored bytes) ---
+blob_cap | LocalDirStore               | MockS3                      | AWS S3                     
+---------+-----------------------------+-----------------------------+----------------------------
+2 MiB    |   133.12 ms (  375.6 MiB/s) |   209.86 ms (  238.3 MiB/s) | —                          
+4 MiB    |   126.27 ms (  411.8 MiB/s) |   208.09 ms (  249.9 MiB/s) | —                          
+8 MiB    |   101.65 ms (  550.9 MiB/s) |   148.68 ms (  376.7 MiB/s) | —                          
+16 MiB   |   121.84 ms (  459.6 MiB/s) |   183.13 ms (  305.8 MiB/s) | —                          
+
+--- Suite 1c: blob_cap 5% dirty Delta commit wall time ---
+blob_cap |    LocalDirStore |           MockS3 |           AWS S3
+---------+------------------+------------------+-----------------
+2 MiB    |         13.62 ms |        348.48 ms |                —
+4 MiB    |          9.14 ms |        249.55 ms |                —
+8 MiB    |         15.20 ms |        231.16 ms |                —
+16 MiB   |         14.56 ms |        233.49 ms |                —
+
+--- Suite 1d: S3 requests per commit (wire-level S3RequestCounter; no LocalDirStore column) ---
+blob_cap | MockS3 Full                    | MockS3 Delta                   | AWS S3 Full                    | AWS S3 Delta                  
+---------+--------------------------------+--------------------------------+--------------------------------+-------------------------------
+2 MiB    | 30 (PUT 30 GET 0 HEAD 0)       | 825 (PUT 4 GET 821 HEAD 0)     | —                              | —                             
+4 MiB    | 16 (PUT 16 GET 0 HEAD 0)       | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+8 MiB    | 9 (PUT 9 GET 0 HEAD 0)         | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+16 MiB   | 6 (PUT 6 GET 0 HEAD 0)         | 824 (PUT 3 GET 821 HEAD 0)     | —                              | —                             
+
+--- Suite 2a: fetch_unit sequential 16.0 MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---
+fetch_unit      | BlobReads | ReadAmp |    LocalDirStore |           MockS3 |           AWS S3
+----------------+-----------+---------+------------------+------------------+-----------------
+64 KiB / 16p    |       256 |   1.00x |          9.97 ms |         82.89 ms |                —
+256 KiB / 64p   |        64 |   1.00x |          6.99 ms |         32.61 ms |                —
+512 KiB / 128p  |        32 |   1.00x |          4.87 ms |         21.35 ms |                —
+1 MiB / 256p    |        16 |   1.00x |          7.93 ms |         16.83 ms |                —
+
+--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads from LocalDirStore) ---
+fetch_unit      | BlobReads | LocalDirStore        | MockS3               | AWS S3              
+----------------+-----------+----------------------+----------------------+---------------------
+64 KiB / 16p    |       219 |    20.6 /    33.0 us |   331.5 /   440.9 us | —                   
+256 KiB / 64p   |       149 |    47.5 /    75.4 us |   395.3 /   523.1 us | —                   
+512 KiB / 128p  |       109 |     4.3 /   190.5 us |     3.1 /   648.4 us | —                   
+1 MiB / 256p    |        78 |     1.9 /   248.9 us |     2.2 /   772.0 us | —                   
+
+--- Suite 3: BlobProfile max_gap_bytes coalescing (256 strided 4 KiB pages; RangeGETs/Fetched from LocalDirStore) ---
+StrideGap | max_gap  | RangeGETs |    Fetched |  S3 GETs |    LocalDirStore |           MockS3 |           AWS S3
+----------+----------+-----------+------------+----------+------------------+------------------+-----------------
+16 KiB    | 0        |       256 |   1.00 MiB |      257 |          1.61 ms |         77.11 ms |                —
+16 KiB    | 64 KiB   |         5 |   4.92 MiB |        5 |          0.89 ms |          4.15 ms |                —
+16 KiB    | 256 KiB  |         5 |   4.92 MiB |        5 |          0.66 ms |          3.63 ms |                —
+32 KiB    | 0        |       256 |   1.00 MiB |      256 |          1.28 ms |         70.44 ms |                —
+32 KiB    | 64 KiB   |         9 |   8.72 MiB |        9 |          1.04 ms |          6.36 ms |                —
+32 KiB    | 256 KiB  |         9 |   8.72 MiB |        9 |          0.90 ms |          5.86 ms |                —
+128 KiB   | 0        |       256 |   1.00 MiB |      256 |          1.25 ms |         67.44 ms |                —
+128 KiB   | 64 KiB   |       256 |   1.00 MiB |      256 |          1.16 ms |         67.33 ms |                —
+128 KiB   | 256 KiB  |        33 |  28.88 MiB |       33 |          4.41 ms |        247.63 ms |                —
+EXIT=0
+```

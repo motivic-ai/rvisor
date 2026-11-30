@@ -1,14 +1,17 @@
-//! Cost of `MapSource::Device` on the x86-64 `PtracePlatform`, and of the two
-//! ways a device descriptor can reach the process that maps it.
+//! Cost of `MapSource::Device` on `PtracePlatform` and `SeccompTrapPlatform`
+//! (x86-64 and arm64), and of the two ways a device descriptor can reach the
+//! process that maps it.
 //!
 //! One optimized invocation on one host measures:
 //! 1. `Platform::map` + `Platform::unmap` of a registered device descriptor
-//!    against an extent run of the same size (both untouched shared `memfd`s).
+//!    against an extent run of the same size (both untouched shared `memfd`s),
+//!    on each backend. On systrap the extent's descriptor is cached in the stub
+//!    after its first map; the device's is passed with every map.
 //! 2. `BackingRegistry::register_device` / `unregister_device` on `/dev/zero`.
 //! 3. A model of the descriptor hand-off, in a helper process that serves
 //!    `mmap` / `munmap` requests over a `SOCK_SEQPACKET` pair as a stub does:
 //!    the descriptor passed with every map request (`SCM_RIGHTS`, closed after
-//!    `mmap`: what the x86-64 `ptrace` stub does) against the descriptor
+//!    `mmap`: what the `ptrace` and systrap stubs do) against the descriptor
 //!    installed once and held by the mapping process.
 //!
 //! Alternatives alternate inside one loop, and which goes first flips every
@@ -17,12 +20,18 @@
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench device_map`
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() {
-    eprintln!("device_map benchmark requires Linux x86_64");
+    eprintln!("device_map benchmark requires Linux x86_64 or aarch64");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() {
     if std::env::var_os(bench::MODEL_STUB_ENV).is_some() {
         bench::model_stub();
@@ -30,7 +39,10 @@ fn main() {
     bench::run();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod bench {
     use core::arch::asm;
     use std::fs::File;
@@ -40,9 +52,10 @@ mod bench {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::{
-        CacheMode, DeviceRange, ExtentRun, GuestRange, Host, MapSource, Platform, Prot,
+        CacheMode, DeviceRange, ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError,
+        Prot,
     };
-    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
+    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform, SeccompTrapPlatform};
 
     pub const MODEL_STUB_ENV: &str = "RVISOR_DEVICE_MAP_MODEL_STUB";
 
@@ -60,13 +73,31 @@ mod bench {
     ];
     const RW: Prot = Prot::READ.union(Prot::WRITE);
 
-    const SYS_CLOSE: usize = 3;
-    const SYS_MMAP: usize = 9;
-    const SYS_MUNMAP: usize = 11;
-    const SYS_SENDMSG: usize = 46;
-    const SYS_RECVMSG: usize = 47;
-    const SYS_SOCKETPAIR: usize = 53;
-    const SYS_MEMFD_CREATE: usize = 319;
+    #[cfg(target_arch = "x86_64")]
+    mod nr {
+        pub const CLOSE: usize = 3;
+        pub const MMAP: usize = 9;
+        pub const MUNMAP: usize = 11;
+        pub const SENDMSG: usize = 46;
+        pub const RECVMSG: usize = 47;
+        pub const SOCKETPAIR: usize = 53;
+        pub const MEMFD_CREATE: usize = 319;
+    }
+    #[cfg(target_arch = "aarch64")]
+    mod nr {
+        pub const CLOSE: usize = 57;
+        pub const MMAP: usize = 222;
+        pub const MUNMAP: usize = 215;
+        pub const SENDMSG: usize = 211;
+        pub const RECVMSG: usize = 212;
+        pub const SOCKETPAIR: usize = 199;
+        pub const MEMFD_CREATE: usize = 279;
+    }
+    use nr::{
+        CLOSE as SYS_CLOSE, MEMFD_CREATE as SYS_MEMFD_CREATE, MMAP as SYS_MMAP,
+        MUNMAP as SYS_MUNMAP, RECVMSG as SYS_RECVMSG, SENDMSG as SYS_SENDMSG,
+        SOCKETPAIR as SYS_SOCKETPAIR,
+    };
 
     const OP_MAP_PASSED: u64 = 1;
     const OP_MAP_HELD: u64 = 2;
@@ -76,6 +107,7 @@ mod bench {
     /// # Safety
     ///
     /// The arguments must be valid for system call `nr`.
+    #[cfg(target_arch = "x86_64")]
     unsafe fn syscall(nr: usize, a: [usize; 6]) -> isize {
         let ret: isize;
         // SAFETY: the caller upholds the system call's own requirements.
@@ -91,6 +123,29 @@ mod bench {
                 in("r9") a[5],
                 lateout("rcx") _,
                 lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
+
+    /// # Safety
+    ///
+    /// The arguments must be valid for system call `nr`.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn syscall(nr: usize, a: [usize; 6]) -> isize {
+        let ret: isize;
+        // SAFETY: the caller upholds the system call's own requirements.
+        unsafe {
+            asm!(
+                "svc 0",
+                in("x8") nr,
+                inlateout("x0") a[0] as isize => ret,
+                in("x1") a[1],
+                in("x2") a[2],
+                in("x3") a[3],
+                in("x4") a[4],
+                in("x5") a[5],
                 options(nostack),
             );
         }
@@ -341,13 +396,16 @@ mod bench {
         );
     }
 
-    fn bench_platform() {
+    fn bench_platform<P: Platform>(
+        name: &str,
+        new: impl FnOnce(Arc<BackingRegistry>) -> Result<P, PlatformError>,
+    ) {
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
-        let plat = PtracePlatform::with_registry(Arc::clone(&registry)).expect("PtracePlatform");
+        let plat = new(Arc::clone(&registry)).expect(name);
         let space = plat.new_address_space().expect("new_address_space");
 
-        header("PtracePlatform map + unmap, untouched shared memfd");
+        header(&format!("{name} map + unmap, untouched shared memfd"));
         for (name, len) in SIZES {
             let at = GuestRange::new(ADDR, len);
             let region = host.alloc_backing(len as usize).expect("alloc_backing");
@@ -454,7 +512,8 @@ mod bench {
     }
 
     pub fn run() {
-        bench_platform();
+        bench_platform("PtracePlatform", PtracePlatform::with_registry);
+        bench_platform("SeccompTrapPlatform", SeccompTrapPlatform::with_registry);
         bench_registry();
         bench_model();
     }

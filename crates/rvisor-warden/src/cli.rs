@@ -6,14 +6,18 @@
 //! 2. Direct local execution mode (Issue #6 conformance/benchmark contract):
 //!    `rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`
 //! 3. Direct boot from an `RVIM` image served as the guest's `/`:
-//!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]`
+//!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]`, or with the
+//!    blobs read through the worker pager:
+//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [-- <argv...>]`
 //!
 //! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use rvisor_protocol::{BlobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
+use rvisor_protocol::{
+    BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
+};
 
 use crate::runtime::PlatformBackend;
 
@@ -23,6 +27,9 @@ pub struct ControlSocketArgs {
     pub control_socket: PathBuf,
     pub blob_dir: PathBuf,
     pub exit_journal: PathBuf,
+    /// `--pager-socket`: a cold boot reads its spec and image through the worker pager as
+    /// the started job instead of from `blob_dir`.
+    pub pager_socket: Option<PathBuf>,
     /// `--platform`; [`PlatformBackend::Auto`] when absent (falls back to `RVISOR_PLATFORM`).
     pub platform: PlatformBackend,
 }
@@ -40,13 +47,32 @@ pub struct DirectRunArgs {
     /// original, lazily restores from the snapshot, and prints timing metrics.
     pub snapshot_roundtrip_dir: Option<PathBuf>,
     pub guest_args: Vec<OsString>,
+    pub net: DirectNetArgs,
+}
+
+/// `--job-id <shard>:<seq>` and `--nic-socket <path>` for `--run`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DirectNetArgs {
+    /// Job identity; `eth0`'s addresses and `/run/rvisor/meta` derive from it.
+    pub job_id: Option<JobId>,
+    /// Unix socket to receive the switch's shared-memory NIC from.
+    pub nic_socket: Option<PathBuf>,
+}
+
+/// Where `--image` reads its blobs from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlobSource {
+    /// `--blob-dir <dir>`.
+    Dir(PathBuf),
+    /// `--pager-socket <path> --job-id <shard>:<seq>`: the worker pager, as that job.
+    Pager { socket: PathBuf, job_id: JobId },
 }
 
 /// Arguments for booting directly from an `RVIM` image (`--image`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectImageArgs {
     pub image: BlobId,
-    pub blob_dir: PathBuf,
+    pub blobs: BlobSource,
     pub platform: PlatformBackend,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
@@ -85,6 +111,9 @@ where
     let mut platform: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut image: Option<PathBuf> = None;
+    let mut pager_socket: Option<PathBuf> = None;
+    let mut job_id: Option<PathBuf> = None;
+    let mut nic_socket: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -140,6 +169,21 @@ where
                     set_once(&mut image, "--image", val)?;
                     continue;
                 }
+                "--pager-socket" => {
+                    let val = take_path_value("--pager-socket", iter.next())?;
+                    set_once(&mut pager_socket, "--pager-socket", val)?;
+                    continue;
+                }
+                "--job-id" => {
+                    let val = take_path_value("--job-id", iter.next())?;
+                    set_once(&mut job_id, "--job-id", val)?;
+                    continue;
+                }
+                "--nic-socket" => {
+                    let val = take_path_value("--nic-socket", iter.next())?;
+                    set_once(&mut nic_socket, "--nic-socket", val)?;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -160,6 +204,12 @@ where
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--image=") {
             set_once(&mut image, "--image", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--pager-socket=") {
+            set_once(&mut pager_socket, "--pager-socket", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--job-id=") {
+            set_once(&mut job_id, "--job-id", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--nic-socket=") {
+            set_once(&mut nic_socket, "--nic-socket", val)?;
         } else {
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
@@ -185,8 +235,24 @@ where
                     .into(),
             );
         }
-        let Some(blob_dir) = blob_dir else {
-            return Err("`--image` requires `--blob-dir <dir>`".into());
+        if nic_socket.is_some() {
+            return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
+        }
+        let blobs = match (blob_dir, pager_socket, job_id) {
+            (Some(dir), None, None) => BlobSource::Dir(dir),
+            (None, Some(socket), Some(job_id)) => BlobSource::Pager {
+                socket,
+                job_id: job_id
+                    .to_str()
+                    .and_then(parse_job_id)
+                    .ok_or("`--job-id` must be `<shard>:<sequence>`")?,
+            },
+            _ => {
+                return Err(
+                    "`--image` requires `--blob-dir <dir>` or `--pager-socket <path> --job-id <shard>:<seq>`"
+                        .into(),
+                );
+            }
         };
         let image = image
             .to_str()
@@ -194,29 +260,56 @@ where
             .ok_or("`--image` must be a 66-hex-digit blob id (tag byte + digest)")?;
         return Ok(WardenCommand::DirectImage(DirectImageArgs {
             image,
-            blob_dir,
+            blobs,
             platform,
             guest_args,
         }));
     }
 
     if let Some(elf_path) = run_elf {
-        if has_control_flags {
+        if has_control_flags || pager_socket.is_some() {
             return Err(
-                "`--run` cannot be combined with `--control-socket`, `--blob-dir`, or `--exit-journal`"
+                "`--run` cannot be combined with `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
                     .into(),
             );
         }
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
+        if nic_socket.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("`--nic-socket` cannot be combined with `--snapshot-roundtrip`".into());
+        }
+        if nic_socket.is_some() && job_id.is_none() {
+            return Err("`--nic-socket` requires `--job-id <shard>:<sequence>`".into());
+        }
+        let job_id = job_id
+            .map(|v| {
+                v.to_str().and_then(parse_job_id).ok_or_else(|| {
+                    format!(
+                        "invalid `--job-id {}`: expected `<shard>:<sequence>`",
+                        v.to_string_lossy()
+                    )
+                })
+            })
+            .transpose()?;
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
             elf_path,
             rootfs,
             platform,
             snapshot_roundtrip_dir,
             guest_args,
+            net: DirectNetArgs { job_id, nic_socket },
         }));
+    }
+
+    if nic_socket.is_some() {
+        return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
+    }
+    if job_id.is_some() {
+        return Err(
+            "`--job-id` is only valid with `--run <elf-path>` or `--image` with `--pager-socket`"
+                .into(),
+        );
     }
 
     if rootfs.is_some() {
@@ -259,8 +352,15 @@ where
         control_socket: control_socket.expect("checked"),
         blob_dir: blob_dir.expect("checked"),
         exit_journal: exit_journal.expect("checked"),
+        pager_socket,
         platform,
     }))
+}
+
+/// Parse `<shard>:<sequence>` (both base 10) as a [`JobId`].
+pub fn parse_job_id(s: &str) -> Option<JobId> {
+    let (shard, sequence) = s.split_once(':')?;
+    Some(JobId::new(shard.parse().ok()?, sequence.parse().ok()?))
 }
 
 /// Parse the hex form of a 33-byte [`BlobId`] wire encoding.
@@ -318,9 +418,9 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
-     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\n  \
+     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
 }
@@ -357,6 +457,7 @@ mod tests {
                 control_socket: PathBuf::from("/tmp/w.sock"),
                 blob_dir: PathBuf::from("/tmp/blobs"),
                 exit_journal: PathBuf::from("/tmp/exit.journal"),
+                pager_socket: None,
                 platform: PlatformBackend::Auto,
             })
         );
@@ -373,6 +474,7 @@ mod tests {
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
                 guest_args: vec![],
+                net: DirectNetArgs::default(),
             })
         );
 
@@ -397,6 +499,30 @@ mod tests {
                     OsString::from("--control-socket"),
                     OsString::from("literal"),
                 ],
+                net: DirectNetArgs::default(),
+            })
+        );
+
+        let with_nic = parse_args([
+            "--run",
+            "/bin/guest",
+            "--job-id=3:42",
+            "--nic-socket",
+            "/tmp/nic.sock",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_nic,
+            WardenCommand::DirectRun(DirectRunArgs {
+                elf_path: PathBuf::from("/bin/guest"),
+                rootfs: None,
+                platform: PlatformBackend::Auto,
+                snapshot_roundtrip_dir: None,
+                guest_args: vec![],
+                net: DirectNetArgs {
+                    job_id: Some(JobId::new(3, 42)),
+                    nic_socket: Some(PathBuf::from("/tmp/nic.sock")),
+                },
             })
         );
     }
@@ -435,6 +561,27 @@ mod tests {
         assert!(parse_args(["--run"]).is_err());
         assert!(parse_args(["--run", ""]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--run", "/bin/b"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--nic-socket", "/tmp/n"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--job-id", "1"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--job-id", "x:1"]).is_err());
+        assert!(
+            parse_args([
+                "--run=/bin/a",
+                "--snapshot-roundtrip=/tmp/s",
+                "--job-id=1:2",
+                "--nic-socket=/tmp/n"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--control-socket=/a",
+                "--blob-dir=/b",
+                "--exit-journal=/c",
+                "--job-id=1:2"
+            ])
+            .is_err()
+        );
         assert!(
             parse_args([
                 "--rootfs",
@@ -524,7 +671,7 @@ mod tests {
             cmd,
             WardenCommand::DirectImage(DirectImageArgs {
                 image: BlobId::from_bytes(wire),
-                blob_dir: PathBuf::from("/b"),
+                blobs: BlobSource::Dir(PathBuf::from("/b")),
                 platform: PlatformBackend::Auto,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
@@ -533,5 +680,84 @@ mod tests {
         assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--run", "/a"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--rootfs", "/r"]).is_err());
+        for net in [["--job-id", "1:2"], ["--nic-socket", "/n.sock"]] {
+            let err =
+                parse_args(["--image", &hex, "--blob-dir", "/b", net[0], net[1]]).unwrap_err();
+            assert!(err.contains(net[0]), "{err}");
+        }
+
+        let paged = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id",
+            "3:42",
+        ]);
+        assert_eq!(
+            paged.unwrap(),
+            WardenCommand::DirectImage(DirectImageArgs {
+                image: BlobId::from_bytes(wire),
+                blobs: BlobSource::Pager {
+                    socket: PathBuf::from("/p.sock"),
+                    job_id: JobId::new(3, 42),
+                },
+                platform: PlatformBackend::Auto,
+                guest_args: vec![],
+            })
+        );
+        assert!(parse_args(["--image", &hex, "--pager-socket", "/p"]).is_err());
+        assert!(parse_args(["--image", &hex, "--pager-socket", "/p", "--job-id", "x"]).is_err());
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--pager-socket",
+                "/p",
+                "--job-id",
+                "1:1",
+                "--nic-socket",
+                "/n.sock"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--blob-dir",
+                "/b",
+                "--pager-socket",
+                "/p",
+                "--job-id",
+                "1:1"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["--run", "/a", "--pager-socket", "/p"]).is_err());
+    }
+
+    #[test]
+    fn parses_pager_socket_in_control_mode() {
+        let cmd = parse_args([
+            "--control-socket=/w.sock",
+            "--blob-dir=/b",
+            "--exit-journal=/j",
+            "--pager-socket=/p.sock",
+        ])
+        .unwrap();
+        let WardenCommand::ControlSocket(args) = cmd else {
+            panic!("expected ControlSocket, got {cmd:?}");
+        };
+        assert_eq!(args.pager_socket, Some(PathBuf::from("/p.sock")));
+        assert!(
+            parse_args([
+                "--control-socket=/w.sock",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+                "--pager-socket=/p.sock",
+                "--job-id=1:1",
+            ])
+            .is_err()
+        );
     }
 }

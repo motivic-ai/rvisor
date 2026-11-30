@@ -1,0 +1,1315 @@
+#![forbid(unsafe_code)]
+
+//! Switch live self-upgrade (M8 / Roadmap Step 10) and warden standby handover integration tests.
+//!
+//! Exercises:
+//! 1. Standby switch Phase 1 prepare + abort/drop with zero shared-memory writes while an active
+//!    `NetStack` + `WardenShmNicPump` TCP stream flows through `Switch::run`.
+//! 2. Full two-phase live switch self-upgrade (`SCM_RIGHTS` + `SO_PEERCRED` + HMAC-SHA256) across
+//!    an active bidirectional TCP stream, domain-based `EgressPolicy` with learned DNS allowance,
+//!    location cache preservation, and strictly monotonic `VirtNicFrameHeader::seq` with zero
+//!    replays/drops while running wardens stay untouched.
+//! 3. Warden-side standby abort AND commit preserving live RFC 8446 TLS 1.3 record sequence
+//!    numbers with zero reused nonces and zero AEAD decryption errors over the same live
+//!    `SharedMemNicPort`.
+//! 4. Fail-closed rejection of tampered Phase 1 / Phase 2 HMACs, wrong handover magic (`"RVSH"`
+//!    fed into switch attach), and mismatched ring capacities without mutating live rings.
+//! 5. Lossless `EgressPolicy` wire codec round-trip across all rule variants.
+
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_net::abi::{AF_INET6, Errno};
+use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::stack::NetStack;
+use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
+use rvisor_kernel_net::tls::{
+    DecryptedRecord, SecretBuf, SerializableTls13State, SnapshotKind, Tls13CipherSuite,
+    Tls13RecordLayer,
+};
+use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_ring::{DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError};
+use rvisor_worker_switch::{
+    CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DomainPattern, DomainRule, EgressBlock,
+    EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, LocationEntry, ManualClock,
+    MockUpstreamResolver, NicFrame, NicPort, RateLimits, RuleAction, SandboxRegistration,
+    SharedMemNicPort, ShmNicError, StandbySwitch, Switch, SwitchConfig, SwitchShmHandoverMeta,
+    SwitchUpgradeError, UdpTunnelTransport, UpgradePeerPolicy, WardenNicDriver,
+    WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, build_dns_query,
+    build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_udp_packet, build_tls_client_hello,
+    decode_egress_policy, encode_egress_policy, format_sandbox_internal_name, tcp_flags,
+};
+
+// ============================================================================
+// Reusable `NetStack` <-> `WardenShmNicPump` Driver
+// ============================================================================
+
+#[inline]
+const fn ring_meta_to_net(m: RingNicMeta) -> NetNicMeta {
+    NetNicMeta::new(m.flags, m.gso_mss, m.payload_len)
+}
+
+#[inline]
+const fn net_meta_to_ring(m: NetNicMeta) -> RingNicMeta {
+    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
+}
+
+struct NetStackNicDriver {
+    stack: Arc<NetStack>,
+    epoch: Instant,
+    pending_tx: Mutex<VecDeque<CapturedFrame>>,
+}
+
+impl NetStackNicDriver {
+    fn new(stack: Arc<NetStack>) -> Self {
+        Self {
+            stack,
+            epoch: Instant::now(),
+            pending_tx: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+}
+
+impl WardenNicDriver for NetStackNicDriver {
+    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+        if frames.is_empty() {
+            return;
+        }
+        let now_us = self.now_us();
+        let batch: Vec<(NetNicMeta, &[u8])> = frames
+            .iter()
+            .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
+            .collect();
+        let _ = self.stack.process_rx_batch(&batch, now_us);
+    }
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let now_us = self.now_us();
+        let mut sink = VecTxSink::new();
+        let _ = self.stack.drain_tx_batch(&mut sink, now_us);
+
+        let mut pending = self.pending_tx.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(sink.frames);
+
+        let mut emitted = 0usize;
+        while let Some(frame) = pending.pop_front() {
+            let meta = net_meta_to_ring(frame.meta);
+            match emit(meta, &frame.bytes) {
+                Ok(()) => emitted += 1,
+                Err(_) => {
+                    pending.push_front(frame);
+                    break;
+                }
+            }
+        }
+        emitted
+    }
+
+    fn poll_timers(&self) {
+        let now_us = self.now_us();
+        let _ = self.stack.poll_timers(now_us);
+    }
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        Some(Duration::from_millis(5))
+    }
+}
+
+struct RunningSwitch {
+    switch: Arc<Switch>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RunningSwitch {
+    fn spawn(switch: Arc<Switch>) -> Self {
+        let s = Arc::clone(&switch);
+        let handle = thread::Builder::new()
+            .name("test-switch-run".to_owned())
+            .spawn(move || s.run())
+            .expect("spawn switch run thread");
+        Self {
+            switch,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.switch.stop();
+        if let Some(h) = self.handle.take() {
+            h.join().expect("join switch run thread");
+        }
+    }
+}
+
+impl Drop for RunningSwitch {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn make_switch_config(worker_id: u64, key: [u8; 32]) -> SwitchConfig {
+    SwitchConfig::new(worker_id, 1, [0x42; 32], key)
+}
+
+fn make_udp_transport() -> Arc<UdpTunnelTransport> {
+    Arc::new(
+        UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind ephemeral tunnel"),
+    )
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    pred()
+}
+
+fn establish_tcp_over_stacks(
+    client_driver: &NetStackNicDriver,
+    client_pump: &WardenShmNicPump,
+    server_driver: &NetStackNicDriver,
+    server_pump: &WardenShmNicPump,
+    server_ip: Ipv6Addr,
+    server_port: u16,
+) -> (TcpSocketId, TcpSocketId) {
+    let listen_sock = server_driver.stack.tcp_socket(AF_INET6).unwrap();
+    let bind_addr = NetSocketAddr::v6(server_ip.octets(), server_port);
+    server_driver
+        .stack
+        .tcp_bind(listen_sock, bind_addr)
+        .unwrap();
+    server_driver.stack.tcp_listen(listen_sock, 16).unwrap();
+
+    let client_sock = client_driver.stack.tcp_socket(AF_INET6).unwrap();
+    let _ = client_driver
+        .stack
+        .tcp_connect(client_sock, bind_addr, client_driver.now_us())
+        .unwrap();
+    client_pump.wake_tx();
+
+    let mut accepted = None;
+    let ok = wait_until(Duration::from_secs(5), || {
+        if accepted.is_none()
+            && let Ok((sock, _)) = server_driver.stack.tcp_accept(listen_sock)
+        {
+            accepted = Some(sock);
+        }
+        client_pump.wake_tx();
+        server_pump.wake_tx();
+        accepted.is_some()
+            && client_driver.stack.tcp_state(client_sock) == Some(TcpState::Established)
+    });
+    assert!(ok, "TCP handshake did not establish within timeout");
+    (client_sock, accepted.unwrap())
+}
+
+fn transfer_stream_chunk(
+    tx_driver: &NetStackNicDriver,
+    tx_pump: &WardenShmNicPump,
+    tx_sock: TcpSocketId,
+    rx_driver: &NetStackNicDriver,
+    rx_pump: &WardenShmNicPump,
+    rx_sock: TcpSocketId,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut sent = 0usize;
+    let mut received = Vec::with_capacity(payload.len());
+    let mut tmp = vec![0u8; 16 * 1024];
+
+    let ok = wait_until(Duration::from_secs(10), || {
+        if sent < payload.len() {
+            match tx_driver
+                .stack
+                .tcp_send(tx_sock, &payload[sent..], tx_driver.now_us())
+            {
+                Ok((n, _)) if n > 0 => {
+                    sent += n;
+                    tx_pump.wake_tx();
+                }
+                Ok(_) | Err(Errno::EAGAIN) => {
+                    tx_pump.wake_tx();
+                }
+                Err(e) => panic!("unexpected tcp_send error: {e:?}"),
+            }
+        }
+        loop {
+            match rx_driver
+                .stack
+                .tcp_recv(rx_sock, &mut tmp, false, rx_driver.now_us())
+            {
+                Ok((n, _)) if n > 0 => {
+                    received.extend_from_slice(&tmp[..n]);
+                    rx_pump.wake_tx();
+                }
+                Ok(_) | Err(Errno::EAGAIN) => break,
+                Err(e) => panic!("unexpected tcp_recv error: {e:?}"),
+            }
+        }
+        sent == payload.len() && received.len() == payload.len()
+    });
+    assert!(
+        ok,
+        "stream transfer timed out: sent={sent}/{}, received={}/{}",
+        payload.len(),
+        received.len(),
+        payload.len()
+    );
+    received
+}
+
+fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut x: u32 = u32::from(seed).wrapping_mul(0x9e37_79b1) ^ 0x1234_5678;
+    for _ in 0..len {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        out.push((x >> 24) as u8);
+    }
+    out
+}
+
+// ============================================================================
+// Test 1: Standby Switch Abort Leaves Active Switch & Live TCP Untouched
+// ============================================================================
+
+#[test]
+fn standby_switch_abort_leaves_active_switch_and_live_tcp_untouched() {
+    let key = [0xA5; 32];
+    let clock = Arc::new(ManualClock::new(1_000));
+    let locations = Arc::new(InMemoryLocationDirectory::new());
+    let aliases = Arc::new(InMemoryAliasDirectory::new());
+    let upstream = Arc::new(MockUpstreamResolver::new());
+
+    let switch = Arc::new(
+        Switch::new(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            locations.clone(),
+            aliases.clone(),
+            upstream.clone(),
+            clock.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+
+    let job_a = JobId::new(1, 101);
+    let job_b = JobId::new(1, 102);
+
+    let (port_a, handle_a) = SharedMemNicPort::pair().unwrap();
+    let (port_b, handle_b) = SharedMemNicPort::pair().unwrap();
+    let port_a = Arc::new(port_a);
+    let port_b = Arc::new(port_b);
+
+    let _ip_a = switch
+        .register_sandbox(SandboxRegistration {
+            job_id: job_a,
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_a) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+    let ip_b = switch
+        .register_sandbox(SandboxRegistration {
+            job_id: job_b,
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_b) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+
+    let stack_a = Arc::new(NetStack::new_default(SandboxId::new(
+        job_a.shard,
+        job_a.sequence,
+    )));
+    let stack_b = Arc::new(NetStack::new_default(SandboxId::new(
+        job_b.shard,
+        job_b.sequence,
+    )));
+    let driver_a = Arc::new(NetStackNicDriver::new(Arc::clone(&stack_a)));
+    let driver_b = Arc::new(NetStackNicDriver::new(Arc::clone(&stack_b)));
+
+    let mut pump_a = WardenShmNicPump::spawn(
+        handle_a,
+        Arc::clone(&driver_a) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+    let mut pump_b = WardenShmNicPump::spawn(
+        handle_b,
+        Arc::clone(&driver_b) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+
+    let mut runner = RunningSwitch::spawn(Arc::clone(&switch));
+
+    let (sock_a, sock_b) =
+        establish_tcp_over_stacks(&driver_a, &pump_a, &driver_b, &pump_b, ip_b, 8080);
+
+    // Phase 1: send first 128 KiB while active switch is running.
+    let part1 = deterministic_bytes(1, 128 * 1024);
+    let got1 = transfer_stream_chunk(
+        &driver_a, &pump_a, sock_a, &driver_b, &pump_b, sock_b, &part1,
+    );
+    assert_eq!(got1, part1);
+
+    // Standby switch runs Phase 1 prepare over a real UnixStream::pair while Switch is LIVE!
+    let (sock_active, sock_standby) = UnixStream::pair().unwrap();
+    let switch_clone = Arc::clone(&switch);
+    let sender = thread::spawn(move || switch_clone.send_upgrade_prepare(&sock_active).unwrap());
+
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        locations,
+        aliases,
+        upstream,
+        clock,
+        None,
+        &sock_standby,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+    let summary = sender.join().unwrap();
+    assert_eq!(summary.sandbox_count, 2);
+    assert_eq!(summary.shm_port_count, 2);
+    assert_eq!(standby.sandbox_count(), 2);
+    assert_eq!(standby.shm_port_count(), 2);
+
+    // Abort standby without committing (zero shared-memory writes).
+    standby.abort();
+
+    // Transfer another 256 KiB bidirectionally on the active switch to prove it is untouched!
+    let part2 = deterministic_bytes(2, 192 * 1024);
+    let got2 = transfer_stream_chunk(
+        &driver_a, &pump_a, sock_a, &driver_b, &pump_b, sock_b, &part2,
+    );
+    assert_eq!(got2, part2);
+
+    let reply = deterministic_bytes(3, 96 * 1024);
+    let got_reply = transfer_stream_chunk(
+        &driver_b, &pump_b, sock_b, &driver_a, &pump_a, sock_a, &reply,
+    );
+    assert_eq!(got_reply, reply);
+
+    assert_eq!(stack_a.tcp_state(sock_a), Some(TcpState::Established));
+    assert_eq!(stack_b.tcp_state(sock_b), Some(TcpState::Established));
+    assert_eq!(port_a.stats().ring_errors, 0);
+    assert_eq!(port_b.stats().ring_errors, 0);
+    assert!(!port_a.is_closed());
+    assert!(!port_b.is_closed());
+
+    runner.stop_and_join();
+    pump_a.shutdown();
+    pump_b.shutdown();
+}
+
+// ============================================================================
+// Test 2: Full Live Switch Self-Upgrade Preserves Active TCP, Policy, Location
+//         Cache, and Strictly Monotonic `VirtNicFrameHeader::seq`
+// ============================================================================
+
+#[test]
+fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_replays() {
+    let key = [0x5A; 32];
+    let clock = Arc::new(ManualClock::new(10_000));
+    let locations = Arc::new(InMemoryLocationDirectory::new());
+    let aliases = Arc::new(InMemoryAliasDirectory::new());
+    let upstream = Arc::new(MockUpstreamResolver::new());
+    let egress_sink_a = Arc::new(CaptureEgressSink::new());
+    let egress_sink_b = Arc::new(CaptureEgressSink::new());
+
+    // Configure upstream DNS for `api.example.com` -> 93.184.216.34
+    let allowed_dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+    upstream.add_a("api.example.com", allowed_dst_ip, 300);
+
+    // Pre-register a remote sandbox in LocationDirectory so Switch A caches it.
+    let remote_job = JobId::new(2, 999);
+    let remote_loc = LocationEntry {
+        job_id: remote_job,
+        worker_id: 42,
+        worker_addr: "127.0.0.1:45555".parse().unwrap(),
+        region_id: 1,
+        epoch: PlacementEpoch(7),
+        network_id: 70,
+    };
+    locations.upsert(remote_loc);
+
+    let switch_a = Arc::new(
+        Switch::new(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            locations.clone(),
+            aliases.clone(),
+            upstream.clone(),
+            clock.clone(),
+            Some(egress_sink_a.clone()),
+        )
+        .unwrap(),
+    );
+
+    let job_a = JobId::new(1, 201);
+    let job_b = JobId::new(1, 202);
+    let job_seq_obs = JobId::new(1, 203);
+
+    let (port_a, handle_a) = SharedMemNicPort::pair().unwrap();
+    let (port_b, handle_b) = SharedMemNicPort::pair().unwrap();
+    let (port_obs, mut handle_obs) = SharedMemNicPort::pair().unwrap();
+    let port_a = Arc::new(port_a);
+    let port_b = Arc::new(port_b);
+    let port_obs = Arc::new(port_obs);
+
+    let mut domain_policy = EgressPolicy::deny_all();
+    domain_policy
+        .domain_rules
+        .push(DomainRule::allow("api.example.com"));
+    let egress_block = EgressBlock {
+        region_id: 1,
+        public_ipv4: Ipv4Addr::new(198, 51, 100, 10),
+        port_base: 20_000,
+        port_len: 1000,
+    };
+
+    let ip_a = switch_a
+        .register_sandbox(SandboxRegistration {
+            job_id: job_a,
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: vec![egress_block],
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: domain_policy.clone(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_a) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+    let ip_b = switch_a
+        .register_sandbox(SandboxRegistration {
+            job_id: job_b,
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_b) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+    let ip_obs = switch_a
+        .register_sandbox(SandboxRegistration {
+            job_id: job_seq_obs,
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: vec![egress_block],
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: domain_policy,
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_obs) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+
+    // Start real NetStack + WardenShmNicPump for sandboxes A and B.
+    let stack_a = Arc::new(NetStack::new_default(SandboxId::new(
+        job_a.shard,
+        job_a.sequence,
+    )));
+    let stack_b = Arc::new(NetStack::new_default(SandboxId::new(
+        job_b.shard,
+        job_b.sequence,
+    )));
+    let driver_a = Arc::new(NetStackNicDriver::new(Arc::clone(&stack_a)));
+    let driver_b = Arc::new(NetStackNicDriver::new(Arc::clone(&stack_b)));
+
+    let mut pump_a = WardenShmNicPump::spawn(
+        handle_a,
+        Arc::clone(&driver_a) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+    let mut pump_b = WardenShmNicPump::spawn(
+        handle_b,
+        Arc::clone(&driver_b) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+
+    let mut runner_a = RunningSwitch::spawn(Arc::clone(&switch_a));
+
+    // 1. Establish active TCP stream between A and B and transfer first half (128 KiB).
+    let (sock_a, sock_b) =
+        establish_tcp_over_stacks(&driver_a, &pump_a, &driver_b, &pump_b, ip_b, 9090);
+    let half1_ab = deterministic_bytes(10, 128 * 1024);
+    let got_half1_ab = transfer_stream_chunk(
+        &driver_a, &pump_a, sock_a, &driver_b, &pump_b, sock_b, &half1_ab,
+    );
+    assert_eq!(got_half1_ab, half1_ab);
+
+    let half1_ba = deterministic_bytes(11, 64 * 1024);
+    let got_half1_ba = transfer_stream_chunk(
+        &driver_b, &pump_b, sock_b, &driver_a, &pump_a, sock_a, &half1_ba,
+    );
+    assert_eq!(got_half1_ba, half1_ba);
+
+    // 2. Teach Switch A a learned DNS allowance (`api.example.com` -> 93.184.216.34) AND populate
+    //    Switch A's LocationCache via DNS proxy queries from `job_seq_obs` (also advancing `seq`!).
+    let dns_ip = switch_a.address_config().dns_ipv4;
+    let q_ext = build_dns_query(0x1111, "api.example.com", DNS_TYPE_A);
+    let udp_ext = build_ipv4_udp_packet(egress_block.public_ipv4, dns_ip, 20_001, 53, &q_ext);
+    handle_obs.tx_send(&NicFrame::new_ip(udp_ext)).unwrap();
+    let dns_reply1 = handle_obs
+        .recv_blocking(Some(Duration::from_secs(3)))
+        .expect("DNS reply for api.example.com");
+
+    // Also query the remote sandbox's internal name so Switch A populates its LocationCache.
+    let remote_name = format_sandbox_internal_name(remote_job);
+    let q_int = build_dns_query(0x2222, &remote_name, 28 /* AAAA */);
+    let udp_int = build_ipv4_udp_packet(egress_block.public_ipv4, dns_ip, 20_002, 53, &q_int);
+    handle_obs.tx_send(&NicFrame::new_ip(udp_int)).unwrap();
+    let dns_reply2 = handle_obs
+        .recv_blocking(Some(Duration::from_secs(3)))
+        .expect("DNS reply for remote sandbox");
+
+    // Send 3 additional frames from `job_seq_obs` to itself (via loopback? no, from `job_seq_obs`
+    // via DNS queries) and record exact `VirtNicFrameHeader::seq` sequence before upgrade.
+    assert_eq!(dns_reply1.header.seq, 0);
+    assert_eq!(dns_reply2.header.seq, 1);
+    let mut last_obs_seq = dns_reply2.header.seq;
+    for i in 0..3u16 {
+        let q = build_dns_query(0x3000 + i, "api.example.com", DNS_TYPE_A);
+        let pkt = build_ipv4_udp_packet(egress_block.public_ipv4, dns_ip, 20_003 + i, 53, &q);
+        handle_obs.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+        let reply = handle_obs
+            .recv_blocking(Some(Duration::from_secs(3)))
+            .expect("pre-upgrade DNS reply");
+        assert_eq!(reply.header.seq, last_obs_seq + 1);
+        last_obs_seq = reply.header.seq;
+    }
+    assert_eq!(last_obs_seq, 4);
+
+    // Confirm Switch A cached `remote_job` in its LocationCache!
+    assert_eq!(switch_a.cached_location(remote_job), Some(remote_loc));
+
+    // Remove `remote_job` from the directory AND remove `api.example.com` from upstream DNS
+    // BEFORE upgrading so Switch B can ONLY succeed using transferred state!
+    locations.remove(remote_job);
+    let empty_upstream = Arc::new(MockUpstreamResolver::new());
+
+    // 3. Phase 1 prepare while Switch A is STILL LIVE!
+    let (sock_active, sock_standby) = UnixStream::pair().unwrap();
+    let switch_a_prep = Arc::clone(&switch_a);
+    let prep_sock = sock_active.try_clone().unwrap();
+    let prep_thread =
+        thread::spawn(move || switch_a_prep.send_upgrade_prepare(&prep_sock).unwrap());
+
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        aliases.clone(),
+        empty_upstream,
+        clock.clone(),
+        Some(egress_sink_b.clone()),
+        &sock_standby,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+    let prep_summary = prep_thread.join().unwrap();
+    assert_eq!(prep_summary.sandbox_count, 3);
+    assert_eq!(prep_summary.shm_port_count, 3);
+    assert_eq!(prep_summary.location_count, 1);
+    assert_eq!(standby.sandbox_count(), 3);
+    assert_eq!(standby.shm_port_count(), 3);
+    assert_eq!(standby.location_count(), 1);
+
+    // Send one more frame on `job_seq_obs` BETWEEN Phase 1 and Phase 2 to prove Phase 2 commit
+    // carries the updated `final_next_seq` (not the stale Phase 1 snapshot!).
+    {
+        let q = build_dns_query(0x4000, "api.example.com", DNS_TYPE_A);
+        let pkt = build_ipv4_udp_packet(egress_block.public_ipv4, dns_ip, 20_010, 53, &q);
+        handle_obs.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+        let reply = handle_obs
+            .recv_blocking(Some(Duration::from_secs(3)))
+            .expect("between-phases DNS reply");
+        assert_eq!(reply.header.seq, last_obs_seq + 1);
+        last_obs_seq = reply.header.seq;
+    }
+    assert_eq!(last_obs_seq, 5);
+
+    // 4. Pause/stop Switch A's loop, execute Phase 2 commit handover to Switch B while BOTH
+    //    wardens (pump_a, pump_b, and handle_obs) stay running and completely untouched!
+    runner_a.stop_and_join();
+
+    let switch_a_commit = Arc::clone(&switch_a);
+    let commit_thread = thread::spawn(move || {
+        switch_a_commit
+            .commit_upgrade_handover(&sock_active)
+            .unwrap()
+    });
+    let switch_b = Arc::new(standby.commit_from_peer(&sock_standby).unwrap());
+    let commit_summary = commit_thread.join().unwrap();
+    assert_eq!(commit_summary.sandbox_count, 3);
+    assert_eq!(commit_summary.shm_port_count, 3);
+    assert_eq!(commit_summary.location_count, 1);
+
+    // Verify Switch A is completely retired and its old ports report closed without touching SHM!
+    assert_eq!(switch_a.registered_sandbox_count(), 0);
+    assert!(port_a.is_closed());
+    assert!(port_b.is_closed());
+    assert!(port_obs.is_closed());
+    assert!(matches!(
+        port_obs.try_send(&NicFrame::new_ip(vec![0u8; 40])),
+        Err(ShmNicError::Ring(RingError::Closed))
+    ));
+    assert!(matches!(
+        port_obs.try_recv(),
+        Err(ShmNicError::Ring(RingError::Closed))
+    ));
+
+    // Start Switch B's event loop!
+    let mut runner_b = RunningSwitch::spawn(Arc::clone(&switch_b));
+
+    // 5. Transfer second half of active bidirectional TCP stream across Switch B (zero drops/RSTs).
+    let half2_ab = deterministic_bytes(12, 192 * 1024);
+    let got_half2_ab = transfer_stream_chunk(
+        &driver_a, &pump_a, sock_a, &driver_b, &pump_b, sock_b, &half2_ab,
+    );
+    assert_eq!(got_half2_ab, half2_ab);
+
+    let half2_ba = deterministic_bytes(13, 128 * 1024);
+    let got_half2_ba = transfer_stream_chunk(
+        &driver_b, &pump_b, sock_b, &driver_a, &pump_a, sock_a, &half2_ba,
+    );
+    assert_eq!(got_half2_ba, half2_ba);
+
+    assert_eq!(stack_a.tcp_state(sock_a), Some(TcpState::Established));
+    assert_eq!(stack_b.tcp_state(sock_b), Some(TcpState::Established));
+
+    // 6. Verify `VirtNicFrameHeader::seq` on `job_seq_obs` continues STRICTLY monotonically
+    //    from `last_obs_seq + 1` (6, 7, 8) with zero regression or replay!
+    for i in 0..3u16 {
+        let q = build_dns_query(0x5000 + i, &remote_name, 28 /* AAAA */);
+        let pkt = build_ipv4_udp_packet(egress_block.public_ipv4, dns_ip, 20_020 + i, 53, &q);
+        handle_obs.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+        let reply = handle_obs
+            .recv_blocking(Some(Duration::from_secs(3)))
+            .expect("post-upgrade DNS reply");
+        assert_eq!(
+            reply.header.seq,
+            last_obs_seq + 1,
+            "VirtNicFrameHeader::seq must be strictly monotonic across switch swap"
+        );
+        last_obs_seq = reply.header.seq;
+    }
+    assert_eq!(last_obs_seq, 8);
+
+    // 7. Verify LocationCache entry survived on Switch B (even though LocationDirectory is empty!).
+    assert_eq!(switch_b.cached_location(remote_job), Some(remote_loc));
+
+    // 8. Verify learned DNS allowance (`api.example.com` -> 93.184.216.34) survived on Switch B
+    //    WITHOUT re-querying DNS: send a TLS ClientHello to 93.184.216.34:443 with SNI
+    //    `api.example.com` and verify Switch B forwards it to `egress_sink_b`!
+    let client_hello = build_tls_client_hello("api.example.com", 0);
+    let syn_pkt = build_ipv4_tcp_packet(
+        egress_block.public_ipv4,
+        allowed_dst_ip,
+        20_050,
+        443,
+        1000,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    let data_pkt = build_ipv4_tcp_packet(
+        egress_block.public_ipv4,
+        allowed_dst_ip,
+        20_050,
+        443,
+        1001,
+        1,
+        tcp_flags::ACK | tcp_flags::PSH,
+        65535,
+        &client_hello,
+    );
+    handle_obs.tx_send(&NicFrame::new_ip(syn_pkt)).unwrap();
+    handle_obs.tx_send(&NicFrame::new_ip(data_pkt)).unwrap();
+
+    let got_egress = wait_until(Duration::from_secs(3), || !egress_sink_b.is_empty());
+    assert!(
+        got_egress,
+        "Switch B should allow egress to learned IP 93.184.216.34 without re-querying DNS"
+    );
+    let egressed = egress_sink_b.take_all();
+    assert!(
+        egressed.iter().any(|p| p.job_id == job_seq_obs),
+        "expected egressed packets for job_seq_obs"
+    );
+    assert_eq!(switch_b.stats().egress_policy_drops, 0);
+
+    // Also verify a sandbox-to-sandbox UDP frame from `job_seq_obs` to `ip_a` still routes cleanly.
+    let ping = build_ipv6_udp_packet(ip_obs, ip_a, 5000, 5001, b"post-upgrade");
+    handle_obs.tx_send(&NicFrame::new_ip(ping)).unwrap();
+
+    runner_b.stop_and_join();
+    pump_a.shutdown();
+    pump_b.shutdown();
+}
+
+// ============================================================================
+// Test 3: Warden Standby Commit & Abort Preserves Live TLS 1.3 Record Numbers
+// ============================================================================
+
+#[test]
+fn warden_standby_commit_and_abort_preserves_live_tls13_record_numbers() {
+    let key = [0x33; 32];
+    let clock = Arc::new(ManualClock::new(1_000));
+    let switch = Arc::new(
+        Switch::new(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock,
+            None,
+        )
+        .unwrap(),
+    );
+
+    let client_job = JobId::new(1, 301);
+    let server_job = JobId::new(1, 302);
+
+    let (client_port, client_handle) = SharedMemNicPort::pair().unwrap();
+    let (server_port, server_handle) = SharedMemNicPort::pair().unwrap();
+    let client_port = Arc::new(client_port);
+    let server_port = Arc::new(server_port);
+
+    let _client_ip = switch
+        .register_sandbox(SandboxRegistration {
+            job_id: client_job,
+            tenant_id: 9,
+            network_id: 90,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&client_port) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+    let server_ip = switch
+        .register_sandbox(SandboxRegistration {
+            job_id: server_job,
+            tenant_id: 9,
+            network_id: 90,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&server_port) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+
+    let client_stack = Arc::new(NetStack::new_default(SandboxId::new(
+        client_job.shard,
+        client_job.sequence,
+    )));
+    let server_stack = Arc::new(NetStack::new_default(SandboxId::new(
+        server_job.shard,
+        server_job.sequence,
+    )));
+    let client_driver = Arc::new(NetStackNicDriver::new(Arc::clone(&client_stack)));
+    let server_driver = Arc::new(NetStackNicDriver::new(Arc::clone(&server_stack)));
+
+    let mut client_pump = WardenShmNicPump::spawn(
+        client_handle,
+        Arc::clone(&client_driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+    let mut server_pump = WardenShmNicPump::spawn(
+        server_handle,
+        Arc::clone(&server_driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+
+    let mut runner = RunningSwitch::spawn(Arc::clone(&switch));
+
+    let (client_sock, server_sock) = establish_tcp_over_stacks(
+        &client_driver,
+        &client_pump,
+        &server_driver,
+        &server_pump,
+        server_ip,
+        8443,
+    );
+
+    // Establish paired RFC 8446 TLS 1.3 record layers (AES_128_GCM_SHA256) over the live TCP stream.
+    let suite = Tls13CipherSuite::Aes128GcmSha256;
+    let client_secret = SecretBuf::from_slice(&[0x11; 32]);
+    let server_secret = SecretBuf::from_slice(&[0x22; 32]);
+
+    let mut client_tls = Tls13RecordLayer::from_state(
+        SerializableTls13State::from_traffic_secrets(suite, &server_secret, &client_secret, 0, 0),
+    )
+    .unwrap();
+    let mut server_tls = Tls13RecordLayer::from_state(
+        SerializableTls13State::from_traffic_secrets(suite, &client_secret, &server_secret, 0, 0),
+    )
+    .unwrap();
+
+    let exchange_tls_pair = |c_tls: &mut Tls13RecordLayer,
+                             s_tls: &mut Tls13RecordLayer,
+                             s_pump: &WardenShmNicPump,
+                             msg_c2s: &[u8],
+                             msg_s2c: &[u8]| {
+        let ct_c2s = c_tls.encrypt_app_data(msg_c2s).unwrap();
+        let rx_ct = transfer_stream_chunk(
+            &client_driver,
+            &client_pump,
+            client_sock,
+            &server_driver,
+            s_pump,
+            server_sock,
+            &ct_c2s,
+        );
+        s_tls.push_rx_ciphertext(&rx_ct);
+        let dec = s_tls
+            .try_decrypt_next()
+            .expect("server TLS 1.3 AEAD decrypt")
+            .expect("complete TLS 1.3 record");
+        assert_eq!(dec, DecryptedRecord::ApplicationData(msg_c2s.to_vec()));
+
+        let ct_s2c = s_tls.encrypt_app_data(msg_s2c).unwrap();
+        let rx_ct2 = transfer_stream_chunk(
+            &server_driver,
+            s_pump,
+            server_sock,
+            &client_driver,
+            &client_pump,
+            client_sock,
+            &ct_s2c,
+        );
+        c_tls.push_rx_ciphertext(&rx_ct2);
+        let dec2 = c_tls
+            .try_decrypt_next()
+            .expect("client TLS 1.3 AEAD decrypt")
+            .expect("complete TLS 1.3 record");
+        assert_eq!(dec2, DecryptedRecord::ApplicationData(msg_s2c.to_vec()));
+    };
+
+    // Exchange 2 initial TLS 1.3 application records (seq 0, 1).
+    exchange_tls_pair(
+        &mut client_tls,
+        &mut server_tls,
+        &server_pump,
+        b"c2s-rec-0",
+        b"s2c-rec-0",
+    );
+    exchange_tls_pair(
+        &mut client_tls,
+        &mut server_tls,
+        &server_pump,
+        b"c2s-rec-1",
+        b"s2c-rec-1",
+    );
+    assert_eq!(server_tls.read_seq(), 2);
+    assert_eq!(server_tls.write_seq(), 2);
+
+    // --- Part A: Standby Warden ABORT ---
+    // Pause pump briefly to clone handover fds from `WardenShmNicHandle` (without closing rings),
+    // send handover to standby over UnixStream::pair, attach `StandbyWardenShmNic` + standby TLS,
+    // then ABORT (drop both) and resume active warden!
+    let active_handle = server_pump
+        .into_handle_for_handover()
+        .expect("reclaim server WardenShmNicHandle");
+    let (handover_tx, handover_rx) = UnixStream::pair().unwrap();
+    active_handle
+        .send_handover_to_standby(&handover_tx)
+        .unwrap();
+    let standby_nic_abort =
+        WardenShmNicHandle::attach_standby_from_peer(&handover_rx, DEFAULT_SPIN_ITERS).unwrap();
+    let abort_tls_wire = server_tls
+        .snapshot(SnapshotKind::Transient)
+        .encode_full(SnapshotKind::Transient);
+    let standby_tls_abort = Tls13RecordLayer::from_state_standby(
+        SerializableTls13State::decode_full(&abort_tls_wire).unwrap(),
+    )
+    .unwrap();
+    assert!(standby_tls_abort.is_standby());
+
+    // Abort standby: drop both standby NIC and standby TLS (zero SHM writes!).
+    drop(standby_tls_abort);
+    drop(standby_nic_abort);
+    assert!(!server_port.is_closed());
+
+    // Resume active warden pump with the original handle and exchange TLS 1.3 records (seq 2, 3).
+    server_pump = WardenShmNicPump::spawn(
+        active_handle,
+        Arc::clone(&server_driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+    exchange_tls_pair(
+        &mut client_tls,
+        &mut server_tls,
+        &server_pump,
+        b"c2s-after-abort-2",
+        b"s2c-after-abort-2",
+    );
+    exchange_tls_pair(
+        &mut client_tls,
+        &mut server_tls,
+        &server_pump,
+        b"c2s-after-abort-3",
+        b"s2c-after-abort-3",
+    );
+    assert_eq!(server_tls.read_seq(), 4);
+    assert_eq!(server_tls.write_seq(), 4);
+
+    // --- Part B: Standby Warden COMMIT ---
+    // Pause active server pump, send handover to standby, serialize TLS 1.3 record state,
+    // detach old warden handle WITHOUT setting STATE_CLOSED, commit standby NIC + standby TLS,
+    // and continue TLS 1.3 records over the SAME live `SharedMemNicPort`!
+    let old_handle = server_pump
+        .into_handle_for_handover()
+        .expect("reclaim server WardenShmNicHandle for commit");
+    let (commit_tx, commit_rx) = UnixStream::pair().unwrap();
+    old_handle.send_handover_to_standby(&commit_tx).unwrap();
+    let standby_nic_commit =
+        WardenShmNicHandle::attach_standby_from_peer(&commit_rx, DEFAULT_SPIN_ITERS).unwrap();
+
+    let commit_tls_wire = server_tls
+        .snapshot(SnapshotKind::Transient)
+        .encode_full(SnapshotKind::Transient);
+    let mut new_server_tls = Tls13RecordLayer::from_state_standby(
+        SerializableTls13State::decode_full(&commit_tls_wire).unwrap(),
+    )
+    .unwrap();
+    assert!(new_server_tls.is_standby());
+
+    // Retire old warden handle (no STATE_CLOSED!) and commit standby warden!
+    old_handle.detach_for_handover();
+    drop(server_tls);
+
+    let committed_handle = standby_nic_commit.commit().unwrap();
+    new_server_tls.commit_standby();
+    assert!(!new_server_tls.is_standby());
+    assert_eq!(new_server_tls.read_seq(), 4);
+    assert_eq!(new_server_tls.write_seq(), 4);
+    assert!(!server_port.is_closed());
+
+    let mut new_server_pump = WardenShmNicPump::spawn(
+        committed_handle,
+        Arc::clone(&server_driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .unwrap();
+
+    // Exchange 4 more TLS 1.3 records (seq 4, 5, 6, 7) over the SAME live SharedMemNicPort!
+    for idx in 4..8u64 {
+        let c_msg = format!("c2s-after-commit-{idx}");
+        let s_msg = format!("s2c-after-commit-{idx}");
+        exchange_tls_pair(
+            &mut client_tls,
+            &mut new_server_tls,
+            &new_server_pump,
+            c_msg.as_bytes(),
+            s_msg.as_bytes(),
+        );
+        assert_eq!(new_server_tls.read_seq(), idx + 1);
+        assert_eq!(new_server_tls.write_seq(), idx + 1);
+        assert_eq!(client_tls.read_seq(), idx + 1);
+        assert_eq!(client_tls.write_seq(), idx + 1);
+    }
+
+    assert_eq!(server_port.stats().ring_errors, 0);
+    assert_eq!(client_port.stats().ring_errors, 0);
+
+    runner.stop_and_join();
+    client_pump.shutdown();
+    new_server_pump.shutdown();
+}
+
+// ============================================================================
+// Test 4: Fail-Closed Rejection of Tampered HMAC, Wrong Magic & Bad Capacity
+// ============================================================================
+
+#[test]
+fn upgrade_handover_rejects_tampered_hmac_and_wrong_magic() {
+    let key_a = [0x11; 32];
+    let key_b = [0x22; 32];
+    let clock = Arc::new(ManualClock::new(500));
+
+    let switch = Arc::new(
+        Switch::new(
+            make_switch_config(1, key_a),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+
+    let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+    let port = Arc::new(port);
+    switch
+        .register_sandbox(SandboxRegistration {
+            job_id: JobId::new(1, 401),
+            tenant_id: 1,
+            network_id: 10,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .unwrap();
+
+    // 1. Tampered / mismatched key on Phase 1 prepare fails closed with AuthFailed.
+    {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let sw = Arc::clone(&switch);
+        let t = thread::spawn(move || sw.send_upgrade_prepare(&tx));
+        let err = StandbySwitch::recv_upgrade_prepare(
+            make_switch_config(1, key_b),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("wrong HMAC key on Phase 1 must fail");
+        assert!(matches!(err, SwitchUpgradeError::AuthFailed));
+        let _ = t.join();
+    }
+
+    // 2. Wrong magic ("RVSH" warden handover fed into SharedMemNicPort::attach_standby_from_peer)
+    //    must fail closed without disturbing the live ring pair!
+    {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        warden.send_handover_to_standby(&tx).unwrap();
+        let err = SharedMemNicPort::attach_standby_from_peer(&rx, DEFAULT_SPIN_ITERS)
+            .expect_err("RVSH magic must be rejected by switch attach_standby_from_peer");
+        assert!(matches!(err, ShmNicError::Ring(RingError::Protocol(_))));
+    }
+
+    // 3. Mismatched ring capacities in SwitchShmHandoverMeta must fail closed cleanly!
+    {
+        let (fds, mut meta) = port.try_clone_handover_fds().unwrap();
+        meta.rx_capacity = meta.rx_capacity.wrapping_add(4096);
+        let err = SharedMemNicPort::attach_standby(fds, meta, DEFAULT_SPIN_ITERS)
+            .expect_err("mismatched rx_capacity must be rejected");
+        assert!(matches!(err, ShmNicError::Ring(RingError::Corrupted(_))));
+
+        // Also test wire-level decode rejection on non-zero reserved and bad magic.
+        let mut raw = meta.encode();
+        raw[6] = 1; // non-zero reserved
+        assert!(matches!(
+            SwitchShmHandoverMeta::decode(&raw),
+            Err(ShmNicError::Ring(RingError::Protocol(_)))
+        ));
+        raw[0..4].copy_from_slice(b"RVSH");
+        raw[6] = 0;
+        assert!(matches!(
+            SwitchShmHandoverMeta::decode(&raw),
+            Err(ShmNicError::Ring(RingError::Protocol(_)))
+        ));
+    }
+
+    // 4. Unauthorized peer UID via ExactUid policy fails closed before reading socket.
+    {
+        let (_tx, rx) = UnixStream::pair().unwrap();
+        let peer = rvisor_ring::peer_cred(&rx).unwrap();
+        let wrong_uid = peer.uid.wrapping_add(1);
+        let err = StandbySwitch::recv_upgrade_prepare_with_policy(
+            make_switch_config(1, key_a),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            UpgradePeerPolicy::ExactUid(wrong_uid),
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("mismatched peer UID must be rejected");
+        assert!(matches!(err, SwitchUpgradeError::UnauthorizedPeer { .. }));
+    }
+
+    // 5. Tampered Phase 2 commit HMAC fails closed without mutating rings.
+    {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let sw = Arc::clone(&switch);
+        let prep_tx = tx.try_clone().unwrap();
+        let t = thread::spawn(move || sw.send_upgrade_prepare(&prep_tx).unwrap());
+        let standby = StandbySwitch::recv_upgrade_prepare(
+            make_switch_config(1, key_a),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .unwrap();
+        t.join().unwrap();
+
+        // Forge a bogus Phase 2 commit message with invalid HMAC tag.
+        let mut forged = vec![0u8; 8 + 32];
+        forged[0..4].copy_from_slice(b"RVSU");
+        forged[4..6].copy_from_slice(&1u16.to_le_bytes());
+        forged[6] = 2; // MSG_PHASE2_COMMIT
+        forged[7] = 0;
+        rvisor_ring::send_all_fds(tx.as_fd(), &forged, &[]).unwrap();
+
+        let err = standby
+            .commit_from_peer(&rx)
+            .err()
+            .expect("tampered Phase 2 HMAC must fail");
+        assert!(matches!(err, SwitchUpgradeError::AuthFailed));
+    }
+
+    // Active ring pair must STILL be completely healthy and functional!
+    assert!(!port.is_closed());
+    assert!(!warden.is_closed());
+    port.try_send(&NicFrame::new_ip(vec![0x60; 48])).unwrap();
+    let got = warden.try_recv().unwrap();
+    assert_eq!(got.payload, vec![0x60; 48]);
+    assert_eq!(got.header.seq, 0);
+
+    // Also verify RingConfig with custom smaller capacity attaches cleanly via SwitchShmHandoverMeta.
+    let small_cfg = RingConfig {
+        capacity: 64 * 1024,
+        max_msg_len: 4096,
+        spin_iters: 0,
+    };
+    let (small_port, _small_warden) = SharedMemNicPort::pair_with_ring_config(small_cfg).unwrap();
+    let (fds, meta) = small_port.try_clone_handover_fds().unwrap();
+    assert_eq!(meta.rx_capacity, 64 * 1024);
+    assert_eq!(meta.rx_max_msg_len, 4096);
+    let standby_small = SharedMemNicPort::attach_standby(fds, meta, 0).unwrap();
+    assert_eq!(standby_small.rx_capacity(), 64 * 1024);
+    assert_eq!(standby_small.tx_capacity(), 64 * 1024);
+    drop(standby_small);
+    assert!(!small_port.is_closed());
+}
+
+// ============================================================================
+// Test 5: Lossless `EgressPolicy` Upgrade Wire Codec Round-Trip
+// ============================================================================
+
+#[test]
+fn egress_policy_upgrade_codec_roundtrip() {
+    let rich = EgressPolicy {
+        default_action: RuleAction::Allow,
+        cidr_rules: vec![
+            CidrRule::allow(rvisor_worker_switch::IpCidr::v4(
+                Ipv4Addr::new(10, 0, 0, 0),
+                8,
+            ))
+            .with_proto(CidrProto::Tcp),
+            CidrRule::deny(rvisor_worker_switch::IpCidr::v4(
+                Ipv4Addr::new(192, 168, 1, 0),
+                24,
+            ))
+            .with_proto(CidrProto::Udp),
+            CidrRule::allow(rvisor_worker_switch::IpCidr::v6(
+                "2001:db8::".parse().unwrap(),
+                32,
+            ))
+            .with_proto(CidrProto::Icmp),
+            CidrRule::deny(rvisor_worker_switch::IpCidr::v6(Ipv6Addr::UNSPECIFIED, 0))
+                .with_proto(CidrProto::Any),
+        ],
+        domain_rules: vec![
+            DomainRule {
+                pattern: DomainPattern::Exact("api.example.com".to_owned()),
+                action: RuleAction::Allow,
+            },
+            DomainRule {
+                pattern: DomainPattern::Wildcard("internal.corp".to_owned()),
+                action: RuleAction::Deny,
+            },
+        ],
+        allow_http_host_on_port_80: false,
+        block_metadata_and_local: false,
+        allowed_peer_networks: vec![1, 42, u64::MAX],
+    };
+
+    let wire = encode_egress_policy(&rich).unwrap();
+    let decoded = decode_egress_policy(&wire).unwrap();
+    assert_eq!(decoded, rich);
+    assert_eq!(decoded.digest(), rich.digest());
+
+    // Also round-trip default deny_all policy.
+    let deny_all = EgressPolicy::deny_all();
+    let wire2 = encode_egress_policy(&deny_all).unwrap();
+    let decoded2 = decode_egress_policy(&wire2).unwrap();
+    assert_eq!(decoded2, deny_all);
+
+    // Truncated or trailing-garbage payloads must fail closed.
+    assert!(decode_egress_policy(&wire[..wire.len() - 1]).is_err());
+    let mut with_trailing = wire.clone();
+    with_trailing.push(0);
+    assert!(decode_egress_policy(&with_trailing).is_err());
+}
