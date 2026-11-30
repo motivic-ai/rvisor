@@ -1146,6 +1146,7 @@ dependencies = [
 name = "rvisor-infra-log"
 version = "0.1.0"
 dependencies = [
+ "rvisor-infra-svid",
  "rvisor-protocol",
 ]
 
