@@ -513,6 +513,76 @@ trial=3 op=CounterGetStale clients=1 ops/s=10176 p50_us=94 p99_us=161 redirects=
 trial=3 op=CounterGetStale clients=16 ops/s=580339 p50_us=17 p99_us=130 redirects=0 errors=0
 ```
 
+## Raft Leader Reads: Sound Leader Lease vs ReadIndex (decided: sound leader leases enabled by default)
+
+- **Command:**
+  ```sh
+  cargo test --release -p rvisor-infra-data --test replication_bench bench_3node_raft_leader_reads_lease_vs_read_index -- --ignored --nocapture --test-threads=1
+  ```
+- **Commit:** `af27095ca0953e2ee220edf33f0224429bdf36f2` (branch `data-raft-lease`, stacked on control PR #434 `control-raft-followups`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. Shared host: 1-minute load average 16.76 at start, 26.25 at end (32 logical CPUs).
+- **What it measures:** 3-node `WalDurability::Fdatasync` Raft cluster over TCP loopback (`127.0.0.1:0`), 5 trials, 2 s per cell after 200 ms warmup, alternating mode order on every trial (odd trials: `ReadIndex` then `LeaderLease`; even trials: `LeaderLease` then `ReadIndex`) within the same invocation. Both modes serve linearizable reads (`FLAG_STALE_OK` unset) on 64 B `DictGet` and `CounterGet` with 1 and 16 closed-loop clients:
+  - `ReadIndex`: `RaftConfig::lease_reads = false`; every linearizable read pays a `ReadIndex` quorum heartbeat round.
+  - `LeaderLease`: `RaftConfig::lease_reads = true`, `lease_margin_ms = 30` (default `heartbeat_interval_ms = 30`, `election_timeout_min_ms = 120`); `RaftDataLog::linearize_barrier()` checks `ReplicatedLog::has_lease()` (lock-free atomic deadline check) and falls back to `ReadIndex` whenever the lease is inactive or expired.
+
+| op | clients | mode | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | speedup vs ReadIndex (min-max, med) | errors |
+|---|---:|---|---:|---:|---:|---:|---:|
+| DictGet | 1 | ReadIndex | 2339-2509 | 336-412 | 500-2772 | 1.00x | 0 |
+| DictGet | 1 | LeaderLease | 10546-17371 | 23-90 | 145-178 | 4.51x-7.33x (4.75x) | 0 |
+| DictGet | 16 | ReadIndex | 25309-29481 | 537-619 | 644-2499 | 1.00x | 0 |
+| DictGet | 16 | LeaderLease | 152902-691144 | 16-113 | 109-179 | 5.19x-27.30x (21.43x) | 0 |
+| CounterGet | 1 | ReadIndex | 2085-2865 | 332-479 | 671-1449 | 1.00x | 0 |
+| CounterGet | 1 | LeaderLease | 10587-31062 | 16-91 | 145-154 | 3.69x-13.97x (5.56x) | 0 |
+| CounterGet | 16 | ReadIndex | 25971-29276 | 556-582 | 665-2220 | 1.00x | 0 |
+| CounterGet | 16 | LeaderLease | 144592-721942 | 16-113 | 94-194 | 5.07x-27.80x (6.19x) | 0 |
+
+- **Decision:** enable sound leader leases by default in `rvisor-infra-data` Raft mode (with `--no-raft-lease-reads` and `--raft-lease-margin-ms` overrides in `main.rs`, and automatic `ReadIndex` fallback in `RaftDataLog::linearize_barrier()` when `has_lease()` is false). Every row is decisively outside the spread across all 5 alternating trials with 0 errors and 0 redirects: 1-client linearizable read throughput improves by 3.69x-13.97x (p50 down from 332-479 us to 16-91 us), and 16-client throughput improves by 5.07x-27.80x (up to 691k-722k ops/s, matching leader-local `CounterGetStale` while preserving linearizability).
+- **Not verified here:** bare-metal Linux (non-WSL2), idle host, arm64, or cross-host network latency (where avoiding a quorum RTT per read will widen the advantage further).
+
+```text
+trial=1/5 op=DictGet clients=1 mode=ReadIndex ops/s=2509 p50_us=388 p99_us=500 redirects=0 errors=0
+trial=1/5 op=DictGet clients=1 mode=LeaderLease ops/s=12514 p50_us=80 p99_us=150 redirects=0 errors=0
+trial=1/5 op=DictGet clients=16 mode=ReadIndex ops/s=25309 p50_us=619 p99_us=1755 redirects=0 errors=0
+trial=1/5 op=DictGet clients=16 mode=LeaderLease ops/s=677408 p50_us=16 p99_us=117 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2865 p50_us=332 p99_us=1145 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=1 mode=LeaderLease ops/s=10587 p50_us=91 p99_us=154 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=16 mode=ReadIndex ops/s=27028 p50_us=582 p99_us=995 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=16 mode=LeaderLease ops/s=167325 p50_us=111 p99_us=179 redirects=0 errors=0
+trial=2/5 op=DictGet clients=1 mode=LeaderLease ops/s=11307 p50_us=85 p99_us=145 redirects=0 errors=0
+trial=2/5 op=DictGet clients=1 mode=ReadIndex ops/s=2458 p50_us=392 p99_us=567 redirects=0 errors=0
+trial=2/5 op=DictGet clients=16 mode=LeaderLease ops/s=152902 p50_us=113 p99_us=178 redirects=0 errors=0
+trial=2/5 op=DictGet clients=16 mode=ReadIndex ops/s=29481 p50_us=537 p99_us=644 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=1 mode=LeaderLease ops/s=14398 p50_us=78 p99_us=148 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2587 p50_us=366 p99_us=1449 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=16 mode=LeaderLease ops/s=243301 p50_us=38 p99_us=177 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=16 mode=ReadIndex ops/s=29276 p50_us=578 p99_us=946 redirects=0 errors=0
+trial=3/5 op=DictGet clients=1 mode=ReadIndex ops/s=2339 p50_us=412 p99_us=582 redirects=0 errors=0
+trial=3/5 op=DictGet clients=1 mode=LeaderLease ops/s=10546 p50_us=90 p99_us=158 redirects=0 errors=0
+trial=3/5 op=DictGet clients=16 mode=ReadIndex ops/s=25317 p50_us=619 p99_us=1262 redirects=0 errors=0
+trial=3/5 op=DictGet clients=16 mode=LeaderLease ops/s=691144 p50_us=16 p99_us=109 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2224 p50_us=479 p99_us=874 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=1 mode=LeaderLease ops/s=31062 p50_us=16 p99_us=149 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=16 mode=ReadIndex ops/s=25971 p50_us=580 p99_us=2220 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=16 mode=LeaderLease ops/s=721942 p50_us=16 p99_us=94 redirects=0 errors=0
+trial=4/5 op=DictGet clients=1 mode=LeaderLease ops/s=11368 p50_us=88 p99_us=161 redirects=0 errors=0
+trial=4/5 op=DictGet clients=1 mode=ReadIndex ops/s=2394 p50_us=336 p99_us=2772 redirects=0 errors=0
+trial=4/5 op=DictGet clients=16 mode=LeaderLease ops/s=322739 p50_us=19 p99_us=179 redirects=0 errors=0
+trial=4/5 op=DictGet clients=16 mode=ReadIndex ops/s=28213 p50_us=562 p99_us=685 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=1 mode=LeaderLease ops/s=11190 p50_us=85 p99_us=150 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2293 p50_us=406 p99_us=682 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=16 mode=LeaderLease ops/s=168697 p50_us=111 p99_us=194 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=16 mode=ReadIndex ops/s=27506 p50_us=575 p99_us=715 redirects=0 errors=0
+trial=5/5 op=DictGet clients=1 mode=ReadIndex ops/s=2370 p50_us=407 p99_us=712 redirects=0 errors=0
+trial=5/5 op=DictGet clients=1 mode=LeaderLease ops/s=17371 p50_us=23 p99_us=178 redirects=0 errors=0
+trial=5/5 op=DictGet clients=16 mode=ReadIndex ops/s=27493 p50_us=537 p99_us=2499 redirects=0 errors=0
+trial=5/5 op=DictGet clients=16 mode=LeaderLease ops/s=589134 p50_us=16 p99_us=120 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2085 p50_us=467 p99_us=671 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=1 mode=LeaderLease ops/s=17147 p50_us=76 p99_us=145 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=16 mode=ReadIndex ops/s=28527 p50_us=556 p99_us=665 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=16 mode=LeaderLease ops/s=144592 p50_us=113 p99_us=178 redirects=0 errors=0
+```
+
 ## Raw Output
 
 ```text
