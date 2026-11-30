@@ -1101,9 +1101,44 @@ class TestTypesAndConfig(unittest.TestCase):
         w1 = WorkerInfo.from_dict({"worker_id": 1, "state": "ready", "active_jobs": 4})
         self.assertEqual(w1.active_jobs, 4)
         self.assertEqual(w1.active_sandboxes, 4)
+        self.assertIsNone(w1.region_id)
+        self.assertIsNone(w1.az_id)
+        self.assertIsNone(w1.vpc_id)
+        self.assertIsNone(w1.cpus)
+        self.assertIsNone(w1.mem_mb)
 
         w2 = WorkerInfo.from_dict({"worker_id": 2, "state": "ready", "active_sandboxes": 3})
         self.assertEqual(w2.active_jobs, 3)
+
+        w3 = WorkerInfo.from_dict(
+            {
+                "worker_id": 3,
+                "state": "ready",
+                "region_id": "us-west-2",
+                "az_id": "us-west-2a",
+                "vpc_id": "vpc-abc",
+                "cpus": 32,
+                "mem_mb": 131072,
+            }
+        )
+        self.assertEqual(w3.region_id, "us-west-2")
+        self.assertEqual(w3.az_id, "us-west-2a")
+        self.assertEqual(w3.vpc_id, "vpc-abc")
+        self.assertEqual(w3.cpus, 32)
+        self.assertEqual(w3.mem_mb, 131072)
+
+        w_empty = WorkerInfo.from_dict(
+            {
+                "worker_id": 4,
+                "state": "ready",
+                "region_id": "",
+                "az_id": "",
+                "vpc_id": "",
+            }
+        )
+        self.assertIsNone(w_empty.region_id)
+        self.assertIsNone(w_empty.az_id)
+        self.assertIsNone(w_empty.vpc_id)
 
         kv = parse_kv_lines("job_id=0:7\nstate=exited\nexit_code=0\nexit_count=1\n")
         self.assertEqual(kv["job_id"], "0:7")
