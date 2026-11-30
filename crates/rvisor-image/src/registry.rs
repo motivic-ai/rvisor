@@ -440,7 +440,7 @@ impl TargetPlatform {
     /// Check whether an OCI descriptor platform matches this target, returning match quality
     /// (`Some(2)` for exact variant match, `Some(1)` for normalized arm64/v8 match, `None` for
     /// no match).
-    fn match_score(
+    pub(crate) fn match_score(
         &self,
         desc_os: &str,
         desc_arch: &str,

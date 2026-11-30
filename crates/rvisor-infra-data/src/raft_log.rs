@@ -294,7 +294,9 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
                     expected.0, actual.0
                 ),
             },
-            RaftError::Timeout => DataError::Timeout(err.to_string()),
+            RaftError::Timeout | RaftError::OutcomeUnknown { .. } => {
+                DataError::Timeout(err.to_string())
+            }
             RaftError::NodeStopped => DataError::Draining(err.to_string()),
             RaftError::InvalidConfig(msg) => DataError::InvalidArgument(msg),
             RaftError::Io(msg) => DataError::Io(msg),
