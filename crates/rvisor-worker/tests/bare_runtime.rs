@@ -134,6 +134,7 @@ impl Stack {
                 image,
                 argv: vec!["sh".into(), "-c".into(), script.into()],
                 env: vec![env.into()],
+                tty: false,
             })
             .expect("put spec")
             .0
