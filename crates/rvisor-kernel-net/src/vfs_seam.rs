@@ -2248,7 +2248,13 @@ impl NetSubsystem {
                                 )
                                 .bytes
                             };
-                            let ifindex: u32 = if dst.ip.is_loopback() { 1 } else { 2 };
+                            let ifindex: u32 = if dst.ip.is_loopback()
+                                || dst.ip.to_v4_mapped().is_some_and(|v4| v4.is_loopback())
+                            {
+                                1
+                            } else {
+                                2
+                            };
                             let mut data = Vec::with_capacity(20);
                             data.extend_from_slice(&ip6_bytes);
                             data.extend_from_slice(&ifindex.to_le_bytes());
@@ -2267,9 +2273,8 @@ impl NetSubsystem {
                                 data,
                             });
                         }
-                        if ip_recvorigdstaddr && dst.ip.to_v4().is_some() {
-                            let (data, _) =
-                                encode_sockaddr(&inet_addr_to_linux(AF_INET as u8, dst), 16);
+                        if ip_recvorigdstaddr && let Some(v4) = dst.ip.to_v4() {
+                            let (data, _) = encode_sockaddr(&LinuxSockAddr::Inet(v4, dst.port), 16);
                             extra_cmsgs.push(LinuxCmsg::Raw {
                                 level: 0,      // IPPROTO_IP
                                 cmsg_type: 20, // IP_ORIGDSTADDR

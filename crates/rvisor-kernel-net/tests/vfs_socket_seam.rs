@@ -3807,7 +3807,99 @@ fn wave2_udp_ipv6_cmsgs_multicast_broadcast_and_netlink_route() {
         .unwrap();
     assert_eq!(mlen2, 0);
 
-    for fd in [rx6, tx6, mrx, mtx, nl] {
+    // 4. Dual-stack AF_INET6 receiving an IPv4 loopback packet must report 127.0.0.1 in
+    //    IP_ORIGDSTADDR and ifindex=1 (lo) in IPV6_PKTINFO.
+    let ds_rx = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET6 as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let one = 1i32.to_le_bytes();
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, ds_rx, 0, 20, &one) // IP_RECVORIGDSTADDR
+        .unwrap();
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, ds_rx, 41, 49, &one) // IPV6_RECVPKTINFO
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ds_rx,
+            &LinuxSockAddr::Inet6(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+        )
+        .unwrap();
+    let ds_port = match sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, ds_rx)
+        .unwrap()
+    {
+        LinuxSockAddr::Inet6(_, p, _, _) => p,
+        other => panic!("expected Inet6, got {other:?}"),
+    };
+    let v4_tx = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            v4_tx,
+            b"v4-to-v6",
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, ds_port)),
+        )
+        .unwrap();
+    let mut ds_buf = [0u8; 64];
+    let ds_out = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ds_rx,
+            &mut ds_buf,
+            MsgFlags::DONTWAIT,
+            0,
+        )
+        .unwrap();
+    assert_eq!(&ds_buf[..ds_out.bytes], b"v4-to-v6");
+    let mut saw_v4_origdst = false;
+    let mut saw_v6_pktinfo = false;
+    for cm in &ds_out.extra_cmsgs {
+        if let LinuxCmsg::Raw {
+            level,
+            cmsg_type,
+            data,
+        } = cm
+        {
+            if *level == 0 && *cmsg_type == 20 {
+                // IP_ORIGDSTADDR -> sockaddr_in(127.0.0.1, ds_port)
+                assert_eq!(
+                    decode_sockaddr(data).unwrap(),
+                    LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, ds_port)
+                );
+                saw_v4_origdst = true;
+            } else if *level == 41 && *cmsg_type == 50 {
+                // IPV6_PKTINFO -> (::ffff:127.0.0.1, ifindex=1)
+                assert_eq!(data.len(), 20);
+                assert_eq!(u32::from_le_bytes(data[16..20].try_into().unwrap()), 1);
+                saw_v6_pktinfo = true;
+            }
+        }
+    }
+    assert!(
+        saw_v4_origdst,
+        "expected IP_ORIGDSTADDR cmsg on dual-stack socket"
+    );
+    assert!(
+        saw_v6_pktinfo,
+        "expected IPV6_PKTINFO cmsg on dual-stack socket"
+    );
+
+    for fd in [rx6, tx6, mrx, mtx, nl, ds_rx, v4_tx] {
         sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
     }
 }

@@ -1152,7 +1152,7 @@ impl UnixTable {
             match pair.get_both() {
                 (same_slot, None) => {
                     let ep = same_slot.live_mut(sender_id)?;
-                    if ep.shut_wr {
+                    if ep.shut_wr || ep.shut_rd {
                         Err(Errno::EPIPE)
                     } else if ep.sock_type != sender_type {
                         Err(net_errno::EPROTOTYPE)
