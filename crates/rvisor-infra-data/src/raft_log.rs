@@ -25,6 +25,7 @@ use crate::util::ManualClock;
 
 type SnapshotProvider = Box<dyn Fn() -> Result<(u64, Vec<u8>), DataError> + Send + Sync>;
 type CompactionStatusProvider = Box<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
+type EstimatedSnapshotBytesProvider = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-data`.
 ///
@@ -168,6 +169,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     peer_addrs: RwLock<HashMap<NodeId, String>>,
     snapshot_provider: Option<SnapshotProvider>,
     compaction_status_provider: Option<CompactionStatusProvider>,
+    estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -191,6 +193,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: None,
             compaction_status_provider: None,
+            estimated_snapshot_bytes_provider: None,
         }
     }
 
@@ -369,11 +372,18 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 .map_or(0, |c| c.load(Ordering::Relaxed));
             (applied_index, snapshot_index, bytes)
         });
+        let est_node = Arc::clone(&node);
+        let est_provider: EstimatedSnapshotBytesProvider = Box::new(move || {
+            est_node
+                .query_state(|sm| sm.service().estimated_snapshot_bytes() as u64)
+                .ok()
+        });
         Self {
             log: node,
             peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
             compaction_status_provider: Some(status_provider),
+            estimated_snapshot_bytes_provider: Some(est_provider),
         }
     }
 }
@@ -470,6 +480,12 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
 
     fn compaction_status(&self) -> Option<(u64, u64, u64)> {
         self.compaction_status_provider.as_ref().map(|p| p())
+    }
+
+    fn estimated_snapshot_bytes(&self) -> Option<u64> {
+        self.estimated_snapshot_bytes_provider
+            .as_ref()
+            .and_then(|p| p())
     }
 }
 

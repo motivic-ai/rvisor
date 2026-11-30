@@ -898,6 +898,46 @@ Future create+resolve+await (WAL fdatasync):        443 ops/s
 Counter add (durable=true fdatasync, 16-thread group-commit):       5237 ops/s (6.80x over 1-thread)
 ```
 
+## Raft Heavy-Write RSS & `MAX_SNAPSHOT_BYTES` Compaction Pre-Check (Phase 2 P2.6 / Issue #710)
+
+- **Command:** `cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1`
+- **Commits:** back-to-back on the same checkout: `743af6d1` (`origin/main`, before) vs branch `data-raft-rss-compaction` (after: `estimated_snapshot_bytes()` pre-check against `MAX_SNAPSHOT_BYTES - 64 KiB`, clean 2 s / 5 s oversized backoff, adaptive compaction threshold, pre-sized single-buffer `encode_snapshot()` without `body_w`, and `StoredValue::SharedSlice` in `WAL_CMD_RING_APPEND_INLINE`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VHDX disk, not bare-metal NVMe).
+- **Method:** Each trial spawns 3 fresh `rvisor-infra-data --node-id {1,2,3} --durability fdatasync` child processes on ephemeral loopback ports (default `raft_compact_bytes = 64 MiB`), creates one Ring with `max_bytes = 1 GiB` and `capacity = 2_000_000`, and runs 16 client threads issuing durable `RingAppend` batches of `B=64` items x `1024 B` (`64 KiB`/batch) for 5 s after a 200 ms warm-up. At the end of each trial, `VmHWM` and `VmRSS` are read from `/proc/<pid>/status` for all 3 child processes before teardown. 3 trials per variant.
+
+### Result (min-max across 3 trials)
+
+| Variant | Throughput (`MiB/s`) | Throughput (`msgs/s`) | `p50` (ms) | `p99` (ms) | Redirects | Transient `VmHWM - VmRSS` overshoot (MiB) | Max `VmHWM` (MiB) |
+|---|---|---|---|---|---|---|---|
+| Before (`743af6d1`) | 10.4–16.1 | 10,611–16,524 | 53.5–57.9 | 194.4–1,673.9 | 0 | 0.0–159.2 (`+146.5` to `+156.2` on leader when >64 MiB written) | 187.0–433.6 |
+| After (`data-raft-rss-compaction`) | 23.1–23.9 | 23,692–24,460 | 39.3–42.6 | 58.2–96.0 | 0 | **0.0** on all 9 nodes across all 3 trials | 387.0–400.7 (writing +46% more data) |
+
+### Decision & Caveats
+
+- **Decided (outside the spread):** Throughput rose **+48% to +122%** (`23.1–23.9` vs `10.4–16.1 MiB/s`), `p50` dropped **20–32%**, `p99` dropped **2x–17x** (`58.2–96.0 ms` vs `194.4–1,673.9 ms`), and transient `VmHWM - VmRSS` compaction overshoot dropped from **+146.5–159.2 MiB** down to **0.0 MiB** across every node and trial. Normalized per MiB of live ring data written in 5 s, peak `VmHWM` dropped from `5.05–5.39x` down to `3.35x` (on trials that crossed the 64 MiB compaction trigger).
+- **Not verified here:** 4-VM AWS `c6i.large` NVMe multi-host runs (where higher NVMe throughput pushes >150–400 MiB within 5–10 s and previously triggered 816 redirects and 2,569 MiB `VmHWM` on `origin/main`). Unifying `DataService` and `DataRaftStateMachine` into a single replica was evaluated and deferred because all 20+ mutating handlers in `service.rs` hold `durable_gate` across `commit_wal_bytes()` and apply locally afterward using `SystemClock` (whereas `DataRaftStateMachine` applies deterministically inside `RaftNode::propose()` with `ManualClock::new(0)`); chunked `InstallSnapshot` for >31.75 MiB states is tracked separately in Issue #891.
+
+### Raw Output (Before — `743af6d1`)
+
+```text
+=== 3-node Raft RingAppend 1024 B B=64 16c (1 GiB ring budget, durability=fdatasync, 5s x 3 trials) ===
+trial=1 batches/s=258.2 msgs/s=16524 mib/s=16.1 p50_us=53484 p99_us=194386 redirects=0 errors=0 max_vmhwm_mib=433.6 max_vmrss_mib=277.4 nodes(hwm/rss)=[n1:341.1/181.9, n2:433.6/277.4, n3:340.0/182.2]
+trial=2 batches/s=243.4 msgs/s=15577 mib/s=15.2 p50_us=54391 p99_us=230030 redirects=0 errors=0 max_vmhwm_mib=409.2 max_vmrss_mib=262.7 nodes(hwm/rss)=[n1:409.2/262.7, n2:321.0/172.0, n3:322.5/173.0]
+trial=3 batches/s=165.8 msgs/s=10611 mib/s=10.4 p50_us=57915 p99_us=1673900 redirects=0 errors=0 max_vmhwm_mib=187.0 max_vmrss_mib=187.0 nodes(hwm/rss)=[n1:187.0/187.0, n2:121.6/121.6, n3:121.7/121.7]
+SUMMARY: mib/s=10.4-16.1 p99_us=194386-1673900 redirects=0 errors=0 max_vmhwm_mib=187.0-433.6
+```
+
+### Raw Output (After — `data-raft-rss-compaction`)
+
+```text
+=== 3-node Raft RingAppend 1024 B B=64 16c (1 GiB ring budget, durability=fdatasync, 5s x 3 trials) ===
+trial=1 batches/s=375.8 msgs/s=24051 mib/s=23.5 p50_us=42596 p99_us=58227 redirects=0 errors=0 max_vmhwm_mib=393.6 max_vmrss_mib=393.6 nodes(hwm/rss)=[n1:257.9/257.9, n2:393.6/393.6, n3:258.0/258.0]
+trial=2 batches/s=370.2 msgs/s=23692 mib/s=23.1 p50_us=42031 p99_us=81422 redirects=0 errors=0 max_vmhwm_mib=387.0 max_vmrss_mib=387.0 nodes(hwm/rss)=[n1:387.0/387.0, n2:253.7/253.7, n3:253.6/253.6]
+trial=3 batches/s=382.2 msgs/s=24460 mib/s=23.9 p50_us=39271 p99_us=95989 redirects=0 errors=0 max_vmhwm_mib=400.7 max_vmrss_mib=400.7 nodes(hwm/rss)=[n1:262.7/262.7, n2:262.8/262.8, n3:400.7/400.7]
+SUMMARY: mib/s=23.1-23.9 p99_us=58227-95989 redirects=0 errors=0 max_vmhwm_mib=387.0-400.7
+```
+
 ## Raft Leader Stop: SIGTERM vs SIGKILL (write-unavailable gap)
 
 - **Command:** `cargo test --release -p rvisor-infra-data --test shutdown -- --ignored --nocapture --test-threads=1 bench_leader`, run three times back to back.

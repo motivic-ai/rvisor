@@ -85,6 +85,21 @@ pub const DEFAULT_RAFT_COMPACT_ENTRIES: u64 = 50_000;
 /// when the underlying log supports partial prefix compaction.
 pub const DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES: u64 = 256;
 
+/// Safety margin subtracted from `rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES` before calling
+/// `compact_up_to` so minor framing/lock-metadata variance never triggers a wasted synchronous
+/// `encode_snapshot()` on the Raft actor thread.
+const RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES: u64 = 64 * 1024;
+
+/// Backoff after pre-check detects estimated live state exceeds `MAX_SNAPSHOT_BYTES`.
+const RAFT_COMPACT_OVERSIZED_PRECHECK_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Backoff if `compact_up_to` still rejects a snapshot for exceeding `MAX_SNAPSHOT_BYTES`.
+const RAFT_COMPACT_OVERSIZED_ERR_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Minimum configured `raft_compact_bytes` for adaptive snapshot-size scaling (`1 MiB`),
+/// preserving exact threshold behavior for small unit-test thresholds.
+const RAFT_COMPACT_ADAPTIVE_MIN_CFG_BYTES: u64 = 1024 * 1024;
+
 /// Configuration for [`DataService`].
 #[derive(Clone, Debug)]
 pub struct DataServiceConfig {
@@ -443,6 +458,7 @@ struct CatalogState {
 struct RaftCompactionTracker {
     last_snapshot_index: u64,
     bytes_at_last_snapshot: u64,
+    last_snapshot_bytes: u64,
     next_retry_at: Option<Instant>,
 }
 
@@ -502,6 +518,7 @@ impl DataService {
             raft_compaction: Mutex::new(RaftCompactionTracker {
                 last_snapshot_index: initial_snap_index,
                 bytes_at_last_snapshot: 0,
+                last_snapshot_bytes: 0,
                 next_retry_at: None,
             }),
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
@@ -853,7 +870,20 @@ impl DataService {
         let uncompacted_entries = applied_index.saturating_sub(snapshot_index);
         let uncompacted_bytes = applied_bytes.saturating_sub(tracker.bytes_at_last_snapshot);
 
-        let bytes_exceeded = uncompacted_bytes >= self.cfg.raft_compact_bytes;
+        let max_snapshot_bytes = rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES as u64;
+        let effective_compact_bytes = if self.cfg.raft_compact_bytes
+            >= RAFT_COMPACT_ADAPTIVE_MIN_CFG_BYTES
+            && tracker.last_snapshot_bytes > 0
+        {
+            self.cfg
+                .raft_compact_bytes
+                .max(tracker.last_snapshot_bytes.saturating_mul(2))
+                .min(max_snapshot_bytes.saturating_mul(2))
+        } else {
+            self.cfg.raft_compact_bytes
+        };
+
+        let bytes_exceeded = uncompacted_bytes >= effective_compact_bytes;
         let entries_exceeded = self.cfg.raft_compact_entries > 0
             && uncompacted_entries >= self.cfg.raft_compact_entries;
 
@@ -874,6 +904,19 @@ impl DataService {
             return false;
         }
 
+        // Pre-check estimated snapshot size before invoking `compact_up_to()`: `RaftNode` runs
+        // `encode_snapshot()` synchronously on the Raft event loop thread, so calling it when
+        // live state exceeds `MAX_SNAPSHOT_BYTES` stalls heartbeats/elections and spikes RSS.
+        let est_snapshot_bytes = self.log.estimated_snapshot_bytes();
+        let max_snapshot_ceiling =
+            max_snapshot_bytes.saturating_sub(RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES);
+        if let Some(est) = est_snapshot_bytes
+            && est > max_snapshot_ceiling
+        {
+            tracker.next_retry_at = Some(Instant::now() + RAFT_COMPACT_OVERSIZED_PRECHECK_BACKOFF);
+            return false;
+        }
+
         match self.log.compact_up_to(target) {
             Ok(()) => {
                 let (new_snap, new_bytes) = self
@@ -882,11 +925,18 @@ impl DataService {
                     .map_or((target, applied_bytes), |(_, s, b)| (s, b));
                 tracker.last_snapshot_index = new_snap.max(target);
                 tracker.bytes_at_last_snapshot = applied_bytes.min(new_bytes);
+                if let Some(est) = est_snapshot_bytes {
+                    tracker.last_snapshot_bytes = est;
+                }
                 tracker.next_retry_at = None;
                 true
             }
             Err(DataError::Draining(_)) => {
                 tracker.next_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                false
+            }
+            Err(DataError::InternalError(ref msg)) if msg.contains("MAX_SNAPSHOT_BYTES") => {
+                tracker.next_retry_at = Some(Instant::now() + RAFT_COMPACT_OVERSIZED_ERR_BACKOFF);
                 false
             }
             Err(_) => {
@@ -4831,6 +4881,45 @@ impl DataService {
         }
     }
 
+    /// Fast, lock-minimal estimate of the serialized byte size produced by
+    /// [`Self::encode_snapshot`], used to pre-size snapshot buffers and skip compaction attempts
+    /// that would exceed `rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES`.
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let entries: Vec<Arc<ObjectEntry>> = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id
+                .values()
+                .filter(|e| e.logged_in_wal_fast.load(Ordering::Acquire))
+                .cloned()
+                .collect()
+        };
+        let mut total = 40usize; // header(36) + crc32c trailer(4)
+        for entry in &entries {
+            let body_est = match &entry.body {
+                PrimitiveBody::Ring(ring) => ring.estimated_snapshot_bytes(),
+                PrimitiveBody::Queue(queue) => queue.estimated_snapshot_bytes(),
+                PrimitiveBody::Dict(dict) => dict.estimated_snapshot_bytes(),
+                PrimitiveBody::Counter(counter) => counter.estimated_snapshot_bytes(),
+                PrimitiveBody::Lock(lock) => lock.estimated_snapshot_bytes(),
+                PrimitiveBody::Future(fut) => fut.estimated_snapshot_bytes(),
+            };
+            // object_id(8) + create_params + body_len(4) + body_est + session_id(8) + expires(8)
+            total = total
+                .saturating_add(28)
+                .saturating_add(entry.create_params.encoded_len())
+                .saturating_add(body_est);
+        }
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let sess_entries = sessions.entries();
+            total = total.saturating_add(12); // next_session_id(8) + count(4)
+            for s in sess_entries {
+                total = total.saturating_add(28).saturating_add(s.label.len());
+            }
+        }
+        total
+    }
+
     /// Serialize the full durable catalog and all logged primitive bodies into a canonical,
     /// self-contained, CRC32C-verified `RVDS` v1 snapshot suitable for Raft compaction and
     /// `InstallSnapshot` transfer.
@@ -4851,7 +4940,24 @@ impl DataService {
         };
         entries.sort_unstable_by_key(|e| e.meta.object_id);
 
-        let mut w = BinWriter::with_capacity(64 + entries.len() * 128);
+        // Pre-size output buffer from the exact/tight per-entry estimate to avoid doubling
+        // reallocations and eliminate the intermediate `body_w` copy buffer.
+        let mut est_cap = 52usize; // header(36) + sessions header(12) + crc32c(4)
+        for entry in &entries {
+            let body_est = match &entry.body {
+                PrimitiveBody::Ring(ring) => ring.estimated_snapshot_bytes(),
+                PrimitiveBody::Queue(queue) => queue.estimated_snapshot_bytes(),
+                PrimitiveBody::Dict(dict) => dict.estimated_snapshot_bytes(),
+                PrimitiveBody::Counter(counter) => counter.estimated_snapshot_bytes(),
+                PrimitiveBody::Lock(lock) => lock.estimated_snapshot_bytes(),
+                PrimitiveBody::Future(fut) => fut.estimated_snapshot_bytes(),
+            };
+            est_cap = est_cap
+                .saturating_add(28)
+                .saturating_add(entry.create_params.encoded_len())
+                .saturating_add(body_est);
+        }
+        let mut w = BinWriter::with_capacity(est_cap);
         w.write_raw(&DATA_SNAPSHOT_MAGIC);
         w.write_u16(DATA_SNAPSHOT_VERSION);
         w.write_u16(0); // reserved
@@ -4860,23 +4966,26 @@ impl DataService {
         w.write_u64(next_object_id);
         w.write_u32(entries.len() as u32);
 
-        let mut body_w = BinWriter::with_capacity(256);
         for entry in entries {
             w.write_u64(entry.meta.object_id);
             entry.create_params.encode(&mut w);
-            body_w.clear();
+            let len_pos = w.len();
+            w.write_u32(0); // patched with body length below
+            let body_start = w.len();
             match &entry.body {
-                PrimitiveBody::Ring(ring) => ring.encode_snapshot(&self.spiller, &mut body_w)?,
-                PrimitiveBody::Queue(queue) => queue.encode_snapshot(&self.spiller, &mut body_w)?,
-                PrimitiveBody::Dict(dict) => dict.encode_snapshot(&self.spiller, &mut body_w)?,
-                PrimitiveBody::Counter(counter) => counter.encode_snapshot(&mut body_w),
+                PrimitiveBody::Ring(ring) => ring.encode_snapshot(&self.spiller, &mut w)?,
+                PrimitiveBody::Queue(queue) => queue.encode_snapshot(&self.spiller, &mut w)?,
+                PrimitiveBody::Dict(dict) => dict.encode_snapshot(&self.spiller, &mut w)?,
+                PrimitiveBody::Counter(counter) => counter.encode_snapshot(&mut w),
                 PrimitiveBody::Lock(lock) => {
                     let lease_snap = lock.encode_snapshot()?;
-                    body_w.write_raw(&lease_snap);
+                    w.write_raw(&lease_snap);
                 }
-                PrimitiveBody::Future(fut) => fut.encode_snapshot(&self.spiller, &mut body_w)?,
+                PrimitiveBody::Future(fut) => fut.encode_snapshot(&self.spiller, &mut w)?,
             }
-            w.write_bytes(body_w.as_slice());
+            let body_len = u32::try_from(w.len() - body_start)
+                .map_err(|_| DataError::InternalError("snapshot body exceeds u32::MAX".into()))?;
+            w.patch_u32(len_pos, body_len);
             w.write_u64(entry.meta.session_id);
             w.write_u64(entry.meta.standalone_expires_at_ms.unwrap_or(0));
         }
@@ -5190,11 +5299,48 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let count = r.read_checked_count(4)?;
                 let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let bytes = r.read_bytes_slice()?;
-                    items.push(self.spiller.store_slice(bytes)?);
+                if count <= 1 {
+                    for _ in 0..count {
+                        let bytes = r.read_bytes_slice()?;
+                        items.push(self.spiller.store_slice(bytes)?);
+                    }
+                    r.finish()?;
+                } else {
+                    let threshold = self.spiller.threshold();
+                    let mut slices = Vec::with_capacity(count);
+                    let mut total_bytes = 0usize;
+                    let mut all_inline = true;
+                    for _ in 0..count {
+                        let bytes = r.read_bytes_slice()?;
+                        if bytes.len() > threshold {
+                            all_inline = false;
+                        }
+                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        slices.push(bytes);
+                    }
+                    r.finish()?;
+                    if all_inline && total_bytes <= u32::MAX as usize {
+                        let mut packed = Vec::with_capacity(total_bytes);
+                        let mut spans = Vec::with_capacity(count);
+                        for s in slices {
+                            let start = packed.len() as u32;
+                            packed.extend_from_slice(s);
+                            spans.push((start, s.len() as u32));
+                        }
+                        let arc = Arc::new(packed);
+                        for (start, len) in spans {
+                            items.push(StoredValue::SharedSlice {
+                                buf: Arc::clone(&arc),
+                                start,
+                                len,
+                            });
+                        }
+                    } else {
+                        for s in slices {
+                            items.push(self.spiller.store_slice(s)?);
+                        }
+                    }
                 }
-                r.finish()?;
                 if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Ring)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
