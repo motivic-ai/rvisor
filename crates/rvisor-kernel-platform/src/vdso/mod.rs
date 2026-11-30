@@ -10,7 +10,7 @@
 //!   invariant for saved signal frames pointing to `sigreturn_trampoline_addr`).
 //! - **Page 1 (`+0x1000`):** unmapped guard page separating the signal-return trampoline from
 //!   `vvar` (rejected by [`crate::ptrace::validate_guest_range`]).
-//! - **Page 2 (`+0x2000`):** `vvar` data page (RO to guest, RW to warden via `Host::alloc_region`).
+//! - **Page 2 (`+0x2000`):** `vvar` data page (RO to guest, RW to warden via [`PooledVvar`] pool extents).
 //! - **Page 3 (`+0x3000`):** `vdso` ELF64 `ET_DYN` code page (`AT_SYSINFO_EHDR`, RX to guest).
 //!   Located at `vvar + page_size` so position-independent guest code reaches `vvar` via a
 //!   fixed `-4096` page-relative offset (`adrp x9, -4096` on arm64, RIP-relative `lea r9, ...` on x86-64).
@@ -22,7 +22,9 @@
 //! the `vvar` page. The warden is the sole writer (via [`VvarUpdater`]) and updates payload
 //! fields under an even/odd seqlock (`seq`):
 //!
-//! 1. Increment `seq` to odd (`Relaxed`), followed by `fence(Ordering::Release)`.
+//! 1. Increment `seq` to odd (`Relaxed`), followed by `fence(Ordering::SeqCst)` (which also
+//!    orders the odd store before the `publish_counter` read in `calibrate_inner` and
+//!    `fall_back_with`).
 //! 2. Store payload fields (`Relaxed` atomics).
 //! 3. Store `seq + 2` (even) with `Ordering::Release`.
 //!
@@ -70,6 +72,22 @@ pub const TRACKING_MAX_NOMINAL_ERROR_PPM: u128 = 10_000;
 
 /// Shortest baseline (ns) over which the measured counter rate replaces the nominal one.
 const TRACKING_MIN_BASELINE_NS: u64 = 1_000_000_000;
+
+/// Shortest interval (ns) over which [`VvarUpdater::recalibrate_tracking`] measures the
+/// counter rate. A calibration sooner than this after the last sample (after a snapshot,
+/// or leaving fallback) publishes the last measured rate and keeps the older sample, so
+/// one sample's error is never divided by a short interval.
+pub const TRACKING_MIN_INTERVAL_NS: u64 = 500_000_000;
+
+/// Tries per calibration at bracketing the sampled clocks between two counter reads.
+pub const SAMPLE_TRIES: usize = 5;
+
+/// A bracket at most this wide (ns of counter) is used without further tries.
+pub const SAMPLE_GOOD_NS: u64 = 2_000;
+
+/// When the narrowest bracket of a calibration is wider than this (ns of counter), the
+/// calibration is skipped: the bracket's midpoint can be off by half its width.
+pub const SAMPLE_MAX_NS: u64 = 20_000;
 
 /// Compute the fixed guest virtual address of the `vvar` page for `layout`,
 /// returning `None` if `layout.vdso_reserved` is too small to contain it.
@@ -458,10 +476,53 @@ pub unsafe fn try_read_vvar_consistent(vvar_base: *const VvarData) -> Option<Vva
     slot.try_read_consistent()
 }
 
+/// Result of [`VvarUpdater::tracking_freq`].
+struct Tracking {
+    freq_hz: u64,
+    measured_rate: Option<u128>,
+    new_sample: bool,
+}
+
+/// Sample `(mono_ns, real_ns)` between two counter reads up to [`SAMPLE_TRIES`] times,
+/// stopping early once a bracket is at most [`SAMPLE_GOOD_NS`] wide (in counter time at
+/// `freq_hz`), and returning the narrowest bracket `(midpoint, mono_ns, real_ns)` if its
+/// width is at most [`SAMPLE_MAX_NS`], or `None` when every try exceeded [`SAMPLE_MAX_NS`].
+fn sample_clocks_bracketed(
+    freq_hz: u64,
+    mut read_counter: impl FnMut() -> u64,
+    mut clocks: impl FnMut() -> (u64, u64),
+) -> Option<(u64, u64, u64)> {
+    if freq_hz == 0 {
+        return None;
+    }
+    let ns_to_ticks = |ns: u64| -> u64 {
+        let ticks = (u128::from(ns) * u128::from(freq_hz)).div_ceil(1_000_000_000);
+        u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
+    };
+    let good_ticks = ns_to_ticks(SAMPLE_GOOD_NS);
+    let max_ticks = ns_to_ticks(SAMPLE_MAX_NS);
+    let mut best: Option<(u64, u64, u64, u64)> = None;
+    for _ in 0..SAMPLE_TRIES {
+        let c0 = read_counter();
+        let (mono_ns, real_ns) = clocks();
+        let c1 = read_counter();
+        let width = c1.wrapping_sub(c0);
+        let mid = c0.wrapping_add(width / 2);
+        if width <= good_ticks {
+            return Some((mid, mono_ns, real_ns));
+        }
+        if best.is_none_or(|b| width < b.0) {
+            best = Some((width, mid, mono_ns, real_ns));
+        }
+    }
+    best.filter(|b| b.0 <= max_ticks)
+        .map(|(_, mid, mono, real)| (mid, mono, real))
+}
+
 /// Warden-side single-writer updater for a live `vvar` data page.
 ///
-/// Enforces the seqlock write protocol (`seq` odd -> Release fence -> payload writes ->
-/// Release store `seq` even) and monotonic clamping so guest `CLOCK_MONOTONIC` never
+/// Enforces the seqlock write protocol (`seq` odd -> `SeqCst` fence -> payload writes ->
+/// `Release` store `seq` even) and monotonic clamping so guest `CLOCK_MONOTONIC` never
 /// steps backward across recalibrations or snapshot restores.
 pub struct VvarUpdater {
     ptr: NonNull<VvarAtomic>,
@@ -478,6 +539,9 @@ pub struct VvarUpdater {
     last_sample: Option<(u64, u64)>,
     /// `(counter, caller monotonic ns)` at the first [`Self::recalibrate_tracking`].
     rate_origin: Option<(u64, u64)>,
+    /// Counter rate (Hz) measured over the last interval of at least
+    /// [`TRACKING_MIN_INTERVAL_NS`].
+    last_rate: Option<u128>,
 }
 
 // SAFETY: `VvarUpdater` represents exclusive write ownership of the underlying `vvar`
@@ -524,6 +588,7 @@ impl VvarUpdater {
             clone_generation: 0,
             last_sample: None,
             rate_origin: None,
+            last_rate: None,
         })
     }
 
@@ -557,6 +622,7 @@ impl VvarUpdater {
             clone_generation: snap.clone_generation,
             last_sample: None,
             rate_origin: None,
+            last_rate: None,
         })
     }
 
@@ -597,6 +663,7 @@ impl VvarUpdater {
             clone_generation: snap.clone_generation,
             last_sample: None,
             rate_origin: None,
+            last_rate: None,
         };
         updater.set_fallback_required();
         Ok(updater)
@@ -815,16 +882,19 @@ impl VvarUpdater {
     /// frequency.
     ///
     /// The published frequency is the counter rate measured against `host_mono_ns`
-    /// since the previous call, slewed so that any lead the monotonic clamp keeps over
+    /// since the previous sample, slewed so that any lead the monotonic clamp keeps over
     /// `host_mono_ns` drains over the next interval of the same length, and bounded to
-    /// `±TRACKING_MAX_PPM` of the rate measured since the first call (nominal until that
-    /// spans a second), so the vDSO clock follows the caller's clock (for example an
-    /// NTP-disciplined `CLOCK_MONOTONIC`) without accumulating drift even when the nominal
-    /// frequency is itself an estimate. A whole-run rate more than
-    /// `TRACKING_MAX_NOMINAL_ERROR_PPM` from nominal switches the page to syscall fallback
-    /// through [`Self::fall_back_with`] (which is what `raise_syscall_clock` is for) and
-    /// returns `Err(VvarError::InvalidFrequency)`. `CLOCK_REALTIME` keeps the same
-    /// lead over `host_real_ns` as monotonic, so draining a lead never steps it backward.
+    /// `±TRACKING_MAX_PPM` of that measured rate, so the vDSO clock follows the caller's
+    /// clock (for example an NTP-disciplined `CLOCK_MONOTONIC`, however far it slews)
+    /// without accumulating drift even when the nominal frequency is itself an estimate.
+    /// Before an interval of [`TRACKING_MIN_INTERVAL_NS`] has been measured, and for a
+    /// call sooner than that after the last sample (which is then kept), the last
+    /// measured rate is published as is (the whole-run rate, or nominal, before one).
+    /// A whole-run or interval rate more than `TRACKING_MAX_NOMINAL_ERROR_PPM` from
+    /// nominal switches the page to syscall fallback through [`Self::fall_back_with`]
+    /// (which is what `raise_syscall_clock` is for) and returns
+    /// `Err(VvarError::InvalidFrequency)`. `CLOCK_REALTIME` keeps the same lead over
+    /// `host_real_ns` as monotonic, so draining a lead never steps it backward.
     ///
     /// `publish_counter` is read after the seqlock goes odd and becomes the new line's
     /// base, so a reader that finished on the old line read an earlier counter value
@@ -838,7 +908,8 @@ impl VvarUpdater {
         publish_counter: impl FnOnce() -> u64,
         raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
-        let Some(freq) = self.tracking_freq(host_mono_ns, sample_counter, nominal_freq_hz) else {
+        let Some(tracking) = self.tracking_freq(host_mono_ns, sample_counter, nominal_freq_hz)
+        else {
             self.fall_back_with(publish_counter, raise_syscall_clock);
             return Err(VvarError::InvalidFrequency);
         };
@@ -846,46 +917,83 @@ impl VvarUpdater {
             host_mono_ns,
             host_real_ns,
             sample_counter,
-            freq,
+            tracking.freq_hz,
             true,
             publish_counter,
         )?;
-        self.last_sample = Some((sample_counter, host_mono_ns));
+        if tracking.new_sample {
+            self.last_sample = Some((sample_counter, host_mono_ns));
+        }
+        if let Some(rate) = tracking.measured_rate {
+            self.last_rate = Some(rate);
+        }
         self.rate_origin
             .get_or_insert((sample_counter, host_mono_ns));
         Ok(data)
     }
 
-    /// Frequency to publish, or `None` when the counter's whole-run rate is too far
-    /// from `nominal_freq_hz` to trust.
-    fn tracking_freq(&self, host_mono_ns: u64, counter: u64, nominal_freq_hz: u64) -> Option<u64> {
+    /// What to publish, or `None` when the counter's whole-run or interval rate is too
+    /// far from `nominal_freq_hz` to trust.
+    fn tracking_freq(
+        &self,
+        host_mono_ns: u64,
+        counter: u64,
+        nominal_freq_hz: u64,
+    ) -> Option<Tracking> {
         let nominal = u128::from(nominal_freq_hz);
+        let trusted = |rate: u128| {
+            rate.abs_diff(nominal) * 1_000_000 <= nominal * TRACKING_MAX_NOMINAL_ERROR_PPM
+        };
         let mut center = nominal;
         if let Some((c0, m0)) = self.rate_origin
             && counter > c0
             && host_mono_ns >= m0.saturating_add(TRACKING_MIN_BASELINE_NS)
         {
             center = u128::from(counter - c0) * 1_000_000_000 / u128::from(host_mono_ns - m0);
-            if center.abs_diff(nominal) * 1_000_000 > nominal * TRACKING_MAX_NOMINAL_ERROR_PPM {
+            if !trusted(center) {
                 return None;
             }
         }
-        let center_hz = u64::try_from(center).ok()?;
-        let Some((prev_counter, prev_mono)) = self.last_sample else {
-            return Some(center_hz);
+        let unmeasured = |new_sample| {
+            Some(Tracking {
+                freq_hz: u64::try_from(self.last_rate.unwrap_or(center)).ok()?,
+                measured_rate: None,
+                new_sample,
+            })
         };
-        if !self.calibrated || counter <= prev_counter || host_mono_ns <= prev_mono {
-            return Some(center_hz);
+        let Some((prev_counter, prev_mono)) = self.last_sample else {
+            return unmeasured(true);
+        };
+        if counter <= prev_counter || host_mono_ns <= prev_mono {
+            return unmeasured(true);
+        }
+        let interval_ns = host_mono_ns - prev_mono;
+        if interval_ns < TRACKING_MIN_INTERVAL_NS {
+            return unmeasured(false);
         }
         let ticks = u128::from(counter - prev_counter);
-        let interval_ns = u128::from(host_mono_ns - prev_mono);
-        let lead_ns = u128::from(self.extrapolate(counter).saturating_sub(host_mono_ns));
-        let bound = center * TRACKING_MAX_PPM / 1_000_000;
-        let Some(target_ns) = interval_ns.checked_sub(lead_ns).filter(|&n| n > 0) else {
-            return u64::try_from(center + bound).ok();
+        let interval_ns = u128::from(interval_ns);
+        let rate = ticks * 1_000_000_000 / interval_ns;
+        if !trusted(rate) {
+            return None;
+        }
+        let freq = if self.calibrated {
+            let lead_ns = u128::from(self.extrapolate(counter).saturating_sub(host_mono_ns));
+            let bound = rate * TRACKING_MAX_PPM / 1_000_000;
+            match interval_ns.checked_sub(lead_ns).filter(|&n| n > 0) {
+                Some(target_ns) => {
+                    (ticks * 1_000_000_000 / target_ns).clamp(rate - bound, rate + bound)
+                }
+                None => rate + bound,
+            }
+        } else {
+            rate
         };
-        u64::try_from((ticks * 1_000_000_000 / target_ns).clamp(center - bound, center + bound))
-            .ok()
+        Some(Tracking {
+            freq_hz: u64::try_from(freq).ok()?,
+            measured_rate: Some(rate),
+            new_sample: true,
+        })
     }
 
     /// Last published line evaluated at `counter`, rounded up.
@@ -999,8 +1107,38 @@ impl VvarUpdater {
         self.clone_generation
     }
 
+    /// Bracket `clocks` with `read_counter` (up to [`SAMPLE_TRIES`] tries, skipping the
+    /// update when even the narrowest bracket exceeds [`SAMPLE_MAX_NS`]) and recalibrate
+    /// through [`Self::recalibrate_tracking`].
+    fn calibrate_with_counter(
+        &mut self,
+        freq_hz: u64,
+        read_counter: impl FnMut() -> u64,
+        publish_counter: impl FnOnce() -> u64,
+        clocks: impl FnMut() -> (u64, u64),
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> Result<VvarData, VvarError> {
+        let Some((counter, mono_ns, real_ns)) =
+            sample_clocks_bracketed(freq_hz, read_counter, clocks)
+        else {
+            return Ok(self.snapshot());
+        };
+        self.recalibrate_tracking(
+            mono_ns,
+            real_ns,
+            counter,
+            freq_hz,
+            publish_counter,
+            raise_syscall_clock,
+        )
+    }
+
     /// Sample `CNTVCT_EL0`, `CNTFRQ_EL0`, and host monotonic/realtime clocks on Linux arm64
     /// and publish a calibrated snapshot under the seqlock.
+    ///
+    /// Standalone / test helper: passes a no-op `raise_syscall_clock` callback because there
+    /// is no rebased sandbox syscall clock to synchronize with. The warden uses
+    /// [`Self::calibrate_with_clocks`] through [`PooledVvar`].
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub fn calibrate_from_host(
         &mut self,
@@ -1011,24 +1149,20 @@ impl VvarUpdater {
 
     /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks (for example a
     /// sandbox's rebased guest clocks) via [`Self::recalibrate_tracking`], sampling
-    /// them between two reads of `CNTVCT_EL0`.
+    /// them between two reads of `CNTVCT_EL0` (up to [`SAMPLE_TRIES`] tries, skipping the
+    /// update when even the narrowest bracket exceeds [`SAMPLE_MAX_NS`]).
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub fn calibrate_with_clocks(
         &mut self,
-        clocks: impl FnOnce() -> (u64, u64),
+        clocks: impl FnMut() -> (u64, u64),
         raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         let freq_hz = arm64::read_cntfrq_el0();
-        let c0 = arm64::read_cntvct_el0();
-        let (mono_ns, real_ns) = clocks();
-        let c1 = arm64::read_cntvct_el0();
-        let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
-        self.recalibrate_tracking(
-            mono_ns,
-            real_ns,
-            counter,
+        self.calibrate_with_counter(
             freq_hz,
+            arm64::read_cntvct_el0,
             arm64::read_cntvct_el0_after_stores,
+            clocks,
             raise_syscall_clock,
         )
     }
@@ -1041,11 +1175,13 @@ impl VvarUpdater {
 
     /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks via
     /// [`Self::recalibrate_tracking`], sampling them between two `RDTSC` reads against
-    /// the process-wide TSC frequency estimate (syscall fallback without an invariant TSC).
+    /// the process-wide TSC frequency estimate (up to [`SAMPLE_TRIES`] tries, skipping the
+    /// update when even the narrowest bracket exceeds [`SAMPLE_MAX_NS`]; syscall fallback
+    /// without an invariant TSC).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn calibrate_with_clocks(
         &mut self,
-        clocks: impl FnOnce() -> (u64, u64),
+        clocks: impl FnMut() -> (u64, u64),
         raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         let Some(freq_hz) = rvisor_kernel_core::try_host().and_then(x86_64::calibrate_tsc_freq_hz)
@@ -1053,16 +1189,11 @@ impl VvarUpdater {
             self.fall_back_from_host(raise_syscall_clock);
             return Err(VvarError::InvalidFrequency);
         };
-        let c0 = x86_64::read_tsc();
-        let (mono_ns, real_ns) = clocks();
-        let c1 = x86_64::read_tsc();
-        let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
-        self.recalibrate_tracking(
-            mono_ns,
-            real_ns,
-            counter,
+        self.calibrate_with_counter(
             freq_hz,
             x86_64::read_tsc,
+            x86_64::read_tsc,
+            clocks,
             raise_syscall_clock,
         )
     }
@@ -1089,7 +1220,7 @@ impl VvarUpdater {
     )))]
     pub fn calibrate_with_clocks(
         &mut self,
-        _clocks: impl FnOnce() -> (u64, u64),
+        _clocks: impl FnMut() -> (u64, u64),
         _raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         self.set_fallback_required();
@@ -1125,6 +1256,9 @@ impl VvarUpdater {
 
     /// Sample `RDTSC`, calibrated TSC frequency, and host monotonic/realtime clocks on
     /// Linux x86-64 and publish a calibrated snapshot under the seqlock.
+    ///
+    /// Standalone / test helper: does not synchronize a rebased sandbox syscall clock.
+    /// The warden uses [`Self::calibrate_with_clocks`] through [`PooledVvar`].
     ///
     /// If invariant userspace TSC is unavailable or frequency calibration fails, switches
     /// `vvar` into syscall-fallback mode (`mult = 0, shift = 0`) and returns
@@ -1541,4 +1675,261 @@ pub fn lookup_vdso_soname(image: &[u8]) -> Option<&str> {
     let strtab = image.get(dyn_info.strtab_off..dyn_info.strtab_off + dyn_info.strsz)?;
     let bytes = read_cstr(strtab, dyn_info.soname_off?)?;
     core::str::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_updater() -> (VvarPage, VvarUpdater) {
+        let page = VvarPage::new();
+        // SAFETY: `page` stays alive and pinned on the heap inside `Box<AlignedPage>` for
+        // the test; `updater` is the sole writer.
+        let updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("VvarUpdater");
+        (page, updater)
+    }
+
+    #[test]
+    fn bracketed_sampling_stops_early_on_good_bracket_and_picks_narrowest() {
+        // 1 GHz => 1 tick = 1 ns. SAMPLE_GOOD_NS = 2_000, SAMPLE_MAX_NS = 20_000.
+        let freq = 1_000_000_000u64;
+
+        // 1. Stops early on try 2 once width <= SAMPLE_GOOD_NS.
+        let brackets = [(100u64, 5_100u64), (10_000, 11_000), (20_000, 20_100)];
+        let mut idx = 0usize;
+        let mut calls = 0usize;
+        let res = sample_clocks_bracketed(
+            freq,
+            || {
+                let (c0, c1) = brackets[idx / 2];
+                let val = if idx.is_multiple_of(2) { c0 } else { c1 };
+                idx += 1;
+                val
+            },
+            || {
+                calls += 1;
+                (calls as u64 * 1_000, calls as u64 * 2_000)
+            },
+        );
+        assert_eq!(res, Some((10_500, 2_000, 4_000)));
+        assert_eq!(calls, 2, "must stop early on <= SAMPLE_GOOD_NS");
+
+        // 2. No try <= SAMPLE_GOOD_NS, picks narrowest <= SAMPLE_MAX_NS across SAMPLE_TRIES.
+        let widths = [15_000u64, 8_000, 19_000, 5_000, 12_000];
+        let mut try_i = 0usize;
+        let mut half = 0usize;
+        let mut clock_calls = 0u64;
+        let res = sample_clocks_bracketed(
+            freq,
+            || {
+                let base = 100_000 + try_i as u64 * 50_000;
+                let w = widths[try_i];
+                if half == 0 {
+                    half = 1;
+                    base
+                } else {
+                    half = 0;
+                    try_i += 1;
+                    base + w
+                }
+            },
+            || {
+                clock_calls += 1;
+                (clock_calls, clock_calls * 10)
+            },
+        );
+        // Narrowest is index 3 (width 5_000, base = 250_000, mid = 252_500, mono = 4).
+        assert_eq!(res, Some((252_500, 4, 40)));
+        assert_eq!(try_i, SAMPLE_TRIES);
+
+        // 3. Every try exceeds SAMPLE_MAX_NS -> None (skip calibration).
+        let mut t = 0u64;
+        let res = sample_clocks_bracketed(
+            freq,
+            || {
+                let out = t;
+                t += SAMPLE_MAX_NS + 1_000;
+                out
+            },
+            || (1_000_000, 2_000_000),
+        );
+        assert_eq!(res, None);
+    }
+
+    #[test]
+    fn calibrate_with_counter_skips_when_all_brackets_are_too_wide() {
+        let (_page, mut u) = make_updater();
+        let freq = 1_000_000_000u64;
+
+        // First calibration succeeds with a tight 100 ns bracket.
+        let mut reads = [1_000u64, 1_100u64].into_iter();
+        let d1 = u
+            .calibrate_with_counter(
+                freq,
+                || reads.next().unwrap(),
+                || 1_200,
+                || (10_000_000, 20_000_000),
+                |_| {},
+            )
+            .expect("first calibration");
+        assert!(d1.is_calibrated());
+
+        // Second calibration has every bracket > SAMPLE_MAX_NS: must skip without changing
+        // seq, vvar fields, or last_sample.
+        let mut c = 1_000_000_000u64;
+        let d2 = u
+            .calibrate_with_counter(
+                freq,
+                || {
+                    let v = c;
+                    c += SAMPLE_MAX_NS + 5_000;
+                    v
+                },
+                || panic!("publish_counter must not run when sample is skipped"),
+                || (2_000_000_000, 2_020_000_000),
+                |_| panic!("raise_syscall_clock must not run when sample is skipped"),
+            )
+            .expect("skipped calibration returns current snapshot");
+        assert_eq!(d2, d1);
+        assert_eq!(u.last_sample, Some((1_050, 10_000_000)));
+    }
+
+    #[test]
+    fn short_interval_after_off_period_calibration_keeps_previous_sample_and_rate() {
+        // Issue #438: an off-period calibration (e.g. thaw after snapshot) sooner than
+        // TRACKING_MIN_INTERVAL_NS must not divide sample noise by a tiny interval.
+        let (_page, mut u) = make_updater();
+        let nominal = 1_000_000_000u64;
+        let true_rate = 1_000_200_000u64; // +200 ppm from nominal
+
+        let mut mono = 10_000_000_000u64;
+        let mut real = 1_700_000_000_000_000_000u64;
+        let mut ctr = 1_000_000_000u64;
+
+        // t = 0: initial calibration (publishes nominal).
+        u.recalibrate_tracking(mono, real, ctr, nominal, || ctr, |_| {})
+            .expect("t=0");
+
+        // t = 1s: establishes measured rate (+200 ppm).
+        mono += 1_000_000_000;
+        real += 1_000_000_000;
+        ctr += true_rate;
+        let d1 = u
+            .recalibrate_tracking(mono, real, ctr, nominal, || ctr, |_| {})
+            .expect("t=1s");
+        assert_eq!(u.last_rate, Some(u128::from(true_rate)));
+        let saved_sample = u.last_sample;
+
+        // t = 1.001s (1 ms later, with 500 ns sample noise = 500 ppm if divided by 1 ms!):
+        // must publish last_rate and keep saved_sample unchanged.
+        let noisy_mono = mono + 1_000_000 + 500;
+        let noisy_real = real + 1_000_000 + 500;
+        let short_ctr = ctr + true_rate / 1_000;
+        let d_short = u
+            .recalibrate_tracking(
+                noisy_mono,
+                noisy_real,
+                short_ctr,
+                nominal,
+                || short_ctr,
+                |_| {},
+            )
+            .expect("short interval");
+        assert_eq!(d_short.cntfrq_hz, true_rate);
+        assert_eq!(
+            u.last_sample, saved_sample,
+            "short interval must keep older sample"
+        );
+        assert!(d_short.mono_base_ns >= d1.mono_base_ns);
+
+        // t = 2s (full 1 s after saved_sample): measures the exact true_rate (no 500 ppm
+        // noise spike from the 1 ms off-period call) and slews to drain the remaining ~200 us
+        // initial lead over the next second.
+        mono += 1_000_000_000;
+        real += 1_000_000_000;
+        ctr += true_rate;
+        let _d2 = u
+            .recalibrate_tracking(mono, real, ctr, nominal, || ctr, |_| {})
+            .expect("t=2s");
+        assert_eq!(
+            u.last_rate,
+            Some(u128::from(true_rate)),
+            "full interval after short calibration must recover true rate without noise amplification"
+        );
+
+        // t = 3s: the initial 200 us lead has drained, so published frequency settles to true_rate.
+        mono += 1_000_000_000;
+        real += 1_000_000_000;
+        ctr += true_rate;
+        let d3 = u
+            .recalibrate_tracking(mono, real, ctr, nominal, || ctr, |_| {})
+            .expect("t=3s");
+        assert!(
+            d3.cntfrq_hz.abs_diff(true_rate) <= 1_000,
+            "published frequency should settle to true rate once lead drains: got {}",
+            d3.cntfrq_hz
+        );
+    }
+
+    #[test]
+    fn tracking_follows_host_slew_beyond_500_ppm_without_unbounded_lead() {
+        // Issue #439: host runs at nominal for 10 s, then slews by +2,000 ppm (host clock
+        // runs 0.2% slower than counter, still within TRACKING_MAX_NOMINAL_ERROR_PPM = 10,000).
+        // Lead must stay bounded and drain back near zero instead of growing 1.5 ms/s forever.
+        let (_page, mut u) = make_updater();
+        let nominal = 1_000_000_000u64;
+        let mut mono = 1_000_000_000u64;
+        let mut real = 1_700_000_000_000_000_000u64;
+        let mut ctr = 0u64;
+
+        let mut prev_mono_base = 0u64;
+        for _ in 0..10 {
+            let d = u
+                .recalibrate_tracking(mono, real, ctr, nominal, || ctr, |_| {})
+                .expect("nominal phase");
+            assert!(d.mono_base_ns >= prev_mono_base);
+            prev_mono_base = d.mono_base_ns;
+            mono += 1_000_000_000;
+            real += 1_000_000_000;
+            ctr += nominal;
+        }
+
+        // Now host clock advances 0.2% slower per counter second (+2,000 ppm counter rate).
+        let slewed_ticks_per_host_sec = 1_002_000_000u64;
+        let mut max_lead_ns = 0u64;
+        let mut last_lead_ns = 0u64;
+        for _ in 0..20 {
+            let d = u
+                .recalibrate_tracking(mono, real, ctr, nominal, || ctr, |_| {})
+                .expect("slewed phase");
+            assert!(d.mono_base_ns >= prev_mono_base, "monotonicity violated");
+            prev_mono_base = d.mono_base_ns;
+            last_lead_ns = d.mono_base_ns.saturating_sub(mono);
+            max_lead_ns = max_lead_ns.max(last_lead_ns);
+            mono += 1_000_000_000;
+            real += 1_000_000_000;
+            ctr += slewed_ticks_per_host_sec;
+        }
+        // Only the single transition interval's ~2 ms transient lead can appear, and after
+        // 20 seconds of draining at up to 500 ppm/s it must have drained back to ~0.
+        assert!(
+            max_lead_ns <= 3_000_000,
+            "lead grew unboundedly during 2000 ppm slew: max_lead_ns={max_lead_ns}"
+        );
+        assert!(
+            last_lead_ns <= 10_000,
+            "transient lead did not drain after 20 s: last_lead_ns={last_lead_ns}"
+        );
+
+        // An extreme slew exceeding TRACKING_MAX_NOMINAL_ERROR_PPM (e.g. +20,000 ppm) falls
+        // back to syscalls and raises the syscall clock so no unbounded lead can persist.
+        mono += 1_000_000_000;
+        real += 1_000_000_000;
+        ctr += 1_020_000_000;
+        let mut raised_to = None;
+        let err = u.recalibrate_tracking(mono, real, ctr, nominal, || ctr, |f| raised_to = Some(f));
+        assert_eq!(err, Err(VvarError::InvalidFrequency));
+        assert!(raised_to.is_some());
+        assert!(!u.snapshot().is_calibrated());
+    }
 }
