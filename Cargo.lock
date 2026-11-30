@@ -991,6 +991,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -1361,6 +1362,7 @@ dependencies = [
  "rvisor-worker",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "sha2 0.11.2",
  "signal-hook",
 ]
 

@@ -181,7 +181,8 @@ const STUB_SPAWNER_STACK_OFFSET: u64 = STUB_MM_STACK_TOP + 0x1000;
 const STUB_SPAWNER_STACK_SIZE: u64 = 0x0_8000;
 const STUB_SPAWNER_STACK_TOP: u64 = STUB_SPAWNER_STACK_OFFSET + STUB_SPAWNER_STACK_SIZE;
 /// Per-slot `sigaltstack`s: slot `k` owns `[ALTSTACKS + k * 64 KiB, +64 KiB)`, a 4 KiB
-/// `PROT_NONE` guard followed by a 60 KiB stack made RW (MM `mprotect`) when the slot spawns.
+/// `PROT_NONE` guard followed by a 60 KiB stack made RW (MM `mprotect`) when the slot spawns;
+/// slot 0's is made RW by the stub bootstrap itself, so its spawn needs no MM RPC.
 /// The signal handler recovers `k` from `sp`.
 const ALTSTACKS_OFFSET: u64 = 0x0100_0000;
 const ALTSTACK_SHIFT: u32 = 16;
@@ -2073,7 +2074,17 @@ global_asm!(
     "cmp x0, x21",
     "b.ne .Lst_arm64_child_die_105",
 
-    // 6. Slot altstacks stay `PROT_NONE` until the warden spawns that slot.
+    // 6. Slot 0's usable altstack is RW from boot, so the warden kicks its spawn the
+    //    moment the spawner is ready, with no MM RPC; slots 1.. stay `PROT_NONE` until
+    //    the warden spawns them.
+    "mov x9, #{ALTSTACKS_OFFSET}",
+    "add x0, x20, x9",
+    "add x0, x0, #{ALTSTACK_GUARD}",
+    "mov x1, #{ALTSTACK_SIZE}",
+    "mov x2, #{PROT_RW}",
+    "mov x8, #226",                         // SYS_MPROTECT
+    "svc #0",
+    "cbnz x0, .Lst_arm64_child_die_111",
 
     // 7. Map 32 KiB MM/bootstrap stack RW at stub_base + STUB_MM_STACK_OFFSET (4 KiB guard below).
     "add x9, x20, #{MM_STACK_OFF}",
@@ -2222,6 +2233,7 @@ global_asm!(
     ".Lst_arm64_child_die_108: mov x0, #108; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_109: mov x0, #109; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_110: mov x0, #110; b .Lst_arm64_child_die",
+    ".Lst_arm64_child_die_111: mov x0, #111; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die:",
     "mov x8, #94",                          // SYS_EXIT_GROUP
     "svc #0",
@@ -3980,9 +3992,18 @@ struct MmInner {
     mm_seq: u32,
     /// Monotonic sequence number of the last spawn submitted to the spawner thread.
     spawn_seq: u32,
+    /// Slot 0's spawn (sequence [`SLOT0_SPAWN_SEQ`]) was kicked by `StubProcess::spawn`
+    /// and its thread is not adopted yet; the first `bind_slot` adopts it. While set, no
+    /// slot exists and no guest code has run in this stub. If the stub dies first, the
+    /// thread (if cloned at all) dies with it: `PR_SET_PDEATHSIG(SIGKILL)`, or the
+    /// `getppid() == stub_pid` check right after it when the stub died before the `prctl`.
+    slot0_pending: bool,
     fd_cache: Vec<Option<CachedFd>>,
     next_victim: usize,
 }
+
+/// Spawn sequence number of slot 0, the first spawn of every stub.
+const SLOT0_SPAWN_SEQ: u32 = 1;
 
 /// Lock order:
 /// `vcpu.binding` -> `stub.mm_lock` -> `stub.slots`, and
@@ -4156,25 +4177,20 @@ impl StubProcess {
             mm_lock: Mutex::new(MmInner {
                 mm_seq: 0,
                 spawn_seq: 0,
+                slot0_pending: false,
                 fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
                 next_victim: 0,
             }),
             slots: Mutex::new(SlotTable::default()),
         };
 
-        // Wait until BOTH boot threads finish seccomp installation and enter their loops:
-        // - Thread 1 (spawner) installs `vcpu_bpf_fprog` with `NEW_LISTENER`, publishes
-        //   `boot_notif_fd` to Thread 0, and publishes `STATE_STUB_READY`.
-        // - Thread 0 (MM) sends `notif_fd` over `STUB_SOCK_FD`, closes `notif_fd`,
-        //   installs `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`.
+        // Wait until the spawner thread (Thread 1) has installed `vcpu_bpf_fprog` with
+        // `NEW_LISTENER`, published `boot_notif_fd` to Thread 0, recorded `stub_base` and
+        // published `STATE_STUB_READY`; it then waits for spawn requests.
         let hdr = stub.global_hdr();
         if let Err(e) =
             stub.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS), None)
         {
-            stub.terminate_and_reap();
-            return Err(e);
-        }
-        if let Err(e) = stub.wait_for_mm_ack(0) {
             stub.terminate_and_reap();
             return Err(e);
         }
@@ -4190,6 +4206,26 @@ impl StubProcess {
         }
         stub.stub_base = stub_base;
         stub.write_noclone_filter();
+
+        // Kick slot 0's spawn now (its altstack is already RW from the bootstrap), so the
+        // spawner clones it while Thread 0 finishes booting and the caller maps; the first
+        // `bind_slot` adopts it. Any failure below kills the stub, and slot 0 with it.
+        {
+            let mut mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seq = stub.kick_spawn_locked(&mut mm, 0);
+            debug_assert_eq!(seq, SLOT0_SPAWN_SEQ);
+            mm.slot0_pending = true;
+        }
+
+        // Thread 0 (MM) sends `notif_fd` over `STUB_SOCK_FD`, closes `notif_fd`, installs
+        // `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`.
+        if let Err(e) = stub.wait_for_mm_ack(0) {
+            stub.terminate_and_reap();
+            return Err(e);
+        }
 
         // Receive the spawner's `SECCOMP_FILTER_FLAG_NEW_LISTENER` fd queued by Thread 0.
         let notif_fd = match recv_fd_over_socket_nonblock(stub.parent_sock.as_raw_fd()) {
@@ -4224,32 +4260,6 @@ impl StubProcess {
                 stub_arc.notif_token.store(token, Ordering::Release);
             }
             Err(e) => {
-                stub_arc.terminate_and_reap();
-                return Err(e);
-            }
-        }
-
-        // Pre-spawn slot 0 eagerly before any guest code has ever run in this stub, so the
-        // first `run()` pays no thread creation (and needs no `/proc` verification because
-        // only sealed stub code has touched `spawn_ret`).
-        let slot0 = {
-            let mut mm = stub_arc
-                .mm_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            stub_arc.spawn_slot_locked(&mut mm, 0, false)
-        };
-        match slot0 {
-            Ok(slot) => {
-                let mut table = stub_arc
-                    .slots
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                table.slots.push(slot);
-                table.free.push(0);
-            }
-            Err(e) => {
-                stub_arc.unregister_notif();
                 stub_arc.terminate_and_reap();
                 return Err(e);
             }
@@ -4941,6 +4951,21 @@ impl StubProcess {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mm.slot0_pending {
+            // First bind in this stub: slot 0 was kicked by `StubProcess::spawn` and no slot
+            // has been adopted since, so no guest code has ever run here and only sealed stub
+            // code has written `spawn_ret`.
+            mm.slot0_pending = false;
+            let slot = self.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
+            let mut table = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            debug_assert!(table.slots.is_empty() && table.by_vcpu.is_empty());
+            table.slots.push(Arc::clone(&slot));
+            table.by_vcpu.insert(vcpu, 0);
+            return Ok(slot);
+        }
         let index = {
             let mut table = self
                 .slots
@@ -4973,9 +4998,9 @@ impl StubProcess {
     ///
     /// Once guest code may have run in this stub (`guest_may_have_run`), `spawn_ret` in RW
     /// memory is untrusted so the kernel must confirm via `/proc/<tid>/status` that `tid` is
-    /// a live child vCPU of this stub. Before any guest code has run (eager slot 0 in
-    /// `StubProcess::spawn`), only sealed stub code has written `spawn_ret`, so `pidfd_open`
-    /// plus `STATE_STUB_READY` suffices.
+    /// a live child vCPU of this stub. Before any guest code has run (slot 0, kicked in
+    /// `StubProcess::spawn` and adopted on the first bind), only sealed stub code has written
+    /// `spawn_ret`, so `pidfd_open` plus `STATE_STUB_READY` suffices.
     fn spawn_slot_locked(
         &self,
         mm: &mut MmInner,
@@ -4985,14 +5010,22 @@ impl StubProcess {
         let stack_lo =
             self.stub_base + ALTSTACKS_OFFSET + (index as u64) * ALTSTACK_STRIDE + ALTSTACK_GUARD;
         self.rpc_mprotect_locked(mm, stack_lo, ALTSTACK_SIZE, PROT_RW as u64)?;
+        let next = self.kick_spawn_locked(mm, index);
+        self.adopt_kicked_locked(next, index, guest_may_have_run)
+    }
 
+    /// Reset slot `index`'s handshake fields and ask the spawner thread to clone its vCPU
+    /// thread, without waiting. Returns the spawn sequence number its ack will carry. The
+    /// caller holds `mm_lock` (or owns the stub exclusively) and adopts the thread with
+    /// [`Self::adopt_kicked_locked`] before the next kick.
+    fn kick_spawn_locked(&self, mm: &mut MmInner, index: u32) -> u32 {
         let hdr = self.slot_hdr(index);
         let shm = self.shm();
         let prev = mm.spawn_seq;
         let next = prev.wrapping_add(1);
         // SAFETY: Slot `index` has no thread yet; the global spawn channel is serialized by
         // `mm_lock`. Resetting `spawn_ack_seq` defeats a value pre-written by a hostile guest.
-        let ack = unsafe {
+        unsafe {
             raw_atomic(&raw const (*hdr).state).store(STATE_BOOTING, Ordering::Relaxed);
             raw_atomic(&raw const (*hdr).stub_sleeping).store(0, Ordering::Relaxed);
             raw_atomic(&raw const (*hdr).warden_sleeping).store(0, Ordering::Relaxed);
@@ -5001,18 +5034,34 @@ impl StubProcess {
             self.slot_notif_gen(index).store(0, Ordering::Relaxed);
             core::ptr::write_volatile(&raw mut (*shm).spawn_ret, -(Errno::EIO.raw() as i64));
             core::ptr::write_volatile(&raw mut (*self.mm_req()).spawn_slot, index);
-            let ack = raw_atomic(&raw const (*shm).spawn_ack_seq);
-            ack.store(prev, Ordering::Relaxed);
-            ack
-        };
-        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        let sleeping = unsafe { raw_atomic(&raw const (*shm).spawn_warden_sleeping) };
+            raw_atomic(&raw const (*shm).spawn_ack_seq).store(prev, Ordering::Relaxed);
+        }
         mm.spawn_seq = next;
         let request = self.spawn_seq();
         request.store(next, Ordering::SeqCst);
         futex_wake_shared(request, 1);
-        // From here on a vCPU thread may exist for this slot: any failure kills the stub, so
-        // no unadopted thread is left on the slot's altstack and `VcpuShm`.
+        next
+    }
+
+    /// Adopt the vCPU thread of the spawn kicked as `next` for slot `index`.
+    ///
+    /// From the kick on a vCPU thread may exist for this slot: any failure kills the stub,
+    /// so no unadopted thread is left on the slot's altstack and `VcpuShm`.
+    fn adopt_kicked_locked(
+        &self,
+        next: u32,
+        index: u32,
+        guest_may_have_run: bool,
+    ) -> Result<Arc<Slot>, PlatformError> {
+        let shm = self.shm();
+        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        let (ack, sleeping) = unsafe {
+            (
+                raw_atomic(&raw const (*shm).spawn_ack_seq),
+                raw_atomic(&raw const (*shm).spawn_warden_sleeping),
+            )
+        };
+        let request = self.spawn_seq();
         let slot = self.adopt_spawned(ack, sleeping, request, next, index, guest_may_have_run);
         if slot.is_err() {
             let died = self.poll_stub_exited();
@@ -5045,7 +5094,15 @@ impl StubProcess {
         let pidfd = if guest_may_have_run {
             self.verify_vcpu_process(tid).ok_or(eio)?
         } else {
-            try_pidfd_open(tid).ok_or(eio)?
+            let pidfd = try_pidfd_open(tid).ok_or(eio)?;
+            // Slot 0 is a child of the stub spawner (which never reaps), so `tid`
+            // cannot be recycled while the stub is still alive. Checking stub liveness
+            // *after* opening `pidfd` closes any PID-recycling TOCTOU if the stub died
+            // while slot 0 sat unadopted, and `pidfd_exited` rejects an already-dead slot 0.
+            if self.poll_stub_exited() || pidfd_exited(&pidfd) {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            pidfd
         };
         let slot = Arc::new(Slot {
             index,
@@ -5153,6 +5210,8 @@ impl StubProcess {
     /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
     /// the stub child under `reap_lock`. Idempotent. vCPU processes are children of the
     /// spawner thread; once the stub is gone they are reparented to the reaper with `SIGCHLD`.
+    /// A slot 0 thread not adopted yet (`MmInner::slot0_pending`) is in no slot table and
+    /// dies by its `PR_SET_PDEATHSIG(SIGKILL)` or `getppid` check when the stub dies.
     fn terminate_and_reap(&self) {
         for slot in self.all_slots() {
             let _ = slot.signal(SIGKILL);
