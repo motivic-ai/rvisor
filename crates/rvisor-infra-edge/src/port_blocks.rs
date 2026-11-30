@@ -2487,7 +2487,8 @@ impl ReplicatedPortBlockGroup {
 
     /// Propose any [`AllocatorCommand`] at timestamp `now_ms` through Raft and wait for commit.
     ///
-    /// A `Timeout` or `NotLeader` error does not mean the command was not applied. Pick one
+    /// A `Timeout` or `OutcomeUnknown` error does not mean the command was not applied
+    /// (`NotLeader` means the proposal was never appended). Pick one
     /// `request_id` per logical operation and pass the same one on every retry: the group
     /// applies it at most once and answers retries with the original reply while the request
     /// is still in the window ([`RECENT_REQUEST_WINDOW`] requests, [`RECENT_REQUEST_BYTES`]).
