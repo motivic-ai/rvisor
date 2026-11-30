@@ -487,6 +487,12 @@ pub struct ServiceRouterConfig {
     /// refused without a lookup: `503` with `Retry-After`, or no certificate over TLS.
     /// Concurrent misses for one host share one lookup and its result, waiting at most 1 s.
     pub host_lookups_per_sec: u32,
+    /// Hostnames seeded into the router's known-host set at startup (for example this service's
+    /// generated URL and verified custom domains). Seeded hosts still verify against
+    /// [`Self::service_hosts`] on first lookup and are evicted if rejected, but their initial
+    /// lookup draws on the known-host budget so a cold-start flood of junk hostnames cannot
+    /// delay them. Normalized, deduplicated, and capped at 64 entries.
+    pub known_hosts: Vec<String>,
 }
 
 impl ServiceRouterConfig {
@@ -509,6 +515,17 @@ impl ServiceRouterConfig {
         self.service_hosts = Some(directory);
         self
     }
+
+    /// Seed hostnames into the router's known-host lookup budget at startup
+    /// (see [`Self::known_hosts`]).
+    pub fn with_known_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.known_hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 impl Default for ServiceRouterConfig {
@@ -529,6 +546,7 @@ impl Default for ServiceRouterConfig {
             scale_from_zero: None,
             load_ttl: Duration::from_secs(30),
             host_lookups_per_sec: 50,
+            known_hosts: Vec::new(),
         }
     }
 }
@@ -554,6 +572,7 @@ impl fmt::Debug for ServiceRouterConfig {
             .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
             .field("load_ttl", &self.load_ttl)
             .field("host_lookups_per_sec", &self.host_lookups_per_sec)
+            .field("known_hosts", &self.known_hosts)
             .finish()
     }
 }
@@ -2269,7 +2288,37 @@ const MAX_KNOWN_HOSTS: usize = 64;
 /// The longest a request waits on another request's lookup for the same host.
 const HOST_LOOKUP_WAIT: Duration = Duration::from_secs(1);
 
+/// Initial per-host cooldown after a known host's directory lookup returns `Unavailable`.
+const KNOWN_HOST_BACKOFF_BASE: Duration = Duration::from_millis(100);
+
+/// Maximum per-host cooldown after repeated `Unavailable` lookups for a known host.
+const KNOWN_HOST_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
 type Resolution = Result<ResolvedService, IngressResolveError>;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KnownHostState {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+}
+
+fn normalize_known_host(raw: &str) -> Option<String> {
+    let host = extract_host_without_port(raw)?;
+    normalize_dns_hostname(host).ok()
+}
+
+fn failure_backoff(base: Duration, max: Duration, consecutive_failures: u32) -> Duration {
+    if base.is_zero() || max.is_zero() || consecutive_failures == 0 {
+        return Duration::ZERO;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(31);
+    base.saturating_mul(1u32 << shift).min(max)
+}
+
+enum LookupBudget<'a> {
+    BackedOff,
+    Budget(&'a TokenBucket),
+}
 
 struct TokenBucket {
     per_sec: f64,
@@ -2317,17 +2366,21 @@ struct HostLookup {
 
 /// The router's view of its host directory: cache hits pass straight through; a miss joins
 /// the lookup already running for that host and shares its result, or starts one if the
-/// budget allows. Hosts that resolved to this service (at most [`MAX_KNOWN_HOSTS`]) draw on
-/// their own budget, so junk hosts cannot starve them; any other answer drops them.
+/// budget allows. Hosts that resolved to this service (or were seeded at startup, at most
+/// [`MAX_KNOWN_HOSTS`]) draw on their own budget, so junk hosts cannot starve them; any
+/// rejecting answer drops them, and repeated `Unavailable` lookups back off per host so one
+/// failing known host cannot exhaust `known_budget` for other known hosts.
 struct GatedHosts {
     inner: Arc<dyn IngressDirectory>,
     service_id: String,
     tenant_id: TenantId,
     in_flight: Mutex<HashMap<String, Arc<HostLookup>>>,
-    known: Mutex<std::collections::HashSet<String>>,
+    known: Mutex<HashMap<String, KnownHostState>>,
     known_budget: TokenBucket,
     other_budget: TokenBucket,
     wait: Duration,
+    backoff_base: Duration,
+    backoff_max: Duration,
 }
 
 impl GatedHosts {
@@ -2336,37 +2389,66 @@ impl GatedHosts {
         per_sec: u32,
         service_id: String,
         tenant_id: TenantId,
+        seeded_hosts: &[String],
     ) -> Self {
+        let mut known = HashMap::new();
+        for raw in seeded_hosts {
+            if known.len() >= MAX_KNOWN_HOSTS {
+                break;
+            }
+            if let Some(host) = normalize_known_host(raw) {
+                known.entry(host).or_insert_with(KnownHostState::default);
+            }
+        }
         Self {
             inner,
             service_id,
             tenant_id,
             in_flight: Mutex::new(HashMap::new()),
-            known: Mutex::new(std::collections::HashSet::new()),
+            known: Mutex::new(known),
             known_budget: TokenBucket::new(per_sec),
             other_budget: TokenBucket::new(per_sec),
             wait: HOST_LOOKUP_WAIT,
+            backoff_base: KNOWN_HOST_BACKOFF_BASE,
+            backoff_max: KNOWN_HOST_BACKOFF_MAX,
         }
     }
 
-    fn budget(&self, hostname: &str) -> &TokenBucket {
+    fn lookup_budget(&self, hostname: &str, now: Instant) -> LookupBudget<'_> {
         let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        if known.contains(hostname) {
-            &self.known_budget
-        } else {
-            &self.other_budget
+        match known.get(hostname) {
+            Some(state) => {
+                if state.retry_after.is_some_and(|until| now < until) {
+                    LookupBudget::BackedOff
+                } else {
+                    LookupBudget::Budget(&self.known_budget)
+                }
+            }
+            None => LookupBudget::Budget(&self.other_budget),
         }
     }
 
-    fn note(&self, hostname: &str, result: &Resolution) {
+    fn note(&self, hostname: &str, result: &Resolution, now: Instant) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok(r) if r.service_id == self.service_id && r.tenant_id == self.tenant_id => {
-                if known.len() < MAX_KNOWN_HOSTS {
-                    known.insert(hostname.to_owned());
+                if let Some(state) = known.get_mut(hostname) {
+                    *state = KnownHostState::default();
+                } else if known.len() < MAX_KNOWN_HOSTS {
+                    known.insert(hostname.to_owned(), KnownHostState::default());
                 }
             }
-            Err(IngressResolveError::Unavailable) => {}
+            Err(IngressResolveError::Unavailable) => {
+                if let Some(state) = known.get_mut(hostname) {
+                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                    let delay = failure_backoff(
+                        self.backoff_base,
+                        self.backoff_max,
+                        state.consecutive_failures,
+                    );
+                    state.retry_after = (!delay.is_zero()).then(|| now + delay);
+                }
+            }
             _ => {
                 known.remove(hostname);
             }
@@ -2421,8 +2503,13 @@ impl IngressDirectory for GatedHosts {
             if let Some(hit) = self.inner.resolve_hostname_cached(hostname) {
                 return hit;
             }
-            if !self.budget(hostname).take() {
-                return Err(IngressResolveError::Unavailable);
+            match self.lookup_budget(hostname, Instant::now()) {
+                LookupBudget::BackedOff => return Err(IngressResolveError::Unavailable),
+                LookupBudget::Budget(bucket) => {
+                    if !bucket.take() {
+                        return Err(IngressResolveError::Unavailable);
+                    }
+                }
             }
             let lookup = Arc::new(HostLookup::default());
             in_flight.insert(hostname.to_owned(), Arc::clone(&lookup));
@@ -2433,7 +2520,7 @@ impl IngressDirectory for GatedHosts {
             }
         };
         let result = self.inner.resolve_hostname(hostname);
-        self.note(hostname, &result);
+        self.note(hostname, &result, Instant::now());
         leader.finish(&result);
         result
     }
@@ -2442,14 +2529,20 @@ impl IngressDirectory for GatedHosts {
         self.inner.get_service_pool(service_id)
     }
 
-    /// A cache hit, or a refusal over budget, needs no lookup.
+    /// A cache hit, a per-host failure backoff, or a refusal over budget needs no lookup.
     fn resolve_hostname_cached(&self, hostname: &str) -> Option<Resolution> {
         if let Some(hit) = self.inner.resolve_hostname_cached(hostname) {
             return Some(hit);
         }
         let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        (!in_flight.contains_key(hostname) && !self.budget(hostname).has_token())
-            .then_some(Err(IngressResolveError::Unavailable))
+        if in_flight.contains_key(hostname) {
+            return None;
+        }
+        let can_lookup = match self.lookup_budget(hostname, Instant::now()) {
+            LookupBudget::BackedOff => false,
+            LookupBudget::Budget(bucket) => bucket.has_token(),
+        };
+        (!can_lookup).then_some(Err(IngressResolveError::Unavailable))
     }
 }
 
@@ -2751,6 +2844,7 @@ impl ServiceRouter {
                 config.host_lookups_per_sec,
                 config.service_id.clone(),
                 config.tenant_id,
+                &config.known_hosts,
             )));
         }
         let (tls_acceptor, cert_resolver) = match &config.tls {
@@ -3523,7 +3617,7 @@ mod tests {
 
     fn gated(dir: &Arc<BlockingDir>, per_sec: u32) -> Arc<GatedHosts> {
         let inner: Arc<dyn IngressDirectory> = dir.clone();
-        Arc::new(GatedHosts::new(inner, per_sec, "web".into(), 10))
+        Arc::new(GatedHosts::new(inner, per_sec, "web".into(), 10, &[]))
     }
 
     fn joined(gate: &GatedHosts, host: &str) -> usize {
@@ -3570,7 +3664,7 @@ mod tests {
     #[test]
     fn waiting_on_another_requests_lookup_is_bounded() {
         let dir = BlockingDir::new(resolved("web"));
-        let mut g = GatedHosts::new(dir.clone(), 1000, "web".into(), 10);
+        let mut g = GatedHosts::new(dir.clone(), 1000, "web".into(), 10, &[]);
         g.wait = Duration::from_millis(100);
         let gate = Arc::new(g);
         let leader = {
@@ -3614,7 +3708,10 @@ mod tests {
             let dir = BlockingDir::new(answer);
             dir.open();
             let gate = gated(&dir, 1000);
-            gate.known.lock().unwrap().insert("h.example".into());
+            gate.known
+                .lock()
+                .unwrap()
+                .insert("h.example".into(), KnownHostState::default());
             gate.resolve_hostname("h.example").ok();
             assert!(gate.known.lock().unwrap().is_empty());
         }
@@ -3622,10 +3719,13 @@ mod tests {
         let down = BlockingDir::new(Err(IngressResolveError::Unavailable));
         down.open();
         let gate = gated(&down, 1000);
-        gate.known.lock().unwrap().insert("h.example".into());
+        gate.known
+            .lock()
+            .unwrap()
+            .insert("h.example".into(), KnownHostState::default());
         gate.resolve_hostname("h.example").ok();
         assert!(
-            gate.known.lock().unwrap().contains("h.example"),
+            gate.known.lock().unwrap().contains_key("h.example"),
             "a failed lookup keeps the host known"
         );
     }
@@ -3635,7 +3735,10 @@ mod tests {
         let dir = BlockingDir::new(Err(IngressResolveError::NotFound));
         dir.open();
         let gate = gated(&dir, 3);
-        gate.known.lock().unwrap().insert("ours.example".into());
+        gate.known
+            .lock()
+            .unwrap()
+            .insert("ours.example".into(), KnownHostState::default());
         while gate.other_budget.take() {}
         assert_eq!(
             gate.resolve_hostname_cached("junk.example")
@@ -3644,5 +3747,137 @@ mod tests {
         );
         assert!(gate.resolve_hostname_cached("ours.example").is_none());
         assert_eq!(dir.lookups.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn seeded_known_hosts_are_normalized_deduplicated_and_capped() {
+        let dir = BlockingDir::new(resolved("web"));
+        dir.open();
+        let mut seeds = vec![
+            "  App.Example.COM.:443  ".to_owned(),
+            "app.example.com".to_owned(),
+            "APP.EXAMPLE.COM.".to_owned(),
+            "".to_owned(),
+            "   ".to_owned(),
+            "singlelabel".to_owned(),
+            "[::1]:443".to_owned(),
+            "bad host.example".to_owned(),
+        ];
+        for i in 0..MAX_KNOWN_HOSTS + 20 {
+            seeds.push(format!("H{i}.Example.COM."));
+        }
+        let gate = GatedHosts::new(dir, 100, "web".into(), 10, &seeds);
+        let known = gate.known.lock().unwrap();
+        assert_eq!(known.len(), MAX_KNOWN_HOSTS);
+        assert!(known.contains_key("app.example.com"));
+        assert!(known.contains_key("h0.example.com"));
+        assert!(known.contains_key(&format!("h{}.example.com", MAX_KNOWN_HOSTS - 2)));
+        assert!(!known.contains_key(&format!("h{}.example.com", MAX_KNOWN_HOSTS - 1)));
+    }
+
+    /// Per-host programmable directory with per-host lookup counts and no caching.
+    struct PerHostDir {
+        answers: Mutex<HashMap<String, Resolution>>,
+        lookups: Mutex<HashMap<String, usize>>,
+    }
+
+    impl PerHostDir {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(HashMap::new()),
+                lookups: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn set(&self, host: &str, answer: Resolution) {
+            self.answers.lock().unwrap().insert(host.to_owned(), answer);
+        }
+
+        fn lookups_for(&self, host: &str) -> usize {
+            self.lookups.lock().unwrap().get(host).copied().unwrap_or(0)
+        }
+    }
+
+    impl IngressDirectory for PerHostDir {
+        fn resolve_hostname(&self, hostname: &str) -> Resolution {
+            *self
+                .lookups
+                .lock()
+                .unwrap()
+                .entry(hostname.to_owned())
+                .or_insert(0) += 1;
+            self.answers
+                .lock()
+                .unwrap()
+                .get(hostname)
+                .cloned()
+                .unwrap_or(Err(IngressResolveError::NotFound))
+        }
+
+        fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+            None
+        }
+
+        fn resolve_hostname_cached(&self, _hostname: &str) -> Option<Resolution> {
+            None
+        }
+    }
+
+    #[test]
+    fn failing_known_host_backs_off_without_starving_peer_and_recovers() {
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 1),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 2),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 3),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            failure_backoff(Duration::from_millis(50), Duration::from_millis(200), 32),
+            Duration::from_millis(200)
+        );
+
+        let dir = PerHostDir::new();
+        dir.set("failing.example", Err(IngressResolveError::Unavailable));
+        dir.set("healthy.example", resolved("web"));
+
+        let seeds = vec!["failing.example".to_owned(), "healthy.example".to_owned()];
+        let mut gate = GatedHosts::new(dir.clone(), 2, "web".into(), 10, &seeds);
+        gate.backoff_base = Duration::from_millis(40);
+        gate.backoff_max = Duration::from_millis(160);
+
+        // Hammer the failing known host: only the first request consumes a token and hits
+        // `inner`; subsequent requests during cooldown are refused immediately.
+        for _ in 0..20 {
+            assert_eq!(
+                gate.resolve_hostname("failing.example").err(),
+                Some(IngressResolveError::Unavailable)
+            );
+        }
+        assert_eq!(dir.lookups_for("failing.example"), 1);
+        assert_eq!(
+            gate.resolve_hostname_cached("failing.example")
+                .map(|r| r.err()),
+            Some(Some(IngressResolveError::Unavailable))
+        );
+
+        // The peer known host is not starved out of `known_budget`.
+        assert!(gate.resolve_hostname("healthy.example").is_ok());
+        assert_eq!(dir.lookups_for("healthy.example"), 1);
+
+        // Once the directory recovers and cooldown elapses, the failing host recovers and
+        // resets its backoff state.
+        dir.set("failing.example", resolved("web"));
+        wait_for("failing known host recovers after backoff", || {
+            gate.resolve_hostname("failing.example").is_ok()
+        });
+        let state = gate.known.lock().unwrap()["failing.example"];
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.retry_after.is_none());
     }
 }
