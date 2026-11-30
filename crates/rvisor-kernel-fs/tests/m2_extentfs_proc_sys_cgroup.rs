@@ -5260,6 +5260,67 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
     assert_eq!(held_lock_count(), 0);
 }
 
+#[test]
+fn proc_uptime_and_stat_reflect_clock_rebase() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o755)
+        .unwrap();
+    let _proc = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+
+    let parse_uptime = |s: &str| -> f64 { s.split_whitespace().next().unwrap().parse().unwrap() };
+    let parse_btime = |s: &str| -> u64 {
+        s.lines()
+            .find_map(|l| l.strip_prefix("btime "))
+            .expect("btime line")
+            .trim()
+            .parse()
+            .unwrap()
+    };
+
+    let up_before = parse_uptime(&env.read_to_string(b"/proc/uptime").unwrap());
+    let btime_before = parse_btime(&env.read_to_string(b"/proc/stat").unwrap());
+
+    // Shift boottime by +500s and realtime by +1000s (so realtime - boottime shifts by +500s).
+    env.tasks
+        .clock_rebase()
+        .set_offsets(rvisor_kernel_task::ClockOffsets {
+            monotonic_offset_ns: 100_000_000_000,
+            boottime_offset_ns: 500_000_000_000,
+            realtime_offset_ns: 1_000_000_000_000,
+        });
+
+    let up_after = parse_uptime(&env.read_to_string(b"/proc/uptime").unwrap());
+    let btime_after = parse_btime(&env.read_to_string(b"/proc/stat").unwrap());
+
+    assert!(
+        up_after >= up_before + 499.0 && up_after <= up_before + 505.0,
+        "/proc/uptime must reflect rebased CLOCK_BOOTTIME: {up_before} -> {up_after}"
+    );
+    assert!(
+        btime_after >= btime_before + 498 && btime_after <= btime_before + 502,
+        "/proc/stat btime must reflect rebased CLOCK_REALTIME - CLOCK_BOOTTIME: {btime_before} -> {btime_after}"
+    );
+
+    // Shifting boottime and realtime by the exact same delta keeps btime invariant.
+    env.tasks
+        .clock_rebase()
+        .set_offsets(rvisor_kernel_task::ClockOffsets {
+            monotonic_offset_ns: 300_000_000_000,
+            boottime_offset_ns: 700_000_000_000,
+            realtime_offset_ns: 1_200_000_000_000,
+        });
+    let btime_same = parse_btime(&env.read_to_string(b"/proc/stat").unwrap());
+    assert!(
+        btime_same.abs_diff(btime_after) <= 1,
+        "btime must stay invariant when realtime and boottime shift equally: {btime_after} -> {btime_same}"
+    );
+    assert_eq!(held_lock_count(), 0);
+}
+
 // Keep `S_IFLNK` / `S_IFREG` verified in scope.
 #[allow(dead_code)]
 const _SANITY_MODES: (u32, u32) = (S_IFREG, S_IFLNK);

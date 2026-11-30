@@ -1057,8 +1057,9 @@ fn systrap_x86_64_new_stub_is_fresh_after_a_destroyed_one() {
             .collect();
         fds.sort();
         assert_eq!(fds, ["3", "4"], "round {round}: fresh stub fds");
-        // Slot 0 finishes installing its vCPU filter asynchronously after `new_address_space`
-        // returns; poll briefly so we verify it converges to ["1", "2"] even before `run()`.
+        // Slot 0 finishes installing its standalone vCPU filter asynchronously after
+        // `new_address_space` returns; poll briefly so we verify Thread 0 (1 MM filter) +
+        // slot 0 (1 standalone vCPU filter) converge to ["1", "1"] even before `run()`.
         let deadline = Instant::now() + Duration::from_millis(500);
         let counts = loop {
             let mut counts: Vec<String> = fs::read_dir(format!("/proc/{pid}/task"))
@@ -1076,7 +1077,7 @@ fn systrap_x86_64_new_stub_is_fresh_after_a_destroyed_one() {
                 })
                 .collect();
             counts.sort();
-            if counts == ["1", "2"] || counts == ["?", "?"] || Instant::now() >= deadline {
+            if counts == ["1", "1"] || counts == ["?", "?"] || Instant::now() >= deadline {
                 break counts;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -1085,7 +1086,7 @@ fn systrap_x86_64_new_stub_is_fresh_after_a_destroyed_one() {
         if counts != ["?", "?"] {
             assert_eq!(
                 counts,
-                ["1", "2"],
+                ["1", "1"],
                 "round {round}: Thread 0 + slot 0 filters"
             );
         }
@@ -3302,6 +3303,10 @@ fn systrap_x86_64_mt_per_thread_tids_filters_and_reuse() {
         tasks, expected,
         "MM thread + one thread per slot, tids from the kernel"
     );
+    let slot0_tid = threads
+        .iter()
+        .find(|&&(slot, _)| slot == 0)
+        .map(|&(_, tid)| tid);
     for tid in tasks {
         let status = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).expect("status");
         assert!(
@@ -3313,11 +3318,12 @@ fn systrap_x86_64_mt_per_thread_tids_filters_and_reuse() {
             .find_map(|l| l.strip_prefix("Seccomp_filters:"))
             .map(|v| v.trim().parse::<u32>().unwrap());
         if let Some(n) = filters {
-            assert_eq!(
-                n,
-                if tid == pid { 1 } else { 2 },
-                "thread {tid} filter count"
-            );
+            let expected = if tid == pid || Some(tid) == slot0_tid {
+                1
+            } else {
+                2
+            };
+            assert_eq!(n, expected, "thread {tid} filter count");
         }
     }
     assert_eq!(spinner.kick_and_wait(plat.as_ref()), Ok(Exit::Kicked));

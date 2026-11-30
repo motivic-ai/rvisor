@@ -1402,6 +1402,7 @@ dependencies = [
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
  "rvisor-worker",
+ "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
  "sha2 0.11.2",

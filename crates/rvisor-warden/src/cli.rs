@@ -20,6 +20,7 @@ use rvisor_protocol::{
     BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
 };
 use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
+use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::runtime::PlatformBackend;
@@ -40,9 +41,16 @@ pub struct ControlSocketArgs {
     /// the switch's shared-memory NIC (`eth0`) before its start message.
     pub nic_socket: Option<PathBuf>,
     /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
-    /// socket. Absent by default; untrusted multi-tenant jobs must pass a per-sandbox scoped
-    /// endpoint.
+    /// socket. Mutually exclusive with `--data-worker-socket`. Absent by default; untrusted
+    /// multi-tenant jobs must pass `--data-namespace <ns>` or a per-sandbox scoped endpoint.
     pub data_socket: Option<PathBuf>,
+    /// Optional `--data-worker-socket <path>`: exposes `/run/rvisor/data` backed by a local
+    /// `WorkerDataDaemon` over `rvisor-ring` shared memory (`WorkerRelayDataFile`). Mutually
+    /// exclusive with `--data-socket`.
+    pub data_worker_socket: Option<PathBuf>,
+    /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
+    /// via `DataScope` (requires `--data-socket` or `--data-worker-socket`).
+    pub data_namespace: Option<String>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
 }
@@ -56,8 +64,14 @@ pub struct DirectRunArgs {
     pub rootfs: Option<PathBuf>,
     pub platform: PlatformBackend,
     /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
-    /// socket. Absent by default.
+    /// socket. Mutually exclusive with `--data-worker-socket`. Absent by default.
     pub data_socket: Option<PathBuf>,
+    /// Optional `--data-worker-socket <path>`: exposes `/run/rvisor/data` backed by a local
+    /// `WorkerDataDaemon` over `rvisor-ring` shared memory. Mutually exclusive with `--data-socket`.
+    pub data_worker_socket: Option<PathBuf>,
+    /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
+    /// (requires `--data-socket` or `--data-worker-socket`).
+    pub data_namespace: Option<String>,
     /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
@@ -96,8 +110,14 @@ pub struct DirectImageArgs {
     pub blobs: BlobSource,
     pub platform: PlatformBackend,
     /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
-    /// socket. Absent by default.
+    /// socket. Mutually exclusive with `--data-worker-socket`. Absent by default.
     pub data_socket: Option<PathBuf>,
+    /// Optional `--data-worker-socket <path>`: exposes `/run/rvisor/data` backed by a local
+    /// `WorkerDataDaemon` over `rvisor-ring` shared memory. Mutually exclusive with `--data-socket`.
+    pub data_worker_socket: Option<PathBuf>,
+    /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
+    /// (requires `--data-socket` or `--data-worker-socket`).
+    pub data_namespace: Option<String>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -135,6 +155,8 @@ where
     let mut rootfs: Option<PathBuf> = None;
     let mut platform: Option<PathBuf> = None;
     let mut data_socket: Option<PathBuf> = None;
+    let mut data_worker_socket: Option<PathBuf> = None;
+    let mut data_namespace: Option<String> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut tty = false;
     let mut tty_size: Option<PathBuf> = None;
@@ -198,6 +220,19 @@ where
                     set_once(&mut data_socket, "--data-socket", val)?;
                     continue;
                 }
+                "--data-worker-socket" => {
+                    let val = take_path_value("--data-worker-socket", iter.next())?;
+                    set_once(&mut data_worker_socket, "--data-worker-socket", val)?;
+                    continue;
+                }
+                "--data-namespace" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "`--data-namespace` requires a namespace value".to_owned()
+                    })?;
+                    let ns = validate_data_namespace(utf8("--data-namespace", val)?)?;
+                    set_once_string(&mut data_namespace, "--data-namespace", ns)?;
+                    continue;
+                }
                 "--snapshot-roundtrip" => {
                     let val = take_path_value("--snapshot-roundtrip", iter.next())?;
                     set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
@@ -259,6 +294,14 @@ where
             set_once(&mut platform, "--platform", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--data-socket=") {
             set_once(&mut data_socket, "--data-socket", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--data-worker-socket=") {
+            set_once(&mut data_worker_socket, "--data-worker-socket", val)?;
+        } else if let Some(val) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--data-namespace="))
+        {
+            let ns = validate_data_namespace(val.to_owned())?;
+            set_once_string(&mut data_namespace, "--data-namespace", ns)?;
         } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--tty-size=") {
@@ -282,6 +325,16 @@ where
         }
     }
     let gpus = gpu_flags.resolve()?;
+
+    if data_socket.is_some() && data_worker_socket.is_some() {
+        return Err("`--data-socket` and `--data-worker-socket` are mutually exclusive".into());
+    }
+    if data_namespace.is_some() && data_socket.is_none() && data_worker_socket.is_none() {
+        return Err(
+            "`--data-namespace` requires `--data-socket <path>` or `--data-worker-socket <path>`"
+                .into(),
+        );
+    }
 
     let has_control_flags = job_dir.is_some()
         || control_socket.is_some()
@@ -346,6 +399,8 @@ where
             blobs,
             platform,
             data_socket,
+            data_worker_socket,
+            data_namespace,
             guest_args,
         }));
     }
@@ -387,6 +442,8 @@ where
             rootfs,
             platform,
             data_socket,
+            data_worker_socket,
+            data_namespace,
             snapshot_roundtrip_dir,
             tty,
             gpus,
@@ -460,6 +517,8 @@ where
         platform,
         nic_socket,
         data_socket,
+        data_worker_socket,
+        data_namespace,
         gpus,
     }))
 }
@@ -506,6 +565,32 @@ fn set_once(slot: &mut Option<PathBuf>, flag: &str, value: PathBuf) -> Result<()
     Ok(())
 }
 
+fn set_once_string(slot: &mut Option<String>, flag: &str, value: String) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag `{flag}`"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+/// Validate a `--data-namespace` value against [`DataScope`] and wire length limits.
+pub(crate) fn validate_data_namespace(ns: String) -> Result<String, String> {
+    if ns.is_empty() {
+        return Err("`--data-namespace` must not be empty".into());
+    }
+    if ns.len() > MAX_NAME_LEN {
+        return Err(format!(
+            "`--data-namespace` length {} exceeds maximum {MAX_NAME_LEN} bytes",
+            ns.len()
+        ));
+    }
+    if ns.bytes().any(|b| b == 0) {
+        return Err("`--data-namespace` must not contain NUL bytes".into());
+    }
+    let scope = DataScope::new(ns);
+    Ok(scope.namespace)
+}
+
 #[cfg(unix)]
 fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
     use std::ffi::OsStr;
@@ -531,9 +616,9 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
-     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
      --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
@@ -582,6 +667,8 @@ mod tests {
                 platform: PlatformBackend::Auto,
                 nic_socket: None,
                 data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
                 gpus: None,
             })
         );
@@ -607,6 +694,8 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
                 snapshot_roundtrip_dir: None,
                 tty: None,
                 gpus: None,
@@ -618,6 +707,7 @@ mod tests {
         let with_args = parse_args([
             "--run=/bin/guest",
             "--data-socket=/tmp/data.sock",
+            "--data-namespace=tenant-a",
             "--snapshot-roundtrip=/tmp/snap-blobs",
             "--",
             "--gtest_filter=Read.*",
@@ -632,6 +722,8 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 data_socket: Some(PathBuf::from("/tmp/data.sock")),
+                data_worker_socket: None,
+                data_namespace: Some("tenant-a".into()),
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 tty: None,
                 gpus: None,
@@ -660,6 +752,8 @@ mod tests {
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
                 data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
                 tty: None,
                 gpus: None,
                 guest_args: vec![],
@@ -894,6 +988,8 @@ mod tests {
                 blobs: BlobSource::Dir(PathBuf::from("/b")),
                 platform: PlatformBackend::Auto,
                 data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
         );
@@ -913,6 +1009,8 @@ mod tests {
                 blobs: BlobSource::Dir(PathBuf::from("/b")),
                 platform: PlatformBackend::Auto,
                 data_socket: Some(PathBuf::from("/tmp/d.sock")),
+                data_worker_socket: None,
+                data_namespace: None,
                 guest_args: vec![],
             })
         );
@@ -953,6 +1051,8 @@ mod tests {
                 },
                 platform: PlatformBackend::Auto,
                 data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
                 guest_args: vec![],
             })
         );
@@ -1031,6 +1131,8 @@ mod tests {
                 platform: PlatformBackend::Auto,
                 nic_socket: None,
                 data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
                 gpus: None,
             })
         );
@@ -1057,5 +1159,111 @@ mod tests {
     #[test]
     fn version_text_uses_monotonic_vn_tag() {
         assert_eq!(version_text(), "rvisor-warden v1");
+    }
+
+    #[test]
+    fn parses_and_validates_data_worker_socket_and_namespace() {
+        let cmd = parse_args([
+            "--run",
+            "/bin/guest",
+            "--data-worker-socket",
+            "/tmp/worker-data.sock",
+            "--data-namespace",
+            "ns-alpha",
+        ])
+        .unwrap();
+        let WardenCommand::DirectRun(args) = cmd else {
+            panic!("expected DirectRun");
+        };
+        assert_eq!(args.data_socket, None);
+        assert_eq!(
+            args.data_worker_socket,
+            Some(PathBuf::from("/tmp/worker-data.sock"))
+        );
+        assert_eq!(args.data_namespace.as_deref(), Some("ns-alpha"));
+
+        let ctrl = parse_args([
+            "--control-socket=/w.sock",
+            "--blob-dir=/b",
+            "--exit-journal=/j",
+            "--data-worker-socket=/tmp/wd.sock",
+            "--data-namespace=ns-beta",
+        ])
+        .unwrap();
+        let WardenCommand::ControlSocket(cargs) = ctrl else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            cargs.data_worker_socket,
+            Some(PathBuf::from("/tmp/wd.sock"))
+        );
+        assert_eq!(cargs.data_namespace.as_deref(), Some("ns-beta"));
+
+        // Mutually exclusive: --data-socket and --data-worker-socket
+        let err = parse_args([
+            "--run",
+            "/bin/guest",
+            "--data-socket=/tmp/a.sock",
+            "--data-worker-socket=/tmp/b.sock",
+        ])
+        .unwrap_err();
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        // --data-namespace without either data socket
+        let err = parse_args(["--run", "/bin/guest", "--data-namespace=ns-a"]).unwrap_err();
+        assert!(err.contains("--data-namespace"), "{err}");
+
+        // Empty namespace rejected (both forms)
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--data-socket=/tmp/a.sock",
+                "--data-namespace",
+                ""
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--data-socket=/tmp/a.sock",
+                "--data-namespace="
+            ])
+            .is_err()
+        );
+        // Oversized namespace rejected
+        let long_ns = "a".repeat(MAX_NAME_LEN + 1);
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--data-socket=/tmp/a.sock",
+                "--data-namespace",
+                &long_ns
+            ])
+            .is_err()
+        );
+        // Duplicate flags rejected
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--data-worker-socket=/tmp/a",
+                "--data-worker-socket=/tmp/b"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/guest",
+                "--data-socket=/tmp/a",
+                "--data-namespace=a",
+                "--data-namespace=b"
+            ])
+            .is_err()
+        );
     }
 }

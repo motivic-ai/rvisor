@@ -5836,3 +5836,74 @@ fn snapshot_and_in_memory_fork_refuse_an_address_space_with_a_device_mapping() {
     assert!(SnapshotEngine::prepare_snapshot_stw(&input, opts, &lineage, |_| {}).is_ok());
     mm.destroy_address_space(&reg, as_h).unwrap();
 }
+
+#[test]
+fn capture_populates_manifest_guest_cpu_and_rejects_arch_mismatch() {
+    let _h = test_host();
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let lineage = SnapshotLineage::new();
+
+    let spaces = [(1u64, as_h)];
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &spaces,
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+
+    let x86_cpu =
+        rvisor_warden_snapshot::GuestCpuFeatures::X86_64(rvisor_kernel_arch::x86_64::CpuFeatures {
+            leaf1_edx: 1 << 26,
+            clflush_size: 8,
+            phys_addr_bits: 39,
+            virt_addr_bits: 48,
+            ..rvisor_kernel_arch::x86_64::CpuFeatures::default()
+        });
+    let mut opts = CaptureOptions::durable_full(JobId::new(1, 960), HostArch::X86_64);
+    opts.guest_cpu = Some(x86_cpu);
+
+    let frozen = SnapshotEngine::prepare_snapshot_stw(&input, opts, &lineage, |_| {})
+        .expect("capture with matching guest_cpu arch");
+    let committed = frozen.commit_to_store(&store).expect("commit snapshot");
+    assert_eq!(committed.manifest.guest_cpu, Some(x86_cpu));
+
+    let reloaded = SnapshotManifest::load(store.as_ref(), &committed.manifest_id)
+        .expect("reload committed manifest");
+    assert_eq!(reloaded.guest_cpu, Some(x86_cpu));
+
+    // Cross-arch mismatch between CaptureOptions.arch and CaptureOptions.guest_cpu must be
+    // rejected before stopping the world.
+    let mut bad_opts = CaptureOptions::durable_full(JobId::new(1, 961), HostArch::X86_64);
+    bad_opts.guest_cpu = Some(rvisor_warden_snapshot::GuestCpuFeatures::Arm64(
+        rvisor_kernel_arch::arm64::CpuFeatures::default(),
+    ));
+    let err = SnapshotEngine::prepare_snapshot_stw(&input, bad_opts, &lineage, |_| {})
+        .err()
+        .expect("mismatched guest_cpu arch must fail");
+    assert!(
+        matches!(err, SnapshotError::InvalidManifest(_)),
+        "expected InvalidManifest, got {err:?}"
+    );
+    assert!(!stw.is_world_stopped());
+
+    mm.destroy_address_space(&reg, as_h).unwrap();
+}

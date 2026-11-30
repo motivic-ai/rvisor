@@ -767,6 +767,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 Err(status) => return self.control_status(call.addr, mem, call.primary, status),
             }
         }
+        for i in count..q.gpu_ids.len() {
+            put_u32(&mut nested, ids_off + 4 * i, c::NV0000_CTRL_GPU_INVALID_ID);
+        }
         let peer_bytes = count * count * 4;
         let ptr_fields = [offset_of!(P, bus_peer_ids), offset_of!(P, bus_egm_peer_ids)];
         let mut block = StagedBlock::new(call.primary.to_vec());
@@ -968,6 +971,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     Ok(g) => put_u32(&mut nested, off, g.host_gpu_id),
                     Err(status) => ok = Err(status),
                 }
+            }
+            for i in n..max {
+                put_u32(&mut nested, list + 4 * i, INVALID_ID);
             }
         }
         self.run_nested(call, mem, ok.map(|()| nested), |out| {
