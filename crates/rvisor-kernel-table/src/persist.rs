@@ -1211,6 +1211,7 @@ pub(crate) fn parse_delta<'a>(bytes: &'a [u8]) -> Result<ParsedDelta<'a>, Persis
 /// or `Err(PersistError::NotQuiesced)` if a concurrent writer holds the slot).
 pub(crate) fn query_region_dirty_pages(
     region: HostRegion,
+    base_page_offset: usize,
     chunk_idx: usize,
     mut dump_page: impl FnMut(usize, &mut [u8]) -> Result<(), PersistError>,
 ) -> Result<Vec<DirtyPageSlice>, PersistError> {
@@ -1222,7 +1223,7 @@ pub(crate) fn query_region_dirty_pages(
         return Ok(Vec::new());
     }
     let mut bitmap = vec![0u64; page_count.div_ceil(64)];
-    let dirty_count = host().dirty_pages(region.id, 0, page_count, &mut bitmap)?;
+    let dirty_count = host().dirty_pages(region.id, base_page_offset, page_count, &mut bitmap)?;
     if dirty_count == 0 {
         return Ok(Vec::new());
     }

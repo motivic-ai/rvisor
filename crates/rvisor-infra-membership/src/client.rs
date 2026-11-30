@@ -12,8 +12,8 @@ use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 use crate::error::MembershipError;
 use crate::server::DEFAULT_FRAME_READ_TIMEOUT;
 use crate::types::{
-    GroupId, JoinOutcome, Locality, MembershipEvent, RenewLeaseOutcome, ReplicaEndpoint,
-    WorkerRecord,
+    GroupId, JoinOutcome, Locality, MembershipEvent, RegionState, RegionStatusRecord,
+    RenewLeaseOutcome, ReplicaEndpoint, WorkerRecord,
 };
 use crate::wire::{MembershipMessage, TcpFrameReadError, read_tcp_frame_with_deadlines};
 
@@ -370,6 +370,57 @@ impl MembershipClient {
                 self.poison();
                 Err(MembershipError::InvalidRequest(format!(
                     "unexpected reply to SetGroupReplicas: {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// Replicate a regional health / blackout status transition through the Raft leader.
+    pub fn update_region_status(
+        &mut self,
+        region_id: impl Into<String>,
+        state: RegionState,
+        expected_epoch: Option<u64>,
+        updated_at_unix_ms: u64,
+        reason: impl Into<String>,
+    ) -> Result<RegionStatusRecord, MembershipError> {
+        match self.call(&MembershipMessage::UpdateRegionStatus {
+            region_id: region_id.into(),
+            state,
+            expected_epoch,
+            updated_at_unix_ms,
+            reason: reason.into(),
+        })? {
+            MembershipMessage::UpdateRegionStatusReply {
+                record: Some(rec),
+                error: None,
+            } => Ok(rec),
+            MembershipMessage::UpdateRegionStatusReply {
+                error: Some(err), ..
+            } => Err(err.into_error()),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to UpdateRegionStatus: {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// List all replicated region health / blackout status records via linearizable leader read.
+    pub fn list_region_statuses(&mut self) -> Result<Vec<RegionStatusRecord>, MembershipError> {
+        match self.call(&MembershipMessage::ListRegionStatuses)? {
+            MembershipMessage::ListRegionStatusesReply {
+                regions,
+                error: None,
+            } => Ok(regions),
+            MembershipMessage::ListRegionStatusesReply {
+                error: Some(err), ..
+            } => Err(err.into_error()),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to ListRegionStatuses: {other:?}"
                 )))
             }
         }

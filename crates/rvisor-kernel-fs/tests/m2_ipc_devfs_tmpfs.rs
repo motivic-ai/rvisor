@@ -4667,6 +4667,7 @@ impl FileOps for MapDevOps {
             offset: req.offset,
             cache_mode: CacheMode::Uncached,
             path: None,
+            io: None,
             hold: Arc::new(()),
         })
     }

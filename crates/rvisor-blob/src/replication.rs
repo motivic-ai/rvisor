@@ -663,6 +663,11 @@ impl ReplicatedRegionStore {
         &self.shared.local_region
     }
 
+    /// Return the underlying local [`BlobStore`].
+    pub fn local_store(&self) -> &Arc<dyn BlobStore> {
+        &self.shared.local_store
+    }
+
     /// Return the configured [`ReplicationTopology`].
     pub fn topology(&self) -> &ReplicationTopology {
         &self.shared.topology
@@ -676,6 +681,17 @@ impl ReplicatedRegionStore {
     /// Return the sorted list of same-group peer regions receiving background replication.
     pub fn same_group_peers(&self) -> &[String] {
         &self.shared.same_group_peers
+    }
+
+    /// Return the sorted list of all configured peer region names (including same-group
+    /// and out-of-group / ungrouped peers).
+    pub fn peer_regions(&self) -> Vec<String> {
+        self.shared.peer_stores.keys().cloned().collect()
+    }
+
+    /// Return `true` if `region` has a configured peer [`BlobStore`].
+    pub fn has_peer_store(&self, region: &str) -> bool {
+        self.shared.peer_stores.contains_key(region)
     }
 
     /// Mark `region` as in blackout. Both eager cross-region reads and background replication

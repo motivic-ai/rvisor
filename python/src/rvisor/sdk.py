@@ -567,9 +567,10 @@ class Sandbox:
         self,
         *,
         image: Image | Snapshot | str | None = None,
+        runtime: str | JobRuntime | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         within_ms: int | None = None,
-        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        preemption_outcome: str | PreemptionOutcome | None = None,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         shape_class: int | None = None,
@@ -613,6 +614,7 @@ class Sandbox:
             self._info = self._client.create_sandbox(
                 request_id=request_id,
                 mode=create_mode,
+                runtime=runtime,
                 manifest_digest=m_dig,
                 spec_digest=s_dig,
                 image_digest=i_dig,
@@ -638,9 +640,10 @@ class Sandbox:
         cls,
         *,
         image: Image | Snapshot | str | None = None,
+        runtime: str | JobRuntime | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         within_ms: int | None = None,
-        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        preemption_outcome: str | PreemptionOutcome | None = None,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         shape_class: int | None = None,
@@ -659,6 +662,7 @@ class Sandbox:
         """Create and return a new `Sandbox`."""
         return cls(
             image=image,
+            runtime=runtime,
             tier=tier,
             within_ms=within_ms,
             preemption_outcome=preemption_outcome,
@@ -788,6 +792,10 @@ class Sandbox:
     @property
     def state(self) -> str:
         return self._info.state
+
+    @property
+    def runtime(self) -> JobRuntime | None:
+        return self._info.runtime
 
     @property
     def exit(self) -> SandboxExit | None:
