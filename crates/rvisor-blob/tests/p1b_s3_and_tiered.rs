@@ -295,6 +295,7 @@ fn s3_store_full_contract_versioned_and_unversioned_with_auth_and_pagination() {
             image: data_ids[2].0,
             argv: vec!["/bin/app".into(), "--serve".into()],
             env: vec!["MODE=s3".into()],
+            tty: false,
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("put_cold_boot_spec");
         assert_eq!(

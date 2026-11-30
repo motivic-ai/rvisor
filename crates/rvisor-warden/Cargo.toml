@@ -33,6 +33,9 @@ rvisor-ring = { workspace = true }
 rustix = { workspace = true }
 signal-hook = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 rvisor-infra-data = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
@@ -62,6 +65,10 @@ harness = false
 
 [[bench]]
 name = "signal_cost"
+harness = false
+
+[[bench]]
+name = "cputime_accounting"
 harness = false
 
 [[bench]]

@@ -42,6 +42,7 @@ use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundP
 use crate::services::{NetServices, NicSource};
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
+use crate::tty::{TtyHandle, TtySize};
 use crate::vdso::GuestVdso;
 
 /// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
@@ -133,10 +134,11 @@ pub(crate) fn next_vcpu_id() -> VcpuId {
 /// the warden's `stdout` (flushing after each write so readiness markers like
 /// `ready\n` are never delayed in pipes).
 fn stdout_console_sink() -> ConsoleSink {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
     Arc::new(|bytes| {
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(bytes);
-        let _ = out.flush();
+        let _ = io::stdout().lock().flush();
+        let _one = ONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tty::write_stdout_all(bytes);
     })
 }
 
@@ -260,6 +262,7 @@ pub struct RunningSandbox {
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
+    tty: Option<TtyHandle>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
     lease_guardian: Option<Arc<LeaseGuardian>>,
@@ -1107,6 +1110,7 @@ impl RunningSandbox {
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
+        let tty = fs.tty_handle();
         let guestfs = Arc::clone(fs.guestfs());
         let data_file = fs.data_file().cloned();
         let initial_guardian = data_file.as_ref().and_then(|d| d.guardian().cloned());
@@ -1126,6 +1130,7 @@ impl RunningSandbox {
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
             guest_cpu,
         });
+        kernel.watch_itimers(thread_group);
         if let Some(trace) = syscall_trace_from_env() {
             kernel.set_syscall_trace(trace);
         }
@@ -1363,6 +1368,7 @@ impl RunningSandbox {
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
+            tty,
             guest_tx: None,
             pass_driver: None,
             lease_guardian: None,
@@ -1373,6 +1379,14 @@ impl RunningSandbox {
             sandbox.attach_lease_guardian(guardian)?;
         }
         Ok(sandbox)
+    }
+
+    /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
+    /// foreground process group gets `SIGWINCH`. Does nothing without a terminal.
+    pub fn resize_tty(&self, size: TtySize) {
+        if let Some(tty) = &self.tty {
+            tty.resize(size);
+        }
     }
 
     /// Take a live stop-the-world snapshot (`Full` or `Delta`) of this running sandbox

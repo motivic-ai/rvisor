@@ -109,7 +109,7 @@ pub use fs::{
     DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PINNED_ROOT,
     DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem,
     FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, FsUsage, InodeMeta,
-    LockfreeChildLookup, TableMemoryTracker,
+    LockfreeChildLookup, MagicLink, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
 pub use lock::{
@@ -131,7 +131,7 @@ pub use pipe::{
 };
 pub use procfs::{
     CurrentTgidFn, DEFAULT_PROC_VERSION, DEFAULT_PROCFS_MAX_CACHED_DENTRIES,
-    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits,
+    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits, ProcMemory,
     ProcMemorySnapshot, ProcMountsProvider, ProcProcessInfo, ProcProcessProvider,
     ProcProcessRegistry, ProcRlimit, ProcSystemStats, ProcTgidGuard, ProcVmaInfo,
     VfsMountsProvider, current_proc_tgid, enter_proc_tgid, with_proc_tgid,
@@ -141,10 +141,11 @@ pub use pty::{
     ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, IUTF8, IXOFF, IXON, LineDiscipline, NCCS, NOFLSH,
     OCRNL, ONLCR, ONLRET, ONOCR, OPOST, PTY_BUF_CAPACITY, PTY_CANON_LINE_MAX, Pty, PtyIoctl,
     PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySignalEvent, PtySignalSink, PtySlaveFileOps,
-    TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY,
-    TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios, UNIX98_PTY_SLAVE_MAJOR,
-    VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
-    VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
+    TCFLSH, TCGETS, TCGETS2, TCSBRK, TCSBRKP, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW,
+    TCSETSW2, TCXONC, TIOCEXCL, TIOCGETD, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ,
+    TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios,
+    UNIX98_PTY_SLAVE_MAJOR, VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT,
+    VREPRINT, VSTART, VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
 };
 pub use rvisor_kernel_mm::{DeviceIo, DeviceMapping};
 pub use snapshot::{
