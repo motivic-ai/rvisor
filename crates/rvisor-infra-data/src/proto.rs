@@ -1,7 +1,7 @@
 //! `RVDT` v1 binary wire protocol framing, codecs, and reusable zero-allocation helpers.
 //!
 //! Strictly implements `WIRE_PROTOCOL.md` (24-byte little-endian header, opcodes `0x0001..=0x0702`,
-//! status codes `0..=20`, payload cap `16 MiB`, unknown-flag rejection, trailing-byte rejection).
+//! status codes `0..=21`, payload cap `16 MiB`, unknown-flag rejection, trailing-byte rejection).
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::Duration;
@@ -168,6 +168,7 @@ pub enum Opcode {
     ListObjects = 0x0008,
     CancelStream = 0x0009,
     BlobRoots = 0x000A,
+    SessionOpenFenced = 0x000B,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -229,6 +230,7 @@ impl Opcode {
             0x0008 => Some(Self::ListObjects),
             0x0009 => Some(Self::CancelStream),
             0x000A => Some(Self::BlobRoots),
+            0x000B => Some(Self::SessionOpenFenced),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),
@@ -930,6 +932,7 @@ pub fn encode_error_payload(err: &DataError, w: &mut BinWriter) {
         | DataError::Cancelled(m)
         | DataError::InternalError(m)
         | DataError::Draining(m)
+        | DataError::FencingTokenStale(m)
         | DataError::Io(m) => {
             w.write_str(m);
         }
@@ -1019,6 +1022,7 @@ pub fn decode_error_payload(status: StatusCode, payload: &[u8]) -> DataError {
             }
             StatusCode::InternalError => DataError::InternalError(r.read_string()?),
             StatusCode::Draining => DataError::Draining(r.read_string()?),
+            StatusCode::FencingTokenStale => DataError::FencingTokenStale(r.read_string()?),
         };
         r.finish()?;
         Ok(err)

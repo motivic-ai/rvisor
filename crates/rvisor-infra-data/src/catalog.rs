@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rvisor_blob::{BlobId, BlobStore, BlobTag};
+use rvisor_protocol::JobId;
 
 use crate::error::DataError;
 use crate::proto::{BinReader, BinWriter, Consistency, ObjectKind};
@@ -247,7 +248,32 @@ impl BlobSpiller {
     }
 }
 
-/// Active client session owning ephemeral objects.
+/// Canonical lock `holder_id` bound to a session (`"session:<session_id>"`).
+///
+/// Locks acquired with a `holder_id` of `"session:<session_id>"` (or starting with
+/// `"session:<session_id>:"`) are owned by that session:
+/// - `LockAcquire` / `LockRenew` validate that the owning session is still active (rejecting
+///   revoked/superseded sessions with [`DataError::FencingTokenStale`] and closed/expired
+///   sessions with [`DataError::NotFound`]).
+/// - When the session is closed, expires, or is revoked by a higher `placement_epoch` via
+///   `SessionOpenFenced`, all locks held by that session are immediately released in
+///   `LeaseEngine` while preserving strict fencing-token monotonicity.
+pub fn session_holder_id(session_id: u64) -> String {
+    format!("session:{session_id}")
+}
+
+/// Extract the owning `session_id` from a session-bound lock `holder_id`
+/// (`"session:<id>"` or `"session:<id>:<suffix>"`).
+pub fn parse_session_holder_id(holder_id: &str) -> Option<u64> {
+    let rest = holder_id.strip_prefix("session:")?;
+    let id_part = rest.split(':').next()?;
+    if id_part.is_empty() {
+        return None;
+    }
+    id_part.parse::<u64>().ok()
+}
+
+/// Active client session owning ephemeral objects and session-bound locks.
 #[derive(Clone, Debug)]
 pub struct SessionEntry {
     pub session_id: u64,
@@ -255,13 +281,22 @@ pub struct SessionEntry {
     pub ttl_ms: u64,
     pub expires_at_ms: u64,
     pub ephemeral_objects: HashSet<u64, FastBuildHasher>,
+    /// Optional `(job_id, placement_epoch)` fencing binding for sessions opened via
+    /// `SessionOpenFenced`.
+    pub fencing: Option<(JobId, u64)>,
+    /// Active session-bound locks held by this session: `(object_id, holder_id) -> fencing_token`.
+    pub held_locks: HashMap<(u64, String), u64>,
 }
 
-/// Tracks active sessions and their ephemeral object ownership.
+/// Tracks active sessions, their ephemeral object and lock ownership, and monotonic per-job
+/// placement epochs for split-brain fencing.
 #[derive(Debug)]
 pub struct SessionTable {
     next_session_id: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
+    highest_placement_epoch: HashMap<JobId, u64, FastBuildHasher>,
+    /// Session IDs explicitly revoked by a higher `placement_epoch` for the same `JobId`.
+    revoked_sessions: HashSet<u64, FastBuildHasher>,
 }
 
 impl Default for SessionTable {
@@ -275,6 +310,8 @@ impl SessionTable {
         Self {
             next_session_id: 1,
             sessions: HashMap::with_hasher(FastBuildHasher::new()),
+            highest_placement_epoch: HashMap::with_hasher(FastBuildHasher::new()),
+            revoked_sessions: HashSet::with_hasher(FastBuildHasher::new()),
         }
     }
 
@@ -306,8 +343,140 @@ impl SessionTable {
                 ttl_ms,
                 expires_at_ms,
                 ephemeral_objects: HashSet::with_hasher(FastBuildHasher::new()),
+                fencing: None,
+                held_locks: HashMap::new(),
             },
         );
+    }
+
+    /// Insert a session bound to `(job_id, placement_epoch)` and advance `highest_placement_epoch`.
+    pub fn insert_fenced(
+        &mut self,
+        session_id: u64,
+        ttl_ms: u64,
+        expires_at_ms: u64,
+        job_id: JobId,
+        placement_epoch: u64,
+    ) {
+        self.next_session_id = self.next_session_id.max(session_id.saturating_add(1));
+        self.set_highest_placement_epoch(job_id, placement_epoch);
+        let label = format!(
+            "job:{}:{}:epoch:{placement_epoch}",
+            job_id.shard, job_id.sequence
+        );
+        self.sessions.insert(
+            session_id,
+            SessionEntry {
+                session_id,
+                label,
+                ttl_ms,
+                expires_at_ms,
+                ephemeral_objects: HashSet::with_hasher(FastBuildHasher::new()),
+                fencing: Some((job_id, placement_epoch)),
+                held_locks: HashMap::new(),
+            },
+        );
+    }
+
+    /// Set the fencing binding on an already-inserted session (used during snapshot restore).
+    pub fn set_session_fencing(&mut self, session_id: u64, job_id: JobId, placement_epoch: u64) {
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.fencing = Some((job_id, placement_epoch));
+        }
+    }
+
+    /// Return the highest `placement_epoch` ever observed for `job_id`, if any.
+    pub fn highest_placement_epoch(&self, job_id: JobId) -> Option<u64> {
+        self.highest_placement_epoch.get(&job_id).copied()
+    }
+
+    /// Advance `highest_placement_epoch[job_id]` monotonically.
+    pub fn set_highest_placement_epoch(&mut self, job_id: JobId, epoch: u64) {
+        self.highest_placement_epoch
+            .entry(job_id)
+            .and_modify(|e| {
+                if epoch > *e {
+                    *e = epoch;
+                }
+            })
+            .or_insert(epoch);
+    }
+
+    /// All tracked `(job_id, highest_placement_epoch)` pairs sorted deterministically by `JobId`.
+    pub fn highest_placement_epochs(&self) -> Vec<(JobId, u64)> {
+        let mut out: Vec<(JobId, u64)> = self
+            .highest_placement_epoch
+            .iter()
+            .map(|(&j, &e)| (j, e))
+            .collect();
+        out.sort_unstable_by_key(|(j, _)| (j.shard, j.sequence));
+        out
+    }
+
+    /// Returns `true` if `session_id` was explicitly revoked by a higher placement epoch.
+    pub fn is_revoked(&self, session_id: u64) -> bool {
+        self.revoked_sessions.contains(&session_id)
+    }
+
+    /// Revoke all active sessions owned by `job_id` whose `placement_epoch < new_epoch`.
+    ///
+    /// Returns `(ephemeral_object_ids, held_locks)` where each held lock is
+    /// `(object_id, holder_id, fencing_token)`.
+    pub fn revoke_superseded_sessions(
+        &mut self,
+        job_id: JobId,
+        new_epoch: u64,
+    ) -> (Vec<u64>, Vec<(u64, String, u64)>) {
+        let mut to_revoke: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter_map(|(&sid, entry)| match entry.fencing {
+                Some((j, ep)) if j == job_id && ep < new_epoch => Some(sid),
+                _ => None,
+            })
+            .collect();
+        to_revoke.sort_unstable();
+
+        let mut ephemeral_oids = Vec::new();
+        let mut held_locks = Vec::new();
+        for sid in to_revoke {
+            self.revoked_sessions.insert(sid);
+            if let Some(entry) = self.sessions.remove(&sid) {
+                ephemeral_oids.extend(entry.ephemeral_objects);
+                for ((oid, holder_id), token) in entry.held_locks {
+                    held_locks.push((oid, holder_id, token));
+                }
+            }
+        }
+        (ephemeral_oids, held_locks)
+    }
+
+    /// Validate that `session_id` is currently active, not revoked, not expired, and not
+    /// superseded by a higher placement epoch.
+    pub fn validate_active_session(&self, session_id: u64, now_ms: u64) -> Result<(), DataError> {
+        if self.revoked_sessions.contains(&session_id) {
+            return Err(DataError::FencingTokenStale(format!(
+                "session {session_id} was revoked by a higher placement epoch"
+            )));
+        }
+        let entry = self
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
+        if let Some((job_id, epoch)) = entry.fencing
+            && let Some(&highest) = self.highest_placement_epoch.get(&job_id)
+            && epoch < highest
+        {
+            return Err(DataError::FencingTokenStale(format!(
+                "session {session_id} placement epoch {epoch} < active epoch {highest}"
+            )));
+        }
+        if entry.expires_at_ms <= now_ms {
+            return Err(DataError::NotFound(format!(
+                "session {session_id} has expired"
+            )));
+        }
+        Ok(())
     }
 
     pub fn heartbeat(
@@ -327,15 +496,11 @@ impl SessionTable {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<(u64, u64), DataError> {
+        self.validate_active_session(session_id, now_ms)?;
         let entry = self
             .sessions
             .get(&session_id)
-            .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
-        if entry.expires_at_ms <= now_ms {
-            return Err(DataError::NotFound(format!(
-                "session {session_id} has expired"
-            )));
-        }
+            .expect("validated session exists");
         let ttl_ms = if ttl_ms == 0 { entry.ttl_ms } else { ttl_ms };
         Ok((ttl_ms, now_ms.saturating_add(ttl_ms)))
     }
@@ -373,9 +538,22 @@ impl SessionTable {
     }
 
     pub fn close(&mut self, session_id: u64) -> Vec<u64> {
+        self.close_with_locks(session_id).0
+    }
+
+    /// Close `session_id` and return `(ephemeral_object_ids, held_locks)`.
+    pub fn close_with_locks(&mut self, session_id: u64) -> (Vec<u64>, Vec<(u64, String, u64)>) {
         match self.sessions.remove(&session_id) {
-            Some(entry) => entry.ephemeral_objects.into_iter().collect(),
-            None => Vec::new(),
+            Some(entry) => {
+                let oids = entry.ephemeral_objects.into_iter().collect();
+                let locks = entry
+                    .held_locks
+                    .into_iter()
+                    .map(|((oid, holder_id), token)| (oid, holder_id, token))
+                    .collect();
+                (oids, locks)
+            }
+            None => (Vec::new(), Vec::new()),
         }
     }
 
@@ -385,6 +563,11 @@ impl SessionTable {
         object_id: u64,
         now_ms: u64,
     ) -> Result<(), DataError> {
+        if self.revoked_sessions.contains(&session_id) {
+            return Err(DataError::FencingTokenStale(format!(
+                "session {session_id} was revoked by a higher placement epoch"
+            )));
+        }
         let entry = self
             .sessions
             .get_mut(&session_id)
@@ -401,6 +584,29 @@ impl SessionTable {
     pub fn detach_ephemeral(&mut self, session_id: u64, object_id: u64) {
         if let Some(entry) = self.sessions.get_mut(&session_id) {
             entry.ephemeral_objects.remove(&object_id);
+        }
+    }
+
+    /// Record a session-bound lock grant so it is automatically released if the session closes,
+    /// expires, or is revoked by a higher placement epoch.
+    pub fn attach_lock(
+        &mut self,
+        session_id: u64,
+        object_id: u64,
+        holder_id: String,
+        fencing_token: u64,
+    ) {
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry
+                .held_locks
+                .insert((object_id, holder_id), fencing_token);
+        }
+    }
+
+    /// Remove a session-bound lock record after full release.
+    pub fn detach_lock(&mut self, session_id: u64, object_id: u64, holder_id: &str) {
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.held_locks.remove(&(object_id, holder_id.to_owned()));
         }
     }
 

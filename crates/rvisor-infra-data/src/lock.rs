@@ -935,4 +935,27 @@ impl LockObject {
     ) -> Result<u32, DataError> {
         self.commit_release(holder_id, fencing_token, now_ms)
     }
+
+    /// Force-release all active leases held by `(holder_id, fencing_token)` (used when an owning
+    /// session is closed, expires, or is revoked by a higher placement epoch), preserving strict
+    /// fencing-token monotonicity and waking any blocked waiters.
+    pub fn force_release_holder(&self, holder_id: &str, fencing_token: u64, now_ms: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released_any = false;
+        while let Ok(outcome) = g.engine.release(
+            LOCK_RESOURCE,
+            holder_id,
+            FencingToken(fencing_token),
+            now_ms,
+        ) {
+            released_any = true;
+            if outcome.fully_released {
+                break;
+            }
+        }
+        if released_any && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        released_any
+    }
 }

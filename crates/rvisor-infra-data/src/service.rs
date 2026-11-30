@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{JobId, LeaderTerm};
 
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
-    StoredValue,
+    StoredValue, parse_session_holder_id,
 };
 use crate::counter::{CounterCasPreview, CounterObject};
 use crate::dict::{DictCasPreview, DictObject, PreparedDictTxWrite};
@@ -29,7 +29,7 @@ use crate::proto::{
 };
 use crate::queue::QueueObject;
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
-use crate::replication::RemoteRegionPool;
+use crate::replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool};
 use crate::ring::{AsyncRingWaiter, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
@@ -66,10 +66,13 @@ thread_local! {
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// Session commands are written only in Raft mode.
+// Session commands are written in Raft mode; `WAL_CMD_SESSION_OPEN_FENCED` is always persisted
+// (both local WAL and Raft) so `highest_placement_epoch` survives single-node restarts and
+// Raft failovers alike.
 const WAL_CMD_SESSION_OPEN: u8 = 21;
 const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
+const WAL_CMD_SESSION_OPEN_FENCED: u8 = 24;
 
 /// Default automatic Raft log compaction threshold in applied log payload bytes (64 MiB).
 /// Set [`DataServiceConfig::raft_compact_bytes`] to `0` to disable automatic Raft log compaction.
@@ -106,6 +109,10 @@ pub struct DataServiceConfig {
     /// (`applied_index.saturating_sub(raft_compact_trailing_entries)`). Defaults to
     /// [`DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES`] (256).
     pub raft_compact_trailing_entries: u64,
+    /// Consecutive cross-region sync/forward failures before a peer region transitions from
+    /// [`RegionHealth::Degraded`] to [`RegionHealth::Blackout`]. Defaults to
+    /// [`DEFAULT_BLACKOUT_FAILURE_THRESHOLD`] (3).
+    pub blackout_failure_threshold: u32,
 }
 
 impl Default for DataServiceConfig {
@@ -119,6 +126,7 @@ impl Default for DataServiceConfig {
             raft_compact_bytes: DEFAULT_RAFT_COMPACT_BYTES,
             raft_compact_entries: DEFAULT_RAFT_COMPACT_ENTRIES,
             raft_compact_trailing_entries: DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES,
+            blackout_failure_threshold: DEFAULT_BLACKOUT_FAILURE_THRESHOLD,
         }
     }
 }
@@ -454,6 +462,8 @@ pub struct DataService {
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
+    /// Serializes WAL-before-mutate `SessionOpenFenced` epoch checks and revocations.
+    fenced_session_gate: Mutex<()>,
     remote_regions: RemoteRegionPool,
     /// Highest log index applied to this service (snapshot recovery and Raft takeover sync).
     applied_index: Mutex<u64>,
@@ -481,7 +491,10 @@ impl DataService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
-        let remote_regions = RemoteRegionPool::new(cfg.remote_regions.clone());
+        let remote_regions = RemoteRegionPool::with_blackout_threshold(
+            cfg.remote_regions.clone(),
+            cfg.blackout_failure_threshold,
+        );
         let initial_snap_index = log.compaction_status().map_or(0, |(_, snap, _)| snap);
 
         let svc = Self {
@@ -495,6 +508,7 @@ impl DataService {
                 by_name: HashMap::with_hasher(FastBuildHasher::new()),
             }),
             sessions: Mutex::new(SessionTable::new()),
+            fenced_session_gate: Mutex::new(()),
             remote_regions,
             applied_index: Mutex::new(0),
             synced_leader_term: AtomicU64::new(0),
@@ -682,6 +696,32 @@ impl DataService {
 
     pub fn has_remote_regions(&self) -> bool {
         !self.remote_regions.is_empty()
+    }
+
+    /// Return the current observed [`RegionHealth`] for a configured remote peer region.
+    pub fn remote_region_health(&self, region: &str) -> Option<RegionHealth> {
+        self.remote_regions.region_health(region)
+    }
+
+    /// Explicitly set the [`RegionHealth`] of a configured remote peer region (for control-plane
+    /// blackout notifications or fault-injection tests).
+    pub fn set_remote_region_health(&self, region: &str, health: RegionHealth) {
+        self.remote_regions.set_region_health(region, health);
+    }
+
+    /// Actively probe a configured remote peer region via `Ping`, updating its [`RegionHealth`]
+    /// (`Healthy -> Degraded -> Blackout` on consecutive failures; `Blackout`/`Degraded ->
+    /// Recovering` once reachable again).
+    pub fn probe_remote_region(&self, region: &str) -> Result<RegionHealth, DataError> {
+        self.remote_regions.probe_region(region)
+    }
+
+    /// Return the highest `placement_epoch` recorded for `job_id`, if any.
+    pub fn highest_placement_epoch(&self, job_id: JobId) -> Option<u64> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .highest_placement_epoch(job_id)
     }
 
     /// Return all currently live spilled [`BlobId`] roots referenced across all objects in this
@@ -989,12 +1029,40 @@ impl DataService {
     }
 
     /// Push dirty regional CRDT deltas (`Dict` LWW-Element-Map and `Counter` PN-Counter) to all
-    /// configured remote regional leaders without losing concurrent local updates!
+    /// configured remote regional leaders without losing concurrent local updates, while driving
+    /// per-region health transitions (`Healthy -> Degraded -> Blackout -> Recovering -> Healthy`)
+    /// and full CRDT anti-entropy convergence for recovering peers.
     pub fn sync_cross_region_once(&self) -> usize {
         if self.remote_regions.is_empty() {
             return 0;
         }
         let peers = self.remote_regions.region_names();
+
+        // Phase 1: Probe any `Blackout` peers to detect recovery (`Blackout -> Recovering`).
+        let mut active_peers: Vec<String> = Vec::with_capacity(peers.len());
+        let mut recovering_peers: HashSet<String> = HashSet::new();
+        let mut any_blackout = false;
+        for region in &peers {
+            match self.remote_regions.region_health(region) {
+                Some(RegionHealth::Blackout) => {
+                    if self.remote_regions.probe_region(region).is_ok() {
+                        active_peers.push(region.clone());
+                        recovering_peers.insert(region.clone());
+                    } else {
+                        any_blackout = true;
+                    }
+                }
+                Some(RegionHealth::Recovering) => {
+                    active_peers.push(region.clone());
+                    recovering_peers.insert(region.clone());
+                }
+                Some(_) => {
+                    active_peers.push(region.clone());
+                }
+                None => {}
+            }
+        }
+
         let snapshot: Vec<Arc<ObjectEntry>> = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             cat.by_id
@@ -1008,15 +1076,27 @@ impl DataService {
                 .collect()
         };
 
+        let mut peer_had_sync: HashSet<String> = HashSet::new();
+        let mut peer_failed: HashSet<String> = HashSet::new();
         let mut synced_ops = 0usize;
+
         for entry in snapshot {
             match &entry.body {
-                PrimitiveBody::Dict(dict) if dict.has_dirty_deltas() => {
-                    if let Ok((snap_gen, deltas)) = dict.export_dirty_deltas_with_gen(&self.spiller)
+                PrimitiveBody::Dict(dict) => {
+                    // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers.
+                    let mut all_ok = !any_blackout;
+                    let mut dirty_gen: Option<u64> = None;
+                    if dict.has_dirty_deltas()
+                        && let Ok((snap_gen, deltas)) =
+                            dict.export_dirty_deltas_with_gen(&self.spiller)
                         && !deltas.is_empty()
                     {
-                        let mut all_ok = true;
-                        for region in &peers {
+                        dirty_gen = Some(snap_gen);
+                        for region in &active_peers {
+                            if recovering_peers.contains(region) {
+                                continue;
+                            }
+                            peer_had_sync.insert(region.clone());
                             if self
                                 .remote_regions
                                 .send_dict_delta(
@@ -1031,42 +1111,129 @@ impl DataService {
                                 synced_ops += 1;
                             } else {
                                 all_ok = false;
+                                peer_failed.insert(region.clone());
                             }
                         }
-                        if all_ok {
-                            dict.clear_dirty_up_to(snap_gen);
-                        }
                     }
-                }
-                PrimitiveBody::Counter(counter) if counter.is_dirty() => {
-                    let (snap_gen, slots) = counter.export_delta_with_gen();
-                    if !slots.is_empty() {
-                        let mut all_ok = true;
-                        for region in &peers {
+
+                    // Full anti-entropy delta push for any `Recovering` peers.
+                    if !recovering_peers.is_empty()
+                        && let Ok(all_deltas) = dict.export_deltas(true, false, &self.spiller)
+                        && !all_deltas.is_empty()
+                    {
+                        for region in &active_peers {
+                            if !recovering_peers.contains(region) {
+                                continue;
+                            }
+                            peer_had_sync.insert(region.clone());
                             if self
                                 .remote_regions
-                                .send_counter_delta(
+                                .send_dict_delta(
                                     region,
                                     &entry.meta.namespace,
                                     &entry.meta.name,
                                     self.cfg.region_id,
-                                    &slots,
+                                    &all_deltas,
                                 )
                                 .is_ok()
                             {
                                 synced_ops += 1;
                             } else {
                                 all_ok = false;
+                                peer_failed.insert(region.clone());
                             }
                         }
-                        if all_ok {
-                            counter.clear_dirty_up_to(snap_gen);
+                    }
+
+                    if all_ok && let Some(snap_gen) = dirty_gen {
+                        dict.clear_dirty_up_to(snap_gen);
+                    }
+                }
+                PrimitiveBody::Counter(counter) => {
+                    let mut all_ok = !any_blackout;
+                    let mut dirty_gen: Option<u64> = None;
+                    if counter.is_dirty() {
+                        let (snap_gen, slots) = counter.export_delta_with_gen();
+                        if !slots.is_empty() {
+                            dirty_gen = Some(snap_gen);
+                            for region in &active_peers {
+                                if recovering_peers.contains(region) {
+                                    continue;
+                                }
+                                peer_had_sync.insert(region.clone());
+                                if self
+                                    .remote_regions
+                                    .send_counter_delta(
+                                        region,
+                                        &entry.meta.namespace,
+                                        &entry.meta.name,
+                                        self.cfg.region_id,
+                                        &slots,
+                                    )
+                                    .is_ok()
+                                {
+                                    synced_ops += 1;
+                                } else {
+                                    all_ok = false;
+                                    peer_failed.insert(region.clone());
+                                }
+                            }
                         }
+                    }
+
+                    if !recovering_peers.is_empty() {
+                        let slots = counter.export_delta(false);
+                        if !slots.is_empty() {
+                            for region in &active_peers {
+                                if !recovering_peers.contains(region) {
+                                    continue;
+                                }
+                                peer_had_sync.insert(region.clone());
+                                if self
+                                    .remote_regions
+                                    .send_counter_delta(
+                                        region,
+                                        &entry.meta.namespace,
+                                        &entry.meta.name,
+                                        self.cfg.region_id,
+                                        &slots,
+                                    )
+                                    .is_ok()
+                                {
+                                    synced_ops += 1;
+                                } else {
+                                    all_ok = false;
+                                    peer_failed.insert(region.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if all_ok && let Some(snap_gen) = dirty_gen {
+                        counter.clear_dirty_up_to(snap_gen);
                     }
                 }
                 _ => {}
             }
         }
+
+        // Phase 2: Probe any active peer that had no CRDT deltas to sync in this pass so blackout
+        // detection works even for global-only or idle regions.
+        for region in &active_peers {
+            if !peer_had_sync.contains(region) && self.remote_regions.probe_region(region).is_err()
+            {
+                peer_failed.insert(region.clone());
+            }
+        }
+
+        // Phase 3: Promote `Recovering` (or `Degraded`) peers that completed this full sync pass
+        // with zero failures back to `Healthy`.
+        for region in &active_peers {
+            if !peer_failed.contains(region) {
+                self.remote_regions.complete_region_recovery(region);
+            }
+        }
+
         synced_ops
     }
 
@@ -1541,6 +1708,7 @@ impl DataService {
             Opcode::Hello => self.handle_hello(&req_payload, out),
             Opcode::Ping => self.handle_ping(&req_payload, out),
             Opcode::OpenSession => self.handle_open_session(&req_payload, out),
+            Opcode::SessionOpenFenced => self.handle_session_open_fenced(&req_payload, out),
             Opcode::HeartbeatSession => self.handle_heartbeat_session(&req_payload, out),
             Opcode::CloseSession => self.handle_close_session(&req_payload, out),
             Opcode::CreateOrOpenObject => self.handle_create_or_open(&req_payload, out),
@@ -2440,6 +2608,113 @@ impl DataService {
         Ok(())
     }
 
+    fn handle_session_open_fenced(
+        &self,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let ttl_ms = r.read_u64()?;
+        let job_shard_u32 = r.read_u32()?;
+        let job_seq = r.read_u64()?;
+        let placement_epoch = r.read_u64()?;
+        r.finish()?;
+
+        let job_shard = u16::try_from(job_shard_u32).map_err(|_| {
+            DataError::InvalidArgument(format!("job_shard {job_shard_u32} exceeds u16::MAX"))
+        })?;
+        let job_id = JobId::new(job_shard, job_seq);
+
+        let _gate = self
+            .fenced_session_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_ms = self.clock.now_ms();
+        let (sid, eff_ttl_ms, exp) = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current_epoch) = sessions.highest_placement_epoch(job_id)
+                && placement_epoch < current_epoch
+            {
+                return Err(DataError::FencingTokenStale(format!(
+                    "job ({}, {}) placement_epoch {placement_epoch} < active epoch {current_epoch}",
+                    job_id.shard, job_id.sequence
+                )));
+            }
+            sessions.reserve(ttl_ms, now_ms)
+        };
+
+        // WAL-before-mutate: persist the epoch advance + revocation record before mutating
+        // in-memory sessions, ephemeral objects, or LeaseEngine lock state.
+        let mut w = BinWriter::with_capacity(64);
+        w.write_u8(WAL_CMD_SESSION_OPEN_FENCED);
+        w.write_u64(sid);
+        w.write_u64(eff_ttl_ms);
+        w.write_u64(exp);
+        w.write_u16(job_id.shard);
+        w.write_u64(job_id.sequence);
+        w.write_u64(placement_epoch);
+        w.write_u64(now_ms);
+        self.commit_wal_bytes(w.as_slice())?;
+
+        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, job_id, placement_epoch, now_ms);
+
+        out.write_u64(sid);
+        out.write_u64(exp);
+        Ok(())
+    }
+
+    fn apply_session_open_fenced(
+        &self,
+        session_id: u64,
+        ttl_ms: u64,
+        expires_at_ms: u64,
+        job_id: JobId,
+        placement_epoch: u64,
+        now_ms: u64,
+    ) {
+        let (ephemeral_oids, held_locks) = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let revoked = sessions.revoke_superseded_sessions(job_id, placement_epoch);
+            sessions.insert_fenced(session_id, ttl_ms, expires_at_ms, job_id, placement_epoch);
+            revoked
+        };
+        if !ephemeral_oids.is_empty() {
+            let mut removed = Vec::with_capacity(ephemeral_oids.len());
+            {
+                let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
+                for oid in ephemeral_oids {
+                    if let Some(entry) = cat.by_id.remove(&oid) {
+                        removed.push(entry);
+                    }
+                }
+            }
+            for e in &removed {
+                e.close_and_wake();
+            }
+        }
+        self.release_session_locks(held_locks, now_ms);
+    }
+
+    fn release_session_locks(&self, held_locks: Vec<(u64, String, u64)>, now_ms: u64) {
+        if held_locks.is_empty() {
+            return;
+        }
+        let entries: Vec<(Arc<ObjectEntry>, String, u64)> = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            held_locks
+                .into_iter()
+                .filter_map(|(oid, holder_id, token)| {
+                    cat.by_id.get(&oid).cloned().map(|e| (e, holder_id, token))
+                })
+                .collect()
+        };
+        for (entry, holder_id, token) in entries {
+            if let PrimitiveBody::Lock(ref lock) = entry.body {
+                lock.force_release_holder(&holder_id, token, now_ms);
+            }
+        }
+    }
+
     fn handle_heartbeat_session(
         &self,
         payload: &[u8],
@@ -2515,11 +2790,11 @@ impl DataService {
     }
 
     fn remove_session_objects(&self, session_id: u64) -> Vec<Arc<ObjectEntry>> {
-        let ephemeral_oids = self
+        let (ephemeral_oids, held_locks) = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .close(session_id);
+            .close_with_locks(session_id);
         let mut removed = Vec::with_capacity(ephemeral_oids.len());
         {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -2532,6 +2807,7 @@ impl DataService {
         for e in &removed {
             e.close_and_wake();
         }
+        self.release_session_locks(held_locks, self.clock.now_ms());
         removed
     }
 
@@ -4276,7 +4552,14 @@ impl DataService {
 
         // WAL-before-mutate lock acquisition: hold `durable_gate` ONLY during preview + WAL commit
         // + commit_acquire, NEVER while parked waiting for contention to clear!
+        let holder_session_id = parse_session_holder_id(holder_id);
         let resp = loop {
+            if let Some(sid) = holder_session_id {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .validate_active_session(sid, self.clock.now_ms())?;
+            }
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             let _commit_guard = lock.begin_commit_guard();
             match lock.preview_acquire(
@@ -4299,7 +4582,19 @@ impl DataService {
                     w.write_u64(plan.ttl_ms);
                     w.write_u64(plan.now_ms);
                     self.commit_wal_bytes(w.as_slice())?;
-                    break lock.commit_acquire(holder_id, plan)?;
+                    let granted = lock.commit_acquire(holder_id, plan)?;
+                    if let Some(sid) = holder_session_id {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .attach_lock(
+                                sid,
+                                object_id,
+                                holder_id.to_owned(),
+                                granted.fencing_token,
+                            );
+                    }
+                    break granted;
                 }
                 Err(DataError::LockContended { .. }) if deadline.is_some() => {
                     drop(_commit_guard);
@@ -4346,6 +4641,12 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
+        if let Some(sid) = parse_session_holder_id(holder_id) {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .validate_active_session(sid, self.clock.now_ms())?;
+        }
         let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
         let _commit_guard = lock.begin_commit_guard();
         let now_ms = self.clock.now_ms();
@@ -4360,6 +4661,14 @@ impl DataService {
         w.write_u64(now_ms);
         self.commit_wal_bytes(w.as_slice())?;
         let remaining_depth = lock.commit_release(holder_id, fencing_token, now_ms)?;
+        if remaining_depth == 0
+            && let Some(sid) = parse_session_holder_id(holder_id)
+        {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detach_lock(sid, object_id, holder_id);
+        }
 
         out.write_u32(remaining_depth);
         Ok(())
@@ -4388,6 +4697,12 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
+        if let Some(sid) = parse_session_holder_id(holder_id) {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .validate_active_session(sid, self.clock.now_ms())?;
+        }
         let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
         let _commit_guard = lock.begin_commit_guard();
         let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
@@ -4886,11 +5201,46 @@ impl DataService {
             let entries = sessions.entries();
             w.write_u64(sessions.next_session_id());
             w.write_u32(entries.len() as u32);
+            let mut fenced_sessions: Vec<(u64, JobId, u64)> = Vec::new();
+            let mut held_locks: Vec<(u64, u64, u64, String)> = Vec::new();
             for s in entries {
                 w.write_u64(s.session_id);
                 w.write_u64(s.ttl_ms);
                 w.write_u64(s.expires_at_ms);
                 w.write_str(&s.label);
+                if let Some((job_id, epoch)) = s.fencing {
+                    fenced_sessions.push((s.session_id, job_id, epoch));
+                }
+                for ((oid, holder_id), &token) in &s.held_locks {
+                    held_locks.push((s.session_id, *oid, token, holder_id.clone()));
+                }
+            }
+            let highest_epochs = sessions.highest_placement_epochs();
+            // Optional trailing section (absent in legacy v2 snapshots so old snapshots decode
+            // identically): per-session fencing bindings, highest per-job placement epochs, and
+            // session-bound lock ownership.
+            if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
+                held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
+                w.write_u32(fenced_sessions.len() as u32);
+                for (sid, job_id, epoch) in fenced_sessions {
+                    w.write_u64(sid);
+                    w.write_u16(job_id.shard);
+                    w.write_u64(job_id.sequence);
+                    w.write_u64(epoch);
+                }
+                w.write_u32(highest_epochs.len() as u32);
+                for (job_id, epoch) in highest_epochs {
+                    w.write_u16(job_id.shard);
+                    w.write_u64(job_id.sequence);
+                    w.write_u64(epoch);
+                }
+                w.write_u32(held_locks.len() as u32);
+                for (sid, oid, token, holder_id) in held_locks {
+                    w.write_u64(sid);
+                    w.write_u64(oid);
+                    w.write_u64(token);
+                    w.write_str(&holder_id);
+                }
             }
         }
 
@@ -5043,6 +5393,32 @@ impl DataService {
             for e in by_id.values().filter(|e| e.meta.session_id != 0) {
                 let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
             }
+            // Optional trailing fencing & epoch table (omitted in pre-P2.5 v2 snapshots).
+            if r.remaining() > 0 {
+                let fenced_count = r.read_checked_count(26)?;
+                for _ in 0..fenced_count {
+                    let sid = r.read_u64()?;
+                    let shard = r.read_u16()?;
+                    let seq = r.read_u64()?;
+                    let epoch = r.read_u64()?;
+                    sessions.set_session_fencing(sid, JobId::new(shard, seq), epoch);
+                }
+                let epoch_count = r.read_checked_count(18)?;
+                for _ in 0..epoch_count {
+                    let shard = r.read_u16()?;
+                    let seq = r.read_u64()?;
+                    let epoch = r.read_u64()?;
+                    sessions.set_highest_placement_epoch(JobId::new(shard, seq), epoch);
+                }
+                let lock_count = r.read_checked_count(28)?;
+                for _ in 0..lock_count {
+                    let sid = r.read_u64()?;
+                    let oid = r.read_u64()?;
+                    let token = r.read_u64()?;
+                    let holder_id = r.read_string()?;
+                    sessions.attach_lock(sid, oid, holder_id, token);
+                }
+            }
         }
         r.finish()?;
 
@@ -5154,6 +5530,24 @@ impl DataService {
                 let session_id = r.read_u64()?;
                 r.finish()?;
                 self.remove_session_objects(session_id);
+            }
+            WAL_CMD_SESSION_OPEN_FENCED => {
+                let session_id = r.read_u64()?;
+                let ttl_ms = r.read_u64()?;
+                let expires_at_ms = r.read_u64()?;
+                let job_shard = r.read_u16()?;
+                let job_seq = r.read_u64()?;
+                let placement_epoch = r.read_u64()?;
+                let now_ms = r.read_u64()?;
+                r.finish()?;
+                self.apply_session_open_fenced(
+                    session_id,
+                    ttl_ms,
+                    expires_at_ms,
+                    JobId::new(job_shard, job_seq),
+                    placement_epoch,
+                    now_ms,
+                );
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
@@ -5381,8 +5775,13 @@ impl DataService {
                 r.finish()?;
                 if let Ok(entry) = self.lookup_lock_object(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
+                    && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
+                    && let Some(sid) = parse_session_holder_id(holder_id)
                 {
-                    let _ = l.replay_grant(holder_id, mode, ttl_ms, now_ms);
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .attach_lock(sid, object_id, holder_id.to_owned(), resp.fencing_token);
                 }
             }
             WAL_CMD_LOCK_RENEW => {
@@ -5406,8 +5805,13 @@ impl DataService {
                 r.finish()?;
                 if let Ok(entry) = self.lookup_lock_object(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
+                    && let Ok(0) = l.replay_release(holder_id, fencing_token, now_ms)
+                    && let Some(sid) = parse_session_holder_id(holder_id)
                 {
-                    let _ = l.replay_release(holder_id, fencing_token, now_ms);
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_lock(sid, object_id, holder_id);
                 }
             }
             WAL_CMD_FUTURE_RESOLVE => {
@@ -5535,6 +5939,7 @@ const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
         Opcode::OpenSession
+            | Opcode::SessionOpenFenced
             | Opcode::HeartbeatSession
             | Opcode::CloseSession
             | Opcode::CreateOrOpenObject
