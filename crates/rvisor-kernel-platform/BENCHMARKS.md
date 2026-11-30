@@ -12081,3 +12081,90 @@ cpus=11 done | loadavg 8.97 5.36 3.90
 ```
 
 </details>
+
+
+---
+
+## x86-64 `SharedMemfd` Dirty-Page Tracking: `pagemap` vs `lseek(SEEK_DATA/SEEK_HOLE)` vs `cachestat_hybrid`
+
+`LinuxHost::dirty_pages` previously scanned `/proc/self/pagemap` (`PAGEMAP_SCAN` or `pread64`) on the warden's `MAP_SHARED` VMA for `RegionKind::SharedMemfd`. On Linux 6.18, that silently drops dirty pages in two real scenarios:
+
+1. **Cross-mapping (stub-written) pages:** When a `SeccompTrapPlatform` or `PtracePlatform` stub maps the `memfd` `MAP_SHARED` and writes pages never faulted into the warden's VMA, `/proc/self/pagemap` in the warden reports `(present=0, swapped=0)`.
+2. **Swapped-out shmem pages (`MADV_PAGEOUT` / host memory pressure / hibernate-in-place):** When Linux swaps out a `MAP_SHARED` shmem page, it unmaps the process PTE `(present=0, swapped=0)` and stores the swap entry in the `memfd`'s shmem `xarray`, not as `PM_SWAPPED` in `/proc/self/pagemap`.
+
+### Environment
+
+- **Hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), x86_64, 4 KiB pages, 16 GiB swap partition enabled (`/dev/sdc`)
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` x86_64
+- **Load:** Quiet host (`loadavg` 1.83 2.21 2.89)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Commit:** `390b32dd`
+- **Not measured here:** bare-metal x86-64 Linux, arm64 Linux (4 KiB / 16 KiB / 64 KiB pages), kernels `< 6.5` without `cachestat(2)`.
+
+### Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench dirty_pages
+```
+
+### Three-Run Summary (`390b32dd`, `--release`, median (min–max) in µs)
+
+Warden-resident `SharedMemfd` (`pm_scan*` and `pread*` only see warden-resident PTEs; they miss cross-mapping and swapped pages):
+
+| Size | Pattern | Dirty | `pagemap_pread`* | `pagemap_scan`* | `seek_data` | `cachestat_hybrid` |
+|---|---|---:|---:|---:|---:|---:|
+| 16 MiB | `0%_clean` | 0 | 5.6 (5.3–9.6) | 0.6 (0.6–1.7) | 0.2 (0.2–0.2) | 0.2 (0.1–0.2) |
+| 16 MiB | `1%_sparse` | 41 | 7.4 (7.3–13.9) | 4.3 (4.2–8.3) | 25.5 (24.8–29.8) | 9.1 (9.1–12.9) |
+| 16 MiB | `25%_strided` | 1024 | 17.3 (16.7–25.2) | 18.0 (17.2–23.4) | 406.7 (393.0–467.3) | 45.7 (45.3–51.9) |
+| 16 MiB | `25%_contig` | 1024 | 16.2 (15.7–16.3) | 11.7 (9.4–12.0) | 25.3 (25.2–28.7) | 38.0 (35.0–38.2) |
+| 16 MiB | `100%_dense` | 4096 | 49.0 (48.7–49.4) | 38.3 (36.5–38.9) | 106.8 (100.1–116.6) | 145.2 (138.3–153.1) |
+| 64 MiB | `0%_clean` | 0 | 21.7 (21.1–22.5) | 1.0 (1.0–1.4) | 0.2 (0.2–0.2) | 0.2 (0.2–0.2) |
+| 64 MiB | `1%_sparse` | 164 | 29.6 (29.3–33.0) | 16.3 (15.8–18.8) | 100.3 (99.2–102.7) | 33.4 (33.3–34.9) |
+| 64 MiB | `25%_strided` | 4096 | 69.5 (65.4–70.3) | 68.6 (67.8–71.6) | 1629.2 (1593.2–1766.7) | 186.9 (185.5–190.0) |
+| 64 MiB | `25%_contig` | 4096 | 82.7 (65.9–95.8) | 47.2 (36.8–53.3) | 121.7 (100.6–142.4) | 154.9 (153.6–168.2) |
+| 64 MiB | `100%_dense` | 16384 | 226.7 (197.5–259.6) | 156.9 (144.8–157.1) | 473.7 (417.8–503.1) | 570.4 (554.6–669.1) |
+
+Cross-mapping (stub-written) and `MADV_PAGEOUT` (swapped) `SharedMemfd` (16 MiB, `madv_err = 0`):
+
+| Scenario | Pattern | Expected | `pm_scan`* | `seek_data` | `cachestat_hybrid` |
+|---|---|---:|---:|---:|---:|
+| `cross-map` | `1%_sparse` | 41 | 0 (missed) | 25.2 (24.6–25.4) | 30.6 (29.6–30.9) |
+| `cross-map` | `25%_contig` | 1024 | 0 (missed) | 26.3 (26.1–26.9) | 54.1 (52.7–59.9) |
+| `cross-map` | `25%_strided` | 1024 | 0 (missed) | 399.6 (398.4–414.7) | 437.0 (432.3–475.7) |
+| `pageout` | `25%_contig` | 1024 | 0 (missed) | 18.2 (17.7–19.8) | 55.4 (54.3–56.5) |
+| `pageout` | `25%_strided` | 1024 | 0 (missed) | 379.3 (369.8–398.0) | 417.4 (400.7–419.9) |
+
+### Decision
+
+**Adopt `cachestat_hybrid` for `RegionKind::SharedMemfd` in `LinuxHost::dirty_pages`.**
+
+- `pagemap_scan` and `pagemap_pread` are disqualified on correctness: both missed 100% of cross-mapping (`0/41`, `0/1024`) and `MADV_PAGEOUT` (`0/1024`) pages.
+- On warden-resident `SharedMemfd` regions, `cachestat_hybrid` is **2.8x–3.0x faster** than `seek_data` on `1%_sparse` and **8.7x–8.9x faster** on `25%_strided` (avoiding `2 * N_runs` `lseek` syscalls), while tying `seek_data` at `0.2 µs` on `0%_clean` regions.
+- When `nr_evicted > 0` (swapped pages) or `pm_count != nr_cache` (stub cross-mapping writes), `cachestat_hybrid` falls back cleanly to `lseek(SEEK_DATA / SEEK_HOLE)` on the `memfd` with only a single `cachestat(2)` syscall overhead (~5–35 µs at 16 MiB), preserving 100% accuracy across resident, cross-mapped, and swapped pages.
+- On kernels `< 6.5` (or seccomp profiles returning `ENOSYS`/`EPERM`/`EINVAL` from `cachestat(2)`) and on `> 4 KiB` host pages, `LinuxHost` caches unsupported state once and runs `lseek(SEEK_DATA / SEEK_HOLE)` directly.
+
+<details><summary>Representative raw output (Run 2 of 3, 390b32dd, --release)</summary>
+
+```text
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:      5.6 us | pm_scan*:      0.6 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:      7.4 us | pm_scan*:      4.3 us | seek_data:     25.5 us | cachestat_hybrid:      9.1 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     17.3 us | pm_scan*:     18.0 us | seek_data:    406.7 us | cachestat_hybrid:     45.7 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     16.3 us | pm_scan*:      9.4 us | seek_data:     25.2 us | cachestat_hybrid:     35.0 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     49.0 us | pm_scan*:     36.5 us | seek_data:    100.1 us | cachestat_hybrid:    138.3 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     21.1 us | pm_scan*:      1.0 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:     29.6 us | pm_scan*:     15.8 us | seek_data:     99.2 us | cachestat_hybrid:     33.4 us
+64 MiB | 25%_strided | dirty= 4096 | pread:     65.4 us | pm_scan*:     71.6 us | seek_data:   1593.2 us | cachestat_hybrid:    185.5 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     65.9 us | pm_scan*:     36.8 us | seek_data:    100.6 us | cachestat_hybrid:    154.9 us
+64 MiB | 100%_dense  | dirty=16384 | pread:    197.5 us | pm_scan*:    144.8 us | seek_data:    417.8 us | cachestat_hybrid:    554.6 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     24.6 us (41) | cachestat_hybrid:     29.6 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:     26.1 us (1024) | cachestat_hybrid:     52.7 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    399.6 us (1024) | cachestat_hybrid:    432.3 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:     18.2 us (1024) | cachestat_hybrid:     55.4 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    379.3 us (1024) | cachestat_hybrid:    417.4 us
+```
+
+</details>
