@@ -7,8 +7,13 @@
 //! closure is copied into the shared [`BlobStore`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore};
+use flate2::read::GzDecoder;
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ExtentPacker};
+use tar::{Archive, EntryType};
 
 use crate::build::{
     BuildIndex, BuildPlan, BuildStep, BuildStepKind, CopyFrom, CopySourceFs, ResolvedCopyEntry,
@@ -22,7 +27,7 @@ use crate::ingest::{IngestOptions, sniff_archive};
 use crate::overlay::{
     ImageOverlay, OverlayNodeMeta, apply_overlay_to_image, note_extent_end, verify_extent_bounds,
 };
-use crate::reader::ImageReader;
+use crate::reader::{ImageReader, ResolvedExtent};
 use crate::registry::{ImageRef, OciRegistryClient, PullOptions, TargetPlatform};
 use crate::spec::{ImageBuildBase, ImageBuildSpec};
 
@@ -285,8 +290,14 @@ pub struct ImageBuildResult {
     /// `RVIM` [`BlobId`] of the final target stage image, self-contained in the shared store.
     pub final_image_id: BlobId,
     /// Content-addressed `RVBI` [`BuildIndex`] [`BlobId`] stored in the global shared
-    /// [`BlobStore`].
+    /// [`BlobStore`]. Contains only entries whose image closure is resident in `shared_store` so
+    /// global registry GC never meets a purged step-store blob.
     pub build_index_id: BlobId,
+    /// Content-addressed `RVBI` [`BuildIndex`] [`BlobId`] stored in the per-build `step_store`
+    /// when configured, retaining every builder-stage and intermediate step snapshot resident in
+    /// `step_store` for warm rebuilds within the same build family. `None` when no `step_store`
+    /// is configured (in which case [`Self::build_index_id`] already holds every step).
+    pub step_build_index_id: Option<BlobId>,
     /// Ordered execution record for every step across all reachable stages.
     pub step_records: Vec<ExecutedStepRecord>,
     /// Total number of steps served from cache.
@@ -307,6 +318,33 @@ pub struct ImageBuildResult {
 // Step-Cached Build Executor (`ImageBuildExecutor`)
 // ---------------------------------------------------------------------------
 
+/// Safety budgets enforced while streaming and unpacking local `ADD` archives.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AddArchiveBudgets {
+    /// Maximum number of tar entries unpacked from a single `ADD` archive.
+    pub max_entries: u64,
+    /// Maximum total decompressed tar stream bytes read from a single `ADD` archive.
+    pub max_decompressed_bytes: u64,
+    /// Maximum total extracted regular-file payload bytes across all entries of one archive.
+    pub max_extracted_bytes: u64,
+    /// Maximum byte length of an entry's path or link target (`PATH_MAX - 1 = 4095`).
+    pub max_path_bytes: usize,
+    /// Maximum byte length of a single path component (`NAME_MAX = 255`).
+    pub max_name_bytes: usize,
+}
+
+impl Default for AddArchiveBudgets {
+    fn default() -> Self {
+        Self {
+            max_entries: 100_000,
+            max_decompressed_bytes: 512 * 1024 * 1024,
+            max_extracted_bytes: 512 * 1024 * 1024,
+            max_path_bytes: 4095,
+            max_name_bytes: 255,
+        }
+    }
+}
+
 /// Step-cached execution driver for `JobKind::ImageBuild` ([`ImageBuildSpec`]).
 pub struct ImageBuildExecutor<'a, S: BlobStore + ?Sized> {
     shared_store: &'a S,
@@ -316,6 +354,7 @@ pub struct ImageBuildExecutor<'a, S: BlobStore + ?Sized> {
     oci_client: Option<&'a OciRegistryClient>,
     pull_options: PullOptions,
     ingest_options: IngestOptions,
+    add_archive_budgets: AddArchiveBudgets,
 }
 
 impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
@@ -330,6 +369,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             oci_client: None,
             pull_options: PullOptions::default(),
             ingest_options: IngestOptions::default(),
+            add_archive_budgets: AddArchiveBudgets::default(),
         }
     }
 
@@ -369,6 +409,12 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
     /// Override [`IngestOptions`] used when committing new overlay data blobs.
     pub fn with_ingest_options(mut self, ingest_options: IngestOptions) -> Self {
         self.ingest_options = ingest_options;
+        self
+    }
+
+    /// Override [`AddArchiveBudgets`] enforced when unpacking local `ADD` archives.
+    pub fn with_add_archive_budgets(mut self, budgets: AddArchiveBudgets) -> Self {
+        self.add_archive_budgets = budgets;
         self
     }
 
@@ -647,16 +693,24 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             }
         }
 
-        // 6. Persist updated `BuildIndex` (`RVBI`) in the global shared store, listing only what
-        //    lives there so GC marking from it never meets a purged step-store blob.
-        if self.step_store.is_some() {
+        // 6. Persist updated `BuildIndex` (`RVBI`). When a per-build `step_store` is configured,
+        //    save the full index (including builder-stage and intermediate step snapshots) into
+        //    `step_store` for warm rebuilds within the same build family, then strip non-shared
+        //    entries before storing `build_index_id` in `shared_store` so global GC marking from
+        //    `shared_store` never meets a purged step-store blob.
+        let step_build_index_id = if let Some(step_store) = self.step_store {
+            let step_id = output_build_index.store(step_store)?;
             retain_resident(&mut output_build_index, self.shared_store)?;
-        }
+            Some(step_id)
+        } else {
+            None
+        };
         let build_index_id = output_build_index.store(self.shared_store)?;
 
         Ok(ImageBuildResult {
             final_image_id,
             build_index_id,
+            step_build_index_id,
             step_records,
             cache_hits,
             cache_misses,
@@ -849,15 +903,36 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     }
                     BuildStepKind::Workdir(wd) => {
                         config.working_dir = wd.clone();
-                        match base_reader.and_then(|r| kind_at(r, wd)) {
-                            Some(kind) if kind.is_dir() => {}
-                            Some(_) => {
-                                return Err(ImageError::BuildPlan(format!(
-                                    "WORKDIR {wd:?} exists and is not a directory"
-                                )));
-                            }
-                            None => {
-                                overlay.mkdir(wd, OverlayNodeMeta::default_dir())?;
+                        let mut dir_meta: Option<OverlayNodeMeta> = None;
+                        let mut prefix = String::new();
+                        for comp in wd.split('/').filter(|c| !c.is_empty()) {
+                            prefix.push('/');
+                            prefix.push_str(comp);
+                            match base_reader.and_then(|r| kind_at(r, &prefix)) {
+                                Some(kind) if kind.is_dir() => {}
+                                Some(_) => {
+                                    return Err(ImageError::BuildPlan(format!(
+                                        "WORKDIR {wd:?} exists and is not a directory"
+                                    )));
+                                }
+                                None => {
+                                    let meta = match dir_meta {
+                                        Some(m) => m,
+                                        None => {
+                                            let (uid, gid) = resolve_workdir_owner(
+                                                &config.user,
+                                                base_reader,
+                                                active_store,
+                                            )?;
+                                            let mut m = OverlayNodeMeta::default_dir();
+                                            m.uid = uid;
+                                            m.gid = gid;
+                                            dir_meta = Some(m);
+                                            m
+                                        }
+                                    };
+                                    overlay.mkdir(&prefix, meta)?;
+                                }
                             }
                         }
                     }
@@ -924,6 +999,7 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
     ) -> Result<SingleStepOutput, ImageError> {
         let copy_plan = resolve_copy_or_add_plan(
             is_add,
+            unpack,
             sources,
             dest,
             workdir,
@@ -947,11 +1023,16 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
 
         // The destination exists even when an empty directory is copied.
         let dest_exists = base_reader.is_some_and(|r| is_dir_at(r, &copy_plan.abs_dest));
+        let mut dest_dir_created = false;
         if copy_plan.dest_is_dir && copy_plan.abs_dest != "/" && !dest_exists {
             let mut dir_meta = OverlayNodeMeta::default_dir();
             apply_copy_overrides(&mut dir_meta, true, chown_override, None);
             overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
+            dest_dir_created = true;
         }
+
+        let mut extra_data_blobs = 0usize;
+        let mut extra_data_bytes = 0u64;
 
         for (dest_path, entry) in &copy_plan.entries {
             let (ino, named, link_to) = match entry {
@@ -980,9 +1061,46 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 && let Some(kind) =
                     sniff_archive(&src_reader.read_file_range(active_store, ino, 0, 64 * 1024)?)
             {
-                return Err(ImageError::BuildPlan(format!(
-                    "ADD cannot unpack the local {kind} archive for {dest_path:?} yet; add --unpack=false to copy it as a file"
-                )));
+                let is_gzip = match kind {
+                    "tar" => false,
+                    "gzip-compressed tar" => true,
+                    other => {
+                        return Err(ImageError::BuildPlan(format!(
+                            "ADD cannot unpack the local {other} archive for {dest_path:?}; add --unpack=false to copy it as a file"
+                        )));
+                    }
+                };
+                if copy_plan.abs_dest != "/" {
+                    if let Some(existing) =
+                        base_reader.and_then(|r| kind_at(r, &copy_plan.abs_dest))
+                        && !existing.is_dir()
+                    {
+                        return Err(ImageError::BuildPlan(format!(
+                            "ADD archive destination {:?} exists and is not a directory",
+                            copy_plan.abs_dest
+                        )));
+                    }
+                    if !dest_exists && !dest_dir_created {
+                        let mut dir_meta = OverlayNodeMeta::default_dir();
+                        apply_copy_overrides(&mut dir_meta, true, chown_override, None);
+                        overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
+                        dest_dir_created = true;
+                    }
+                }
+                let (blobs, bytes) = extract_add_archive(
+                    active_store,
+                    src_reader,
+                    ino,
+                    is_gzip,
+                    &copy_plan.abs_dest,
+                    (chown_override, chmod_override),
+                    &mut overlay,
+                    &self.ingest_options,
+                    &self.add_archive_budgets,
+                )?;
+                extra_data_blobs = extra_data_blobs.saturating_add(blobs);
+                extra_data_bytes = extra_data_bytes.saturating_add(bytes);
+                continue;
             }
             if let Some(first) = link_to {
                 overlay.link(dest_path, first)?;
@@ -1003,8 +1121,12 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             image_id: committed.image_id,
             reader: committed.reader,
             snapshot_manifest: None,
-            data_blobs_written: committed.data_blobs_written,
-            data_bytes_written: committed.data_bytes_written,
+            data_blobs_written: committed
+                .data_blobs_written
+                .saturating_add(extra_data_blobs),
+            data_bytes_written: committed
+                .data_bytes_written
+                .saturating_add(extra_data_bytes),
         })
     }
 }
@@ -1037,6 +1159,600 @@ fn copy_inode(
         InodeKind::Fifo => overlay.mknod_fifo(dest_path, meta)?,
     };
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Streaming Local `ADD` Archive Extraction
+// ---------------------------------------------------------------------------
+
+/// Streaming chunk size for reading archive extents from a [`BlobStore`].
+const ADD_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Streaming [`Read`] adapter over a regular file in an [`ImageReader`], fetching at most
+/// [`ADD_STREAM_CHUNK_BYTES`] per `get_range` call so archives are never buffered whole in RAM.
+struct ImageFileReader<'a, S: BlobStore + ?Sized> {
+    store: &'a S,
+    extents: Vec<ResolvedExtent>,
+    file_size: u64,
+    pos: u64,
+    ext_idx: usize,
+    buf: Vec<u8>,
+    buf_pos: usize,
+}
+
+impl<'a, S: BlobStore + ?Sized> ImageFileReader<'a, S> {
+    fn new(store: &'a S, reader: &ImageReader, ino: ImageInodeId) -> Result<Self, ImageError> {
+        let inode = reader.getattr(ino)?;
+        let extents = reader.file_extents(ino)?;
+        Ok(Self {
+            store,
+            extents,
+            file_size: inode.size,
+            pos: 0,
+            ext_idx: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+        })
+    }
+}
+
+impl<S: BlobStore + ?Sized> Read for ImageFileReader<'_, S> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.pos >= self.file_size {
+            return Ok(0);
+        }
+        if self.buf_pos < self.buf.len() {
+            let n = out.len().min(self.buf.len() - self.buf_pos);
+            out[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+            self.buf_pos += n;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        while self.ext_idx < self.extents.len() {
+            let ext = &self.extents[self.ext_idx];
+            if ext.file_offset.saturating_add(u64::from(ext.len)) <= self.pos {
+                self.ext_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        if self.ext_idx >= self.extents.len() {
+            let n = ((self.file_size - self.pos) as usize).min(out.len());
+            out[..n].fill(0);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        let ext = &self.extents[self.ext_idx];
+        if self.pos < ext.file_offset {
+            let n = ((ext.file_offset - self.pos) as usize).min(out.len());
+            out[..n].fill(0);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        let off_in_ext = self.pos - ext.file_offset;
+        let remaining_in_ext = u64::from(ext.len) - off_in_ext;
+        let fetch_len = remaining_in_ext.min(ADD_STREAM_CHUNK_BYTES as u64) as usize;
+        let data = self
+            .store
+            .get_range(
+                &ext.blob_id,
+                u64::from(ext.blob_offset) + off_in_ext,
+                fetch_len,
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if data.len() != fetch_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "short blob read for archive extent: expected {fetch_len} bytes, got {}",
+                    data.len()
+                ),
+            ));
+        }
+        self.buf = data;
+        self.buf_pos = 0;
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf_pos = n;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+enum TarStream<R: Read> {
+    Raw(R),
+    Gzip(Box<GzDecoder<R>>),
+}
+
+impl<R: Read> Read for TarStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(r) => r.read(buf),
+            Self::Gzip(r) => r.read(buf),
+        }
+    }
+}
+
+struct BoundedStreamReader<R> {
+    inner: R,
+    max_bytes: u64,
+    read_bytes: u64,
+    limit_exceeded: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for BoundedStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.read_bytes >= self.max_bytes {
+            let mut probe = [0u8; 1];
+            match self.inner.read(&mut probe)? {
+                0 => return Ok(0),
+                _ => {
+                    self.limit_exceeded.store(true, Ordering::Relaxed);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ADD archive decompressed stream exceeded safety limit of {} bytes",
+                            self.max_bytes
+                        ),
+                    ));
+                }
+            }
+        }
+        let remaining = self.max_bytes - self.read_bytes;
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..to_read])?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+enum ExtractedOp {
+    Mkdir {
+        path: String,
+        meta: OverlayNodeMeta,
+    },
+    PackedFile {
+        path: String,
+        meta: OverlayNodeMeta,
+        size: u64,
+        run_index: usize,
+    },
+    ExtentFile {
+        path: String,
+        meta: OverlayNodeMeta,
+        size: u64,
+        extents: Vec<ResolvedExtent>,
+    },
+    Symlink {
+        path: String,
+        meta: OverlayNodeMeta,
+        target: Vec<u8>,
+    },
+    Hardlink {
+        path: String,
+        target: String,
+    },
+    CharDev {
+        path: String,
+        meta: OverlayNodeMeta,
+        major: u32,
+        minor: u32,
+    },
+    BlockDev {
+        path: String,
+        meta: OverlayNodeMeta,
+        major: u32,
+        minor: u32,
+    },
+    Fifo {
+        path: String,
+        meta: OverlayNodeMeta,
+    },
+}
+
+fn normalize_tar_dest_path(
+    raw: &[u8],
+    dest_root: &str,
+    budgets: &AddArchiveBudgets,
+    label: &str,
+) -> Result<Option<String>, ImageError> {
+    if raw.len() > budgets.max_path_bytes {
+        return Err(ImageError::InvalidArchive(format!(
+            "ADD archive {label} length {} exceeds limit of {} bytes",
+            raw.len(),
+            budgets.max_path_bytes
+        )));
+    }
+    if raw.contains(&0) {
+        return Err(ImageError::InvalidArchive(format!(
+            "ADD archive {label} contains NUL byte"
+        )));
+    }
+    let path_str = std::str::from_utf8(raw).map_err(|_| {
+        ImageError::InvalidArchive(format!("ADD archive {label} is not valid UTF-8"))
+    })?;
+
+    let mut comps: Vec<&str> = Vec::new();
+    for comp in path_str.split('/') {
+        match comp {
+            "" | "." => continue,
+            ".." => {
+                return Err(ImageError::InvalidArchive(format!(
+                    "ADD archive {label} {path_str:?} contains '..' path traversal"
+                )));
+            }
+            other => {
+                if other.len() > budgets.max_name_bytes {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive {label} component {other:?} length {} exceeds limit of {} bytes",
+                        other.len(),
+                        budgets.max_name_bytes
+                    )));
+                }
+                comps.push(other);
+            }
+        }
+    }
+
+    if comps.is_empty() {
+        return Ok(None);
+    }
+
+    let mut full = if dest_root == "/" {
+        String::new()
+    } else {
+        dest_root.trim_end_matches('/').to_owned()
+    };
+    for comp in comps {
+        full.push('/');
+        full.push_str(comp);
+    }
+    if full.len() > budgets.max_path_bytes {
+        return Err(ImageError::InvalidArchive(format!(
+            "ADD archive destination path length {} exceeds limit of {} bytes",
+            full.len(),
+            budgets.max_path_bytes
+        )));
+    }
+    Ok(Some(full))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_add_archive<S: BlobStore + ?Sized>(
+    store: &S,
+    src_reader: &ImageReader,
+    archive_ino: ImageInodeId,
+    is_gzip: bool,
+    dest_root: &str,
+    (chown, chmod): CopyOverrides<'_>,
+    overlay: &mut ImageOverlay,
+    ingest_options: &IngestOptions,
+    budgets: &AddArchiveBudgets,
+) -> Result<(usize, u64), ImageError> {
+    let file_reader = ImageFileReader::new(store, src_reader, archive_ino)?;
+    let stream = if is_gzip {
+        TarStream::Gzip(Box::new(GzDecoder::new(file_reader)))
+    } else {
+        TarStream::Raw(file_reader)
+    };
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let bounded = BoundedStreamReader {
+        inner: stream,
+        max_bytes: budgets.max_decompressed_bytes,
+        read_bytes: 0,
+        limit_exceeded: Arc::clone(&limit_exceeded),
+    };
+
+    let map_io = |err: io::Error| -> ImageError {
+        if limit_exceeded.load(Ordering::Relaxed) {
+            ImageError::InvalidArchive(format!(
+                "ADD archive decompressed stream exceeded safety limit of {} bytes",
+                budgets.max_decompressed_bytes
+            ))
+        } else {
+            ImageError::InvalidArchive(format!("failed to read ADD archive: {err}"))
+        }
+    };
+
+    let mut packer = ExtentPacker::new(store, ingest_options.blob_cap)?;
+    let effective_pack_limit = ingest_options
+        .small_file_threshold
+        .min(ingest_options.blob_cap.saturating_sub(1));
+    let mut ops: Vec<ExtractedOp> = Vec::new();
+    let mut entry_count = 0u64;
+    let mut extracted_bytes = 0u64;
+    let mut direct_blobs = 0usize;
+    let mut direct_bytes = 0u64;
+    let mut packed_bytes = 0u64;
+
+    let mut archive = Archive::new(bounded);
+    for entry_res in archive.entries().map_err(map_io)? {
+        let mut entry = entry_res.map_err(map_io)?;
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > budgets.max_entries {
+            return Err(ImageError::InvalidArchive(format!(
+                "ADD archive entry count exceeded safety limit of {}",
+                budgets.max_entries
+            )));
+        }
+
+        let entry_type = entry.header().entry_type();
+        if matches!(
+            entry_type,
+            EntryType::XHeader
+                | EntryType::XGlobalHeader
+                | EntryType::GNULongName
+                | EntryType::GNULongLink
+        ) {
+            continue;
+        }
+
+        let raw_path = entry.path_bytes().into_owned();
+        let Some(full_dest) = normalize_tar_dest_path(&raw_path, dest_root, budgets, "entry path")?
+        else {
+            if entry_type == EntryType::Directory {
+                continue;
+            }
+            return Err(ImageError::InvalidArchive(
+                "ADD archive contains non-directory entry at root path".into(),
+            ));
+        };
+
+        let is_dir = entry_type == EntryType::Directory;
+        let header = entry.header();
+        let default_mode = if is_dir { 0o755 } else { 0o644 };
+        let mut meta = OverlayNodeMeta {
+            mode: header.mode().unwrap_or(default_mode) & MODE_PERM_MASK,
+            uid: header
+                .uid()
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0),
+            gid: header
+                .gid()
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0),
+            mtime_sec: header.mtime().unwrap_or(0).min(i64::MAX as u64) as i64,
+            mtime_nsec: 0,
+        };
+        apply_copy_overrides(&mut meta, is_dir, chown, chmod);
+
+        match entry_type {
+            EntryType::Directory => {
+                ops.push(ExtractedOp::Mkdir {
+                    path: full_dest,
+                    meta,
+                });
+            }
+            EntryType::Regular | EntryType::Continuous => {
+                let size = entry.size();
+                if size > i64::MAX as u64 {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive entry {full_dest:?} size {size} exceeds i64::MAX"
+                    )));
+                }
+                let next_total = extracted_bytes.checked_add(size).ok_or_else(|| {
+                    ImageError::InvalidArchive("ADD archive extracted byte count overflow".into())
+                })?;
+                if next_total > budgets.max_extracted_bytes {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive extracted bytes exceeded safety limit of {}",
+                        budgets.max_extracted_bytes
+                    )));
+                }
+
+                if size == 0 {
+                    ops.push(ExtractedOp::ExtentFile {
+                        path: full_dest,
+                        meta,
+                        size: 0,
+                        extents: Vec::new(),
+                    });
+                } else if ingest_options.pack_small_files && size <= effective_pack_limit as u64 {
+                    let mut buf = vec![0u8; size as usize];
+                    entry.read_exact(&mut buf).map_err(map_io)?;
+                    let run_index = packer.push(&buf)?;
+                    packed_bytes = packed_bytes.saturating_add(size);
+                    ops.push(ExtractedOp::PackedFile {
+                        path: full_dest,
+                        meta,
+                        size,
+                        run_index,
+                    });
+                } else {
+                    let mut extents = Vec::new();
+                    let mut file_offset = 0u64;
+                    let mut remaining = size;
+                    let mut chunk = vec![0u8; ingest_options.blob_cap.min(size as usize)];
+                    while remaining > 0 {
+                        let want = remaining.min(chunk.len() as u64) as usize;
+                        entry.read_exact(&mut chunk[..want]).map_err(map_io)?;
+                        let (blob_id, _) = store.put_data(&chunk[..want])?;
+                        direct_blobs += 1;
+                        direct_bytes = direct_bytes.saturating_add(want as u64);
+                        extents.push(ResolvedExtent {
+                            file_offset,
+                            blob_id,
+                            blob_offset: 0,
+                            len: want as u32,
+                        });
+                        file_offset += want as u64;
+                        remaining -= want as u64;
+                    }
+                    ops.push(ExtractedOp::ExtentFile {
+                        path: full_dest,
+                        meta,
+                        size,
+                        extents,
+                    });
+                }
+                extracted_bytes = next_total;
+            }
+            EntryType::Symlink => {
+                let raw_link = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| {
+                        ImageError::InvalidArchive(format!(
+                            "ADD archive symlink {full_dest:?} missing target"
+                        ))
+                    })?
+                    .into_owned();
+                if raw_link.is_empty() {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive symlink {full_dest:?} has empty target"
+                    )));
+                }
+                if raw_link.len() > budgets.max_path_bytes {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive symlink target length {} exceeds limit of {} bytes",
+                        raw_link.len(),
+                        budgets.max_path_bytes
+                    )));
+                }
+                if raw_link.contains(&0) {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive symlink {full_dest:?} target contains NUL byte"
+                    )));
+                }
+                ops.push(ExtractedOp::Symlink {
+                    path: full_dest,
+                    meta,
+                    target: raw_link,
+                });
+            }
+            EntryType::Link => {
+                let raw_link = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| {
+                        ImageError::InvalidArchive(format!(
+                            "ADD archive hardlink {full_dest:?} missing target"
+                        ))
+                    })?
+                    .into_owned();
+                let Some(full_target) =
+                    normalize_tar_dest_path(&raw_link, dest_root, budgets, "hardlink target")?
+                else {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "ADD archive hardlink {full_dest:?} targets root"
+                    )));
+                };
+                ops.push(ExtractedOp::Hardlink {
+                    path: full_dest,
+                    target: full_target,
+                });
+            }
+            EntryType::Char => {
+                let major = header.device_major().map_err(map_io)?.unwrap_or(0);
+                let minor = header.device_minor().map_err(map_io)?.unwrap_or(0);
+                ops.push(ExtractedOp::CharDev {
+                    path: full_dest,
+                    meta,
+                    major,
+                    minor,
+                });
+            }
+            EntryType::Block => {
+                let major = header.device_major().map_err(map_io)?.unwrap_or(0);
+                let minor = header.device_minor().map_err(map_io)?.unwrap_or(0);
+                ops.push(ExtractedOp::BlockDev {
+                    path: full_dest,
+                    meta,
+                    major,
+                    minor,
+                });
+            }
+            EntryType::Fifo => {
+                ops.push(ExtractedOp::Fifo {
+                    path: full_dest,
+                    meta,
+                });
+            }
+            other => {
+                return Err(ImageError::InvalidArchive(format!(
+                    "unsupported ADD archive entry type {other:?} at {full_dest:?}"
+                )));
+            }
+        }
+    }
+
+    let packed_blobs = packer.blobs_written() + usize::from(packer.pending_len() > 0);
+    let packed_runs = packer.finish()?;
+
+    for op in ops {
+        match op {
+            ExtractedOp::Mkdir { path, meta } => {
+                overlay.mkdir(&path, meta)?;
+            }
+            ExtractedOp::PackedFile {
+                path,
+                meta,
+                size,
+                run_index,
+            } => {
+                let mut file_offset = 0u64;
+                let extents: Vec<ResolvedExtent> = packed_runs[run_index]
+                    .iter()
+                    .map(|slice| {
+                        let ext = ResolvedExtent {
+                            file_offset,
+                            blob_id: slice.blob_id,
+                            blob_offset: slice.offset,
+                            len: slice.len,
+                        };
+                        file_offset += u64::from(slice.len);
+                        ext
+                    })
+                    .collect();
+                overlay.put_file_extents(&path, meta, size, extents)?;
+            }
+            ExtractedOp::ExtentFile {
+                path,
+                meta,
+                size,
+                extents,
+            } => {
+                overlay.put_file_extents(&path, meta, size, extents)?;
+            }
+            ExtractedOp::Symlink { path, meta, target } => {
+                overlay.symlink_with_meta(&path, meta, target)?;
+            }
+            ExtractedOp::Hardlink { path, target } => {
+                overlay.link(&path, &target)?;
+            }
+            ExtractedOp::CharDev {
+                path,
+                meta,
+                major,
+                minor,
+            } => {
+                overlay.mknod_char(&path, meta, major, minor)?;
+            }
+            ExtractedOp::BlockDev {
+                path,
+                meta,
+                major,
+                minor,
+            } => {
+                overlay.mknod_block(&path, meta, major, minor)?;
+            }
+            ExtractedOp::Fifo { path, meta } => {
+                overlay.mknod_fifo(&path, meta)?;
+            }
+        }
+    }
+
+    Ok((
+        direct_blobs.saturating_add(packed_blobs),
+        direct_bytes.saturating_add(packed_bytes),
+    ))
 }
 
 struct SingleStepOutput {
@@ -1415,6 +2131,30 @@ fn parse_chown_spec<S: BlobStore + ?Sized>(
     base_reader: Option<&ImageReader>,
     store: &S,
 ) -> Result<(Option<u32>, Option<u32>), ImageError> {
+    parse_user_group_spec(spec, "--chown", base_reader, store)
+}
+
+/// Resolve the active `USER` specification into `(uid, gid)` for directories created by
+/// `WORKDIR`, defaulting to `(0, 0)` when no `USER` is set.
+fn resolve_workdir_owner<S: BlobStore + ?Sized>(
+    user_spec: &str,
+    base_reader: Option<&ImageReader>,
+    store: &S,
+) -> Result<(u32, u32), ImageError> {
+    let trimmed = user_spec.trim();
+    if trimmed.is_empty() {
+        return Ok((0, 0));
+    }
+    let (uid, gid) = parse_user_group_spec(trimmed, "USER", base_reader, store)?;
+    Ok((uid.unwrap_or(0), gid.unwrap_or(0)))
+}
+
+fn parse_user_group_spec<S: BlobStore + ?Sized>(
+    spec: &str,
+    label: &str,
+    base_reader: Option<&ImageReader>,
+    store: &S,
+) -> Result<(Option<u32>, Option<u32>), ImageError> {
     let trimmed = spec.trim();
     let (user_part, group_part) = match trimmed.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
@@ -1422,17 +2162,17 @@ fn parse_chown_spec<S: BlobStore + ?Sized>(
     };
     if user_part.is_empty() && group_part.is_none_or(str::is_empty) {
         return Err(ImageError::BuildPlan(format!(
-            "empty --chown specification {spec:?}"
+            "empty {label} specification {spec:?}"
         )));
     }
 
     let user = if user_part.is_empty() {
         None
     } else {
-        Some(resolve_user(user_part, base_reader, store)?)
+        Some(resolve_user(user_part, label, base_reader, store)?)
     };
     let gid = match group_part {
-        Some(g) if !g.is_empty() => Some(resolve_group(g, base_reader, store)?),
+        Some(g) if !g.is_empty() => Some(resolve_group(g, label, base_reader, store)?),
         Some(_) => None,
         None => user.map(|(_, gid)| gid),
     };
@@ -1460,6 +2200,7 @@ fn lookup_db<S: BlobStore + ?Sized>(
 
 fn resolve_user<S: BlobStore + ?Sized>(
     token: &str,
+    label: &str,
     base_reader: Option<&ImageReader>,
     store: &S,
 ) -> Result<(u32, u32), ImageError> {
@@ -1476,12 +2217,13 @@ fn resolve_user<S: BlobStore + ?Sized>(
         return Ok((0, 0));
     }
     Err(ImageError::BuildPlan(format!(
-        "cannot resolve --chown user {token:?}"
+        "cannot resolve {label} user {token:?}"
     )))
 }
 
 fn resolve_group<S: BlobStore + ?Sized>(
     token: &str,
+    label: &str,
     base_reader: Option<&ImageReader>,
     store: &S,
 ) -> Result<u32, ImageError> {
@@ -1497,7 +2239,7 @@ fn resolve_group<S: BlobStore + ?Sized>(
         return Ok(0);
     }
     Err(ImageError::BuildPlan(format!(
-        "cannot resolve --chown group {token:?}"
+        "cannot resolve {label} group {token:?}"
     )))
 }
 

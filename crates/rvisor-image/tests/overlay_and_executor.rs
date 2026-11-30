@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rvisor_blob::{BlobId, BlobStore, FamilyArenaStore, FamilyId, LocalDirStore, hash_index};
 use rvisor_image::{
-    BaseImageResolver, BuildIndex, CommandForm, ImageBuildBase, ImageBuildExecutor, ImageBuildSpec,
-    ImageConfig, ImageError, ImageInode, ImageOverlay, ImageReader, IngestOptions, InodeKind,
-    OverlayExtentPatch, OverlayMetadataPatch, OverlayNodeMeta, OverlayPatchData, ResolvedBaseImage,
-    RunStepContext, RunStepOutput, StepRunner, TargetPlatform, apply_overlay_to_image,
-    ingest_build_context, ingest_dir, ingest_single_binary,
+    AddArchiveBudgets, BaseImageResolver, BuildIndex, CommandForm, ImageBuildBase,
+    ImageBuildExecutor, ImageBuildSpec, ImageConfig, ImageError, ImageInode, ImageOverlay,
+    ImageReader, IngestOptions, InodeKind, OverlayExtentPatch, OverlayMetadataPatch,
+    OverlayNodeMeta, OverlayPatchData, ResolvedBaseImage, RunStepContext, RunStepOutput,
+    StepRunner, TargetPlatform, apply_overlay_to_image, ingest_build_context, ingest_dir,
+    ingest_single_binary,
 };
 
 struct TempDir(PathBuf);
@@ -2057,27 +2058,49 @@ fn r3_p1_add_local_archive_rejected_unless_unpack_false() {
     let tar = tar_bytes(&[("inner/hello.txt", b"hello")]);
     let tgz = gzip(&tar);
     let xz = [0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2, 3];
-    let files: [(&str, &[u8]); 4] = [
+    let bzip2 = [b'B', b'Z', b'h', b'9', 1, 2, 3, 4];
+    let zstd = [0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4];
+    let files: [(&str, &[u8]); 6] = [
         ("/a.tar", &tar),
         ("/a.tgz", &tgz),
         ("/a.xz", &xz),
+        ("/a.bz2", &bzip2),
+        ("/a.zst", &zstd),
         ("/dir/a.tar", &tar),
     ];
-    for add in ["ADD a.tar /out/", "ADD a.tgz /out/", "ADD a.xz /out/"] {
+    // Raw tar and gzip-compressed tar unpack directly into `/out/`.
+    for add in ["ADD a.tar /out/", "ADD a.tgz /out/"] {
+        let r = build_in(&mem, &format!("FROM scratch\n{add}\n"), &files, &[])
+            .unwrap_or_else(|e| panic!("{add} should unpack cleanly: {e:?}"));
+        assert_eq!(read_path(&r, &mem, "/out/inner/hello.txt"), b"hello");
+        assert!(
+            r.resolve_path("/out/a.tar").unwrap().is_none()
+                && r.resolve_path("/out/a.tgz").unwrap().is_none(),
+            "{add} must unpack rather than copy the archive file itself"
+        );
+    }
+    // Unsupported compression formats remain rejected unless `--unpack=false`.
+    for add in ["ADD a.xz /out/", "ADD a.bz2 /out/", "ADD a.zst /out/"] {
         let err = build_in(&mem, &format!("FROM scratch\n{add}\n"), &files, &[])
-            .expect_err("a local archive is neither unpacked nor copied silently");
+            .expect_err("unsupported local archive format must be rejected");
         assert!(matches!(err, ImageError::BuildPlan(_)), "{add}: {err:?}");
     }
 
     let plain_gz = gzip(b"not a tar");
     let r = build_in(
         &mem,
-        "FROM scratch\nADD --unpack=false a.tar /raw/\nADD dir/ /d/\nADD p.gz /p.gz\n",
-        &[("/a.tar", &tar), ("/dir/a.tar", &tar), ("/p.gz", &plain_gz)],
+        "FROM scratch\nADD --unpack=false a.tar /raw/\nADD --unpack=false a.xz /raw/\nADD dir/ /d/\nADD p.gz /p.gz\n",
+        &[
+            ("/a.tar", &tar),
+            ("/a.xz", &xz),
+            ("/dir/a.tar", &tar),
+            ("/p.gz", &plain_gz),
+        ],
         &[],
     )
     .expect("build");
     assert_eq!(read_path(&r, &mem, "/raw/a.tar"), tar);
+    assert_eq!(read_path(&r, &mem, "/raw/a.xz"), xz);
     assert_eq!(
         read_path(&r, &mem, "/d/a.tar"),
         tar,
@@ -2357,6 +2380,7 @@ fn r4_b1_add_archive_not_served_from_a_directory_copy_cache() {
     )
     .unwrap();
     assert_eq!(attr(&r, "/out/a.tar").kind, InodeKind::Regular);
+    assert!(r.resolve_path("/out/inner/hello.txt").unwrap().is_none());
 
     let named = || {
         let mut ov = ImageOverlay::new();
@@ -2364,10 +2388,15 @@ fn r4_b1_add_archive_not_served_from_a_directory_copy_cache() {
         ov
     };
     let df = "FROM scratch\nADD a.tar /out/\n";
-    let cold = build_warm(&mem, df, named(), None, &runner).map(|_| ());
-    let warm = build_warm(&mem, df, named(), Some(index), &runner).map(|_| ());
-    assert!(matches!(cold, Err(ImageError::BuildPlan(_))), "{cold:?}");
-    assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+    let (cold, _, _) = build_warm(&mem, df, named(), None, &runner).unwrap();
+    let (warm, _, warm_hits) = build_warm(&mem, df, named(), Some(index), &runner).unwrap();
+    assert_eq!(
+        warm_hits, 0,
+        "named ADD archive must not hit the directory-copy cache"
+    );
+    assert_eq!(read_path(&cold, &mem, "/out/inner/hello.txt"), b"hello");
+    assert_eq!(read_path(&warm, &mem, "/out/inner/hello.txt"), b"hello");
+    assert!(warm.resolve_path("/out/a.tar").unwrap().is_none());
 }
 
 /// Patches `/x/a` in place, as `sed -i` would.
@@ -2935,5 +2964,442 @@ fn r4_step_cache_key_covers_every_input_that_changes_a_step() {
     assert!(
         hits >= cases.len(),
         "the warm builds used the cache: {hits}"
+    );
+}
+
+#[test]
+fn workdir_owner_honors_user_numeric_passwd_and_keeps_existing_dirs() {
+    let mem = MemoryStore::new();
+    let opts = IngestOptions::default();
+
+    // Base image with `/etc/passwd`, `/etc/group`, and a pre-existing root-owned `/existing`.
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .write_file(
+            "/etc/passwd",
+            b"root:x:0:0:root:/root:/bin/sh\nalice:x:2000:2001::/home/alice:/bin/sh\n".to_vec(),
+        )
+        .unwrap();
+    base_ov
+        .write_file("/etc/group", b"root:x:0:\nstaff:x:3000:\n".to_vec())
+        .unwrap();
+    base_ov
+        .mkdir("/existing", OverlayNodeMeta::default_dir())
+        .unwrap();
+    let base_id = apply_overlay_to_image(&mem, None, &base_ov, &opts)
+        .unwrap()
+        .image_id;
+
+    // 1. Default (no USER) -> 0:0; numeric USER 1000:1001 -> nested dirs owned by 1000:1001;
+    //    pre-existing `/existing` keeps 0:0 while newly created `/existing/sub` gets 1000:1001;
+    //    named USER `alice` -> 2000:2001 via `/etc/passwd`;
+    //    named USER `alice:staff` -> 2000:3000 via `/etc/passwd` + `/etc/group`.
+    let df = "\
+FROM base:1
+WORKDIR /root_owned/nested
+USER 1000:1001
+WORKDIR /opt/app/data
+WORKDIR /existing/sub
+USER alice
+WORKDIR /home/alice/work
+USER alice:staff
+WORKDIR /srv/run
+";
+    let mut ctx_ov = ImageOverlay::new();
+    ctx_ov.write_file("/Dockerfile", df.as_bytes()).unwrap();
+    let ctx_id = apply_overlay_to_image(&mem, None, &ctx_ov, &opts)
+        .unwrap()
+        .image_id;
+    let spec = ImageBuildSpec::new(ctx_id).with_stage_base_blob("base:1", base_id);
+    let res = ImageBuildExecutor::new(&mem)
+        .execute_spec(&spec)
+        .expect("build with WORKDIR under USER");
+    let r = ImageReader::load(&mem, &res.final_image_id).unwrap();
+
+    for p in ["/root_owned", "/root_owned/nested"] {
+        let a = attr(&r, p);
+        assert_eq!((a.uid, a.gid), (0, 0), "{p} should default to 0:0");
+    }
+    for p in ["/opt", "/opt/app", "/opt/app/data", "/existing/sub"] {
+        let a = attr(&r, p);
+        assert_eq!(
+            (a.uid, a.gid),
+            (1000, 1001),
+            "{p} should inherit numeric USER 1000:1001"
+        );
+    }
+    let existing = attr(&r, "/existing");
+    assert_eq!(
+        (existing.uid, existing.gid),
+        (0, 0),
+        "pre-existing /existing must keep its original owner"
+    );
+    for p in ["/home", "/home/alice", "/home/alice/work"] {
+        let a = attr(&r, p);
+        assert_eq!(
+            (a.uid, a.gid),
+            (2000, 2001),
+            "{p} should inherit named USER alice from /etc/passwd"
+        );
+    }
+    for p in ["/srv", "/srv/run"] {
+        let a = attr(&r, p);
+        assert_eq!(
+            (a.uid, a.gid),
+            (2000, 3000),
+            "{p} should inherit USER alice:staff from /etc/passwd + /etc/group"
+        );
+    }
+
+    // 2. Oversized `/etc/passwd` (> 4 MiB) is rejected when WORKDIR resolves a named USER.
+    let mut huge_ov = ImageOverlay::new();
+    huge_ov
+        .write_file("/etc/passwd", vec![b'a'; 4 * 1024 * 1024 + 1])
+        .unwrap();
+    let huge_base = apply_overlay_to_image(&mem, None, &huge_ov, &opts)
+        .unwrap()
+        .image_id;
+    let mut ctx2_ov = ImageOverlay::new();
+    ctx2_ov
+        .write_file("/Dockerfile", b"FROM base:1\nUSER alice\nWORKDIR /work\n")
+        .unwrap();
+    let ctx2_id = apply_overlay_to_image(&mem, None, &ctx2_ov, &opts)
+        .unwrap()
+        .image_id;
+    let err = ImageBuildExecutor::new(&mem)
+        .execute_spec(&ImageBuildSpec::new(ctx2_id).with_stage_base_blob("base:1", huge_base))
+        .expect_err("oversized /etc/passwd must be rejected");
+    assert!(matches!(err, ImageError::BuildPlan(_)), "{err:?}");
+}
+
+#[test]
+fn builder_stage_run_cached_with_step_store_and_gc_closure_safe() {
+    let tmp = TempDir::new("builder-step-cache");
+    let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
+    let shared: Arc<LocalDirStore> = arena.shared_store();
+    let family_id = FamilyId(0xB01D_0042);
+    let step_overlay = arena.overlay_store(family_id).expect("overlay store");
+    let opts = IngestOptions::default().with_blob_cap(2 * 1024 * 1024);
+
+    let base_img = ingest_single_binary(
+        shared.as_ref(),
+        "/bin/sh",
+        b"sh",
+        ImageConfig::default(),
+        &opts,
+    )
+    .expect("base img");
+
+    let ctx_dir = tmp.path().join("ctx");
+    fs::create_dir_all(ctx_dir.join("src")).unwrap();
+    let df_v1 = "\
+FROM base:1 AS builder
+WORKDIR /src
+COPY src/input.txt /src/input.txt
+RUN heavy-build
+
+FROM scratch
+COPY --from=builder /out/app /bin/app
+ENTRYPOINT [\"/bin/app\"]
+";
+    fs::write(ctx_dir.join("Dockerfile"), df_v1).unwrap();
+    fs::write(ctx_dir.join("src/input.txt"), b"seed-input-v1").unwrap();
+    let ctx1 = ingest_build_context(shared.as_ref(), &ctx_dir, &opts).expect("ctx1");
+    let spec1 =
+        ImageBuildSpec::new(ctx1.image_id).with_stage_base_blob("base:1", base_img.image_id);
+
+    // Build 1: builder-stage RUN executes once.
+    let runner1 = MockBuildRunner::new();
+    let res1 = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_store(step_overlay.as_ref())
+        .with_step_runner(&runner1)
+        .with_ingest_options(opts.clone())
+        .execute_spec(&spec1)
+        .expect("build 1");
+    assert_eq!(runner1.count(), 1, "build 1 must run builder RUN once");
+    let step_idx1 = res1
+        .step_build_index_id
+        .expect("step_store build must emit step_build_index_id");
+    assert!(
+        shared.head(&step_idx1).unwrap().is_none(),
+        "step_build_index_id must live only in step_store, never in shared_store"
+    );
+
+    // Rebuild 2 (identical Dockerfile, same step_store, warm step_build_index_id):
+    // builder-stage RUN hits the step cache and runs 0 times!
+    let runner2 = MockBuildRunner::new();
+    let spec2 = ImageBuildSpec::new(ctx1.image_id)
+        .with_stage_base_blob("base:1", base_img.image_id)
+        .with_cache_index(step_idx1);
+    let res2 = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_store(step_overlay.as_ref())
+        .with_step_runner(&runner2)
+        .with_ingest_options(opts.clone())
+        .execute_spec(&spec2)
+        .expect("rebuild 2");
+    assert_eq!(
+        runner2.count(),
+        0,
+        "rebuild 2 must hit builder-stage RUN cache (0 StepRunner invocations)"
+    );
+    assert_eq!(res2.cache_hits, 5);
+    assert_eq!(res2.cache_misses, 0);
+    assert_eq!(res2.final_image_id, res1.final_image_id);
+
+    // Rebuild 3 (target stage ENTRYPOINT changed, builder stage unchanged):
+    // builder-stage RUN STILL hits cache (0 invocations), only target ENTRYPOINT re-runs!
+    let df_v2 = df_v1.replace("[\"/bin/app\"]", "[\"/bin/app\", \"--fast\"]");
+    fs::write(ctx_dir.join("Dockerfile"), df_v2).unwrap();
+    let ctx2 = ingest_build_context(shared.as_ref(), &ctx_dir, &opts).expect("ctx2");
+    let runner3 = MockBuildRunner::new();
+    let spec3 = ImageBuildSpec::new(ctx2.image_id)
+        .with_stage_base_blob("base:1", base_img.image_id)
+        .with_cache_index(res2.step_build_index_id.unwrap());
+    let res3 = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_store(step_overlay.as_ref())
+        .with_step_runner(&runner3)
+        .with_ingest_options(opts)
+        .execute_spec(&spec3)
+        .expect("rebuild 3");
+    assert_eq!(
+        runner3.count(),
+        0,
+        "rebuild 3 must still hit builder-stage RUN cache"
+    );
+    assert_eq!(res3.cache_hits, 4);
+    assert_eq!(res3.cache_misses, 1);
+
+    // Purge the family arena in O(1) and verify global GC closure safety for every shared
+    // BuildIndex and the final image.
+    arena.delete_family_prefix(family_id).expect("purge family");
+    assert_closure_resident(shared.as_ref(), &res1.build_index_id);
+    assert_closure_resident(shared.as_ref(), &res2.build_index_id);
+    assert_closure_resident(shared.as_ref(), &res3.build_index_id);
+    let final_reader = ImageReader::load(shared.as_ref(), &res3.final_image_id)
+        .expect("final image self-contained in shared store");
+    assert_eq!(final_reader.config().entrypoint, vec!["/bin/app", "--fast"]);
+}
+
+#[test]
+fn add_streaming_archive_extraction_budgets_and_collisions() {
+    use std::io::Write as _;
+
+    let gzip = |bytes: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    };
+
+    let build_with_budgets =
+        |mem: &MemoryStore, df: &str, files: &[(&str, &[u8])], budgets: AddArchiveBudgets| {
+            let mut ctx_ov = ImageOverlay::new();
+            ctx_ov.write_file("/Dockerfile", df.as_bytes()).unwrap();
+            for (p, data) in files {
+                ctx_ov.write_file(p, data.to_vec()).unwrap();
+            }
+            let ctx_id = apply_overlay_to_image(mem, None, &ctx_ov, &IngestOptions::default())
+                .unwrap()
+                .image_id;
+            ImageBuildExecutor::new(mem)
+                .with_add_archive_budgets(budgets)
+                .execute_spec(&ImageBuildSpec::new(ctx_id))
+                .map(|res| ImageReader::load(mem, &res.final_image_id).unwrap())
+        };
+
+    let mem = MemoryStore::new();
+
+    // 1. Streaming extraction of tar + tar.gz including large (>64 KiB) file, symlink, hardlink,
+    //    `--chown`, `--chmod`, and destination without trailing slash.
+    let big_payload = vec![0x5Au8; 96 * 1024];
+    let rich_tar = {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h_file = tar::Header::new_gnu();
+        h_file.set_size(big_payload.len() as u64);
+        h_file.set_mode(0o644);
+        h_file.set_uid(0);
+        h_file.set_gid(0);
+        h_file.set_mtime(1_700_000_000);
+        h_file.set_cksum();
+        b.append_data(&mut h_file, "./sub/big.bin", big_payload.as_slice())
+            .unwrap();
+
+        let mut h_link = tar::Header::new_gnu();
+        h_link.set_entry_type(tar::EntryType::Link);
+        h_link.set_size(0);
+        h_link.set_cksum();
+        b.append_link(&mut h_link, "./sub/hard.bin", "./sub/big.bin")
+            .unwrap();
+
+        let mut h_sym = tar::Header::new_gnu();
+        h_sym.set_entry_type(tar::EntryType::Symlink);
+        h_sym.set_size(0);
+        h_sym.set_cksum();
+        b.append_link(&mut h_sym, "./sub/sym.bin", "big.bin")
+            .unwrap();
+
+        b.into_inner().unwrap()
+    };
+    let rich_tgz = gzip(&rich_tar);
+
+    let r = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD --chown=1000:1001 --chmod=0640 pkg.tar.gz /dest\n",
+        &[("/pkg.tar.gz", &rich_tgz)],
+        AddArchiveBudgets::default(),
+    )
+    .expect("streaming tar.gz unpack");
+    assert_eq!(read_path(&r, &mem, "/dest/sub/big.bin"), big_payload);
+    assert_eq!(read_path(&r, &mem, "/dest/sub/hard.bin"), big_payload);
+    assert_eq!(
+        r.resolve_path("/dest/sub/big.bin").unwrap(),
+        r.resolve_path("/dest/sub/hard.bin").unwrap(),
+        "hardlink inside unpacked tar must share inode"
+    );
+    let sym_ino = r
+        .resolve_path_follow("/dest/sub/sym.bin", false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.readlink(sym_ino).unwrap(), b"big.bin");
+    let big_attr = attr(&r, "/dest/sub/big.bin");
+    assert_eq!((big_attr.uid, big_attr.gid), (1000, 1001));
+    assert_eq!(big_attr.mode, 0o640);
+
+    // 2. Budget enforcement: max_entries, max_decompressed_bytes (gzip bomb),
+    //    max_extracted_bytes, max_path_bytes, max_name_bytes, and `..` traversal.
+    let multi_tar = tar_bytes(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+    let err = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD a.tar /out/\n",
+        &[("/a.tar", &multi_tar)],
+        AddArchiveBudgets {
+            max_entries: 2,
+            ..AddArchiveBudgets::default()
+        },
+    )
+    .expect_err("max_entries must reject");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    // Gzip bomb: 256 KiB of zeroes compresses tiny, exceeds 32 KiB decompressed limit.
+    let bomb_tar = tar_bytes(&[("zeros.bin", &vec![0u8; 256 * 1024])]);
+    let bomb_tgz = gzip(&bomb_tar);
+    assert!(bomb_tgz.len() < 4096);
+    let err = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD bomb.tgz /out/\n",
+        &[("/bomb.tgz", &bomb_tgz)],
+        AddArchiveBudgets {
+            max_decompressed_bytes: 32 * 1024,
+            ..AddArchiveBudgets::default()
+        },
+    )
+    .expect_err("gzip bomb must be rejected by max_decompressed_bytes");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    let err = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD a.tar /out/\n",
+        &[("/a.tar", &tar_bytes(&[("big.txt", &[b'x'; 2048])]))],
+        AddArchiveBudgets {
+            max_extracted_bytes: 1024,
+            ..AddArchiveBudgets::default()
+        },
+    )
+    .expect_err("max_extracted_bytes must reject");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    let err = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD a.tar /out/\n",
+        &[("/a.tar", &tar_bytes(&[("long_component_name.txt", b"x")]))],
+        AddArchiveBudgets {
+            max_name_bytes: 8,
+            ..AddArchiveBudgets::default()
+        },
+    )
+    .expect_err("max_name_bytes must reject");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    let err = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD a.tar /out/\n",
+        &[("/a.tar", &tar_bytes(&[("a/b/c/d.txt", b"x")]))],
+        AddArchiveBudgets {
+            max_path_bytes: 10,
+            ..AddArchiveBudgets::default()
+        },
+    )
+    .expect_err("max_path_bytes must reject");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    // Path traversal `..` in entry path (crafted raw tar header since tar::Builder blocks `..`).
+    let mut raw_escape_tar = tar_bytes(&[("aa/escape.txt", b"pwn")]);
+    raw_escape_tar[0..2].copy_from_slice(b"..");
+    // Recompute tar header checksum at bytes 148..156.
+    raw_escape_tar[148..156].fill(b' ');
+    let cksum: u32 = raw_escape_tar[..512].iter().map(|&b| u32::from(b)).sum();
+    let cksum_str = format!("{cksum:06o}\0 ");
+    raw_escape_tar[148..156].copy_from_slice(cksum_str.as_bytes());
+    let err = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD esc.tar /out/\n",
+        &[("/esc.tar", &raw_escape_tar)],
+        AddArchiveBudgets::default(),
+    )
+    .expect_err("path traversal '..' must be rejected");
+    assert!(matches!(err, ImageError::InvalidArchive(_)), "{err:?}");
+
+    // 3. Named ADD archive collision & deterministic source ordering:
+    //    `a.tar` unpacks `from_tar.txt` and `shared.txt` ("tar"); `dir/` contains `dir/a.tar`
+    //    ("plain-dir-file") and `dir/shared.txt` ("dir").
+    let archive_a = tar_bytes(&[("from_tar.txt", b"from-tar"), ("shared.txt", b"tar")]);
+    let collision_files: [(&str, &[u8]); 4] = [
+        ("/a.tar", &archive_a),
+        ("/dir/a.tar", b"plain-dir-file"),
+        ("/dir/shared.txt", b"dir"),
+        ("/other/a.tar", b"plain-other-file"),
+    ];
+
+    // `ADD a.tar dir/ /out/`: `a.tar` unpacks first (NOT silently replaced by `dir/a.tar`),
+    // then `dir/` writes `/out/a.tar` and overwrites `/out/shared.txt`.
+    let r_first = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD a.tar dir/ /out/\n",
+        &collision_files,
+        AddArchiveBudgets::default(),
+    )
+    .expect("ADD a.tar dir/ /out/");
+    assert_eq!(read_path(&r_first, &mem, "/out/from_tar.txt"), b"from-tar");
+    assert_eq!(read_path(&r_first, &mem, "/out/a.tar"), b"plain-dir-file");
+    assert_eq!(read_path(&r_first, &mem, "/out/shared.txt"), b"dir");
+
+    // `ADD dir/ a.tar /out/`: `dir/` copies first, then `a.tar` unpacks and overwrites
+    // `/out/shared.txt` while `/out/a.tar` remains.
+    let r_second = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD dir/ a.tar /out/\n",
+        &collision_files,
+        AddArchiveBudgets::default(),
+    )
+    .expect("ADD dir/ a.tar /out/");
+    assert_eq!(read_path(&r_second, &mem, "/out/from_tar.txt"), b"from-tar");
+    assert_eq!(read_path(&r_second, &mem, "/out/a.tar"), b"plain-dir-file");
+    assert_eq!(read_path(&r_second, &mem, "/out/shared.txt"), b"tar");
+
+    // `ADD a.tar other/a.tar /out/`: named archive `a.tar` unpacks AND plain `other/a.tar` is
+    // copied to `/out/a.tar`.
+    let r_named_pair = build_with_budgets(
+        &mem,
+        "FROM scratch\nADD a.tar other/a.tar /out/\n",
+        &collision_files,
+        AddArchiveBudgets::default(),
+    )
+    .expect("ADD a.tar other/a.tar /out/");
+    assert_eq!(
+        read_path(&r_named_pair, &mem, "/out/from_tar.txt"),
+        b"from-tar"
+    );
+    assert_eq!(
+        read_path(&r_named_pair, &mem, "/out/a.tar"),
+        b"plain-other-file"
     );
 }
