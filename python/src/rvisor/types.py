@@ -279,6 +279,7 @@ class SandboxInfo:
 
     job_id: str
     state: str
+    runtime: JobRuntime | None = None
     worker_id: int | None = None
     attempt: int | None = None
     epoch: int | None = None
@@ -336,6 +337,14 @@ class SandboxInfo:
         job_id = validate_job_id(raw_id)
         state = _opt_str(data, "state") or "unknown"
 
+        raw_runtime = data.get("runtime")
+        if raw_runtime is None:
+            runtime = None
+        elif not isinstance(raw_runtime, str):
+            raise ValueError(f"invalid runtime {raw_runtime!r} (expected string)")
+        else:
+            runtime = JobRuntime.coerce(raw_runtime)
+
         tier_raw = _opt_str(data, "tier")
         tier = JobTier.coerce(tier_raw) if tier_raw else None
 
@@ -357,6 +366,7 @@ class SandboxInfo:
         return cls(
             job_id=job_id,
             state=state,
+            runtime=runtime,
             worker_id=_opt_int(data, "worker_id"),
             attempt=_opt_int(data, "attempt"),
             epoch=_opt_int(data, "epoch"),
@@ -383,6 +393,8 @@ class SandboxInfo:
             "job_id": self.job_id,
             "state": self.state,
         }
+        if self.runtime is not None:
+            out["runtime"] = self.runtime.value
         if self.worker_id is not None:
             out["worker_id"] = self.worker_id
         if self.attempt is not None:
@@ -422,6 +434,11 @@ class WorkerInfo:
     arch: str | None = None
     reclaimable: bool | None = None
     draining: bool | None = None
+    region_id: str | None = None
+    az_id: str | None = None
+    vpc_id: str | None = None
+    cpus: int | None = None
+    mem_mb: int | None = None
     cpu_millis_total: int | None = None
     cpu_millis_available: int | None = None
     memory_mib_total: int | None = None
@@ -448,6 +465,11 @@ class WorkerInfo:
             arch=_opt_str(data, "arch"),
             reclaimable=_opt_bool(data, "reclaimable"),
             draining=_opt_bool(data, "draining"),
+            region_id=_opt_str(data, "region_id") or None,
+            az_id=_opt_str(data, "az_id") or None,
+            vpc_id=_opt_str(data, "vpc_id") or None,
+            cpus=_opt_int(data, "cpus"),
+            mem_mb=_opt_int(data, "mem_mb"),
             cpu_millis_total=_opt_int(data, "cpu_millis_total", "cpu_millis"),
             cpu_millis_available=_opt_int(data, "cpu_millis_available"),
             memory_mib_total=_opt_int(data, "memory_mib_total", "memory_mib"),

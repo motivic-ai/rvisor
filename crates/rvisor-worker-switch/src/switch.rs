@@ -163,6 +163,12 @@ pub trait EgressUplink: Send + Sync {
     /// `job_id` left this switch (unregistered or moved out). Same calling rules as `send`;
     /// no `send` for `job_id` follows unless it registers again.
     fn sandbox_removed(&self, job_id: JobId);
+
+    /// Whether the uplink is alive and accepting frames. While `false`, the switch drops
+    /// egress frames and counts them in [`SwitchStats::egress_uplink_down_drops`].
+    fn is_running(&self) -> bool {
+        true
+    }
 }
 
 /// The return half of an [`EgressUplink`], implemented by [`Switch`].
@@ -426,6 +432,8 @@ pub struct SwitchStats {
     pub egress_forwarded_datagrams: u64,
     /// Frames handed to the [`EgressUplink`].
     pub egress_uplink_frames: u64,
+    /// Frames dropped because the attached [`EgressUplink`] was not running.
+    pub egress_uplink_down_drops: u64,
     /// Frames the uplink returned that reached a sandbox's NIC.
     pub egress_return_frames: u64,
     /// Frames the uplink returned for a sandbox that is not registered.
@@ -469,6 +477,8 @@ struct LocalSandbox {
     epoch: PlacementEpoch,
     ipv6: Ipv6Addr,
     lease_deadline_ms: u64,
+    /// Whether the attached [`EgressUplink`] has already been told this sandbox's lease expired.
+    lease_expired_notified: bool,
     egress_blocks: Vec<EgressBlock>,
     dedicated_ingress_ips: Vec<DedicatedIngressIp>,
     policy_engine: SandboxPolicyEngine,
@@ -768,6 +778,7 @@ impl Switch {
             epoch: reg.epoch,
             ipv6,
             lease_deadline_ms: reg.lease_deadline_ms,
+            lease_expired_notified: false,
             egress_blocks: reg.egress_blocks,
             dedicated_ingress_ips: reg.dedicated_ingress_ips,
             policy_engine,
@@ -852,13 +863,47 @@ impl Switch {
         job_id: JobId,
         new_deadline_ms: u64,
     ) -> Result<(), SwitchError> {
+        let now = self.clock.now_ms();
         let mut st = self.state.lock().unwrap();
         let sb = st
             .sandboxes
             .get_mut(&job_id)
             .ok_or(SwitchError::SandboxNotFound(job_id))?;
         sb.lease_deadline_ms = new_deadline_ms;
+        if now >= new_deadline_ms {
+            if !sb.lease_expired_notified {
+                sb.lease_expired_notified = true;
+                self.uplink_sandbox_removed(job_id);
+            }
+        } else {
+            sb.lease_expired_notified = false;
+            if new_deadline_ms < u64::MAX && self.egress_uplink.get().is_some() {
+                let _ = self.waker.wake();
+            }
+        }
         Ok(())
+    }
+
+    /// Notify the attached [`EgressUplink`] about any sandbox whose lease has expired, and return
+    /// how long until the earliest remaining finite lease expires.
+    fn notify_expired_leases(&self, st: &mut SwitchState, now: u64) -> Option<Duration> {
+        let uplink = self.egress_uplink.get()?;
+        let mut earliest: Option<u64> = None;
+        for sb in st.sandboxes.values_mut() {
+            if sb.lease_deadline_ms == u64::MAX {
+                continue;
+            }
+            if now >= sb.lease_deadline_ms {
+                if !sb.lease_expired_notified {
+                    sb.lease_expired_notified = true;
+                    uplink.sandbox_removed(sb.job_id);
+                }
+            } else {
+                earliest =
+                    Some(earliest.map_or(sb.lease_deadline_ms, |e| e.min(sb.lease_deadline_ms)));
+            }
+        }
+        earliest.map(|d| Duration::from_millis(d.saturating_sub(now)))
     }
 
     /// Export a sandbox's learned DNS allowances and remembered flow verdicts.
@@ -1177,6 +1222,7 @@ impl Switch {
             epoch: reg.epoch,
             ipv6,
             lease_deadline_ms: reg.lease_deadline_ms,
+            lease_expired_notified: false,
             egress_blocks: reg.egress_blocks,
             dedicated_ingress_ips: reg.dedicated_ingress_ips,
             policy_engine,
@@ -1227,16 +1273,21 @@ impl Switch {
         let mut has_polled = true;
         let mut polled_full = false;
         let mut spin_until: Option<Instant> = None;
+        let mut next_lease_wait: Option<Duration> = None;
 
         while !self.stop.load(Ordering::Acquire) {
             let idle = ready.is_empty()
                 && !tunnel_ready
                 && !polled_full
                 && !spin_until.is_some_and(|t| Instant::now() < t);
-            let timeout = match (idle, has_polled) {
-                (false, _) => Some(Duration::ZERO),
-                (true, true) => Some(POLLED_PORT_INTERVAL),
-                (true, false) => None,
+            let timeout = if !idle {
+                Some(Duration::ZERO)
+            } else {
+                let base = has_polled.then_some(POLLED_PORT_INTERVAL);
+                match (base, next_lease_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
             };
             if let Err(e) = poll.poll(&mut events, timeout)
                 && e.kind() != std::io::ErrorKind::Interrupted
@@ -1267,6 +1318,7 @@ impl Switch {
                     }
                 }
                 has_polled = self.tunnel_polled || !st.polled.is_empty();
+                next_lease_wait = self.notify_expired_leases(st, self.clock.now_ms());
             }
             let (mut work, full) = self.service_tx(&mut ready);
             polled_full = full;
@@ -1341,6 +1393,7 @@ impl Switch {
                 );
             }
             st.stats.lease_fenced_drops += fenced_drops;
+            let _ = self.notify_expired_leases(&mut st, now);
         }
         self.process_tx_batches(drained_batches, now)
     }
@@ -1774,6 +1827,10 @@ impl Switch {
             match decision {
                 EgressDecision::Allow(pkts) => {
                     if let Some(uplink) = self.egress_uplink.get() {
+                        if !uplink.is_running() {
+                            st.stats.egress_uplink_down_drops += pkts.len() as u64;
+                            return;
+                        }
                         st.stats.egress_uplink_frames += pkts.len() as u64;
                         for pkt in pkts {
                             let mut header = frame.header;

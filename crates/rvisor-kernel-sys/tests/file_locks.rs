@@ -1124,3 +1124,28 @@ fn ofd_getlk_with_unlck_reports_the_description_s_own_lock() {
         assert_eq!(a.lk(fa, F_GETLK, UN, 0, 0), err(Errno::EINVAL));
     }
 }
+
+#[test]
+fn edeadlk_on_posix_ofd_posix_cycle() {
+    for arch in ARCHES {
+        let sb = Sandbox::new();
+        let (mut a, mut b) = (sb.process(arch), sb.process(arch));
+        let fa = a.open("/f", O_RDWR);
+        let fb = b.open("/f", O_RDWR);
+        let b_task = b.task;
+        // `a` holds a POSIX write lock on [0, 1); `fb` holds an OFD write lock on [1, 2).
+        assert_eq!(a.lk(fa, F_SETLK, WR, 0, 1), OK);
+        assert_eq!(b.lk(fb, F_OFD_SETLK, WR, 1, 1), OK);
+        thread::scope(|s| {
+            // `fb` blocks in F_OFD_SETLKW on [0, 1), waiting on `a`'s POSIX lock.
+            let h = s.spawn(|| b.lk(fb, F_OFD_SETLKW, WR, 0, 1));
+            wait_parked(&sb.tasks, b_task);
+            // `a` calls POSIX F_SETLKW on [1, 2), conflicting with `fb`'s OFD lock.
+            // Linux follows POSIX -> OFD -> POSIX and returns EDEADLK to the POSIX caller.
+            assert_eq!(a.lk(fa, F_SETLKW, WR, 1, 1), err(EDEADLK));
+            // Unlocking [0, 1) lets `fb`'s blocked OFD lock succeed cleanly.
+            assert_eq!(a.lk(fa, F_SETLK, UN, 0, 1), OK);
+            assert_eq!(h.join().unwrap(), OK);
+        });
+    }
+}

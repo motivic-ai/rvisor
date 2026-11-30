@@ -727,6 +727,18 @@ fn handle_put_bucket_lifecycle(
             "Expected <LifecycleConfiguration> root element",
         );
     }
+    for exp_block in iter_xml_blocks(xml, "Expiration") {
+        let has_expired_dm = exp_block.contains("<ExpiredObjectDeleteMarker>");
+        let has_days_or_date = exp_block.contains("<Days>") || exp_block.contains("<Date>");
+        if has_expired_dm && has_days_or_date {
+            return MockHttpResponse::xml_error(
+                400,
+                "Bad Request",
+                "InvalidArgument",
+                "ExpiredObjectDeleteMarker cannot be specified with Days or Date in the same Expiration element",
+            );
+        }
+    }
     let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
     let Some(bucket) = buckets.get_mut(bucket_name) else {
         return MockHttpResponse::xml_error(404, "Not Found", "NoSuchBucket", "Bucket not found");

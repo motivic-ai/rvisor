@@ -20,8 +20,9 @@ use tar::{Archive, EntryType};
 use crate::dockerfile::DockerIgnore;
 use crate::error::ImageError;
 use crate::format::{
-    ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, InodeKind,
-    MAX_NAME_LEN, MAX_PATH_LEN, MODE_PERM_MASK, ROOT_INODE_ID,
+    ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, ImageXattr,
+    InodeKind, MAX_NAME_LEN, MAX_PATH_LEN, MAX_TOTAL_XATTR_BYTES_PER_IMAGE, MAX_XATTRS_PER_INODE,
+    MODE_PERM_MASK, ROOT_INODE_ID, validate_xattr_name, validate_xattr_value,
 };
 use crate::json::JsonValue;
 use crate::reader::{MAX_SYMLINK_DEPTH, ResolvedExtent};
@@ -387,7 +388,7 @@ impl<R: Read> Read for LimitedReader<'_, R> {
 }
 
 /// Count one more tar entry against `max`, refusing the one that goes over it.
-fn count_entry(count: &mut u64, max: u64, what: &str) -> Result<(), ImageError> {
+pub(crate) fn count_entry(count: &mut u64, max: u64, what: &str) -> Result<(), ImageError> {
     *count += 1;
     if *count > max {
         return Err(ImageError::InvalidArchive(format!(
@@ -700,6 +701,7 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
         rdev_major: 0,
         rdev_minor: 0,
         body: NodeBody::Regular(FileContent::InMemory(bytes.to_vec())),
+        xattrs: Vec::new(),
     })?;
     tree.insert_entry(parent_id, file_name.clone(), node_id, 1)?;
 
@@ -1267,7 +1269,7 @@ impl<R: Read> Read for MaybeGzipReader<R> {
 
 const ROOT_NODE_IDX: usize = 0;
 
-enum FileContent {
+pub(crate) enum FileContent {
     InMemory(Vec<u8>),
     Stored { size: u64, slices: Vec<BlobSlice> },
 }
@@ -1282,29 +1284,30 @@ impl FileContent {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct DirSlot {
+pub(crate) struct DirSlot {
     node: usize,
     created_layer: u32,
     touched_layer: u32,
 }
 
-enum NodeBody {
+pub(crate) enum NodeBody {
     Directory(BTreeMap<Vec<u8>, DirSlot>),
     Regular(FileContent),
     Symlink(Vec<u8>),
     Special,
 }
 
-struct Node {
-    kind: InodeKind,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    mtime_sec: i64,
-    mtime_nsec: u32,
-    rdev_major: u32,
-    rdev_minor: u32,
-    body: NodeBody,
+pub(crate) struct Node {
+    pub(crate) kind: InodeKind,
+    pub(crate) mode: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: u32,
+    pub(crate) rdev_major: u32,
+    pub(crate) rdev_minor: u32,
+    pub(crate) body: NodeBody,
+    pub(crate) xattrs: Vec<ImageXattr>,
 }
 
 pub(crate) struct TreeState {
@@ -1325,6 +1328,7 @@ impl TreeState {
             rdev_major: 0,
             rdev_minor: 0,
             body: NodeBody::Directory(BTreeMap::new()),
+            xattrs: Vec::new(),
         };
         Self {
             nodes: vec![root],
@@ -1333,7 +1337,7 @@ impl TreeState {
         }
     }
 
-    fn alloc_node(&mut self, node: Node) -> Result<usize, ImageError> {
+    pub(crate) fn alloc_node(&mut self, node: Node) -> Result<usize, ImageError> {
         if self.nodes.len() >= self.max_inodes as usize {
             return Err(ImageError::InvalidArchive(format!(
                 "image exceeds max_total_inodes budget of {}",
@@ -1356,10 +1360,11 @@ impl TreeState {
             rdev_major: 0,
             rdev_minor: 0,
             body: NodeBody::Directory(BTreeMap::new()),
+            xattrs: Vec::new(),
         })
     }
 
-    fn insert_entry(
+    pub(crate) fn insert_entry(
         &mut self,
         dir_idx: usize,
         name: Vec<u8>,
@@ -1395,7 +1400,7 @@ impl TreeState {
     /// directory (supporting usrmerge images where `/lib -> usr/lib`), and replaces non-directory
     /// intermediate nodes (e.g. a file overwritten by a directory subtree in a later layer) with
     /// fresh directories.
-    fn ensure_parent_dir(
+    pub(crate) fn ensure_parent_dir(
         &mut self,
         components: &[Vec<u8>],
         layer: u32,
@@ -1658,6 +1663,7 @@ impl TreeState {
                     root.gid = meta.gid;
                     root.mtime_sec = meta.mtime_sec;
                     root.mtime_nsec = meta.mtime_nsec;
+                    root.xattrs = meta.xattrs;
                     continue;
                 }
                 return Err(ImageError::InvalidArchive(
@@ -1705,6 +1711,7 @@ impl TreeState {
                         node.gid = meta.gid;
                         node.mtime_sec = meta.mtime_sec;
                         node.mtime_nsec = meta.mtime_nsec;
+                        node.xattrs = meta.xattrs;
                         if let NodeBody::Directory(children) = &mut self.nodes[parent_dir].body
                             && let Some(slot) = children.get_mut(name)
                         {
@@ -1721,6 +1728,7 @@ impl TreeState {
                             rdev_major: 0,
                             rdev_minor: 0,
                             body: NodeBody::Directory(BTreeMap::new()),
+                            xattrs: meta.xattrs,
                         })?;
                         self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx)?;
                     }
@@ -1738,6 +1746,7 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Regular(content),
+                        xattrs: meta.xattrs,
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -1759,6 +1768,7 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Symlink(target),
+                        xattrs: meta.xattrs,
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -1801,6 +1811,7 @@ impl TreeState {
                         rdev_major: major,
                         rdev_minor: minor,
                         body: NodeBody::Special,
+                        xattrs: meta.xattrs,
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -1815,6 +1826,7 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Special,
+                        xattrs: meta.xattrs,
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -1919,11 +1931,30 @@ impl TreeState {
         let mut extents: Vec<ImageExtent> = Vec::new();
         let mut string_pool: Vec<u8> = Vec::new();
         let mut string_intern: HashMap<&[u8], u32> = HashMap::new();
+        let mut xattrs: BTreeMap<ImageInodeId, Vec<ImageXattr>> = BTreeMap::new();
+        let mut total_xattr_bytes = 0usize;
 
         for (ino_idx, &node_idx) in ordered_nodes.iter().enumerate() {
             let node = &self.nodes[node_idx];
             let id = ImageInodeId((ino_idx + 1) as u32);
             let nlink = nlinks[ino_idx];
+
+            if !node.xattrs.is_empty() {
+                for x in &node.xattrs {
+                    total_xattr_bytes = total_xattr_bytes
+                        .checked_add(x.name.len())
+                        .and_then(|n| n.checked_add(x.value.len()))
+                        .ok_or_else(|| {
+                            ImageError::InvalidFormat("total xattr byte count overflow".into())
+                        })?;
+                    if total_xattr_bytes > MAX_TOTAL_XATTR_BYTES_PER_IMAGE {
+                        return Err(ImageError::InvalidArchive(format!(
+                            "total xattr bytes {total_xattr_bytes} exceeds MAX_TOTAL_XATTR_BYTES_PER_IMAGE ({MAX_TOTAL_XATTR_BYTES_PER_IMAGE})"
+                        )));
+                    }
+                }
+                xattrs.insert(id, node.xattrs.clone());
+            }
 
             let (size, data_start, data_len) = match &node.body {
                 NodeBody::Directory(children) => {
@@ -2013,6 +2044,7 @@ impl TreeState {
             dirents,
             extents,
             string_pool,
+            xattrs,
         };
         let envelope = index.to_envelope()?;
         let (image_id, _) = store.put_index(&envelope)?;
@@ -2129,13 +2161,14 @@ fn intern_bytes<'a>(
 // Tar Metadata & Streaming Helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TarMeta {
     mode: u32,
     uid: u32,
     gid: u32,
     mtime_sec: i64,
     mtime_nsec: u32,
+    xattrs: Vec<ImageXattr>,
 }
 
 /// One filesystem mutation extracted from an OCI/Docker tar layer with its file payloads already
@@ -2476,6 +2509,7 @@ impl TreeState {
                     root.gid = meta.gid;
                     root.mtime_sec = meta.mtime_sec;
                     root.mtime_nsec = meta.mtime_nsec;
+                    root.xattrs = meta.xattrs.clone();
                 }
                 LayerOp::OpaqueWhiteout { parents } => {
                     let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
@@ -2509,6 +2543,7 @@ impl TreeState {
                         node.gid = meta.gid;
                         node.mtime_sec = meta.mtime_sec;
                         node.mtime_nsec = meta.mtime_nsec;
+                        node.xattrs = meta.xattrs.clone();
                         if let NodeBody::Directory(children) = &mut self.nodes[parent_dir].body
                             && let Some(slot) = children.get_mut(name)
                         {
@@ -2525,6 +2560,7 @@ impl TreeState {
                             rdev_major: 0,
                             rdev_minor: 0,
                             body: NodeBody::Directory(BTreeMap::new()),
+                            xattrs: meta.xattrs.clone(),
                         })?;
                         self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx)?;
                     }
@@ -2550,6 +2586,7 @@ impl TreeState {
                             size: *size,
                             slices: slices.clone(),
                         }),
+                        xattrs: meta.xattrs.clone(),
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -2570,6 +2607,7 @@ impl TreeState {
                         rdev_major: 0,
                         rdev_minor: 0,
                         body: NodeBody::Symlink(target.clone()),
+                        xattrs: meta.xattrs.clone(),
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -2610,6 +2648,7 @@ impl TreeState {
                         rdev_major: *rdev_major,
                         rdev_minor: *rdev_minor,
                         body: NodeBody::Special,
+                        xattrs: meta.xattrs.clone(),
                     })?;
                     self.insert_entry(parent_dir, name.clone(), node_id, layer_idx)?;
                 }
@@ -2634,12 +2673,32 @@ fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, I
         .unwrap_or(0);
     let mut mtime_sec = header.mtime().unwrap_or(0) as i64;
     let mut mtime_nsec = 0u32;
+    let mut xattrs_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
     if let Ok(Some(exts)) = entry.pax_extensions() {
         for ext_res in exts {
             let Ok(ext) = ext_res else {
                 continue;
             };
+            let key_bytes = ext.key_bytes();
+            if let Some(xattr_name) = key_bytes
+                .strip_prefix(b"SCHILY.xattr.")
+                .or_else(|| key_bytes.strip_prefix(b"LIBARCHIVE.xattr."))
+            {
+                let value_bytes = ext.value_bytes();
+                validate_xattr_name(xattr_name)
+                    .map_err(|e| ImageError::InvalidArchive(e.to_string()))?;
+                validate_xattr_value(value_bytes)
+                    .map_err(|e| ImageError::InvalidArchive(e.to_string()))?;
+                if !xattrs_map.contains_key(xattr_name) && xattrs_map.len() >= MAX_XATTRS_PER_INODE
+                {
+                    return Err(ImageError::InvalidArchive(format!(
+                        "tar entry has more than MAX_XATTRS_PER_INODE ({MAX_XATTRS_PER_INODE}) xattrs"
+                    )));
+                }
+                xattrs_map.insert(xattr_name.to_vec(), value_bytes.to_vec());
+                continue;
+            }
             let Ok(key) = ext.key() else {
                 continue;
             };
@@ -2668,12 +2727,18 @@ fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, I
         }
     }
 
+    let xattrs = xattrs_map
+        .into_iter()
+        .map(|(name, value)| ImageXattr { name, value })
+        .collect();
+
     Ok(TarMeta {
         mode,
         uid,
         gid,
         mtime_sec,
         mtime_nsec,
+        xattrs,
     })
 }
 
@@ -2770,7 +2835,7 @@ fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> 
 /// and the `.wh.` of a whiteout, refused before it is split so it costs no more than its bytes.
 const MAX_RAW_PATH_LEN: usize = MAX_PATH_LEN + 16;
 
-fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
+pub(crate) fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
     if raw.len() > MAX_RAW_PATH_LEN {
         return Err(ImageError::InvalidPath(format!(
             "path starting {:?} is longer than {MAX_RAW_PATH_LEN} bytes",
@@ -2801,7 +2866,9 @@ fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
 
 /// Refuse a name longer than [`MAX_NAME_LEN`] or an absolute path longer than [`MAX_PATH_LEN`]:
 /// the path an entry names, the target of a whiteout, the directory of an opaque whiteout.
-fn check_image_path<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Result<(), ImageError> {
+pub(crate) fn check_image_path<'a>(
+    parts: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), ImageError> {
     let mut len = 0;
     for part in parts {
         len += 1 + part.len();
@@ -2824,7 +2891,7 @@ fn split_path(joined: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn check_symlink_target(target: &[u8]) -> Result<(), ImageError> {
+pub(crate) fn check_symlink_target(target: &[u8]) -> Result<(), ImageError> {
     if target.len() > MAX_PATH_LEN {
         return Err(ImageError::InvalidPath(format!(
             "symlink target is longer than {MAX_PATH_LEN} bytes"
@@ -2837,7 +2904,7 @@ fn check_symlink_target(target: &[u8]) -> Result<(), ImageError> {
 // Host Directory Walk (`ingest_dir`)
 // ---------------------------------------------------------------------------
 
-fn read_host_dir_sorted(host_dir: &Path) -> Result<Vec<(Vec<u8>, PathBuf)>, ImageError> {
+pub(crate) fn read_host_dir_sorted(host_dir: &Path) -> Result<Vec<(Vec<u8>, PathBuf)>, ImageError> {
     let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
     for entry_res in fs::read_dir(host_dir)? {
         let entry = entry_res?;
@@ -2930,6 +2997,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 rdev_major: 0,
                 rdev_minor: 0,
                 body: NodeBody::Directory(BTreeMap::new()),
+                xattrs: Vec::new(),
             };
             apply_host_meta(&mut node, &meta);
             if normalize_owner {
@@ -2975,6 +3043,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 rdev_major: 0,
                 rdev_minor: 0,
                 body: NodeBody::Symlink(target),
+                xattrs: Vec::new(),
             };
             apply_host_meta(&mut node, &meta);
             if normalize_owner {
@@ -2995,6 +3064,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 rdev_major: 0,
                 rdev_minor: 0,
                 body: NodeBody::Regular(content),
+                xattrs: Vec::new(),
             };
             apply_host_meta(&mut node, &meta);
             if normalize_owner {
@@ -3013,6 +3083,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 rdev_major: major,
                 rdev_minor: minor,
                 body: NodeBody::Special,
+                xattrs: Vec::new(),
             };
             apply_host_meta(&mut node, &meta);
             if normalize_owner {
@@ -3034,7 +3105,7 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
     Ok(())
 }
 
-fn read_host_file_content<S: BlobStore + ?Sized>(
+pub(crate) fn read_host_file_content<S: BlobStore + ?Sized>(
     store: &S,
     path: &Path,
     size: u64,
@@ -3091,13 +3162,13 @@ fn read_host_file_content<S: BlobStore + ?Sized>(
 }
 
 #[cfg(unix)]
-fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+pub(crate) fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     s.as_bytes().to_vec()
 }
 
 #[cfg(not(unix))]
-fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+pub(crate) fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
     s.to_string_lossy().into_owned().into_bytes()
 }
 

@@ -17,12 +17,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
-    Attempt, CertificateMetadata, CreateMode, ExitReason, IssuedServiceToken, JobId, JobTier,
-    JsonObject, JsonValue, PlacementEpoch, PreemptionOutcome, RevokedServiceToken, SandboxExit,
-    SandboxInfo, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, SnapshotMode,
-    SnapshotResponse, TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex,
-    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_tier, parse_json,
-    parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    Attempt, CertificateMetadata, CreateMode, ExitReason, IssuedServiceToken, JobId, JobRuntime,
+    JobTier, JsonObject, JsonValue, PlacementEpoch, PreemptionOutcome, RevokedServiceToken,
+    SandboxExit, SandboxInfo, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope,
+    SnapshotMode, SnapshotResponse, TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex,
+    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -300,6 +300,11 @@ impl SimState {
             arch: Some(std::env::consts::ARCH.to_owned()),
             reclaimable: Some(false),
             draining: Some(false),
+            region_id: Some("local".to_owned()),
+            az_id: Some("local-a".to_owned()),
+            vpc_id: Some("vpc-local".to_owned()),
+            cpus: Some(4),
+            mem_mb: Some(4096),
             cpu_millis_total: Some(4000),
             cpu_millis_available: Some(4000u32.saturating_sub(active.saturating_mul(250))),
             memory_mib_total: Some(4096),
@@ -1521,6 +1526,7 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
 struct CreateFields {
     request_id: Option<String>,
     mode: CreateMode,
+    runtime: JobRuntime,
     job_id: Option<JobId>,
     manifest_digest: Option<String>,
     spec_digest: Option<String>,
@@ -1528,6 +1534,7 @@ struct CreateFields {
     image: Option<String>,
     tier: JobTier,
     preemption_outcome: PreemptionOutcome,
+    explicit_preemption_outcome: bool,
     cpu_millis: Option<u32>,
     memory_mib: Option<u32>,
     shape_class: Option<u32>,
@@ -1552,6 +1559,14 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         }
         if let Some(s) = obj.get("mode").and_then(JsonValue::as_str) {
             fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(v) = obj.get("runtime")
+            && !v.is_null()
+        {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
+            fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
         if let Some(s) = obj
             .get("job_id")
@@ -1581,6 +1596,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         }
         if let Some(s) = obj.get("preemption_outcome").and_then(JsonValue::as_str) {
             fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
+            fields.explicit_preemption_outcome = true;
         }
         fields.cpu_millis = obj
             .get("cpu_millis")
@@ -1605,6 +1621,9 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         if let Some(s) = kv.get("mode") {
             fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
         }
+        if let Some(s) = kv.get("runtime") {
+            fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
+        }
         if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
             fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
         }
@@ -1617,6 +1636,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         }
         if let Some(s) = kv.get("preemption_outcome") {
             fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
+            fields.explicit_preemption_outcome = true;
         }
         if let Some(s) = kv.get("cpu_millis") {
             fields.cpu_millis = Some(
@@ -1694,7 +1714,7 @@ fn handle_create_sandbox(
     state: &mut SimState,
     wants_json: bool,
 ) -> RawResponse {
-    let fields = match parse_create_fields(req) {
+    let mut fields = match parse_create_fields(req) {
         Ok(f) => f,
         Err(msg) => {
             return RawResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
@@ -1702,6 +1722,74 @@ fn handle_create_sandbox(
     };
     if let Some(resp) = refuse_unscheduled_tier(fields.tier, wants_json) {
         return resp;
+    }
+
+    let mut parsed_spec_digest = None;
+    if fields.runtime == JobRuntime::Bare {
+        if state.api_key.is_none() {
+            return RawResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden_runtime",
+                "runtime `bare` requires an admin API key",
+            );
+        }
+        if matches!(fields.mode, CreateMode::Resume) || fields.manifest_digest.is_some() {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "a `bare` job has no snapshot: it cannot be resumed or start from a manifest",
+            );
+        }
+        let Some(ref raw_spec) = fields.spec_digest else {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "a `bare` job needs `spec_digest` naming its cold-boot spec",
+            );
+        };
+        match parse_digest(raw_spec) {
+            Ok(d) if d == [0u8; 32] => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "a `bare` job needs `spec_digest` naming its cold-boot spec",
+                );
+            }
+            Ok(d) => parsed_spec_digest = Some(d),
+            Err(e) => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &e.to_string(),
+                );
+            }
+        }
+        if fields.explicit_preemption_outcome
+            && fields.preemption_outcome != PreemptionOutcome::Terminate
+        {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "a `bare` job cannot be moved or stopped: `preemption_outcome` is `terminate`",
+            );
+        }
+        fields.preemption_outcome = PreemptionOutcome::Terminate;
+    } else if let Some(ref raw_spec) = fields.spec_digest
+        && let Ok(d) = parse_digest(raw_spec)
+    {
+        parsed_spec_digest = Some(d);
     }
 
     let req_key = fields
@@ -1741,6 +1829,7 @@ fn handle_create_sandbox(
             let info = SandboxInfo {
                 job_id: id,
                 state: "running".to_owned(),
+                runtime: Some(fields.runtime),
                 worker_id: Some(1),
                 attempt: Some(Attempt(1)),
                 epoch: Some(PlacementEpoch(1)),
@@ -1750,7 +1839,7 @@ fn handle_create_sandbox(
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
                 region: None,
-                spec_digest: None,
+                spec_digest: parsed_spec_digest,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
@@ -2605,6 +2694,7 @@ fn handle_fork(
     let info = SandboxInfo {
         job_id: new_id,
         state: "running".to_owned(),
+        runtime: Some(JobRuntime::Rvisor),
         worker_id: Some(1),
         attempt: Some(Attempt(1)),
         epoch: Some(PlacementEpoch(1)),

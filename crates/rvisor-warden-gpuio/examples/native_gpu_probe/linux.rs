@@ -183,7 +183,7 @@ fn rm_hop(abi: &DriverAbi, rounds: usize, iters: usize) -> Result<(), String> {
             .rm_control(cmd)
             .ok_or(format!("control {cmd:#x} not in ABI"))?;
         let rvisor_warden_gpu::abi::IoctlKind::Simple { size } = spec.kind else {
-            return Err(format!("{} is not a flat control", spec.name));
+            return Err(format!("{} is not a flat control", spec.name()));
         };
         let hop_spec = |root: u32| HopSpec {
             request: nv::RM_CONTROL_REQUEST,
@@ -191,7 +191,7 @@ fn rm_hop(abi: &DriverAbi, rounds: usize, iters: usize) -> Result<(), String> {
             nested: Some((nv::NVOS54_PARAMS_AT, vec![0; size as usize])),
             status_at: Some(nv::NVOS54_STATUS_AT),
         };
-        let label = format!("RM_CONTROL({},{size}B)", spec.name);
+        let label = format!("RM_CONTROL({},{size}B)", spec.name());
         hop::measure(
             &label,
             rounds,
