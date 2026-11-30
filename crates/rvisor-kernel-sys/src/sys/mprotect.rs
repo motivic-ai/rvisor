@@ -15,6 +15,15 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let Ok(prot) = u32::try_from(args.args[2]) else {
         return Errno::EINVAL.into();
     };
+    // Linux `do_mprotect_pkey`: a length whose page-aligned end wraps is ENOMEM.
+    let page = ctx.mm.layout().page_size;
+    let wraps = len
+        .checked_next_multiple_of(page)
+        .and_then(|l| addr.checked_add(l))
+        .is_none_or(|end| end <= addr);
+    if len != 0 && addr.is_multiple_of(page) && wraps {
+        return Errno::ENOMEM.into();
+    }
     match ctx
         .mm
         .mprotect_abi(ctx.thread, ctx.address_space, addr, len, prot)

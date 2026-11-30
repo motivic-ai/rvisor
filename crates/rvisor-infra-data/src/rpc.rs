@@ -1,11 +1,13 @@
 //! [`DataService`] behind `rvisor_rpc::RvrpServer` (`RVRP` v2, method `0x1000 | opcode`).
 //! Not served by the binary yet: see `BENCHMARKS.md` (`RVDT` v1 vs `RVRP` v2).
 //!
-//! Hot calls run inline on the connection's event loop. Calls that may block (long-poll,
-//! durable, lock, future, catalog) are parked and run in arrival order on one worker thread
-//! per connection; once anything is queued, later calls queue behind it so a connection still
-//! executes its requests in order. Consecutive durable writes already queued share one
-//! group-commit wait (`DataService::dispatch_durable_burst`).
+//! Hot calls run inline on the connection's event loop. Burst-eligible writes flagged
+//! `FLAG_DURABLE` on the wire are parked on the connection thread and committed together in
+//! `flush_durable_batch` at the end of their read chunk, sharing one group-commit wait
+//! (`DataService::dispatch_durable_burst`); any other call commits them first. Other calls that
+//! may block (long-poll, lock, future, catalog, `durable_default` writes) are parked and run in
+//! arrival order on one worker thread per connection; once anything is queued, later calls
+//! queue behind it so a connection still executes its requests in order.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -292,20 +294,22 @@ impl ConnWorker {
                     let n = frames.len();
                     self.service
                         .dispatch_durable_burst(self.conn_id, &mut frames, &mut results);
+                    self.pending.fetch_sub(n, Ordering::AcqRel);
                     for (responder, (_, res)) in responders.drain(..).zip(results.drain(..)) {
                         finish(responder, res.as_deref().map_err(to_rpc_error));
                     }
-                    self.pending.fetch_sub(n, Ordering::AcqRel);
                     continue;
                 }
                 self.run_one(call, &mut out);
-                self.pending.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
 
+    /// Runs `call` and counts it off `pending` before replying, so a call the peer sends
+    /// after seeing the reply never finds it still queued.
     fn run_one(&self, call: Parked, out: &mut BinWriter) {
         if call.responder.is_cancelled() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             call.responder
                 .finish_err(RpcError::new(RpcStatus::Cancelled, "cancelled by peer"));
             return;
@@ -313,6 +317,7 @@ impl ConnWorker {
         self.running_stream.store(call.stream_id, Ordering::SeqCst);
         if self.stopping.load(Ordering::SeqCst) {
             self.running_stream.store(0, Ordering::SeqCst);
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             call.responder.finish_err(closed_err());
             return;
         }
@@ -325,6 +330,7 @@ impl ConnWorker {
             out,
         );
         self.running_stream.store(0, Ordering::SeqCst);
+        self.pending.fetch_sub(1, Ordering::AcqRel);
         finish(
             call.responder,
             res.map(|()| out.as_slice()).map_err(|e| to_rpc_error(&e)),
@@ -368,6 +374,52 @@ struct ConnLocal {
     out: BinWriter,
     req: Vec<u8>,
     worker: Option<Arc<ConnWorker>>,
+    burst: Vec<Parked>,
+    burst_bytes: usize,
+    frames: Vec<BufferedBurstFrame>,
+    responders: Vec<UnaryResponder>,
+    results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
+}
+
+impl ConnLocal {
+    /// Commit the durable writes parked on this connection thread with one group-commit
+    /// wait and finish their responders, in arrival order.
+    fn commit_burst(&mut self, service: &DataService) {
+        if self.burst.is_empty() {
+            return;
+        }
+        self.burst_bytes = 0;
+        for call in self.burst.drain(..) {
+            if call.responder.is_cancelled() {
+                call.responder
+                    .finish_err(RpcError::new(RpcStatus::Cancelled, "cancelled by peer"));
+            } else {
+                push_burst(call, &mut self.frames, &mut self.responders);
+            }
+        }
+        if self.frames.len() == 1 {
+            let f = self.frames.pop().expect("length checked");
+            let responder = self.responders.pop().expect("one per frame");
+            let (res, _) = service.dispatch_frame_for_conn(
+                self.conn_id,
+                f.hdr.opcode,
+                f.hdr.flags,
+                f.hdr.stream_id,
+                f.payload,
+                &mut self.out,
+            );
+            finish(
+                responder,
+                res.map(|()| self.out.as_slice())
+                    .map_err(|e| to_rpc_error(&e)),
+            );
+            return;
+        }
+        service.dispatch_durable_burst(self.conn_id, &mut self.frames, &mut self.results);
+        for (responder, (_, res)) in self.responders.drain(..).zip(self.results.drain(..)) {
+            finish(responder, res.as_deref().map_err(to_rpc_error));
+        }
+    }
 }
 
 impl Drop for ConnLocal {
@@ -387,7 +439,8 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1 << 32);
 /// [`RpcHandler`] exposing a [`DataService`] over `RVRP` v2.
 pub struct DataRpcHandler {
     service: Arc<DataService>,
-    inline_durable_writes: bool,
+    durable_on_worker: bool,
+    inline_ring_fetch: bool,
     workers: WorkerThreads,
 }
 
@@ -395,22 +448,41 @@ impl DataRpcHandler {
     pub fn new(service: Arc<DataService>) -> Self {
         Self {
             service,
-            inline_durable_writes: false,
+            durable_on_worker: false,
+            inline_ring_fetch: false,
             workers: Arc::default(),
         }
     }
 
-    /// Run burst-eligible durable writes inline on the event loop (blocking it for the
-    /// group-commit wait, one call at a time) instead of parking them. Measurement knob.
-    pub fn inline_durable_writes(mut self, inline: bool) -> Self {
-        self.inline_durable_writes = inline;
+    // Bench-only knobs for `tests/rvrp_bench.rs`; not for a served handler.
+
+    /// Park wire-durable burst writes on the connection worker, as before the flush hook,
+    /// instead of committing them in `flush_durable_batch`.
+    #[doc(hidden)]
+    pub fn durable_on_worker(mut self, on: bool) -> Self {
+        self.durable_on_worker = on;
+        self
+    }
+
+    /// Run `RingFetch` (including its long-poll wait) inline on the event loop, blocking the
+    /// connection until it returns, instead of parking it on the worker. A `CancelStream` on
+    /// the same connection cannot reach a fetch run this way.
+    #[doc(hidden)]
+    pub fn inline_ring_fetch(mut self, on: bool) -> Self {
+        self.inline_ring_fetch = on;
         self
     }
 
     fn parks(&self, opcode: Opcode, flags: u16, body: &[u8]) -> bool {
         self.service.may_block_or_slow_op(opcode, flags, body)
-            && !(self.inline_durable_writes
-                && self.service.is_durable_burst_candidate(opcode, flags, body))
+            && !(self.inline_ring_fetch && opcode == Opcode::RingFetch)
+    }
+
+    fn joins_burst(&self, opcode: Opcode, flags: u16, body: &[u8]) -> bool {
+        !self.durable_on_worker
+            && flags & FLAG_DURABLE != 0
+            && body.len() <= MAX_BURST_BYTES
+            && self.service.is_durable_burst_candidate(opcode, flags, body)
     }
 
     fn call(
@@ -443,12 +515,39 @@ impl DataRpcHandler {
                 out: BinWriter::with_capacity(64 * 1024),
                 req: Vec::with_capacity(64 * 1024),
                 worker: None,
+                burst: Vec::new(),
+                burst_bytes: 0,
+                frames: Vec::new(),
+                responders: Vec::new(),
+                results: Vec::new(),
             });
             let always_inline = matches!(opcode, Opcode::Ping | Opcode::CancelStream);
             let queued = conn
                 .worker
                 .as_ref()
                 .is_some_and(|w| w.pending.load(Ordering::Acquire) > 0);
+            // Wire-durable writes wait here for `flush_durable_batch`, which `RvrpServer` runs
+            // once their read chunk is parsed; the wire flag is what makes it run.
+            if !always_inline && !queued && self.joins_burst(opcode, flags, body) {
+                if conn.burst.len() == MAX_BURST_FRAMES
+                    || conn.burst_bytes + body.len() > MAX_BURST_BYTES
+                {
+                    conn.commit_burst(&self.service);
+                }
+                let responder = responder.park()?;
+                conn.burst_bytes += body.len();
+                conn.burst.push(Parked {
+                    opcode,
+                    flags,
+                    stream_id,
+                    payload: body.to_vec(),
+                    responder,
+                });
+                return Ok(UnaryAction::Pending);
+            }
+            if !always_inline {
+                conn.commit_burst(&self.service);
+            }
             if !always_inline && (queued || self.parks(opcode, flags, body)) {
                 let worker = conn.worker.get_or_insert_with(|| {
                     ConnWorker::spawn(Arc::clone(&self.service), conn.conn_id, &self.workers)
@@ -521,6 +620,15 @@ impl RpcHandler for DataRpcHandler {
         responder: &LazyResponder<'_>,
     ) -> Result<UnaryAction, RpcError> {
         self.call(ctx, req_body, reply_out, Some(responder))
+    }
+
+    fn flush_durable_batch(&self) -> Result<(), RpcError> {
+        CONN.with(|cell| {
+            if let Some(conn) = cell.borrow_mut().as_mut() {
+                conn.commit_burst(&self.service);
+            }
+        });
+        Ok(())
     }
 }
 
