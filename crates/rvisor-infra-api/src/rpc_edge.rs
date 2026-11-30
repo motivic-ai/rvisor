@@ -1374,6 +1374,7 @@ mod tests {
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
+            cron_triggers: crate::cron::CronTriggerStore::new(),
             membership: None,
             worker_rpc_timeout: Duration::from_secs(1),
             terminate_wait_timeout: Duration::from_secs(1),
