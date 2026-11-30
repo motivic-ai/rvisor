@@ -26,12 +26,12 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_frames::{ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{
-    FaultError, FaultResolution, FileBacking, FileExtentInit, MappingKind, MmError, MmManager,
-    PageInExtent,
+    FaultError, FaultResolution, FileBacking, FileExtentInit, MappingKind, MmConfig, MmError,
+    MmManager, PageInExtent,
 };
-use rvisor_kernel_table::{Handle, held_lock_count};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, TableSet, held_lock_count};
 
-use common::{GuestOp, MockPlatform, mock_host};
+use common::{GuestOp, MockPlatform, PlatformOpKind, mock_host};
 
 const PAGE_U64: u64 = PAGE_SIZE as u64;
 
@@ -1758,24 +1758,34 @@ fn f3_concurrent_lazy_backing_page_in_vs_truncate_and_write() {
 // =============================================================================
 
 type PlatformHookFn = Box<dyn Fn(SpaceId, GuestRange) -> bool + Send + Sync>;
+type DestroySpaceHookFn = Box<dyn Fn(SpaceId) -> bool + Send + Sync>;
 
 /// Delegating [`Platform`] wrapper around [`MockPlatform`] supporting deterministic
-/// `unmap` / `protect` hooks and injected `Platform::unmap` failures for audit tests.
+/// `unmap` / `protect` / `destroy_address_space` hooks and injected `Platform::unmap`
+/// failures for audit tests.
 struct HookPlatform {
     inner: Arc<MockPlatform>,
+    fail_next_maps: AtomicUsize,
     fail_next_unmaps: AtomicUsize,
     on_unmap: Mutex<Option<PlatformHookFn>>,
     on_protect: Mutex<Option<PlatformHookFn>>,
+    on_destroy_address_space: Mutex<Option<DestroySpaceHookFn>>,
 }
 
 impl HookPlatform {
     fn new(inner: Arc<MockPlatform>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            fail_next_maps: AtomicUsize::new(0),
             fail_next_unmaps: AtomicUsize::new(0),
             on_unmap: Mutex::new(None),
             on_protect: Mutex::new(None),
+            on_destroy_address_space: Mutex::new(None),
         })
+    }
+
+    fn set_fail_next_maps(&self, count: usize) {
+        self.fail_next_maps.store(count, Ordering::SeqCst);
     }
 
     fn set_fail_next_unmaps(&self, count: usize) {
@@ -1795,6 +1805,14 @@ impl HookPlatform {
     {
         *self.on_protect.lock().unwrap() = f.map(|cb| Box::new(cb) as PlatformHookFn);
     }
+
+    fn set_on_destroy_address_space<F>(&self, f: Option<F>)
+    where
+        F: Fn(SpaceId) -> bool + Send + Sync + 'static,
+    {
+        *self.on_destroy_address_space.lock().unwrap() =
+            f.map(|cb| Box::new(cb) as DestroySpaceHookFn);
+    }
 }
 
 impl Platform for HookPlatform {
@@ -1808,6 +1826,12 @@ impl Platform for HookPlatform {
         self.inner.new_address_space()
     }
     fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let cb = self.on_destroy_address_space.lock().unwrap().take();
+        if let Some(f) = cb
+            && !f(space)
+        {
+            *self.on_destroy_address_space.lock().unwrap() = Some(f);
+        }
         self.inner.destroy_address_space(space)
     }
     fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
@@ -1823,6 +1847,15 @@ impl Platform for HookPlatform {
         src: MapSource,
         prot: Prot,
     ) -> Result<(), PlatformError> {
+        let prev = self.fail_next_maps.load(Ordering::SeqCst);
+        if prev > 0
+            && self
+                .fail_next_maps
+                .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
         self.inner.map(space, at, src, prot)
     }
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
@@ -2079,7 +2112,8 @@ fn f3_audit2_rmap_stays_covered_across_platform_unmap() {
     assert!(mm.file_content_rmap_entries(fc1).unwrap().is_empty());
     mm.destroy_file_content(&thread, fc1).unwrap();
 
-    // Case B: destroy_address_space keeps PendingRmapUnpin alive across Platform::unmap.
+    // Case B: destroy_address_space keeps PendingRmapUnpin alive across
+    // Platform::destroy_address_space (until all guest mappings are revoked).
     let fc2 = mm
         .create_file_content_from_bytes(&thread, &[0x42u8; PAGE_SIZE])
         .unwrap();
@@ -2102,14 +2136,10 @@ fn f3_audit2_rmap_stays_covered_across_platform_unmap() {
     {
         let enter = Arc::clone(&enter2);
         let resume = Arc::clone(&resume2);
-        platform.set_on_unmap(Some(move |_space: SpaceId, range: GuestRange| {
-            if range.start == va2 {
-                enter.wait();
-                resume.wait();
-                true
-            } else {
-                false
-            }
+        platform.set_on_destroy_address_space(Some(move |_space: SpaceId| {
+            enter.wait();
+            resume.wait();
+            true
         }));
     }
     let mm_obs2 = Arc::clone(&mm);
@@ -3219,4 +3249,624 @@ fn f3_write_protect_address_space_freezes_clean_private_file_pages() {
     pool.release_range(frozen).unwrap();
     mm.destroy_address_space(&thread, as_h).unwrap();
     mm.destroy_file_content(&thread, fc).unwrap();
+}
+
+// =========================================================================
+// Resident contiguous file fault-around & destroy_address_space teardown tests
+// =========================================================================
+
+#[test]
+fn f3_file_fault_around_contiguous_single_map_and_lock_discipline() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 8,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    // 16 contiguous pages with distinct u64 per page.
+    let mut bytes = vec![0u8; 16 * PAGE_SIZE];
+    for p in 0..16u64 {
+        let off = (p as usize) * PAGE_SIZE;
+        bytes[off..off + 8].copy_from_slice(&(0x1000_0000u64 + p).to_le_bytes());
+    }
+    let fc = mm.create_file_content_from_bytes(&thread, &bytes).unwrap();
+
+    let base = 0x0000_0000_2000_0000u64; // aligned to 8 * 4 KiB
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            base,
+            16 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE).union(Prot::EXEC),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+    assert_eq!(va, base);
+    let _ = platform.take_events();
+
+    // Read fault on page 0 -> maps pages 0..8 in ONE Platform::map with READ|EXEC (no WRITE)
+    // and only AddressSpaceActive held (held_locks == 1, FileContent NOT held across map).
+    let res = mm.handle_fault(as_h, va, Access::READ).unwrap();
+    assert_eq!(
+        res,
+        FaultResolution::Mapped {
+            page_va: va,
+            installed_prot: Prot::READ.union(Prot::EXEC),
+        }
+    );
+    let map_events: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Map)
+        .collect();
+    assert_eq!(map_events.len(), 1);
+    assert_eq!(map_events[0].range, GuestRange::new(va, 8 * PAGE_U64));
+    assert_eq!(map_events[0].prot, Some(Prot::READ.union(Prot::EXEC)));
+    assert_eq!(map_events[0].held_locks, 1);
+
+    for p in 0..8u64 {
+        assert_eq!(
+            mm.installed_prot(as_h, va + p * PAGE_U64).unwrap(),
+            Some(Prot::READ.union(Prot::EXEC))
+        );
+        assert_eq!(
+            mm.read_guest_u64(as_h, va + p * PAGE_U64).unwrap(),
+            0x1000_0000u64 + p
+        );
+    }
+    // Page 8 is in the next aligned window and was NOT mapped yet.
+    assert_eq!(mm.installed_prot(as_h, va + 8 * PAGE_U64).unwrap(), None);
+
+    // Subsequent write to a fault-around page (page 5) breaks CoW without mutating FileContent.
+    let cow = mm
+        .handle_fault(as_h, va + 5 * PAGE_U64, Access::WRITE)
+        .unwrap();
+    assert_eq!(
+        cow,
+        FaultResolution::CowBroken {
+            page_va: va + 5 * PAGE_U64,
+            installed_prot: Prot::READ.union(Prot::WRITE).union(Prot::EXEC),
+        }
+    );
+    mm.write_guest_u64(as_h, va + 5 * PAGE_U64, 0xDEAD_BEEF)
+        .unwrap();
+    let mut fc_buf = [0u8; 8];
+    mm.read_file(fc, 5 * PAGE_U64, &mut fc_buf).unwrap();
+    assert_eq!(u64::from_le_bytes(fc_buf), 0x1000_0005u64);
+
+    // file_fault_around_pages = 1 restores strict single-page mapping.
+    let ts1 = TableSet::new(QuiescenceDomain::new());
+    let mm1 = MmManager::new(
+        &ts1,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 1,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let t1 = mm1.quiescence().register();
+    let as1 = mm1.create_address_space(&t1).unwrap();
+    let fc1 = mm1.create_file_content_from_bytes(&t1, &bytes).unwrap();
+    let va1 = mm1
+        .mmap_file(
+            &t1,
+            as1,
+            base,
+            16 * PAGE_U64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fc1,
+            0,
+        )
+        .unwrap();
+    let _ = platform.take_events();
+    mm1.handle_fault(as1, va1, Access::READ).unwrap();
+    let map1: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Map)
+        .collect();
+    assert_eq!(map1.len(), 1);
+    assert_eq!(map1[0].range, GuestRange::new(va1, PAGE_U64));
+    assert_eq!(mm1.installed_prot(as1, va1 + PAGE_U64).unwrap(), None);
+
+    mm1.destroy_address_space(&t1, as1).unwrap();
+    mm1.destroy_file_content(&t1, fc1).unwrap();
+    drop(mm1);
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn f3_file_fault_around_does_not_overfetch_lazy_backing() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    struct SinglePageCountingBacking {
+        calls: AtomicUsize,
+    }
+
+    impl FileBacking for SinglePageCountingBacking {
+        fn page_in(
+            &self,
+            file_page: u64,
+            pool: &ExtentPool,
+        ) -> Result<Option<PageInExtent>, MmError> {
+            assert_eq!(held_lock_count(), 0);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let slice = pool.alloc_extent(1)?;
+            let mut page = [0u8; PAGE_SIZE];
+            page[..8].copy_from_slice(&(0x5555_0000u64 + file_page).to_le_bytes());
+            pool.copy_to_guest(slice.extent, slice.byte_offset(), &page)
+                .map_err(|_| MmError::BackingIo)?;
+            Ok(Some(PageInExtent {
+                file_page_start: file_page,
+                slice,
+                cow_on_write: true,
+            }))
+        }
+    }
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 16,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    let backing = Arc::new(SinglePageCountingBacking {
+        calls: AtomicUsize::new(0),
+    });
+    let fc = mm
+        .create_file_content_with_backing(
+            &thread,
+            16 * PAGE_U64,
+            Arc::clone(&backing) as Arc<dyn FileBacking>,
+        )
+        .unwrap();
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0,
+            16 * PAGE_U64,
+            Prot::READ,
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    assert_eq!(backing.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mm.installed_prot(as_h, va + PAGE_U64).unwrap(), None);
+
+    mm.handle_fault(as_h, va + 4 * PAGE_U64, Access::READ)
+        .unwrap();
+    assert_eq!(backing.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(mm.read_guest_u64(as_h, va).unwrap(), 0x5555_0000);
+    assert_eq!(
+        mm.read_guest_u64(as_h, va + 4 * PAGE_U64).unwrap(),
+        0x5555_0004
+    );
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn f3_file_fault_around_clamps_to_file_size_and_preserves_sigbus() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 16,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    // 3 full pages + 17 bytes => 4 valid pages; map a 10-page VMA over it.
+    let file_len = 3 * PAGE_SIZE + 17;
+    let fc = mm
+        .create_file_content_from_bytes(&thread, &vec![0xABu8; file_len])
+        .unwrap();
+    let base = 0x0000_0000_2000_0000u64;
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            base,
+            10 * PAGE_U64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+    let _ = platform.take_events();
+
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    let map_events: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Map)
+        .collect();
+    assert_eq!(map_events.len(), 1);
+    assert_eq!(map_events[0].range, GuestRange::new(va, 4 * PAGE_U64));
+    for p in 0..4u64 {
+        assert_eq!(
+            mm.installed_prot(as_h, va + p * PAGE_U64).unwrap(),
+            Some(Prot::READ)
+        );
+    }
+    for p in 4..10u64 {
+        assert_eq!(mm.installed_prot(as_h, va + p * PAGE_U64).unwrap(), None);
+    }
+
+    // Faulting at page 4 (past file_size) MUST deliver SIGBUS / BUS_ADRERR.
+    let err = mm
+        .handle_fault(as_h, va + 4 * PAGE_U64, Access::READ)
+        .unwrap_err();
+    let si = err.to_siginfo().unwrap();
+    assert_eq!(si.signo, SIGBUS);
+    assert_eq!(si.code, BUS_ADRERR);
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn f3_file_fault_around_preserves_existing_cow_private_pages() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 8,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    let mut bytes = vec![0u8; 8 * PAGE_SIZE];
+    for p in 0..8u64 {
+        let off = (p as usize) * PAGE_SIZE;
+        bytes[off..off + 8].copy_from_slice(&(0x2222_0000u64 + p).to_le_bytes());
+    }
+    let fc = mm.create_file_content_from_bytes(&thread, &bytes).unwrap();
+    let base = 0x0000_0000_2000_0000u64;
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            base,
+            8 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    // CoW-break page 1 first with private data.
+    mm.handle_fault(as_h, va + PAGE_U64, Access::WRITE).unwrap();
+    mm.write_guest_u64(as_h, va + PAGE_U64, 0xCAFE_BABE_0001)
+        .unwrap();
+
+    // Fault page 0 -> clamped to [0, 1), never overwriting page 1!
+    let _ = platform.take_events();
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    let ev0: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Map)
+        .collect();
+    assert_eq!(ev0.len(), 1);
+    assert_eq!(ev0[0].range, GuestRange::new(va, PAGE_U64));
+
+    // Fault page 2 -> clamped to [2, 8), never overwriting page 1!
+    mm.handle_fault(as_h, va + 2 * PAGE_U64, Access::READ)
+        .unwrap();
+    let ev2: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Map)
+        .collect();
+    assert_eq!(ev2.len(), 1);
+    assert_eq!(
+        ev2[0].range,
+        GuestRange::new(va + 2 * PAGE_U64, 6 * PAGE_U64)
+    );
+
+    // Page 1 MUST keep its private CoW data and RW protection.
+    assert_eq!(
+        mm.installed_prot(as_h, va + PAGE_U64).unwrap(),
+        Some(Prot::READ.union(Prot::WRITE))
+    );
+    assert_eq!(
+        mm.read_guest_u64(as_h, va + PAGE_U64).unwrap(),
+        0xCAFE_BABE_0001
+    );
+    assert_eq!(mm.read_guest_u64(as_h, va).unwrap(), 0x2222_0000);
+    assert_eq!(
+        mm.read_guest_u64(as_h, va + 7 * PAGE_U64).unwrap(),
+        0x2222_0007
+    );
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn f3_file_fault_around_map_shared_ro_preserves_write_dirty_tracking() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 8,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    // Build an 8-page read-only / cow_on_write base extent (as in extentfs/base image).
+    let base_slice = pool.alloc_extent(8).unwrap();
+    for p in 0..8u64 {
+        pool.write_u64(base_slice.extent, p * PAGE_U64, 0x3333_0000u64 + p)
+            .unwrap();
+    }
+    let fc = mm
+        .create_file_content_from_extents(
+            &thread,
+            8 * PAGE_U64,
+            &[FileExtentInit {
+                file_page: 0,
+                slice: base_slice,
+                share_ref: true,
+                cow_on_write: true,
+            }],
+        )
+        .unwrap();
+    assert!(!mm.file_content_is_dirty(fc));
+
+    let base = 0x0000_0000_2000_0000u64;
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            base,
+            8 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+    let _ = platform.take_events();
+
+    // Read fault on page 0 -> maps all 8 pages READ-ONLY (no WRITE) in ONE Platform::map.
+    let res = mm.handle_fault(as_h, va, Access::READ).unwrap();
+    assert_eq!(
+        res,
+        FaultResolution::Mapped {
+            page_va: va,
+            installed_prot: Prot::READ,
+        }
+    );
+    let map_events: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Map)
+        .collect();
+    assert_eq!(map_events.len(), 1);
+    assert_eq!(map_events[0].range, GuestRange::new(va, 8 * PAGE_U64));
+    assert_eq!(map_events[0].prot, Some(Prot::READ));
+    assert!(!mm.file_content_is_dirty(fc));
+
+    // Subsequent write to fault-around page 5 triggers write-fault copy-up & dirty tracking!
+    let wres = mm
+        .handle_fault(as_h, va + 5 * PAGE_U64, Access::WRITE)
+        .unwrap();
+    assert_eq!(
+        wres,
+        FaultResolution::CowBroken {
+            page_va: va + 5 * PAGE_U64,
+            installed_prot: Prot::READ.union(Prot::WRITE),
+        }
+    );
+    assert!(mm.file_content_is_dirty(fc));
+    mm.write_guest_u64(as_h, va + 5 * PAGE_U64, 0x9999_5555)
+        .unwrap();
+    // Original base extent untouched!
+    assert_eq!(
+        pool.read_u64(base_slice.extent, 5 * PAGE_U64).unwrap(),
+        0x3333_0005
+    );
+    // FileContent page 5 has the new value!
+    let mut buf = [0u8; 8];
+    mm.read_file(fc, 5 * PAGE_U64, &mut buf).unwrap();
+    assert_eq!(u64::from_le_bytes(buf), 0x9999_5555);
+
+    pool.release_range(base_slice).unwrap();
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn f3_destroy_address_space_skips_per_run_unmap_and_leaks_zero_frames() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 4,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    let fc = mm
+        .create_file_content_from_bytes(&thread, &[0x77u8; 16 * PAGE_SIZE])
+        .unwrap();
+    let base = 0x0000_0000_2000_0000u64;
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            base,
+            16 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    // Fault multiple runs across the VMA.
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    mm.handle_fault(as_h, va + 8 * PAGE_U64, Access::READ)
+        .unwrap();
+    mm.handle_fault(as_h, va + 12 * PAGE_U64, Access::WRITE)
+        .unwrap();
+    let _ = platform.take_events();
+
+    // destroy_address_space tears down the platform space in one shot without per-run Platform::unmap!
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    let unmaps: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Unmap)
+        .collect();
+    assert!(
+        unmaps.is_empty(),
+        "destroy_address_space must not issue per-run Platform::unmap RPCs"
+    );
+    assert!(mm.file_content_rmap_entries(fc).unwrap().is_empty());
+
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn f3_file_fault_around_map_error_releases_shared_slice_with_zero_leaks() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let inner = MockPlatform::new_arm64_ptrace(host);
+    let platform = HookPlatform::new(inner);
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            file_fault_around_pages: 8,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    let fc = mm
+        .create_file_content_from_bytes(&thread, &[0x44u8; 8 * PAGE_SIZE])
+        .unwrap();
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0x0000_0000_2000_0000,
+            8 * PAGE_U64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    platform.set_fail_next_maps(1);
+    assert!(mm.handle_fault(as_h, va, Access::READ).is_err());
+    assert_eq!(mm.installed_prot(as_h, va).unwrap(), None);
+
+    // Retry succeeds cleanly and teardown leaks zero frames.
+    mm.handle_fault(as_h, va, Access::READ).unwrap();
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
 }
