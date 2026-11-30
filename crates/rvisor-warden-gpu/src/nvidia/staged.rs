@@ -12,11 +12,13 @@ use core::mem::{offset_of, size_of};
 
 use crate::abi::constants as c;
 use crate::abi::structs::{
-    Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixGetExportObjectInfoParams,
-    Nv0000CtrlOsUnixImportObjectFromFdParams, NvIoctlAllocOsEvent, NvIoctlCardInfo,
+    Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixExportObjectsToFdParams,
+    Nv0000CtrlOsUnixGetExportObjectInfoParams, Nv0000CtrlOsUnixImportObjectFromFdParams,
+    Nv0000CtrlOsUnixImportObjectsFromFdParams, NvIoctlAllocOsEvent, NvIoctlCardInfo,
     NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
-    NvIoctlRegisterFd, NvIoctlXfer, Nvos00Parameters, Nvos21Parameters, Nvos32Parameters,
-    Nvos34Parameters, Nvos54Parameters, Nvos55Parameters, Nvos56Parameters, Nvos64Parameters,
+    NvIoctlRegisterFd, NvIoctlXfer, NvUnixEvent, Nvos00Parameters, Nvos21Parameters,
+    Nvos30Parameters, Nvos32Parameters, Nvos34Parameters, Nvos39Parameters, Nvos41Parameters,
+    Nvos54Parameters, Nvos55Parameters, Nvos56Parameters, Nvos64Parameters,
     UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
     UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
@@ -24,7 +26,7 @@ use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{
     BrokerFdId, BrokerTransport, FdPatch, GuestFd, GuestFdTable, GuestMemory, PassthroughError,
-    PassthroughFd, StagedIoctl, VirtualDeviceKind, staged_nested_offset,
+    PassthroughFd, StagedBlock, StagedIoctl, VirtualDeviceKind, staged_nested_offset,
 };
 
 use super::{
@@ -45,6 +47,8 @@ pub(super) enum FdClass {
     Frontend,
     /// `/dev/nvidia-uvm`.
     Uvm,
+    /// `/dev/nvidia-caps/nvidia-cap<expected>` for a specific assigned MIG capability minor.
+    MigCap(u32),
 }
 
 /// `nv_ioctl_card_info_t[NV_MAX_DEVICES]`, the block `NV_ESC_CARD_INFO` carries.
@@ -182,12 +186,15 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         HandlerKind::FrontendRegisterFd
                             | HandlerKind::FrontendHasFd
                             | HandlerKind::RmAllocMemory
+                            | HandlerKind::RmAllocContextDma2
                             | HandlerKind::RmMapMemory
                             | HandlerKind::RmDupObject
+                            | HandlerKind::RmIdleChannels
                             | HandlerKind::RmVidHeapControl
                             | HandlerKind::RmControl
                             | HandlerKind::RmAlloc
                             | HandlerKind::RmFree
+                            | HandlerKind::RmGetEventData
                             | HandlerKind::FrontendNumaInfo
                             | HandlerKind::RmUpdateDeviceMappingInfo
                             | HandlerKind::RmUnmapMemory
@@ -245,6 +252,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                     )?;
                                     self.rm_alloc_memory(fd, request, addr, len, mem, fds)
                                 }
+                                HandlerKind::RmAllocContextDma2 => {
+                                    layout(Nvos39Parameters::C_NAME, Nvos39Parameters::SIZE)?;
+                                    self.rm_alloc_context_dma2(fd, request, addr, len, mem)
+                                }
                                 HandlerKind::RmMapMemory => {
                                     layout(
                                         NvIoctlNvos33ParametersWithFd::C_NAME,
@@ -255,6 +266,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 HandlerKind::RmDupObject => {
                                     layout(Nvos55Parameters::C_NAME, Nvos55Parameters::SIZE)?;
                                     self.rm_dup_object(fd, request, addr, len, mem)
+                                }
+                                HandlerKind::RmIdleChannels => {
+                                    layout(Nvos30Parameters::C_NAME, Nvos30Parameters::SIZE)?;
+                                    self.rm_idle_channels(fd, request, addr, len, mem)
+                                }
+                                HandlerKind::RmGetEventData => {
+                                    layout(Nvos41Parameters::C_NAME, Nvos41Parameters::SIZE)?;
+                                    self.rm_get_event_data(fd, request, addr, len, mem)
                                 }
                                 HandlerKind::RmVidHeapControl => {
                                     layout(Nvos32Parameters::C_NAME, Nvos32Parameters::SIZE)?;
@@ -442,6 +461,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }
             ),
             FdClass::Uvm => matches!(entry.device_kind, VirtualDeviceKind::NvidiaUvm),
+            FdClass::MigCap(expected) => matches!(
+                entry.device_kind,
+                VirtualDeviceKind::NvidiaCaps { cap_minor } if cap_minor == expected
+            ),
         };
         if !ok {
             return Err(invalid(format!(
@@ -796,6 +819,154 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         Ok(ret)
     }
 
+    /// `NV_ESC_RM_GET_EVENT_DATA` (`NVOS41_PARAMETERS` + nested `NvUnixEvent`).
+    /// gVisor `frontend.go` `rmGetEventData`.
+    fn rm_get_event_data<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        exact_frontend_len(request, len, Nvos41Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos41Parameters::from_bytes(&primary).map_err(abi_err)?;
+        if p.p_event.0 == 0 {
+            return Err(invalid("NV_ESC_RM_GET_EVENT_DATA: null pEvent".into()));
+        }
+        let event = read_guest(mem, p.p_event.0, NvUnixEvent::SIZE)?;
+        let p_event_off = offset_of!(Nvos41Parameters, p_event);
+        let mut block = StagedBlock::new(primary.clone());
+        let event_at = block.push(p_event_off, &event);
+        let ret = self.passthrough.dispatch_block(fd, request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        block.bytes[p_event_off..p_event_off + 8]
+            .copy_from_slice(&primary[p_event_off..p_event_off + 8]);
+        let out = Nvos41Parameters::from_bytes(&block.bytes[..len]).map_err(abi_err)?;
+        if out.status == 0 {
+            mem.write_bytes(
+                p.p_event.0,
+                &block.bytes[event_at..event_at + NvUnixEvent::SIZE],
+            )?;
+        }
+        mem.write_bytes(addr, &block.bytes[..len])?;
+        Ok(ret)
+    }
+
+    /// `NV_ESC_RM_ALLOC_CONTEXT_DMA2` (`NVOS39_PARAMETERS`).
+    /// `hObjectParent` is the root RM client handle (`hClient`).
+    fn rm_alloc_context_dma2<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        exact_frontend_len(request, len, Nvos39Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos39Parameters::from_bytes(&primary).map_err(abi_err)?;
+        self.precheck_new_object(p.h_object_parent.0, p.h_object_parent.0, p.h_object_new.0)?;
+        let mut block = StagedBlock::new(primary);
+        let ret = self.passthrough.dispatch_block(fd, request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        let out = Nvos39Parameters::from_bytes(&block.bytes).map_err(abi_err)?;
+        if out.status == 0 {
+            let new = out.h_object_new.0;
+            if let Err(e) = self.track_alloc(
+                p.h_object_parent.0,
+                p.h_object_parent.0,
+                new,
+                Some(RmObjectKind::GraphicsContext),
+                &[p.h_sub_device.0, p.h_memory.0],
+            ) {
+                self.free_untracked(fd, p.h_object_parent.0, new);
+                return Err(e);
+            }
+        }
+        mem.write_bytes(addr, &block.bytes)?;
+        Ok(ret)
+    }
+
+    /// `NV_ESC_RM_IDLE_CHANNELS` (`NVOS30_PARAMETERS`).
+    /// Stages optional `phClients`/`phDevices`/`phChannels` handle arrays and enforces
+    /// that every named RM client belongs to this sandbox.
+    fn rm_idle_channels<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        const MAX_IDLE_CHANNELS: usize = 4096;
+        exact_frontend_len(request, len, Nvos30Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos30Parameters::from_bytes(&primary).map_err(abi_err)?;
+        let num = p.num_channels as usize;
+        if num > MAX_IDLE_CHANNELS {
+            return Err(invalid(format!(
+                "NV_ESC_RM_IDLE_CHANNELS: numChannels {num} exceeds {MAX_IDLE_CHANNELS}"
+            )));
+        }
+        if p.h_client.0 != 0 {
+            self.require_client(p.h_client.0)?;
+        }
+        let ptr_fields = [
+            (offset_of!(Nvos30Parameters, ph_clients), p.ph_clients.0),
+            (offset_of!(Nvos30Parameters, ph_devices), p.ph_devices.0),
+            (offset_of!(Nvos30Parameters, ph_channels), p.ph_channels.0),
+        ];
+        let mut block = StagedBlock::new(primary.clone());
+        if num == 0 {
+            // Single-channel idle must target a client owned by this sandbox, never global.
+            if p.h_client.0 == 0 {
+                return Err(invalid(
+                    "NV_ESC_RM_IDLE_CHANNELS: hClient must be non-zero when numChannels is 0"
+                        .into(),
+                ));
+            }
+            for &(off, _) in &ptr_fields {
+                block.bytes[off..off + 8].fill(0);
+            }
+        } else {
+            if p.ph_clients.0 == 0 && p.h_client.0 == 0 {
+                return Err(invalid(
+                    "NV_ESC_RM_IDLE_CHANNELS: phClients or hClient must be non-zero".into(),
+                ));
+            }
+            let bytes = num * 4;
+            for &(off, ptr) in &ptr_fields {
+                if ptr == 0 {
+                    block.bytes[off..off + 8].fill(0);
+                    continue;
+                }
+                let buf = read_guest(mem, ptr, bytes)?;
+                if off == offset_of!(Nvos30Parameters, ph_clients) {
+                    for chunk in buf.as_chunks::<4>().0 {
+                        let client = u32::from_le_bytes(*chunk);
+                        self.require_client(client)?;
+                    }
+                }
+                block.push(off, &buf);
+            }
+        }
+        let ret = self.passthrough.dispatch_block(fd, request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        for &(off, _) in &ptr_fields {
+            block.bytes[off..off + 8].copy_from_slice(&primary[off..off + 8]);
+        }
+        mem.write_bytes(addr, &block.bytes[..len])?;
+        Ok(ret)
+    }
+
     /// Real-layout `NV_ESC_RM_CONTROL` (`NVOS54_PARAMETERS` + nested params). gVisor
     /// `frontend.go` `rmControl`, `rmControlSimple`, `ctrlHasFrontendFD`.
     #[allow(clippy::too_many_arguments)]
@@ -866,6 +1037,16 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         Nv0000CtrlOsUnixGetExportObjectInfoParams::SIZE,
                         offset_of!(Nv0000CtrlOsUnixGetExportObjectInfoParams, fd),
                     ),
+                    c::NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD => (
+                        Nv0000CtrlOsUnixExportObjectsToFdParams::C_NAME,
+                        Nv0000CtrlOsUnixExportObjectsToFdParams::SIZE,
+                        offset_of!(Nv0000CtrlOsUnixExportObjectsToFdParams, fd),
+                    ),
+                    c::NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD => (
+                        Nv0000CtrlOsUnixImportObjectsFromFdParams::C_NAME,
+                        Nv0000CtrlOsUnixImportObjectsFromFdParams::SIZE,
+                        offset_of!(Nv0000CtrlOsUnixImportObjectsFromFdParams, fd),
+                    ),
                     _ => return self.deny_control(addr, mem, &primary, p.cmd),
                 };
                 check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, sz)?;
@@ -898,6 +1079,29 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             return Err(invalid("NV_ESC_RM_CONTROL: null params".into()));
         }
         let nested = read_guest(mem, p.params.0, size)?;
+        if p.cmd == c::NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD {
+            let q =
+                Nv0000CtrlOsUnixExportObjectsToFdParams::from_bytes(&nested).map_err(abi_err)?;
+            if q.num_objects as usize > q.objects.len() || q.max_objects as usize > q.objects.len()
+            {
+                return Err(invalid(format!(
+                    "EXPORT_OBJECTS_TO_FD: numObjects {} / maxObjects {} exceeds {}",
+                    q.num_objects,
+                    q.max_objects,
+                    q.objects.len()
+                )));
+            }
+        } else if p.cmd == c::NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD {
+            let q =
+                Nv0000CtrlOsUnixImportObjectsFromFdParams::from_bytes(&nested).map_err(abi_err)?;
+            if q.num_objects as usize > q.objects.len() {
+                return Err(invalid(format!(
+                    "IMPORT_OBJECTS_FROM_FD: numObjects {} exceeds {}",
+                    q.num_objects,
+                    q.objects.len()
+                )));
+            }
+        }
         let fd_patch = match fd_field {
             Some(off) => {
                 let raw = i32::from_le_bytes(nested[off..off + 4].try_into().unwrap());
