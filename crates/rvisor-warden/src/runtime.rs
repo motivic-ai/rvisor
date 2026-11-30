@@ -1063,6 +1063,7 @@ impl RunningSandbox {
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
             guest_cpu,
         });
+        kernel.watch_itimers(thread_group);
         if let Some(trace) = syscall_trace_from_env() {
             kernel.set_syscall_trace(trace);
         }

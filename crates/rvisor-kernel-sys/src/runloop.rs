@@ -458,6 +458,8 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     // Load any initial or restored FP/SIMD state from the task's `TaskFpState`
     // column into the vCPU once before entering the execution loop.
     sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;
+    let task = owner.handle();
+    tasks.cpu_clock_start(task);
 
     loop {
         // 0. A sibling's `execve` killed this thread.
@@ -610,7 +612,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             ArchKind::Arm64 => {
                 let mut regs = tasks.general_regs(&owner).to_arch();
                 let mut plat_regs = arm64_to_platform_regs(regs);
-                let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+                let exit = tasks.in_user_mode(task, || {
+                    thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))
+                })?;
                 apply_platform_to_arm64_regs(&mut regs, &plat_regs);
                 tasks.store_general_regs(&mut owner, regs);
                 exit
@@ -618,7 +622,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             ArchKind::X86_64 => {
                 let regs = load_x86_64_general_regs(tasks, &owner);
                 let mut plat_regs = x86_64_to_platform_regs(regs);
-                let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+                let exit = tasks.in_user_mode(task, || {
+                    thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))
+                })?;
                 let out_regs = platform_to_x86_64_regs(&plat_regs);
                 store_x86_64_general_regs(tasks, &mut owner, out_regs);
                 exit

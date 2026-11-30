@@ -21,7 +21,7 @@ use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
 use rvisor_kernel_fs::{
     FdTable, LookupFlags, MountFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath,
-    PtySignalEvent, PtySignalSink, Vfs,
+    ProcProcessProvider, PtySignalEvent, PtySignalSink, Vfs,
 };
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
@@ -31,12 +31,13 @@ use rvisor_kernel_task::{
 };
 
 use crate::elf::{ElfImage, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf, load_elf64};
+use crate::itimer::ItimerTicker;
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::script::{self, BINPRM_BUF_SIZE, Shebang};
 use crate::sys::_fs::with_at;
 use crate::{
-    GuestMm, RunLoopError, RunLoopHooks, RunLoopStats, SyscallArgs, SyscallCtx, SyscallOutcome,
-    TaskExit, run_task_loop_with_services,
+    GuestMm, GuestMmProcView, RunLoopError, RunLoopHooks, RunLoopStats, SyscallArgs, SyscallCtx,
+    SyscallOutcome, TaskExit, run_task_loop_with_services,
 };
 
 pub const CSIGNAL: u64 = 0x0000_00ff;
@@ -98,6 +99,12 @@ pub struct NewTask {
 /// failure the task is handed back so the caller can discard it.
 pub trait TaskSpawner: Send + Sync {
     fn spawn(&self, kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask>;
+
+    /// Start a host thread running kernel housekeeping `f` (the interval-timer
+    /// ticker). `false` if this spawner provides none.
+    fn spawn_service(&self, _name: &'static str, _f: Box<dyn FnOnce() + Send>) -> bool {
+        false
+    }
 }
 
 /// Task to vCPU map used to kick guests out of [`Platform::run`].
@@ -205,6 +212,7 @@ pub struct Kernel {
     spawner: Arc<dyn TaskSpawner>,
     guest_cpu: rvisor_kernel_arch::CpuFeatures,
     vcpus: Arc<VcpuRegistry>,
+    itimers: Arc<ItimerTicker>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
     /// Thread group -> the thread running `execve` in it. Every other thread of
@@ -240,11 +248,27 @@ impl RunLoopHooks for TraceHooks<'_> {
 }
 
 impl Kernel {
+    /// Also starts the kernel ticker through the spawner; without one, CPU time is
+    /// read from the host clock and interval timers do not fire.
     pub fn new(cfg: KernelConfig) -> Arc<Self> {
         let vcpus = VcpuRegistry::new(Arc::clone(&cfg.platform));
         if let Some(vfs) = &cfg.vfs {
             let kick = Arc::new(PtyKick(Arc::downgrade(&vcpus)));
             vfs.pty_registry().set_signal_sink(Some(kick));
+            vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::downgrade(&cfg.mm))));
+        }
+        let itimers = Arc::<ItimerTicker>::default();
+        let (ticker, tasks, registry) = (
+            Arc::clone(&itimers),
+            Arc::clone(&cfg.tasks),
+            Arc::clone(&vcpus),
+        );
+        cfg.tasks.enable_coarse_cpu_clock();
+        if !cfg.spawner.spawn_service(
+            "rvisor-ticker",
+            Box::new(move || ticker.run(&tasks, &registry)),
+        ) {
+            cfg.tasks.disable_coarse_cpu_clock();
         }
         Arc::new(Self {
             platform: cfg.platform,
@@ -255,6 +279,7 @@ impl Kernel {
             spawner: cfg.spawner,
             guest_cpu: cfg.guest_cpu,
             vcpus,
+            itimers,
             vforks: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
             exec_count: AtomicUsize::new(0),
@@ -287,6 +312,13 @@ impl Kernel {
 
     pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
         &self.vcpus
+    }
+
+    /// `tg` armed an interval timer: have the ticker fire it.
+    pub fn watch_itimers(&self, tg: Handle<ThreadGroup>) {
+        if self.tasks.itimer_check_at(tg).is_some() {
+            self.itimers.watch(tg);
+        }
     }
 
     /// Sandbox-wide guest-visible CPU feature descriptor.
@@ -533,6 +565,9 @@ impl Kernel {
             tasks.exit_group_stop(thread_group, thread);
         }
         if res.was_last_in_group {
+            if let Some(vfs) = &self.vfs {
+                vfs.unregister_proc_process(res.tgid);
+            }
             if parent.is_valid() {
                 self.vcpus.kick_thread_group(tasks, parent);
             }
@@ -545,6 +580,7 @@ impl Kernel {
             }
             if is_init {
                 *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+                self.itimers.shutdown();
                 self.kill_all(thread);
             }
         }
@@ -596,6 +632,12 @@ impl Kernel {
     }
 }
 
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.itimers.shutdown();
+    }
+}
+
 /// Run one guest task to completion on the calling host thread and `vcpu`,
 /// then release its resources and publish its exit to its parent.
 pub fn run_guest_task(
@@ -622,6 +664,12 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    if let (Some(vfs), Some(ft)) = (&kernel.vfs, &files)
+        && let Some(meta) = kernel.tasks.task_meta(thread, handle)
+        && meta.tid == meta.tgid
+    {
+        vfs.register_proc_files(meta.tgid, ft);
+    }
     let tgid = kernel
         .tasks
         .thread_group_meta(thread, thread_group)
@@ -931,6 +979,14 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
         }
     };
     let tid = spawned.tid;
+    if flags & CLONE_THREAD == 0
+        && let Some(vfs) = &kernel.vfs
+        && let Some(parent) = tasks.task_meta(thread, parent_task)
+        && let Some(mut info) = vfs.proc_processes().process_info(parent.tgid)
+    {
+        info.fd_table = None;
+        vfs.proc_processes().upsert(spawned.tgid, info);
+    }
 
     if flags & CLONE_PARENT_SETTID != 0 {
         let _ = ctx.write_u32(a.parent_tid, tid);
@@ -1179,15 +1235,19 @@ impl ExecFile {
 
     /// Name of the opened file's directory entry.
     fn name(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<Vec<u8>> {
+        let path = self.path(vfs, thread)?;
+        Some(path.rsplit('/').next()?.as_bytes().to_vec())
+    }
+
+    /// Absolute path of the opened file, as `/proc/<pid>/exe` shows it.
+    fn path(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<String> {
         let (_, file) = *self.scratch.list_open_fds().first()?;
         let meta = {
             let pin = thread.pin();
             vfs.file_table().meta_lockfree(&pin, file)?
         };
-        let path = vfs
-            .mounts()
-            .resolve_dentry_path(thread, meta.mount, meta.dentry)?;
-        Some(path.rsplit('/').next()?.as_bytes().to_vec())
+        vfs.mounts()
+            .resolve_dentry_path(thread, meta.mount, meta.dentry)
     }
 
     fn image(&self) -> ElfImage<'_> {
@@ -1467,6 +1527,7 @@ fn execve_inner(
     }
     let (path, comm) = (image.filename.clone(), image.comm.clone());
     let exe = resolve_scripts(vfs, ctx.thread, fs_ctx, image, &mut argv)?;
+    let exe_path = exe.path(vfs, ctx.thread);
     let comm = comm
         .or_else(|| exe.name(vfs, ctx.thread))
         .unwrap_or_default();
@@ -1555,6 +1616,19 @@ fn execve_inner(
         vfs.close_on_exec(ctx.thread, ft);
     }
     tasks.set_comm(me, &comm);
+    tasks.exec_caps(me);
+    if let Some(meta) = tasks.task_meta(ctx.thread, me) {
+        let cmdline = argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        vfs.proc_processes().update(meta.tgid, |e| {
+            e.cmdline = cmdline;
+            if let Some(p) = exe_path {
+                e.exe = Some(p);
+            }
+        });
+    }
     tasks.restart_record_mut(ctx.owner).clear();
     loaded.install_into_task(tasks, ctx.owner);
     Ok(())

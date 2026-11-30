@@ -44,8 +44,11 @@
 //!   `SignalHandlers` locked at `LockLevel::ThreadGroupSignal` ->
 //!   `LockLevel::SignalHandlers` with `execve` copy/reset isolation.
 
+pub mod caps;
 pub mod clock;
+pub mod cputime;
 pub mod futex;
+pub mod itimer;
 pub mod process;
 pub mod regs;
 pub mod resources;
@@ -57,10 +60,12 @@ pub mod tables;
 pub mod wait;
 pub mod wait_queue;
 
+pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CapSets, TaskCaps};
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, apply_signed_offset,
     timespec_to_nanos,
 };
+pub use cputime::{CpuTimes, GroupCpuTime, TaskCpuTime, set_user_time_accounting};
 pub use futex::{
     DEFAULT_FUTEX_BUCKETS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
     FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_TID_MASK,
@@ -69,6 +74,7 @@ pub use futex::{
     FutexWaiterKind, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT,
     RobustListExitReport, RobustListState,
 };
+pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerValue};
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
     ForkOptions, GroupStop, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE,
