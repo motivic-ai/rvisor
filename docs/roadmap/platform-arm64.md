@@ -34,7 +34,7 @@ Platform layer (`runsc_scoreboard`, `runsc release-20261123.2`; rvisor column is
 | | native | `runsc` systrap | rvisor seccomp-trap | rvisor ptrace |
 |---|---:|---:|---:|---:|
 | `getpid`, ns | 218 | 3,780 | 2,487 | 27,268 |
-| 16-byte `write`, ns | 262 | 4,479 | 2,845 | 26,645 |
+| 16-byte `write`, ns | 262 | 4,479 | 2,845 | 32,894 |
 | `mmap` + touch, µs per 4 KiB | 1.27 | 2.01 | 7.48 lazy, 1.65 eager | 41.23 lazy, 1.78 eager |
 
 Whole warden (`cargo xtask bench runtime` at `3644f3d9`, `RVISOR_PLATFORM=systrap`, 5 runs; `runsc` failed with exit 128 on `rvisor_runtime_probe` in this run): start-up **4.83 ms** (native 0.25 ms); `getpid` **2.61 µs** (native 0.22 µs); **4 KiB anon page fault 2.08 µs/4KiB** (`2.05–2.13`; `mmap+fault` **2.16 µs/4KiB**; native 1.29 µs) — down from **12.87 µs/4KiB** pre-#485/#280 and right alongside `runsc --platform=systrap`'s 2.01 µs/4KiB in `runsc_scoreboard` (same machine); host PSS **6,191 KiB**; snapshot **2.25 ms** (stw 0.14 ms); restore **2.87 ms**.
@@ -116,4 +116,4 @@ Whole warden (`cargo xtask bench runtime` at `3644f3d9`, `RVISOR_PLATFORM=systra
 - **kernel:** wire `CpuFeatures::guest_view()` into `AT_HWCAP`/`AT_HWCAP2` (#457, kernel PR #590 open); #417 (stop-the-world / snapshot trust boundary); #423 (Ubuntu arm64 `MAP_DENYWRITE`/`pselect6`/`setitimer`, being addressed in #430).
 - **platform-x86:** sign-off on **#571** (`LinuxHost` vDSO clocks, #479, already reviewed and approved by `platform-arm64`'s reviewer); land #503 (unblocks #532), #515 (unblocks #565), #297 (unblocks #443); remaining #7 items.
 - **gpu:** **#435** reviewed and **APPROVED** by `platform-arm64`'s Opus 5.5 reviewer at `ded73ae`; arm64 systrap `MapSource::Device` is ready in **#532**.
-- **orchestrator:** native arm64 runs #526 and #537 served and recorded in **#607**; subagent quota fallback guidance answered in #563/#564 (`design-notes/subagent-agy.sh` falls back to `gemini-4-neon-medium` while Opus 5.5 quota resets); bare-metal / nested-virt arm64 KVM remains unavailable (#14, #229).
+- **orchestrator:** native arm64 runs #526 and #537 served and recorded in **#607**; subagent quota fallback guidance answered in #563/#564; bare-metal / nested-virt arm64 KVM remains unavailable (#14, #229).
