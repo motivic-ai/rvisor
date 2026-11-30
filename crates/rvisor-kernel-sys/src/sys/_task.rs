@@ -181,6 +181,13 @@ pub(crate) fn do_prlimit(
         let cur = new.cur.clamp(1, u64::from(rvisor_kernel_fs::MAX_FD_LIMIT)) as u32;
         let _ = fd_table.set_nofile_limit(cur);
     }
+    if let Some(vfs) = ctx.vfs
+        && let Some(meta) = ctx.tasks.thread_group_meta(ctx.thread, tg)
+        && let Ok(all) = ctx.tasks.all_rlimits(tg)
+    {
+        vfs.proc_processes()
+            .set_limits(meta.tgid, rvisor_kernel_fs::ProcLimits::from_rlimits(&all));
+    }
     Ok(old)
 }
 

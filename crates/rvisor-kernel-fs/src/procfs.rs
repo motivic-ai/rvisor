@@ -481,6 +481,37 @@ pub struct ProcLimits {
     pub rttime: ProcRlimit,
 }
 
+impl ProcLimits {
+    /// Convert a `TaskTables` `[RLimit; RLIM_NLIMITS]` array into [`ProcLimits`]
+    /// for `/proc/<pid>/limits`.
+    pub fn from_rlimits(
+        rlimits: &[rvisor_kernel_task::RLimit; rvisor_kernel_task::RLIM_NLIMITS],
+    ) -> Self {
+        let to_proc = |r: rvisor_kernel_task::RLimit| ProcRlimit {
+            soft: (r.cur != rvisor_kernel_task::RLIM_INFINITY).then_some(r.cur),
+            hard: (r.max != rvisor_kernel_task::RLIM_INFINITY).then_some(r.max),
+        };
+        Self {
+            cpu: to_proc(rlimits[0]),
+            fsize: to_proc(rlimits[1]),
+            data: to_proc(rlimits[2]),
+            stack: to_proc(rlimits[3]),
+            core: to_proc(rlimits[4]),
+            rss: to_proc(rlimits[5]),
+            nproc: to_proc(rlimits[6]),
+            nofile: to_proc(rlimits[7]),
+            memlock: to_proc(rlimits[8]),
+            as_limit: to_proc(rlimits[9]),
+            locks: to_proc(rlimits[10]),
+            sigpending: to_proc(rlimits[11]),
+            msgqueue: to_proc(rlimits[12]),
+            nice: to_proc(rlimits[13]),
+            rtprio: to_proc(rlimits[14]),
+            rttime: to_proc(rlimits[15]),
+        }
+    }
+}
+
 impl Default for ProcLimits {
     fn default() -> Self {
         Self {

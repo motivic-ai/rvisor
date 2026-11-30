@@ -1377,19 +1377,8 @@ impl TaskTables {
         &self,
         thread: &RegisteredThread,
         live_owners: &[(Handle<Task>, &PrivateOwner<Task>)],
-        mut resolve_resources: impl FnMut(Handle<Task>, TaskHandleSet) -> TaskResourceIds,
+        resolve_resources: impl FnMut(Handle<Task>, TaskHandleSet) -> TaskResourceIds,
     ) -> Result<TaskTreeSnapshot, TaskTreeSnapshotError> {
-        let held = held_lock_count();
-        if held != 0 {
-            return Err(TaskTreeSnapshotError::LocksHeld(held));
-        }
-        if self.exiting_in_flight() != 0 {
-            return Err(TaskTreeSnapshotError::UnsupportedState {
-                tgid: 0,
-                reason: "one or more tasks are currently exiting in flight",
-            });
-        }
-
         // Index caller-provided live task owners and reject mismatches/duplicates.
         let mut owner_map: HashMap<Handle<Task>, &PrivateOwner<Task>> =
             HashMap::with_capacity(live_owners.len());
@@ -1403,6 +1392,88 @@ impl TaskTables {
                 let tid = self.task_meta(thread, handle).map_or(0, |m| m.tid);
                 return Err(TaskTreeSnapshotError::DuplicateTaskOwner { tid });
             }
+        }
+
+        let snapshot = self.capture_task_tree_snapshot_inner(
+            thread,
+            |cur, tid, tgid| {
+                let owner = *owner_map
+                    .get(&cur)
+                    .ok_or(TaskTreeSnapshotError::MissingTaskOwner { tid, tgid })?;
+                Ok((
+                    *self.general_regs(owner),
+                    *self.fp_state(owner),
+                    *self.private_state(owner),
+                    *self.restart_record(owner),
+                ))
+            },
+            resolve_resources,
+        )?;
+
+        if owner_map.len() != snapshot.tasks.len() {
+            return Err(TaskTreeSnapshotError::Validation(
+                "live_owners contains extra task handles not present in the process tree",
+            ));
+        }
+        Ok(snapshot)
+    }
+
+    /// Capture the entire multi-process and multi-thread process tree rooted at
+    /// [`Self::init_thread_group`] while every live task is parked under stop-the-world
+    /// (`held_lock_count() == 0`).
+    ///
+    /// Unlike [`Self::capture_task_tree_snapshot`], callers do not need to supply
+    /// `&PrivateOwner<Task>` references (which remain on each parked task thread's stack);
+    /// each live task's private state is temporarily claimed via [`Self::try_claim_task`].
+    pub fn capture_task_tree_snapshot_stopped(
+        &self,
+        thread: &RegisteredThread,
+        resolve_resources: impl FnMut(Handle<Task>, TaskHandleSet) -> TaskResourceIds,
+    ) -> Result<TaskTreeSnapshot, TaskTreeSnapshotError> {
+        self.capture_task_tree_snapshot_inner(
+            thread,
+            |cur, tid, tgid| {
+                let claim = self
+                    .try_claim_task(cur)
+                    .ok_or(TaskTreeSnapshotError::MissingTaskOwner { tid, tgid })?;
+                Ok((
+                    *self.general_regs_claimed(&claim),
+                    *self.fp_state_claimed(&claim),
+                    *self.private_state_claimed(&claim),
+                    *self.restart_record_claimed(&claim),
+                ))
+            },
+            resolve_resources,
+        )
+    }
+
+    fn capture_task_tree_snapshot_inner(
+        &self,
+        thread: &RegisteredThread,
+        mut read_private: impl FnMut(
+            Handle<Task>,
+            u32,
+            u32,
+        ) -> Result<
+            (
+                TaskGeneralRegs,
+                TaskFpState,
+                TaskPrivateState,
+                RestartRecord,
+            ),
+            TaskTreeSnapshotError,
+        >,
+        mut resolve_resources: impl FnMut(Handle<Task>, TaskHandleSet) -> TaskResourceIds,
+    ) -> Result<TaskTreeSnapshot, TaskTreeSnapshotError> {
+        let held = held_lock_count();
+        if held != 0 {
+            return Err(TaskTreeSnapshotError::LocksHeld(held));
+        }
+        if self.exiting_in_flight() != 0 {
+            return Err(TaskTreeSnapshotError::UnsupportedState {
+                tgid: 0,
+                reason: "one or more tasks are currently exiting in flight",
+            });
         }
 
         let init_tg = self.init_thread_group();
@@ -1626,13 +1697,6 @@ impl TaskTables {
                             reason: "task is exiting or not alive",
                         });
                     }
-                    let owner =
-                        *owner_map
-                            .get(&cur)
-                            .ok_or(TaskTreeSnapshotError::MissingTaskOwner {
-                                tid: meta.tid,
-                                tgid: node.tgid,
-                            })?;
                     let task_queue = *self
                         .task_pending
                         .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
@@ -1646,7 +1710,8 @@ impl TaskTables {
                             reason: "task has pending SIGKILL",
                         });
                     }
-                    let restart = *self.restart_record(owner);
+                    let (general_regs, fp_state, mut private_state, restart) =
+                        read_private(cur, meta.tid, node.tgid)?;
                     if !restart.pinned_wait_queue.is_invalid()
                         || !restart.pinned_fd0.is_invalid()
                         || !restart.pinned_fd1.is_invalid()
@@ -1657,7 +1722,6 @@ impl TaskTables {
                         });
                     }
                     let task_pending = self.pending_infos_locked(&tg_guard, &task_queue, thread);
-                    let mut private_state = *self.private_state(owner);
                     private_state.deferred = DeferredList::new();
 
                     member_tids.push(meta.tid);
@@ -1668,8 +1732,8 @@ impl TaskTables {
                         comm: self.comm(cur),
                         pdeathsig: self.pdeathsig(cur),
                         handles: self.task_handles(thread, cur).unwrap_or_default(),
-                        general_regs: *self.general_regs(owner),
-                        fp_state: *self.fp_state(owner),
+                        general_regs,
+                        fp_state,
                         private_state,
                         restart,
                         task_pending,
@@ -1733,12 +1797,6 @@ impl TaskTables {
                     task_pending: pt.task_pending,
                 });
             }
-        }
-
-        if owner_map.len() != tasks.len() {
-            return Err(TaskTreeSnapshotError::Validation(
-                "live_owners contains extra task handles not present in the process tree",
-            ));
         }
 
         let snapshot = TaskTreeSnapshot {
