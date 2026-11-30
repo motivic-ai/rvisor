@@ -44,8 +44,7 @@ pub use cron::{
 pub use error::{Error, Result};
 pub use functions::{
     CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
-    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, job_runtime_str,
-    parse_job_runtime, validate_function_name,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, validate_function_name,
 };
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
@@ -71,7 +70,8 @@ pub use types::{
     SnapshotMode, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, create_mode_str, decode_hex, encode_hex,
-    exit_reason_str, format_job_id, generate_request_id, job_tier_str, parse_create_mode,
-    parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_kv_lines,
-    parse_preemption_outcome, parse_request_id, preemption_outcome_str, validate_path_segment,
+    exit_reason_str, format_job_id, generate_request_id, job_runtime_str, job_tier_str,
+    parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    preemption_outcome_str, validate_path_segment,
 };

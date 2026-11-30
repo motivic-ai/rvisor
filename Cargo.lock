@@ -1154,6 +1154,7 @@ name = "rvisor-infra-membership"
 version = "0.1.0"
 dependencies = [
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-protocol",
 ]
 
@@ -1196,8 +1197,11 @@ dependencies = [
 name = "rvisor-infra-volume"
 version = "0.1.0"
 dependencies = [
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
@@ -1534,7 +1538,10 @@ name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-volume",

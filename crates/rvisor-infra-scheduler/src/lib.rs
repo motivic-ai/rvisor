@@ -18,6 +18,7 @@ pub mod filter;
 pub mod hook_chain;
 mod log_handle;
 pub mod membership_bridge;
+pub mod mtls;
 pub mod plugin;
 pub mod reservations;
 mod scheduler;
@@ -62,6 +63,10 @@ pub use membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipSource,
     MembershipWorkerBridge, MembershipWorkerSink, SnapshotReconcileSummary,
     membership_locality_to_worker_locality,
+};
+pub use mtls::{
+    DEFAULT_SCHEDULER_MTLS_TIMEOUT, SchedulerMtlsConfig, SchedulerMtlsError, SchedulerMtlsListener,
+    VerifiedSchedulerPeer, VerifiedWorkerPeer, WorkerMtlsConnector,
 };
 pub use plugin::{
     BatchDecisionTrace, BatchMemoryLayout, BatchPlacementRequest, BatchPlacementResult,
