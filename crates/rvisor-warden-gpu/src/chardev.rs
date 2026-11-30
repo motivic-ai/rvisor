@@ -27,6 +27,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,8 @@ use std::thread::{self, JoinHandle};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED};
 use rvisor_kernel_core::CacheMode;
+#[cfg(target_os = "linux")]
+use rvisor_kernel_fs::DeviceIo;
 use rvisor_kernel_fs::{
     CreateInodeSpec, DeviceMapping, FileKind, FileOpContext, FileOps, Filesystem, GuestMemoryIo,
     IoctlFileContext, MmapRequest, O_ACCMODE, OpenFlags, PollEvents, ReadinessListener, Stat, Vfs,
@@ -282,6 +286,58 @@ impl<B: BrokerTransport> Drop for FdLease<B> {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct GpuDeviceIo(rvisor_warden_gpuio::DeviceMemoryView);
+
+#[cfg(target_os = "linux")]
+impl DeviceIo for GpuDeviceIo {
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<usize, i32> {
+        self.0.read(offset, dst)
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) -> Result<usize, i32> {
+        self.0.write(offset, src)
+    }
+}
+
+/// Best-effort warden-side `MAP_SHARED` view of an exported GPU device descriptor for
+/// fault-tolerant `copy_in` / `copy_out`. Returns `None` if the warden cannot map the
+/// range (e.g. a `/dev/nvidia-uvm` `MAP_FIXED_NOREPLACE` VA collision or a non-readable
+/// BAR) so the guest `mmap` itself still succeeds.
+#[cfg(target_os = "linux")]
+fn map_warden_device_io(
+    fd: &OwnedFd,
+    offset: u64,
+    len: u64,
+    page_size: u64,
+    may_write: bool,
+    exact_addr: Option<u64>,
+) -> Option<Arc<dyn DeviceIo>> {
+    let map_len = usize::try_from(len.div_ceil(page_size).checked_mul(page_size)?).ok()?;
+    let view = rvisor_warden_gpuio::DeviceMemoryView::map(
+        fd.as_fd(),
+        offset,
+        map_len,
+        may_write,
+        exact_addr,
+    )
+    .or_else(|_| {
+        if may_write {
+            rvisor_warden_gpuio::DeviceMemoryView::map(
+                fd.as_fd(),
+                offset,
+                map_len,
+                false,
+                exact_addr,
+            )
+        } else {
+            Err(0)
+        }
+    })
+    .ok()?;
+    Some(Arc::new(GpuDeviceIo(view)))
+}
+
 /// One guest mapping's hold: unregisters the device, then lets the lease go.
 struct MappingHold<B: BrokerTransport> {
     registry: Arc<dyn DeviceRegistry>,
@@ -393,6 +449,20 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
             .broker()
             .export_device_fd(entry.broker_fd)
             .map_err(|e| passthrough_errno(&e))?;
+        #[cfg(target_os = "linux")]
+        let io = {
+            let exact_addr = (ctx.backend_aux == NODE_UVM).then_some(req.offset);
+            map_warden_device_io(
+                &fd,
+                req.offset,
+                req.len,
+                req.page_size,
+                ctx.flags.is_writable(),
+                exact_addr,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let io = None;
         let device_id = registry.register(fd)?;
         Ok(DeviceMapping {
             device_id,
@@ -400,6 +470,7 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
             // Not applied by the platform: the driver's own `mmap` picks the caching.
             cache_mode: CacheMode::Uncached,
             path: None,
+            io,
             hold: Arc::new(MappingHold {
                 registry: Arc::clone(registry),
                 device_id,

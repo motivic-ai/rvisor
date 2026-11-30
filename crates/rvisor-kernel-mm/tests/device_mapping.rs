@@ -6,14 +6,15 @@
 
 mod common;
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_core::{Access, CacheMode, Prot};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{
-    DeviceMapping, DeviceRunInfo, FaultError, Madvise, MappingKind, MmError, MmManager,
+    DeviceIo, DeviceMapping, DeviceRunInfo, FaultError, Madvise, MappingKind, MmError, MmManager,
 };
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
@@ -51,6 +52,10 @@ fn env() -> Env {
 
 /// A mapping of [`DEVICE_ID`] and a [`Weak`] that dies with its hold.
 fn device() -> (DeviceMapping, Weak<dyn Send + Sync>) {
+    device_with_io(None)
+}
+
+fn device_with_io(io: Option<Arc<dyn DeviceIo>>) -> (DeviceMapping, Weak<dyn Send + Sync>) {
     let hold: Arc<dyn Send + Sync> = Arc::new(());
     let weak = Arc::downgrade(&hold);
     let map = DeviceMapping {
@@ -58,9 +63,61 @@ fn device() -> (DeviceMapping, Weak<dyn Send + Sync>) {
         offset: DEVICE_OFFSET,
         cache_mode: CacheMode::Uncached,
         path: Some(Arc::from("/dev/test0")),
+        io,
         hold,
     };
     (map, weak)
+}
+
+struct MockDeviceIo {
+    data: Mutex<Vec<u8>>,
+    fault_at: Option<u64>,
+}
+
+impl MockDeviceIo {
+    fn new(len: usize) -> Arc<Self> {
+        Arc::new(Self {
+            data: Mutex::new(vec![0u8; len]),
+            fault_at: None,
+        })
+    }
+
+    fn with_fault_at(len: usize, fault_at: u64) -> Arc<Self> {
+        Arc::new(Self {
+            data: Mutex::new(vec![0u8; len]),
+            fault_at: Some(fault_at),
+        })
+    }
+}
+
+impl DeviceIo for MockDeviceIo {
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<usize, i32> {
+        let data = self.data.lock().unwrap();
+        let off = usize::try_from(offset).map_err(|_| 14)?;
+        let limit = self
+            .fault_at
+            .map_or(data.len(), |f| (f as usize).min(data.len()));
+        if off >= limit {
+            return Err(14);
+        }
+        let n = dst.len().min(limit - off);
+        dst[..n].copy_from_slice(&data[off..off + n]);
+        Ok(n)
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) -> Result<usize, i32> {
+        let mut data = self.data.lock().unwrap();
+        let off = usize::try_from(offset).map_err(|_| 14)?;
+        let limit = self
+            .fault_at
+            .map_or(data.len(), |f| (f as usize).min(data.len()));
+        if off >= limit {
+            return Err(14);
+        }
+        let n = src.len().min(limit - off);
+        data[off..off + n].copy_from_slice(&src[..n]);
+        Ok(n)
+    }
 }
 
 impl Env {
@@ -320,7 +377,7 @@ fn device_mapping_mprotect_never_widens_and_flags_are_checked() {
 }
 
 #[test]
-fn device_mapping_faults_are_bus_errors_and_guest_copies_are_efault_for_now() {
+fn device_mapping_faults_are_bus_errors_and_guest_copies_without_io_are_efault() {
     let e = env();
     e.map(1, RW, true).unwrap();
     for access in [Access::READ, Access::WRITE, Access::UNKNOWN] {
@@ -330,18 +387,208 @@ fn device_mapping_faults_are_bus_errors_and_guest_copies_are_efault_for_now() {
         ));
     }
     let mut buf = [0u8; 16];
-    assert!(matches!(
-        e.mm.copy_in(e.space, BASE, &mut buf),
-        Err(MmError::BusError { addr: BASE, .. })
-    ));
-    assert!(matches!(
-        e.mm.copy_out(e.space, BASE, &buf),
-        Err(MmError::BusError { addr: BASE, .. })
-    ));
+    let err_in = e.mm.copy_in(e.space, BASE, &mut buf).unwrap_err();
+    assert_eq!(
+        err_in,
+        MmError::Fault {
+            addr: BASE,
+            copied: 0
+        }
+    );
+    assert_eq!(err_in.to_errno(), Errno::EFAULT);
+    let err_out = e.mm.copy_out(e.space, BASE, &buf).unwrap_err();
+    assert_eq!(
+        err_out,
+        MmError::Fault {
+            addr: BASE,
+            copied: 0
+        }
+    );
+    assert_eq!(err_out.to_errno(), Errno::EFAULT);
     assert!(
         e.mm.resident_runs_in_range(e.space, BASE, BASE + PAGE)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn device_mapping_copy_in_and_copy_out_with_io_and_spanning_anon() {
+    let e = env();
+    let io = MockDeviceIo::new((3 * PAGE) as usize);
+    let (map, _) = device_with_io(Some(Arc::clone(&io) as Arc<dyn DeviceIo>));
+    e.map_with(3, RW, true, map).unwrap();
+
+    // Direct copy_out and copy_in inside the device mapping.
+    let payload = b"warden copy into device memory";
+    e.mm.copy_out(e.space, BASE + PAGE - 10, payload).unwrap();
+    {
+        let backing = io.data.lock().unwrap();
+        let off = (PAGE - 10) as usize;
+        assert_eq!(&backing[off..off + payload.len()], payload);
+    }
+    let mut readback = vec![0u8; payload.len()];
+    e.mm.copy_in(e.space, BASE + PAGE - 10, &mut readback)
+        .unwrap();
+    assert_eq!(readback, payload);
+
+    // Map anonymous pages below and above the device range, then copy across all three.
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    let below = BASE - PAGE;
+    let above = BASE + 3 * PAGE;
+    e.mm.mmap_anonymous(&e.thread, e.space, below, PAGE, RW, anon)
+        .unwrap();
+    e.mm.mmap_anonymous(&e.thread, e.space, above, PAGE, RW, anon)
+        .unwrap();
+
+    let span_start = BASE - 16;
+    let span_len = (16 + 3 * PAGE + 16) as usize;
+    let pattern: Vec<u8> = (0..span_len)
+        .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+        .collect();
+    e.mm.copy_out(e.space, span_start, &pattern).unwrap();
+
+    let mut span_out = vec![0u8; span_len];
+    e.mm.copy_in(e.space, span_start, &mut span_out).unwrap();
+    assert_eq!(span_out, pattern);
+
+    // Verify the middle portion landed in the device backing at offset 0..3*PAGE.
+    let backing = io.data.lock().unwrap();
+    assert_eq!(&backing[..], &pattern[16..16 + (3 * PAGE) as usize]);
+}
+
+#[test]
+fn device_mapping_partial_munmap_preserves_io_offset() {
+    let e = env();
+    let io = MockDeviceIo::new((4 * PAGE) as usize);
+    let (map, _) = device_with_io(Some(Arc::clone(&io) as Arc<dyn DeviceIo>));
+    e.map_with(4, RW, true, map).unwrap();
+
+    // Unmap front page (page 0) and middle page (page 2).
+    e.mm.munmap(&e.thread, e.space, BASE, PAGE).unwrap();
+    e.mm.munmap(&e.thread, e.space, BASE + 2 * PAGE, PAGE)
+        .unwrap();
+
+    let p1_msg = b"page-one-data";
+    let p3_msg = b"page-three-data";
+    e.mm.copy_out(e.space, BASE + PAGE + 32, p1_msg).unwrap();
+    e.mm.copy_out(e.space, BASE + 3 * PAGE + 64, p3_msg)
+        .unwrap();
+
+    {
+        let backing = io.data.lock().unwrap();
+        let o1 = (PAGE + 32) as usize;
+        let o3 = (3 * PAGE + 64) as usize;
+        assert_eq!(&backing[o1..o1 + p1_msg.len()], p1_msg);
+        assert_eq!(&backing[o3..o3 + p3_msg.len()], p3_msg);
+    }
+
+    let mut b1 = vec![0u8; p1_msg.len()];
+    let mut b3 = vec![0u8; p3_msg.len()];
+    e.mm.copy_in(e.space, BASE + PAGE + 32, &mut b1).unwrap();
+    e.mm.copy_in(e.space, BASE + 3 * PAGE + 64, &mut b3)
+        .unwrap();
+    assert_eq!(b1, p1_msg);
+    assert_eq!(b3, p3_msg);
+}
+
+#[test]
+fn device_mapping_mprotect_enforced_by_copy_in_and_copy_out() {
+    let e = env();
+    let io = MockDeviceIo::new((2 * PAGE) as usize);
+    let (map, _) = device_with_io(Some(Arc::clone(&io) as Arc<dyn DeviceIo>));
+    e.map_with(2, RW, true, map).unwrap();
+
+    let seed = [0x5Au8; 16];
+    e.mm.copy_out(e.space, BASE + PAGE, &seed).unwrap();
+
+    // Narrow page 1 to PROT_READ: copy_in works, copy_out faults.
+    e.mm.mprotect(&e.thread, e.space, BASE + PAGE, PAGE, Prot::READ)
+        .unwrap();
+    let mut buf = [0u8; 16];
+    e.mm.copy_in(e.space, BASE + PAGE, &mut buf).unwrap();
+    assert_eq!(buf, seed);
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE, &[0xAA; 16]),
+        Err(MmError::Fault {
+            addr: BASE + PAGE,
+            copied: 0,
+        })
+    );
+    // Spanning from writable page 0 into read-only page 1 copies 8 bytes then faults.
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE - 8, &[0xBB; 16]),
+        Err(MmError::Fault {
+            addr: BASE + PAGE,
+            copied: 8,
+        })
+    );
+
+    // Narrow page 1 to PROT_NONE: both copy_in and copy_out fault.
+    e.mm.mprotect(&e.thread, e.space, BASE + PAGE, PAGE, Prot::NONE)
+        .unwrap();
+    assert_eq!(
+        e.mm.copy_in(e.space, BASE + PAGE, &mut buf),
+        Err(MmError::Fault {
+            addr: BASE + PAGE,
+            copied: 0,
+        })
+    );
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE, &[0xCC; 16]),
+        Err(MmError::Fault {
+            addr: BASE + PAGE,
+            copied: 0,
+        })
+    );
+
+    // Widen page 1 back to RW: both succeed again.
+    e.mm.mprotect(&e.thread, e.space, BASE + PAGE, PAGE, RW)
+        .unwrap();
+    e.mm.copy_out(e.space, BASE + PAGE, &[0xDD; 16]).unwrap();
+    e.mm.copy_in(e.space, BASE + PAGE, &mut buf).unwrap();
+    assert_eq!(buf, [0xDD; 16]);
+}
+
+#[test]
+fn device_mapping_io_fault_reports_exact_copied_count() {
+    let e = env();
+    let io = MockDeviceIo::with_fault_at((2 * PAGE) as usize, PAGE + 12);
+    let (map, _) = device_with_io(Some(Arc::clone(&io) as Arc<dyn DeviceIo>));
+    e.map_with(2, RW, true, map).unwrap();
+
+    // Partial fault after 8 bytes.
+    let mut buf = [0u8; 16];
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE + 4, &[0x33; 16]),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 12,
+            copied: 8,
+        })
+    );
+    assert_eq!(
+        e.mm.copy_in(e.space, BASE + PAGE + 4, &mut buf),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 12,
+            copied: 8,
+        })
+    );
+    assert_eq!(&buf[..8], &[0x33; 8]);
+
+    // Immediate fault at offset == fault_at.
+    assert_eq!(
+        e.mm.copy_in(e.space, BASE + PAGE + 12, &mut buf),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 12,
+            copied: 0,
+        })
+    );
+    assert_eq!(
+        e.mm.copy_out(e.space, BASE + PAGE + 12, &buf),
+        Err(MmError::Fault {
+            addr: BASE + PAGE + 12,
+            copied: 0,
+        })
     );
 }
 

@@ -636,11 +636,13 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn dup(fd: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
 }
 
 const NV_ESC_RM_ALLOC_MEMORY: u32 = iowr(NV_MAGIC, 0x27, size_of::<Nvos02WithFd>() as u32);
 const NV01_MEMORY_SYSTEM: u32 = 0x3E;
 const EACCES: c_int = 13;
+const EFAULT: c_int = 14;
 const PROT_READ: c_int = 1;
 const PROT_EXEC: c_int = 4;
 const MAP_SHARED: c_int = 0x01;
@@ -808,6 +810,145 @@ fn mmap_steps() -> Result<(), c_int> {
         }
     }
     say("MMAP DONE\n");
+    Ok(())
+}
+
+/// Exercises warden `copy_in` (`write(2)` from device-mapped guest memory) and `copy_out`
+/// (`read(2)` into device-mapped guest memory), plus `mprotect(PROT_READ)` and partial
+/// `munmap` offset tracking, over both frontend and UVM device mappings.
+fn devcopy_steps() -> Result<(), c_int> {
+    let ctl = open_dev(b"/dev/nvidiactl\0");
+    let sys = open_dev(b"/dev/nvidia0\0");
+    let uvm = open_dev(b"/dev/nvidia-uvm\0");
+    if [ctl, sys, uvm].iter().any(|&fd| fd < 0) {
+        return Err(240);
+    }
+    let mut pipes = [-1 as c_int; 2];
+    if unsafe { pipe(pipes.as_mut_ptr()) } != 0 {
+        return Err(241);
+    }
+    let (rd, wr) = (pipes[0], pipes[1]);
+
+    // Allocate & map 2 pages of NV01_MEMORY_SYSTEM at SYS_VA.
+    let mut alloc = [0u8; size_of::<Nvos02WithFd>()];
+    put_u32(&mut alloc, offset_of!(Nvos02, h_root), MMAP_CLIENT);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_object_parent), MMAP_DEVICE);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_object_new), 0x61);
+    put_u32(&mut alloc, offset_of!(Nvos02, h_class), NV01_MEMORY_SYSTEM);
+    let limit = offset_of!(Nvos02, limit);
+    alloc[limit..limit + 8].copy_from_slice(&((SYS_PAGES * PAGE - 1) as u64).to_le_bytes());
+    put_u32(&mut alloc, offset_of!(Nvos02WithFd, fd), sys as u32);
+    if ioctl_ptr(ctl, NV_ESC_RM_ALLOC_MEMORY, alloc.as_mut_ptr()) != 0
+        || u32_at(&alloc, offset_of!(Nvos02, status)) != 0
+    {
+        return Err(242);
+    }
+    let fixed = MAP_SHARED | MAP_FIXED;
+    if map_dev(SYS_VA, SYS_PAGES * PAGE, PROT_RW, fixed, sys, 0) != SYS_VA as isize {
+        return Err(243);
+    }
+
+    // 1. Guest writes across page 0 -> page 1 boundary, then calls write(2) from device memory
+    //    (warden copy_in) into the pipe and reads back into a stack buffer.
+    let pattern_a: [u8; 32] = *b"GPU_DEVICE_COPY_IN_ACROSS_PAGES!";
+    let span_va = SYS_VA + PAGE - 16;
+    for (i, &b) in pattern_a.iter().enumerate() {
+        unsafe { ((span_va + i) as *mut u8).write_volatile(b) };
+    }
+    if unsafe { write(wr, span_va as *const c_void, pattern_a.len()) } != pattern_a.len() as isize {
+        return Err(244);
+    }
+    let mut got = [0u8; 32];
+    if unsafe { read(rd, got.as_mut_ptr().cast(), got.len()) } != got.len() as isize
+        || got != pattern_a
+    {
+        return Err(245);
+    }
+
+    // 2. Write a new pattern into the pipe, then read(2) into device-mapped guest memory
+    //    (warden copy_out) and verify directly from guest memory.
+    let pattern_b: [u8; 32] = *b"GPU_DEVICE_COPY_OUT_TO_DEV_MEM!!";
+    if unsafe { write(wr, pattern_b.as_ptr().cast(), pattern_b.len()) } != pattern_b.len() as isize {
+        return Err(246);
+    }
+    if unsafe { read(rd, span_va as *mut c_void, pattern_b.len()) } != pattern_b.len() as isize {
+        return Err(247);
+    }
+    for (i, &want) in pattern_b.iter().enumerate() {
+        let b = unsafe { ((span_va + i) as *const u8).read_volatile() };
+        if b != want {
+            return Err(248);
+        }
+    }
+
+    // 3. mprotect(PROT_READ) on page 1: write(2) from it succeeds, read(2) into it returns EFAULT.
+    if unsafe { mprotect((SYS_VA + PAGE) as *mut c_void, PAGE, PROT_READ) } != 0 {
+        return Err(249);
+    }
+    if unsafe { write(wr, (SYS_VA + PAGE) as *const c_void, 16) } != 16 {
+        return Err(250);
+    }
+    let mut p1_buf = [0u8; 16];
+    if unsafe { read(rd, p1_buf.as_mut_ptr().cast(), 16) } != 16 || p1_buf != pattern_b[16..32] {
+        return Err(251);
+    }
+    if unsafe { write(wr, pattern_a.as_ptr().cast(), 16) } != 16 {
+        return Err(252);
+    }
+    let ro_read = unsafe { read(rd, (SYS_VA + PAGE) as *mut c_void, 16) };
+    expect_errno(ro_read as c_int, EFAULT).map_err(|()| 253)?;
+
+    // 4. Unmap front page (page 0): page 1 must still read at io_offset == PAGE.
+    if unsafe { munmap(SYS_VA as *mut c_void, PAGE) } != 0 {
+        return Err(255);
+    }
+    if unsafe { write(wr, (SYS_VA + PAGE) as *const c_void, 16) } != 16 {
+        return Err(256);
+    }
+    let mut after_unmap = [0u8; 16];
+    if unsafe { read(rd, after_unmap.as_mut_ptr().cast(), 16) } != 16
+        || after_unmap != pattern_b[16..32]
+    {
+        return Err(257);
+    }
+
+    // 5. UVM mapping (addr == offset): write(2) and read(2) round-trip cleanly.
+    if map_dev(UVM_VA, UVM_PAGES * PAGE, PROT_RW, fixed, uvm, UVM_VA) != UVM_VA as isize {
+        return Err(258);
+    }
+    let uvm_in: [u8; 16] = *b"UVM_DEV_COPY_IN!";
+    for (i, &b) in uvm_in.iter().enumerate() {
+        unsafe { ((UVM_VA + i) as *mut u8).write_volatile(b) };
+    }
+    if unsafe { write(wr, UVM_VA as *const c_void, uvm_in.len()) } != uvm_in.len() as isize {
+        return Err(259);
+    }
+    let mut uvm_got = [0u8; 16];
+    if unsafe { read(rd, uvm_got.as_mut_ptr().cast(), uvm_got.len()) } != uvm_got.len() as isize
+        || uvm_got != uvm_in
+    {
+        return Err(260);
+    }
+    let uvm_out: [u8; 16] = *b"UVM_DEV_COPY_OUT";
+    if unsafe { write(wr, uvm_out.as_ptr().cast(), uvm_out.len()) } != uvm_out.len() as isize {
+        return Err(261);
+    }
+    if unsafe { read(rd, UVM_VA as *mut c_void, uvm_out.len()) } != uvm_out.len() as isize {
+        return Err(262);
+    }
+    for (i, &want) in uvm_out.iter().enumerate() {
+        let b = unsafe { ((UVM_VA + i) as *const u8).read_volatile() };
+        if b != want {
+            return Err(263);
+        }
+    }
+
+    for fd in [rd, wr, uvm, sys, ctl] {
+        if unsafe { close(fd) } != 0 {
+            return Err(264);
+        }
+    }
+    say("DEVCOPY DONE\n");
     Ok(())
 }
 
@@ -985,6 +1126,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
     let result = match arg(1) {
         b"fds" => fd_steps(),
         b"mmap" => mmap_steps(),
+        b"devcopy" => devcopy_steps(),
         b"nvidia" => nvidia_steps(),
         b"dxg" => dxg_steps(),
         b"bench" => bench_steps(parse(2, 2000), parse(3, 3)),
