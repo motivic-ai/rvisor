@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
 use rvisor_infra_log::{
-    ExitOutcome, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
+    ExitOutcome, JobState, LogClient, LogError, PendingCreatesBatch, PlacementOutcome, ReadyReport,
     SharedShardLog,
 };
 use rvisor_protocol::{
-    ExitRecord, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, ShardId, WorkerId,
+    ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, ShardId,
+    WorkerId,
 };
 
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -162,6 +163,16 @@ impl RemoteLogHandle {
         }
         unreachable!("loop returns on second attempt")
     }
+}
+
+/// Snapshot of a currently `Placed` (or `Running`) job reloaded from the request log at startup.
+#[derive(Clone, Debug)]
+pub struct PlacedJobSnapshot {
+    pub job_id: JobId,
+    pub request: JobCreateRequest,
+    pub placement: PlacementRecord,
+    pub ready: bool,
+    pub control_endpoint: String,
 }
 
 /// Shared handle to either an embedded colocated [`SharedShardLog`] or a standalone
@@ -353,6 +364,52 @@ impl LogHandle {
                 .map(|status| status.placement)
                 .map_err(|e| e.to_string()),
         }
+    }
+
+    /// List all workers currently registered in the log's ephemeral worker directory.
+    pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, String> {
+        match self {
+            Self::Embedded(log) => Ok(log.list_workers()),
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.list_workers())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Snapshot all currently `Placed` or `Running` jobs in the backing log so a restarted
+    /// scheduler reloads active placements instead of stranding them.
+    pub fn list_placed_jobs(&self) -> Result<Vec<PlacedJobSnapshot>, String> {
+        let summaries = match self {
+            Self::Embedded(log) => log.list_jobs(),
+            Self::Remote(remote) => remote
+                .with_client(&remote.ops_client, |c| c.list_jobs())
+                .map_err(|e| e.to_string())?,
+        };
+        let mut out = Vec::new();
+        for summary in summaries {
+            if !matches!(summary.state, JobState::Placed | JobState::Running) {
+                continue;
+            }
+            let status = match self {
+                Self::Embedded(log) => log.query_job(summary.job_id),
+                Self::Remote(remote) => remote
+                    .with_client(&remote.ops_client, |c| c.query_job(summary.job_id))
+                    .map_err(|e| e.to_string())?,
+            };
+            if status.found
+                && matches!(status.state, JobState::Placed | JobState::Running)
+                && let (Some(request), Some(placement)) = (status.create_request, status.placement)
+            {
+                out.push(PlacedJobSnapshot {
+                    job_id: status.job_id,
+                    request,
+                    placement,
+                    ready: status.ready,
+                    control_endpoint: status.control_endpoint,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 

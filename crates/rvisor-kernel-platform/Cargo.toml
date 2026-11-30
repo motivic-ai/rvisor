@@ -70,3 +70,7 @@ harness = false
 [[bench]]
 name = "fork_cost"
 harness = false
+
+[[bench]]
+name = "kvm_dirty_log"
+harness = false
