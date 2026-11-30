@@ -2174,3 +2174,88 @@ fn region_status_replicates_across_cluster_streams_over_tcp_and_survives_failove
         Some(r5)
     );
 }
+
+#[test]
+fn gpu_classes_replicate_across_raft_wire_events_and_snapshots() {
+    use rvisor_protocol::{GpuClass, GpuSlotClass};
+
+    let mut cluster = MembershipCluster::start_3node(
+        "gpu-classes-repl",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let leader_id = leader.node_id();
+    let rpc_addr = cluster.rpc_addr(leader_id);
+
+    let sub_client = MembershipClient::connect(rpc_addr).expect("connect sub");
+    let mut events = sub_client
+        .subscribe_events(false)
+        .expect("subscribe events");
+
+    let gpu_classes = vec![
+        GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x2330,
+                memory_mib: 10_240,
+                driver_version: "580.105.08".into(),
+                mig_profile: "1g.10gb".into(),
+            },
+            model: "NVIDIA H100 80GB HBM3".into(),
+            count: 7,
+        },
+        GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x2330,
+                memory_mib: 81_920,
+                driver_version: "580.105.08".into(),
+                mig_profile: String::new(),
+            },
+            model: "NVIDIA H100 80GB HBM3".into(),
+            count: 4,
+        },
+    ];
+
+    let mut req = make_join_request("gpu-worker-1", 19_100, false, 1);
+    req.probe.gpu_count = 5;
+    req.probe.gpu_classes = gpu_classes.clone();
+
+    let mut client = MembershipClient::connect(rpc_addr).expect("connect client");
+    let joined = client.join(req).expect("gpu worker join");
+    assert_eq!(joined.record.probe.gpu_classes, gpu_classes);
+
+    // Subscriber receives WorkerJoined with exact gpu_classes.
+    let ev = events.next_event().expect("recv WorkerJoined");
+    match ev {
+        MembershipEvent::WorkerJoined(rec) => {
+            assert_eq!(rec.worker_id, joined.record.worker_id);
+            assert_eq!(rec.probe.gpu_classes, gpu_classes);
+        }
+        other => panic!("expected WorkerJoined, got {other:?}"),
+    }
+
+    // ListWorkers over RVMB returns exact gpu_classes.
+    let listed = client.list_workers(false).expect("list_workers");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].probe.gpu_classes, gpu_classes);
+
+    // Compact on leader and install snapshot onto a fresh learner (node 4).
+    leader.compact().expect("compact leader");
+    let learner_addr = cluster.spawn_blank_learner(4);
+    let add_idx = leader.add_learner(4, learner_addr).expect("add learner 4");
+    leader
+        .wait_learner_caught_up(4, add_idx, Duration::from_secs(5))
+        .expect("learner caught up");
+    cluster.wait_all_applied(&[4], add_idx, Duration::from_secs(5));
+
+    let learner = &cluster.nodes[&4];
+    let learner_workers = learner.list_workers_local(false).expect("learner workers");
+    assert_eq!(learner_workers.len(), 1);
+    assert_eq!(learner_workers[0].probe.gpu_classes, gpu_classes);
+
+    events.close();
+}

@@ -47,6 +47,7 @@ use crate::journal::{
     TombstoneRecord, now_unix_ms,
 };
 use crate::net::WorkerNet;
+use crate::pager_hook::PagerLifecycleHook;
 use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
@@ -1147,6 +1148,9 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
             "rvisor-worker: cgroup v2 limits disabled \
              (no --cgroup-root configured and no delegated cgroup v2 subtree detected)"
         );
+    }
+    if let Some(ref admin_sock) = config.pager_admin_sock {
+        job_lifecycle_hooks.push(Arc::new(PagerLifecycleHook::new(admin_sock.clone())));
     }
     fs::create_dir_all(&config.blob_dir)?;
     let journal = JournalStore::open(config.journal_dir.clone())?;
