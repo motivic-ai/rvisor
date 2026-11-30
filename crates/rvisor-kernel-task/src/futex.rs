@@ -49,6 +49,33 @@ pub const FUTEX_PRIVATE_FLAG: u32 = 128;
 pub const FUTEX_CLOCK_REALTIME: u32 = 256;
 pub const FUTEX_CMD_MASK: u32 = !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
 
+/// `FUTEX_WAKE_OP` atomic operation codes (bits 30..28 of `val3`).
+pub const FUTEX_OP_SET: u32 = 0;
+pub const FUTEX_OP_ADD: u32 = 1;
+pub const FUTEX_OP_OR: u32 = 2;
+pub const FUTEX_OP_ANDN: u32 = 3;
+pub const FUTEX_OP_XOR: u32 = 4;
+/// Bit 31 of `val3` (`op` bit 3): interpret `oparg` as `1 << (oparg & 31)`.
+pub const FUTEX_OP_OPARG_SHIFT: u32 = 8;
+
+/// `FUTEX_WAKE_OP` comparison codes (bits 27..24 of `val3`, signed `i32`).
+pub const FUTEX_OP_CMP_EQ: u32 = 0;
+pub const FUTEX_OP_CMP_NE: u32 = 1;
+pub const FUTEX_OP_CMP_LT: u32 = 2;
+pub const FUTEX_OP_CMP_LE: u32 = 3;
+pub const FUTEX_OP_CMP_GT: u32 = 4;
+pub const FUTEX_OP_CMP_GE: u32 = 5;
+
+/// Encode `(op, oparg, cmp, cmparg)` into Linux's `FUTEX_WAKE_OP` `val3` word
+/// (`FUTEX_OP(op, oparg, cmp, cmparg)` in `include/uapi/linux/futex.h`).
+#[inline]
+pub const fn futex_wake_op_val3(op: u32, oparg: i32, cmp: u32, cmparg: i32) -> u32 {
+    ((op & 0xf) << 28)
+        | ((cmp & 0xf) << 24)
+        | (((oparg as u32) & 0xfff) << 12)
+        | ((cmparg as u32) & 0xfff)
+}
+
 /// Default bitset matching all wake/wait bitsets (`FUTEX_BITSET_MATCH_ANY`).
 pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
@@ -1212,6 +1239,182 @@ impl FutexTable {
         Ok(res)
     }
 
+    /// `FUTEX_WAKE_OP`: atomically apply the operation encoded in `val3` to the
+    /// guest word at `key2.addr()`, wake up to `max_wake1` waiters on `key1`,
+    /// and if the old value of `*uaddr2` satisfies the signed comparison in
+    /// `val3`, also wake up to `max_wake2` waiters on `key2`.
+    ///
+    /// Returns the total number of woken waiters (`woken1 + woken2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn futex_wake_op(
+        &self,
+        tasks: &TaskTables,
+        key1: FutexKey,
+        key2: FutexKey,
+        max_wake1: u32,
+        max_wake2: u32,
+        val3: u32,
+        mem: &impl GuestFutexMemory,
+    ) -> Result<u32, FutexError> {
+        self.futex_wake_op_at(
+            tasks,
+            key1,
+            key2,
+            key2.addr(),
+            max_wake1,
+            max_wake2,
+            val3,
+            mem,
+        )
+    }
+
+    /// `FUTEX_WAKE_OP` with an explicit guest `uaddr2` (needed when `key2` is
+    /// [`FutexKey::Shared`] whose virtual `uaddr2` differs from `offset`).
+    ///
+    /// Acquires bucket lock(s) in deterministic ascending bucket-index order
+    /// (single bucket lock when both keys hash to the same bucket). If
+    /// `mem` returns [`FutexMemError::WouldFault`], all bucket locks are
+    /// dropped first before returning `Err(FutexError::WouldFault(uaddr2))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn futex_wake_op_at(
+        &self,
+        tasks: &TaskTables,
+        key1: FutexKey,
+        key2: FutexKey,
+        uaddr2: u64,
+        max_wake1: u32,
+        max_wake2: u32,
+        val3: u32,
+        mem: &impl GuestFutexMemory,
+    ) -> Result<u32, FutexError> {
+        if (key1.addr() & 3) != 0 || (key2.addr() & 3) != 0 || (uaddr2 & 3) != 0 {
+            return Err(FutexError::Errno(Errno::EINVAL));
+        }
+
+        let op_raw = (val3 >> 28) & 0xf;
+        let op = op_raw & 0x7;
+        let cmp = (val3 >> 24) & 0xf;
+        if op > FUTEX_OP_XOR || cmp > FUTEX_OP_CMP_GE {
+            return Err(FutexError::Errno(Errno::ENOSYS));
+        }
+
+        // Linux 12-bit signed sign-extension:
+        //   oparg  = (int)(val3 << 8) >> 20
+        //   cmparg = (int)(val3 << 20) >> 20
+        let mut oparg = ((val3 << 8) as i32) >> 20;
+        let cmparg = ((val3 << 20) as i32) >> 20;
+        if (op_raw & FUTEX_OP_OPARG_SHIFT) != 0 {
+            oparg = (1u32 << ((oparg as u32) & 31)) as i32;
+        }
+        let oparg_u32 = oparg as u32;
+
+        let entry_locks = held_lock_count();
+        let idx1 = self.bucket_index(key1);
+        let idx2 = self.bucket_index(key2);
+        let mut to_wake = Vec::new();
+
+        let woken_total = if idx1 == idx2 {
+            let mut guard = self.lock_bucket(idx1);
+            let oldval = match apply_futex_wake_op_atomic(mem, uaddr2, op, oparg_u32) {
+                Ok(v) => v,
+                Err(FutexMemError::WouldFault) => {
+                    drop(guard);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr2));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(guard);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            };
+
+            let woken1 = self.wake_in_locked_bucket(
+                &mut guard,
+                key1,
+                max_wake1,
+                FUTEX_BITSET_MATCH_ANY,
+                &mut to_wake,
+            );
+            let woken2 = if eval_futex_wake_op_cmp(cmp, oldval, cmparg) {
+                self.wake_in_locked_bucket(
+                    &mut guard,
+                    key2,
+                    max_wake2,
+                    FUTEX_BITSET_MATCH_ANY,
+                    &mut to_wake,
+                )
+            } else {
+                0
+            };
+            woken1.saturating_add(woken2)
+        } else {
+            let b1 = self.bucket_handles[idx1];
+            let b2 = self.bucket_handles[idx2];
+            let (mut g_lo, mut g_hi) = self
+                .bucket_lock
+                .try_write_pair_checked(&self.buckets, b1, b2)
+                .expect("ascending bucket pair lock must follow LockLevel::FutexBucket order")
+                .expect("pre-allocated futex buckets must stay live");
+
+            let oldval = match apply_futex_wake_op_atomic(mem, uaddr2, op, oparg_u32) {
+                Ok(v) => v,
+                Err(FutexMemError::WouldFault) => {
+                    drop(g_hi);
+                    drop(g_lo);
+                    debug_assert_eq!(held_lock_count(), entry_locks);
+                    return Err(FutexError::WouldFault(uaddr2));
+                }
+                Err(FutexMemError::Fault) => {
+                    drop(g_hi);
+                    drop(g_lo);
+                    return Err(FutexError::Errno(Errno::EFAULT));
+                }
+                Err(FutexMemError::Unaligned) => {
+                    drop(g_hi);
+                    drop(g_lo);
+                    return Err(FutexError::Errno(Errno::EINVAL));
+                }
+            };
+
+            let (g1, g2) = if b1.index < b2.index {
+                (&mut g_lo, &mut g_hi)
+            } else {
+                (&mut g_hi, &mut g_lo)
+            };
+            debug_assert_eq!(g1.handle(), b1);
+            debug_assert_eq!(g2.handle(), b2);
+
+            let woken1 = self.wake_in_locked_bucket(
+                g1,
+                key1,
+                max_wake1,
+                FUTEX_BITSET_MATCH_ANY,
+                &mut to_wake,
+            );
+            let woken2 = if eval_futex_wake_op_cmp(cmp, oldval, cmparg) {
+                self.wake_in_locked_bucket(
+                    g2,
+                    key2,
+                    max_wake2,
+                    FUTEX_BITSET_MATCH_ANY,
+                    &mut to_wake,
+                )
+            } else {
+                0
+            };
+            woken1.saturating_add(woken2)
+        };
+
+        for task in to_wake {
+            let _ = tasks.wake_task(task);
+        }
+        Ok(woken_total)
+    }
+
     // =========================================================================
     // Robust Futex List Exit Cleanup (`exit_robust_list`)
     // =========================================================================
@@ -1410,6 +1613,43 @@ impl FutexTable {
             let _ = tasks.wake_task(task);
         }
         (marked, woken)
+    }
+}
+
+fn apply_futex_wake_op_atomic(
+    mem: &impl GuestFutexMemory,
+    uaddr2: u64,
+    op: u32,
+    oparg: u32,
+) -> Result<u32, FutexMemError> {
+    let mut cur = mem.load_u32_nonfaulting(uaddr2)?;
+    loop {
+        let new_val = match op {
+            FUTEX_OP_SET => oparg,
+            FUTEX_OP_ADD => cur.wrapping_add(oparg),
+            FUTEX_OP_OR => cur | oparg,
+            FUTEX_OP_ANDN => cur & !oparg,
+            FUTEX_OP_XOR => cur ^ oparg,
+            _ => unreachable!("FUTEX_WAKE_OP op validated before atomic RMW"),
+        };
+        match mem.cmpxchg_u32_nonfaulting(uaddr2, cur, new_val)? {
+            Ok(prev) => return Ok(prev),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn eval_futex_wake_op_cmp(cmp: u32, oldval: u32, cmparg: i32) -> bool {
+    let old = oldval as i32;
+    match cmp {
+        FUTEX_OP_CMP_EQ => old == cmparg,
+        FUTEX_OP_CMP_NE => old != cmparg,
+        FUTEX_OP_CMP_LT => old < cmparg,
+        FUTEX_OP_CMP_LE => old <= cmparg,
+        FUTEX_OP_CMP_GT => old > cmparg,
+        FUTEX_OP_CMP_GE => old >= cmparg,
+        _ => unreachable!("FUTEX_WAKE_OP cmp validated before comparison"),
     }
 }
 

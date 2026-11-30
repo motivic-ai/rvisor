@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rvisor_infra_scheduler::check_host_guardrails;
-use rvisor_protocol::{HostArch, HostProbe, JobTier, ShapeClassId};
+use rvisor_protocol::{GpuSlotClass, HostArch, HostProbe, JobTier, ShapeClassId};
 
 /// Capacity pool backing a worker or shape class.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -113,6 +113,81 @@ impl GpuClassSpec {
             checkpoint_supported,
         }
     }
+
+    /// Convert a wire [`GpuSlotClass`] into an autoscaler [`GpuClassSpec`].
+    ///
+    /// Whole-card compute GPUs (`mig_profile.is_empty()`) are checkpointable; MIG slices
+    /// (`!mig_profile.is_empty()`) are non-checkpointable and include the MIG profile in `model`.
+    pub fn from_slot_class(slot: &GpuSlotClass) -> Self {
+        let checkpoint_supported = slot.class.mig_profile.is_empty();
+        let model = if checkpoint_supported {
+            slot.model.clone()
+        } else {
+            format!("{} ({})", slot.model, slot.class.mig_profile)
+        };
+        Self {
+            model,
+            count: slot.count,
+            checkpoint_supported,
+        }
+    }
+
+    /// Convert a slice of wire [`GpuSlotClass`] entries (e.g. `HostProbe::gpu_classes`) into
+    /// autoscaler [`GpuClassSpec`] descriptors.
+    pub fn from_gpu_slot_classes(slots: &[GpuSlotClass]) -> Vec<Self> {
+        slots.iter().map(Self::from_slot_class).collect()
+    }
+
+    /// Derive the primary [`GpuClassSpec`] from a [`HostProbe`]'s `gpu_classes`, preferring
+    /// whole-card entries when both whole-card and MIG slots are present.
+    ///
+    /// Returns `None` when `probe.gpu_classes` is empty (including CPU-only hosts and legacy
+    /// probes that report only `gpu_count`).
+    pub fn primary_from_probe(probe: &HostProbe) -> Option<Self> {
+        if probe.gpu_classes.is_empty() {
+            return None;
+        }
+        let chosen = probe
+            .gpu_classes
+            .iter()
+            .find(|s| s.class.mig_profile.is_empty())
+            .unwrap_or(&probe.gpu_classes[0]);
+        Some(Self::from_slot_class(chosen))
+    }
+
+    /// Returns `true` when `slot` matches this [`GpuClassSpec`]'s model, count, and
+    /// checkpointability.
+    pub fn matches_slot_class(&self, slot: &GpuSlotClass) -> bool {
+        let slot_checkpointable = slot.class.mig_profile.is_empty();
+        if self.checkpoint_supported && !slot_checkpointable {
+            return false;
+        }
+        if slot.count < self.count {
+            return false;
+        }
+        gpu_spec_model_matches(&slot.model, &slot.class.mig_profile, &self.model)
+    }
+}
+
+fn gpu_spec_model_matches(advertised_model: &str, mig_profile: &str, expected: &str) -> bool {
+    let expected_tokens: Vec<String> = split_gpu_tokens(expected);
+    if expected_tokens.is_empty() {
+        return false;
+    }
+    let mut adv_tokens: Vec<String> = split_gpu_tokens(advertised_model);
+    if !mig_profile.is_empty() {
+        adv_tokens.extend(split_gpu_tokens(mig_profile));
+    }
+    expected_tokens
+        .iter()
+        .all(|et| adv_tokens.iter().any(|at| at == et))
+}
+
+fn split_gpu_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect()
 }
 
 /// Pool-independent hardware compatibility profile (architecture, KVM, and GPU class).
@@ -136,20 +211,51 @@ impl HardwareProfile {
         }
     }
 
+    /// Build a [`HardwareProfile`] from a [`HostProbe`] when GPU class information is
+    /// unambiguous (CPU-only host with `gpu_count == 0`, or GPU host with populated
+    /// `probe.gpu_classes`). Returns `None` for legacy GPU probes with `gpu_count > 0` and
+    /// empty `gpu_classes`.
+    pub fn from_probe(probe: &HostProbe) -> Option<Self> {
+        if !probe.gpu_classes.is_empty() {
+            return Some(Self::new(
+                probe.arch,
+                probe.has_kvm,
+                GpuClassSpec::primary_from_probe(probe),
+            ));
+        }
+        if probe.gpu_count == 0 {
+            return Some(Self::new(probe.arch, probe.has_kvm, None));
+        }
+        None
+    }
+
     pub fn gpu_count(&self) -> u16 {
         self.gpu.as_ref().map_or(0, |g| g.count)
     }
 
     /// Returns `true` when `probe` satisfies built-in host guardrails and matches this
-    /// hardware profile's architecture, KVM capability, and GPU count.
+    /// hardware profile's architecture, KVM capability, and GPU class/count.
     ///
-    /// Note: [`HostProbe`] currently reports `gpu_count` without a GPU model string; exact
-    /// GPU model/profile compatibility is enforced by comparing [`HardwareProfile`] directly.
+    /// When `probe.gpu_classes` is populated, validates exact model, slot count, and
+    /// checkpointability against [`Self::gpu`]. When `probe.gpu_classes` is empty (legacy
+    /// probes), falls back to strict `probe.gpu_count == self.gpu_count()`.
     pub fn matches_probe(&self, probe: &HostProbe) -> bool {
-        check_host_guardrails(probe).is_ok()
-            && probe.arch == self.arch
-            && probe.has_kvm == self.requires_kvm
-            && probe.gpu_count == self.gpu_count()
+        if check_host_guardrails(probe).is_err()
+            || probe.arch != self.arch
+            || probe.has_kvm != self.requires_kvm
+        {
+            return false;
+        }
+        if !probe.gpu_classes.is_empty() {
+            return match &self.gpu {
+                Some(spec) => probe
+                    .gpu_classes
+                    .iter()
+                    .any(|slot| spec.matches_slot_class(slot)),
+                None => false,
+            };
+        }
+        probe.gpu_count == self.gpu_count()
     }
 }
 
@@ -363,5 +469,112 @@ mod tests {
         assert!(CapacityPool::OnDemand.accepts_tier(JobTier::Spot));
         assert!(CapacityPool::Spot.accepts_tier(JobTier::Spot));
         assert!(!CapacityPool::Spot.accepts_tier(JobTier::OnDemand));
+    }
+
+    #[test]
+    fn gpu_class_spec_and_hardware_profile_match_whole_card_mig_and_empty() {
+        use rvisor_protocol::GpuClass;
+
+        let make_probe = |gpu_count: u16, gpu_classes: Vec<GpuSlotClass>| HostProbe {
+            arch: HostArch::X86_64,
+            cpu_feature_fingerprint: [0x11; 32],
+            total_memory_mib: 65_536,
+            total_cpu_millis: 16_000,
+            has_kvm: true,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count,
+            kernel_major: 6,
+            kernel_minor: 8,
+            page_size_bytes: 4096,
+            user_va_bits: 47,
+            warden_build_digest: [0x22; 32],
+            gpu_classes,
+        };
+
+        let h100_whole = GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x2330,
+                memory_mib: 81_920,
+                driver_version: "580.105.08".into(),
+                mig_profile: String::new(),
+            },
+            model: "NVIDIA H100 80GB HBM3".into(),
+            count: 8,
+        };
+        let h100_mig = GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x2330,
+                memory_mib: 10_240,
+                driver_version: "580.105.08".into(),
+                mig_profile: "1g.10gb".into(),
+            },
+            model: "NVIDIA H100 80GB HBM3".into(),
+            count: 7,
+        };
+        let l4_whole = GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x27b8,
+                memory_mib: 23_034,
+                driver_version: "580.105.08".into(),
+                mig_profile: String::new(),
+            },
+            model: "NVIDIA L4".into(),
+            count: 4,
+        };
+
+        // Whole-card GPUs are checkpointable; MIG slices are non-checkpointable.
+        let specs = GpuClassSpec::from_gpu_slot_classes(&[h100_mig.clone(), h100_whole.clone()]);
+        assert_eq!(specs.len(), 2);
+        assert!(!specs[0].checkpoint_supported);
+        assert_eq!(specs[0].model, "NVIDIA H100 80GB HBM3 (1g.10gb)");
+        assert_eq!(specs[0].count, 7);
+        assert!(specs[1].checkpoint_supported);
+        assert_eq!(specs[1].model, "NVIDIA H100 80GB HBM3");
+        assert_eq!(specs[1].count, 8);
+
+        // HardwareProfile::matches_probe enforces model, count, and checkpointability.
+        let h100_profile = HardwareProfile::new(
+            HostArch::X86_64,
+            true,
+            Some(GpuClassSpec::new("H100-80GB", 8, true)),
+        );
+        let probe_h100 = make_probe(8, vec![h100_whole.clone()]);
+        let probe_mig_only = make_probe(1, vec![h100_mig.clone()]);
+        let probe_l4 = make_probe(4, vec![l4_whole]);
+        let probe_cpu = make_probe(0, Vec::new());
+        let probe_legacy_gpu = make_probe(8, Vec::new());
+
+        assert!(h100_profile.matches_probe(&probe_h100));
+        assert!(!h100_profile.matches_probe(&probe_mig_only));
+        assert!(!h100_profile.matches_probe(&probe_l4));
+        assert!(!h100_profile.matches_probe(&probe_cpu));
+        // Legacy probe without gpu_classes falls back to gpu_count equality.
+        assert!(h100_profile.matches_probe(&probe_legacy_gpu));
+
+        // CPU profile rejects probes with gpu_classes.
+        let cpu_profile = HardwareProfile::new(HostArch::X86_64, true, None);
+        assert!(cpu_profile.matches_probe(&probe_cpu));
+        assert!(!cpu_profile.matches_probe(&probe_h100));
+
+        // HardwareProfile::from_probe derives whole-card / MIG / CPU profiles cleanly.
+        let derived_h100 = HardwareProfile::from_probe(&probe_h100).unwrap();
+        assert_eq!(
+            derived_h100.gpu,
+            Some(GpuClassSpec::new("NVIDIA H100 80GB HBM3", 8, true))
+        );
+        let derived_mig = HardwareProfile::from_probe(&probe_mig_only).unwrap();
+        assert_eq!(
+            derived_mig.gpu,
+            Some(GpuClassSpec::new(
+                "NVIDIA H100 80GB HBM3 (1g.10gb)",
+                7,
+                false
+            ))
+        );
+        assert_eq!(HardwareProfile::from_probe(&probe_legacy_gpu), None);
     }
 }

@@ -4007,3 +4007,106 @@ fn f3_insert_file_content_extent_and_prefault_file_range_cow_and_sparse() {
     mm.destroy_file_content(&thread, fc).unwrap();
     assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
 }
+
+#[test]
+fn prot_write_only_readable_file_private_and_shared() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+
+    let mut data = vec![0u8; 2 * PAGE_SIZE];
+    data[..PAGE_SIZE].fill(0x5A);
+    data[PAGE_SIZE..].fill(0xA5);
+    let fc = mm.create_file_content_from_bytes(&thread, &data).unwrap();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    // 1. MAP_PRIVATE PROT_WRITE-only file mapping: READ fault breaks CoW to Prot::WRITE
+    // (never installs Prot::NONE), preserves Prot::WRITE in VmaEntry, and reads file bytes.
+    let va_priv = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0,
+            2 * PAGE_U64,
+            Prot::WRITE,
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        mm.lookup_vma(as_h, va_priv).unwrap().unwrap().prot,
+        Prot::WRITE
+    );
+    assert_eq!(
+        mm.handle_fault(as_h, va_priv, Access::READ).unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va_priv,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    assert_eq!(
+        mm.handle_fault(as_h, va_priv, Access::READ).unwrap(),
+        FaultResolution::AlreadyMapped {
+            page_va: va_priv,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    let mut got = [0u8; 16];
+    mm.copy_in(as_h, va_priv, &mut got).unwrap();
+    assert_eq!(got, [0x5Au8; 16]);
+
+    // 2. MAP_SHARED PROT_WRITE-only file mapping, including after write_protect_file_content
+    // (cow_on_write copy-up): READ fault must upgrade to Prot::WRITE without faulting forever.
+    let va_shared = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0,
+            2 * PAGE_U64,
+            Prot::WRITE,
+            MAP_SHARED,
+            fc,
+            0,
+        )
+        .unwrap();
+    mm.write_protect_file_content(fc).unwrap();
+    assert_eq!(
+        mm.handle_fault(as_h, va_shared + PAGE_U64, Access::READ)
+            .unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va_shared + PAGE_U64,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    mm.copy_in(as_h, va_shared + PAGE_U64, &mut got).unwrap();
+    assert_eq!(got, [0xA5u8; 16]);
+
+    // 3. mprotect(PROT_READ -> PROT_WRITE) on a resident MAP_PRIVATE file page drops
+    // installed_prot to Prot::NONE; subsequent READ fault must CoW-break to Prot::WRITE.
+    let va_ro = mm
+        .mmap_file(&thread, as_h, 0, PAGE_U64, Prot::READ, MAP_PRIVATE, fc, 0)
+        .unwrap();
+    mm.handle_fault(as_h, va_ro, Access::READ).unwrap();
+    assert_eq!(mm.installed_prot(as_h, va_ro).unwrap(), Some(Prot::READ));
+    mm.mprotect(&thread, as_h, va_ro, PAGE_U64, Prot::WRITE)
+        .unwrap();
+    assert_eq!(mm.installed_prot(as_h, va_ro).unwrap(), Some(Prot::NONE));
+    assert_eq!(
+        mm.handle_fault(as_h, va_ro, Access::READ).unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va_ro,
+            installed_prot: Prot::WRITE,
+        }
+    );
+    mm.copy_in(as_h, va_ro, &mut got).unwrap();
+    assert_eq!(got, [0x5Au8; 16]);
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
+}
