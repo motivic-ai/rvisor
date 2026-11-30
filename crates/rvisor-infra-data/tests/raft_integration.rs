@@ -86,6 +86,7 @@ struct RaftDataCluster {
     compact_entries: u64,
     compact_trailing_entries: u64,
     max_snapshot_bytes: u64,
+    configure: Box<dyn Fn(&mut RaftConfig)>,
 }
 
 impl RaftDataCluster {
@@ -97,7 +98,7 @@ impl RaftDataCluster {
         label: &str,
         durability: WalDurability,
         start_ms: u64,
-        configure: impl Fn(&mut RaftConfig),
+        configure: impl Fn(&mut RaftConfig) + 'static,
     ) -> Self {
         let def = DataServiceConfig::default();
         Self::start_3node_full(
@@ -161,7 +162,7 @@ impl RaftDataCluster {
         compact_entries: u64,
         compact_trailing_entries: u64,
         max_snapshot_bytes: u64,
-        configure: impl Fn(&mut RaftConfig),
+        configure: impl Fn(&mut RaftConfig) + 'static,
     ) -> Self {
         let temp_dir = TempDirGuard::new(label);
         let clock = Arc::new(ManualClock::new(start_ms));
@@ -253,6 +254,7 @@ impl RaftDataCluster {
             compact_entries,
             compact_trailing_entries,
             max_snapshot_bytes,
+            configure: Box::new(configure),
         };
         cluster
             .wait_for_leader(Duration::from_secs(30), None)
@@ -349,6 +351,7 @@ impl RaftDataCluster {
         rcfg.election_timeout_min_ms = ELECTION_TIMEOUT_MIN_MS;
         rcfg.election_timeout_max_ms = 2 * ELECTION_TIMEOUT_MIN_MS;
         rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
+        (self.configure)(&mut rcfg);
         let raft = Arc::new(
             RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(bound))
                 .expect("respawn RaftNode"),
@@ -2874,11 +2877,13 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
         0, // compact all the way to applied_index so lagging node must install snapshot
         DataServiceConfig::default().raft_max_snapshot_bytes,
         |rcfg| {
-            // In unoptimized debug builds, encoding/restoring + fdatasync'ing a 33 MiB snapshot
-            // can exceed 1s; widen election/check-quorum timeouts to avoid spurious elections.
+            // In unoptimized debug builds (especially 4-vCPU arm64 CI), encoding/restoring +
+            // fdatasync'ing a 33 MiB snapshot (including `query_state` during `sync_from_log`)
+            // can exceed the 5s default op timeout; widen Raft timeouts accordingly.
             rcfg.election_timeout_min_ms = 5_000;
             rcfg.election_timeout_max_ms = 8_000;
             rcfg.check_quorum_timeout_ms = 10_000;
+            rcfg.default_timeout = Duration::from_secs(30);
         },
     );
     let leader_id = cluster
