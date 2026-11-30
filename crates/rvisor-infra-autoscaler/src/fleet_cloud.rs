@@ -354,6 +354,10 @@ pub enum CloudError {
         requested: u32,
         available: u32,
     },
+    /// Provider reported insufficient capacity / stockout for the requested instances.
+    InsufficientCapacity(String),
+    /// Provider API rate-limited the request (e.g. HTTP 429).
+    RateLimited(String),
     /// Candidate machine type is not present in the driver's catalog.
     UnknownMachineType(String),
     /// Malformed request (e.g. empty candidate list or zero target count).
@@ -381,6 +385,8 @@ impl fmt::Display for CloudError {
                 f,
                 "cloud quota exceeded for {capacity_type:?}: requested {requested}, available {available}"
             ),
+            Self::InsufficientCapacity(msg) => write!(f, "insufficient cloud capacity: {msg}"),
+            Self::RateLimited(msg) => write!(f, "cloud provider rate limited: {msg}"),
             Self::UnknownMachineType(mt) => write!(f, "unknown machine type `{mt}`"),
             Self::InvalidRequest(msg) => write!(f, "invalid cloud request: {msg}"),
             Self::ProviderUnavailable(msg) => write!(f, "cloud provider unavailable: {msg}"),

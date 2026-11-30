@@ -839,6 +839,26 @@ pub fn read_cntvct_el0() -> u64 {
     val
 }
 
+/// [`read_cntvct_el0`] once this PE's earlier stores are visible to every other PE
+/// (`dsb ish`, as `mfence; lfence; rdtsc` on x86-64), so a vDSO reader that still saw
+/// the seqlock even read an earlier counter value. A `dmb` does not order `mrs`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[inline]
+pub fn read_cntvct_el0_after_stores() -> u64 {
+    let val: u64;
+    // SAFETY: `CNTVCT_EL0` is readable from EL0 on Linux arm64; `dsb` and `isb` only order.
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "isb",
+            "mrs {val}, cntvct_el0",
+            val = out(reg) val,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
 /// Read the AArch64 counter-timer frequency register (`CNTFRQ_EL0`) in Hz.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[inline]

@@ -80,12 +80,14 @@ webpki-roots = "1"
 ring = "0.17"
 # External dependencies (network swath: safe SO_RCVBUF/SO_SNDBUF tuning on UDP sockets without unsafe; pulls in only libc on Unix, 0 proc-macros)
 socket2 = "0.6"
+# External dependencies (network swath: safe Linux TUN device creation/IO without unsafe; pulls in only libc + once_cell on Linux, 0 proc-macros)
+tappers = "0.4"
 # External dependencies (rustix, already in the tree via wasmtime/xattr, 0 proc-macros. Network swath:
 # safe MSG_DONTWAIT recv and SO_REUSEPORT socket creation for the edge tunnel reactors, its `net`
 # module. Control swath: safe kill(2) and PR_SET_PDEATHSIG for the worker's bare runtime, its
 # `process` module. Devex swath: safe termios for `rvisor shell` raw mode and window size, its
 # `termios` module, and pseudo-terminals for the CLI's pty tests, its `pty` module.)
-rustix = { version = "1.1", default-features = false, features = ["std", "net", "process", "termios", "pty"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "process", "termios", "pty", "event"] }
 # External dependencies (network swath: safe UDP_SEGMENT / UDP_GRO socket options and their control
 # messages for the RVTN tunnel sockets, which rustix and socket2 do not expose; pulls in libc,
 # bitflags, cfg-if, memoffset and the cfg_aliases build script, 0 proc-macros)
