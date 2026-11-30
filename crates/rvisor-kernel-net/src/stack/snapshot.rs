@@ -821,6 +821,7 @@ fn decode_udp_table(r: &mut Reader<'_>) -> Result<UdpTableSnapshot, SnapshotErro
             let payload = r.take_bytes()?.to_vec();
             q.push(UdpRxDatagram {
                 src: SocketAddr { ip, port },
+                dst: SocketAddr::new(IpAddrBytes::UNSPEC_V4, 0),
                 payload,
             });
         }
