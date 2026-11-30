@@ -42,7 +42,8 @@ use rvisor_kernel_table::{
     Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, held_lock_count,
 };
 use rvisor_kernel_task::{
-    ClockId, ClockOffsets, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables,
+    ClockId, ClockOffsets, ClockRebase, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet,
+    TaskTables,
 };
 
 // ---------------------------------------------------------------------------
@@ -1458,7 +1459,7 @@ fn poll_and_select_blocking_timeout_interrupt_and_raii_cleanup() {
             revents: 0,
         },
     ];
-    let dl = ClockId::Monotonic.deadline_after(15_000_000); // 15 ms
+    let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 15_000_000); // 15 ms
     let res = env
         .vfs
         .poll_fds(
@@ -1676,7 +1677,7 @@ fn epoll_lt_et_oneshot_hup_err_and_ctl_validation() {
         Err(Errno::EEXIST)
     );
 
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     let mut out = [EpollEvent::default(); 4];
     assert_eq!(
         env.vfs
@@ -1982,7 +1983,7 @@ fn epoll_multithreaded_deferred_wakeups_strict_lock_order() {
     let mut ebuf = [0u8; 8];
 
     while pipe_total < iterations || efd_total < iterations as u64 {
-        let dl = ClockId::Monotonic.deadline_after(2_000_000_000);
+        let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 2_000_000_000);
         match env
             .vfs
             .epoll_wait(&env.fds, ep, &mut events, Some(dl), &csp.owner, &mut creg)
@@ -2143,7 +2144,7 @@ fn epoll_nested_depth_5_eloop_cycle_detection_and_propagation() {
         1
     );
     let mut ev = [EpollEvent::default(); 2];
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     assert_eq!(
         env.vfs
             .epoll_wait(&env.fds, ep0, &mut ev, zero_dl, &sp.owner, &mut env.thread)
@@ -2187,7 +2188,7 @@ fn epoll_sandbox_epoch_clone_rescan_hazard_a_f9_3() {
         .write(&env.thread, &env.fds, wfd, b"abcdefgh")
         .unwrap();
 
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     let mut out = [EpollEvent::default(); 2];
     // Consume the initial EPOLLET edge while leaving 4 bytes unread in the pipe.
     assert_eq!(
@@ -2282,7 +2283,7 @@ fn epoll_closed_fd_auto_cleanup_and_attr_notifier_integration() {
     env.vfs.close(&env.thread, &env.fds, rfd).unwrap();
     assert_eq!(env.vfs.epoll_registry().interest_count(ep_id), 1);
     env.vfs.write(&env.thread, &env.fds, wfd, b"!").unwrap();
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     let mut out = [EpollEvent::default(); 2];
     assert_eq!(
         env.vfs
@@ -2889,7 +2890,7 @@ fn epoll_small_output_buffer_round_robin_and_interruptible_wait() {
     env.vfs.write(&env.thread, &env.fds, w1, b"a").unwrap();
     env.vfs.write(&env.thread, &env.fds, w2, b"b").unwrap();
 
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     let mut one = [EpollEvent::default(); 1];
     assert_eq!(
         env.vfs
@@ -3127,7 +3128,7 @@ fn audit_1_epoll_lt_round_robin_no_starvation_and_concurrent_waiters() {
     env.vfs.write(&env.thread, &env.fds, w1, b"x").unwrap();
     env.vfs.write(&env.thread, &env.fds, w2, b"y").unwrap();
 
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     let mut one = [EpollEvent::default(); 1];
     let mut seen = Vec::new();
     for _ in 0..6 {
@@ -3195,7 +3196,7 @@ fn audit_1_epoll_lt_round_robin_no_starvation_and_concurrent_waiters() {
         let h1 = thread::spawn(move || {
             let mut reg = d1.register();
             let mut ev = [EpollEvent::default(); 1];
-            let dl = ClockId::Monotonic.deadline_after(2_000_000_000);
+            let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 2_000_000_000);
             let res = v1
                 .epoll_wait(&f1, ep2, &mut ev, Some(dl), &o1, &mut reg)
                 .unwrap();
@@ -3208,7 +3209,7 @@ fn audit_1_epoll_lt_round_robin_no_starvation_and_concurrent_waiters() {
         let h2 = thread::spawn(move || {
             let mut reg = d2.register();
             let mut ev = [EpollEvent::default(); 1];
-            let dl = ClockId::Monotonic.deadline_after(2_000_000_000);
+            let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 2_000_000_000);
             let res = v2
                 .epoll_wait(&f2, ep2, &mut ev, Some(dl), &o2, &mut reg)
                 .unwrap();
@@ -3722,7 +3723,7 @@ fn audit_6_minor_select_hup_write_isig_same_len_and_epoll_poll_readiness() {
             }),
         )
         .unwrap();
-    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let zero_dl = Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 0));
     let mut one = [EpollEvent::default(); 1];
     // Consume initial ET event for "old\n".
     assert_eq!(

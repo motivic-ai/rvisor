@@ -196,6 +196,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                             | HandlerKind::RmFree
                             | HandlerKind::RmGetEventData
                             | HandlerKind::FrontendNumaInfo
+                            | HandlerKind::FrontendExportDmaBuf
                             | HandlerKind::RmUpdateDeviceMappingInfo
                             | HandlerKind::RmUnmapMemory
                     )
@@ -287,6 +288,15 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 // `rmNumaInfo` answers EINVAL too, which callers survive.
                                 HandlerKind::FrontendNumaInfo => Err(invalid(
                                     "NV_ESC_NUMA_INFO: host NUMA topology is not shown".into(),
+                                )),
+                                // `NV_ESC_EXPORT_TO_DMABUF_FD` creates a new host kernel dma-buf
+                                // fd in the broker and returns that raw fd in `params.fd`. Without
+                                // a mediated guest dma-buf fd wrapper, returning a raw host fd
+                                // would leak broker descriptors and cannot be used safely by the
+                                // guest. Fails closed even if `RDMA` capability is granted.
+                                HandlerKind::FrontendExportDmaBuf => Err(invalid(
+                                    "NV_ESC_EXPORT_TO_DMABUF_FD: host dma-buf fd export is not supported"
+                                        .into(),
                                 )),
                                 // The driver compares the CPU addresses with the mappings it
                                 // recorded and dereferences neither (gVisor forwards it as
