@@ -1362,6 +1362,72 @@ kvm_details:    full_data=16789504 B full_idx=1974 B delta_data=69632 B delta_id
 
 ---
 
+## CPU-time accounting on the syscall path (`cputime_accounting`)
+
+The run loop wraps every `Platform::run` in `TaskTables::in_user_mode`, which splits a task's CPU time into user and system time. Part 1 times that wrapper around a stand-in `run` (no guest) with user time read from the host clock, from the ticker's coarse clock, and with accounting switched off (`set_user_time_accounting(false)`, a process-wide switch only this benchmark uses), all in the same process. Part 2 runs a guest making 100 000 `getppid` calls through the warden (`fixtures/syscall_loop.rs`, timed by the guest's own `CLOCK_MONOTONIC`), with accounting on and off in alternating rounds of the same process, on `SeccompTrap` and `Kvm`.
+
+- **Command:** `cargo bench -p rvisor-warden --bench cputime_accounting` (needs the `x86_64-unknown-linux-musl` target and `rust-lld` to build the guest)
+- **Commit:** `d450aa22` (run from the working tree that was committed as `d450aa22`; no code changed in between). The host-clock-only run below is from the content of `7c3e645d`.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2`, nested KVM. The host was shared with other builds: load average 132 (1 min) when the run ended.
+- **Exit status:** `0`
+
+### Raw Output (`d450aa22`)
+
+```text
+rvisor-warden CPU-time accounting cost
+Host OS/arch: linux / x86_64
+
+Part 1: run-loop wrapper, 20000000 iterations x 7 trials, ns per iteration
+case                                         |   median [     min ..      max]
+bare run                                     |     2.10 [    1.55 ..     3.49]
+in_user_mode(run), on, host clock            |  1013.03 [  833.87 ..  1486.03]
+in_user_mode(run), on, coarse clock          |    13.56 [    3.60 ..    26.81]
+in_user_mode(run), accounting off            |     6.23 [    1.69 ..    19.45]
+host().monotonic_nanos()                     |   567.98 [  344.55 ..   822.96]
+on - off: host clock 1006.79 ns, coarse clock 7.33 ns; off - bare: 4.14 ns
+
+Part 2: guest getppid through the warden (SeccompTrap), 100000 calls x 7 rounds per setting, ns per syscall
+case                                         |   median [     min ..      max]
+accounting on                                | 17243.40 [ 3381.65 .. 90590.04]
+accounting off                               |  6914.06 [ 4418.68 .. 55318.12]
+on - off medians: 10329.34 ns; spread (max - min): on 87208.39 ns, off 50899.44 ns
+
+Part 2: guest getppid through the warden (Kvm), 100000 calls x 7 rounds per setting, ns per syscall
+case                                         |   median [     min ..      max]
+accounting on                                | 23184.57 [14839.26 .. 43513.29]
+accounting off                               | 25588.97 [15725.04 .. 51668.60]
+on - off medians: -2404.40 ns; spread (max - min): on 28674.03 ns, off 35943.56 ns
+```
+
+### Raw Output (content of `7c3e645d`: host clock only, 300 000 calls x 9 rounds)
+
+```text
+Part 1: run-loop wrapper, 20000000 iterations x 7 trials, ns per iteration
+case                                         |   median [     min ..      max]
+bare run                                     |     2.84 [    1.33 ..     9.34]
+in_user_mode(run), accounting on             |  1032.19 [  867.38 ..  1412.54]
+in_user_mode(run), accounting off            |     3.11 [    1.91 ..    14.13]
+host().monotonic_nanos()                     |   654.95 [  276.80 ..  1558.73]
+accounting on - off: 1029.08 ns, off - bare: 0.27 ns
+
+Part 2: guest getppid through the warden (SeccompTrap), 300000 calls x 9 rounds per setting, ns per syscall
+accounting on                                | 22581.11 [ 2715.94 .. 223672.52]
+accounting off                               |  7472.00 [ 1975.18 .. 95452.30]
+
+Part 2: guest getppid through the warden (Kvm), 300000 calls x 9 rounds per setting, ns per syscall
+accounting on                                | 15958.72 [14037.21 .. 20962.58]
+accounting off                               | 15919.92 [13379.27 .. 25266.30]
+```
+
+### Decision
+
+- With user time read from the host clock, the wrapper costs about 1 µs per round trip (1007 and 1029 ns in two runs), far above its spread: `LinuxHost::monotonic_nanos` is a raw `clock_gettime` syscall, not the vDSO (a separate ad-hoc measurement on the same host, not committed, gave about 27 ns for `Instant::now` and 180-310 ns for the raw syscall; that is for the platform swath to act on). That is comparable to the whole systrap syscall round trip on an idle host.
+- Decided: user time comes from a coarse clock that the kernel ticker advances every 10 ms (`USER_HZ`, as gVisor does); the wrapper costs 7 ns over accounting off, inside the spread of those rows. Total CPU time still reads the host clock, but only when a task blocks, wakes or parks. Each run is charged the ticks that fell inside it (Linux tick accounting), so user time is right on average and resolves to the tick.
+- Part 2 decides nothing on this host: the guest-level spread (28-87 µs) is wider than any gap. It is kept so the guest-level effect can be checked on a quiet host.
+
+---
+
 ## Shell Start-up: `bash` in the Stock Ubuntu Root, native | runsc | rvisor (`shell_runsc_bench`, issue 356)
 
 **Measured on a local scratch merge of two unmerged pull requests** (#430 `kernel-ubuntu-userland`, #422 `kernel-console-tty`) onto `main`: `main` alone cannot run stock dynamic `bash` (no `PT_INTERP` boot) and has no `--tty`. On `main` the bench still runs: the rvisor non-interactive cells fail with `dynamically linked ELF (PT_INTERP) passed to the static loader` and the interactive rvisor cells print `SKIP` (the flag is probed through `rvisor-warden --help`). Re-run once both are merged.
