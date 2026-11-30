@@ -17,14 +17,16 @@ use rvisor_infra_log::raft::StateMachine;
 use rvisor_protocol::{HostProbe, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::codec::{
-    Cursor, MAX_INITIAL_VEC_CAP, crc32, put_group_id, put_host_probe, put_locality, put_replicas,
-    put_str, put_trailing_opt_lease_term, put_u16, put_u32, put_u64, put_worker_record,
+    Cursor, MAX_INITIAL_VEC_CAP, crc32, put_group_id, put_host_probe, put_locality, put_opt_u64,
+    put_region_status_record, put_replicas, put_str, put_trailing_opt_lease_term, put_u16, put_u32,
+    put_u64, put_worker_record,
 };
 use crate::error::MembershipError;
 use crate::events::EventHub;
 use crate::types::{
     DepartureReason, GroupId, JoinOutcome, Locality, MAX_GROUP_REPLICAS, MAX_LEASE_DURATION_MS,
-    MembershipEvent, RenewLeaseOutcome, ReplicaEndpoint, WorkerRecord, WorkerStatus,
+    MembershipEvent, RegionState, RegionStatusEvent, RegionStatusRecord, RenewLeaseOutcome,
+    ReplicaEndpoint, WorkerRecord, WorkerStatus, validate_region_id, validate_region_reason,
 };
 
 const CMD_JOIN: u8 = 1;
@@ -34,12 +36,15 @@ const CMD_MARK_CLOUD_TERMINATED: u8 = 4;
 const CMD_EXPIRE_LEASES: u8 = 5;
 const CMD_SET_GROUP_REPLICAS: u8 = 6;
 const CMD_MARK_DRAIN_COMPLETED: u8 = 7;
+const CMD_UPDATE_REGION_STATUS: u8 = 8;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR_WORKER_NOT_FOUND: u8 = 1;
 const REPLY_ERR_STALE_LEASE_TERM: u8 = 2;
 const REPLY_ERR_WORKER_DEPARTED: u8 = 3;
 const REPLY_ERR_INVALID: u8 = 4;
+const REPLY_ERR_REGION_EPOCH_CONFLICT: u8 = 5;
+const REPLY_ERR_INVALID_REGION_TRANSITION: u8 = 6;
 
 /// Binary magic prefix for serialized membership snapshots (`"RVMS"`).
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"RVMS";
@@ -97,6 +102,20 @@ pub enum MembershipCommand {
     SetGroupReplicas {
         group_id: GroupId,
         replicas: Vec<ReplicaEndpoint>,
+    },
+    /// Register or transition a region's health / blackout status.
+    ///
+    /// First registration for an unknown `region_id` accepts any [`RegionState`]
+    /// at `epoch = 1` (emitting `previous_state: None`). Subsequent transitions
+    /// must satisfy [`RegionState::can_transition_to`] (so `Blackout -> Healthy`
+    /// is always gated through `Recovering`). When `expected_epoch` is `Some(exp)`,
+    /// the command is fenced against the region's current epoch (`0` when absent).
+    UpdateRegionStatus {
+        region_id: String,
+        state: RegionState,
+        expected_epoch: Option<u64>,
+        updated_at_unix_ms: u64,
+        reason: String,
     },
 }
 
@@ -181,6 +200,20 @@ impl MembershipCommand {
                 put_group_id(&mut out, *group_id);
                 put_replicas(&mut out, replicas)?;
             }
+            Self::UpdateRegionStatus {
+                region_id,
+                state,
+                expected_epoch,
+                updated_at_unix_ms,
+                reason,
+            } => {
+                out.push(CMD_UPDATE_REGION_STATUS);
+                put_str(&mut out, region_id, "cmd_update_region_status.region_id")?;
+                out.push(state.as_u8());
+                put_opt_u64(&mut out, *expected_epoch);
+                put_u64(&mut out, *updated_at_unix_ms);
+                put_str(&mut out, reason, "cmd_update_region_status.reason")?;
+            }
         }
         Ok(out)
     }
@@ -244,6 +277,13 @@ impl MembershipCommand {
                 group_id: cur.get_group_id()?,
                 replicas: cur.get_replicas()?,
             },
+            CMD_UPDATE_REGION_STATUS => Self::UpdateRegionStatus {
+                region_id: cur.get_str("cmd_update_region_status.region_id")?,
+                state: RegionState::from_u8(cur.get_u8()?)?,
+                expected_epoch: cur.get_opt_u64("cmd_update_region_status.expected_epoch")?,
+                updated_at_unix_ms: cur.get_u64()?,
+                reason: cur.get_str("cmd_update_region_status.reason")?,
+            },
             other => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "membership_command.tag",
@@ -273,6 +313,7 @@ pub struct MembershipStateMachine {
     identity_to_worker: BTreeMap<String, WorkerId>,
     workers: BTreeMap<WorkerId, WorkerRecord>,
     groups: BTreeMap<GroupId, Vec<ReplicaEndpoint>>,
+    regions: BTreeMap<String, RegionStatusRecord>,
     /// Strictly monotonic local lease deadlines (never serialized, never wall-clock).
     local_deadlines: HashMap<WorkerId, LocalLeaseDeadline>,
     events: Arc<EventHub>,
@@ -296,6 +337,7 @@ impl MembershipStateMachine {
             identity_to_worker: BTreeMap::new(),
             workers: BTreeMap::new(),
             groups: BTreeMap::new(),
+            regions: BTreeMap::new(),
             local_deadlines: HashMap::new(),
             events,
         }
@@ -362,6 +404,16 @@ impl MembershipStateMachine {
             .iter()
             .map(|(&gid, reps)| (gid, reps.clone()))
             .collect()
+    }
+
+    /// Look up the replicated health / blackout status record for `region_id`.
+    pub fn get_region_status(&self, region_id: &str) -> Option<&RegionStatusRecord> {
+        self.regions.get(region_id)
+    }
+
+    /// Return all replicated region status records in deterministic `region_id` order.
+    pub fn list_region_statuses(&self) -> Vec<RegionStatusRecord> {
+        self.regions.values().cloned().collect()
     }
 
     /// Return `true` when no non-departed worker and no consensus group replica
@@ -716,6 +768,63 @@ impl MembershipStateMachine {
                 self.publish_event(MembershipEvent::GroupReplicasUpdated { group_id, replicas });
                 vec![REPLY_OK]
             }
+
+            MembershipCommand::UpdateRegionStatus {
+                region_id,
+                state,
+                expected_epoch,
+                updated_at_unix_ms,
+                reason,
+            } => {
+                if let Err(msg) = validate_region_id(&region_id) {
+                    return encode_invalid_reply(msg);
+                }
+                if let Err(msg) = validate_region_reason(&reason) {
+                    return encode_invalid_reply(msg);
+                }
+
+                let existing = self.regions.get(&region_id);
+                let current_epoch = existing.map_or(0, |r| r.epoch);
+                let previous_state = existing.map(|r| r.state);
+
+                if let Some(exp) = expected_epoch
+                    && exp != current_epoch
+                {
+                    return encode_region_epoch_conflict_reply(&region_id, current_epoch, exp);
+                }
+
+                if let Some(prev) = previous_state
+                    && !prev.can_transition_to(state)
+                {
+                    return encode_invalid_region_transition_reply(&region_id, prev, state);
+                }
+
+                let new_epoch = current_epoch.saturating_add(1);
+                let record = RegionStatusRecord {
+                    region_id: region_id.clone(),
+                    state,
+                    epoch: new_epoch,
+                    updated_at_unix_ms,
+                    reason: reason.clone(),
+                };
+                self.regions.insert(region_id.clone(), record.clone());
+
+                self.publish_event(MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+                    region_id,
+                    previous_state,
+                    state,
+                    epoch: new_epoch,
+                    updated_at_unix_ms,
+                    reason,
+                }));
+
+                let mut out = Vec::with_capacity(128);
+                out.push(REPLY_OK);
+                if let Err(e) = put_region_status_record(&mut out, &record) {
+                    return encode_invalid_reply(&e.to_string());
+                }
+                out
+            }
         }
     }
 }
@@ -762,6 +871,17 @@ impl StateMachine for MembershipStateMachine {
         for (&gid, replicas) in &self.groups {
             put_group_id(&mut out, gid);
             put_replicas(&mut out, replicas).map_err(|e| e.to_string())?;
+        }
+
+        // Backward-compatible trailing section: omitted when empty so snapshots without
+        // region statuses remain byte-identical to legacy v1 snapshots.
+        if !self.regions.is_empty() {
+            let region_count = u32::try_from(self.regions.len())
+                .map_err(|_| "region status table count overflow".to_owned())?;
+            put_u32(&mut out, region_count);
+            for rec in self.regions.values() {
+                put_region_status_record(&mut out, rec).map_err(|e| e.to_string())?;
+            }
         }
 
         let checksum = crc32(&out);
@@ -834,6 +954,20 @@ impl StateMachine for MembershipStateMachine {
             let replicas = cur.get_replicas().map_err(|e| e.to_string())?;
             groups.insert(gid, replicas);
         }
+
+        let mut regions = BTreeMap::new();
+        if cur.remaining() > 0 {
+            let region_count = cur.get_u32().map_err(|e| e.to_string())? as usize;
+            // Minimum encoded size per RegionStatusRecord:
+            // 2 (region_id len) + 1 (state) + 8 (epoch) + 8 (updated_at_unix_ms) + 2 (reason len) = 21 bytes.
+            if region_count.saturating_mul(21) > cur.remaining() {
+                return Err("truncated membership snapshot region status table".into());
+            }
+            for _ in 0..region_count {
+                let rec = cur.get_region_status_record().map_err(|e| e.to_string())?;
+                regions.insert(rec.region_id.clone(), rec);
+            }
+        }
         cur.ensure_empty().map_err(|e| e.to_string())?;
 
         // Rebuild local monotonic lease timers with a full safe grace window from `Instant::now()`
@@ -887,6 +1021,7 @@ impl StateMachine for MembershipStateMachine {
         self.identity_to_worker = identity_to_worker;
         self.workers = workers;
         self.groups = groups;
+        self.regions = regions;
         self.local_deadlines = local_deadlines;
 
         // Disconnect existing event subscribers (while keeping the hub open for
@@ -963,6 +1098,36 @@ fn encode_invalid_reply(msg: &str) -> Vec<u8> {
     out
 }
 
+fn encode_region_epoch_conflict_reply(
+    region_id: &str,
+    current_epoch: u64,
+    expected_epoch: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19 + region_id.len());
+    out.push(REPLY_ERR_REGION_EPOCH_CONFLICT);
+    let _ = put_str(&mut out, region_id, "reply.region_epoch_conflict.region_id");
+    put_u64(&mut out, current_epoch);
+    put_u64(&mut out, expected_epoch);
+    out
+}
+
+fn encode_invalid_region_transition_reply(
+    region_id: &str,
+    from: RegionState,
+    to: RegionState,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + region_id.len());
+    out.push(REPLY_ERR_INVALID_REGION_TRANSITION);
+    let _ = put_str(
+        &mut out,
+        region_id,
+        "reply.invalid_region_transition.region_id",
+    );
+    out.push(from.as_u8());
+    out.push(to.as_u8());
+    out
+}
+
 fn check_ok_reply(resp: &[u8]) -> Result<&[u8], MembershipError> {
     let mut cur = Cursor::new(resp);
     let status = cur.get_u8()?;
@@ -995,6 +1160,26 @@ fn check_ok_reply(resp: &[u8]) -> Result<&[u8], MembershipError> {
         REPLY_ERR_INVALID => {
             let msg = cur.get_str("reply.invalid")?;
             Err(MembershipError::InvalidRequest(msg))
+        }
+        REPLY_ERR_REGION_EPOCH_CONFLICT => {
+            let region_id = cur.get_str("reply.region_epoch_conflict.region_id")?;
+            let current_epoch = cur.get_u64()?;
+            let expected_epoch = cur.get_u64()?;
+            Err(MembershipError::RegionEpochConflict {
+                region_id,
+                current_epoch,
+                expected_epoch,
+            })
+        }
+        REPLY_ERR_INVALID_REGION_TRANSITION => {
+            let region_id = cur.get_str("reply.invalid_region_transition.region_id")?;
+            let from = RegionState::from_u8(cur.get_u8()?)?;
+            let to = RegionState::from_u8(cur.get_u8()?)?;
+            Err(MembershipError::InvalidRegionTransition {
+                region_id,
+                from,
+                to,
+            })
         }
         other => Err(MembershipError::Wire(WireError::InvalidDiscriminant {
             field: "membership_reply.status",
@@ -1070,6 +1255,16 @@ pub(crate) fn decode_empty_ok_reply(resp: &[u8]) -> Result<(), MembershipError> 
         return Err(MembershipError::Wire(WireError::TrailingBytes(body.len())));
     }
     Ok(())
+}
+
+pub(crate) fn decode_region_status_reply(
+    resp: &[u8],
+) -> Result<RegionStatusRecord, MembershipError> {
+    let body = check_ok_reply(resp)?;
+    let mut cur = Cursor::new(body);
+    let rec = cur.get_region_status_record()?;
+    cur.ensure_empty()?;
+    Ok(rec)
 }
 
 #[cfg(test)]
@@ -1635,5 +1830,359 @@ mod tests {
         ));
         assert_eq!(sm.get_worker(1).unwrap().status, WorkerStatus::Active);
         assert!(sub.try_recv().is_none());
+    }
+
+    #[test]
+    fn region_state_transitions_and_validation() {
+        // Discriminants & string names.
+        for (raw, expected, name) in [
+            (1u8, RegionState::Healthy, "healthy"),
+            (2u8, RegionState::Degraded, "degraded"),
+            (3u8, RegionState::Blackout, "blackout"),
+            (4u8, RegionState::Recovering, "recovering"),
+        ] {
+            assert_eq!(RegionState::from_u8(raw).unwrap(), expected);
+            assert_eq!(expected.as_u8(), raw);
+            assert_eq!(expected.as_str(), name);
+            assert_eq!(expected.to_string(), name);
+        }
+        for bad in [0u8, 5, 255] {
+            assert!(matches!(
+                RegionState::from_u8(bad),
+                Err(WireError::InvalidDiscriminant { .. })
+            ));
+        }
+
+        // Exhaustive 4x4 lifecycle transition matrix.
+        use RegionState::{Blackout, Degraded, Healthy, Recovering};
+        let allowed = [
+            (Healthy, Healthy, true),
+            (Healthy, Degraded, true),
+            (Healthy, Blackout, true),
+            (Healthy, Recovering, false),
+            (Degraded, Healthy, true),
+            (Degraded, Degraded, true),
+            (Degraded, Blackout, true),
+            (Degraded, Recovering, false),
+            (Blackout, Healthy, false),
+            (Blackout, Degraded, false),
+            (Blackout, Blackout, true),
+            (Blackout, Recovering, true),
+            (Recovering, Healthy, true),
+            (Recovering, Degraded, true),
+            (Recovering, Blackout, true),
+            (Recovering, Recovering, true),
+        ];
+        for (from, to, expect) in allowed {
+            assert_eq!(
+                from.can_transition_to(to),
+                expect,
+                "transition {from} -> {to}"
+            );
+        }
+
+        // Region ID and reason validation bounds.
+        assert!(validate_region_id("us-east-1").is_ok());
+        assert!(validate_region_id("eu_central-2").is_ok());
+        assert!(validate_region_id(&"a".repeat(64)).is_ok());
+        assert!(validate_region_id("").is_err());
+        assert!(validate_region_id(&"a".repeat(65)).is_err());
+        assert!(validate_region_id("US-EAST-1").is_err());
+        assert!(validate_region_id("us east 1").is_err());
+        assert!(validate_region_id("us/east-1").is_err());
+
+        assert!(validate_region_reason("").is_ok());
+        assert!(validate_region_reason(&"r".repeat(256)).is_ok());
+        assert!(validate_region_reason(&"r".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn region_status_lifecycle_epoch_cas_and_events() {
+        let hub = Arc::new(EventHub::new());
+        let sub = hub.subscribe();
+        let mut sm = MembershipStateMachine::new(Arc::clone(&hub));
+
+        let mut next_idx = 1u64;
+        let mut apply_update = |sm: &mut MembershipStateMachine,
+                                region_id: &str,
+                                state: RegionState,
+                                expected_epoch: Option<u64>,
+                                ts: u64,
+                                reason: &str| {
+            let cmd = MembershipCommand::UpdateRegionStatus {
+                region_id: region_id.to_owned(),
+                state,
+                expected_epoch,
+                updated_at_unix_ms: ts,
+                reason: reason.to_owned(),
+            };
+            let encoded = cmd.encode().unwrap();
+            assert_eq!(MembershipCommand::decode(&encoded).unwrap(), cmd);
+            let idx = next_idx;
+            next_idx += 1;
+            let reply = sm.apply(idx, LeaderTerm(1), &encoded);
+            decode_region_status_reply(&reply)
+        };
+
+        // Initial registration with wrong expected_epoch (1 instead of 0) fails cleanly.
+        assert!(matches!(
+            apply_update(&mut sm, "us-east-1", RegionState::Healthy, Some(1), 1000, "init"),
+            Err(MembershipError::RegionEpochConflict {
+                region_id,
+                current_epoch: 0,
+                expected_epoch: 1,
+            }) if region_id == "us-east-1"
+        ));
+        assert!(sm.get_region_status("us-east-1").is_none());
+        assert!(sub.try_recv().is_none());
+
+        // Initial registration with expected_epoch = Some(0) succeeds at epoch 1.
+        let r1 = apply_update(
+            &mut sm,
+            "us-east-1",
+            RegionState::Healthy,
+            Some(0),
+            1000,
+            "initial registration",
+        )
+        .unwrap();
+        assert_eq!(r1.epoch, 1);
+        assert_eq!(r1.state, RegionState::Healthy);
+        assert_eq!(
+            sub.try_recv(),
+            Some(MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+                region_id: "us-east-1".into(),
+                previous_state: None,
+                state: RegionState::Healthy,
+                epoch: 1,
+                updated_at_unix_ms: 1000,
+                reason: "initial registration".into(),
+            }))
+        );
+
+        // Stale CAS (expected_epoch = Some(0)) rejected without mutating state or emitting events.
+        assert!(matches!(
+            apply_update(&mut sm, "us-east-1", RegionState::Degraded, Some(0), 2000, "stale"),
+            Err(MembershipError::RegionEpochConflict {
+                region_id,
+                current_epoch: 1,
+                expected_epoch: 0,
+            }) if region_id == "us-east-1"
+        ));
+        assert_eq!(sm.get_region_status("us-east-1").unwrap().epoch, 1);
+        assert!(sub.try_recv().is_none());
+
+        // Healthy -> Degraded -> Blackout.
+        let r2 = apply_update(
+            &mut sm,
+            "us-east-1",
+            RegionState::Degraded,
+            Some(1),
+            2000,
+            "elevated 5xx",
+        )
+        .unwrap();
+        assert_eq!(r2.epoch, 2);
+        assert_eq!(
+            sub.try_recv(),
+            Some(MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+                region_id: "us-east-1".into(),
+                previous_state: Some(RegionState::Healthy),
+                state: RegionState::Degraded,
+                epoch: 2,
+                updated_at_unix_ms: 2000,
+                reason: "elevated 5xx".into(),
+            }))
+        );
+
+        let r3 = apply_update(
+            &mut sm,
+            "us-east-1",
+            RegionState::Blackout,
+            Some(2),
+            3000,
+            "az fiber cut",
+        )
+        .unwrap();
+        assert_eq!(r3.epoch, 3);
+        let _ = sub.try_recv();
+
+        // Direct Blackout -> Healthy and Blackout -> Degraded MUST be rejected!
+        for forbidden in [RegionState::Healthy, RegionState::Degraded] {
+            assert!(matches!(
+                apply_update(&mut sm, "us-east-1", forbidden, Some(3), 4000, "skip"),
+                Err(MembershipError::InvalidRegionTransition {
+                    region_id,
+                    from: RegionState::Blackout,
+                    to,
+                }) if region_id == "us-east-1" && to == forbidden
+            ));
+            assert_eq!(sm.get_region_status("us-east-1").unwrap().epoch, 3);
+            assert_eq!(
+                sm.get_region_status("us-east-1").unwrap().state,
+                RegionState::Blackout
+            );
+            assert!(sub.try_recv().is_none());
+        }
+
+        // Same-state refresh (Blackout -> Blackout) is allowed and bumps epoch.
+        let r4 = apply_update(
+            &mut sm,
+            "us-east-1",
+            RegionState::Blackout,
+            Some(3),
+            4500,
+            "still blacked out",
+        )
+        .unwrap();
+        assert_eq!(r4.epoch, 4);
+        assert_eq!(
+            sub.try_recv(),
+            Some(MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+                region_id: "us-east-1".into(),
+                previous_state: Some(RegionState::Blackout),
+                state: RegionState::Blackout,
+                epoch: 4,
+                updated_at_unix_ms: 4500,
+                reason: "still blacked out".into(),
+            }))
+        );
+
+        // Gated recovery: Blackout -> Recovering -> Healthy.
+        let r5 = apply_update(
+            &mut sm,
+            "us-east-1",
+            RegionState::Recovering,
+            Some(4),
+            5000,
+            "probes passing",
+        )
+        .unwrap();
+        assert_eq!(r5.epoch, 5);
+        let _ = sub.try_recv();
+
+        let r6 = apply_update(
+            &mut sm,
+            "us-east-1",
+            RegionState::Healthy,
+            Some(5),
+            6000,
+            "full traffic restored",
+        )
+        .unwrap();
+        assert_eq!(r6.epoch, 6);
+        assert_eq!(
+            sub.try_recv(),
+            Some(MembershipEvent::RegionStatusChanged(RegionStatusEvent {
+                region_id: "us-east-1".into(),
+                previous_state: Some(RegionState::Recovering),
+                state: RegionState::Healthy,
+                epoch: 6,
+                updated_at_unix_ms: 6000,
+                reason: "full traffic restored".into(),
+            }))
+        );
+
+        // First registration for a new region allows any initial state (e.g. Blackout) at epoch 1.
+        let r_eu = apply_update(
+            &mut sm,
+            "eu-west-1",
+            RegionState::Blackout,
+            None,
+            7000,
+            "bootstrapped during outage",
+        )
+        .unwrap();
+        assert_eq!(r_eu.epoch, 1);
+        assert_eq!(r_eu.state, RegionState::Blackout);
+        let _ = sub.try_recv();
+
+        // Validation rejects bad region_id and oversized reason inside apply.
+        assert!(matches!(
+            apply_update(&mut sm, "BAD REGION!", RegionState::Healthy, None, 8000, ""),
+            Err(MembershipError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            apply_update(
+                &mut sm,
+                "ap-south-1",
+                RegionState::Healthy,
+                None,
+                8000,
+                &"x".repeat(257),
+            ),
+            Err(MembershipError::InvalidRequest(_))
+        ));
+        assert!(sub.try_recv().is_none());
+    }
+
+    #[test]
+    fn region_status_snapshot_roundtrip_and_v1_backward_compat() {
+        // 1. Build a legacy v1 snapshot without any region statuses.
+        let mut legacy_sm = MembershipStateMachine::default();
+        let join = MembershipCommand::Join {
+            negotiated_protocol_version: 1,
+            identity: "w-legacy".into(),
+            listen_addr: "10.0.0.1:9000".into(),
+            probe: sample_probe(false),
+            locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x11; 32],
+            telemetry_interval_ms: 5_000,
+        };
+        legacy_sm.apply(1, LeaderTerm(1), &join.encode().unwrap());
+        let legacy_snap = legacy_sm.encode_snapshot().unwrap();
+
+        // 2. Populate a second state machine with region statuses and verify snapshot roundtrip.
+        let mut sm = MembershipStateMachine::default();
+        sm.apply(1, LeaderTerm(1), &join.encode().unwrap());
+        for (idx, (reg, st, ts, reason)) in [
+            (
+                2u64,
+                ("us-east-1", RegionState::Blackout, 1000u64, "outage"),
+            ),
+            (
+                3u64,
+                ("eu-west-1", RegionState::Degraded, 2000u64, "high latency"),
+            ),
+            (4u64, ("ap-south-1", RegionState::Healthy, 3000u64, "ok")),
+        ] {
+            let cmd = MembershipCommand::UpdateRegionStatus {
+                region_id: reg.into(),
+                state: st,
+                expected_epoch: None,
+                updated_at_unix_ms: ts,
+                reason: reason.into(),
+            };
+            sm.apply(idx, LeaderTerm(1), &cmd.encode().unwrap());
+        }
+
+        let snap_with_regions = sm.encode_snapshot().unwrap();
+        assert!(snap_with_regions.len() > legacy_snap.len());
+
+        let mut restored = MembershipStateMachine::default();
+        restored.restore_snapshot(&snap_with_regions).unwrap();
+        let listed = restored.list_region_statuses();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].region_id, "ap-south-1");
+        assert_eq!(listed[1].region_id, "eu-west-1");
+        assert_eq!(listed[2].region_id, "us-east-1");
+        assert_eq!(listed[2].state, RegionState::Blackout);
+        assert_eq!(listed[2].epoch, 1);
+        assert_eq!(listed[2].reason, "outage");
+
+        // 3. Restoring a legacy v1 snapshot without a trailing regions section clears regions cleanly.
+        restored.restore_snapshot(&legacy_snap).unwrap();
+        assert!(restored.list_region_statuses().is_empty());
+        assert!(restored.get_region_status("us-east-1").is_none());
+        assert_eq!(restored.worker_count(), 1);
+
+        // 4. Corrupting a byte inside the trailing regions section fails CRC-32 cleanly.
+        let mut corrupted = snap_with_regions.clone();
+        let idx = corrupted.len() - 6;
+        corrupted[idx] ^= 0x55;
+        let mut fresh = MembershipStateMachine::default();
+        assert!(fresh.restore_snapshot(&corrupted).is_err());
     }
 }
