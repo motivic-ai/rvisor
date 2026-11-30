@@ -281,18 +281,18 @@ pub struct TaskTables {
     pub(crate) tg_resources: GuardedColumn<ThreadGroup, GroupResources>,
 
     // Shareable SignalHandlers table (`CLONE_SIGHAND`, counted)
-    signal_handlers: Table<SignalHandlers>,
-    sh_lock: LockColumn<SignalHandlers>,
+    pub(crate) signal_handlers: Table<SignalHandlers>,
+    pub(crate) sh_lock: LockColumn<SignalHandlers>,
     sh_refcount: AtomicColumn<SignalHandlers, CachePadded<AtomicU32>>,
     sh_ignored: AtomicColumn<SignalHandlers, CachePadded<AtomicU64>>,
-    sh_actions: GuardedColumn<SignalHandlers, SignalActionTable>,
+    pub(crate) sh_actions: GuardedColumn<SignalHandlers, SignalActionTable>,
 
     // Table-backed pending signal items (`SigInfo`)
     pub(crate) signal_items: Table<SignalQueueItem>,
     pub(crate) si_owner: OwnerColumn<SignalQueueItem, ThreadGroup>,
     pub(crate) si_links:
         ContainerGuardedColumn<ThreadGroup, SignalQueueItem, ListLinks<SignalQueueItem>>,
-    si_info: FrozenColumn<SignalQueueItem, QueuedSigInfo>,
+    pub(crate) si_info: FrozenColumn<SignalQueueItem, QueuedSigInfo>,
 
     // Runtime per-task waiter table, wait queues, sharded futex table, and unified deferred pool
     pub(crate) waiters: Arc<TaskWaiterTable>,
@@ -310,7 +310,7 @@ pub struct TaskTables {
     stw_gate: Mutex<StwGateState>,
     stw_cv: Condvar,
 
-    next_tid: AtomicU32,
+    pub(crate) next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
 }
 
@@ -943,6 +943,7 @@ impl TaskTables {
             ProcessLifecycleState {
                 child_wait_queue: Handle::INVALID,
                 group_exit_wait_queue: Handle::INVALID,
+                parent_task: Handle::INVALID,
                 exit_signal,
                 wait_status: 0,
                 state: PROC_STATE_ALIVE,
@@ -3063,11 +3064,16 @@ mod tests {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use rvisor_kernel_abi::errno::Errno;
-    use rvisor_kernel_abi::signal::{SS_DISABLE, SS_ONSTACK, SignalStack};
+    use rvisor_kernel_abi::signal::{
+        KernelSigAction, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_IGN, SIGPIPE, SIGTERM,
+        SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
+    };
     use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, with_scoped_host};
     use rvisor_kernel_table::QuiescenceDomain;
 
     use super::{TaskHandleSet, TaskTables};
+    use crate::process::ForkOptions;
+    use crate::resources::{RLIMIT_NOFILE, RLimit};
     use crate::signal::MINSIGSTKSZ_ARM64;
 
     #[repr(C, align(4096))]
@@ -3263,6 +3269,130 @@ mod tests {
             assert_eq!(prev.flags, 0);
             let after_disable = tasks.sigaltstack(&mut owner, None, ss_top).unwrap();
             assert_eq!(after_disable.flags, SS_DISABLE);
+        });
+    }
+
+    #[test]
+    fn process_snapshot_state_round_trips_and_refuses_what_it_cannot_describe() {
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        with_scoped_host(HOST.get_or_init(ScopedUnitHost::new), || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+            let init = tasks
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let mut owner = init.owner;
+            let tg = init.thread_group;
+
+            let term = KernelSigAction {
+                handler: 0x40_1000,
+                flags: SA_RESTORER | SA_ONSTACK | SA_SIGINFO,
+                restorer: 0x40_2000,
+                mask: SigSet::of(SIGUSR1),
+            };
+            tasks.sigaction(tg, SIGTERM, Some(term), &thread).unwrap();
+            let ignore = KernelSigAction {
+                handler: SIG_IGN,
+                ..KernelSigAction::default()
+            };
+            tasks.sigaction(tg, SIGPIPE, Some(ignore), &thread).unwrap();
+
+            let blocked = SigSet(SigSet::of(SIGUSR1).0 | SigSet::of(SIGUSR2).0 | SigSet::of(40).0);
+            tasks
+                .sigprocmask(&mut owner, SIG_BLOCK, Some(blocked))
+                .unwrap();
+            tasks
+                .queue_task_signal(init.task, SIGUSR1, SigInfo::default(), &thread)
+                .unwrap();
+            let payload = |byte: u8| SigInfo {
+                code: -1,
+                fields: [byte; 112],
+                ..SigInfo::default()
+            };
+            tasks
+                .queue_group_signal(tg, SIGUSR2, payload(1), &thread)
+                .unwrap();
+            tasks
+                .queue_group_signal(tg, 40, payload(2), &thread)
+                .unwrap();
+            tasks
+                .queue_group_signal(tg, 40, payload(3), &thread)
+                .unwrap();
+            let nofile = RLimit { cur: 77, max: 99 };
+            tasks.set_rlimit(tg, RLIMIT_NOFILE, nofile).unwrap();
+            tasks.set_dumpable(tg, 0).unwrap();
+            tasks.set_comm(init.task, b"snapshotted");
+            tasks.set_pdeathsig(init.task, SIGUSR1).unwrap();
+            tasks.set_child_subreaper(tg, true).unwrap();
+
+            let state = tasks
+                .capture_process_snapshot_state(&thread, init.task)
+                .unwrap();
+            assert_eq!(state.actions.len(), 2);
+            assert_eq!(state.task_pending.len(), 1);
+            assert_eq!(state.group_pending.len(), 3);
+
+            let restored = TaskTables::new(Arc::clone(&domain)).unwrap();
+            let init2 = restored
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let mut owner2 = init2.owner;
+            restored.set_blocked_mask(&mut owner2, blocked);
+            restored
+                .restore_process_snapshot_state(&owner2, &thread, &state)
+                .unwrap();
+            assert_eq!(
+                restored.capture_process_snapshot_state(&thread, init2.task),
+                Ok(state.clone())
+            );
+
+            let tg2 = init2.thread_group;
+            assert_eq!(restored.sigaction(tg2, SIGTERM, None, &thread), Ok(term));
+            assert_eq!(restored.rlimit(tg2, RLIMIT_NOFILE), Ok(nofile));
+            assert_eq!(&restored.comm(init2.task)[..12], b"snapshotted\0");
+            assert_eq!(restored.pending_signals(&owner2, &thread), blocked);
+            assert!(!restored.has_deliverable_signal(&owner2, &thread));
+
+            restored.set_blocked_mask(&mut owner2, SigSet::EMPTY);
+            let mut delivered = Vec::new();
+            while let Some(sig) = restored.dequeue_deliverable_signal(&owner2, &thread) {
+                delivered.push((sig.signo, sig.info.fields[0], sig.from_group_queue));
+            }
+            assert_eq!(
+                delivered,
+                [
+                    (SIGUSR1, 0, false),
+                    (SIGUSR2, 1, true),
+                    (40, 2, true),
+                    (40, 3, true)
+                ]
+            );
+
+            let corrupt = |f: fn(&mut crate::snapshot::ProcessSnapshotState)| {
+                let mut bad = state.clone();
+                f(&mut bad);
+                restored.restore_process_snapshot_state(&owner2, &thread, &bad)
+            };
+            assert_eq!(
+                corrupt(|s| s.limits[RLIMIT_NOFILE as usize].cur = 100),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                corrupt(|s| s.limits[RLIMIT_NOFILE as usize].max = u64::MAX),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(corrupt(|s| s.dumpable = 3), Err(Errno::EINVAL));
+            assert_eq!(corrupt(|s| s.next_tid = u32::MAX), Err(Errno::EINVAL));
+
+            let child = tasks
+                .fork_process(&owner, ForkOptions::default(), &thread)
+                .unwrap();
+            tasks.exit_task(child.owner, 0, &thread);
+            assert_eq!(
+                tasks.capture_process_snapshot_state(&thread, init.task),
+                Err("the process has child processes it has not reaped")
+            );
         });
     }
 }
