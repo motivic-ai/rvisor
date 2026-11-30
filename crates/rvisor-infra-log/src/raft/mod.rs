@@ -38,7 +38,9 @@ pub use node::{
 pub use shard::{
     CreateBatchItem, CreateBatchOutcome, ReplicatedShardLog, ShardCommand, ShardStateMachine,
 };
-pub use transport::{PartitionControl, TcpTransport};
+pub use transport::{
+    DEFAULT_RAFT_TLS_SERVER_NAME, PartitionControl, RaftPeerMtlsConfig, TcpTransport,
+};
 pub use wal::{RaftWal, WalDurability, WalWriter};
 pub use wire::{
     ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, LogEntry,

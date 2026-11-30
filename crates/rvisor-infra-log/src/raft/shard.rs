@@ -28,7 +28,9 @@ use crate::log::{
 };
 use crate::raft::core::RaftError;
 use crate::raft::node::{BoundRaftNode, RaftConfig, RaftNode, ReplicatedLog, StateMachine};
-use crate::raft::transport::{probe_peer_capability, set_local_capability_version};
+use crate::raft::transport::{
+    RaftPeerMtlsConfig, probe_peer_capability_with_mtls, set_local_capability_version,
+};
 use crate::raft::wire::NodeId;
 use crate::util::{FastBuildHasher, crc32_ieee};
 
@@ -860,6 +862,7 @@ pub struct ReplicatedShardLog {
     /// (`add_learner` / `promote_learner`) so a concurrent membership change cannot
     /// interleave between checking `effective_version()` and proposing an upgrade.
     upgrade_gate: Mutex<()>,
+    peer_mtls: Option<RaftPeerMtlsConfig>,
     node: RaftNode<ShardStateMachine>,
 }
 
@@ -867,6 +870,23 @@ impl ReplicatedShardLog {
     /// Pre-bind an ephemeral loopback listener for a `ReplicatedShardLog` replica.
     pub fn bind_ephemeral() -> Result<BoundRaftNode<ShardStateMachine>, RaftError> {
         BoundRaftNode::bind_ephemeral()
+    }
+
+    /// Pre-bind an ephemeral loopback listener with peer mTLS 1.3 enabled for a
+    /// `ReplicatedShardLog` replica.
+    pub fn bind_ephemeral_with_mtls(
+        mtls: RaftPeerMtlsConfig,
+    ) -> Result<BoundRaftNode<ShardStateMachine>, RaftError> {
+        BoundRaftNode::bind_ephemeral_with_mtls(mtls)
+    }
+
+    /// Pre-bind a specific socket address with peer mTLS 1.3 enabled for a
+    /// `ReplicatedShardLog` replica.
+    pub fn bind_with_mtls(
+        bind_addr: SocketAddr,
+        mtls: RaftPeerMtlsConfig,
+    ) -> Result<BoundRaftNode<ShardStateMachine>, RaftError> {
+        BoundRaftNode::bind_with_mtls(bind_addr, mtls)
     }
 
     /// Spawn a replicated shard replica for `shard_id` advertising [`CURRENT_SHARD_SM_VERSION`].
@@ -901,6 +921,10 @@ impl ReplicatedShardLog {
             set_local_capability_version(b.addr, supported);
         }
         let self_id = config.node_id;
+        let peer_mtls = config
+            .peer_mtls
+            .clone()
+            .or_else(|| bound.as_ref().and_then(|b| b.mtls_config().cloned()));
         let applied_sm_version = Arc::new(AtomicU16::new(initial_sm_version));
         let sm = ShardStateMachine::with_versions_and_tracker(
             shard_id,
@@ -921,6 +945,7 @@ impl ReplicatedShardLog {
                 last_probe: HashMap::new(),
             }),
             upgrade_gate: Mutex::new(()),
+            peer_mtls,
             node,
         })
     }
@@ -999,7 +1024,11 @@ impl ReplicatedShardLog {
         }
         let mut results = Vec::with_capacity(to_probe.len());
         for (voter_id, addr) in to_probe {
-            let probed = probe_peer_capability(addr, PEER_CAP_PROBE_TIMEOUT);
+            let probed = probe_peer_capability_with_mtls(
+                addr,
+                PEER_CAP_PROBE_TIMEOUT,
+                self.peer_mtls.as_ref(),
+            );
             results.push((voter_id, probed));
         }
         let probed_at = Instant::now();
@@ -1044,7 +1073,11 @@ impl ReplicatedShardLog {
             return v;
         }
         if let Some(peer_addr) = addr {
-            let probed = probe_peer_capability(peer_addr, PEER_CAP_PROBE_TIMEOUT);
+            let probed = probe_peer_capability_with_mtls(
+                peer_addr,
+                PEER_CAP_PROBE_TIMEOUT,
+                self.peer_mtls.as_ref(),
+            );
             let now = Instant::now();
             let mut state = self
                 .voter_versions

@@ -23,7 +23,7 @@ use crate::raft::core::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, HardState, MIN_LEASE_MARGIN_MS,
     PersistAck, RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role, Snapshot,
 };
-use crate::raft::transport::{PartitionControl, TcpTransport};
+use crate::raft::transport::{PartitionControl, RaftPeerMtlsConfig, TcpTransport};
 use crate::raft::wal::{
     RaftWal, TempSnapshotFile, WalDurability, WalWriter, async_snapshot_tmp_path,
     write_snapshot_streaming_to_path,
@@ -152,6 +152,10 @@ pub struct RaftConfig {
     pub rng_seed: Option<u64>,
     /// Maximum payload bytes per `InstallSnapshot` RPC chunk (default: 4 MiB).
     pub snapshot_chunk_bytes: usize,
+    /// Optional peer mTLS 1.3 configuration for Raft inter-node transport.
+    ///
+    /// When `None`, the node uses plaintext TCP peer transport.
+    pub peer_mtls: Option<RaftPeerMtlsConfig>,
 }
 
 impl RaftConfig {
@@ -177,7 +181,14 @@ impl RaftConfig {
             default_timeout: DEFAULT_OP_TIMEOUT,
             rng_seed: None,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            peer_mtls: None,
         }
+    }
+
+    /// Configure peer mTLS 1.3 transport for this Raft node.
+    pub fn with_peer_mtls(mut self, mtls: RaftPeerMtlsConfig) -> Self {
+        self.peer_mtls = Some(mtls);
+        self
     }
 }
 
@@ -277,6 +288,40 @@ impl<S: StateMachine> BoundRaftNode<S> {
             event_rx,
         })
     }
+
+    /// Bind an ephemeral loopback TCP listener (`127.0.0.1:0`) with peer mTLS 1.3 enabled.
+    pub fn bind_ephemeral_with_mtls(mtls: RaftPeerMtlsConfig) -> Result<Self, RaftError> {
+        Self::bind_with_mtls("127.0.0.1:0".parse().unwrap(), mtls)
+    }
+
+    /// Bind a specific socket address with peer mTLS 1.3 enabled.
+    pub fn bind_with_mtls(
+        bind_addr: SocketAddr,
+        mtls: RaftPeerMtlsConfig,
+    ) -> Result<Self, RaftError> {
+        let (event_tx, event_rx) = mpsc::channel::<ActorEvent<S>>();
+        let rpc_tx = event_tx.clone();
+        let transport = TcpTransport::bind_with_mtls(bind_addr, mtls, move |rpc| {
+            rpc_tx.send(ActorEvent::Rpc(rpc)).is_ok()
+        })
+        .map_err(|e| RaftError::Io(e.to_string()))?;
+        let addr = transport.local_addr();
+        Ok(Self {
+            addr,
+            transport,
+            event_tx,
+            event_rx,
+        })
+    }
+
+    /// Returns `true` if this pre-bound listener is configured for peer mTLS 1.3.
+    pub fn is_mtls(&self) -> bool {
+        self.transport.is_mtls()
+    }
+
+    pub(crate) fn mtls_config(&self) -> Option<&RaftPeerMtlsConfig> {
+        self.transport.mtls_config()
+    }
 }
 
 /// Thread-safe handle to a running replicated Raft node.
@@ -325,8 +370,18 @@ impl<S: StateMachine> RaftNode<S> {
             event_tx,
             event_rx,
         } = match bound {
-            Some(b) => b,
-            None => BoundRaftNode::bind_ephemeral()?,
+            Some(b) => {
+                if config.peer_mtls.is_some() && !b.transport.is_mtls() {
+                    return Err(RaftError::InvalidConfig(
+                        "RaftConfig::peer_mtls is set but pre-bound BoundRaftNode was bound without mTLS; use BoundRaftNode::bind_with_mtls / bind_ephemeral_with_mtls".into(),
+                    ));
+                }
+                b
+            }
+            None => match config.peer_mtls.clone() {
+                Some(mtls) => BoundRaftNode::bind_ephemeral_with_mtls(mtls)?,
+                None => BoundRaftNode::bind_ephemeral()?,
+            },
         };
 
         let wal_sync_count = Arc::new(AtomicU64::new(0));
