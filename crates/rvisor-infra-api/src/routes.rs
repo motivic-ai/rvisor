@@ -24,6 +24,7 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{BackendError, LogBackend};
+use crate::cron::{self, CronTriggerStore};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
@@ -84,6 +85,7 @@ pub(crate) struct ApiState {
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
+    pub(crate) cron_triggers: CronTriggerStore,
     pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
@@ -140,6 +142,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/aliases" || req.path.starts_with("/v1/aliases/") {
         return routes_m5::dispatch_aliases(req, auth, state, wants_json);
+    }
+
+    if req.path == "/v1/triggers/cron" || req.path.starts_with("/v1/triggers/cron/") {
+        return cron::dispatch_cron_triggers(req, auth, state);
     }
 
     if req.path == "/v1/ingress" || req.path.starts_with("/v1/ingress/") {

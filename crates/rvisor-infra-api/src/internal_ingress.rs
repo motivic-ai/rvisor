@@ -621,6 +621,10 @@ pub(crate) fn dispatch_internal_admin(
         return handle_internal_alias_lookup(req, state);
     }
 
+    if req.path == "/v1/internal/triggers/cron" {
+        return crate::cron::dispatch_internal_cron_triggers(req, state);
+    }
+
     if req.path == "/v1/internal/ingress/wakeup" {
         if req.method != "POST" {
             return HttpResponse::error(
