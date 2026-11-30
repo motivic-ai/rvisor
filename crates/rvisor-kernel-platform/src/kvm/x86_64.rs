@@ -24,11 +24,13 @@
 //!     per distinct shareable [`RegionId`] backed by a `KvmPlatform`-owned `mmap`
 //!     from [`BackingRegistry`], with a reverse map for native dirty tracking
 //!     (`KVM_MEM_LOG_DIRTY_PAGES` + `KVM_GET_DIRTY_LOG`).
-//! - FP/XSAVE & CPUID consistency: `caps().fp_state` advertises 512-byte
-//!   [`FXSAVE_FP_LAYOUT`] (`XFEATURE_MASK_FPSSE = 0x3`), so guest CPUID and
-//!   `XCR0` are capped to `XFEATURE_MASK_FPSSE` (stripping AVX/FMA/F16C/AVX2/
-//!   AVX-512/MPX/PKU/AMX) so signal delivery and snapshot/restore round-trips
-//!   never silently lose extended vector state.
+//! - FP/XSAVE & CPUID consistency: `caps().fp_state` advertises the host+KVM
+//!   standard-format XSAVE layout intersected with `FPSSE | YMM | AVX-512` (within
+//!   `KvmXsave`'s 4096-byte buffer), falling back to 512-byte [`FXSAVE_FP_LAYOUT`]
+//!   when KVM lacks `KVM_CAP_XSAVE` or `KVM_CAP_XCRS`. Guest CPUID and `XCR0`
+//!   match the advertised vector features (always stripping `FSGSBASE`, `MPX`,
+//!   `PKU`/`OSPKE`, `AMX`, `AVX10`, and `APX`), and `get_fp_state`/`set_fp_state`
+//!   transfer the full XSAVE image filtered to each vCPU's `XCR0`.
 //! - `%fs`/`%gs` fast-path trade-off: `FSGSBASE` is hidden in CPUID and disabled
 //!   in `CR4`, and Ring 0 never executes `swapgs`. To preserve single-ioctl
 //!   `KVM_SYNC_X86_REGS` syscall latency, `KVM_GET_SREGS` is skipped on the
@@ -51,8 +53,9 @@ use rvisor_kernel_abi::signal::{
     SIGSET_SIZE, SIGTRAP, SIGUSR1, SigSet,
 };
 use rvisor_kernel_arch::x86_64::{
-    CANONICAL_USER_MAX, CpuFeatures, FXSAVE_FP_LAYOUT, FpState, PAGE_SIZE, USER_CS, USER_DS,
-    USER32_CS, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, eflags,
+    CANONICAL_USER_MAX, CpuFeatures, FpState, PAGE_SIZE, USER_CS, USER_DS, USER32_CS,
+    X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK,
+    XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256, XSTATE_MIN_SIZE, eflags,
 };
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
@@ -61,6 +64,7 @@ use rvisor_kernel_core::{
 };
 
 use crate::host::{BackingEntry, BackingRegistry, OwnedFd as HostOwnedFd, RegionKind};
+use crate::xsave::HostXsave;
 
 // ---------------------------------------------------------------------------
 // Linux x86-64 syscall & errno constants
@@ -322,49 +326,57 @@ const CPUID_LEAF1_ECX_XSAVE: u32 = 1 << 26;
 const CPUID_LEAF1_ECX_OSXSAVE: u32 = 1 << 27;
 const CPUID_LEAF1_ECX_AVX: u32 = 1 << 28;
 const CPUID_LEAF1_ECX_F16C: u32 = 1 << 29;
-/// Leaf 1 ECX bits dependent on AVX / extended XSAVE state beyond `XFEATURE_MASK_FPSSE`.
+/// Leaf 1 ECX bits dependent on AVX (`XFEATURE_MASK_YMM`).
 const CPUID_LEAF1_ECX_AVX_DEPS: u32 =
     CPUID_LEAF1_ECX_FMA | CPUID_LEAF1_ECX_AVX | CPUID_LEAF1_ECX_F16C;
 
 const CPUID_LEAF7_EBX_FSGSBASE: u32 = 1 << 0;
-/// Leaf 7 subleaf 0 EBX bits requiring XSAVE components beyond `XFEATURE_MASK_FPSSE`
-/// (AVX2, MPX, AVX512F/DQ/IFMA/PF/ER/CD/BW/VL).
-const CPUID_LEAF7_EBX_AVX_XSTATE: u32 = (1 << 5)
-    | (1 << 14)
-    | (1 << 16)
-    | (1 << 17)
-    | (1 << 21)
-    | (1 << 26)
-    | (1 << 27)
-    | (1 << 28)
-    | (1 << 30)
-    | (1 << 31);
-/// Leaf 7 subleaf 0 ECX bits requiring XSAVE components beyond `XFEATURE_MASK_FPSSE`
-/// (AVX512_VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ, PKU/OSPKE, VAES, VPCLMULQDQ).
-const CPUID_LEAF7_ECX_AVX_XSTATE: u32 = (1 << 1)
-    | (1 << 3)
-    | (1 << 4)
-    | (1 << 6)
-    | (1 << 9)
-    | (1 << 10)
-    | (1 << 11)
-    | (1 << 12)
-    | (1 << 14);
-/// Leaf 7 subleaf 0 EDX bits requiring XSAVE components beyond `XFEATURE_MASK_FPSSE`
-/// (AVX512_4VNNIW/4FMAPS/VP2INTERSECT/FP16, AMX_BF16/TILE/INT8).
-const CPUID_LEAF7_EDX_AVX_XSTATE: u32 =
-    (1 << 2) | (1 << 3) | (1 << 8) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
-/// Leaf 7 subleaf 1 EAX bits requiring AVX/AVX-512/AMX XSAVE state
-/// (AVX_VNNI, AVX512_BF16, AMX_FP16, AVX_IFMA).
-const CPUID_LEAF7_1_EAX_AVX_XSTATE: u32 = (1 << 4) | (1 << 5) | (1 << 21) | (1 << 23);
-/// Leaf 7 subleaf 1 EDX bits requiring AVX/AVX10 XSAVE state
-/// (AVX_VNNI_INT8, AVX_NE_CONVERT, AVX_VNNI_INT16, AVX10).
-const CPUID_LEAF7_1_EDX_AVX_XSTATE: u32 = (1 << 4) | (1 << 5) | (1 << 10) | (1 << 19);
+const CPUID_LEAF7_EBX_AVX2: u32 = 1 << 5;
+const CPUID_LEAF7_EBX_MPX: u32 = 1 << 14;
+const CPUID_LEAF7_EBX_AVX512F: u32 = 1 << 16;
+/// Leaf 7 subleaf 0 EBX bits always hidden from KVM guests (FSGSBASE, MPX).
+const CPUID_LEAF7_EBX_ALWAYS_STRIP: u32 = CPUID_LEAF7_EBX_FSGSBASE | CPUID_LEAF7_EBX_MPX;
+/// Leaf 7 subleaf 0 EBX bits requiring AVX (`XFEATURE_MASK_YMM`).
+const CPUID_LEAF7_EBX_AVX_DEPS: u32 = CPUID_LEAF7_EBX_AVX2;
+/// Leaf 7 subleaf 0 EBX bits requiring AVX-512 (`XFEATURE_MASK_AVX512`):
+/// AVX512F/DQ/IFMA/PF/ER/CD/BW/VL.
+const CPUID_LEAF7_EBX_AVX512_DEPS: u32 =
+    (1 << 16) | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31);
+
+/// Leaf 7 subleaf 0 ECX bits always hidden from KVM guests (PKU, OSPKE).
+const CPUID_LEAF7_ECX_ALWAYS_STRIP: u32 = (1 << 3) | (1 << 4);
+/// Leaf 7 subleaf 0 ECX bits requiring AVX (VAES, VPCLMULQDQ).
+const CPUID_LEAF7_ECX_AVX_DEPS: u32 = (1 << 9) | (1 << 10);
+/// Leaf 7 subleaf 0 ECX bits requiring AVX-512 (AVX512_VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ).
+const CPUID_LEAF7_ECX_AVX512_DEPS: u32 = (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
+
+/// Leaf 7 subleaf 0 EDX bits always hidden from KVM guests (AMX_BF16/TILE/INT8).
+const CPUID_LEAF7_EDX_ALWAYS_STRIP: u32 = (1 << 22) | (1 << 24) | (1 << 25);
+/// Leaf 7 subleaf 0 EDX bits requiring AVX-512 (AVX512_4VNNIW/4FMAPS/VP2INTERSECT/FP16).
+const CPUID_LEAF7_EDX_AVX512_DEPS: u32 = (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23);
+
+/// Leaf 7 subleaf 1 EAX bits always hidden from KVM guests (AMX_FP16).
+const CPUID_LEAF7_1_EAX_ALWAYS_STRIP: u32 = 1 << 21;
+/// Leaf 7 subleaf 1 EAX bits requiring AVX (AVX_VNNI, AVX_IFMA).
+const CPUID_LEAF7_1_EAX_AVX_DEPS: u32 = (1 << 4) | (1 << 23);
+/// Leaf 7 subleaf 1 EAX bits requiring AVX-512 (AVX512_BF16).
+const CPUID_LEAF7_1_EAX_AVX512_DEPS: u32 = 1 << 5;
+
+/// Leaf 7 subleaf 1 EDX bits always hidden from KVM guests (AMX_COMPLEX, AVX10, APX_F).
+const CPUID_LEAF7_1_EDX_ALWAYS_STRIP: u32 = (1 << 8) | (1 << 19) | (1 << 21);
+/// Leaf 7 subleaf 1 EDX bits requiring AVX (AVX_VNNI_INT8, AVX_NE_CONVERT, AVX_VNNI_INT16).
+const CPUID_LEAF7_1_EDX_AVX_DEPS: u32 = (1 << 4) | (1 << 5) | (1 << 10);
+
 /// Extended leaf `0x8000_0001` ECX bits requiring AVX (AMD XOP, FMA4).
 const CPUID_EXT1_ECX_AVX_DEPS: u32 = (1 << 11) | (1 << 16);
 
-/// Architectural XSAVE area size when `XCR0 == XFEATURE_MASK_FPSSE` (`512 + 64 = 576`).
-const XSAVE_FPSSE_SIZE: u32 = (FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE) as u32;
+/// Architectural AVX-512 XCR0 component triplet (`opmask | ZMM_Hi256 | Hi16_ZMM`).
+const XFEATURE_MASK_AVX512: u64 =
+    XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
+/// XCR0 vector components exposed to KVM guests (x87, SSE, AVX, AVX-512).
+const KVM_VECTOR_XCR0: u64 = XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512;
+/// Maximum standard-format XSAVE image size carried by `KVM_GET_XSAVE`/`KVM_SET_XSAVE` (`struct kvm_xsave`).
+const KVM_XSAVE_MAX_SIZE: usize = core::mem::size_of::<KvmXsave>();
 
 /// Mandatory architectural leaf 1 EDX bits required for 64-bit Long Mode + SSE2.
 const REQUIRED_LEAF1_EDX: u32 = (1 << 0)  // FPU
@@ -790,9 +802,106 @@ fn set_vcpu_cpuid(vcpu_fd: RawFd, entries: &[KvmCpuidEntry2]) -> Result<(), Plat
     Ok(())
 }
 
-fn extract_cpu_features(entries: &[KvmCpuidEntry2]) -> CpuFeatures {
+/// Compute the platform-wide KVM XSAVE layout from host CPUID, `KVM_CAP_XSAVE` /
+/// `KVM_CAP_XCRS`, and `KVM_GET_SUPPORTED_CPUID`.
+///
+/// Intersects host `XCR0`, KVM leaf `0xD.0`, and [`KVM_VECTOR_XCR0`] (x87, SSE, AVX,
+/// AVX-512), verifies every retained component's `(offset, len)` matches KVM leaf
+/// `0xD` subleaves and fits within [`KVM_XSAVE_MAX_SIZE`], and enforces the
+/// architectural AVX-512 all-or-nothing rule.
+fn detect_kvm_xsave(has_xsave: bool, has_xcrs: bool, supported: &[KvmCpuidEntry2]) -> HostXsave {
+    if !has_xsave || !has_xcrs {
+        return HostXsave::fxsave_only();
+    }
+    let has_cpuid_xsave = supported
+        .iter()
+        .any(|e| e.function == 0x0000_0001 && (e.ecx & CPUID_LEAF1_ECX_XSAVE) != 0);
+    if !has_cpuid_xsave {
+        return HostXsave::fxsave_only();
+    }
+    let has_cpuid_avx = supported
+        .iter()
+        .any(|e| e.function == 0x0000_0001 && (e.ecx & CPUID_LEAF1_ECX_AVX) != 0);
+    let has_cpuid_avx512f = supported.iter().any(|e| {
+        e.function == 0x0000_0007 && e.index == 0 && (e.ebx & CPUID_LEAF7_EBX_AVX512F) != 0
+    });
+    let supported_xcr0 = supported
+        .iter()
+        .find(|e| e.function == 0x0000_000d && e.index == 0)
+        .map(|e| (e.eax as u64) | ((e.edx as u64) << 32))
+        .unwrap_or(0);
+    let host = HostXsave::detect(KVM_XSAVE_MAX_SIZE);
+    if !host.has_header() {
+        return HostXsave::fxsave_only();
+    }
+    let mut allowed = (supported_xcr0 & KVM_VECTOR_XCR0) | XFEATURE_MASK_FPSSE;
+    if !has_cpuid_avx {
+        allowed &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
+    }
+    if !has_cpuid_avx512f {
+        allowed &= !XFEATURE_MASK_AVX512;
+    }
+    for i in 2..63u32 {
+        let bit = 1u64 << i;
+        if (allowed & bit) == 0 {
+            continue;
+        }
+        let kvm_range = supported
+            .iter()
+            .find(|e| e.function == 0x0000_000d && e.index == i)
+            .and_then(|e| {
+                let off = e.ebx as usize;
+                let len = e.eax as usize;
+                (len > 0
+                    && off
+                        .checked_add(len)
+                        .is_some_and(|end| end <= KVM_XSAVE_MAX_SIZE))
+                .then_some((off, len))
+            });
+        if kvm_range.is_none() || kvm_range != host.component_range(bit) {
+            allowed &= !bit;
+        }
+    }
+    HostXsave::with_mask(allowed, KVM_XSAVE_MAX_SIZE)
+}
+
+/// Standard-format XSAVE area byte size required for `mask` using KVM leaf `0xD` subleaves.
+fn xsave_size_for_mask(supported: &[KvmCpuidEntry2], mask: u64) -> u32 {
+    let mut size = XSTATE_MIN_SIZE as u32;
+    for i in 2..63u32 {
+        if (mask & (1u64 << i)) != 0
+            && let Some(e) = supported
+                .iter()
+                .find(|e| e.function == 0x0000_000d && e.index == i)
+        {
+            size = size.max(e.ebx.saturating_add(e.eax));
+        }
+    }
+    size
+}
+
+/// Compacted-format XSAVE area byte size required for `mask` (`CPUID.(0xD, 1).EBX`).
+fn xsave_compacted_size_for_mask(supported: &[KvmCpuidEntry2], mask: u64) -> u32 {
+    let mut size = XSTATE_MIN_SIZE as u32;
+    for i in 2..63u32 {
+        if (mask & (1u64 << i)) != 0
+            && let Some(e) = supported
+                .iter()
+                .find(|e| e.function == 0x0000_000d && e.index == i)
+        {
+            if (e.ecx & (1 << 1)) != 0 {
+                size = (size + 63) & !63;
+            }
+            size = size.saturating_add(e.eax);
+        }
+    }
+    size
+}
+
+fn extract_cpu_features(supported: &[KvmCpuidEntry2], xsave: &HostXsave) -> CpuFeatures {
+    let (entries, _, _) = build_vcpu_cpuid(supported, xsave, &CpuFeatures::default(), 0);
     let mut f = CpuFeatures::default();
-    for e in entries {
+    for e in &entries {
         match (e.function, e.index) {
             (0x0000_0000, _) => {
                 f.vendor_id[0..4].copy_from_slice(&e.ebx.to_le_bytes());
@@ -800,25 +909,23 @@ fn extract_cpu_features(entries: &[KvmCpuidEntry2]) -> CpuFeatures {
                 f.vendor_id[8..12].copy_from_slice(&e.ecx.to_le_bytes());
             }
             (0x0000_0001, _) => {
-                // Constrain baseline to `FXSAVE_FP_LAYOUT` (`XFEATURE_MASK_FPSSE`).
-                f.leaf1_ecx = e.ecx & !CPUID_LEAF1_ECX_AVX_DEPS;
+                f.leaf1_ecx = e.ecx;
                 f.leaf1_edx = e.edx;
                 f.clflush_size = ((e.ebx >> 8) & 0xff) as u8;
             }
             (0x0000_0007, 0) => {
-                f.leaf7_ebx = e.ebx & !(CPUID_LEAF7_EBX_FSGSBASE | CPUID_LEAF7_EBX_AVX_XSTATE);
-                f.leaf7_ecx = e.ecx & !CPUID_LEAF7_ECX_AVX_XSTATE;
-                f.leaf7_edx = e.edx & !CPUID_LEAF7_EDX_AVX_XSTATE;
+                f.leaf7_ebx = e.ebx;
+                f.leaf7_ecx = e.ecx;
+                f.leaf7_edx = e.edx;
             }
             (0x0000_0007, 1) => {
-                f.leaf7_1_eax = e.eax & !CPUID_LEAF7_1_EAX_AVX_XSTATE;
+                f.leaf7_1_eax = e.eax;
             }
             (0x0000_000d, 0) => {
-                let raw_xcr0 = (e.eax as u64) | ((e.edx as u64) << 32);
-                f.xcr0 = raw_xcr0 & XFEATURE_MASK_FPSSE;
+                f.xcr0 = (e.eax as u64) | ((e.edx as u64) << 32);
             }
             (0x8000_0001, _) => {
-                f.ext_leaf1_ecx = e.ecx & !CPUID_EXT1_ECX_AVX_DEPS;
+                f.ext_leaf1_ecx = e.ecx;
                 f.ext_leaf1_edx = e.edx;
             }
             (0x8000_0008, _) => {
@@ -831,34 +938,36 @@ fn extract_cpu_features(entries: &[KvmCpuidEntry2]) -> CpuFeatures {
     f
 }
 
-/// Build masked CPUID entries for a vCPU and return `(entries, enable_osxsave, xcr0)`.
+/// Build masked CPUID entries for a vCPU and return `(entries, enable_osxsave, guest_xcr0)`.
 ///
-/// Because [`KvmPlatform::caps`] advertises [`FXSAVE_FP_LAYOUT`] (`XFEATURE_MASK_FPSSE = 0x3`),
-/// this always constrains guest CPUID and `XCR0` to `XFEATURE_MASK_FPSSE` (stripping
-/// AVX, FMA, F16C, AVX2, AVX-512, MPX, PKU, AMX, XOP, FMA4, and capping leaf `0xD.0`
-/// to `0x3` / `576` bytes) so `get_fp_state`/`set_fp_state` can never silently zero
-/// extended register state across signals or snapshot/restore.
+/// Passes through vector features (AVX, AVX2, AVX-512) backed by `xsave` and permitted
+/// by `mask`, while always hiding `FSGSBASE`, `MPX`, `PKU`/`OSPKE`, `AMX`, `AVX10`, and
+/// `APX`. Any caller mask that clears `XSAVE`, `AVX`, `AVX512F`, or the corresponding
+/// `xcr0` bits sweeps all dependent CPUID bits and caps leaf `0xD` / `guest_xcr0`
+/// consistently so `KVM_GET_XSAVE`/`KVM_SET_XSAVE` and signal frames stay coherent.
 fn build_vcpu_cpuid(
     supported: &[KvmCpuidEntry2],
+    xsave: &HostXsave,
     mask: &CpuFeatures,
     kvm_vcpu_idx: u32,
 ) -> (Vec<KvmCpuidEntry2>, bool, u64) {
     let mut entries = supported.to_vec();
     let has_mask = *mask != CpuFeatures::default();
+    let platform_has_xsave = xsave.has_header();
+    let platform_xcr0 = xsave.user_mask;
 
     let mut supported_leaf1_edx = 0u32;
     let mut supported_ext1_edx = 0u32;
-    let mut supported_xcr0 = 0u64;
     for e in supported {
         match (e.function, e.index) {
             (0x0000_0001, _) => supported_leaf1_edx = e.edx,
             (0x8000_0001, _) => supported_ext1_edx = e.edx,
-            (0x0000_000d, 0) => supported_xcr0 = (e.eax as u64) | ((e.edx as u64) << 32),
             _ => {}
         }
     }
 
     let mut guest_leaf1_ecx = 0u32;
+    let mut guest_leaf7_ebx = 0u32;
     for e in &mut entries {
         match (e.function, e.index) {
             (0x0000_0000, _) if has_mask && mask.vendor_id != [0u8; 12] => {
@@ -891,8 +1000,9 @@ fn build_vcpu_cpuid(
                         e.ebx = (e.ebx & !0x0000_ff00) | ((mask.clflush_size as u32) << 8);
                     }
                 }
-                // Constrain to FXSAVE (`XFEATURE_MASK_FPSSE`): never expose AVX/FMA/F16C.
-                e.ecx &= !CPUID_LEAF1_ECX_AVX_DEPS;
+                if !platform_has_xsave {
+                    e.ecx &= !(CPUID_LEAF1_ECX_XSAVE | CPUID_LEAF1_ECX_OSXSAVE);
+                }
                 if (e.ecx & CPUID_LEAF1_ECX_XSAVE) == 0 {
                     e.ecx &= !CPUID_LEAF1_ECX_OSXSAVE;
                 }
@@ -904,25 +1014,25 @@ fn build_vcpu_cpuid(
                     e.ecx &= mask.leaf7_ecx;
                     e.edx &= mask.leaf7_edx;
                 }
-                // Always hide FSGSBASE (Ring 3 must not mutate FS.base/GS.base behind `Regs`)
-                // and all AVX2 / AVX-512 / MPX / PKU / AMX bits beyond `FXSAVE_FP_LAYOUT`.
-                e.ebx &= !(CPUID_LEAF7_EBX_FSGSBASE | CPUID_LEAF7_EBX_AVX_XSTATE);
-                e.ecx &= !CPUID_LEAF7_ECX_AVX_XSTATE;
-                e.edx &= !CPUID_LEAF7_EDX_AVX_XSTATE;
+                // Always hide FSGSBASE (Ring 3 must not mutate FS.base/GS.base behind `Regs`),
+                // MPX, PKU/OSPKE, and AMX.
+                e.ebx &= !CPUID_LEAF7_EBX_ALWAYS_STRIP;
+                e.ecx &= !CPUID_LEAF7_ECX_ALWAYS_STRIP;
+                e.edx &= !CPUID_LEAF7_EDX_ALWAYS_STRIP;
+                guest_leaf7_ebx = e.ebx;
             }
             (0x0000_0007, 1) => {
                 if has_mask {
                     e.eax &= mask.leaf7_1_eax;
                 }
-                e.eax &= !CPUID_LEAF7_1_EAX_AVX_XSTATE;
-                e.edx &= !CPUID_LEAF7_1_EDX_AVX_XSTATE;
+                e.eax &= !CPUID_LEAF7_1_EAX_ALWAYS_STRIP;
+                e.edx &= !CPUID_LEAF7_1_EDX_ALWAYS_STRIP;
             }
             (0x8000_0001, _) => {
                 if has_mask {
                     e.ecx &= mask.ext_leaf1_ecx;
                     e.edx = (e.edx & mask.ext_leaf1_edx) | (supported_ext1_edx & REQUIRED_EXT1_EDX);
                 }
-                e.ecx &= !CPUID_EXT1_ECX_AVX_DEPS;
             }
             (0x8000_0008, _) if has_mask => {
                 let cur_phys = (e.eax & 0xff) as u8;
@@ -943,34 +1053,93 @@ fn build_vcpu_cpuid(
         }
     }
 
-    // Defensive dependent-feature sweep: whenever AVX is cleared (always under
-    // `FXSAVE_FP_LAYOUT`, and also whenever a caller mask clears AVX/XSAVE),
-    // ensure no dependent feature bit or extended XCR0 bit can remain advertised.
-    let guest_has_xsave = (guest_leaf1_ecx & CPUID_LEAF1_ECX_XSAVE) != 0;
-    let guest_has_avx = guest_has_xsave && (guest_leaf1_ecx & CPUID_LEAF1_ECX_AVX) != 0;
-    debug_assert!(!guest_has_avx);
+    // Determine effective `guest_xcr0` and vector tiers by intersecting platform XSAVE
+    // capabilities, guest CPUID feature bits, and any caller `mask.xcr0`.
+    let guest_has_xsave = platform_has_xsave && (guest_leaf1_ecx & CPUID_LEAF1_ECX_XSAVE) != 0;
+    let mut guest_xcr0 = if guest_has_xsave {
+        let mut x = platform_xcr0;
+        if has_mask && mask.xcr0 != 0 {
+            x &= mask.xcr0;
+        }
+        x | XFEATURE_MASK_FPSSE
+    } else {
+        XFEATURE_MASK_FPSSE
+    };
 
-    let guest_xcr0 = XFEATURE_MASK_FPSSE;
+    let guest_has_avx = guest_has_xsave
+        && (guest_leaf1_ecx & CPUID_LEAF1_ECX_AVX) != 0
+        && (guest_xcr0 & XFEATURE_MASK_YMM) != 0;
+    if !guest_has_avx {
+        guest_xcr0 &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
+    }
+
+    let guest_has_avx512 = guest_has_avx
+        && (guest_leaf7_ebx & CPUID_LEAF7_EBX_AVX512F) != 0
+        && (guest_xcr0 & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512;
+    if !guest_has_avx512 {
+        guest_xcr0 &= !XFEATURE_MASK_AVX512;
+    }
+
+    // Dependent-feature sweep: clear any CPUID bit whose required XCR0 tier is absent.
+    if !guest_has_avx || !guest_has_avx512 {
+        for e in &mut entries {
+            match (e.function, e.index) {
+                (0x0000_0001, _) if !guest_has_avx => {
+                    e.ecx &= !CPUID_LEAF1_ECX_AVX_DEPS;
+                }
+                (0x0000_0007, 0) => {
+                    if !guest_has_avx {
+                        e.ebx &= !CPUID_LEAF7_EBX_AVX_DEPS;
+                        e.ecx &= !CPUID_LEAF7_ECX_AVX_DEPS;
+                    }
+                    if !guest_has_avx512 {
+                        e.ebx &= !CPUID_LEAF7_EBX_AVX512_DEPS;
+                        e.ecx &= !CPUID_LEAF7_ECX_AVX512_DEPS;
+                        e.edx &= !CPUID_LEAF7_EDX_AVX512_DEPS;
+                    }
+                }
+                (0x0000_0007, 1) => {
+                    if !guest_has_avx {
+                        e.eax &= !CPUID_LEAF7_1_EAX_AVX_DEPS;
+                        e.edx &= !CPUID_LEAF7_1_EDX_AVX_DEPS;
+                    }
+                    if !guest_has_avx512 {
+                        e.eax &= !CPUID_LEAF7_1_EAX_AVX512_DEPS;
+                    }
+                }
+                (0x8000_0001, _) if !guest_has_avx => {
+                    e.ecx &= !CPUID_EXT1_ECX_AVX_DEPS;
+                }
+                _ => {}
+            }
+        }
+    }
+
     if guest_has_xsave {
-        let allowed_xcr0 = (supported_xcr0 & XFEATURE_MASK_FPSSE) | XFEATURE_MASK_FPSSE;
+        let std_sz = xsave_size_for_mask(supported, guest_xcr0);
+        let compact_sz = xsave_compacted_size_for_mask(supported, guest_xcr0);
         for e in &mut entries {
             if e.function == 0x0000_000d {
                 if e.index == 0 {
-                    e.eax = allowed_xcr0 as u32;
-                    e.edx = 0;
-                    e.ebx = XSAVE_FPSSE_SIZE;
-                    e.ecx = XSAVE_FPSSE_SIZE;
+                    e.eax = guest_xcr0 as u32;
+                    e.edx = (guest_xcr0 >> 32) as u32;
+                    e.ebx = std_sz;
+                    e.ecx = std_sz;
                 } else if e.index == 1 {
                     e.ecx = 0;
                     e.edx = 0;
                     if e.ebx != 0 {
-                        e.ebx = XSAVE_FPSSE_SIZE;
+                        e.ebx = compact_sz;
                     }
                 }
             }
         }
-        // Drop extended XSAVE state component subleaves (`index >= 2`, e.g. YMM/AVX-512).
-        entries.retain(|e| !(e.function == 0x0000_000d && e.index >= 2));
+        // Retain only leaf `0xD` component subleaves (`index >= 2`) enabled in `guest_xcr0`.
+        entries.retain(|e| {
+            !(e.function == 0x0000_000d
+                && e.index >= 2
+                && (e.index >= 63 || (guest_xcr0 & (1u64 << e.index)) == 0))
+        });
     } else {
         entries.retain(|e| e.function != 0x0000_000d);
     }
@@ -1947,6 +2116,7 @@ struct VcpuExecState {
 struct Vcpu {
     fd: OwnedFd,
     sys_page_idx: usize,
+    xcr0: u64,
     notify: Arc<VcpuNotify>,
     exec: Mutex<VcpuExecState>,
 }
@@ -2117,8 +2287,8 @@ struct VcpuTable {
 /// Implements the object-safe [`rvisor_kernel_core::Platform`] trait using
 /// `/dev/kvm`, per-address-space 4-level x86-64 guest page tables, whole-region
 /// `KvmPlatform`-owned backing memslots from [`BackingRegistry`], native KVM
-/// dirty logging, CPUID masking (capped to `FXSAVE_FP_LAYOUT`), FXSAVE/XSAVE FP
-/// state transfer, and latched cross-thread `kick`.
+/// dirty logging, CPUID masking (with AVX/AVX2/AVX-512 XSAVE pass-through),
+/// FXSAVE/XSAVE FP state transfer, and latched cross-thread `kick`.
 ///
 /// Host threads executing [`Platform::run`] must keep `SIGUSR1` unblocked so
 /// cross-thread `kick` and TLB shootdowns interrupt `KVM_RUN` promptly.
@@ -2139,6 +2309,8 @@ pub struct KvmPlatform {
     has_sync_regs: bool,
     /// `KVM_VCPU_TSC_OFFSET` is settable, so every vCPU runs with guest TSC == host TSC.
     has_tsc_offset_ctrl: bool,
+    /// Platform-wide KVM standard-format XSAVE layout (intersected with `KVM_VECTOR_XCR0`).
+    xsave: HostXsave,
     /// Cached `KVM_GET_SUPPORTED_CPUID` entries.
     supported_cpuid: Vec<KvmCpuidEntry2>,
     /// Host virtual address of Slot 0 (2 MiB System RAM: IDT, stubs, per-vCPU pages).
@@ -2343,33 +2515,32 @@ fn kvm_fpu_to_fp_state(fpu: &KvmFpu) -> FpState {
 fn write_fp_bytes_to_vcpu(
     vcpu_fd: RawFd,
     has_xsave: bool,
+    xsave: &HostXsave,
+    guest_xcr0: u64,
     data: &[u8],
 ) -> Result<(), PlatformError> {
-    let fixed: &[u8; FpState::FXSAVE_SIZE] = data
-        .get(..FpState::FXSAVE_SIZE)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(PlatformError::InvalidArgument)?;
-    let mut fp = FpState::from_le_bytes(fixed);
-    fp.sanitize_mxcsr();
+    if data.len() < xsave.size {
+        return Err(PlatformError::InvalidArgument);
+    }
     if has_xsave {
-        let mut xsave = KvmXsave::default();
-        let bytes = fp.to_le_bytes();
-        // SAFETY: `KvmXsave.region` is 4096 bytes; bytes `0..512` are the FXSAVE legacy area.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                xsave.region.as_mut_ptr().cast::<u8>(),
-                FpState::FXSAVE_SIZE,
-            );
+        let mut k = KvmXsave::default();
+        // SAFETY: `KvmXsave.region` is 4096 bytes (`KVM_XSAVE_MAX_SIZE >= xsave.size`).
+        let region = unsafe {
+            core::slice::from_raw_parts_mut(k.region.as_mut_ptr().cast::<u8>(), KVM_XSAVE_MAX_SIZE)
+        };
+        xsave.filter(data, guest_xcr0, &mut region[..xsave.size]);
+        if !xsave.has_header() {
+            // `xsave` is FXSAVE-only (512 bytes) while KVM exposes `KVM_SET_XSAVE`:
+            // set `xstate_bv = XFEATURE_MASK_FPSSE` so `XRSTOR` loads x87 and SSE.
+            k.region[128] = XFEATURE_MASK_FPSSE as u32;
+            k.region[129] = 0;
         }
-        // Set `xstate_bv = XFEATURE_MASK_FPSSE` (bytes 512..520, u32 words 128..130)
-        // so `XRSTOR` loads both x87 and SSE (`xmm0..15`) components instead of
-        // resetting them to architectural init state. `xcomp_bv` stays 0.
-        xsave.region[128] = XFEATURE_MASK_FPSSE as u32;
-        xsave.region[129] = 0;
-        kvm_ioctl(vcpu_fd, KVM_SET_XSAVE, (&raw const xsave) as c_long)
+        kvm_ioctl(vcpu_fd, KVM_SET_XSAVE, (&raw const k) as c_long)
             .map_err(errno_to_platform_error)?;
     } else {
+        let mut clean = [0u8; FpState::FXSAVE_SIZE];
+        xsave.filter(data, XFEATURE_MASK_FPSSE, &mut clean);
+        let fp = FpState::from_le_bytes(&clean);
         let fpu = fp_state_to_kvm_fpu(&fp);
         kvm_ioctl(vcpu_fd, KVM_SET_FPU, (&raw const fpu) as c_long)
             .map_err(errno_to_platform_error)?;
@@ -2380,33 +2551,32 @@ fn write_fp_bytes_to_vcpu(
 fn read_fp_bytes_from_vcpu(
     vcpu_fd: RawFd,
     has_xsave: bool,
+    xsave: &HostXsave,
+    guest_xcr0: u64,
     out: &mut [u8],
 ) -> Result<(), PlatformError> {
-    assert!(
-        out.len() >= FpState::FXSAVE_SIZE,
-        "read_fp_bytes_from_vcpu requires at least {} bytes, got {}",
-        FpState::FXSAVE_SIZE,
-        out.len()
-    );
+    if out.len() < xsave.size {
+        return Err(PlatformError::InvalidArgument);
+    }
     if has_xsave {
-        let mut xsave = KvmXsave::default();
-        kvm_ioctl(vcpu_fd, KVM_GET_XSAVE, (&raw mut xsave) as c_long)
+        let mut k = KvmXsave::default();
+        kvm_ioctl(vcpu_fd, KVM_GET_XSAVE, (&raw mut k) as c_long)
             .map_err(errno_to_platform_error)?;
-        // SAFETY: `out.len() >= FXSAVE_SIZE` (asserted above) and `KvmXsave.region`
-        // is 4096 bytes whose leading 512 bytes are the architectural FXSAVE layout.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                xsave.region.as_ptr().cast::<u8>(),
-                out.as_mut_ptr(),
-                FpState::FXSAVE_SIZE,
-            );
-        }
+        // SAFETY: `KvmXsave.region` is 4096 bytes (`KVM_XSAVE_MAX_SIZE >= xsave.size`).
+        let region = unsafe {
+            core::slice::from_raw_parts(k.region.as_ptr().cast::<u8>(), KVM_XSAVE_MAX_SIZE)
+        };
+        xsave.filter(&region[..xsave.size], guest_xcr0, &mut out[..xsave.size]);
     } else {
         let mut fpu = KvmFpu::default();
         kvm_ioctl(vcpu_fd, KVM_GET_FPU, (&raw mut fpu) as c_long)
             .map_err(errno_to_platform_error)?;
         let fp = kvm_fpu_to_fp_state(&fpu);
-        out[..FpState::FXSAVE_SIZE].copy_from_slice(&fp.to_le_bytes());
+        xsave.filter(
+            &fp.to_le_bytes(),
+            XFEATURE_MASK_FPSSE,
+            &mut out[..xsave.size],
+        );
     }
     Ok(())
 }
@@ -2819,6 +2989,7 @@ impl KvmPlatform {
             && vcpu_mmap_size >= KVM_RUN_MIN_SYNC_MMAP_SIZE;
 
         let supported_cpuid = query_supported_cpuid(kvm_fd.as_raw_fd())?;
+        let xsave = detect_kvm_xsave(has_xsave, has_xcrs, &supported_cpuid);
 
         let raw_vm = kvm_ioctl(kvm_fd.as_raw_fd(), KVM_CREATE_VM, 0).map_err(|err| match err {
             ENOSYS | EPERM | EACCES | ENODEV => PlatformError::Unsupported,
@@ -2890,6 +3061,7 @@ impl KvmPlatform {
             has_xcrs,
             has_sync_regs,
             has_tsc_offset_ctrl,
+            xsave,
             supported_cpuid,
             sys_ram_base,
             kernel_pdpt_gpa,
@@ -2916,12 +3088,13 @@ impl KvmPlatform {
     }
 
     /// Return the host KVM-supported guest [`CpuFeatures`] baseline
-    /// (constrained to `FXSAVE_FP_LAYOUT` / `XFEATURE_MASK_FPSSE`).
+    /// (exposing host+KVM vector features matching `caps().fp_state` while stripping
+    /// `FSGSBASE`, `MPX`, `PKU`/`OSPKE`, `AMX`, `AVX10`, and `APX`).
     ///
     /// Callers can mask bits off this descriptor and pass the reduced set in
     /// [`VcpuConfig::cpu_features`].
     pub fn host_cpu_features(&self) -> CpuFeatures {
-        extract_cpu_features(&self.supported_cpuid)
+        extract_cpu_features(&self.supported_cpuid, &self.xsave)
     }
 
     /// Return the number of currently registered guest backing memslots
@@ -3293,7 +3466,7 @@ impl Platform for KvmPlatform {
             precise_fault_access: true,
             device_mapping: false,
             vcpu_thread_movable: true,
-            fp_state: FXSAVE_FP_LAYOUT,
+            fp_state: self.xsave.layout(),
         }
     }
 
@@ -3458,8 +3631,12 @@ impl Platform for KvmPlatform {
         let page_va = KERNEL_VA_BASE + (sys_page_idx as u64) * PAGE_SIZE;
 
         // Configure CPUID first (KVM validates CR4 / XCR0 / MSRs against CPUID).
-        let (cpuid_entries, enable_osxsave, guest_xcr0) =
-            build_vcpu_cpuid(&self.supported_cpuid, &cfg.cpu_features, kvm_vcpu_idx);
+        let (cpuid_entries, enable_osxsave, guest_xcr0) = build_vcpu_cpuid(
+            &self.supported_cpuid,
+            &self.xsave,
+            &cfg.cpu_features,
+            kvm_vcpu_idx,
+        );
         if let Err(e) = set_vcpu_cpuid(vcpu_fd.as_raw_fd(), &cpuid_entries) {
             release_page();
             return Err(e);
@@ -3531,7 +3708,7 @@ impl Platform for KvmPlatform {
         }
 
         let mut cr4 = GUEST_CR4_BASE;
-        if enable_osxsave && self.has_xsave {
+        if enable_osxsave && self.has_xsave && self.has_xcrs {
             cr4 |= CR4_OSXSAVE;
         }
 
@@ -3561,7 +3738,7 @@ impl Platform for KvmPlatform {
         base_sregs.tr = tss_segment(page_va + VCPU_TSS_OFFSET as u64);
         base_sregs.ldt = unusable_ldt_segment();
 
-        // Program XCR0 (`XFEATURE_MASK_FPSSE`) if OSXSAVE is active; propagate errors.
+        // Program XCR0 (`guest_xcr0`) if OSXSAVE is active; propagate errors.
         if enable_osxsave && self.has_xsave && self.has_xcrs {
             let mut xcrs = KvmXcrs {
                 nr_xcrs: 1,
@@ -3583,9 +3760,15 @@ impl Platform for KvmPlatform {
             }
         }
 
-        // Initialize clean Linux x86-64 user FPU/SSE state (`fcw = 0x037f, mxcsr = 0x1f80`).
-        let init_fp = FpState::default_user().to_le_bytes();
-        if let Err(e) = write_fp_bytes_to_vcpu(vcpu_fd.as_raw_fd(), self.has_xsave, &init_fp) {
+        // Initialize clean Linux x86-64 user FPU/SSE/XSAVE state (`fcw = 0x037f, mxcsr = 0x1f80`).
+        let init_fp = self.xsave.init_image();
+        if let Err(e) = write_fp_bytes_to_vcpu(
+            vcpu_fd.as_raw_fd(),
+            self.has_xsave,
+            &self.xsave,
+            guest_xcr0,
+            &init_fp,
+        ) {
             release_page();
             return Err(e);
         }
@@ -3593,6 +3776,7 @@ impl Platform for KvmPlatform {
         let vcpu = Arc::new(Vcpu {
             fd: vcpu_fd,
             sys_page_idx,
+            xcr0: guest_xcr0,
             notify,
             exec: Mutex::new(VcpuExecState {
                 at_sysret_stub: false,
@@ -4675,7 +4859,7 @@ impl Platform for KvmPlatform {
     }
 
     fn get_fp_state(&self, vcpu_id: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
-        if out.len() < FXSAVE_FP_LAYOUT.size as usize {
+        if out.len() < self.xsave.size {
             return Err(PlatformError::InvalidArgument);
         }
         let vcpu = self.lookup_vcpu(vcpu_id)?;
@@ -4686,11 +4870,17 @@ impl Platform for KvmPlatform {
         if vcpu.notify.destroyed.load(Ordering::Acquire) {
             return Err(PlatformError::InvalidArgument);
         }
-        read_fp_bytes_from_vcpu(vcpu.fd.as_raw_fd(), self.has_xsave, out)
+        read_fp_bytes_from_vcpu(
+            vcpu.fd.as_raw_fd(),
+            self.has_xsave,
+            &self.xsave,
+            vcpu.xcr0,
+            out,
+        )
     }
 
     fn set_fp_state(&self, vcpu_id: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
-        if data.len() < FXSAVE_FP_LAYOUT.size as usize {
+        if data.len() < self.xsave.size {
             return Err(PlatformError::InvalidArgument);
         }
         let vcpu = self.lookup_vcpu(vcpu_id)?;
@@ -4701,7 +4891,13 @@ impl Platform for KvmPlatform {
         if vcpu.notify.destroyed.load(Ordering::Acquire) {
             return Err(PlatformError::InvalidArgument);
         }
-        write_fp_bytes_to_vcpu(vcpu.fd.as_raw_fd(), self.has_xsave, data)
+        write_fp_bytes_to_vcpu(
+            vcpu.fd.as_raw_fd(),
+            self.has_xsave,
+            &self.xsave,
+            vcpu.xcr0,
+            data,
+        )
     }
 
     fn kick(&self, vcpu_id: VcpuId) -> Result<(), PlatformError> {
