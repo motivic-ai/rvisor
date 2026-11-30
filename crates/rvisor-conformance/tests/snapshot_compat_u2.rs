@@ -136,6 +136,7 @@ fn expected_v1_no_tasks_manifest() -> SnapshotManifest {
         transient_secrets: None,
         live_tasks: Vec::new(),
         guest_cpu: None,
+        guestfs_state: None,
     }
 }
 
@@ -282,6 +283,7 @@ fn expected_v2_live_task_manifest() -> SnapshotManifest {
             process,
         }],
         guest_cpu: None,
+        guestfs_state: None,
     }
 }
 

@@ -9,13 +9,13 @@
 //!   transactions, coalesces concurrently queued snapshot requests into a single
 //!   [`LiveSnapshotter::snapshot_live`] call, and resolves each still-pending transaction with
 //!   the committed manifest `BlobId` (or structured error).
-//! - [`WardenGuestSignalSink`] implements [`GuestSignalSink`] so live `maintenance` notices
-//!   automatically queue catchable signals registered via `/run/rvisor/signal` using
-//!   [`TaskTables::queue_group_signal`] and kick the target thread group's vCPUs.
-//!   The sink is also installed before `record_resume()` / `on_clone_restore()` on restore;
-//!   persisting `/run/rvisor/signal` registrations (along with open `/run/rvisor/*` FDs and
-//!   holds) across snapshot/restore so `resumed`/`cloned` transitions auto-deliver them is
-//!   tracked in issue #659.
+//! - [`WardenGuestSignalSink`] implements [`GuestSignalSink`] so `resumed`, `cloned`,
+//!   and `maintenance` events automatically queue catchable signals registered via
+//!   `/run/rvisor/signal` using [`TaskTables::queue_group_signal`] and kick the target
+//!   thread group's vCPUs.
+//!   `/run/rvisor/*` open FDs, signal registrations, active holds, and pending
+//!   transactions are persisted in `SnapshotManifest::guestfs_state` across restore/clone
+//!   (Issue #659).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
@@ -95,13 +95,10 @@ struct SnapshotTxJob {
 /// Non-blocking [`GuestTxBackend`] bridging `/run/rvisor/snapshot` and `/run/rvisor/fork`
 /// onto a dedicated worker thread outside guest vCPU quiescence registration.
 ///
-/// # Snapshot / Restore Limitation (tracked in #659)
-///
 /// Open `/run/rvisor/*` FDs (including in-flight `/run/rvisor/snapshot` transaction FDs),
-/// `/run/rvisor/signal` registrations, and `/run/rvisor/hold` registrations are not yet
-/// serialized across snapshot/restore. A restored sandbox starts with a fresh `GuestFs`
-/// and only its base console FDs (0/1/2), so pre-snapshot guestfs FD numbers return
-/// `EBADF` in the restored guest until #659 lands.
+/// `/run/rvisor/signal` registrations, and `/run/rvisor/hold` records are serialized into
+/// `SnapshotManifest::guestfs_state` and restored at their original FD numbers on
+/// resume/clone (Issue #659).
 pub struct WardenGuestTxBackend {
     tx: Mutex<Option<mpsc::SyncSender<SnapshotTxJob>>>,
     shutdown: Arc<AtomicBool>,

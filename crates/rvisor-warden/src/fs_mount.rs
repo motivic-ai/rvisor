@@ -3,7 +3,7 @@
 //! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
 //! or to a guest terminal ([`crate::tty`]) when the config asks for one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -13,20 +13,22 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, WaitQueue};
+use rvisor_kernel_core::kind::{
+    FileContent, FileDescription, FsContext, Mount, ThreadGroup, WaitQueue,
+};
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
     CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
-    ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, FsContextState,
-    MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
-    Stat, SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, makedev,
+    ExtentImageSource, FD_CLOEXEC, FdTable, FileContentHost, FileKind, FileOpContext, FileOps,
+    FsContextState, MountFlags, OpenFlags, PinnedFile, PollEvents, ProcFsConfig, ProcProcessInfo,
+    ProcProcessRegistry, S_IFCHR, Stat, SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
 use rvisor_warden_gpu::sandbox::SandboxGpus;
-use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
+use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, GuestFsOpenFd, GuestFsSnapshotState};
 use rvisor_warden_snapshot::SnapshotError;
 
 use crate::error::WardenError;
@@ -598,6 +600,21 @@ impl SandboxFs {
     /// Baseline of the guest-visible file state as of now (call once the boot
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
+        let base_fds = if self.guestfs_mount.is_valid() {
+            let thread = self.vfs.quiescence().register();
+            let pin = thread.pin();
+            fd_state(&self.fd_table)
+                .into_iter()
+                .filter(|&(_, file, _)| {
+                    self.vfs
+                        .file_table()
+                        .meta_lockfree(&pin, file)
+                        .is_none_or(|m| m.mount != self.guestfs_mount)
+                })
+                .collect()
+        } else {
+            fd_state(&self.fd_table)
+        };
         FsSnapshotGuard {
             tty: self.tty.is_some(),
             root_empty: self.root_empty,
@@ -605,8 +622,9 @@ impl SandboxFs {
             fs_ctx: self.fs_ctx,
             base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
             fds: Arc::downgrade(&self.fd_table),
-            base_fds: fd_state(&self.fd_table),
+            base_fds,
             guestfs_mount: self.guestfs_mount,
+            guestfs: Arc::downgrade(&self.guestfs),
             tmpfs: self
                 .tmpfs
                 .iter()
@@ -617,6 +635,137 @@ impl SandboxFs {
 
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Restore serialized `/run/rvisor` state (`GuestFsSnapshotState` bytes) into this
+    /// fresh [`SandboxFs`] before firing `record_resume` / `on_clone_restore` (Issue #659):
+    /// - Re-opens every saved `/run/rvisor/*` FD at its exact original FD number
+    ///   (preserving `open_flags`, `O_CLOEXEC`, seek offset, and `dup()` sharing).
+    /// - Restores `/run/rvisor/events` counters + per-open `seen_generation`,
+    ///   `/run/rvisor/lifetime`, `/run/rvisor/signal` registrations, active
+    ///   `/run/rvisor/hold` records, and `/run/rvisor/{snapshot,fork}` transaction state
+    ///   (marking restored transaction FDs as already transacted in `AttrFileStore`).
+    pub fn restore_guestfs_state(
+        &self,
+        thread: &RegisteredThread,
+        thread_group: Handle<ThreadGroup>,
+        tgid: u32,
+        bytes: &[u8],
+    ) -> Result<(), SnapshotError> {
+        let state = GuestFsSnapshotState::decode_bytes(bytes).map_err(|e| {
+            SnapshotError::InvalidManifest(format!("invalid guestfs snapshot state: {e}"))
+        })?;
+
+        let mut open_id_map: HashMap<u64, u64> = HashMap::new();
+        let mut opened_files: HashMap<u64, Handle<FileDescription>> = HashMap::new();
+
+        for saved_fd in &state.open_fds {
+            if let Some(&existing_file) = opened_files.get(&saved_fd.open_id) {
+                let pinned_ok = {
+                    let pin = thread.pin();
+                    self.vfs.file_table().try_pin_external(&pin, existing_file)
+                };
+                if !pinned_ok {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "failed to pin duplicated restored guestfs fd {}",
+                        saved_fd.fd
+                    )));
+                }
+                match self
+                    .fd_table
+                    .install_at(saved_fd.fd, existing_file, saved_fd.cloexec)
+                {
+                    Ok(replaced) => {
+                        if let Some(prev) = replaced {
+                            self.vfs.unpin_file(thread, PinnedFile(prev));
+                        }
+                    }
+                    Err(errno) => {
+                        self.vfs.unpin_file(thread, PinnedFile(existing_file));
+                        return Err(SnapshotError::InvalidManifest(format!(
+                            "failed to install duplicated guestfs fd {}: {errno:?}",
+                            saved_fd.fd
+                        )));
+                    }
+                }
+                continue;
+            }
+
+            let full_path = if saved_fd.rel_path.is_empty() {
+                b"/run/rvisor".to_vec()
+            } else {
+                format!("/run/rvisor/{}", saved_fd.rel_path).into_bytes()
+            };
+            let raw_flags = OpenFlags::from_bits(
+                saved_fd.open_flags
+                    & !(OpenFlags::CREAT.bits() | OpenFlags::EXCL.bits() | OpenFlags::TRUNC.bits()),
+            );
+            let pinned = self
+                .vfs
+                .open_file_description(thread, self.fs_ctx, &full_path, raw_flags, 0)
+                .map_err(|errno| {
+                    SnapshotError::InvalidManifest(format!(
+                        "failed to reopen /run/rvisor/{} for fd {}: {errno:?}",
+                        saved_fd.rel_path, saved_fd.fd
+                    ))
+                })?;
+
+            let file_handle = pinned.handle();
+            let new_open_id = {
+                let pin = thread.pin();
+                let meta = self
+                    .vfs
+                    .file_table()
+                    .meta_lockfree(&pin, file_handle)
+                    .ok_or_else(|| {
+                        SnapshotError::InvalidManifest(format!(
+                            "reopened guestfs fd {} missing FileDescMeta",
+                            saved_fd.fd
+                        ))
+                    })?;
+                if let Some(off) = self.vfs.file_table().offset_atomic(&pin, file_handle) {
+                    off.store(saved_fd.offset, Ordering::Release);
+                }
+                meta.backend_id
+            };
+
+            match self
+                .fd_table
+                .install_at(saved_fd.fd, file_handle, saved_fd.cloexec)
+            {
+                Ok(replaced) => {
+                    if let Some(prev) = replaced {
+                        self.vfs.unpin_file(thread, PinnedFile(prev));
+                    }
+                }
+                Err(errno) => {
+                    self.vfs.unpin_file(thread, pinned);
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "failed to install restored guestfs fd {}: {errno:?}",
+                        saved_fd.fd
+                    )));
+                }
+            }
+
+            open_id_map.insert(saved_fd.open_id, new_open_id);
+            opened_files.insert(saved_fd.open_id, file_handle);
+        }
+
+        let restored_tx_open_ids = self
+            .guestfs
+            .restore_snapshot_state(&state, &open_id_map, |saved_tgid| {
+                (saved_tgid == tgid).then_some(thread_group)
+            })
+            .map_err(|errno| {
+                SnapshotError::InvalidManifest(format!(
+                    "failed to restore guestfs state: {errno:?}"
+                ))
+            })?;
+        for new_open_id in restored_tx_open_ids {
+            self.vfs.attr_store().mark_transaction_done(new_open_id);
+        }
+
+        Ok(())
     }
 
     /// Close every guest FD and release the root, the stdin wait queue and any
@@ -668,15 +817,13 @@ impl Drop for SandboxFs {
 /// tmpfs file has been mapped (its pages live in a `FileContent` capture skips),
 /// and no advisory file locks (POSIX, OFD, or `flock`) are held.
 ///
-/// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted so a guest can hold
-/// `/run/rvisor/snapshot` open while triggering a snapshot. Note that open
-/// `/run/rvisor/*` FDs, `/run/rvisor/signal` registrations, and `/run/rvisor/hold`
-/// registrations are **not** yet serialized across snapshot/restore (tracked in
-/// issue #659): restored guests start with a fresh `GuestFs` and observe `EBADF`
-/// on pre-snapshot guestfs FD numbers.
+/// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted from the refusal and
+/// serialized into `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
+/// registrations, active `/run/rvisor/hold` records, and pending transaction state
+/// (Issue #659), then restored at their exact original FD numbers on resume/clone.
 ///
-/// Also not caught: a tmpfs overwrite that keeps its size, status flags set on the
-/// console fds, and writes under `/run/rvisor`.
+/// Also not caught: a tmpfs overwrite that keeps its size, and status flags set on
+/// the console fds.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
     tty: bool,
@@ -687,6 +834,7 @@ pub struct FsSnapshotGuard {
     fds: Weak<FdTable>,
     base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
     guestfs_mount: Handle<Mount>,
+    guestfs: Weak<GuestFs>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
 }
 
@@ -698,6 +846,89 @@ impl FsSnapshotGuard {
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
             ))),
+        }
+    }
+
+    /// Capture open `/run/rvisor/*` FDs, `/run/rvisor/signal` registrations, active
+    /// `/run/rvisor/hold` records, and `/run/rvisor/{snapshot,fork}` transaction state
+    /// while the guest is stopped under STW (Issue #659).
+    ///
+    /// Returns `Ok(None)` if the guestfs has no non-default state or open FDs to carry.
+    pub fn capture_guestfs_state(
+        &self,
+        tasks: &TaskTables,
+    ) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let (Some(vfs), Some(fds), Some(guestfs)) = (
+            self.vfs.upgrade(),
+            self.fds.upgrade(),
+            self.guestfs.upgrade(),
+        ) else {
+            return Ok(None);
+        };
+        if !self.guestfs_mount.is_valid() {
+            return Ok(None);
+        }
+
+        let thread = vfs.quiescence().register();
+        let guestfs_fs = guestfs.filesystem();
+        let mut open_fds = Vec::new();
+
+        for (fd, file, fd_flags) in fd_state(&fds) {
+            let (dentry, open_id, open_flags, offset) = {
+                let pin = thread.pin();
+                let Some(meta) = vfs.file_table().meta_lockfree(&pin, file) else {
+                    continue;
+                };
+                if meta.mount != self.guestfs_mount {
+                    continue;
+                }
+                let open_flags = vfs
+                    .file_table()
+                    .status_flags(&pin, file)
+                    .unwrap_or(OpenFlags::RDONLY)
+                    .bits();
+                let offset = vfs.file_table().offset(&pin, file).unwrap_or(0);
+                (meta.dentry, meta.backend_id, open_flags, offset)
+            };
+
+            let mut comps =
+                guestfs_fs
+                    .dentry_path_components(&thread, dentry)
+                    .map_err(|errno| {
+                        SnapshotError::InvalidArgument(format!(
+                            "failed to resolve /run/rvisor path for fd {fd}: {errno:?}"
+                        ))
+                    })?;
+            comps.reverse();
+            let rel_path = comps
+                .into_iter()
+                .map(|c| {
+                    String::from_utf8(c).map_err(|_| {
+                        SnapshotError::InvalidArgument(format!(
+                            "non-UTF-8 /run/rvisor path for fd {fd}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join("/");
+
+            open_fds.push(GuestFsOpenFd {
+                fd,
+                rel_path,
+                open_flags,
+                cloexec: (fd_flags & FD_CLOEXEC) != 0,
+                offset,
+                open_id,
+            });
+        }
+
+        let init_tg = tasks.init_thread_group();
+        let state = guestfs
+            .export_snapshot_state(open_fds, |tg| (tg == init_tg && tg.is_valid()).then_some(1));
+        if state.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(state.encode_bytes()))
         }
     }
 
@@ -762,6 +993,7 @@ impl FsSnapshotGuard {
             fds: Weak::new(),
             base_fds: Vec::new(),
             guestfs_mount: Handle::INVALID,
+            guestfs: Weak::new(),
             tmpfs: Vec::new(),
         }
     }
