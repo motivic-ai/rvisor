@@ -172,10 +172,12 @@ pub(crate) fn resolve_map_source(
 ///
 /// What a caller has to know:
 /// - `dev.len` is not checked against the device (a character device has no
-///   size). Where the driver backs nothing, the host raises `SIGBUS` and
-///   `Platform::run` returns `Exit::Fault` with unknown access at an address
-///   that is mapped with enough protection. That is a bus error for the guest,
-///   not an extent fault to fix up and retry.
+///   size). Where the driver backs nothing, the host raises `SIGBUS`. On x86-64
+///   (`ptrace` and systrap) `Platform::run` returns it as `Exit::Signal` with
+///   `SIGBUS`, `BUS_ADRERR` and the address; the arm64 `ptrace` backend still
+///   returns `Exit::Fault` with unknown access at an address that is mapped
+///   with enough protection. Either way it is a bus error for the guest, not an
+///   extent fault to fix up and retry.
 /// - A `map` that fails before the driver is asked (a bad id, `EACCES`) leaves
 ///   what was at `at` in place. One that fails inside the driver's own `mmap`
 ///   handler may already have replaced it.

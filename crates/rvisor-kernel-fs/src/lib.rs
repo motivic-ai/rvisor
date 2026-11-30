@@ -54,6 +54,7 @@ pub mod ops;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod snapshot;
 pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
@@ -120,8 +121,8 @@ pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cooki
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
-    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MAX_FILE_KINDS,
-    ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
+    MAX_FILE_KINDS, ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
@@ -144,6 +145,12 @@ pub use pty::{
     TIOCNOTTY, TIOCNXCL, TIOCOUTQ, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios,
     UNIX98_PTY_SLAVE_MAJOR, VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT,
     VREPRINT, VSTART, VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
+};
+pub use snapshot::{
+    DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
+    FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,
+    OpenFileSnapshot, OpenFileTarget, PipeSnapshot, RestoredVfsState, VFS_SNAPSHOT_MAGIC,
+    VFS_SNAPSHOT_VERSION, VfsSnapshot, VfsSnapshotError,
 };
 pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
 pub use tmpfs::{

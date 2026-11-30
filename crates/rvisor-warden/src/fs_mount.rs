@@ -69,6 +69,10 @@ pub struct SandboxFsConfig {
     /// `--tty`: guest fds 0/1/2 are a terminal of this size instead of plain
     /// console files.
     pub tty: Option<TtySize>,
+    /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
+    pub arm64_hwcap: u64,
+    /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
+    pub arm64_hwcap2: u64,
 }
 
 impl Default for SandboxFsConfig {
@@ -78,6 +82,8 @@ impl Default for SandboxFsConfig {
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
             tty: None,
+            arm64_hwcap: 0,
+            arm64_hwcap2: 0,
         }
     }
 }
@@ -106,7 +112,7 @@ impl SandboxFsConfig {
     }
 }
 
-const CONSOLE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE);
+const CONSOLE_KIND: FileKind = FileKind::CONSOLE;
 const STDIN: u64 = 0;
 const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
@@ -205,7 +211,7 @@ impl SandboxFs {
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
-        sandbox.mount_standard(thread)?;
+        sandbox.mount_standard(thread, config.arm64_hwcap, config.arm64_hwcap2)?;
         match config.tty {
             Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
             None => sandbox.install_console(thread, tasks, config.stderr_passthrough)?,
@@ -214,7 +220,12 @@ impl SandboxFs {
         Ok(sandbox)
     }
 
-    fn mount_standard(&mut self, thread: &RegisteredThread) -> Result<(), WardenError> {
+    fn mount_standard(
+        &mut self,
+        thread: &RegisteredThread,
+        arm64_hwcap: u64,
+        arm64_hwcap2: u64,
+    ) -> Result<(), WardenError> {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
         let quiescence = Arc::clone(vfs.quiescence());
@@ -257,6 +268,8 @@ impl SandboxFs {
                 ctx,
                 b"/proc",
                 ProcFsConfig {
+                    arm64_hwcap,
+                    arm64_hwcap2,
                     process_provider: Some(Arc::clone(&self.processes) as _),
                     ..ProcFsConfig::default()
                 },

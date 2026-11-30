@@ -25,6 +25,14 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_platform::{BackingRegistry, LinuxHost, SeccompTrapConfig, SeccompTrapPlatform};
 
+/// Bytes enough for any platform's `get_fp_state`.
+const FP_BUF: usize = 4096;
+
+/// `fp` as an image of `plat`'s FP layout: x87 and SSE from `fp`, the rest initial.
+fn fx_image<P: Platform + ?Sized>(plat: &P, fp: &FpState) -> Vec<u8> {
+    rvisor_kernel_arch::x86_64::xsave_image(fp, None, plat.caps().fp_state.size as usize)
+}
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -116,9 +124,13 @@ fn systrap_x86_64_syscall_trap_regs_tls_and_thread_movability() {
     assert!(!caps.cpu_feature_masking);
     assert!(!caps.native_dirty_tracking);
     assert!(caps.precise_fault_access);
-    assert!(!caps.device_mapping);
+    assert!(caps.device_mapping);
     assert!(caps.vcpu_thread_movable);
-    assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
+    // The host's XSAVE layout (FXSAVE without XSAVE); checked in detail in xsave_fp_state.rs.
+    assert!(
+        caps.fp_state == FXSAVE_FP_LAYOUT
+            || (caps.fp_state.align == 64 && caps.fp_state.size >= 576)
+    );
     assert_eq!(dyn_plat.layout(), X86_64_LAYOUT);
     assert_eq!(
         dyn_plat.set_dirty_tracking(true),
@@ -340,16 +352,16 @@ fn systrap_x86_64_fp_state_roundtrip_and_lazy_preservation() {
         init_fp.xmm_space[1] = [0x0000_0000_0000_0010, 0x0000_0000_0000_0020];
         init_fp.xmm_space[15] = [0xfeed_face_dead_beef, 0xcafe_babe_1234_5678];
 
-        plat.set_fp_state(vcpu, &init_fp.to_le_bytes())
+        plat.set_fp_state(vcpu, &fx_image(&plat, &init_fp))
             .expect("set_fp_state");
 
         let mut regs = X86_64::init_user_regs(code_va, stack_va + PAGE_SIZE);
 
         // Run 1: loads initial FP state into stub signal frame, executes paddq, traps.
         assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
-        let mut out1 = [0u8; FpState::FXSAVE_SIZE];
+        let mut out1 = vec![0u8; FP_BUF];
         plat.get_fp_state(vcpu, &mut out1).expect("get_fp_state 1");
-        let fp1 = FpState::from_le_bytes(&out1);
+        let fp1 = FpState::from_le_bytes(out1[..FpState::FXSAVE_SIZE].try_into().unwrap());
         assert_eq!(
             fp1.xmm_space[0],
             [
@@ -362,9 +374,9 @@ fn systrap_x86_64_fp_state_roundtrip_and_lazy_preservation() {
 
         // Run 2 (WITHOUT calling set_fp_state): verifies live XMM state stays intact across traps.
         assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
-        let mut out2 = [0u8; FpState::FXSAVE_SIZE];
+        let mut out2 = vec![0u8; FP_BUF];
         plat.get_fp_state(vcpu, &mut out2).expect("get_fp_state 2");
-        let fp2 = FpState::from_le_bytes(&out2);
+        let fp2 = FpState::from_le_bytes(out2[..FpState::FXSAVE_SIZE].try_into().unwrap());
         assert_eq!(
             fp2.xmm_space[0],
             [
@@ -377,12 +389,12 @@ fn systrap_x86_64_fp_state_roundtrip_and_lazy_preservation() {
         // Run 3: update FP state while paused.
         let mut updated_fp = fp2;
         updated_fp.xmm_space[0] = [0xaaaa_bbbb_cccc_dddd, 0x1234_5678_9abc_def0];
-        plat.set_fp_state(vcpu, &updated_fp.to_le_bytes())
+        plat.set_fp_state(vcpu, &fx_image(&plat, &updated_fp))
             .expect("set_fp_state 3");
         assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
-        let mut out3 = [0u8; FpState::FXSAVE_SIZE];
+        let mut out3 = vec![0u8; FP_BUF];
         plat.get_fp_state(vcpu, &mut out3).expect("get_fp_state 3");
-        let fp3 = FpState::from_le_bytes(&out3);
+        let fp3 = FpState::from_le_bytes(out3[..FpState::FXSAVE_SIZE].try_into().unwrap());
         assert_eq!(
             fp3.xmm_space[0],
             [
@@ -811,7 +823,8 @@ fn systrap_x86_64_rule_h2_layout_and_sigreturn_trampoline() {
         Err(PlatformError::InvalidArgument)
     );
 
-    // Reject Device mappings (caps.device_mapping == false).
+    // Reject a Device mapping of an id that was never registered (`device_mmio.rs`
+    // covers registered ones).
     assert_eq!(
         plat.map(
             space,
@@ -824,7 +837,7 @@ fn systrap_x86_64_rule_h2_layout_and_sigreturn_trampoline() {
             }),
             Prot::READ,
         ),
-        Err(PlatformError::Unsupported)
+        Err(PlatformError::InvalidArgument)
     );
 
     // Reject low_reserved, stub_reserved, non-trampoline vdso_reserved, unaligned, non-canonical.
@@ -1281,14 +1294,14 @@ fn systrap_x86_64_multi_vcpu_fp_migration_and_kick_under_contention() {
     fp1.xmm_space[0] = [0x1000, 0x2000];
     fp1.xmm_space[1] = [1, 2];
     fp1.xmm_space[14] = [0xaaaa_1111_2222_3333, 0xbbbb_4444_5555_6666];
-    plat.set_fp_state(vcpu1, &fp1.to_le_bytes())
+    plat.set_fp_state(vcpu1, &fx_image(&*plat, &fp1))
         .expect("set fp1");
 
     let mut fp2 = FpState::default_user();
     fp2.xmm_space[0] = [0x9000, 0xa000];
     fp2.xmm_space[1] = [10, 20];
     fp2.xmm_space[14] = [0xcccc_7777_8888_9999, 0xdddd_0000_1111_2222];
-    plat.set_fp_state(vcpu2, &fp2.to_le_bytes())
+    plat.set_fp_state(vcpu2, &fx_image(&*plat, &fp2))
         .expect("set fp2");
 
     // Seed vcpu1 live in space_a, vcpu2 live in space_b.
@@ -1323,12 +1336,12 @@ fn systrap_x86_64_multi_vcpu_fp_migration_and_kick_under_contention() {
     t1.join().expect("migrator 1 join (no AB-BA deadlock)");
     t2.join().expect("migrator 2 join (no AB-BA deadlock)");
 
-    let mut out1 = [0u8; FpState::FXSAVE_SIZE];
-    let mut out2 = [0u8; FpState::FXSAVE_SIZE];
+    let mut out1 = vec![0u8; FP_BUF];
+    let mut out2 = vec![0u8; FP_BUF];
     plat.get_fp_state(vcpu1, &mut out1).expect("get fp1");
     plat.get_fp_state(vcpu2, &mut out2).expect("get fp2");
-    let final1 = FpState::from_le_bytes(&out1);
-    let final2 = FpState::from_le_bytes(&out2);
+    let final1 = FpState::from_le_bytes(out1[..FpState::FXSAVE_SIZE].try_into().unwrap());
+    let final2 = FpState::from_le_bytes(out2[..FpState::FXSAVE_SIZE].try_into().unwrap());
     let total_steps = 1 + ROUNDS;
     assert_eq!(
         final1.xmm_space[0],
@@ -3706,11 +3719,11 @@ fn systrap_x86_64_ut_patched_registers_equal_trapped_registers() {
     let mut fps = Vec::new();
     for _ in 0..(ut::THRESHOLD + 3) {
         env.plat
-            .set_fp_state(vcpu, &fp.to_le_bytes())
+            .set_fp_state(vcpu, &fx_image(&*env.plat, &fp))
             .expect("set_fp_state");
         let mut r = start;
         assert_eq!(env.plat.run(vcpu, env.space, &mut r), Ok(Exit::Syscall));
-        let mut out = [0u8; FpState::FXSAVE_SIZE];
+        let mut out = vec![0u8; FP_BUF];
         env.plat.get_fp_state(vcpu, &mut out).expect("get_fp_state");
         exits.push(r);
         fps.push(out);
@@ -3728,7 +3741,10 @@ fn systrap_x86_64_ut_patched_registers_equal_trapped_registers() {
         assert_eq!(*patched, trapped, "patched exit registers");
         assert!(*pfp == fps[0], "patched exit FP state");
     }
-    assert_eq!(FpState::from_le_bytes(&fps[0]).xmm_space, fp.xmm_space);
+    assert_eq!(
+        FpState::from_le_bytes(fps[0][..FpState::FXSAVE_SIZE].try_into().unwrap()).xmm_space,
+        fp.xmm_space
+    );
 }
 
 /// The patched path's `CMD_SET_FP` clamps MXCSR in the stub with the hardware mask from the
@@ -3745,13 +3761,13 @@ fn systrap_x86_64_ut_patched_set_fp_clamps_mxcsr_in_the_stub() {
     fp.mxcsr = 0x1f80 | 0x6000;
     let mxcsr_after_call = || {
         env.plat
-            .set_fp_state(vcpu, &fp.to_le_bytes())
+            .set_fp_state(vcpu, &fx_image(&*env.plat, &fp))
             .expect("set_fp_state");
         let mut r = env.regs(ut::SITE);
         assert_eq!(env.plat.run(vcpu, env.space, &mut r), Ok(Exit::Syscall));
-        let mut out = [0u8; FpState::FXSAVE_SIZE];
+        let mut out = vec![0u8; FP_BUF];
         env.plat.get_fp_state(vcpu, &mut out).expect("get_fp_state");
-        FpState::from_le_bytes(&out).mxcsr
+        FpState::from_le_bytes(out[..FpState::FXSAVE_SIZE].try_into().unwrap()).mxcsr
     };
     // The first patched exit still loaded its FP state through a signal frame; the one
     // after it loads from the thread parked on the patched path.
@@ -3990,7 +4006,7 @@ fn systrap_x86_64_ut_signals_and_rt_sigreturn_during_patched_calls() {
     let mut base_fp = FpState::default_user();
     base_fp.xmm_space[0][0] = 0x0bad_cafe;
     env.plat
-        .set_fp_state(vcpu, &base_fp.to_le_bytes())
+        .set_fp_state(vcpu, &fx_image(&*env.plat, &base_fp))
         .expect("set_fp_state");
     let mut r = env.regs(ut::LOOP);
     r.r13 = 0x1313;
@@ -4004,18 +4020,19 @@ fn systrap_x86_64_ut_signals_and_rt_sigreturn_during_patched_calls() {
         }
         // Deliver a signal: save context, enter the handler with marker FP state.
         let saved = r;
-        let mut saved_fp = [0u8; FpState::FXSAVE_SIZE];
+        let mut saved_fp = vec![0u8; FP_BUF];
         env.plat
             .get_fp_state(vcpu, &mut saved_fp)
             .expect("get_fp_state");
         assert_eq!(
-            FpState::from_le_bytes(&saved_fp).xmm_space[0],
+            FpState::from_le_bytes(saved_fp[..FpState::FXSAVE_SIZE].try_into().unwrap()).xmm_space
+                [0],
             base_fp.xmm_space[0]
         );
         let mut fp = base_fp;
         fp.xmm_space[0][0] = 0x5100 + i;
         env.plat
-            .set_fp_state(vcpu, &fp.to_le_bytes())
+            .set_fp_state(vcpu, &fx_image(&*env.plat, &fp))
             .expect("set handler fp");
         r.rip = ut::CODE_VA + ut::HANDLER;
         r.rsp -= 512;
@@ -4032,10 +4049,10 @@ fn systrap_x86_64_ut_signals_and_rt_sigreturn_during_patched_calls() {
         2,
         "both the loop and rt_sigreturn sites"
     );
-    let mut out = [0u8; FpState::FXSAVE_SIZE];
+    let mut out = vec![0u8; FP_BUF];
     env.plat.get_fp_state(vcpu, &mut out).expect("get_fp_state");
     assert_eq!(
-        FpState::from_le_bytes(&out).xmm_space[0],
+        FpState::from_le_bytes(out[..FpState::FXSAVE_SIZE].try_into().unwrap()).xmm_space[0],
         base_fp.xmm_space[0]
     );
 }

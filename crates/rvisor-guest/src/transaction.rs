@@ -181,10 +181,17 @@ impl TransactionResult {
         self.role.is_clone()
     }
 
+    /// Return the `job_id` field from `extra`, if present.
+    pub fn job_id(&self) -> Option<&str> {
+        self.extra.get("job_id").map(String::as_str)
+    }
+
     /// Parse a structured transaction response.
     ///
-    /// Accepts `<key> <value>` lines, `<key>=<value>` lines, or a bare
-    /// `parent` / `clone` line. A `role` value is required.
+    /// Accepts `<key> <value>` lines, `<key>=<value>` lines, a bare
+    /// `parent` / `clone` line, or a structured `error <message>` / `error=<message>`
+    /// response (which returns [`GuestError::TransactionError`]). A `role` value is
+    /// required for non-error responses.
     pub fn parse(content: &str, path: &Path) -> Result<Self, GuestError> {
         let mut role: Option<Role> = None;
         let mut snapshot_id: Option<String> = None;
@@ -196,6 +203,10 @@ impl TransactionResult {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
+            }
+
+            if let Some(message) = parse_error_line(line) {
+                return Err(GuestError::transaction_error(path, message));
             }
 
             let (key, value) = parse_tx_line(line, path, line_no)?;
@@ -266,6 +277,24 @@ impl TransactionResult {
             ("extra".into(), JsonValue::Object(extra_entries)),
         ])
     }
+}
+
+fn parse_error_line(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("error=") {
+        let msg = rest.trim();
+        if !msg.is_empty() {
+            return Some(msg);
+        }
+    }
+    if let Some(rest) = line.strip_prefix("error")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace())
+    {
+        let msg = rest.trim();
+        if !msg.is_empty() {
+            return Some(msg);
+        }
+    }
+    None
 }
 
 fn parse_tx_line<'a>(
