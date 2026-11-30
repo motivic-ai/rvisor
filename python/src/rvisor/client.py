@@ -340,6 +340,9 @@ class Client:
         spec_digest: str | None = None,
         image_digest: str | None = None,
         image: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        tty: bool | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
@@ -372,7 +375,17 @@ class Client:
                     f"within_ms is only valid when tier is 'batch' (got tier={tier_enum.value!r})"
                 )
 
-        # RVRP CreateSandbox has no resume mode, manifest digest, shape class, deadline, or batch tier.
+        inline_spec = argv is not None or env is not None or tty is not None
+        if inline_spec:
+            if not image or not str(image).strip():
+                raise ValueError("image is required when argv, env, or tty is set")
+            if spec_digest is not None or manifest_digest is not None or mode_enum == CreateMode.RESUME:
+                raise ValueError(
+                    "argv/env/tty cannot be combined with spec_digest, manifest_digest, or mode='resume'"
+                )
+
+        # RVRP CreateSandbox has no resume mode, manifest digest, shape class, deadline, batch tier,
+        # or inline spec (argv/env/tty).
         if (
             self._rpc is not None
             and mode_enum == CreateMode.CREATE
@@ -380,6 +393,7 @@ class Client:
             and manifest_digest is None
             and shape_class is None
             and deadline_unix_ms is None
+            and not inline_spec
             and within_ms is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
         ):
@@ -410,6 +424,14 @@ class Client:
             payload["image_digest"] = validate_digest(image_digest, "image_digest")
         if image is not None:
             payload["image"] = str(image)
+        if argv is not None:
+            if isinstance(argv, (str, bytes)):
+                raise ValueError("argv must be a sequence of strings, not a bare string/bytes")
+            payload["argv"] = [str(a) for a in argv]
+        if env is not None:
+            payload["env"] = {str(k): str(v) for k, v in env.items()}
+        if tty is not None:
+            payload["tty"] = bool(tty)
         if cpu_millis is not None:
             payload["cpu_millis"] = int(cpu_millis)
         if memory_mib is not None:
