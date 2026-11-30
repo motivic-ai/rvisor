@@ -149,9 +149,19 @@ fn vector_state_and_signal_frame_survive_handlers_as_on_linux() {
     for backend in backends {
         let out = run_guest(backend, &elf);
         assert!(out.contains("xsave-signals: PASS"), "{backend:?}:\n{out}");
-        // KVM masks AVX from guest CPUID and carries FXSAVE frames; the others are the host.
         if backend != PlatformBackend::Kvm {
             assert_eq!(vector_line(&out), native_vector, "{backend:?}:\n{out}");
+        } else {
+            // KVM passes through AVX/AVX2/AVX-512 while stripping host-only components
+            // such as PKRU, so vector width matches the host even if `xfeatures` omits PKRU.
+            let guest_width = vector_line(&out).split_whitespace().nth(1);
+            let native_width = native_vector.split_whitespace().nth(1);
+            assert_eq!(
+                guest_width,
+                native_width,
+                "{backend:?}: guest vector line `{}` vs native `{native_vector}`",
+                vector_line(&out)
+            );
         }
     }
 }

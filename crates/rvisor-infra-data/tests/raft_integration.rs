@@ -19,13 +19,15 @@ use std::time::{Duration, Instant};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BinReader, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient, DataError,
-    DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    DataLog, DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
     FLAG_STALE_OK, ListenEndpoint, LockMode, ManualClock, ObjectKind, Opcode, RaftDataLog,
     RawFrameHeader,
 };
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
+    BoundRaftNode, ClusterConfig, CommitReceipt, CommittedEntry, NodeId, RaftConfig, RaftError,
+    RaftNode, ReplicatedLog, WalDurability,
 };
+use rvisor_protocol::LeaderTerm;
 
 /// Followers hold their acks until their WAL write is durable, so an `fdatasync` stall longer than
 /// the 480 ms default makes a healthy leader step down. Killed-leader failover does not depend on it.
@@ -87,14 +89,24 @@ struct RaftDataCluster {
 
 impl RaftDataCluster {
     fn start_3node(label: &str, durability: WalDurability, start_ms: u64) -> Self {
+        Self::start_3node_configured(label, durability, start_ms, |_| {})
+    }
+
+    fn start_3node_configured(
+        label: &str,
+        durability: WalDurability,
+        start_ms: u64,
+        configure: impl Fn(&mut RaftConfig),
+    ) -> Self {
         let def = DataServiceConfig::default();
-        Self::start_3node_with_compact(
+        Self::start_3node_full(
             label,
             durability,
             start_ms,
             def.raft_compact_bytes,
             def.raft_compact_entries,
             def.raft_compact_trailing_entries,
+            configure,
         )
     }
 
@@ -105,6 +117,26 @@ impl RaftDataCluster {
         compact_bytes: u64,
         compact_entries: u64,
         compact_trailing_entries: u64,
+    ) -> Self {
+        Self::start_3node_full(
+            label,
+            durability,
+            start_ms,
+            compact_bytes,
+            compact_entries,
+            compact_trailing_entries,
+            |_| {},
+        )
+    }
+
+    fn start_3node_full(
+        label: &str,
+        durability: WalDurability,
+        start_ms: u64,
+        compact_bytes: u64,
+        compact_entries: u64,
+        compact_trailing_entries: u64,
+        configure: impl Fn(&mut RaftConfig),
     ) -> Self {
         let temp_dir = TempDirGuard::new(label);
         let clock = Arc::new(ManualClock::new(start_ms));
@@ -131,6 +163,7 @@ impl RaftDataCluster {
             rcfg.election_timeout_min_ms = ELECTION_TIMEOUT_MIN_MS;
             rcfg.election_timeout_max_ms = 2 * ELECTION_TIMEOUT_MIN_MS;
             rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
+            configure(&mut rcfg);
             let node = Arc::new(
                 RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(b))
                     .expect("spawn RaftNode"),
@@ -1767,6 +1800,289 @@ fn release_lock(cli: &mut FailoverClient, obj: u64, holder: &str, token: u64) {
                     "{holder} release kept failing: {err}"
                 );
                 ambiguous = true;
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Stub `ReplicatedLog` that claims leadership during `check_leader()` and returns a scripted
+/// `RaftError` from `propose` / `propose_batch` so we can verify `RaftDataLog::append` error
+/// mapping on pre-append `NotLeader` vs post-append `OutcomeUnknown`.
+struct ScriptedProposeLog {
+    err: RaftError,
+}
+
+impl ReplicatedLog for ScriptedProposeLog {
+    fn propose(&self, _payload: Vec<u8>) -> Result<CommitReceipt, RaftError> {
+        Err(self.err.clone())
+    }
+
+    fn propose_batch(&self, _payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError> {
+        Err(self.err.clone())
+    }
+
+    fn read_index(&self) -> Result<u64, RaftError> {
+        Ok(0)
+    }
+
+    fn replay_from(&self, _from_index: u64) -> Result<Vec<CommittedEntry>, RaftError> {
+        Ok(Vec::new())
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        LeaderTerm(7)
+    }
+
+    fn last_index(&self) -> u64 {
+        0
+    }
+
+    fn compact_up_to(&self, _up_to_index: u64) -> Result<(), RaftError> {
+        Ok(())
+    }
+
+    fn add_learner(&self, _node_id: NodeId, _addr: SocketAddr) -> Result<u64, RaftError> {
+        Err(self.err.clone())
+    }
+
+    fn promote_learner(&self, _node_id: NodeId) -> Result<u64, RaftError> {
+        Err(self.err.clone())
+    }
+
+    fn remove_voter(&self, _node_id: NodeId) -> Result<u64, RaftError> {
+        Err(self.err.clone())
+    }
+
+    fn is_leader(&self) -> bool {
+        true
+    }
+
+    fn leader_id(&self) -> Option<NodeId> {
+        Some(2)
+    }
+
+    fn node_id(&self) -> NodeId {
+        1
+    }
+
+    fn local_addr(&self) -> SocketAddr {
+        "127.0.0.1:0".parse().unwrap()
+    }
+
+    fn shutdown(&self) {}
+    fn kill(&self) {}
+}
+
+#[test]
+fn raft_propose_not_leader_redirects_and_outcome_unknown_is_timeout() {
+    let mut peers = HashMap::new();
+    peers.insert(2, "127.0.0.1:42002".to_string());
+
+    // Pre-append NotLeader from propose() returns DataError::NotLeader with leader hint.
+    let not_leader_log = RaftDataLog::new(Arc::new(ScriptedProposeLog {
+        err: RaftError::NotLeader {
+            leader_hint: Some(2),
+            current_term: LeaderTerm(7),
+        },
+    }))
+    .with_peer_addrs(peers.clone());
+    let err = not_leader_log.append(b"cmd").unwrap_err();
+    assert!(
+        matches!(err, DataError::NotLeader { ref leader_addr, .. } if leader_addr == "127.0.0.1:42002"),
+        "expected NotLeader redirect from pre-append NotLeader, got {err:?}"
+    );
+    let err = not_leader_log.append_batch(&[b"cmd".to_vec()]).unwrap_err();
+    assert!(
+        matches!(err, DataError::NotLeader { ref leader_addr, .. } if leader_addr == "127.0.0.1:42002"),
+        "expected NotLeader redirect from pre-append batch NotLeader, got {err:?}"
+    );
+
+    // Post-append OutcomeUnknown from propose() MUST stay an ambiguous DataError::Timeout.
+    let unknown_log = RaftDataLog::new(Arc::new(ScriptedProposeLog {
+        err: RaftError::OutcomeUnknown {
+            leader_hint: Some(2),
+            current_term: LeaderTerm(8),
+        },
+    }))
+    .with_peer_addrs(peers);
+    let err = unknown_log.append(b"cmd").unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)),
+        "expected Timeout for OutcomeUnknown, got {err:?}"
+    );
+    let err = unknown_log.append_batch(&[b"cmd".to_vec()]).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)),
+        "expected Timeout for batch OutcomeUnknown, got {err:?}"
+    );
+
+    // End-to-end 3-node cluster: a write sent to a follower returns NotLeader with the leader's
+    // client address (not Timeout) and DataClient redirects cleanly to commit on the leader.
+    let cluster = RaftDataCluster::start_3node("propose-redirect", WalDurability::InMemory, 1_000);
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("leader elected");
+    let follower_id = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader_id)
+        .expect("follower id");
+
+    let leader_addr = cluster.replicas[&leader_id].client_addr.clone();
+    let mut leader_cli = cluster.replicas[&leader_id].client();
+    let dict = leader_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ns", "redir"))
+        .expect("create dict on leader");
+    cluster.wait_all_applied(
+        cluster.replicas[&leader_id].raft.applied_index(),
+        Duration::from_secs(10),
+    );
+
+    let mut follower_cli = cluster.replicas[&follower_id].client();
+    let redirect_addr = match follower_cli
+        .dict_put(dict.object_id, &[(b"k".as_slice(), b"v".as_slice())], true)
+        .unwrap_err()
+    {
+        DataError::NotLeader { leader_addr, .. } => leader_addr,
+        other => panic!("expected DataError::NotLeader from follower write, got {other:?}"),
+    };
+    assert_eq!(redirect_addr, leader_addr);
+
+    let mut redirected = DataClient::connect_str(&redirect_addr).expect("connect redirected");
+    redirected
+        .dict_put(dict.object_id, &[(b"k".as_slice(), b"v".as_slice())], true)
+        .expect("write succeeds after following NotLeader hint");
+    let vals = redirected
+        .dict_get(dict.object_id, &[b"k"], false)
+        .expect("linearizable read after redirected write");
+    assert_eq!(
+        vals[0].as_ref().map(|i| i.value.as_slice()),
+        Some(b"v".as_slice())
+    );
+}
+
+#[test]
+fn raft_3node_sound_leader_lease_reads_and_failover() {
+    let cluster = RaftDataCluster::start_3node_configured(
+        "sound-lease",
+        WalDurability::InMemory,
+        2_000,
+        |rcfg| {
+            rcfg.heartbeat_interval_ms = 25;
+            rcfg.election_timeout_min_ms = 200;
+            rcfg.election_timeout_max_ms = 400;
+            rcfg.check_quorum = true;
+            // Keep check_quorum longer than the lease window so we verify lease expiry blocks
+            // stale linearizable reads on a partitioned leader even before check_quorum fires.
+            rcfg.check_quorum_timeout_ms = 5_000;
+            rcfg.lease_reads = true;
+            rcfg.lease_margin_ms = 30;
+            rcfg.default_timeout = Duration::from_millis(500);
+        },
+    );
+
+    let leader1 = cluster
+        .wait_for_leader(Duration::from_secs(15), None)
+        .expect("initial leader elected");
+
+    // Wait for leader1 to hold an active sound leader lease.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cluster.replicas[&leader1].raft_log.has_lease() {
+        assert!(Instant::now() < deadline, "leader1 never acquired lease");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut cli1 = cluster.replicas[&leader1].client();
+    let dict = cli1
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ns", "lease"))
+        .expect("create dict");
+    cli1.dict_put(
+        dict.object_id,
+        &[(b"k1".as_slice(), b"v1".as_slice())],
+        true,
+    )
+    .expect("put k1=v1 on leader1");
+
+    // Linearizable read served via leader1's sound lease.
+    assert!(cluster.replicas[&leader1].raft_log.has_lease());
+    let vals = cli1
+        .dict_get(dict.object_id, &[b"k1"], false)
+        .expect("linearizable lease read on leader1");
+    assert_eq!(
+        vals[0].as_ref().map(|i| i.value.as_slice()),
+        Some(b"v1".as_slice())
+    );
+
+    // Partition leader1 so the remaining two nodes elect a new leader.
+    cluster.replicas[&leader1].raft.set_partitioned(true);
+    let leader2 = cluster
+        .wait_for_leader(Duration::from_secs(15), Some(leader1))
+        .expect("new leader elected after leader1 partition");
+    assert_ne!(leader2, leader1);
+
+    // Wait for leader2 to acquire its own sound lease and serve linearizable writes + reads.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cluster.replicas[&leader2].raft_log.has_lease() {
+        assert!(Instant::now() < deadline, "leader2 never acquired lease");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut cli2 = cluster.replicas[&leader2].client();
+    cli2.dict_put(
+        dict.object_id,
+        &[
+            (b"k1".as_slice(), b"v2".as_slice()),
+            (b"k2".as_slice(), b"after-failover".as_slice()),
+        ],
+        true,
+    )
+    .expect("write on leader2");
+    assert!(cluster.replicas[&leader2].raft_log.has_lease());
+    let vals2 = cli2
+        .dict_get(dict.object_id, &[b"k1", b"k2"], false)
+        .expect("linearizable lease read on leader2");
+    assert_eq!(
+        vals2
+            .iter()
+            .map(|o| o.as_ref().map(|i| i.value.as_slice()))
+            .collect::<Vec<_>>(),
+        vec![Some(b"v2".as_slice()), Some(b"after-failover".as_slice())]
+    );
+
+    // Deposed leader1's lease MUST have expired before leader2 could be elected; a linearizable
+    // read against deposed leader1 MUST NOT return stale "v1".
+    assert!(
+        !cluster.replicas[&leader1].raft_log.has_lease(),
+        "deposed leader1 must not hold a lease after leader2 was elected"
+    );
+    let stale_check = cli1
+        .dict_get(dict.object_id, &[b"k1"], true)
+        .expect("stale read on partitioned leader1");
+    assert_eq!(
+        stale_check[0].as_ref().map(|i| i.value.as_slice()),
+        Some(b"v1".as_slice()),
+        "partitioned leader1 still holds stale v1 locally"
+    );
+    let lin_err = cli1
+        .dict_get(dict.object_id, &[b"k1"], false)
+        .expect_err("deposed leader1 must reject linearizable read after lease expiry");
+    assert!(
+        matches!(lin_err, DataError::Timeout(_) | DataError::NotLeader { .. }),
+        "expected Timeout or NotLeader from deposed leader1, got {lin_err:?}"
+    );
+
+    // Heal leader1; it steps down to follower and redirects linearizable reads to leader2.
+    cluster.replicas[&leader1].raft.set_partitioned(false);
+    let leader2_addr = cluster.replicas[&leader2].client_addr.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match cli1.dict_get(dict.object_id, &[b"k1"], false) {
+            Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == leader2_addr => break,
+            other => {
+                assert!(
+                    Instant::now() < deadline,
+                    "healed leader1 never redirected to leader2 ({leader2_addr}): last={other:?}"
+                );
                 thread::sleep(Duration::from_millis(20));
             }
         }
