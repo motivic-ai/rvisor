@@ -135,6 +135,7 @@ fn expected_v1_no_tasks_manifest() -> SnapshotManifest {
         gpu_meta: None,
         transient_secrets: None,
         live_tasks: Vec::new(),
+        guest_cpu: None,
     }
 }
 
@@ -280,6 +281,7 @@ fn expected_v2_live_task_manifest() -> SnapshotManifest {
             private_state,
             process,
         }],
+        guest_cpu: None,
     }
 }
 
