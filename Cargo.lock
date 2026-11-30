@@ -1217,6 +1217,7 @@ dependencies = [
  "rvisor-ring",
  "rvisor-warden-volume",
  "rvisor-worker-pager",
+ "signal-hook",
 ]
 
 [[package]]

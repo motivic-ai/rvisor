@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1198,6 +1199,8 @@ pub struct VolumeService {
     config: VolumeServiceConfig,
     state: Mutex<ServiceState>,
     condvar: Condvar,
+    last_synced_log_index: AtomicU64,
+    last_synced_term: AtomicU64,
 }
 
 impl VolumeService {
@@ -1210,6 +1213,7 @@ impl VolumeService {
         config: VolumeServiceConfig,
     ) -> Result<Self, VolumeError> {
         let state = load_service_state_from_log(&*store, &*log, &config)?;
+        let initial_applied = state.last_applied_index;
         Ok(Self {
             store,
             log,
@@ -1218,6 +1222,8 @@ impl VolumeService {
             config,
             state: Mutex::new(state),
             condvar: Condvar::new(),
+            last_synced_log_index: AtomicU64::new(initial_applied),
+            last_synced_term: AtomicU64::new(0),
         })
     }
 
@@ -1273,6 +1279,8 @@ impl VolumeService {
                     *guard = restored;
                     self.condvar.notify_all();
                 }
+                self.last_synced_log_index
+                    .fetch_max(guard.last_applied_index, Ordering::Release);
                 return Ok(guard.last_applied_index);
             }
 
@@ -1307,6 +1315,8 @@ impl VolumeService {
             if advanced {
                 self.condvar.notify_all();
             }
+            self.last_synced_log_index
+                .fetch_max(guard.last_applied_index, Ordering::Release);
             return Ok(guard.last_applied_index);
         }
 
@@ -1628,9 +1638,50 @@ impl VolumeService {
         }
     }
 
+    /// Confirm leadership (when backed by a replicated [`VolumeLog`]) and ensure this service's
+    /// in-memory state has caught up to all committed entries from previous terms/leaders.
+    ///
+    /// - For read-only requests, always checks [`VolumeLog::ensure_leader_committed_index`]
+    ///   (lock-free leader lease fast-path when enabled, else linearizable quorum `ReadIndex`).
+    /// - For mutating requests, avoids an extra `ReadIndex` round-trip when already caught up in
+    ///   the current leader term, because the mutation itself will replicate through
+    ///   [`VolumeLog::append`].
+    fn ensure_leader_synced(&self, read_only: bool) -> Result<(), VolumeError> {
+        let Some((is_leader, term, hint_idx)) = self.log.leader_status_hint() else {
+            return Ok(());
+        };
+        let synced_term = self.last_synced_term.load(Ordering::Acquire);
+        let synced_idx = self.last_synced_log_index.load(Ordering::Acquire);
+        if !read_only && is_leader && term.0 != 0 && term.0 == synced_term && hint_idx <= synced_idx
+        {
+            return Ok(());
+        }
+        let term_before = self.log.leader_term().0;
+        let required_idx = self.log.ensure_leader_committed_index()?;
+        let term_after = self.log.leader_term().0;
+        if required_idx > self.last_synced_log_index.load(Ordering::Acquire)
+            || term_after != self.last_synced_term.load(Ordering::Acquire)
+        {
+            let synced = self.sync_from_log()?;
+            self.last_synced_log_index
+                .fetch_max(synced.max(required_idx), Ordering::Release);
+            if term_before == term_after
+                && term_after != 0
+                && self
+                    .log
+                    .leader_status_hint()
+                    .is_some_and(|(l, t, _)| l && t.0 == term_after)
+            {
+                self.last_synced_term.store(term_after, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
     /// Explicitly flush all dirty CoW shards for `volume_id` to `BlobStore`, updating
     /// `committed_root` and clearing `unflushed_tail_blobs`.
     pub fn flush_volume(&self, volume_id: VolumeId) -> Result<BlobId, VolumeError> {
+        self.ensure_leader_synced(false)?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let log_index = guard.last_applied_index;
         let root_blob = {
@@ -1805,6 +1856,8 @@ impl VolumeService {
 
     /// Execute a single wire-protocol [`VolumeRequestEnvelope`] against the replicated state machine.
     pub fn execute(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeError> {
+        let read_only = is_read_only_request(&env.request);
+        self.ensure_leader_synced(read_only)?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.tick_timeouts_locked(&mut guard)?;
 
@@ -1956,6 +2009,7 @@ impl VolumeService {
         let idx = self.log.append(&encoded)?;
         let resp = apply_log_command(state, &*self.store, &self.config, idx, cmd, false)?;
         state.last_applied_index = idx;
+        self.last_synced_log_index.fetch_max(idx, Ordering::Release);
         Ok((idx, resp))
     }
 
@@ -4950,6 +5004,43 @@ fn hydrate_cow_trees_from_store(state: &mut ServiceState, store: &dyn BlobStore)
     }
 }
 
+/// Exhaustive classification of [`VolumeRequest`] variants that do not append to [`VolumeLog`]
+/// and therefore always require linearizable leadership confirmation on replicated logs.
+fn is_read_only_request(req: &VolumeRequest) -> bool {
+    match req {
+        VolumeRequest::GetVolumeInfo { .. }
+        | VolumeRequest::Lookup { .. }
+        | VolumeRequest::Readdir { .. }
+        | VolumeRequest::Getattr { .. }
+        | VolumeRequest::ExportBucketPrefix { .. }
+        | VolumeRequest::QueryGcRoots { .. }
+        | VolumeRequest::QueryAllGcRoots { .. }
+        | VolumeRequest::PollRecalls { .. }
+        | VolumeRequest::CheckWritableSharedMmap { .. } => true,
+        VolumeRequest::CreateVolume { .. }
+        | VolumeRequest::OpenSession { .. }
+        | VolumeRequest::Setattr { .. }
+        | VolumeRequest::Create { .. }
+        | VolumeRequest::Mkdir { .. }
+        | VolumeRequest::Unlink { .. }
+        | VolumeRequest::Rename { .. }
+        | VolumeRequest::Truncate { .. }
+        | VolumeRequest::AcquireLease { .. }
+        | VolumeRequest::ReleaseLease { .. }
+        | VolumeRequest::Publish { .. }
+        | VolumeRequest::Lock { .. }
+        | VolumeRequest::HandoverLocks { .. }
+        | VolumeRequest::AcquireDirLease { .. }
+        | VolumeRequest::ReleaseDirLease { .. }
+        | VolumeRequest::PublishDirBatch { .. }
+        | VolumeRequest::ReportRecallProgress { .. }
+        | VolumeRequest::AnnouncePause { .. }
+        | VolumeRequest::SnapshotVolume { .. }
+        | VolumeRequest::CompactInode { .. }
+        | VolumeRequest::ImportBucketPrefix { .. } => false,
+    }
+}
+
 fn load_service_state_from_log(
     store: &dyn BlobStore,
     log: &dyn VolumeLog,
@@ -5557,6 +5648,19 @@ pub(crate) struct FrozenVolumeSnapshot {
 impl FrozenVolumeSnapshot {
     pub(crate) fn applied_index(&self) -> u64 {
         self.applied_index
+    }
+
+    /// Advance the recorded Raft log index up to a published `RaftNode::applied_index()` watermark
+    /// known to have already been processed by the actor loop prior to snapshot capture (covering
+    /// trailing `EntryKind::Noop` / `EntryKind::ConfigChange` entries that do not invoke
+    /// `StateMachine::apply`).
+    pub(crate) fn advance_applied_index(&mut self, index: u64) {
+        if index > self.applied_index {
+            self.applied_index = index;
+        }
+        if index > self.state.last_applied_index {
+            self.state.last_applied_index = index;
+        }
     }
 
     /// Pre-validate every collection length and string cap checked by [`encode_service_snapshot`]
