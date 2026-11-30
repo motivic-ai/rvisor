@@ -46,7 +46,7 @@ pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
 pub use scope::DataScope;
 pub use snapshot::{
-    DATA_SNAPSHOT_MAGIC, DataSessionSnapshot, MIN_WARDEN_DATA_SNAPSHOT_VERSION, RestoreMode,
-    RestoredDataSession, SnapshotHeldLease, SnapshotQueueClaim, SnapshotRingCursor,
-    WARDEN_DATA_SNAPSHOT_VERSION,
+    DATA_SNAPSHOT_MAGIC, DataSessionSnapshot, HandoverRestoreResult,
+    MIN_WARDEN_DATA_SNAPSHOT_VERSION, RestoreMode, RestoredDataSession, SnapshotHeldLease,
+    SnapshotQueueClaim, SnapshotRingCursor, WARDEN_DATA_SNAPSHOT_VERSION,
 };
