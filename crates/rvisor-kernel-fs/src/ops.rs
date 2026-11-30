@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode, Mount, WaitQueue};
+use rvisor_kernel_mm::DeviceMapping;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
@@ -133,7 +134,9 @@ pub trait GuestMemoryIo: Send + Sync {
 
     /// The open file description behind descriptor `fd` of the calling task, for
     /// parameter blocks that name other descriptors. It stays pinned (a concurrent
-    /// `close` or `dup2` cannot release it) until the ioctl returns.
+    /// `close` or `dup2` cannot release it) until the ioctl returns. An `O_PATH`
+    /// description is `EBADF`. Check `kind` before trusting `backend_id`: any kind of
+    /// file can be named.
     ///
     /// Must be called while online (outside [`Self::run_offline`]).
     fn pin_fd(&self, _fd: u32) -> Result<CallerFile, Errno> {
@@ -173,6 +176,21 @@ pub struct CallerFile {
     pub flags: OpenFlags,
     pub backend_id: u64,
     pub backend_aux: u64,
+}
+
+/// A guest `mmap(2)` of a file, as [`FileOps::mmap`] sees it: `addr` is the hint, or the
+/// exact address under `MAP_FIXED` / `MAP_FIXED_NOREPLACE`. `prot` is the guest's
+/// `PROT_*` bits; `flags` are its `MAP_*` bits after `mmap(2)` normalised them (exactly one
+/// of `MAP_SHARED` / `MAP_PRIVATE`, `MAP_SHARED_VALIDATE` folded in, ignored hints
+/// dropped). `len` is as the guest passed it; `offset` is a multiple of `page_size`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MmapRequest {
+    pub addr: u64,
+    pub len: u64,
+    pub prot: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub page_size: u64,
 }
 
 /// File metadata passed to [`FileOps::ioctl_with_memory`].
@@ -270,6 +288,12 @@ pub trait FileOps: Send + Sync {
         _mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
         Err(Errno::ENOTTY)
+    }
+
+    /// Guest `mmap(2)` of a custom kind: what the device grants (a host descriptor the
+    /// platform maps `MAP_SHARED`), or the errno. Defaults to `ENODEV` (no `.mmap`).
+    fn mmap(&self, _ctx: &FileOpContext<'_>, _req: &MmapRequest) -> Result<DeviceMapping, Errno> {
+        Err(Errno::ENODEV)
     }
 
     /// Path-open hook for custom kinds (`>= FileKind::CUSTOM_BASE`, never `O_PATH`):
