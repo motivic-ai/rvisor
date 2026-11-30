@@ -292,6 +292,70 @@ fn partial_4k_write_in_16mib_file_copies_up_one_extent() {
     assert_eq!(g.rootfs().stats().data_extents_copied_up, 1);
 }
 
+/// Over a `LocalDirStore` the adapter opts in to `direct_reads`: reads of an untouched file
+/// fill no page cache, and stay correct for concurrent readers, after a write into a page
+/// already read, and after truncation.
+#[test]
+fn direct_reads_skip_the_page_cache_and_track_writes_and_truncation() {
+    let tmp = TempDir::new("direct");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    assert!(source.direct_reads());
+    let m = Mounted::new(Arc::new(source));
+    let frames = m.pool.live_frames();
+    let mut want = pattern(BIG_LEN);
+    assert_eq!(m.read_all(b"/data/big"), want);
+    assert_eq!(m.pool.live_frames(), frames, "read filled the page cache");
+
+    let fd = m.open(b"/data/big", OpenFlags::RDWR).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..4u64 {
+            let (m, want) = (&m, &want);
+            s.spawn(move || {
+                let thread = m.g().vfs().quiescence().register();
+                for i in 0..64u64 {
+                    let off = (t * 977 + i * 65_537) % (BIG_LEN as u64 - 8192);
+                    let mut buf = vec![0u8; 8192];
+                    let n = m
+                        .g()
+                        .vfs()
+                        .pread(&thread, m.g().fd_table(), fd, off, &mut buf)
+                        .unwrap();
+                    assert_eq!(buf[..n], want[off as usize..off as usize + n]);
+                }
+            });
+        }
+    });
+
+    const OFF: u64 = 3 * 1024 * 1024 + 100;
+    assert_eq!(
+        m.pread(fd, OFF - 100, 4096),
+        want[OFF as usize - 100..][..4096]
+    );
+    let g = m.g();
+    g.vfs()
+        .pwrite(&m.thread, g.fd_table(), fd, OFF, &[0xA5; 300])
+        .unwrap();
+    want[OFF as usize..OFF as usize + 300].fill(0xA5);
+    assert_eq!(
+        m.pread(fd, OFF - 100, 4096),
+        want[OFF as usize - 100..][..4096]
+    );
+    assert_eq!(m.read_all(b"/data/big"), want);
+
+    const SHORT: usize = 5 * 1024 * 1024 + 7;
+    g.vfs()
+        .truncate(&m.thread, g.fs_context(), b"/data/big", SHORT as u64)
+        .unwrap();
+    assert_eq!(m.read_all(b"/data/big"), want[..SHORT]);
+    g.vfs()
+        .truncate(&m.thread, g.fs_context(), b"/data/big", BIG_LEN as u64)
+        .unwrap();
+    want[SHORT..].fill(0);
+    assert_eq!(m.read_all(b"/data/big"), want);
+    m.close(fd);
+    assert_eq!(m.finish(), 0);
+}
+
 #[test]
 fn chmod_copies_metadata_only_and_unlink_leaves_whiteout() {
     let tmp = TempDir::new("meta");
@@ -537,6 +601,7 @@ fn spread(v: &mut [f64]) -> String {
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 mod live {
+    use std::collections::BTreeMap;
     use std::process::{Command, Stdio};
     use std::sync::MutexGuard;
     use std::time::Duration;
@@ -545,7 +610,7 @@ mod live {
     use rvisor_protocol::{HostArch, JobId};
     use rvisor_warden::error::WardenError;
     use rvisor_warden::image::resolve_image_boot;
-    use rvisor_warden::runtime::{RunningSandbox, set_console_sink};
+    use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
     use rvisor_warden_snapshot::CaptureOptions;
 
     use super::*;
@@ -590,8 +655,13 @@ mod live {
     }
 
     fn build_cat_file(out_dir: &Path) -> Vec<u8> {
+        fs::read(build_fixture(out_dir, "cat_file")).unwrap()
+    }
+
+    /// Compile `fixtures/<name>.rs` musl-static into `out_dir/<name>`.
+    fn build_fixture(out_dir: &Path, name: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let out = out_dir.join("cat-file");
+        let out = out_dir.join(name);
         let status = Command::new("rustc")
             .current_dir(&root)
             .args([
@@ -608,11 +678,11 @@ mod live {
                 "-o",
             ])
             .arg(&out)
-            .arg("fixtures/cat_file.rs")
+            .arg(format!("fixtures/{name}.rs"))
             .status()
-            .expect("invoke rustc for cat-file fixture");
-        assert!(status.success(), "rustc cat-file fixture: {status}");
-        fs::read(&out).unwrap()
+            .expect("invoke rustc for fixture");
+        assert!(status.success(), "rustc {name} fixture: {status}");
+        out
     }
 
     /// The cat fixture as `/bin/busybox`, reachable through `/bin/sh -> busybox`.
@@ -838,6 +908,190 @@ mod live {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(out.stdout, [GREETING, b"metadata only\n"].concat());
+    }
+
+    const PAYLOAD_LEN: usize = 4 * 1024 * 1024;
+    const RAND_OPS: &str = "2000";
+    const BENCH_RUNS: usize = 5;
+
+    fn parse_kv(out: &[u8]) -> BTreeMap<String, String> {
+        String::from_utf8_lossy(out)
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    fn guest_read_bench(
+        store: &Arc<dyn BlobStore>,
+        image: &rvisor_blob::BlobId,
+        backend: PlatformBackend,
+    ) -> BTreeMap<String, String> {
+        let argv = ["/bin/read-bench", "/data/payload", "/tmp", RAND_OPS]
+            .map(String::from)
+            .to_vec();
+        let boot = resolve_image_boot(store, image, argv, &[]).unwrap();
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_on_backend(backend, boot).expect("launch");
+        let done = sandbox
+            .recv_completion_timeout(Duration::from_secs(300))
+            .expect("read-bench finished");
+        let out = console.bytes();
+        assert_eq!(
+            done.result.ok(),
+            Some(TaskExit::GroupExited(0)),
+            "{backend:?} stdout={:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(done.live_frames_after_teardown, 0);
+        let mut kv = parse_kv(&out);
+        if let Some(stats) = done.stats {
+            kv.insert("warden_syscalls".into(), stats.syscalls.to_string());
+            kv.insert("warden_faults".into(), stats.faults.to_string());
+        }
+        kv
+    }
+
+    /// `runsc` from `PATH` (or `/usr/local/bin`), with its version line.
+    fn runsc() -> Option<(PathBuf, String)> {
+        let bin = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .chain([PathBuf::from("/usr/local/bin")])
+            .map(|d| d.join("runsc"))
+            .find(|b| b.is_file())?;
+        let out = Command::new(&bin).arg("--version").output().ok()?;
+        let version = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .to_owned();
+        Some((bin, version))
+    }
+
+    fn host_read_bench(cmd: &mut Command, what: &str) -> BTreeMap<String, String> {
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("run read-bench {what}: {e}"));
+        let out = ChildGuard(Some(child)).wait_output(Duration::from_secs(300));
+        assert!(
+            out.status.success(),
+            "{what}: {} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_kv(&out.stdout)
+    }
+
+    /// In-guest read path (`fixtures/read_bench.rs`): two sequential 64 KiB passes over a 4 MiB
+    /// file, then random and same-page 4 KiB `pread`s over it, the same over a copy written to
+    /// the guest's `/tmp`, 4 KiB `/dev/zero` reads and `getppid`. rvisor reads the file from an
+    /// `RVIM` root (systrap, ptrace); native and `runsc do --platform=systrap` read the host
+    /// file it was ingested from; `warden-cli` is the `rvisor-warden` binary (`RVISOR_WARDEN_BIN`
+    /// or this build's) on systrap. Columns interleaved per run; median (min..max) over runs,
+    /// `*_us` in microseconds, `warden_*` counted by the run loop.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p rvisor-warden --test rootfs_extentfs_seam -- --ignored --nocapture bench_guest_image_read_path"]
+    fn bench_guest_image_read_path() {
+        let tmp = TempDir::new("readbench");
+        let bin = build_fixture(&tmp.0, "read_bench");
+        let elf = fs::read(&bin).unwrap();
+        let payload = pattern(PAYLOAD_LEN);
+        let (store, source) = ingest_tree(
+            &tmp,
+            &[("bin/read-bench", &elf), ("data/payload", &payload)],
+            "",
+        );
+        let image = source.reader().image_id();
+        let host_file = tmp.0.join("rootfs/data/payload");
+        let scratch = TempDir::new("readbench-scratch");
+        let runsc = runsc();
+        match &runsc {
+            Some((_, version)) => println!("runsc: {version} --platform=systrap"),
+            None => println!("runsc: not found; its column is empty"),
+        }
+        let warden = std::env::var_os("RVISOR_WARDEN_BIN").map_or_else(
+            || PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden")),
+            PathBuf::from,
+        );
+        let columns = ["native", "runsc", "systrap", "ptrace", "warden-cli"];
+        let mut samples: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+        for run in 0..BENCH_RUNS {
+            let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+            println!("run {} load average: {}", run + 1, load.trim());
+            for (col, name) in columns.iter().enumerate() {
+                let args = [
+                    host_file.as_os_str(),
+                    scratch.0.as_os_str(),
+                    RAND_OPS.as_ref(),
+                ];
+                let kv = match (*name, &runsc) {
+                    ("native", _) => host_read_bench(Command::new(&bin).args(args), name),
+                    ("runsc", Some((runsc, _))) => host_read_bench(
+                        Command::new(runsc)
+                            .arg(format!("--root={}", scratch.0.join("runsc-root").display()))
+                            .args(["--platform=systrap", "--rootless", "--ignore-cgroups"])
+                            .args(["--network=none", "--overlay2=none", "do", "-quiet"])
+                            .arg("-force-overlay=false")
+                            .arg(&bin)
+                            .args(args),
+                        name,
+                    ),
+                    ("runsc", None) => continue,
+                    ("systrap", _) => {
+                        guest_read_bench(&store, &image, PlatformBackend::SeccompTrap)
+                    }
+                    ("ptrace", _) => guest_read_bench(&store, &image, PlatformBackend::Ptrace),
+                    _ => host_read_bench(
+                        Command::new(&warden)
+                            .args(["--platform", "systrap", "--image", &hex(&image)])
+                            .arg("--blob-dir")
+                            .arg(tmp.0.join("blobs"))
+                            .args(["--", "/bin/read-bench", "/data/payload", "/tmp", RAND_OPS]),
+                        name,
+                    ),
+                };
+                assert_eq!(kv["image_bytes"], PAYLOAD_LEN.to_string(), "{name}");
+                let line: Vec<String> = kv
+                    .iter()
+                    .filter(|(k, _)| !k.ends_with("_sum") && !k.ends_with("_bytes"))
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                println!("run {} {name}: {}", run + 1, line.join(" "));
+                for (k, v) in kv {
+                    let cells = samples
+                        .entry(k)
+                        .or_insert_with(|| vec![Vec::new(); columns.len()]);
+                    cells[col].push(v);
+                }
+            }
+        }
+        println!("| metric | {} |", columns.join(" | "));
+        println!("|---|---|---|---|---|---|");
+        for (key, cells) in &samples {
+            if key.ends_with("_sum") || key.ends_with("_bytes") {
+                let first = &cells[0][0];
+                assert!(
+                    cells.iter().flatten().all(|v| v == first),
+                    "{key} differs across runs or columns: {cells:?}"
+                );
+                continue;
+            }
+            let row: Vec<String> = cells
+                .iter()
+                .map(|c| {
+                    let mut v: Vec<f64> = c.iter().map(|s| s.parse().unwrap()).collect();
+                    v.sort_by(f64::total_cmp);
+                    match v.len() {
+                        0 => "-".to_owned(),
+                        n => format!("{:.1} ({:.1}..{:.1})", v[n / 2], v[0], v[n - 1]),
+                    }
+                })
+                .collect();
+            println!("| {key} | {} |", row.join(" | "));
+        }
     }
 
     struct ChildGuard(Option<std::process::Child>);

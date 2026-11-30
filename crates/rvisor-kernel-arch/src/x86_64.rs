@@ -239,10 +239,17 @@ pub const FP_STATE_ALIGN: u64 = 64;
 pub const XFEATURE_MASK_FP: u64 = 1 << 0;
 pub const XFEATURE_MASK_SSE: u64 = 1 << 1;
 pub const XFEATURE_MASK_FPSSE: u64 = XFEATURE_MASK_FP | XFEATURE_MASK_SSE;
+/// AVX 256-bit upper YMM register state (`XCR0` bit 2).
 pub const XFEATURE_MASK_YMM: u64 = 1 << 2;
+/// AVX-512 opmask registers `k0..=k7` (`XCR0` bit 5).
 pub const XFEATURE_MASK_OPMASK: u64 = 1 << 5;
+/// AVX-512 upper 256 bits of `zmm0..=zmm15` (`XCR0` bit 6).
 pub const XFEATURE_MASK_ZMM_HI256: u64 = 1 << 6;
+/// AVX-512 registers `zmm16..=zmm31` (`XCR0` bit 7).
 pub const XFEATURE_MASK_HI16_ZMM: u64 = 1 << 7;
+/// Combined AVX-512 `XCR0` component bits (`OPMASK | ZMM_HI256 | HI16_ZMM`).
+pub const XFEATURE_MASK_AVX512: u64 =
+    XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
 pub const XFEATURE_MASK_PKRU: u64 = 1 << 9;
 /// APX extended general registers `r16..r31`.
 pub const XFEATURE_MASK_APX: u64 = 1 << 19;
@@ -549,6 +556,164 @@ pub struct CpuFeatures {
     pub reserved: [u64; 2],
 }
 
+/// Ring-3 guest-visible x86-64 CPUID feature bit masks and `XCR0` component mask.
+///
+/// Allowlist applied by [`CpuFeatures::guest_view`] so scheduling fingerprints
+/// and snapshot compatibility baselines include only unprivileged ISA features
+/// and exclude supervisor, privileged, hypervisor, and unmanaged state bits
+/// (such as VMX, SMX, X2APIC, HYPERVISOR, APIC, MTRR, PAT, SGX, SMEP, SMAP,
+/// INVPCID, MPX, UMIP, PKU, OSPKE, PKS, LA57, AMX, MD_CLEAR, IBRS/IBPB, STIBP,
+/// SSBD, and SVM).
+pub mod cpuid_guest {
+    use super::{
+        XFEATURE_MASK_FPSSE, XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK, XFEATURE_MASK_YMM,
+        XFEATURE_MASK_ZMM_HI256,
+    };
+
+    /// `CPUID(1).ECX` bit 27 (`OSXSAVE`): OS has enabled `XSETBV`/`XGETBV` and `XCR0`.
+    pub const LEAF1_ECX_OSXSAVE: u32 = 1 << 27;
+    /// `CPUID(1).ECX` bit 28 (`AVX`): 256-bit AVX instruction set.
+    pub const LEAF1_ECX_AVX: u32 = 1 << 28;
+
+    /// Ring-3 guest-visible bits of `CPUID(1).ECX`:
+    /// SSE3 (0), PCLMULQDQ (1), SSSE3 (9), FMA (12), CX16 (13), SSE4.1 (19),
+    /// SSE4.2 (20), MOVBE (22), POPCNT (23), AES (25), XSAVE (26), OSXSAVE (27),
+    /// AVX (28), F16C (29), RDRAND (30).
+    pub const LEAF1_ECX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 9)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 19)
+        | (1 << 20)
+        | (1 << 22)
+        | (1 << 23)
+        | (1 << 25)
+        | (1 << 26)
+        | LEAF1_ECX_OSXSAVE
+        | LEAF1_ECX_AVX
+        | (1 << 29)
+        | (1 << 30);
+
+    /// Ring-3 guest-visible bits of `CPUID(1).EDX`:
+    /// FPU (0), TSC (4), CX8 (8), CMOV (15), CLFSH (19), MMX (23), FXSR (24),
+    /// SSE (25), SSE2 (26).
+    pub const LEAF1_EDX: u32 = (1 << 0)
+        | (1 << 4)
+        | (1 << 8)
+        | (1 << 15)
+        | (1 << 19)
+        | (1 << 23)
+        | (1 << 24)
+        | (1 << 25)
+        | (1 << 26);
+
+    /// Ring-3 guest-visible bits of `CPUID(7, 0).EBX`:
+    /// FSGSBASE (0), BMI1 (3), HLE (4), AVX2 (5), BMI2 (8), ERMS (9), RTM (11),
+    /// AVX512F (16), AVX512DQ (17), RDSEED (18), ADX (19), AVX512_IFMA (21),
+    /// CLFLUSHOPT (23), CLWB (24), AVX512PF (26), AVX512ER (27), AVX512CD (28),
+    /// SHA (29), AVX512BW (30), AVX512VL (31).
+    pub const LEAF7_EBX: u32 = (1 << 0)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 8)
+        | (1 << 9)
+        | (1 << 11)
+        | (1 << 16)
+        | (1 << 17)
+        | (1 << 18)
+        | (1 << 19)
+        | (1 << 21)
+        | (1 << 23)
+        | (1 << 24)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 29)
+        | (1 << 30)
+        | (1 << 31);
+
+    /// Ring-3 guest-visible bits of `CPUID(7, 0).ECX`:
+    /// PREFETCHWT1 (0), AVX512_VBMI (1), AVX512_VBMI2 (6), GFNI (8), VAES (9),
+    /// VPCLMULQDQ (10), AVX512_VNNI (11), AVX512_BITALG (12),
+    /// AVX512_VPOPCNTDQ (14), RDPID (22), CLDEMOTE (25), MOVDIRI (27),
+    /// MOVDIR64B (28).
+    pub const LEAF7_ECX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 6)
+        | (1 << 8)
+        | (1 << 9)
+        | (1 << 10)
+        | (1 << 11)
+        | (1 << 12)
+        | (1 << 14)
+        | (1 << 22)
+        | (1 << 25)
+        | (1 << 27)
+        | (1 << 28);
+
+    /// Ring-3 guest-visible bits of `CPUID(7, 0).EDX`:
+    /// AVX512_4VNNIW (2), AVX512_4FMAPS (3), FSRM (4), AVX512_VP2INTERSECT (8),
+    /// SERIALIZE (14), AVX512_FP16 (23).
+    pub const LEAF7_EDX: u32 = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 14) | (1 << 23);
+
+    /// Ring-3 guest-visible bits of `CPUID(7, 1).EAX`:
+    /// SHA512 (0), SM3 (1), SM4 (2), RAO_INT (3), AVX_VNNI (4), AVX512_BF16 (5),
+    /// CMPCCXADD (7), FZRM (10), FSRS (11), FSRC (12), AVX_IFMA (23).
+    pub const LEAF7_1_EAX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 2)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 7)
+        | (1 << 10)
+        | (1 << 11)
+        | (1 << 12)
+        | (1 << 23);
+
+    /// Ring-3 guest-visible bits of `CPUID(0x8000_0001).ECX`:
+    /// LAHF_LM (0), ABM (5), SSE4A (6), MISALIGNSSE (7), PREFETCHW (8),
+    /// XOP (11), FMA4 (16), TBM (21).
+    pub const EXT_LEAF1_ECX: u32 =
+        (1 << 0) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 11) | (1 << 16) | (1 << 21);
+
+    /// Ring-3 guest-visible bits of `CPUID(0x8000_0001).EDX`:
+    /// SYSCALL (11), NX (20), RDTSCP (27), LM (29).
+    pub const EXT_LEAF1_EDX: u32 = (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29);
+
+    /// Ring-3 guest-visible `XCR0` component bits:
+    /// x87 + SSE (`FPSSE`), AVX (`YMM`), and AVX-512 (`OPMASK | ZMM_HI256 | HI16_ZMM`).
+    pub const XCR0: u64 = XFEATURE_MASK_FPSSE
+        | XFEATURE_MASK_YMM
+        | XFEATURE_MASK_OPMASK
+        | XFEATURE_MASK_ZMM_HI256
+        | XFEATURE_MASK_HI16_ZMM;
+
+    /// Dependent CPUID bits cleared when AVX (`YMM`) is unavailable.
+    pub(crate) const LEAF1_ECX_AVX_DEPS: u32 = (1 << 12) | (1 << 28) | (1 << 29);
+    pub(crate) const LEAF7_EBX_AVX_DEPS: u32 = 1 << 5;
+    pub(crate) const LEAF7_ECX_AVX_DEPS: u32 = (1 << 9) | (1 << 10);
+    pub(crate) const LEAF7_1_EAX_AVX_DEPS: u32 = (1 << 4) | (1 << 23);
+    pub(crate) const EXT_LEAF1_ECX_AVX_DEPS: u32 = (1 << 11) | (1 << 16);
+
+    /// Dependent CPUID bits cleared when AVX-512 (`OPMASK | ZMM_HI256 | HI16_ZMM`) is unavailable.
+    pub(crate) const LEAF7_EBX_AVX512F: u32 = 1 << 16;
+    pub(crate) const LEAF7_EBX_AVX512_DEPS: u32 = (1 << 16)
+        | (1 << 17)
+        | (1 << 21)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 30)
+        | (1 << 31);
+    pub(crate) const LEAF7_ECX_AVX512_DEPS: u32 =
+        (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
+    pub(crate) const LEAF7_EDX_AVX512_DEPS: u32 = (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23);
+    pub(crate) const LEAF7_1_EAX_AVX512_DEPS: u32 = 1 << 5;
+}
+
 impl CpuFeatures {
     /// Returns `true` if a host exposing `self` satisfies all feature bits,
     /// XCR0 components, and geometry required by `baseline`.
@@ -567,6 +732,70 @@ impl CpuFeatures {
             && (baseline.clflush_size == 0 || self.clflush_size == baseline.clflush_size)
             && self.virt_addr_bits >= baseline.virt_addr_bits
             && self.phys_addr_bits >= baseline.phys_addr_bits
+    }
+
+    /// Return the normalized Ring-3 guest-visible CPU feature view for `self`.
+    ///
+    /// Applies the [`cpuid_guest`] allowlist to every CPUID leaf and `XCR0`,
+    /// clears `vendor_id`, `_pad`, and `reserved` for deterministic hashing,
+    /// enforces architectural `OSXSAVE`/`AVX`/`AVX-512` `XCR0` consistency,
+    /// and preserves `clflush_size`, `phys_addr_bits`, and `virt_addr_bits`.
+    ///
+    /// This projection is idempotent (`f.guest_view().guest_view() == f.guest_view()`)
+    /// and always satisfied by its source (`f.is_superset_of(&f.guest_view())`).
+    pub const fn guest_view(&self) -> Self {
+        let mut leaf1_ecx = self.leaf1_ecx & cpuid_guest::LEAF1_ECX;
+        let leaf1_edx = self.leaf1_edx & cpuid_guest::LEAF1_EDX;
+        let mut leaf7_ebx = self.leaf7_ebx & cpuid_guest::LEAF7_EBX;
+        let mut leaf7_ecx = self.leaf7_ecx & cpuid_guest::LEAF7_ECX;
+        let mut leaf7_edx = self.leaf7_edx & cpuid_guest::LEAF7_EDX;
+        let mut leaf7_1_eax = self.leaf7_1_eax & cpuid_guest::LEAF7_1_EAX;
+        let mut ext_leaf1_ecx = self.ext_leaf1_ecx & cpuid_guest::EXT_LEAF1_ECX;
+        let ext_leaf1_edx = self.ext_leaf1_edx & cpuid_guest::EXT_LEAF1_EDX;
+
+        let mut xcr0 = if (leaf1_ecx & cpuid_guest::LEAF1_ECX_OSXSAVE) == 0 {
+            0
+        } else {
+            self.xcr0 & cpuid_guest::XCR0
+        };
+        let has_avx =
+            (xcr0 & XFEATURE_MASK_YMM) != 0 && (leaf1_ecx & cpuid_guest::LEAF1_ECX_AVX) != 0;
+        if !has_avx {
+            xcr0 &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
+            leaf1_ecx &= !cpuid_guest::LEAF1_ECX_AVX_DEPS;
+            leaf7_ebx &= !cpuid_guest::LEAF7_EBX_AVX_DEPS;
+            leaf7_ecx &= !cpuid_guest::LEAF7_ECX_AVX_DEPS;
+            leaf7_1_eax &= !cpuid_guest::LEAF7_1_EAX_AVX_DEPS;
+            ext_leaf1_ecx &= !cpuid_guest::EXT_LEAF1_ECX_AVX_DEPS;
+        }
+        let has_avx512 = has_avx
+            && (leaf7_ebx & cpuid_guest::LEAF7_EBX_AVX512F) != 0
+            && (xcr0 & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512;
+        if !has_avx512 {
+            xcr0 &= !XFEATURE_MASK_AVX512;
+            leaf7_ebx &= !cpuid_guest::LEAF7_EBX_AVX512_DEPS;
+            leaf7_ecx &= !cpuid_guest::LEAF7_ECX_AVX512_DEPS;
+            leaf7_edx &= !cpuid_guest::LEAF7_EDX_AVX512_DEPS;
+            leaf7_1_eax &= !cpuid_guest::LEAF7_1_EAX_AVX512_DEPS;
+        }
+
+        Self {
+            vendor_id: [0; 12],
+            leaf1_ecx,
+            leaf1_edx,
+            leaf7_ebx,
+            leaf7_ecx,
+            leaf7_edx,
+            leaf7_1_eax,
+            ext_leaf1_ecx,
+            ext_leaf1_edx,
+            phys_addr_bits: self.phys_addr_bits,
+            virt_addr_bits: self.virt_addr_bits,
+            clflush_size: self.clflush_size,
+            _pad: 0,
+            xcr0,
+            reserved: [0; 2],
+        }
     }
 }
 
@@ -1622,4 +1851,217 @@ pub mod syscall {
     pub const SYS_OPENAT2: u64 = 437;
     pub const SYS_FACCESSAT2: u64 = 439;
     pub const SYS_EPOLL_PWAIT2: u64 = 441;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x86_64_guest_view_strips_privileged_and_unmanaged_bits_and_preserves_isa() {
+        // Synthetic host with both Ring-3 ISA features (SSE2, AVX, AVX2, AVX-512,
+        // SHA, AES, FSGSBASE, RDTSCP) and privileged/hypervisor/unmanaged bits
+        // (VMX, SMX, X2APIC, HYPERVISOR, APIC, MTRR, PAT, SGX, SMEP, SMAP, INVPCID,
+        // MPX, UMIP, PKU, OSPKE, PKS, LA57, AMX, MD_CLEAR, IBRS/STIBP/SSBD, SVM).
+        let host = CpuFeatures {
+            vendor_id: *b"GenuineIntel",
+            leaf1_ecx: cpuid_guest::LEAF1_ECX
+                | (1 << 5)  // VMX
+                | (1 << 6)  // SMX
+                | (1 << 21) // X2APIC
+                | (1 << 31), // HYPERVISOR
+            leaf1_edx: cpuid_guest::LEAF1_EDX
+                | (1 << 9)  // APIC
+                | (1 << 12) // MTRR
+                | (1 << 16), // PAT
+            leaf7_ebx: cpuid_guest::LEAF7_EBX
+                | (1 << 2)  // SGX
+                | (1 << 7)  // SMEP
+                | (1 << 10) // INVPCID
+                | (1 << 14) // MPX
+                | (1 << 20), // SMAP
+            leaf7_ecx: cpuid_guest::LEAF7_ECX
+                | (1 << 2)  // UMIP
+                | (1 << 3)  // PKU
+                | (1 << 4)  // OSPKE
+                | (1 << 16) // LA57
+                | (1 << 31), // PKS
+            leaf7_edx: cpuid_guest::LEAF7_EDX
+                | (1 << 10) // MD_CLEAR
+                | (1 << 22) // AMX_BF16
+                | (1 << 24) // AMX_TILE
+                | (1 << 25) // AMX_INT8
+                | (1 << 26) // IBRS/IBPB
+                | (1 << 27) // STIBP
+                | (1 << 31), // SSBD
+            leaf7_1_eax: cpuid_guest::LEAF7_1_EAX | (1 << 21), // AMX_FP16
+            ext_leaf1_ecx: cpuid_guest::EXT_LEAF1_ECX | (1 << 2), // SVM
+            ext_leaf1_edx: cpuid_guest::EXT_LEAF1_EDX | (1 << 26), // PDPE1GB
+            phys_addr_bits: 46,
+            virt_addr_bits: 48,
+            clflush_size: 8,
+            _pad: 0xaa,
+            xcr0: cpuid_guest::XCR0 | (1 << 9) | (1 << 17) | (1 << 18), // PKRU + AMX XTILE
+            reserved: [0x1111_2222, 0x3333_4444],
+        };
+
+        let view = host.guest_view();
+        // Zeroes vendor_id, _pad, and reserved for deterministic padding-free hashing.
+        assert_eq!(view.vendor_id, [0; 12]);
+        assert_eq!(view._pad, 0);
+        assert_eq!(view.reserved, [0; 2]);
+
+        // Preserves allowed Ring-3 ISA bits and strips everything outside cpuid_guest.
+        assert_eq!(view.leaf1_ecx, cpuid_guest::LEAF1_ECX);
+        assert_eq!(view.leaf1_edx, cpuid_guest::LEAF1_EDX);
+        assert_eq!(view.leaf7_ebx, cpuid_guest::LEAF7_EBX);
+        assert_eq!(view.leaf7_ecx, cpuid_guest::LEAF7_ECX);
+        assert_eq!(view.leaf7_edx, cpuid_guest::LEAF7_EDX);
+        assert_eq!(view.leaf7_1_eax, cpuid_guest::LEAF7_1_EAX);
+        assert_eq!(view.ext_leaf1_ecx, cpuid_guest::EXT_LEAF1_ECX);
+        assert_eq!(view.ext_leaf1_edx, cpuid_guest::EXT_LEAF1_EDX);
+        assert_eq!(view.xcr0, cpuid_guest::XCR0);
+
+        // Specifically verify stripped bits are clear.
+        assert_eq!(
+            view.leaf1_ecx & ((1 << 5) | (1 << 6) | (1 << 21) | (1 << 31)),
+            0
+        );
+        assert_eq!(
+            view.leaf7_ebx & ((1 << 2) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 20)),
+            0
+        );
+        assert_eq!(
+            view.leaf7_ecx & ((1 << 2) | (1 << 3) | (1 << 4) | (1 << 16) | (1 << 31)),
+            0
+        );
+        assert_eq!(
+            view.leaf7_edx & ((1 << 10) | (1 << 22) | (1 << 24) | (1 << 25) | (1 << 26)),
+            0
+        );
+        assert_eq!(view.ext_leaf1_ecx & (1 << 2), 0);
+
+        // Preserves SSE2, AVX2, AVX-512F, and geometry.
+        assert_ne!(view.leaf1_edx & (1 << 26), 0); // SSE2
+        assert_ne!(view.leaf7_ebx & (1 << 5), 0); // AVX2
+        assert_ne!(view.leaf7_ebx & (1 << 16), 0); // AVX512F
+        assert_eq!(view.phys_addr_bits, 46);
+        assert_eq!(view.virt_addr_bits, 48);
+        assert_eq!(view.clflush_size, 8);
+
+        // Idempotence and superset invariant.
+        assert_eq!(view.guest_view(), view);
+        assert!(host.is_superset_of(&view));
+
+        // Another host differing only in vendor_id and hidden bits satisfies `view`.
+        let mut peer = host;
+        peer.vendor_id = *b"AuthenticAMD";
+        peer.leaf1_ecx &= !((1 << 5) | (1 << 31));
+        peer.leaf7_ecx &= !((1 << 3) | (1 << 4));
+        peer.reserved = [0; 2];
+        assert!(peer.is_superset_of(&view));
+        assert_eq!(peer.guest_view(), view);
+
+        // Missing a visible ISA bit or mismatched clflush_size fails `is_superset_of`.
+        let mut weaker = peer;
+        weaker.leaf7_ebx &= !(1 << 5); // drop AVX2
+        assert!(!weaker.is_superset_of(&view));
+        let mut diff_clflush = peer;
+        diff_clflush.clflush_size = 16;
+        assert!(!diff_clflush.is_superset_of(&view));
+    }
+
+    #[test]
+    fn x86_64_guest_view_enforces_xcr0_architectural_consistency() {
+        // Without OSXSAVE, xcr0 must be cleared to 0.
+        let no_osxsave = CpuFeatures {
+            leaf1_ecx: cpuid_guest::LEAF1_ECX & !cpuid_guest::LEAF1_ECX_OSXSAVE,
+            xcr0: cpuid_guest::XCR0,
+            ..CpuFeatures::default()
+        };
+        let v = no_osxsave.guest_view();
+        assert_eq!(v.xcr0, 0);
+        assert_eq!(v.guest_view(), v);
+        assert!(no_osxsave.is_superset_of(&v));
+
+        // Without AVX in leaf1_ecx, YMM and AVX-512 bits are cleared from xcr0, leaving FPSSE.
+        let no_avx = CpuFeatures {
+            leaf1_ecx: cpuid_guest::LEAF1_ECX_OSXSAVE,
+            xcr0: cpuid_guest::XCR0,
+            ..CpuFeatures::default()
+        };
+        let v = no_avx.guest_view();
+        assert_eq!(v.xcr0, XFEATURE_MASK_FPSSE);
+        assert_eq!(v.guest_view(), v);
+        assert!(no_avx.is_superset_of(&v));
+
+        // Without YMM in xcr0, AVX-512 bits are cleared even if AVX is set in leaf1_ecx.
+        let no_ymm = CpuFeatures {
+            leaf1_ecx: cpuid_guest::LEAF1_ECX_OSXSAVE | cpuid_guest::LEAF1_ECX_AVX,
+            xcr0: XFEATURE_MASK_FPSSE | XFEATURE_MASK_AVX512,
+            ..CpuFeatures::default()
+        };
+        let v = no_ymm.guest_view();
+        assert_eq!(v.xcr0, XFEATURE_MASK_FPSSE);
+        assert_eq!(v.guest_view(), v);
+        assert!(no_ymm.is_superset_of(&v));
+
+        // Partial AVX-512 bits (missing HI16_ZMM) are cleared, leaving FPSSE | YMM.
+        let partial_avx512 = CpuFeatures {
+            leaf1_ecx: cpuid_guest::LEAF1_ECX_OSXSAVE | cpuid_guest::LEAF1_ECX_AVX,
+            xcr0: XFEATURE_MASK_FPSSE
+                | XFEATURE_MASK_YMM
+                | XFEATURE_MASK_OPMASK
+                | XFEATURE_MASK_ZMM_HI256,
+            ..CpuFeatures::default()
+        };
+        let v = partial_avx512.guest_view();
+        assert_eq!(v.xcr0, XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM);
+        assert_eq!(v.guest_view(), v);
+        assert!(partial_avx512.is_superset_of(&v));
+
+        // All-ones input is deterministic, idempotent, and satisfied by itself.
+        let all_ones = CpuFeatures {
+            vendor_id: [0xff; 12],
+            leaf1_ecx: u32::MAX,
+            leaf1_edx: u32::MAX,
+            leaf7_ebx: u32::MAX,
+            leaf7_ecx: u32::MAX,
+            leaf7_edx: u32::MAX,
+            leaf7_1_eax: u32::MAX,
+            ext_leaf1_ecx: u32::MAX,
+            ext_leaf1_edx: u32::MAX,
+            phys_addr_bits: 52,
+            virt_addr_bits: 57,
+            clflush_size: 8,
+            _pad: 0xff,
+            xcr0: u64::MAX,
+            reserved: [u64::MAX; 2],
+        };
+        let v = all_ones.guest_view();
+        assert_eq!(v.guest_view(), v);
+        assert!(all_ones.is_superset_of(&v));
+        // AVX512_IFMA (leaf 7.0 EBX bit 21) is preserved when AVX-512 is active.
+        assert_ne!(v.leaf7_ebx & (1 << 21), 0);
+
+        // Clearing OSXSAVE sweeps dependent AVX and AVX-512 CPUID bits as well as XCR0.
+        let mut no_osx = all_ones;
+        no_osx.leaf1_ecx &= !cpuid_guest::LEAF1_ECX_OSXSAVE;
+        let v_no_osx = no_osx.guest_view();
+        assert_eq!(v_no_osx.xcr0, 0);
+        assert_eq!(v_no_osx.leaf1_ecx & (1 << 28), 0); // AVX
+        assert_eq!(v_no_osx.leaf7_ebx & ((1 << 5) | (1 << 16) | (1 << 21)), 0); // AVX2, AVX512F, AVX512_IFMA
+        assert_eq!(v_no_osx.guest_view(), v_no_osx);
+        assert!(no_osx.is_superset_of(&v_no_osx));
+
+        // Partial AVX-512 XCR0 sweeps AVX-512 CPUID bits (including AVX512_IFMA) while keeping AVX/AVX2.
+        let mut no_512 = all_ones;
+        no_512.xcr0 = XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM;
+        let v_no_512 = no_512.guest_view();
+        assert_eq!(v_no_512.xcr0, XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM);
+        assert_ne!(v_no_512.leaf7_ebx & (1 << 5), 0); // AVX2 kept
+        assert_eq!(v_no_512.leaf7_ebx & ((1 << 16) | (1 << 21)), 0); // AVX512F, AVX512_IFMA cleared
+        assert_eq!(v_no_512.guest_view(), v_no_512);
+        assert!(no_512.is_superset_of(&v_no_512));
+    }
 }

@@ -445,6 +445,11 @@ pub trait FsBacking: Send + Sync {
     fn adjust_bytes(&self, _delta: i64) -> Result<(), Errno> {
         Ok(())
     }
+
+    /// Optional `tmpfs` quota limits `(max_bytes, max_inodes)` for VFS snapshotting.
+    fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4078,5 +4083,43 @@ impl Filesystem {
         self.dentries.flush_for_snapshot(thread);
         self.inodes.flush_for_snapshot(thread);
         self.strings.flush_for_snapshot(thread);
+    }
+
+    /// Return `tmpfs` quota limits `(max_bytes, max_inodes)` if this filesystem has a `TmpFs` backing.
+    pub(crate) fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        self.backing.as_ref().and_then(|b| b.tmpfs_limits())
+    }
+
+    /// Snapshot direct cached child dentries `(name, dentry, inode)` of `dir` for VFS snapshotting.
+    /// Acquires `DentryRow` read lock briefly and drops it before returning.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn list_children_dentries(
+        &self,
+        thread: &RegisteredThread,
+        dir: Handle<Dentry>,
+    ) -> Result<Vec<(Vec<u8>, Handle<Dentry>, Handle<Inode>)>, Errno> {
+        let guard = self
+            .dentry_lock
+            .read(&self.dentries, dir)
+            .ok_or(Errno::ENOENT)?;
+        let pin = thread.pin();
+        let list = guard.read(&self.dir_state).children;
+        let mut out = Vec::with_capacity(list.len() as usize);
+        let mut cur = list.head;
+        while cur.is_valid() {
+            let next = self
+                .sibling_links
+                .read(&guard, &self.parent_owner, &self.dentries, cur)
+                .next;
+            if let Some(c_cold) = self.dentry_cold.get(&pin, &self.dentries, cur) {
+                let c_name_h = c_cold.name.load(Ordering::Acquire);
+                let c_ino_h = c_cold.inode.load(Ordering::Acquire);
+                if let Some(name) = self.strings.read_to_vec(&pin, c_name_h) {
+                    out.push((name, cur, c_ino_h));
+                }
+            }
+            cur = next;
+        }
+        Ok(out)
     }
 }

@@ -222,6 +222,10 @@ impl FsBacking for TmpFsBacking {
             self.sub_bytes(self.store.remove_buffer(thread, backend_id));
         }
     }
+
+    fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        Some((self.max_bytes, self.max_inodes))
+    }
 }
 
 /// Mountable size- and inode-bounded writable in-memory filesystem (`tmpfs`).
