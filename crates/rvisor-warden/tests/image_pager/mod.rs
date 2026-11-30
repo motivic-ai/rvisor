@@ -182,12 +182,10 @@ impl Pager {
     pub fn start(
         dir: &Path,
         store: Arc<dyn PagerBlobStore>,
-        max_cache_bytes: u64,
-        max_job_bytes: u64,
+        configure: impl FnOnce(&mut PagerConfig),
     ) -> Self {
         let mut cfg = PagerConfig::new(dir.join("cache"));
-        cfg.max_cache_bytes = max_cache_bytes;
-        cfg.max_job_bytes = Some(max_job_bytes);
+        configure(&mut cfg);
         let daemon = PagerDaemon::new(cfg, store).expect("pager daemon");
         let sock = daemon.bind_unix(dir.join("pager.sock")).expect("bind ring");
         let admin_sock = daemon

@@ -92,7 +92,10 @@ fn expected_stdout() -> Vec<u8> {
 fn start_pager(fx: &Fixture, name: &str) -> Pager {
     let dir = fx.tmp.path().join(name);
     fs::create_dir_all(&dir).unwrap();
-    Pager::start(&dir, Arc::new(s3_store(&fx.s3)), 64 * MIB, 32 * MIB)
+    Pager::start(&dir, Arc::new(s3_store(&fx.s3)), |cfg| {
+        cfg.max_cache_bytes = 64 * MIB;
+        cfg.max_job_bytes = Some(32 * MIB);
+    })
 }
 
 fn boot(pager: &Pager, fx: &Fixture, job: JobId) -> std::process::Output {
