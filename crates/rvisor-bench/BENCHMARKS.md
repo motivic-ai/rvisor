@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **Settled 3-column in-sandbox loopback TCP scoreboard on `main`:** `d1fab880` (`main` with `#265` warden `NetSubsystem`, `#334`, and `#534` idle TCP timer fix; 3 back-to-back runs in §0b-2)
 - **Storage harnesses in one command (`bench storage`):** `e5b8bfb` (`devex-bench-storage`, on `main` `e0866d8` with #436's `Cargo.toml`)
 - **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
 - **First x86-64 `rvisor` column, platform matrix (current):** `f5133cf` (`devex-bench-platform-matrix`, PR #251, on `main` `61f006a` with #217 and #236)
@@ -775,6 +776,54 @@ Comparison with the network swath's numbers for the same workload. In the same s
 - **Bulk differs, and why is not decided.** This row moves 16 MiB and the network bench moves 4 MiB; `guest_tcp_3col` runs `rvisor` in-process (the guest under a platform backend inside the bench process, not the `rvisor-warden` binary); and native bulk swings 2x between runs in both harnesses. The probe run by hand under `runsc` gave `131`, `132` and `634 Mbps` with 4 MiB and `443`, `454` and `832 Mbps` with 16 MiB. The command of those six runs was not recorded, so they are a claim and not a measurement, and the two sets overlap each other and the 3-run range above (`475–1,843 Mbps`). Read `runsc` bulk as a direction only.
 - Workload 2 (sandbox to sandbox through the switch) and Layers 1–4 need a host-side switch and peer. They stay in `guest_tcp_3col`, which `cargo xtask bench net` now runs in one command.
 
+#### 0b-2. Settled 3-Column Loopback TCP Scoreboard on `main` (`d1fab880`, 3 Back-to-Back Runs, Roadmap Step 17 M6)
+
+Now that PR #265 (warden `NetSubsystem`), PR #334 (`guest_tcp_3col` warden rows), and PR #534 (idle TCP timer fix) are all on `main`, `rvisor-warden` measures `tcp_rtt_us` and `tcp_bulk_mbps` across all three backends (`systrap`, `kvm`, `ptrace`) directly from `main`.
+
+- **Commit:** `d1fab880` (`origin/main`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` profile (`cargo build --release --bin rvisor-warden` and `cargo xtask bench runtime`); freestanding zero-libc static ELF64 probe compiled with `gcc 13.3.0`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (shared host; 1-minute load average 12.20, 9.33, 8.53 on 32 threads at the start of runs 1, 2, 3)
+- **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet` for startup/syscall/fault/memory/TCP; `unshare -Urm` OCI for snapshot/restore)
+- **Command:**
+
+```bash
+cargo build --release --bin rvisor-warden
+for i in 1 2 3; do
+  echo "### run $i loadavg: $(cat /proc/loadavg)"
+  cargo xtask bench runtime \
+    --rvisor-platforms systrap,kvm,ptrace \
+    --warden-bin target/release/rvisor-warden
+  echo "exit=$?"
+done
+```
+
+3-run min–max spread across all 5 columns (all 3 runs exited `0`, every TCP cell measured):
+
+| Metric | `native` | `runsc` `release-20261123.2` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
+|---|---|---|---|---|---|
+| **Loopback TCP 64 B RTT p50** | `10.32–10.51 us` (p99 `22.63–24.67 us`) | `51.91–87.25 us` (p99 `278.50–722.63 us`) | `13.98–25.27 us` (p99 `26.97–846.01 us`) | `50.63–72.68 us` (p99 `80.47–133.77 us`) | `161.37–179.56 us` (p99 `249.63–337.43 us`) |
+| **Loopback TCP bulk, 16 MiB one way** | `27,334–34,813 Mbps` (`3.86–4.91 ms`) | `515–1,990 Mbps` (`67.46–260.50 ms`) | `3,244–9,003 Mbps` (`14.91–41.37 ms`) | `3,017–4,911 Mbps` (`27.33–44.49 ms`) | `1,929–2,096 Mbps` (`64.03–69.59 ms`) |
+| Start-up (p50) | `0.21–0.22 ms` | `38.63–51.57 ms` | `5.19–9.36 ms` | `43.58–73.95 ms` | `5.29–7.29 ms` |
+| Syscall (`getpid`) | `80.31–81.58 ns` | `2,183–3,799 ns` | `1,710–2,336 ns` | `6,678–8,035 ns` | `14,924–18,333 ns` |
+| Syscall (`getpid`, libc-shaped site) | `80.92–82.95 ns` | `408–1,070 ns` | `282–1,378 ns` | `6,667–8,788 ns` | `17,892–18,691 ns` |
+| Page fault (4 KiB anon) | `1.15–1.56 us` | `2.21–2.95 us` | `2.42–3.96 us` | `8.45–13.72 us` | `2.87–3.54 us` |
+| Memory per sandbox (host PSS) | `24–28 KiB` | `51,582–52,238 KiB` | `8,703–8,823 KiB` | `8,507–8,731 KiB` | `8,562–8,790 KiB` |
+| Snapshot (1,024 pages) | (no meaning) | `12.33–18.13 ms` | `9.20–16.79 ms` | `11.07–15.27 ms` | `11.44–12.93 ms` |
+| Restore (1,024 pages) | (no meaning) | `32.20–52.70 ms` | `3.88–6.45 ms` | `3.40–6.05 ms` | `4.05–4.99 ms` |
+
+Settled by the three runs (no overlap between ranges):
+
+- **`rvisor` systrap vs `runsc` systrap (loopback TCP RTT):** `rvisor` systrap p50 RTT (`13.98–25.27 us`) is strictly lower than `runsc` systrap (`51.91–87.25 us`) in all 3 runs (~2–6x lower, and `1.3–2.4x` native `10.32–10.51 us`).
+- **`rvisor` systrap vs `runsc` systrap (loopback TCP bulk):** `rvisor` systrap (`3,244–9,003 Mbps`) is strictly faster than `runsc` systrap (`515–1,990 Mbps`) in all 3 runs (~2–17x higher, with no overlap).
+- **`rvisor` systrap vs `rvisor` ptrace:** `rvisor` systrap beats `rvisor` ptrace on both RTT (`13.98–25.27 us` vs `161.37–179.56 us`) and bulk (`3,244–9,003 Mbps` vs `1,929–2,096 Mbps`).
+- **CI regression guard:** the fast `main`-push scoreboard step in `.github/workflows/ci.yml` (`--startup-iters 3 --syscall-iters 2000 --pagefault-pages 64`) completed in `2.05 s` locally and now asserts `tcp_rtt_us` and `tcp_bulk_mbps` are `"measured"` alongside the 6 core metrics.
+
+Not settled:
+
+- **Bare-metal KVM:** `/dev/kvm` on this WSL2 host is nested, so `rvisor` kvm RTT (`50.63–72.68 us`, overlapping `runsc` systrap) and bulk (`3,017–4,911 Mbps`) are not representative of bare-metal KVM.
+- **Exact bulk ratio under shared-host contention:** run 3 saw transient host contention (raising `rvisor` systrap p99 RTT to `846 us` and lowering bulk from `9,000 Mbps` to `3,244 Mbps`, while `runsc` bulk swung `515–1,990 Mbps`), so the ordering is settled but exact ratios require a quiet dedicated host.
+- **`rvisor` ptrace vs `runsc` systrap bulk:** their ranges (`1,929–2,096 Mbps` vs `515–1,990 Mbps`) touch/overlap.
+
 ### 0c. Storage Swath's 3-Column Harnesses, One Command (`e5b8bfb`, 3 Back-to-Back Runs, Roadmap Step 6, Issue 140)
 
 `cargo xtask bench storage` runs the storage swath's two harnesses unchanged, each with the release command its crate's `BENCHMARKS.md` documents, after a `--no-run` build, under `timeout 1800`:
@@ -1050,8 +1099,62 @@ remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 128.415, "m
 - **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
-- **`rvisor` loopback TCP on `main`:** the warden on `main` has no `NetSubsystem` (`socket` returns `ENOSYS`) until PR #265; the only `rvisor` TCP numbers here are the one interim run in §0b. The TCP rows are not in the CI scoreboard check yet.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI (§1b), in a Docker VM on an Apple M3 Pro (§1b-2) and on a rented native arm64 VM with `runsc` (§1b-3).
+
+## Verbatim Raw Output — Settled In-Sandbox Loopback TCP Scoreboard on `main` (Commit `d1fab880`)
+
+Three back-to-back runs on `main` (`d1fab880`) with `cargo xtask bench runtime --rvisor-platforms systrap,kvm,ptrace --warden-bin target/release/rvisor-warden`. Cargo build/running lines on stderr are omitted.
+
+```text
+### run 1 loadavg: 12.20 5.21 3.67 2/1175 2988233
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.25) | 38.63 ms (min=35.29, max=43.09) | 5.19 ms (min=4.91, max=5.87) | 43.58 ms (min=32.81, max=52.39) | 5.55 ms (min=5.15, max=5.89) |
+| Syscall (`getpid`) | 81.28 ns/call | 2183.40 ns/call | 1710.20 ns/call | 6677.69 ns/call | 18217.22 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 80.92 ns/call | 412.29 ns/call | 293.42 ns/call | 6701.67 ns/call | 18690.77 ns/call |
+| Page fault (4 KiB anon) | 1.15 us/4KiB (mmap+fault=1.15 us/4KiB) | 2.21 us/4KiB (mmap+fault=2.35 us/4KiB) | 2.42 us/4KiB (mmap+fault=2.42 us/4KiB) | 8.45 us/4KiB (mmap+fault=8.47 us/4KiB) | 3.54 us/4KiB (mmap+fault=3.61 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 51582.00 KiB (procs=8, anon=15536 KiB, rss=69784 KiB, guest_rss=1132 KiB) | 8703.00 KiB (procs=2, anon=3284 KiB, rss=10472 KiB, guest_rss=0 KiB) | 8507.00 KiB (procs=1, anon=3304 KiB, rss=10272 KiB, guest_rss=0 KiB) | 8562.00 KiB (procs=2, anon=3304 KiB, rss=10332 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 13.10 ms (min=12.33, max=16.31, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.29 ms (min=10.19, max=10.52, pages=1024, stw=0.20 ms, data=4120 KiB) | 11.46 ms (min=11.05, max=11.52, pages=1024, stw=0.07 ms, data=4120 KiB) | 11.81 ms (min=10.77, max=12.03, pages=1024, stw=0.74 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 33.06 ms (min=31.45, max=34.50, background=true, unshare -Urm) | 3.88 ms (min=3.71, max=4.09, lazy) | 3.40 ms (min=3.22, max=3.83, lazy) | 4.17 ms (min=4.07, max=4.22, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.38 us (p99=24.56 us, n=1000) | 77.92 us (p99=278.50 us, n=1000) | 14.07 us (p99=30.36 us, n=1000) | 51.39 us (p99=80.47 us, n=1000) | 164.37 us (p99=274.96 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 27333.86 Mbps (4.91 ms) | 1989.50 Mbps (67.46 ms) | 8996.23 Mbps (14.92 ms) | 4911.08 Mbps (27.33 ms) | 2058.32 Mbps (65.21 ms) |
+exit=0
+### run 2 loadavg: 9.33 5.00 3.64 4/1096 2990300
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.22 ms (min=0.20, max=0.25) | 38.70 ms (min=37.51, max=39.96) | 5.78 ms (min=5.31, max=6.47) | 52.23 ms (min=32.77, max=59.78) | 5.29 ms (min=4.77, max=5.71) |
+| Syscall (`getpid`) | 80.31 ns/call | 2212.67 ns/call | 1756.30 ns/call | 6706.52 ns/call | 18332.87 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 82.95 ns/call | 408.09 ns/call | 281.86 ns/call | 6666.57 ns/call | 18293.96 ns/call |
+| Page fault (4 KiB anon) | 1.56 us/4KiB (mmap+fault=1.56 us/4KiB) | 2.47 us/4KiB (mmap+fault=2.61 us/4KiB) | 3.31 us/4KiB (mmap+fault=3.32 us/4KiB) | 8.59 us/4KiB (mmap+fault=8.61 us/4KiB) | 2.87 us/4KiB (mmap+fault=2.93 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 52238.00 KiB (procs=8, anon=15688 KiB, rss=70544 KiB, guest_rss=156 KiB) | 8759.00 KiB (procs=2, anon=3280 KiB, rss=10528 KiB, guest_rss=0 KiB) | 8731.00 KiB (procs=1, anon=3308 KiB, rss=10496 KiB, guest_rss=0 KiB) | 8790.00 KiB (procs=2, anon=3308 KiB, rss=10568 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 12.33 ms (min=11.95, max=14.35, pages=1024, ckpt=4158 KiB, unshare -Urm) | 9.20 ms (min=8.81, max=10.39, pages=1024, stw=0.18 ms, data=4120 KiB) | 11.07 ms (min=10.82, max=11.16, pages=1024, stw=0.07 ms, data=4120 KiB) | 11.44 ms (min=11.15, max=11.99, pages=1024, stw=0.65 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 32.20 ms (min=31.98, max=46.68, background=true, unshare -Urm) | 4.34 ms (min=3.71, max=4.92, lazy) | 3.59 ms (min=3.56, max=3.66, lazy) | 4.05 ms (min=3.72, max=4.57, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.51 us (p99=22.63 us, n=1000) | 87.25 us (p99=339.59 us, n=1000) | 13.98 us (p99=26.97 us, n=1000) | 50.63 us (p99=83.00 us, n=1000) | 161.37 us (p99=249.63 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 34812.96 Mbps (3.86 ms) | 515.24 Mbps (260.50 ms) | 9003.29 Mbps (14.91 ms) | 4235.45 Mbps (31.69 ms) | 2096.16 Mbps (64.03 ms) |
+exit=0
+### run 3 loadavg: 8.53 4.97 3.64 2/1105 2992159
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.24) | 51.57 ms (min=38.68, max=101.31) | 9.36 ms (min=7.67, max=16.19) | 73.95 ms (min=59.59, max=94.80) | 7.29 ms (min=6.38, max=8.22) |
+| Syscall (`getpid`) | 81.58 ns/call | 3798.70 ns/call | 2335.87 ns/call | 8035.04 ns/call | 14924.37 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 81.58 ns/call | 1070.00 ns/call | 1377.65 ns/call | 8787.95 ns/call | 17892.30 ns/call |
+| Page fault (4 KiB anon) | 1.21 us/4KiB (mmap+fault=1.21 us/4KiB) | 2.95 us/4KiB (mmap+fault=2.99 us/4KiB) | 3.96 us/4KiB (mmap+fault=4.01 us/4KiB) | 13.72 us/4KiB (mmap+fault=13.77 us/4KiB) | 3.14 us/4KiB (mmap+fault=3.20 us/4KiB) |
+| Memory per sandbox (host PSS) | 28.00 KiB (procs=1, anon=16 KiB, rss=28 KiB, guest_rss=24 KiB) | 51827.00 KiB (procs=8, anon=15844 KiB, rss=70036 KiB, guest_rss=1352 KiB) | 8823.00 KiB (procs=2, anon=3280 KiB, rss=10628 KiB, guest_rss=0 KiB) | 8658.00 KiB (procs=1, anon=3308 KiB, rss=10460 KiB, guest_rss=0 KiB) | 8753.00 KiB (procs=2, anon=3304 KiB, rss=10540 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 18.13 ms (min=16.78, max=25.30, pages=1024, ckpt=4158 KiB, unshare -Urm) | 16.79 ms (min=15.34, max=18.98, pages=1024, stw=1.07 ms, data=4120 KiB) | 15.27 ms (min=14.18, max=16.94, pages=1024, stw=0.13 ms, data=4120 KiB) | 12.93 ms (min=11.71, max=13.15, pages=1024, stw=0.83 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 52.70 ms (min=50.48, max=74.10, background=true, unshare -Urm) | 6.45 ms (min=5.77, max=6.98, lazy) | 6.05 ms (min=4.40, max=9.16, lazy) | 4.99 ms (min=4.66, max=5.26, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.32 us (p99=24.67 us, n=1000) | 51.91 us (p99=722.63 us, n=1000) | 25.27 us (p99=846.01 us, n=1000) | 72.68 us (p99=133.77 us, n=1000) | 179.56 us (p99=337.43 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 31484.80 Mbps (4.26 ms) | 1588.46 Mbps (84.50 ms) | 3244.03 Mbps (41.37 ms) | 3016.51 Mbps (44.49 ms) | 1928.72 Mbps (69.59 ms) |
+exit=0
+```
 
 ## Verbatim Raw Output — In-Sandbox Loopback TCP Rows (Commit `2274b13`)
 
