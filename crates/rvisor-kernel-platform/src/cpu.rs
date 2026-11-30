@@ -1,6 +1,7 @@
 //! Host CPU feature probing on Linux (`aarch64` and `x86_64`).
 
 use rvisor_kernel_arch::arm64::{CpuFeatures as Arm64CpuFeatures, hwcap, hwcap2};
+use rvisor_kernel_arch::x86_64::CpuFeatures as X86_64CpuFeatures;
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -109,6 +110,15 @@ mod imp {
     /// Intel AMX `XTILE_DATA` (`XCR0` bit 18), which Linux omits from default
     /// task state until `arch_prctl(ARCH_REQ_XCOMP_PERM)` is requested.
     const XFEATURE_MASK_XTILE_DATA: u64 = 1 << 18;
+    const AT_PAGESZ: u64 = 6;
+    const FALLBACK_PAGE_SIZE: u32 = 4096;
+    const EXT_LEAF7_EDX_INVARIANT_TSC: u32 = 1 << 8;
+    const EXT_LEAF1_EDX_RDTSCP: u32 = 1 << 27;
+    const LEAF7_EBX_FSGSBASE: u32 = 1 << 0;
+
+    unsafe extern "C" {
+        fn getauxval(kind: u64) -> u64;
+    }
 
     /// Read `XCR0` via `xgetbv(0)`.
     ///
@@ -188,6 +198,38 @@ mod imp {
         f
     }
 
+    /// Probe everything the offline Machine Registry and the worker report about this x86-64 host:
+    /// the raw [`CpuFeatures`] and the guest view, host page size (`AT_PAGESZ`), decoded `CLFLUSH`
+    /// line size, physical/virtual address widths, Invariant TSC (`CPUID 0x8000_0007 EDX[8]`),
+    /// `RDTSCP`, `FSGSBASE`, `XCR0`, and the `rvisor_infra_ami::cpu_caps::X86_*` mask (see
+    /// [`super::x86_64_ami_cpu_caps_mask`]).
+    pub fn x86_64_host_info() -> super::X86_64HostInfo {
+        let features = host_cpu_features();
+        // SAFETY: `getauxval` only reads this process's auxiliary vector.
+        let page_size = unsafe { getauxval(AT_PAGESZ) };
+        let page_size_bytes = match u32::try_from(page_size) {
+            Ok(0) | Err(_) => FALLBACK_PAGE_SIZE,
+            Ok(p) => p,
+        };
+        let max_ext = __cpuid(0x8000_0000).eax;
+        let has_invariant_tsc =
+            max_ext >= 0x8000_0007 && (__cpuid(0x8000_0007).edx & EXT_LEAF7_EDX_INVARIANT_TSC) != 0;
+
+        super::X86_64HostInfo {
+            features,
+            guest_view: features.guest_view(),
+            page_size_bytes,
+            clflush_line_bytes: super::decode_clflush_line_bytes(features.clflush_size),
+            phys_addr_bits: features.phys_addr_bits,
+            virt_addr_bits: features.virt_addr_bits,
+            has_invariant_tsc,
+            has_rdtscp: (features.ext_leaf1_edx & EXT_LEAF1_EDX_RDTSCP) != 0,
+            has_fsgsbase: (features.leaf7_ebx & LEAF7_EBX_FSGSBASE) != 0,
+            xcr0_mask: features.xcr0,
+            ami_cpu_caps_mask: super::x86_64_ami_cpu_caps_mask(&features),
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -220,19 +262,74 @@ mod imp {
             assert_eq!(view._pad, 0);
             assert_eq!(view.reserved, [0; 2]);
         }
+
+        #[test]
+        fn x86_64_host_info_live_probe() {
+            let info = x86_64_host_info();
+            assert_eq!(info.features, host_cpu_features());
+            assert_eq!(info.guest_view, info.features.guest_view());
+            assert_eq!(info.page_size_bytes, 4096);
+            assert!(
+                info.clflush_line_bytes >= 64,
+                "clflush_line_bytes ({}) must be >= 64",
+                info.clflush_line_bytes
+            );
+            assert_eq!(
+                info.clflush_line_bytes,
+                super::super::decode_clflush_line_bytes(info.features.clflush_size)
+            );
+            assert!(
+                info.phys_addr_bits >= 36,
+                "phys_addr_bits ({}) must be >= 36",
+                info.phys_addr_bits
+            );
+            assert!(
+                info.virt_addr_bits >= 48,
+                "virt_addr_bits ({}) must be >= 48",
+                info.virt_addr_bits
+            );
+            assert_eq!(info.phys_addr_bits, info.features.phys_addr_bits);
+            assert_eq!(info.virt_addr_bits, info.features.virt_addr_bits);
+            assert_eq!(
+                info.has_rdtscp,
+                (info.features.ext_leaf1_edx & EXT_LEAF1_EDX_RDTSCP) != 0
+            );
+            assert_eq!(
+                info.has_fsgsbase,
+                (info.features.leaf7_ebx & LEAF7_EBX_FSGSBASE) != 0
+            );
+            assert_eq!(info.xcr0_mask, info.features.xcr0);
+            assert_eq!(
+                info.ami_cpu_caps_mask,
+                super::super::x86_64_ami_cpu_caps_mask(&info.features)
+            );
+            let max_ext = __cpuid(0x8000_0000).eax;
+            let want_invariant_tsc = max_ext >= 0x8000_0007
+                && (__cpuid(0x8000_0007).edx & EXT_LEAF7_EDX_INVARIANT_TSC) != 0;
+            assert_eq!(info.has_invariant_tsc, want_invariant_tsc);
+        }
     }
 }
 
 pub use imp::*;
 
-// Arch-independent arm64 host-fact decoders: pure functions of a recorded
-// `rvisor_kernel_arch::arm64::CpuFeatures` or raw register value, so offline tooling on any host
-// (and the unit tests on both CI architectures) decode the same way the live probe does.
+// Arch-independent host-fact decoders: pure functions of a recorded
+// `rvisor_kernel_arch::{arm64,x86_64}::CpuFeatures` or raw register value, so offline tooling on
+// any host (and the unit tests on both CI architectures) decode the same way the live probe does.
 
-/// Bit positions of `rvisor_infra_ami::cpu_caps::ARM64_*` (bits `32..=38`). Mirrored here because
-/// this crate sits below `rvisor-infra-ami` and must not depend on it; `rvisor-infra-ami` owns the
-/// canonical values.
+/// Bit positions of `rvisor_infra_ami::cpu_caps::X86_*` (bits `0..=7`) and `ARM64_*`
+/// (bits `32..=38`). Mirrored here because this crate sits below `rvisor-infra-ami` and must not
+/// depend on it; `rvisor-infra-ami` owns the canonical values.
 mod ami_caps {
+    pub const X86_SSE4_2: u64 = 1 << 0;
+    pub const X86_AES_NI: u64 = 1 << 1;
+    pub const X86_PCLMULQDQ: u64 = 1 << 2;
+    pub const X86_AVX2: u64 = 1 << 3;
+    pub const X86_AVX512F: u64 = 1 << 4;
+    pub const X86_AVX512_VNNI: u64 = 1 << 5;
+    pub const X86_AVX512_BF16: u64 = 1 << 6;
+    pub const X86_AMX_TILE: u64 = 1 << 7;
+
     pub const ARM64_NEON: u64 = 1 << 32;
     pub const ARM64_CRYPTO_AES: u64 = 1 << 33;
     pub const ARM64_LSE: u64 = 1 << 34;
@@ -463,5 +560,286 @@ mod arm64_host_info_tests {
         assert_eq!(decode_ctr_iminline_bytes(0), 4);
         assert_eq!(decode_ctr_dminline_bytes(u32::MAX), 131_072);
         assert_eq!(decode_ctr_iminline_bytes(u32::MAX), 131_072);
+    }
+}
+
+/// What the offline Machine Registry and the worker record about an x86-64 host. Produced live by
+/// `x86_64_host_info()` on Linux x86-64; the decoders that fill the derived fields are pure and
+/// available on every architecture.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct X86_64HostInfo {
+    /// Raw host CPU description (`host_cpu_features()`).
+    pub features: X86_64CpuFeatures,
+    /// What a guest booted on this host is shown (`features.guest_view()`).
+    pub guest_view: X86_64CpuFeatures,
+    /// Host page size from `AT_PAGESZ` (4096 if the auxv entry is missing or out of range).
+    pub page_size_bytes: u32,
+    /// Decoded `CLFLUSH` line size in bytes ([`decode_clflush_line_bytes`]).
+    pub clflush_line_bytes: u32,
+    /// Physical address width (`features.phys_addr_bits`).
+    pub phys_addr_bits: u8,
+    /// Virtual/linear address width (`features.virt_addr_bits`).
+    pub virt_addr_bits: u8,
+    /// Whether the host reports Invariant TSC (`CPUID 0x8000_0007 EDX[8]`).
+    pub has_invariant_tsc: bool,
+    /// Whether the host reports `RDTSCP` (`CPUID 0x8000_0001 EDX[27]`).
+    pub has_rdtscp: bool,
+    /// Whether the host reports `FSGSBASE` (`CPUID(7, 0) EBX[0]`).
+    pub has_fsgsbase: bool,
+    /// Enabled `XCR0` component mask (`features.xcr0`).
+    pub xcr0_mask: u64,
+    /// [`x86_64_ami_cpu_caps_mask`] of the raw `features`.
+    pub ami_cpu_caps_mask: u64,
+}
+
+/// The `rvisor_infra_ami::cpu_caps` mask of an x86-64 host: bits `0..=7` at exactly the positions
+/// of `X86_SSE4_2`, `X86_AES_NI`, `X86_PCLMULQDQ`, `X86_AVX2`, `X86_AVX512F`, `X86_AVX512_VNNI`,
+/// `X86_AVX512_BF16`, and `X86_AMX_TILE`, decoded from the raw CPUID feature leaves:
+/// - `leaf1_ecx`: `SSE4_2` (bit 20), `AES_NI` (bit 25), `PCLMULQDQ` (bit 1)
+/// - `leaf7_ebx`: `AVX2` (bit 5), `AVX512F` (bit 16)
+/// - `leaf7_ecx`: `AVX512_VNNI` (bit 11)
+/// - `leaf7_1_eax`: `AVX512_BF16` (bit 5)
+/// - `leaf7_edx`: `AMX_TILE` (bit 24)
+///
+/// Every other bit is 0.
+///
+/// Pass the raw host features, not `guest_view()`: this matches `/proc/cpuinfo` `flags` in
+/// `rvisor-infra-ami` to verify the silicon a machine class promises (for example Sapphire Rapids
+/// includes `amx_tile`, which `guest_view()` hides and whose `XFEATURE_MASK_XTILE_DATA` bit is
+/// stripped from `xcr0` by `host_cpu_features()` because Linux omits it until
+/// `arch_prctl(ARCH_REQ_XCOMP_PERM)`).
+pub const fn x86_64_ami_cpu_caps_mask(features: &X86_64CpuFeatures) -> u64 {
+    let mut mask = 0;
+    if features.leaf1_ecx & (1 << 20) != 0 {
+        mask |= ami_caps::X86_SSE4_2;
+    }
+    if features.leaf1_ecx & (1 << 25) != 0 {
+        mask |= ami_caps::X86_AES_NI;
+    }
+    if features.leaf1_ecx & (1 << 1) != 0 {
+        mask |= ami_caps::X86_PCLMULQDQ;
+    }
+    if features.leaf7_ebx & (1 << 5) != 0 {
+        mask |= ami_caps::X86_AVX2;
+    }
+    if features.leaf7_ebx & (1 << 16) != 0 {
+        mask |= ami_caps::X86_AVX512F;
+    }
+    if features.leaf7_ecx & (1 << 11) != 0 {
+        mask |= ami_caps::X86_AVX512_VNNI;
+    }
+    if features.leaf7_1_eax & (1 << 5) != 0 {
+        mask |= ami_caps::X86_AVX512_BF16;
+    }
+    if features.leaf7_edx & (1 << 24) != 0 {
+        mask |= ami_caps::X86_AMX_TILE;
+    }
+    mask
+}
+
+/// Decode `CPUID(1).EBX[15:8]` (`clflush_size`, in 8-byte units) to bytes.
+pub const fn decode_clflush_line_bytes(clflush_size: u8) -> u32 {
+    (clflush_size as u32) * 8
+}
+
+#[cfg(test)]
+mod x86_64_host_info_tests {
+    use super::ami_caps::*;
+    use super::*;
+
+    const X86_BASELINE: u64 = X86_SSE4_2 | X86_AES_NI | X86_PCLMULQDQ | X86_AVX2;
+    const X86_AVX512_AI: u64 = X86_BASELINE | X86_AVX512F | X86_AVX512_VNNI | X86_AVX512_BF16;
+    const X86_ALL: u64 = X86_AVX512_AI | X86_AMX_TILE;
+
+    #[test]
+    fn x86_ami_cap_bits_match_rvisor_infra_ami() {
+        // Canonical values from `rvisor_infra_ami::cpu_caps`.
+        assert_eq!(X86_SSE4_2, 1 << 0);
+        assert_eq!(X86_AES_NI, 1 << 1);
+        assert_eq!(X86_PCLMULQDQ, 1 << 2);
+        assert_eq!(X86_AVX2, 1 << 3);
+        assert_eq!(X86_AVX512F, 1 << 4);
+        assert_eq!(X86_AVX512_VNNI, 1 << 5);
+        assert_eq!(X86_AVX512_BF16, 1 << 6);
+        assert_eq!(X86_AMX_TILE, 1 << 7);
+        assert_eq!(X86_BASELINE, 0x0F);
+        assert_eq!(X86_AVX512_AI, 0x7F);
+        assert_eq!(X86_ALL, 0xFF);
+    }
+
+    #[test]
+    fn x86_ami_mask_is_zero_without_features() {
+        assert_eq!(x86_64_ami_cpu_caps_mask(&X86_64CpuFeatures::default()), 0);
+    }
+
+    #[test]
+    fn x86_ami_mask_maps_each_cpuid_bit() {
+        let cases: [(X86_64CpuFeatures, u64, &str); 8] = [
+            (
+                X86_64CpuFeatures {
+                    leaf1_ecx: 1 << 20,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_SSE4_2,
+                "leaf1_ecx[20] SSE4.2",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf1_ecx: 1 << 25,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_AES_NI,
+                "leaf1_ecx[25] AES-NI",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf1_ecx: 1 << 1,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_PCLMULQDQ,
+                "leaf1_ecx[1] PCLMULQDQ",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf7_ebx: 1 << 5,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_AVX2,
+                "leaf7_ebx[5] AVX2",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf7_ebx: 1 << 16,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_AVX512F,
+                "leaf7_ebx[16] AVX512F",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf7_ecx: 1 << 11,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_AVX512_VNNI,
+                "leaf7_ecx[11] AVX512_VNNI",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf7_1_eax: 1 << 5,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_AVX512_BF16,
+                "leaf7_1_eax[5] AVX512_BF16",
+            ),
+            (
+                X86_64CpuFeatures {
+                    leaf7_edx: 1 << 24,
+                    ..X86_64CpuFeatures::default()
+                },
+                X86_AMX_TILE,
+                "leaf7_edx[24] AMX_TILE",
+            ),
+        ];
+        for (features, want, label) in cases {
+            assert_eq!(x86_64_ami_cpu_caps_mask(&features), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn x86_ami_mask_zen3_zen4_sapphire_rapids() {
+        let zen3 = X86_64CpuFeatures {
+            vendor_id: *b"AuthenticAMD",
+            leaf1_ecx: (1 << 1) | (1 << 20) | (1 << 25) | (1 << 27) | (1 << 28),
+            leaf7_ebx: (1 << 0) | (1 << 5),
+            ext_leaf1_edx: 1 << 27,
+            xcr0: 0x7,
+            ..X86_64CpuFeatures::default()
+        };
+        assert_eq!(x86_64_ami_cpu_caps_mask(&zen3), X86_BASELINE);
+
+        let zen4 = X86_64CpuFeatures {
+            leaf7_ebx: zen3.leaf7_ebx | (1 << 16),
+            leaf7_ecx: 1 << 11,
+            leaf7_1_eax: 1 << 5,
+            xcr0: 0xE7,
+            ..zen3
+        };
+        assert_eq!(x86_64_ami_cpu_caps_mask(&zen4), X86_AVX512_AI);
+
+        let sapphire_rapids = X86_64CpuFeatures {
+            vendor_id: *b"GenuineIntel",
+            leaf7_edx: 1 << 24,
+            ..zen4
+        };
+        assert_eq!(
+            x86_64_ami_cpu_caps_mask(&sapphire_rapids),
+            X86_AVX512_AI | X86_AMX_TILE
+        );
+    }
+
+    #[test]
+    fn x86_ami_mask_uses_raw_features_not_guest_view() {
+        let host = X86_64CpuFeatures {
+            leaf1_ecx: (1 << 1) | (1 << 20) | (1 << 25) | (1 << 27) | (1 << 28),
+            leaf7_ebx: (1 << 5) | (1 << 16),
+            leaf7_ecx: 1 << 11,
+            leaf7_edx: 1 << 24, // AMX_TILE (hidden from guest_view)
+            leaf7_1_eax: 1 << 5,
+            // Linux omits XTILE_DATA from default XCR0; raw mask still reports AMX_TILE.
+            xcr0: 0xE7,
+            ..X86_64CpuFeatures::default()
+        };
+        assert_eq!(x86_64_ami_cpu_caps_mask(&host), X86_ALL);
+        assert_eq!(x86_64_ami_cpu_caps_mask(&host.guest_view()), X86_AVX512_AI);
+    }
+
+    #[test]
+    fn x86_ami_mask_ignores_unrelated_bits() {
+        let used_leaf1_ecx = (1 << 1) | (1 << 20) | (1 << 25);
+        let used_leaf7_ebx = (1 << 5) | (1 << 16);
+        let used_leaf7_ecx = 1 << 11;
+        let used_leaf7_edx = 1 << 24;
+        let used_leaf7_1_eax = 1 << 5;
+        let f = X86_64CpuFeatures {
+            vendor_id: [0xFF; 12],
+            leaf1_ecx: !used_leaf1_ecx,
+            leaf1_edx: u32::MAX,
+            leaf7_ebx: !used_leaf7_ebx,
+            leaf7_ecx: !used_leaf7_ecx,
+            leaf7_edx: !used_leaf7_edx,
+            leaf7_1_eax: !used_leaf7_1_eax,
+            ext_leaf1_ecx: u32::MAX,
+            ext_leaf1_edx: u32::MAX,
+            phys_addr_bits: u8::MAX,
+            virt_addr_bits: u8::MAX,
+            clflush_size: u8::MAX,
+            _pad: u8::MAX,
+            xcr0: u64::MAX,
+            reserved: [u64::MAX; 2],
+        };
+        assert_eq!(x86_64_ami_cpu_caps_mask(&f), 0);
+
+        let all_ones = X86_64CpuFeatures {
+            leaf1_ecx: u32::MAX,
+            leaf1_edx: u32::MAX,
+            leaf7_ebx: u32::MAX,
+            leaf7_ecx: u32::MAX,
+            leaf7_edx: u32::MAX,
+            leaf7_1_eax: u32::MAX,
+            ext_leaf1_ecx: u32::MAX,
+            ext_leaf1_edx: u32::MAX,
+            xcr0: u64::MAX,
+            ..X86_64CpuFeatures::default()
+        };
+        assert_eq!(x86_64_ami_cpu_caps_mask(&all_ones), X86_ALL);
+    }
+
+    #[test]
+    fn clflush_line_bytes_decoding() {
+        assert_eq!(decode_clflush_line_bytes(0), 0);
+        assert_eq!(decode_clflush_line_bytes(1), 8);
+        assert_eq!(decode_clflush_line_bytes(8), 64);
+        assert_eq!(decode_clflush_line_bytes(16), 128);
+        assert_eq!(decode_clflush_line_bytes(u8::MAX), 2040);
     }
 }
