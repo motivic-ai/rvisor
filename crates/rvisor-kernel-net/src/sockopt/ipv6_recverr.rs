@@ -16,7 +16,11 @@ pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errn
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if !target.supports_ipv6_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(if target.supports_ip_opts() {
+            net_errno::ENOPROTOOPT
+        } else {
+            net_errno::EOPNOTSUPP
+        });
     }
     target.options_mut().ipv6_recverr = read_bool_i32(val)?;
     Ok(())
