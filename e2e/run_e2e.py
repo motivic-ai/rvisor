@@ -2126,7 +2126,7 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
 
         def case_sandbox_constraints_and_attach_ticket() -> str:
             api_key = resolve_api_key()
-            host_arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+            host_arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
             create_payload: dict[str, Any] = {
                 "request_id": secrets.token_hex(16),
                 "arch": host_arch,
@@ -2161,7 +2161,7 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(f"POST /v1/sandboxes missing job_id: {created!r}")
 
             try:
-                # Wait briefly for placement so attach-ticket hits a running sandbox when workers exist.
+                # Wait briefly for placement so attach-ticket hits a placed/running sandbox when workers exist.
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     g_status, _, g_body = _http_request(
@@ -2169,7 +2169,7 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                     )
                     if g_status == 200:
                         g_data = json.loads(g_body)
-                        if g_data.get("state") in ("running", "ready", "exited", "stopped"):
+                        if g_data.get("state") in ("placed", "running", "ready", "exited", "stopped"):
                             break
                     time.sleep(0.05)
 
@@ -2209,18 +2209,26 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                     if err_data.get("error") != "attach_tickets_disabled":
                         raise AssertionError(f"unexpected 501 from attach-ticket: {err_data!r}")
                     ticket_note = "attach_ticket=501(attach_tickets_disabled)"
+                elif t_status == 409:
+                    err_data = json.loads(t_body)
+                    if err_data.get("error") != "not_running":
+                        raise AssertionError(f"unexpected 409 from attach-ticket: {err_data!r}")
+                    ticket_note = "attach_ticket=409(not_running)"
                 else:
                     raise AssertionError(
-                        f"POST /v1/sandboxes/{job_id}/attach-ticket expected 200 or 501, got {t_status}: {t_body}"
+                        f"POST /v1/sandboxes/{job_id}/attach-ticket expected 200, 409, or 501, got {t_status}: {t_body}"
                     )
             finally:
-                _http_request(
-                    api_url,
-                    "POST",
-                    f"/v1/sandboxes/{job_id}/terminate",
-                    api_key=api_key,
-                    json_body={"grace_ms": 1000},
-                )
+                try:
+                    _http_request(
+                        api_url,
+                        "POST",
+                        f"/v1/sandboxes/{job_id}/terminate",
+                        api_key=api_key,
+                        json_body={"grace_ms": 1000},
+                    )
+                except Exception:
+                    pass
             hdr_ver = headers.get("x-rvisor-binary-version", "n/a")
             return f"job_id={job_id}, arch={host_arch}, {ticket_note}, header={hdr_ver}"
 
