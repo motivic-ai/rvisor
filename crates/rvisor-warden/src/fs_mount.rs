@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, WaitQueue};
+use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, WaitQueue};
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
     CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
@@ -105,7 +105,8 @@ const CONSOLE_KIND: FileKind = FileKind::CONSOLE;
 const STDIN: u64 = 0;
 const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
-const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+/// Directories the warden creates on the root (when missing) for its own mounts.
+pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
 
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
 /// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
@@ -119,6 +120,7 @@ pub struct SandboxFs {
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
+    guestfs_mount: Handle<Mount>,
     live: bool,
 }
 
@@ -192,6 +194,7 @@ impl SandboxFs {
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
+            guestfs_mount: Handle::INVALID,
             live: true,
         };
 
@@ -275,14 +278,15 @@ impl SandboxFs {
         let tmp = vfs
             .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
             .map_err(fs_err("mount /tmp"))?;
-        vfs.mount_at(
-            thread,
-            ctx,
-            b"/run/rvisor",
-            self.guestfs.filesystem(),
-            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-        )
-        .map_err(fs_err("mount /run/rvisor"))?;
+        self.guestfs_mount = vfs
+            .mount_at(
+                thread,
+                ctx,
+                b"/run/rvisor",
+                self.guestfs.filesystem(),
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            )
+            .map_err(fs_err("mount /run/rvisor"))?;
         self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
         Ok(())
     }
@@ -547,6 +551,7 @@ impl SandboxFs {
             base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
             fds: Arc::downgrade(&self.fd_table),
             base_fds: fd_state(&self.fd_table),
+            guestfs_mount: self.guestfs_mount,
             tmpfs: self
                 .tmpfs
                 .iter()
@@ -603,7 +608,15 @@ impl Drop for SandboxFs {
 /// description and fd flags each fd has), its cwd, root, umask and controlling
 /// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, and
 /// no tmpfs file has been mapped (its pages live in a `FileContent` capture skips).
-/// Not caught: a tmpfs overwrite that keeps its size, status flags set on the
+///
+/// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted so a guest can hold
+/// `/run/rvisor/snapshot` open while triggering a snapshot. Note that open
+/// `/run/rvisor/*` FDs, `/run/rvisor/signal` registrations, and `/run/rvisor/hold`
+/// registrations are **not** yet serialized across snapshot/restore (tracked in
+/// issue #659): restored guests start with a fresh `GuestFs` and observe `EBADF`
+/// on pre-snapshot guestfs FD numbers.
+///
+/// Also not caught: a tmpfs overwrite that keeps its size, status flags set on the
 /// console fds, and writes under `/run/rvisor`.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
@@ -613,6 +626,7 @@ pub struct FsSnapshotGuard {
     base_ctx: Option<FsContextState>,
     fds: Weak<FdTable>,
     base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
+    guestfs_mount: Handle<Mount>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
 }
 
@@ -634,8 +648,28 @@ impl FsSnapshotGuard {
         let (Some(vfs), Some(fds)) = (self.vfs.upgrade(), self.fds.upgrade()) else {
             return Some("the sandbox filesystem is gone");
         };
-        if fd_state(&fds) != self.base_fds {
-            return Some("guest changed its open fds");
+        let cur_fds = fd_state(&fds);
+        if cur_fds != self.base_fds {
+            // Exempt open FDs mounted on `/run/rvisor` so guest-initiated `/run/rvisor/snapshot`
+            // transactions can proceed. These FDs (along with `/run/rvisor/signal` and
+            // `/run/rvisor/hold` state) are not yet serialized across restore (tracked in #659);
+            // restored guests receive `EBADF` on pre-snapshot guestfs FD numbers.
+            let allowed = self.guestfs_mount.is_valid() && {
+                let thread = vfs.quiescence().register();
+                let pin = thread.pin();
+                let filtered: Vec<_> = cur_fds
+                    .into_iter()
+                    .filter(|&(_, file, _)| {
+                        vfs.file_table()
+                            .meta_lockfree(&pin, file)
+                            .is_none_or(|m| m.mount != self.guestfs_mount)
+                    })
+                    .collect();
+                filtered == self.base_fds
+            };
+            if !allowed {
+                return Some("guest changed its open fds");
+            }
         }
         if vfs.fs_contexts().snapshot(self.fs_ctx).ok() != self.base_ctx {
             return Some("guest changed its cwd, root, umask or controlling tty");
@@ -660,6 +694,7 @@ impl FsSnapshotGuard {
             base_ctx: None,
             fds: Weak::new(),
             base_fds: Vec::new(),
+            guestfs_mount: Handle::INVALID,
             tmpfs: Vec::new(),
         }
     }
@@ -768,6 +803,10 @@ impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
     fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
         self.mm()
             .is_ok_and(|mm| FileContentHost::has_dirty_pages(&*mm, fc))
+    }
+
+    fn resident_page_runs(&self, fc: Handle<FileContent>) -> Result<Vec<(u64, u64, bool)>, Errno> {
+        FileContentHost::resident_page_runs(&*self.mm()?, fc)
     }
 
     fn destroy_file_content(

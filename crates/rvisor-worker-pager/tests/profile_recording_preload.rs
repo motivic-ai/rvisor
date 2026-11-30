@@ -12,15 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_FETCH_UNIT, ExtentTree,
-    IndexEnvelope, IndexKind, LeafManifest, LocalDirStore, hash_data,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ExtentTree, IndexEnvelope, IndexKind,
+    LeafManifest, LocalDirStore, hash_data,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
     BlobProfile, BlobProfileKey, BlobProfileRecorder, CacheConfig, HotSetHintIndex, LogicalRange,
     LogicalSpace, PagerBlobStore, PagerCache, PagerClient, PagerClientBlobStore, PagerConfig,
     PagerDaemon, PagerError, ProfileRecordingBlobStore, ProfileTrigger, SandboxRegistration,
-    VerifyMode,
 };
 
 struct TempDir(PathBuf);
@@ -383,13 +382,8 @@ fn function_boot_recording_profile_persistence_tenant_isolation_and_zero_miss_wa
         CountingPagerStore::new(LocalDirStore::open(&store_dir).expect("open w3 backing"));
     let cache3 = PagerCache::open(
         CacheConfig {
-            cache_dir: tmp.path().join("worker3-cache"),
             max_cache_bytes: 32 * 1024 * 1024,
-            max_job_bytes: None,
-            fetch_unit_bytes: DEFAULT_FETCH_UNIT,
-            verify_mode: VerifyMode::Eager,
-            boot_id_override: None,
-            lazy_verify_failure_hook: None,
+            ..CacheConfig::new(tmp.path().join("worker3-cache"))
         },
         Arc::new(counting_w3),
     )
