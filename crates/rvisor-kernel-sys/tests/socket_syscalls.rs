@@ -3710,6 +3710,175 @@ fn stw_preserves_socket_so_rcvtimeo_and_clears_restart_on_partial_sendmsg() {
 }
 
 #[test]
+fn sendmmsg_validates_fd_and_sends_multiple_messages() {
+    const X86_SYS_SENDMMSG: usize = 307;
+    const MMSGHDR_LEN: usize = 64;
+
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 247);
+    let base = GUEST_MEM_BASE + 0x100;
+
+    // 1. vlen == 0 still validates fd (EBADF on closed/bad fd, ENOTSOCK on regular file).
+    assert_eq!(
+        env.syscall(X86_SYS_SENDMMSG, [999, base, 0, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EBADF),
+        "sendmmsg(bad_fd, vlen=0) must return EBADF"
+    );
+    let path_va = base;
+    env.mm.write_bytes(path_va, b"/sendmmsg_file\0");
+    let file_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_OPENAT as usize,
+            [
+                AT_FDCWD as i64 as u64,
+                path_va,
+                u64::from(O_CREAT | O_RDWR),
+                0o644,
+                0,
+                0,
+            ],
+        ),
+        "openat regular file",
+    );
+    assert_eq!(
+        env.syscall(X86_SYS_SENDMMSG, [file_fd, base, 0, 0, 0, 0]),
+        SyscallOutcome::Error(net_errno::ENOTSOCK),
+        "sendmmsg(regular_file, vlen=0) must return ENOTSOCK"
+    );
+
+    // 2. Create AF_UNIX SOCK_DGRAM socketpair; vlen == 0 succeeds with 0.
+    let sv_va = base + 64;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [u64::from(AF_UNIX), SOCK_DGRAM as u64, 0, sv_va, 0, 0],
+        ),
+        "socketpair(AF_UNIX, SOCK_DGRAM)",
+    );
+    let sv = env.mm.read_bytes(sv_va, 8);
+    let tx_fd = u64::from(i32::from_le_bytes(sv[0..4].try_into().unwrap()) as u32);
+    let rx_fd = u64::from(i32::from_le_bytes(sv[4..8].try_into().unwrap()) as u32);
+
+    assert_eq!(
+        env.syscall(X86_SYS_SENDMMSG, [tx_fd, 0, 0, 0, 0, 0]),
+        SyscallOutcome::Return(0),
+        "sendmmsg(valid_socket, vlen=0) must return 0"
+    );
+
+    // 3. Send two datagrams in one sendmmsg call and check msg_len writeback + peer recv.
+    let p0_va = base + 128;
+    let p1_va = base + 160;
+    env.mm.write_bytes(p0_va, b"alpha");
+    env.mm.write_bytes(p1_va, b"beta-two");
+
+    let iov0_va = base + 192;
+    let iov1_va = base + 224;
+    env.mm.write_bytes(
+        iov0_va,
+        &LinuxIovec {
+            iov_base: p0_va,
+            iov_len: 5,
+        }
+        .encode(),
+    );
+    env.mm.write_bytes(
+        iov1_va,
+        &LinuxIovec {
+            iov_base: p1_va,
+            iov_len: 8,
+        }
+        .encode(),
+    );
+
+    let mmsg_va = base + 256;
+    let mh0 = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: iov0_va,
+        msg_iovlen: 1,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    let mh1 = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: iov1_va,
+        msg_iovlen: 1,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    env.mm.write_bytes(mmsg_va, &mh0.encode());
+    env.mm
+        .write_bytes(mmsg_va + LinuxMsgHdr::WIRE_LEN as u64, &[0u8; 8]);
+    env.mm
+        .write_bytes(mmsg_va + MMSGHDR_LEN as u64, &mh1.encode());
+    env.mm.write_bytes(
+        mmsg_va + MMSGHDR_LEN as u64 + LinuxMsgHdr::WIRE_LEN as u64,
+        &[0u8; 8],
+    );
+
+    let sent = expect_ok(
+        env.syscall(X86_SYS_SENDMMSG, [tx_fd, mmsg_va, 2, 0, 0, 0]),
+        "sendmmsg(vlen=2)",
+    );
+    assert_eq!(sent, 2);
+    let len0 = u32::from_le_bytes(
+        env.mm
+            .read_bytes(mmsg_va + LinuxMsgHdr::WIRE_LEN as u64, 4)
+            .try_into()
+            .unwrap(),
+    );
+    let len1 = u32::from_le_bytes(
+        env.mm
+            .read_bytes(
+                mmsg_va + MMSGHDR_LEN as u64 + LinuxMsgHdr::WIRE_LEN as u64,
+                4,
+            )
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(len0, 5);
+    assert_eq!(len1, 8);
+
+    let rx_va = base + 512;
+    let r0 = expect_ok(
+        env.syscall(x86_sys::SYS_RECVFROM as usize, [rx_fd, rx_va, 32, 0, 0, 0]),
+        "recvfrom #1",
+    ) as usize;
+    assert_eq!(&env.mm.read_bytes(rx_va, r0), b"alpha");
+    let r1 = expect_ok(
+        env.syscall(x86_sys::SYS_RECVFROM as usize, [rx_fd, rx_va, 32, 0, 0, 0]),
+        "recvfrom #2",
+    ) as usize;
+    assert_eq!(&env.mm.read_bytes(rx_va, r1), b"beta-two");
+
+    // 4. Partial success: valid first entry followed by an unmapped second entry returns 1.
+    let partial_va = base + 640;
+    env.mm.write_bytes(partial_va, &mh0.encode());
+    env.mm
+        .write_bytes(partial_va + LinuxMsgHdr::WIRE_LEN as u64, &[0u8; 8]);
+    let bad_mh = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: 0xdead_beef,
+        msg_iovlen: 1,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    env.mm
+        .write_bytes(partial_va + MMSGHDR_LEN as u64, &bad_mh.encode());
+    let partial_sent = expect_ok(
+        env.syscall(X86_SYS_SENDMMSG, [tx_fd, partial_va, 2, 0, 0, 0]),
+        "sendmmsg partial success",
+    );
+    assert_eq!(partial_sent, 1);
+
+    env.teardown();
+}
+
+#[test]
 fn epoll_pwait2_timespec_sigmask_stw_and_dual_arch() {
     // 1. Dual-arch dispatch table registration check (nr 441 on both arm64 and x86_64).
     const SYS_EPOLL_PWAIT2_NR: usize = 441;
