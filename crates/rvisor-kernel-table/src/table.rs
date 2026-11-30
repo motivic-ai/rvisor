@@ -40,7 +40,9 @@ use crate::persist::{
 };
 use crate::plain::CachePadded;
 use crate::quiescence::{OnlinePin, QuiescenceDomain, RegisteredThread};
-use crate::storage::{ChunkedArray, MAX_CHUNKS, RegionGuard, StagedChunk, StagedRadix};
+use crate::storage::{
+    ChunkBacking, ChunkedArray, DIRECT_CHUNKS, MAX_CHUNKS, RegionGuard, StagedChunk, StagedRadix,
+};
 
 /// Maximum live (odd) generation a slot may ever hold (`0xFFFF_FFFD`).
 pub const MAX_LIVE_GEN: u32 = u32::MAX - 2;
@@ -186,9 +188,23 @@ pub(crate) trait ColumnChunkOps: Send + Sync {
     /// Allocate chunk `chunk_idx` via [`Host`] and initialize all slots cleanly.
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError>;
 
+    /// Attach a page-aligned sub-slice of a shared per-chunk slab to `chunk_idx`
+    /// and initialize all slots cleanly.
+    fn attach_slab_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), HostError>;
+
+    /// `true` if all-zero bytes are already a valid initial value for this
+    /// column's slots (crate-certified `Plain`/`AtomicRow` or lock column).
+    fn is_zero_fill_init(&self) -> bool;
+
     /// Detach chunk `chunk_idx` from the column spine and return its
-    /// [`HostRegion`] for post-quiescence release.
-    fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion>;
+    /// [`ChunkBacking`] for post-quiescence release.
+    fn detach_chunk(&self, chunk_idx: usize) -> Option<ChunkBacking>;
 
     /// Initialize slot `(chunk_idx, slot_in_chunk)` cleanly to zero on slot
     /// allocation/reuse (never exposing stale or base-image bytes; for atomic
@@ -312,7 +328,7 @@ impl ThreadMag {
 struct PendingChunkRelease {
     chunk_idx: usize,
     retire_epoch: u64,
-    regions: Vec<HostRegion>,
+    _regions: Vec<ChunkBacking>,
 }
 
 struct ColumnSnapshot(Box<[Arc<dyn ColumnChunkOps>]>);
@@ -431,6 +447,11 @@ pub struct Table<K: ObjectKind> {
     snap_ctx: Arc<TableSnapshotCtx>,
     /// Lock-free snapshot of registered columns for hot-path `alloc_draft`.
     columns_snapshot: AtomicPtr<ColumnSnapshot>,
+    /// Bit `i` (`i < DIRECT_CHUNKS`) is set when direct chunk `i` was freshly
+    /// allocated from a zero-filled `Host::alloc_region` with `gen_floor == 0`,
+    /// allowing `alloc_draft` to skip redundant zero-writes on never-used
+    /// (`cur_even == 0`) slots of zero-fill-certified columns.
+    fresh_zero_direct: AtomicU32,
     state: Mutex<TableAllocState>,
     mag_mask: usize,
     mags: Box<[CachePadded<Mutex<ThreadMag>>]>,
@@ -510,6 +531,7 @@ impl<K: ObjectKind> Table<K> {
             headers,
             snap_ctx,
             columns_snapshot: AtomicPtr::new(initial_cols),
+            fresh_zero_direct: AtomicU32::new(0),
             state: Mutex::new(TableAllocState {
                 chunks: Vec::new(),
                 chunk_free: Vec::new(),
@@ -779,16 +801,6 @@ impl<K: ObjectKind> Table<K> {
         let (idx, mag_idx) = self.pop_free_slot(thread)?;
         let (chunk_idx, slot_in_chunk) = self.split_index(idx);
 
-        // Lock-free read of column list: cleanly initialize every registered
-        // column for this slot so reuse never exposes stale or base-image bytes.
-        let cols_ptr = self.columns_snapshot.load(Ordering::Acquire);
-        // SAFETY: `cols_ptr` points to an immutable `ColumnSnapshot` kept alive
-        // until `Table::drop`.
-        let cols = unsafe { &(*cols_ptr).0 };
-        for col in cols.iter() {
-            col.init_slot_zero(chunk_idx, slot_in_chunk);
-        }
-
         let hdr_ptr = self
             .headers
             .slot_ptr_split(chunk_idx, slot_in_chunk)
@@ -800,6 +812,25 @@ impl<K: ObjectKind> Table<K> {
             (cur_even & 1) == 0 && cur_even < RETIRED_GEN,
             "allocated slot {idx} has unexpected generation {cur_even}"
         );
+
+        // Lock-free read of column list: cleanly initialize every registered
+        // column for this slot so reuse never exposes stale or base-image bytes.
+        // For a never-used slot (`cur_even == 0`) in a freshly allocated
+        // zero-filled direct chunk, zero-fill-certified columns are already
+        // zero in the OS zero page — skipping redundant zero writes avoids
+        // faulting untouched column pages at sandbox start-up.
+        let skip_zero_cols = cur_even == 0
+            && chunk_idx < DIRECT_CHUNKS
+            && (self.fresh_zero_direct.load(Ordering::Acquire) & (1u32 << chunk_idx)) != 0;
+        let cols_ptr = self.columns_snapshot.load(Ordering::Acquire);
+        // SAFETY: `cols_ptr` points to an immutable `ColumnSnapshot` kept alive
+        // until `Table::drop`.
+        let cols = unsafe { &(*cols_ptr).0 };
+        for col in cols.iter() {
+            if !(skip_zero_cols && col.is_zero_fill_init()) {
+                col.init_slot_zero(chunk_idx, slot_in_chunk);
+            }
+        }
 
         Ok(DraftSlot {
             table: self,
@@ -1076,6 +1107,10 @@ impl<K: ObjectKind> Table<K> {
         st.chunk_in_flight[chunk_idx] = live_count;
         st.chunk_allocated_since_baseline[chunk_idx] = false;
         st.restored_live_base += live_count as i64;
+        if chunk_idx < DIRECT_CHUNKS {
+            self.fresh_zero_direct
+                .fetch_and(!(1u32 << chunk_idx), Ordering::Release);
+        }
         Ok(region)
     }
 
@@ -1540,10 +1575,10 @@ impl<K: ObjectKind> Table<K> {
         &self,
         chunk_idx: usize,
     ) -> Result<Vec<DirtyPageSlice>, PersistError> {
-        let Some(region) = self.headers.chunk_region(chunk_idx) else {
+        let Some((region, page_offset)) = self.headers.chunk_region_with_offset(chunk_idx) else {
             return Ok(Vec::new());
         };
-        query_region_dirty_pages(region, chunk_idx, |page_off, dst| {
+        query_region_dirty_pages(region, page_offset, chunk_idx, |page_off, dst| {
             self.dump_header_page_bytes(chunk_idx, page_off, dst);
             Ok(())
         })
@@ -1830,6 +1865,7 @@ impl<K: ObjectKind> Table<K> {
             parsed_deltas.push(parsed);
         }
 
+        self.fresh_zero_direct.store(0, Ordering::Release);
         let final_info = parsed_deltas
             .last()
             .map(|d| &d.info)
@@ -1918,6 +1954,7 @@ impl<K: ObjectKind> Table<K> {
         chunk_last_replace: &[Option<usize>],
         upgrade: Option<&dyn TableSchemaUpgrade>,
     ) -> Result<(), PersistError> {
+        self.fresh_zero_direct.store(0, Ordering::Release);
         let final_info = parsed_deltas
             .last()
             .map(|d| &d.info)
@@ -2954,29 +2991,77 @@ impl<K: ObjectKind> Table<K> {
         let gen_floor = st.chunks[chunk_idx].gen_floor;
         debug_assert!((gen_floor & 1) == 0 && gen_floor < RETIRED_GEN);
 
-        // Allocate backing memory in all registered columns BEFORE publishing
-        // header chunk so any resolved handle always sees present column chunks.
+        // Pack the header chunk and all currently registered column chunks into
+        // ONE contiguous page-aligned `Host::alloc_region` slab. Each column
+        // still occupies its own independent 4 KiB pages (preserving per-column
+        // cache-line isolation, CoW granularity, and `dirty_pages` offsets),
+        // while reducing `mmap`/`madvise`/`munmap` syscalls from (1 + N_cols)
+        // to 1 per chunk.
+        let hdr_len = self.headers.chunk_byte_len();
+        let mut total_len = hdr_len;
+        let mut col_slices: Vec<(usize, usize)> = Vec::with_capacity(st.columns.len());
         for col in &st.columns {
-            col.ensure_chunk(chunk_idx)?;
+            let len = col.chunk_byte_len();
+            let offset = total_len;
+            total_len = total_len
+                .checked_add(len)
+                .ok_or(HostError::OutOfMemory)?;
+            col_slices.push((offset, len));
         }
 
-        // Allocate the header chunk via `Host`. A zero `gen_floor` matches the
-        // zero-filled region; a reused chunk index writes its raised floor.
-        if gen_floor == 0 {
-            // SAFETY: a `Header` is one `AtomicU32` generation; zero is generation 0.
-            unsafe { self.headers.ensure_zeroed_chunk(chunk_idx)? };
-        } else {
-            self.headers.ensure_chunk_with(chunk_idx, |hdr_ptr, _| {
-                // SAFETY: `hdr_ptr` points to freshly allocated unshared memory.
-                unsafe {
-                    ptr::write(
-                        hdr_ptr,
-                        Header {
-                            generation: AtomicU32::new(gen_floor),
-                        },
-                    );
+        let slab_region = host().alloc_region(total_len)?;
+        let slab = Arc::new(RegionGuard::new(slab_region));
+
+        // Attach backing memory in all registered columns BEFORE publishing the
+        // header chunk so any resolved handle always sees present column chunks.
+        for (i, (col, &(offset, len))) in st.columns.iter().zip(&col_slices).enumerate() {
+            if let Err(err) = col.attach_slab_chunk(chunk_idx, Arc::clone(&slab), offset, len) {
+                for prev in &st.columns[..i] {
+                    let _ = prev.detach_chunk(chunk_idx);
                 }
-            })?;
+                return Err(err);
+            }
+        }
+
+        // Attach the header chunk at byte offset 0 of the slab. A zero
+        // `gen_floor` matches the zero-filled region; a reused chunk index
+        // writes its raised floor.
+        let hdr_res = if gen_floor == 0 {
+            // SAFETY: a `Header` is one `AtomicU32` generation; zero is generation 0.
+            unsafe {
+                self.headers
+                    .attach_slab_zeroed_chunk(chunk_idx, Arc::clone(&slab), 0, hdr_len)
+            }
+        } else {
+            self.headers
+                .attach_slab_chunk_with(chunk_idx, Arc::clone(&slab), 0, hdr_len, |hdr_ptr, _| {
+                    // SAFETY: `hdr_ptr` points to freshly allocated unshared memory.
+                    unsafe {
+                        ptr::write(
+                            hdr_ptr,
+                            Header {
+                                generation: AtomicU32::new(gen_floor),
+                            },
+                        );
+                    }
+                })
+        };
+        if let Err(err) = hdr_res {
+            for col in &st.columns {
+                let _ = col.detach_chunk(chunk_idx);
+            }
+            return Err(err);
+        }
+        drop(slab);
+
+        if chunk_idx < DIRECT_CHUNKS {
+            if gen_floor == 0 && host().alloc_region_zero_filled() {
+                self.fresh_zero_direct
+                    .fetch_or(1u32 << chunk_idx, Ordering::Release);
+            } else {
+                self.fresh_zero_direct
+                    .fetch_and(!(1u32 << chunk_idx), Ordering::Release);
+            }
         }
 
         let base_row = (chunk_idx as u32) << self.chunk_shift;
@@ -3107,6 +3192,11 @@ impl<K: ObjectKind> Table<K> {
         st.chunks[chunk_idx].state = ChunkState::Releasing;
         st.chunk_free[chunk_idx].clear();
 
+        if chunk_idx < DIRECT_CHUNKS {
+            self.fresh_zero_direct
+                .fetch_and(!(1u32 << chunk_idx), Ordering::Release);
+        }
+
         let mut regions = Vec::with_capacity(1 + st.columns.len());
         if let Some(hdr_reg) = self.headers.detach_chunk(chunk_idx) {
             regions.push(hdr_reg);
@@ -3121,7 +3211,7 @@ impl<K: ObjectKind> Table<K> {
         st.pending_releases.push(PendingChunkRelease {
             chunk_idx,
             retire_epoch,
-            regions,
+            _regions: regions,
         });
     }
 
@@ -3136,10 +3226,12 @@ impl<K: ObjectKind> Table<K> {
         while i < st.pending_releases.len() {
             if st.pending_releases[i].retire_epoch <= safe {
                 let rel = st.pending_releases.swap_remove(i);
-                for reg in rel.regions {
-                    let _ = host().release_region(reg.id);
-                }
-                let entry = &mut st.chunks[rel.chunk_idx];
+                let chunk_idx = rel.chunk_idx;
+                // Dropping `rel.regions` releases standalone owned regions and
+                // drops shared slab `Arc<RegionGuard>` handles (releasing each
+                // slab's underlying `HostRegion` once).
+                drop(rel);
+                let entry = &mut st.chunks[chunk_idx];
                 if entry.gen_floor >= RETIRED_GEN || entry.retired_count == self.chunk_len {
                     entry.state = ChunkState::Retired;
                 } else {
@@ -3152,6 +3244,16 @@ impl<K: ObjectKind> Table<K> {
     }
 
     fn abort_draft_slot(&self, mag_idx: usize, index: u32) {
+        let (chunk_idx, slot_in_chunk) = self.split_index(index);
+        // Re-zero columns on draft abort so an aborted never-published slot
+        // (`cur_even == 0`) cannot leave dirty bytes for the next `alloc_draft`.
+        let cols_ptr = self.columns_snapshot.load(Ordering::Acquire);
+        // SAFETY: `cols_ptr` points to an immutable `ColumnSnapshot` kept alive
+        // until `Table::drop`.
+        let cols = unsafe { &(*cols_ptr).0 };
+        for col in cols.iter() {
+            col.init_slot_zero(chunk_idx, slot_in_chunk);
+        }
         let mut mag = self.mags[mag_idx].lock().unwrap_or_else(|e| e.into_inner());
         mag.live_delta -= 1;
         mag.free.push(index);
@@ -3236,14 +3338,7 @@ impl<K: ObjectKind> Drop for Table<K> {
                 drop(Box::from_raw(ptr));
             }
         }
-        let Some(h) = rvisor_kernel_core::try_host() else {
-            return;
-        };
-        for rel in st.pending_releases.drain(..) {
-            for reg in rel.regions {
-                let _ = h.release_region(reg.id);
-            }
-        }
+        st.pending_releases.clear();
     }
 }
 
