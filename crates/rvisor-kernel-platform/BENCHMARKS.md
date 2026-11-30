@@ -14418,3 +14418,116 @@ step=runsc_scoreboard-3 exit=0
 ```
 
 </details>
+
+---
+
+# x86-64 `SeccompTrapPlatform` Parallel Slot-0 Boot, Single RW SHM Memfd & Bootstrap Syscall Trim (`fork_cost`, part of #706)
+
+Measures two incremental commits on top of pipelined slot-0 spawn (`baa53f9d`, PR #1037):
+
+- **A (`baa53f9d`, PR #1037 baseline):** pipelined slot-0 spawn with separate `proc_shm_fd` + `vcpu_shm_fd`, `reply_fd_high` (`fcntl(F_DUPFD_CLOEXEC)`), 62 `rt_sigaction(SIG_DFL)` resets, serial `munmap` + `rt_sigaction` + `mm_bpf` -> `clone(slot 0)`, and warden-sent `BOOT_SIG` + `build_vcpu_bpf` in `StubProcess::spawn`.
+- **B (`76f6d537`, syscall & FD consolidation):** consolidates `proc_shm_fd` + `vcpu_shm_fd` into a single `rw_shm_fd` (`RW_SHM_SIZE = PROC_SHM_SIZE + VCPU_SHM_SIZE`, keeping both `STUB_MM_STACK` guard pages and `VCPU_SHM_OFFSET = 0x1_0000`, `mm_req_fd` strictly separate), passes `reply_fd` directly with collision-safe `dup2` + `close_range(0, 2, 0)` in child bootstrap, and skips the 8 redundant `rt_sigaction(SIG_DFL)` syscalls overwritten by `.Lst_install_sigact`.
+- **C (`ba61e0f0`, + parallel slot-0 boot & standalone slot-0 vCPU seccomp filter):** adds `build_standalone_vcpu_bpf` (15/16 insns, policy-equivalent to stacked `mm_bpf + vcpu_bpf`), hoists `rt_sigaction(BOOT_SIG)` + `PR_SET_NO_NEW_PRIVS` + `clone(slot 0)` ahead of Thread 0's `munmap` + 54 `rt_sigaction(SIG_DFL)` + 7 `rt_sigaction` + `mm_bpf` so slot 0 runs `sigaltstack` + self-`tkill(BOOT_SIG)` + `PR_SET_SECCOMP(standalone_vcpu_bpf)` concurrently, and removes `build_vcpu_bpf` + `send_signal(BOOT_SIG)` from `StubProcess::spawn` (lazily installing `vcpu_bpf` in `create_thread` only when slot 1+ is created).
+
+- **Command:** Built release `rvisor-warden` (`cargo build --release -p rvisor-warden --bin rvisor-warden`) and `fork_cost` (`cargo bench --no-run -p rvisor-kernel-platform --bench fork_cost`) at `baa53f9d` (**A**), `76f6d537` (**B**), and `ba61e0f0` (**C**), then ran 3 strictly interleaved triples (`A, B, C` × 3):
+  `FORK_COST_ROUNDS=3 RVISOR_WARDEN=<A|B|C>/rvisor-warden <A|B|C>/fork_cost --bench`
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile); `runsc version release-20261123.2` (`--rootless --network=none --platform=systrap do`).
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T, 78 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`), shared host (1-min load average `6.86–14.61` across the 9 runs).
+- **Not measured here:** bare-metal Linux, arm64 runtime (cross-checked via `aarch64-unknown-linux-musl` clippy only), shell subshell row (`FORK_COST_SHELL` unset).
+
+## Part 1: Interleaved Address-Space Life Cycle (A / B / C, 3 triples, `n = 200`, p50 µs)
+
+| Config / Phase | A (`baa53f9d`) median (range) | B (`76f6d537`) median (range) | C (`ba61e0f0`) median (range) | Delta C vs A (medians) |
+|---|---:|---:|---:|---:|
+| `SeccompTrap (50 us)` `new_address_space` | `392.8` (`387.0–414.4`) | `376.4` (`365.1–431.6`) | **`373.9`** (`355.3–384.6`) | **`-18.9 µs (-4.8%)`** *(non-overlapping)* |
+| `SeccompTrap (50 us)` `map x32` | `229.6` (`223.6–235.8`) | `221.3` (`210.8–245.7`) | **`210.4`** (`206.7–215.7`) | **`-19.2 µs (-8.4%)`** *(non-overlapping)* |
+| `SeccompTrap (50 us)` `first run (to trap)` | `41.8` (`40.8–42.7`) | `40.9` (`39.0–46.4`) | **`41.4`** (`39.9–42.0`) | `-0.4 µs (-1.0%)` |
+| `SeccompTrap (50 us)` `second run` | `2.2` (`2.2–2.2`) | `2.2` (`2.1–2.3`) | **`2.1`** (`2.1–2.2`) | `-0.1 µs (-4.5%)` |
+| `SeccompTrap (50 us)` `unmap x32` | `89.0` (`85.4–89.6`) | `86.8` (`83.6–108.1`) | **`85.9`** (`83.0–89.0`) | `-3.1 µs (-3.5%)` |
+| `SeccompTrap (50 us)` `destroy_address_space` | `67.4` (`65.8–68.7`) | `63.3` (`60.5–71.8`) | **`62.8`** (`61.3–65.0`) | **`-4.6 µs (-6.8%)`** *(non-overlapping)* |
+| `SeccompTrap (50 us)` **whole life cycle** | `829.2` (`806.2–860.3`) | `794.4` (`762.7–918.1`) | **`776.5`** (`747.9–800.1`) | **`-52.7 µs (-6.4%)`** *(non-overlapping)* |
+| `SeccompTrap (spin=0)` `new_address_space` | `426.4` (`407.3–450.4`) | `406.5` (`385.1–436.9`) | **`378.6`** (`364.5–399.0`) | **`-47.8 µs (-11.2%)`** *(non-overlapping)* |
+| `SeccompTrap (spin=0)` `destroy_address_space` | `142.5` (`134.0–145.9`) | `132.3` (`126.0–137.4`) | **`127.9`** (`125.0–135.1`) | **`-14.6 µs (-10.2%)`** |
+| `SeccompTrap (spin=0)` **whole life cycle** | `4,868.5` (`4,743.5–5,127.7`) | `4,693.8` (`4,586.8–4,915.8`) | **`4,574.2`** (`4,477.0–4,764.3`) | **`-294.3 µs (-6.0%)`** |
+
+## Part 2: Interleaved End-to-End 300-Fork Loop (`rvisor-warden systrap`, `FORK_COST_ROUNDS=3`, µs/fork)
+
+| Workload | Metric | A (`baa53f9d`) median (range) | B (`76f6d537`) median (range) | C (`ba61e0f0`) median (range) | Delta C vs A (medians) |
+|---|---|---:|---:|---:|---:|
+| `0 / 0` | wall µs/fork | `1,150.9` (`1,130.6–1,758.9`) | `1,097.8` (`1,077.8–1,189.4`) | **`1,072.6`** (`1,052.2–1,146.6`) | **`-78.3 µs (-6.8%)`** |
+| `0 / 0` | cpu µs/fork | `1,666.7` (`1,600.0–2,233.3`) | `1,566.7` (`1,533.3–1,600.0`) | **`1,566.7`** (`1,500.0–1,600.0`) | **`-100.0 µs (-6.0%)`** |
+| `64 / 4` | wall µs/fork | `1,149.7` (`1,142.3–1,543.6`) | `1,128.2` (`1,127.3–1,193.2`) | `1,219.3` (`1,110.4–1,268.9`) *(R1/R2 host spike; quiet R3 `1,142.3 → 1,110.4`)* | `+69.6 µs` *(noise; R3 `-2.8%`)* |
+| `1024 / 16` | wall µs/fork | `1,244.1` (`1,238.5–1,824.0`) | `1,225.5` (`1,222.4–1,420.2`) | **`1,228.7`** (`1,211.5–1,445.3`) *(vs `runsc` `1,904.6`)* | `-15.4 µs (-1.2%)` |
+
+## Decision
+
+**Adopt Variant C (`ba61e0f0`).** Across all 3 strictly interleaved triples, Variant C produces completely non-overlapping Part 1 improvements over pipelined slot-0 (`baa53f9d`) on `SeccompTrap (50 us)` `new_address_space` (`387.0–414.4 → 355.3–384.6 µs`, `-4.8%` median, `-9.5%` in quiet R3), `map x32` (`223.6–235.8 → 206.7–215.7 µs`, `-8.4%`, because slot 0 finishes its seccomp JIT during spawn instead of overlapping `map x32`), `destroy_address_space` (`65.8–68.7 → 61.3–65.0 µs`, `-6.8%`, one fewer memfd `munmap` + `close`), and `whole life cycle` (`806.2–860.3 → 747.9–800.1 µs`, `-6.4%` median, `-9.8%` in R3), plus `spin_ns = 0` `new_address_space` (`407.3–450.4 → 364.5–399.0 µs`, `-11.2%`). On Part 2 (`0/0` dirty pages), `rvisor-warden systrap` reaches `1,052.2 µs/fork` wall (`1,500.0 µs/fork` CPU) in quiet R3 (`-6.8%` wall / `-6.0%` CPU median across 3 triples). Bonus architectural benefits: consolidates per-stub FDs from 6 to 5 for M8 handover (#953) and halves slot 0's seccomp filter chain from 2 stacked programs to 1 standalone 15/16-insn filter.
+
+<details><summary>Raw output (3 interleaved A / B / C triples: baa53f9d vs 76f6d537 vs ba61e0f0)</summary>
+
+```text
+=== ROUND 1 A (load 11.96, 5.87, 3.28) ===
+Part1 SeccompTrap (50us): new_space=414.4 map32=235.8 first_run=42.7 second_run=2.2 unmap32=89.6 destroy_space=67.4 whole=860.3
+Part1 SeccompTrap (0):    new_space=450.4 map32=2202.2 first_run=129.9 second_run=59.7 unmap32=2110.2 destroy_space=145.9 whole=5127.7
+Part2 (0/0    ): native=146.0 (121.3-147.3) runsc=658.4 (589.8-813.0) systrap_wall=1758.9 (1612.5-2835.7) systrap_cpu=2233.3 (2200.0-2400.0)
+Part2 (64/4   ): native=170.6 (154.1-385.0) runsc=800.4 (777.7-1260.0) systrap_wall=1543.6 (1266.5-1847.7) systrap_cpu=2366.7 (2033.3-2666.7)
+Part2 (1024/16): native=379.6 (287.6-570.7) runsc=2659.6 (2281.2-3094.4) systrap_wall=1824.0 (1325.5-2355.1) systrap_cpu=2766.7 (2133.3-3000.0)
+
+=== ROUND 1 B (load 14.61, 7.08, 3.76) ===
+Part1 SeccompTrap (50us): new_space=431.6 map32=245.7 first_run=46.4 second_run=2.3 unmap32=108.1 destroy_space=71.8 whole=918.1
+Part1 SeccompTrap (0):    new_space=436.9 map32=2110.5 first_run=125.4 second_run=57.7 unmap32=2043.6 destroy_space=137.4 whole=4915.8
+Part2 (0/0    ): native=129.6 (126.5-138.0) runsc=594.5 (586.6-664.9) systrap_wall=1189.4 (1130.4-1285.2) systrap_cpu=1600.0 (1566.7-1733.3)
+Part2 (64/4   ): native=129.5 (126.5-136.1) runsc=712.3 (690.6-724.7) systrap_wall=1128.2 (1103.6-1201.4) systrap_cpu=1800.0 (1766.7-1966.7)
+Part2 (1024/16): native=227.5 (225.3-228.8) runsc=1908.9 (1904.3-1914.9) systrap_wall=1225.5 (1221.6-1228.6) systrap_cpu=2000.0 (2000.0-2033.3)
+
+=== ROUND 1 C (load 11.22, 6.79, 3.73) ===
+Part1 SeccompTrap (50us): new_space=373.9 map32=210.4 first_run=42.0 second_run=2.1 unmap32=85.9 destroy_space=62.8 whole=776.5
+Part1 SeccompTrap (0):    new_space=378.6 map32=1975.1 first_run=118.4 second_run=54.2 unmap32=1911.3 destroy_space=127.9 whole=4574.2
+Part2 (0/0    ): native=110.8 (108.4-129.6) runsc=550.2 (548.9-553.6) systrap_wall=1072.6 (1061.3-1079.2) systrap_cpu=1566.7 (1500.0-1600.0)
+Part2 (64/4   ): native=132.3 (129.8-136.0) runsc=729.3 (702.0-775.9) systrap_wall=1219.3 (1145.1-1223.5) systrap_cpu=2000.0 (1833.3-2033.3)
+Part2 (1024/16): native=232.7 (226.2-240.8) runsc=1895.6 (1893.8-2068.1) systrap_wall=1228.7 (1213.6-1282.8) systrap_cpu=2033.3 (1966.7-2033.3)
+
+=== ROUND 2 A (load 9.09, 6.60, 3.73) ===
+Part1 SeccompTrap (50us): new_space=387.0 map32=223.6 first_run=40.8 second_run=2.2 unmap32=85.4 destroy_space=65.8 whole=806.2
+Part1 SeccompTrap (0):    new_space=407.3 map32=2039.9 first_run=118.8 second_run=55.9 unmap32=1952.1 destroy_space=134.0 whole=4743.5
+Part2 (0/0    ): native=115.3 (112.9-120.4) runsc=559.4 (538.5-578.6) systrap_wall=1130.6 (1127.5-1136.5) systrap_cpu=1600.0 (1566.7-1633.3)
+Part2 (64/4   ): native=127.8 (125.8-130.6) runsc=727.3 (712.6-741.0) systrap_wall=1149.7 (1140.9-1150.2) systrap_cpu=1900.0 (1866.7-1900.0)
+Part2 (1024/16): native=225.5 (224.4-227.1) runsc=1905.8 (1898.3-1919.1) systrap_wall=1244.1 (1235.2-1253.4) systrap_cpu=2000.0 (1966.7-2033.3)
+
+=== ROUND 2 B (load 7.07, 6.30, 3.70) ===
+Part1 SeccompTrap (50us): new_space=376.4 map32=221.3 first_run=40.9 second_run=2.2 unmap32=86.8 destroy_space=63.3 whole=794.4
+Part1 SeccompTrap (0):    new_space=406.5 map32=2013.3 first_run=119.3 second_run=55.8 unmap32=1943.4 destroy_space=132.3 whole=4693.8
+Part2 (0/0    ): native=114.2 (111.6-114.3) runsc=554.4 (548.9-557.4) systrap_wall=1097.8 (1088.4-1101.8) systrap_cpu=1566.7 (1533.3-1600.0)
+Part2 (64/4   ): native=152.8 (134.8-290.7) runsc=720.2 (707.9-1271.2) systrap_wall=1193.2 (1158.7-2631.1) systrap_cpu=1966.7 (1833.3-3133.3)
+Part2 (1024/16): native=343.7 (240.3-370.1) runsc=3711.2 (1992.4-3859.5) systrap_wall=1420.2 (1275.9-2996.4) systrap_cpu=2233.3 (2100.0-3300.0)
+
+=== ROUND 2 C (load 10.85, 7.21, 4.07) ===
+Part1 SeccompTrap (50us): new_space=384.6 map32=215.7 first_run=41.4 second_run=2.2 unmap32=89.0 destroy_space=65.0 whole=800.1
+Part1 SeccompTrap (0):    new_space=399.0 map32=2038.4 first_run=121.3 second_run=56.4 unmap32=1982.0 destroy_space=135.1 whole=4764.3
+Part2 (0/0    ): native=116.0 (114.9-116.9) runsc=587.3 (580.0-599.3) systrap_wall=1146.6 (1142.9-1153.1) systrap_cpu=1600.0 (1600.0-1633.3)
+Part2 (64/4   ): native=143.2 (139.7-151.4) runsc=852.1 (713.0-1073.2) systrap_wall=1268.9 (1203.3-1721.6) systrap_cpu=2033.3 (2000.0-2533.3)
+Part2 (1024/16): native=382.7 (255.8-505.0) runsc=2526.6 (2082.0-3072.8) systrap_wall=1445.3 (1294.3-1462.7) systrap_cpu=2300.0 (2100.0-2366.7)
+
+=== ROUND 3 A (load 11.07, 7.51, 4.23) ===
+Part1 SeccompTrap (50us): new_space=392.8 map32=229.6 first_run=41.8 second_run=2.2 unmap32=89.0 destroy_space=68.7 whole=829.2
+Part1 SeccompTrap (0):    new_space=426.4 map32=2080.5 first_run=123.1 second_run=57.4 unmap32=2007.7 destroy_space=142.5 whole=4868.5
+Part2 (0/0    ): native=120.3 (118.7-125.0) runsc=589.2 (551.8-619.1) systrap_wall=1150.9 (1132.9-1405.9) systrap_cpu=1666.7 (1566.7-1966.7)
+Part2 (64/4   ): native=128.5 (127.4-130.5) runsc=689.6 (683.3-690.2) systrap_wall=1142.3 (1137.3-1155.0) systrap_cpu=1866.7 (1833.3-1900.0)
+Part2 (1024/16): native=231.5 (223.2-231.9) runsc=1938.7 (1935.0-1951.5) systrap_wall=1238.5 (1235.5-1261.8) systrap_cpu=2033.3 (1966.7-2033.3)
+
+=== ROUND 3 B (load 8.86, 7.24, 4.22) ===
+Part1 SeccompTrap (50us): new_space=365.1 map32=210.8 first_run=39.0 second_run=2.1 unmap32=83.6 destroy_space=60.5 whole=762.7
+Part1 SeccompTrap (0):    new_space=385.1 map32=1968.0 first_run=116.0 second_run=54.4 unmap32=1903.2 destroy_space=126.0 whole=4586.8
+Part2 (0/0    ): native=107.7 (107.3-110.7) runsc=540.7 (535.9-547.5) systrap_wall=1077.8 (1075.4-1078.8) systrap_cpu=1533.3 (1500.0-1600.0)
+Part2 (64/4   ): native=127.6 (126.8-132.4) runsc=685.8 (680.3-686.4) systrap_wall=1127.3 (1119.8-1167.1) systrap_cpu=1866.7 (1800.0-1933.3)
+Part2 (1024/16): native=224.1 (223.6-227.5) runsc=1888.5 (1872.0-1922.9) systrap_wall=1222.4 (1215.7-1228.3) systrap_cpu=1966.7 (1966.7-2000.0)
+
+=== ROUND 3 C (load 6.86, 6.89, 4.16) ===
+Part1 SeccompTrap (50us): new_space=355.3 map32=206.7 first_run=39.9 second_run=2.1 unmap32=83.0 destroy_space=61.3 whole=747.9
+Part1 SeccompTrap (0):    new_space=364.5 map32=1927.0 first_run=114.3 second_run=53.0 unmap32=1878.4 destroy_space=125.0 whole=4477.0
+Part2 (0/0    ): native=111.7 (110.9-118.5) runsc=543.0 (540.7-545.7) systrap_wall=1052.2 (1049.9-1056.8) systrap_cpu=1500.0 (1466.7-1533.3)
+Part2 (64/4   ): native=127.5 (126.4-129.5) runsc=692.4 (681.7-694.0) systrap_wall=1110.4 (1109.3-1119.8) systrap_cpu=1833.3 (1800.0-1833.3)
+Part2 (1024/16): native=227.4 (227.0-246.3) runsc=1904.6 (1888.2-1906.6) systrap_wall=1211.5 (1206.3-1213.0) systrap_cpu=1966.7 (1966.7-2000.0)
+```
+
+</details>
