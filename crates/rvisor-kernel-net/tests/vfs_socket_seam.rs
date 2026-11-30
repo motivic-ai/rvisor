@@ -2440,3 +2440,84 @@ fn epoll_registry_wakes_on_tcp_rx_peer_close_on_clone_unix_and_netlink() {
     }
     let _ = &mut main_task;
 }
+
+#[test]
+fn tcp_connect_to_refused_port_never_returns_ok() {
+    let sb = TestSandbox::new(9001);
+
+    // 1. Synchronous loopback refusal: connect() to an unlistening localhost port
+    //    transitions the socket straight to Closed (with SO_ERROR = ECONNREFUSED)
+    //    before connect_with_creds inspects tcp_state(). It must return ECONNREFUSED,
+    //    not Ok(()).
+    let lo_cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    assert_eq!(
+        sb.net.connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            lo_cli,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 44_444),
+        ),
+        Err(net_errno::ECONNREFUSED),
+        "loopback connect to closed port must fail with ECONNREFUSED, not Ok(())"
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, lo_cli).unwrap();
+
+    // 2. Concurrent external refusal: the RX pump delivers the peer's RST|ACK right
+    //    after maybe_wake_tx() flushes the SYN and before connect_with_creds reads
+    //    tcp_state(). This models the race observed in worker_net where connect()
+    //    returned 0 and the subsequent write() failed with ECONNREFUSED.
+    let peer = NetSubsystem::new_default(SandboxId::new(1, 9002));
+    let peer_ip = peer.stack().identity().ipv6_addr;
+    let net_cb = Arc::clone(&sb.net);
+    let peer_cb = Arc::clone(&peer);
+    sb.net.set_tx_waker(Some(Arc::new(move || {
+        let mut to_peer = VecTxSink::new();
+        if net_cb.drain_nic_tx(&mut to_peer) == 0 {
+            return;
+        }
+        let req_batch: Vec<_> = to_peer
+            .frames
+            .iter()
+            .map(|f| (f.meta, f.bytes.as_slice()))
+            .collect();
+        peer_cb.process_nic_rx(&req_batch);
+        let mut replies = VecTxSink::new();
+        if peer_cb.drain_nic_tx(&mut replies) > 0 {
+            let reply_batch: Vec<_> = replies
+                .frames
+                .iter()
+                .map(|f| (f.meta, f.bytes.as_slice()))
+                .collect();
+            net_cb.process_nic_rx(&reply_batch);
+        }
+    })));
+
+    let ext_cli = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.net.connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ext_cli,
+            &LinuxSockAddr::Inet6(peer_ip, 9_999, 0, 0),
+        ),
+        Err(net_errno::ECONNREFUSED),
+        "external connect refused by peer RST before state check must fail with ECONNREFUSED"
+    );
+    sb.net.set_tx_waker(None);
+    sb.vfs.close(&sb.thread, &sb.fds, ext_cli).unwrap();
+}
