@@ -196,17 +196,36 @@ fn sanitize_component(field: &'static str, raw: &str) -> Result<String, ServiceD
 ///   (trimming trailing `-` so `--` never precedes the hash) and appends
 ///   `-{6 lowercase hex digits of SHA-256("tenant\0env\0app\0member")}`.
 pub fn format_service_label(spec: &ServiceUrlSpec<'_>) -> Result<String, ServiceDomainError> {
-    let tenant = sanitize_component("tenant", spec.tenant)?;
-    let env = match spec.env {
+    format_service_label_parts(spec.tenant, spec.env, spec.app, Some(spec.member))
+}
+
+/// Shared canonical single-label formatter backing both [`format_service_label`] and
+/// [`crate::proxy_tier::derive_service_label`].
+///
+/// Formats `tenant--[env--]app[--member]` and applies the same `<= 63`-byte SHA-256
+/// truncation rule (`<prefix<=56>-<6-hex>`) when the joined label exceeds 63 bytes.
+pub(crate) fn format_service_label_parts(
+    tenant: &str,
+    env: Option<&str>,
+    app: &str,
+    member: Option<&str>,
+) -> Result<String, ServiceDomainError> {
+    let tenant = sanitize_component("tenant", tenant)?;
+    let env = match env {
         Some(raw_env) => Some(sanitize_component("env", raw_env)?),
         None => None,
     };
-    let app = sanitize_component("app", spec.app)?;
-    let member = sanitize_component("member", spec.member)?;
+    let app = sanitize_component("app", app)?;
+    let member = match member {
+        Some(raw_member) => Some(sanitize_component("member", raw_member)?),
+        None => None,
+    };
 
-    let joined = match &env {
-        Some(e) => format!("{tenant}--{e}--{app}--{member}"),
-        None => format!("{tenant}--{app}--{member}"),
+    let joined = match (&env, &member) {
+        (Some(e), Some(m)) => format!("{tenant}--{e}--{app}--{m}"),
+        (None, Some(m)) => format!("{tenant}--{app}--{m}"),
+        (Some(e), None) => format!("{tenant}--{e}--{app}"),
+        (None, None) => format!("{tenant}--{app}"),
     };
 
     if joined.len() <= MAX_DNS_LABEL_LEN {
@@ -214,10 +233,11 @@ pub fn format_service_label(spec: &ServiceUrlSpec<'_>) -> Result<String, Service
         return Ok(joined);
     }
 
-    // Canonical tuple: "tenant\0env\0app\0member" (empty env represents None; Some("") is rejected).
+    // Canonical tuple: "tenant\0env\0app\0member" (empty env/member represents None; Some("") is rejected).
     let canonical = format!(
-        "{tenant}\0{}\0{app}\0{member}",
-        env.as_deref().unwrap_or("")
+        "{tenant}\0{}\0{app}\0{}",
+        env.as_deref().unwrap_or(""),
+        member.as_deref().unwrap_or(""),
     );
     let hash = digest(&SHA256, canonical.as_bytes());
     let hash6 = hex_lower(&hash.as_ref()[..3]);

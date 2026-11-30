@@ -244,11 +244,15 @@ impl HttpTransport {
             "close"
         };
         let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, connection);
+        let idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
+            || extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
 
         if self.keep_alive
-            && let Some(pooled) = self.take_pooled()
+            && let Some(pooled) = self.take_pooled(!idempotent)
         {
-            match self.exchange(pooled, method, &req_bytes, true) {
+            match self.exchange(pooled, method, &req_bytes, idempotent) {
                 Ok(resp) => return Ok(resp),
                 Err(ExchangeError::RetryableStale) => {
                     // Server closed the idle keep-alive socket before processing this request.
@@ -342,9 +346,13 @@ impl HttpTransport {
         buf
     }
 
-    fn take_pooled(&self) -> Option<BufReader<TcpStream>> {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pop()
+    fn take_pooled(&self, skip_closed: bool) -> Option<BufReader<TcpStream>> {
+        loop {
+            let reader = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+            if !skip_closed || !closed_by_peer(reader.get_ref()) {
+                return Some(reader);
+            }
+        }
     }
 
     fn return_pooled(&self, reader: BufReader<TcpStream>) {
@@ -405,16 +413,16 @@ impl HttpTransport {
         mut reader: BufReader<TcpStream>,
         method: &str,
         req_bytes: &[u8],
-        reused: bool,
+        retryable: bool,
     ) -> std::result::Result<HttpResponse, ExchangeError> {
         if let Err(err) = reader.get_mut().write_all(req_bytes) {
-            if reused && is_stale_socket_err(&err) {
+            if retryable && is_stale_socket_err(&err) {
                 return Err(ExchangeError::RetryableStale);
             }
             return Err(ExchangeError::Fatal(Error::Transport(err)));
         }
 
-        let (resp, can_reuse) = read_http_response(&mut reader, method, reused)?;
+        let (resp, can_reuse) = read_http_response(&mut reader, method, retryable)?;
         if can_reuse {
             self.return_pooled(reader);
         }
@@ -425,6 +433,15 @@ impl HttpTransport {
 enum ExchangeError {
     RetryableStale,
     Fatal(Error),
+}
+
+fn closed_by_peer(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let pending =
+        !matches!(stream.peek(&mut [0u8; 1]), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock);
+    stream.set_nonblocking(false).is_err() || pending
 }
 
 fn is_stale_socket_err(err: &io::Error) -> bool {
@@ -476,7 +493,7 @@ fn read_exact_incremental<R: BufRead>(
 fn read_http_response<R: BufRead>(
     reader: &mut R,
     method: &str,
-    reused: bool,
+    retryable: bool,
 ) -> std::result::Result<(HttpResponse, bool), ExchangeError> {
     let mut line = Vec::with_capacity(128);
     let mut first_read = true;
@@ -487,14 +504,14 @@ fn read_http_response<R: BufRead>(
         let n = match read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES) {
             Ok(n) => n,
             Err(err) => {
-                if first_read && reused && is_stale_socket_err(&err) {
+                if first_read && retryable && is_stale_socket_err(&err) {
                     return Err(ExchangeError::RetryableStale);
                 }
                 return Err(ExchangeError::Fatal(map_line_io_err(err)));
             }
         };
         if n == 0 {
-            if first_read && reused {
+            if first_read && retryable {
                 return Err(ExchangeError::RetryableStale);
             }
             return Err(ExchangeError::Fatal(Error::Transport(io::Error::new(
@@ -835,5 +852,60 @@ pub(crate) fn read_line_limited<R: BufRead>(
         out.extend_from_slice(buf);
         reader.consume(take);
         total += take;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn non_idempotent_request_skips_a_pooled_socket_the_peer_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut body_len = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        body_len = v.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; body_len]).unwrap();
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        });
+
+        let url = ParsedBaseUrl::parse(&format!("http://{addr}")).unwrap();
+        let timeout = Duration::from_secs(10);
+        let transport = HttpTransport::new(url, None, timeout, timeout, true).unwrap();
+        assert_eq!(
+            transport
+                .request("GET", "/healthz", &[], None)
+                .unwrap()
+                .status,
+            200
+        );
+        {
+            let pool = transport.pool.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert_eq!(pool[0].get_ref().peek(&mut [0u8; 1]).unwrap(), 0);
+        }
+        let resp = transport.request("POST", "/v1/sandboxes/0:1/exec", &[], Some(b"{}"));
+        assert_eq!(resp.unwrap().status, 200);
+        server.join().unwrap();
     }
 }

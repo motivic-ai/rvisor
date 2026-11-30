@@ -20,11 +20,11 @@ use rvisor_kernel_abi::elf::{
     PT_INTERP, PT_LOAD,
 };
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SA_ONSTACK, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIGCONT,
-    SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SS_ONSTACK, SigInfo, SigSet,
-    SignalStack,
+    BUS_ADRERR, KernelSigAction, SA_ONSTACK, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN,
+    SIGBUS, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SS_ONSTACK,
+    SigInfo, SigSet, SignalStack,
 };
 use rvisor_kernel_abi::time::{NANOS_PER_SEC, Timespec};
 use rvisor_kernel_arch::arm64::{
@@ -305,6 +305,163 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
             }
         );
         assert_eq!(out.stats.traps, 1);
+        env.teardown();
+    }
+
+    // 4. Exit::Fault returning FaultError::SigBus (past file EOF) delivers SIGBUS, not SIGSEGV.
+    {
+        let mut env = TestKernelEnv::new_stub();
+        let fc = env.mm.create_file_content(&env.thread).unwrap();
+        let va = env
+            .mm
+            .mmap_file_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                PAGE_U64,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fc,
+                0,
+            )
+            .unwrap();
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_features: Default::default(),
+            })
+            .unwrap();
+        env.platform.push_step(vcpu, move |_, _| Exit::Fault {
+            addr: va,
+            access: Access::READ,
+        });
+
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            vcpu,
+            pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+        )
+        .expect("run_task_loop");
+        env.owner = Some(out.owner);
+        assert_eq!(
+            out.exit,
+            TaskExit::Signaled {
+                signo: SIGBUS,
+                core_dump: true
+            }
+        );
+        assert_eq!(out.stats.faults, 1);
+        env.mm.release_file_content(&env.thread, fc).unwrap();
+        env.teardown();
+    }
+
+    // 5. Caught SIGBUS handler runs on past-EOF file fault with BUS_ADRERR.
+    {
+        let mut env = TestKernelEnv::new_stub();
+        env.mm
+            .map_stack(
+                &env.thread,
+                env.as_handle,
+                ARM64_LAYOUT.default_stack_top,
+                DEFAULT_STACK_SIZE,
+            )
+            .unwrap();
+        let fc = env.mm.create_file_content(&env.thread).unwrap();
+        let va = env
+            .mm
+            .mmap_file_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                PAGE_U64,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fc,
+                0,
+            )
+            .unwrap();
+        let handler_va = 0x0000_0000_0040_9000u64;
+        env.tasks
+            .sigaction(
+                env.thread_group,
+                SIGBUS,
+                Some(KernelSigAction {
+                    handler: handler_va,
+                    flags: SA_SIGINFO,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                }),
+                &env.thread,
+            )
+            .unwrap();
+
+        let mut init_regs = Regs::default();
+        init_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+        init_regs.pt.pc = 0x0000_0000_0040_1000;
+        env.tasks
+            .store_general_regs(env.owner.as_mut().unwrap(), init_regs);
+
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_features: Default::default(),
+            })
+            .unwrap();
+        env.platform.push_step(vcpu, move |_, _| Exit::Fault {
+            addr: va + 16,
+            access: Access::READ,
+        });
+        let seen_si = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen_si_clone = Arc::clone(&seen_si);
+        env.platform.push_step(vcpu, move |_, regs| {
+            assert_eq!(regs.pt.pc, handler_va);
+            assert_eq!(regs.pt.x[0], SIGBUS as u64);
+            assert_eq!(regs.pt.x[30], ARM64_LAYOUT.sigreturn_trampoline_addr);
+            seen_si_clone.store(regs.pt.x[1], Ordering::SeqCst);
+            regs.pt.x[0] = 88;
+            regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            Exit::Syscall
+        });
+
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            vcpu,
+            pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+        )
+        .expect("run_task_loop");
+        env.owner = Some(out.owner);
+        assert_eq!(out.exit, TaskExit::GroupExited(88));
+        assert_eq!(out.stats.signals_delivered, 1);
+
+        let si_addr = seen_si.load(Ordering::SeqCst);
+        let mut si = [0u8; 24];
+        env.mm.copy_in(env.as_handle, si_addr, &mut si).unwrap();
+        let si_signo = i32::from_le_bytes(si[0..4].try_into().unwrap());
+        let si_code = i32::from_le_bytes(si[8..12].try_into().unwrap());
+        let fault_addr = u64::from_le_bytes(si[16..24].try_into().unwrap());
+        assert_eq!(si_signo, SIGBUS);
+        assert_eq!(si_code, BUS_ADRERR);
+        assert_eq!(fault_addr, va + 16);
+
+        env.mm.release_file_content(&env.thread, fc).unwrap();
         env.teardown();
     }
 }
