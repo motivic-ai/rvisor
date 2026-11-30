@@ -2235,7 +2235,7 @@ impl<P: Platform> MmManager<P> {
                         })
                     }
                 } else {
-                    let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
+                    let safe_prot = self.safe_installed_prot(slot, vma.prot, vma.flags, page_slice);
                     if !cur_prot.contains(safe_prot) {
                         if safe_prot.write() {
                             let _ = self.pool.mark_slice_dirty(page_slice);
