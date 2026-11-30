@@ -343,6 +343,7 @@ fn compare_baseline_never_borrows_values_across_columns_or_pending_fields() {
     let mut runsc_base = RuntimeColumn::unavailable("runsc", None, Some("systrap".into()), "p");
     runsc_base.syscall_ns = MetricCell::measured(2500.0, "ns/call", None);
     let base_runtime = RuntimeBenchReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: "linux",
         host_arch: "x86_64",
         host_cpus: 4,
@@ -461,6 +462,7 @@ fn runtime_platform_matrix_gets_one_keyed_column_per_platform() {
     let mut kvm = RuntimeColumn::unavailable("rvisor", None, Some("kvm".into()), "p");
     kvm.syscall_ns = MetricCell::measured(900.0, "ns/call", None);
     let report = RuntimeBenchReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: "linux",
         host_arch: "x86_64",
         host_cpus: 4,
@@ -619,4 +621,26 @@ fn drain_cli_rejects_sim_and_live_together() {
         stderr.contains("cannot combine `--sim` and `--live`"),
         "stderr: {stderr}"
     );
+}
+
+#[test]
+fn cli_version_flags_print_monotonic_binary_version() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-bench");
+    let expected = format!("rvisor-bench {}\n", rvisor_protocol::BINARY_VERSION_TAG);
+    for flag in ["-V", "--version"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("run rvisor-bench version flag");
+        assert!(
+            out.status.success(),
+            "flag {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "unexpected stdout for {flag}"
+        );
+    }
 }

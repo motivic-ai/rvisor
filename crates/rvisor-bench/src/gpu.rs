@@ -309,6 +309,7 @@ pub struct WorkloadRow {
 /// Complete 3-column GPU scoreboard report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuScoreboardReport {
+    pub binary_version: String,
     pub host_os: String,
     pub host_arch: String,
     pub kernel: String,
@@ -341,8 +342,14 @@ impl GpuScoreboardReport {
             "=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===\n",
         );
         out.push_str(&format!(
-            "host: {}/{} (kernel {}) | nvidia driver: {} | iters={} warmup={}\n",
-            self.host_os, self.host_arch, self.kernel, driver, self.iters, self.warmup
+            "host: {}/{} (kernel {}) | binary_version: {} | nvidia driver: {} | iters={} warmup={}\n",
+            self.host_os,
+            self.host_arch,
+            self.kernel,
+            self.binary_version,
+            driver,
+            self.iters,
+            self.warmup
         ));
         out.push_str(&format!(
             "runsc: {} (--platform={}) | rvisor-warden: --platform={}\n\n",
@@ -392,7 +399,8 @@ impl GpuScoreboardReport {
             })
             .collect();
         format!(
-            "{{\"scoreboard\":\"gpu\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{driver},\"runsc_version\":{runsc_ver},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"iters\":{},\"warmup\":{},\"all_measured_passed\":{},\"rows\":[{}]}}",
+            "{{\"scoreboard\":\"gpu\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{driver},\"runsc_version\":{runsc_ver},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"iters\":{},\"warmup\":{},\"all_measured_passed\":{},\"rows\":[{}]}}",
+            escape_json(&self.binary_version),
             escape_json(&self.host_os),
             escape_json(&self.host_arch),
             escape_json(&self.kernel),
@@ -414,6 +422,7 @@ impl GpuScoreboardReport {
     pub fn from_json(s: &str) -> Result<Self, String> {
         let val = JsonParser::new(s).parse_root()?;
         let obj = val.as_object("report")?;
+        let binary_version = obj.opt_string("binary_version")?.unwrap_or_default();
         let host_os = obj.req_string("host_os")?;
         let host_arch = obj.req_string("host_arch")?;
         let kernel = obj.req_string("kernel")?;
@@ -440,6 +449,7 @@ impl GpuScoreboardReport {
             });
         }
         Ok(Self {
+            binary_version,
             host_os,
             host_arch,
             kernel,
@@ -885,6 +895,7 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
     ];
     let all_measured_passed = GpuScoreboardReport::compute_all_measured_passed(&rows);
     let report = GpuScoreboardReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: env::consts::OS.to_owned(),
         host_arch: env::consts::ARCH.to_owned(),
         kernel: read_kernel_release(),
@@ -1186,6 +1197,7 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
             })
             .collect();
         return Ok(GpuScoreboardReport {
+            binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
             host_os: env::consts::OS.to_owned(),
             host_arch: env::consts::ARCH.to_owned(),
             kernel,
@@ -1278,6 +1290,7 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
 
     let all_measured_passed = GpuScoreboardReport::compute_all_measured_passed(&rows);
     Ok(GpuScoreboardReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         host_os: env::consts::OS.to_owned(),
         host_arch: env::consts::ARCH.to_owned(),
         kernel,
@@ -2520,6 +2533,7 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         assert!(!cell.contains("0.00 ms"), "got: {cell}");
 
         let report = GpuScoreboardReport {
+            binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
             host_os: "linux".to_owned(),
             host_arch: "x86_64".to_owned(),
             kernel: "6.8.0".to_owned(),
