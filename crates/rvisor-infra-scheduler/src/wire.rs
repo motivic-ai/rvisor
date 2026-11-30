@@ -108,6 +108,16 @@ impl WorkerOutbound {
     /// If the outbound queue is closed or full (`>= MAX_OUTBOUND_FRAMES`), shuts
     /// down the connection immediately and returns an I/O error.
     pub fn enqueue(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<()> {
+        self.push(msg, correlation_id, false)
+    }
+
+    /// [`Self::enqueue`] ahead of every frame still queued, for replies that must not wait
+    /// behind spawn batches.
+    pub fn enqueue_urgent(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<()> {
+        self.push(msg, correlation_id, true)
+    }
+
+    fn push(&self, msg: &WorkerMessage, correlation_id: u64, front: bool) -> io::Result<()> {
         let bytes = msg
             .encode_frame_with_version(self.protocol_version, correlation_id)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
@@ -130,7 +140,11 @@ impl WorkerOutbound {
                 "worker outbound queue overflow; closing stalled worker",
             ));
         }
-        q.frames.push_back(bytes);
+        if front {
+            q.frames.push_front(bytes);
+        } else {
+            q.frames.push_back(bytes);
+        }
         drop(q);
         self.cv.notify_one();
         Ok(())
