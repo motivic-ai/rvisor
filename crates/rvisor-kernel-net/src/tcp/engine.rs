@@ -1369,6 +1369,21 @@ impl TcpEngine {
                         return Err(Errno::EINVAL);
                     }
                     let secs = i32::from_ne_bytes(val[..4].try_into().unwrap()).max(0) as u32;
+                    if let Some(h) = self.resolve_conn(sock) {
+                        {
+                            let shard = self.lock_shard(h.shard as usize);
+                            shard.opts_row(h).ok_or(Errno::EBADF)?;
+                        }
+                        let mut ctrl = self.control.write().unwrap();
+                        ctrl.conn_extra_opts.entry(h).or_default().tcp_defer_accept = secs;
+                        if let TcpSocketId::Control(id) = sock
+                            && let Some(s) = ctrl.sockets.get_mut(&id)
+                        {
+                            s.defer_accept_secs = secs;
+                            s.sockopts.tcp_defer_accept = secs;
+                        }
+                        return Ok(());
+                    }
                     if let TcpSocketId::Control(id) = sock {
                         let mut ctrl = self.control.write().unwrap();
                         let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
@@ -1376,12 +1391,7 @@ impl TcpEngine {
                         s.sockopts.tcp_defer_accept = secs;
                         return Ok(());
                     }
-                    if let Some(h) = self.resolve_conn(sock) {
-                        let mut ctrl = self.control.write().unwrap();
-                        ctrl.conn_extra_opts.entry(h).or_default().tcp_defer_accept = secs;
-                        return Ok(());
-                    }
-                    return Ok(());
+                    return Err(Errno::EBADF);
                 }
                 TCP_SYNCNT => {
                     if val.len() < 4 {
@@ -1390,13 +1400,6 @@ impl TcpEngine {
                     let cnt = i32::from_ne_bytes(val[..4].try_into().unwrap());
                     if !(1..=127).contains(&cnt) {
                         return Err(Errno::EINVAL);
-                    }
-                    if let TcpSocketId::Control(id) = sock {
-                        let mut ctrl = self.control.write().unwrap();
-                        let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
-                        s.syn_retries = cnt as u8;
-                        s.sockopts.tcp_syncnt = cnt as u8;
-                        return Ok(());
                     }
                     if let Some(h) = self.resolve_conn(sock) {
                         {
@@ -1407,6 +1410,19 @@ impl TcpEngine {
                         }
                         let mut ctrl = self.control.write().unwrap();
                         ctrl.conn_extra_opts.entry(h).or_default().tcp_syncnt = cnt as u8;
+                        if let TcpSocketId::Control(id) = sock
+                            && let Some(s) = ctrl.sockets.get_mut(&id)
+                        {
+                            s.syn_retries = cnt as u8;
+                            s.sockopts.tcp_syncnt = cnt as u8;
+                        }
+                        return Ok(());
+                    }
+                    if let TcpSocketId::Control(id) = sock {
+                        let mut ctrl = self.control.write().unwrap();
+                        let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
+                        s.syn_retries = cnt as u8;
+                        s.sockopts.tcp_syncnt = cnt as u8;
                         return Ok(());
                     }
                     return Err(Errno::EBADF);

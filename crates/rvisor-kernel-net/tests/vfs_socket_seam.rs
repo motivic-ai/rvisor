@@ -4588,6 +4588,22 @@ fn wave4_tcp_connected_opts_msg_trunc_inq_congestion_and_unspec_connect() {
         .unwrap();
     assert_eq!(tv_out, tv);
 
+    // TCP_DEFER_ACCEPT (9) and TCP_SYNCNT (7) round-trip on promoted client TCP sockets.
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 9, &7i32.to_ne_bytes())
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 9, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 7);
+    sb.net
+        .setsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 7, &9i32.to_ne_bytes())
+        .unwrap();
+    sb.net
+        .getsockopt(&sb.vfs, &sb.thread, &sb.fds, cli, 6, 7, &mut out4)
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(out4), 9);
+
     // MSG_TRUNC | MSG_PEEK and MSG_TRUNC leave buffer untouched.
     sb.net
         .sendto(
