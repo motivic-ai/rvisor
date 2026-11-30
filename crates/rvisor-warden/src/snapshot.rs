@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_blob::{BlobId, BlobStore};
+use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
 use rvisor_kernel_core::Platform;
 use rvisor_kernel_core::kind::{AddressSpace, Task};
 use rvisor_kernel_mm::MmManager;
@@ -68,6 +69,15 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError>;
 
+    /// A snapshot that ends the sandbox: the world stays stopped through the commit and
+    /// `end`; if `end` returns `true` the guest is killed before the world resumes.
+    fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError>;
+
     fn backing_stats(&self) -> BackingStatsSnapshot;
 
     fn finish_blob_profile(&self) -> Option<BlobProfile>;
@@ -103,11 +113,12 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) fs_guard: FsSnapshotGuard,
 }
 
-impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
-    fn snapshot_live(
+impl<P: Platform + 'static> LiveSnapshotState<P> {
+    fn capture(
         &self,
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
+        end: Option<&mut dyn FnMut(&CommittedSnapshot) -> bool>,
     ) -> Result<CommittedSnapshot, WardenError> {
         options.parts.validate()?;
         if !options.parts.contains(SnapshotParts::MEMORY) {
@@ -120,7 +131,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
         // write-protect & freeze extents, capture live task regs/FP/restart state,
         // resume guest immediately, then drop `mm` and `gate` before hashing/uploading.
-        let (frozen, _commit) = {
+        let (frozen, _commit) = 'phase1: {
             if self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
             }
@@ -153,28 +164,52 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 tables: &[],
                 secrets_provider: None,
             };
-            let vcpus = Arc::clone(&self.vcpus);
+            struct VdsoFreezeGuard<'a>(Option<&'a GuestVdso>);
+            impl Drop for VdsoFreezeGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(vdso) = self.0 {
+                        vdso.thaw();
+                    }
+                }
+            }
             if let Some(vdso) = &self.vdso {
                 vdso.freeze_for_snapshot();
             }
-            let frozen = SnapshotEngine::prepare_snapshot_stw_checked(
+            let _vdso_freeze = VdsoFreezeGuard(self.vdso.as_deref());
+            let kick = |task| self.vcpus.kick_task(task);
+            let check = || self.fs_guard.check();
+            let Some(end) = end else {
+                let frozen = SnapshotEngine::prepare_snapshot_stw_checked(
+                    &input,
+                    options,
+                    &lineage_guard,
+                    kick,
+                    check,
+                )?;
+                check_live_tasks(frozen.live_tasks_count())?;
+                break 'phase1 (frozen, commit);
+            };
+            // Ending modes: the world stays stopped through the commit, and the guest is
+            // killed before it resumes, so it never runs past the captured point.
+            let (frozen, stopped) = SnapshotEngine::prepare_snapshot_stopped(
                 &input,
                 options,
                 &lineage_guard,
-                |task| vcpus.kick_task(task),
-                || self.fs_guard.check(),
-            );
-            if let Some(vdso) = &self.vdso {
-                vdso.thaw();
+                kick,
+                check,
+            )?;
+            check_live_tasks(frozen.live_tasks_count())?;
+            let committed = frozen.commit_to_store(store)?;
+            *lineage_guard = committed.lineage.clone();
+            if end(&committed) {
+                let thread = self.quiescence.register();
+                let tg = self.tasks.init_thread_group();
+                let _ = self
+                    .tasks
+                    .queue_group_signal(tg, SIGKILL, SigInfo::default(), &thread);
             }
-            let frozen = frozen?;
-            if frozen.live_tasks_count() == 0 {
-                return Err(WardenError::SandboxExited);
-            }
-            if frozen.live_tasks_count() > 1 {
-                return Err(multi_task_unsupported());
-            }
-            (frozen, commit)
+            drop(stopped);
+            return Ok(committed);
         };
 
         // Phase 2 (world running): hash frozen extents, filter false dirt, pack blobs,
@@ -182,6 +217,33 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         let committed = frozen.commit_to_store(store)?;
         *lineage_guard = committed.lineage.clone();
         Ok(committed)
+    }
+}
+
+fn check_live_tasks(count: usize) -> Result<(), WardenError> {
+    match count {
+        0 => Err(WardenError::SandboxExited),
+        1 => Ok(()),
+        _ => Err(multi_task_unsupported()),
+    }
+}
+
+impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
+    fn snapshot_live(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.capture(store, options, None)
+    }
+
+    fn snapshot_and_end(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.capture(store, options, Some(end))
     }
 
     fn backing_stats(&self) -> BackingStatsSnapshot {
