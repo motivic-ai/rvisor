@@ -874,6 +874,7 @@ mod live_x86_64_guest_restart {
             argv: vec![b"/guest".to_vec()],
             envp: Vec::new(),
             execfn: b"/guest".to_vec(),
+            tty: false,
         }
     }
 

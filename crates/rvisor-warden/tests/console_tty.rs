@@ -847,3 +847,179 @@ fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
         warden.stderr_text()
     );
 }
+
+/// Issue #694: control-socket cold boot with `ColdBootSpec { tty: true, .. }`
+/// attaches the guest to `/dev/pts/0` (24x80) over piped warden stdio, and
+/// `WardenControlMessage::ConsoleResize` updates `TIOCGWINSZ` and delivers `SIGWINCH`.
+#[test]
+fn control_socket_cold_boot_tty_and_console_resize() {
+    use std::os::unix::net::UnixStream;
+
+    use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+    use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
+    use rvisor_protocol::{
+        Attempt, ExitReason, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        PlacementEpoch, WardenControlMessage, WardenStartColdBoot,
+    };
+
+    let Some(elf) = busybox() else { return };
+    let dir = TempDir::new();
+    let blobs = dir.0.join("blobs");
+    let socket = dir.0.join("warden.sock");
+    let journal = dir.0.join("exit.journal");
+    std::fs::create_dir_all(&blobs).unwrap();
+
+    let store = LocalDirStore::open(&blobs).unwrap();
+    let cfg = ImageConfig {
+        entrypoint: vec![],
+        cmd: vec![],
+        env: vec![
+            "PATH=/bin".into(),
+            "HOME=/".into(),
+            "PS1=P> ".into(),
+            "TERM=vt100".into(),
+        ],
+        working_dir: "/".into(),
+        user: "0:0".into(),
+    };
+    let ingested =
+        ingest_single_binary(&store, "/bin/busybox", &elf, cfg, &IngestOptions::default()).unwrap();
+    let (spec_id, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: ingested.image_id,
+            argv: vec!["/bin/busybox".into(), "sh".into()],
+            env: vec![],
+            tty: true,
+        })
+        .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("--blob-dir")
+        .arg(&blobs)
+        .arg("--exit-journal")
+        .arg(&journal)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(File::create(dir.stderr()).unwrap())
+        .spawn()
+        .expect("spawn rvisor-warden");
+    let mut warden = Warden {
+        child,
+        stderr: dir.stderr(),
+    };
+
+    let deadline = Instant::now() + WAIT;
+    let mut conn = loop {
+        match UnixStream::connect(&socket) {
+            Ok(s) => {
+                s.set_read_timeout(Some(WAIT)).unwrap();
+                s.set_write_timeout(Some(WAIT)).unwrap();
+                break s;
+            }
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!(
+                "control socket never bound: {e}; stderr: {}",
+                warden.stderr_text()
+            ),
+        }
+    };
+
+    let read_frame = |stream: &mut UnixStream| -> WardenControlMessage {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read frame header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        if hdr.payload_len > 0 {
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            stream.read_exact(&mut payload).expect("read frame payload");
+            full.extend_from_slice(&payload);
+        }
+        WardenControlMessage::decode_frame(&full)
+            .expect("decode warden frame")
+            .1
+    };
+
+    conn.write_all(
+        &WardenControlMessage::Hello {
+            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        }
+        .encode_frame(1)
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        read_frame(&mut conn),
+        WardenControlMessage::HelloAck { .. }
+    ));
+
+    conn.write_all(
+        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id: JobId::new(694, 1),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob: spec_id,
+            lease_deadline_ms: 60_000,
+        })
+        .encode_frame(2)
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+
+    let stdin = warden.child.stdin.take().unwrap();
+    let stdout = warden.child.stdout.take().unwrap();
+    let mut sh = Screen::new(stdout, Box::new(stdin));
+    sh.expect(PROMPT);
+
+    assert!(
+        sh.run("/bin/busybox tty", "\n").contains("/dev/pts/0"),
+        "{}",
+        sh.all()
+    );
+    assert!(
+        sh.run("/bin/busybox stty size", "\n").contains("24 80"),
+        "{}",
+        sh.all()
+    );
+
+    // Send ConsoleResize over the control socket and verify both SIGWINCH
+    // delivery (busybox line editing redraws its prompt on SIGWINCH) and the
+    // updated TIOCGWINSZ dimensions.
+    conn.write_all(
+        &WardenControlMessage::ConsoleResize {
+            rows: 42,
+            cols: 132,
+        }
+        .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 3)
+        .unwrap(),
+    )
+    .unwrap();
+    sh.expect("\rP> \x1b[J");
+
+    let resize_deadline = Instant::now() + WAIT;
+    while !sh.run("/bin/busybox stty size", "\n").contains("42 132") {
+        assert!(
+            Instant::now() < resize_deadline,
+            "ConsoleResize not observed by stty size: {}",
+            sh.all()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    sh.send(b"exit 0\n");
+    match read_frame(&mut conn) {
+        WardenControlMessage::Exited(rec) => {
+            assert_eq!(rec.reason, ExitReason::Exited);
+            assert_eq!(rec.exit_code, 0);
+        }
+        other => panic!("expected Exited frame, got {other:?}"),
+    }
+    drop(conn);
+    let status = warden.wait_exit(WAIT);
+    assert!(status.success(), "{status:?}: {}", warden.stderr_text());
+}

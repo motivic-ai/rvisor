@@ -17,11 +17,11 @@ use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
     StoredValue, parse_session_holder_id,
 };
-use crate::counter::{CounterCasPreview, CounterObject};
-use crate::dict::{DictCasPreview, DictObject, PreparedDictTxWrite};
+use crate::counter::{CounterCasPreview, CounterObject, FrozenCounter};
+use crate::dict::{DictCasPreview, DictObject, FrozenDict, PreparedDictTxWrite};
 use crate::error::DataError;
-use crate::future::{FutureObject, FutureSubscribePlan};
-use crate::lock::LockObject;
+use crate::future::{FrozenFuture, FutureObject, FutureSubscribePlan};
+use crate::lock::{FrozenLock, LockObject};
 use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
@@ -29,10 +29,10 @@ use crate::proto::{
     LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
     OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
 };
-use crate::queue::QueueObject;
+use crate::queue::{FrozenQueue, QueueObject};
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
 use crate::replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool};
-use crate::ring::{AsyncRingWaiter, MAX_LONG_POLL_WAIT_MS, RingObject};
+use crate::ring::{AsyncRingWaiter, FrozenRing, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
 };
@@ -5288,15 +5288,22 @@ impl DataService {
         total
     }
 
-    /// Serialize the full durable catalog and all logged primitive bodies into a canonical,
-    /// self-contained, CRC32C-verified `RVDS` v2 snapshot suitable for Raft compaction and
-    /// `InstallSnapshot` transfer.
-    pub fn encode_snapshot(
+    /// Capture a point-in-time frozen snapshot of the full durable catalog, all logged primitive
+    /// bodies, and the session table with O(1) `Arc::clone` payload handles.
+    ///
+    /// The returned [`FrozenDataSnapshot`] is `Send + 'static` and completely detached from
+    /// mutable [`DataService`] state, allowing expensive serialization, CRC32C, and disk
+    /// persistence to execute off the Raft actor thread without blocking heartbeats or proposals.
+    ///
+    /// Note: any [`StoredValue::Spilled`] entries remain referenced by `BlobId` and rely on the
+    /// backing [`BlobStore`] retaining those blobs until [`FrozenDataSnapshot::encode`] finishes
+    /// (guaranteed for `DataRaftStateMachine`'s private non-GC `MemoryStore`).
+    pub fn capture_frozen_snapshot(
         &self,
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
-    ) -> Result<Vec<u8>, DataError> {
-        let (next_object_id, mut entries): (u64, Vec<Arc<ObjectEntry>>) = {
+    ) -> Result<FrozenDataSnapshot, DataError> {
+        let (next_object_id, live_entries): (u64, Vec<Arc<ObjectEntry>>) = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             let list = cat
                 .by_id
@@ -5306,74 +5313,70 @@ impl DataService {
                 .collect();
             (cat.next_object_id, list)
         };
-        entries.sort_unstable_by_key(|e| e.meta.object_id);
 
-        // Pre-size output buffer from the exact/tight per-entry + sessions estimate to avoid
-        // doubling reallocations and eliminate the intermediate `body_w` copy buffer.
-        let mut est_cap = 40usize; // header(36) + crc32c(4)
-        for entry in &entries {
-            let body_est = match &entry.body {
-                PrimitiveBody::Ring(ring) => ring.estimated_snapshot_bytes(),
-                PrimitiveBody::Queue(queue) => queue.estimated_snapshot_bytes(),
-                PrimitiveBody::Dict(dict) => dict.estimated_snapshot_bytes(),
-                PrimitiveBody::Counter(counter) => counter.estimated_snapshot_bytes(),
-                PrimitiveBody::Lock(lock) => lock.estimated_snapshot_bytes(),
-                PrimitiveBody::Future(fut) => fut.estimated_snapshot_bytes(),
+        let mut estimated_capacity = 40usize; // header(36) + crc32c(4)
+        let mut entries = Vec::with_capacity(live_entries.len());
+        for entry in live_entries {
+            let (body, body_est) = match &entry.body {
+                PrimitiveBody::Ring(ring) => {
+                    let frozen = ring.capture_snapshot();
+                    let est = frozen.estimated_bytes();
+                    (FrozenPrimitiveBody::Ring(frozen), est)
+                }
+                PrimitiveBody::Queue(queue) => {
+                    let frozen = queue.capture_snapshot();
+                    let est = frozen.estimated_bytes();
+                    (FrozenPrimitiveBody::Queue(frozen), est)
+                }
+                PrimitiveBody::Dict(dict) => {
+                    let frozen = dict.capture_snapshot();
+                    let est = frozen.estimated_bytes();
+                    (FrozenPrimitiveBody::Dict(frozen), est)
+                }
+                PrimitiveBody::Counter(counter) => {
+                    let frozen = counter.capture_snapshot();
+                    let est = frozen.estimated_bytes();
+                    (FrozenPrimitiveBody::Counter(frozen), est)
+                }
+                PrimitiveBody::Lock(lock) => {
+                    let frozen = lock.capture_snapshot()?;
+                    let est = frozen.estimated_bytes();
+                    (FrozenPrimitiveBody::Lock(frozen), est)
+                }
+                PrimitiveBody::Future(fut) => {
+                    let frozen = fut.capture_snapshot();
+                    let est = frozen.estimated_bytes();
+                    (FrozenPrimitiveBody::Future(frozen), est)
+                }
             };
-            est_cap = est_cap
+            estimated_capacity = estimated_capacity
                 .saturating_add(28)
                 .saturating_add(entry.create_params.encoded_len())
                 .saturating_add(body_est);
-        }
-        {
-            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            est_cap = est_cap.saturating_add(estimated_sessions_snapshot_bytes(&sessions));
-        }
-        let mut w = BinWriter::with_capacity(est_cap);
-        w.write_raw(&DATA_SNAPSHOT_MAGIC);
-        w.write_u16(DATA_SNAPSHOT_VERSION);
-        w.write_u16(0); // reserved
-        w.write_u64(last_applied_index);
-        w.write_u64(last_applied_term.0);
-        w.write_u64(next_object_id);
-        w.write_u32(entries.len() as u32);
-
-        for entry in entries {
-            w.write_u64(entry.meta.object_id);
-            entry.create_params.encode(&mut w);
-            let len_pos = w.len();
-            w.write_u32(0); // patched with body length below
-            let body_start = w.len();
-            match &entry.body {
-                PrimitiveBody::Ring(ring) => ring.encode_snapshot(&self.spiller, &mut w)?,
-                PrimitiveBody::Queue(queue) => queue.encode_snapshot(&self.spiller, &mut w)?,
-                PrimitiveBody::Dict(dict) => dict.encode_snapshot(&self.spiller, &mut w)?,
-                PrimitiveBody::Counter(counter) => counter.encode_snapshot(&mut w),
-                PrimitiveBody::Lock(lock) => {
-                    let lease_snap = lock.encode_snapshot()?;
-                    w.write_raw(&lease_snap);
-                }
-                PrimitiveBody::Future(fut) => fut.encode_snapshot(&self.spiller, &mut w)?,
-            }
-            let body_len = u32::try_from(w.len() - body_start)
-                .map_err(|_| DataError::InternalError("snapshot body exceeds u32::MAX".into()))?;
-            w.patch_u32(len_pos, body_len);
-            w.write_u64(entry.meta.session_id);
-            w.write_u64(entry.meta.standalone_expires_at_ms.unwrap_or(0));
+            entries.push(FrozenObjectEntry {
+                object_id: entry.meta.object_id,
+                create_params: entry.create_params.clone(),
+                body,
+                session_id: entry.meta.session_id,
+                standalone_expires_at_ms: entry.meta.standalone_expires_at_ms.unwrap_or(0),
+            });
         }
 
-        {
-            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let entries = sessions.entries();
-            w.write_u64(sessions.next_session_id());
-            w.write_u32(entries.len() as u32);
-            let mut fenced_sessions: Vec<(u64, JobId, u64)> = Vec::new();
-            let mut held_locks: Vec<(u64, u64, u64, String)> = Vec::new();
-            for s in entries {
-                w.write_u64(s.session_id);
-                w.write_u64(s.ttl_ms);
-                w.write_u64(s.expires_at_ms);
-                w.write_str(&s.label);
+        let sessions = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            estimated_capacity =
+                estimated_capacity.saturating_add(estimated_sessions_snapshot_bytes(&guard));
+            let sess_entries = guard.entries();
+            let mut frozen_entries = Vec::with_capacity(sess_entries.len());
+            let mut fenced_sessions = Vec::new();
+            let mut held_locks = Vec::new();
+            for s in sess_entries {
+                frozen_entries.push(FrozenSessionEntry {
+                    session_id: s.session_id,
+                    ttl_ms: s.ttl_ms,
+                    expires_at_ms: s.expires_at_ms,
+                    label: s.label.clone(),
+                });
                 if let Some((job_id, epoch)) = s.fencing {
                     fenced_sessions.push((s.session_id, job_id, epoch));
                 }
@@ -5381,38 +5384,36 @@ impl DataService {
                     held_locks.push((s.session_id, *oid, token, holder_id.clone()));
                 }
             }
-            let highest_epochs = sessions.highest_placement_epochs();
-            // Optional trailing section (absent in legacy v2 snapshots so old snapshots decode
-            // identically): per-session fencing bindings, highest per-job placement epochs, and
-            // session-bound lock ownership.
-            if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
-                held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
-                w.write_u32(fenced_sessions.len() as u32);
-                for (sid, job_id, epoch) in fenced_sessions {
-                    w.write_u64(sid);
-                    w.write_u16(job_id.shard);
-                    w.write_u64(job_id.sequence);
-                    w.write_u64(epoch);
-                }
-                w.write_u32(highest_epochs.len() as u32);
-                for (job_id, epoch) in highest_epochs {
-                    w.write_u16(job_id.shard);
-                    w.write_u64(job_id.sequence);
-                    w.write_u64(epoch);
-                }
-                w.write_u32(held_locks.len() as u32);
-                for (sid, oid, token, holder_id) in held_locks {
-                    w.write_u64(sid);
-                    w.write_u64(oid);
-                    w.write_u64(token);
-                    w.write_str(&holder_id);
-                }
+            FrozenSessions {
+                next_session_id: guard.next_session_id(),
+                entries: frozen_entries,
+                fenced_sessions,
+                highest_epochs: guard.highest_placement_epochs(),
+                held_locks,
             }
-        }
+        };
 
-        let checksum = crc32c(w.as_slice());
-        w.write_u32(checksum);
-        Ok(w.into_vec())
+        Ok(FrozenDataSnapshot {
+            last_applied_index,
+            last_applied_term,
+            next_object_id,
+            entries,
+            sessions,
+            estimated_capacity,
+            spiller: self.spiller.clone(),
+        })
+    }
+
+    /// Serialize the full durable catalog and all logged primitive bodies into a canonical,
+    /// self-contained, CRC32C-verified `RVDS` v2 snapshot suitable for Raft compaction and
+    /// `InstallSnapshot` transfer.
+    pub fn encode_snapshot(
+        &self,
+        last_applied_index: u64,
+        last_applied_term: LeaderTerm,
+    ) -> Result<Vec<u8>, DataError> {
+        self.capture_frozen_snapshot(last_applied_index, last_applied_term)?
+            .encode()
     }
 
     /// Replace this service's catalog and primitive state from a snapshot produced by
@@ -6188,6 +6189,135 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
     )
 }
 
+enum FrozenPrimitiveBody {
+    Ring(FrozenRing),
+    Queue(FrozenQueue),
+    Dict(FrozenDict),
+    Counter(FrozenCounter),
+    Lock(FrozenLock),
+    Future(FrozenFuture),
+}
+
+struct FrozenObjectEntry {
+    object_id: u64,
+    create_params: CreateOrOpenReq,
+    body: FrozenPrimitiveBody,
+    session_id: u64,
+    standalone_expires_at_ms: u64,
+}
+
+struct FrozenSessionEntry {
+    session_id: u64,
+    ttl_ms: u64,
+    expires_at_ms: u64,
+    label: String,
+}
+
+struct FrozenSessions {
+    next_session_id: u64,
+    entries: Vec<FrozenSessionEntry>,
+    fenced_sessions: Vec<(u64, JobId, u64)>,
+    highest_epochs: Vec<(JobId, u64)>,
+    held_locks: Vec<(u64, u64, u64, String)>,
+}
+
+/// Point-in-time frozen snapshot of [`DataService`] state captured with O(1) `Arc::clone`
+/// payload handles so expensive encoding, CRC32C, and disk persistence can run off the
+/// Raft actor thread without blocking heartbeats or proposals.
+pub struct FrozenDataSnapshot {
+    last_applied_index: u64,
+    last_applied_term: LeaderTerm,
+    next_object_id: u64,
+    entries: Vec<FrozenObjectEntry>,
+    sessions: FrozenSessions,
+    estimated_capacity: usize,
+    spiller: BlobSpiller,
+}
+
+impl FrozenDataSnapshot {
+    /// Encode this point-in-time frozen snapshot into the canonical `RVDS` v2 binary format
+    /// with trailing CRC32C checksum.
+    pub fn encode(mut self) -> Result<Vec<u8>, DataError> {
+        self.entries.sort_unstable_by_key(|e| e.object_id);
+
+        let mut w = BinWriter::with_capacity(self.estimated_capacity);
+        w.write_raw(&DATA_SNAPSHOT_MAGIC);
+        w.write_u16(DATA_SNAPSHOT_VERSION);
+        w.write_u16(0); // reserved
+        w.write_u64(self.last_applied_index);
+        w.write_u64(self.last_applied_term.0);
+        w.write_u64(self.next_object_id);
+        w.write_u32(self.entries.len() as u32);
+
+        for entry in self.entries {
+            w.write_u64(entry.object_id);
+            entry.create_params.encode(&mut w);
+            let len_pos = w.len();
+            w.write_u32(0); // patched with body length below
+            let body_start = w.len();
+            match entry.body {
+                FrozenPrimitiveBody::Ring(ring) => ring.encode(&self.spiller, &mut w)?,
+                FrozenPrimitiveBody::Queue(queue) => queue.encode(&self.spiller, &mut w)?,
+                FrozenPrimitiveBody::Dict(dict) => dict.encode(&self.spiller, &mut w)?,
+                FrozenPrimitiveBody::Counter(counter) => counter.encode(&mut w),
+                FrozenPrimitiveBody::Lock(lock) => lock.encode(&mut w),
+                FrozenPrimitiveBody::Future(fut) => fut.encode(&self.spiller, &mut w)?,
+            }
+            let body_len = u32::try_from(w.len() - body_start)
+                .map_err(|_| DataError::InternalError("snapshot body exceeds u32::MAX".into()))?;
+            w.patch_u32(len_pos, body_len);
+            w.write_u64(entry.session_id);
+            w.write_u64(entry.standalone_expires_at_ms);
+        }
+
+        let FrozenSessions {
+            next_session_id,
+            entries: sess_entries,
+            fenced_sessions,
+            highest_epochs,
+            mut held_locks,
+        } = self.sessions;
+        w.write_u64(next_session_id);
+        w.write_u32(sess_entries.len() as u32);
+        for s in sess_entries {
+            w.write_u64(s.session_id);
+            w.write_u64(s.ttl_ms);
+            w.write_u64(s.expires_at_ms);
+            w.write_str(&s.label);
+        }
+        // Optional trailing section (absent in legacy v2 snapshots so old snapshots decode
+        // identically): per-session fencing bindings, highest per-job placement epochs, and
+        // session-bound lock ownership.
+        if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
+            held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
+            w.write_u32(fenced_sessions.len() as u32);
+            for (sid, job_id, epoch) in fenced_sessions {
+                w.write_u64(sid);
+                w.write_u16(job_id.shard);
+                w.write_u64(job_id.sequence);
+                w.write_u64(epoch);
+            }
+            w.write_u32(highest_epochs.len() as u32);
+            for (job_id, epoch) in highest_epochs {
+                w.write_u16(job_id.shard);
+                w.write_u64(job_id.sequence);
+                w.write_u64(epoch);
+            }
+            w.write_u32(held_locks.len() as u32);
+            for (sid, oid, token, holder_id) in held_locks {
+                w.write_u64(sid);
+                w.write_u64(oid);
+                w.write_u64(token);
+                w.write_str(&holder_id);
+            }
+        }
+
+        let checksum = crc32c(w.as_slice());
+        w.write_u32(checksum);
+        Ok(w.into_vec())
+    }
+}
+
 /// Exact serialized byte size of the `SessionTable` section in an `RVDS` v2 snapshot,
 /// including the optional trailing fencing, placement-epoch, and session-bound held-lock tables.
 fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
@@ -6658,5 +6788,319 @@ mod tests {
             drop(cli);
             drop(server);
         }
+    }
+
+    #[test]
+    fn frozen_snapshot_point_in_time_isolation_and_byte_identity() {
+        use crate::catalog::session_holder_id;
+
+        let svc = Arc::new(DataService::in_memory());
+        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+            .expect("start server")
+            .spawn();
+        let mut cli = DataClient::connect(server.bound_addr()).expect("connect");
+
+        // Open a regular session + a fenced session.
+        let (sid_plain, _) = cli.open_session(60_000, "plain-sess").unwrap();
+        let job = JobId {
+            shard: 3,
+            sequence: 42,
+        };
+        let (sid_fenced, _) = cli.session_open_fenced(60_000, job, 1).unwrap();
+
+        // Populate all 7 primitive types + an ephemeral object + an extra object to delete later.
+        let ring = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "iso", "r"))
+            .unwrap();
+        cli.ring_append_batch(ring.object_id, &[b"r0", b"r1", b"r2", b"r3"], true)
+            .unwrap();
+        let fetched = cli
+            .ring_fetch(ring.object_id, "reader-a", 0, 2, 1024, 0)
+            .unwrap();
+        assert_eq!(fetched.items.len(), 2);
+
+        let queue = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "iso", "q"))
+            .unwrap();
+        cli.queue_put_batch(queue.object_id, &[b"q0", b"q1", b"q2"], true)
+            .unwrap();
+        let in_flight = cli
+            .queue_get(queue.object_id, "worker-a", 1, 0, 30_000, false)
+            .unwrap();
+        assert_eq!(in_flight.len(), 1);
+
+        let dict = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "iso", "d"))
+            .unwrap();
+        cli.dict_put(
+            dict.object_id,
+            &[
+                (b"k1".to_vec(), b"v1".to_vec()),
+                (b"k2".to_vec(), b"v2".to_vec()),
+                (b"k_del".to_vec(), b"gone".to_vec()),
+            ],
+            true,
+        )
+        .unwrap();
+        cli.dict_delete(dict.object_id, &[b"k_del"], true).unwrap();
+
+        let eph_dict = cli
+            .create_or_open(&CreateOrOpenReq::ephemeral(
+                ObjectKind::Dict,
+                "iso",
+                sid_plain,
+            ))
+            .unwrap();
+        cli.dict_put(
+            eph_dict.object_id,
+            &[(b"ek".to_vec(), b"ev".to_vec())],
+            true,
+        )
+        .unwrap();
+
+        let to_delete = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "iso", "doomed"))
+            .unwrap();
+        cli.dict_put(
+            to_delete.object_id,
+            &[(b"stay".to_vec(), b"yes".to_vec())],
+            true,
+        )
+        .unwrap();
+
+        let counter = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "iso", "c"))
+            .unwrap();
+        assert_eq!(cli.counter_add(counter.object_id, 42, true).unwrap(), 42);
+
+        let lock = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "iso", "l"))
+            .unwrap();
+        let fenced_holder = session_holder_id(sid_fenced);
+        let lock_grant = cli
+            .lock_acquire(
+                lock.object_id,
+                &fenced_holder,
+                LockMode::Exclusive,
+                30_000,
+                0,
+            )
+            .unwrap();
+
+        let rlock = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::RLock, "iso", "rl"))
+            .unwrap();
+        let rlock_g1 = cli
+            .lock_acquire(rlock.object_id, "rh", LockMode::Exclusive, 30_000, 0)
+            .unwrap();
+        let _rlock_g2 = cli
+            .lock_acquire(rlock.object_id, "rh", LockMode::Exclusive, 30_000, 0)
+            .unwrap();
+
+        let rwlock = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::RWLock, "iso", "rwl"))
+            .unwrap();
+        let rw_g1 = cli
+            .lock_acquire(rwlock.object_id, "sh1", LockMode::Shared, 30_000, 0)
+            .unwrap();
+        let _rw_g2 = cli
+            .lock_acquire(rwlock.object_id, "sh2", LockMode::Shared, 30_000, 0)
+            .unwrap();
+
+        let fut_resolved = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "iso", "f-res"))
+            .unwrap();
+        cli.future_resolve(
+            fut_resolved.object_id,
+            fut_resolved.write_token,
+            false,
+            0,
+            b"done-val",
+        )
+        .unwrap();
+        let sub = cli
+            .future_subscribe(fut_resolved.object_id, fut_resolved.read_token, "sub-1", 0)
+            .unwrap();
+        assert!(sub.delivered);
+        assert!(
+            cli.future_ack_notification(fut_resolved.object_id, sub.delivery_id)
+                .unwrap()
+        );
+
+        let fut_pending = cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "iso", "f-pend"))
+            .unwrap();
+
+        // Capture point-in-time frozen snapshot AND synchronous baseline BEFORE mutations.
+        let frozen = svc
+            .capture_frozen_snapshot(77, LeaderTerm(5))
+            .expect("capture frozen snapshot");
+        let expected_bytes = svc
+            .encode_snapshot(77, LeaderTerm(5))
+            .expect("encode baseline snapshot");
+
+        // Mutate EVERY primitive, catalog, and session AFTER capture.
+        cli.ring_append_batch(ring.object_id, &[b"r4-post", b"r5-post"], true)
+            .unwrap();
+        let _ = cli
+            .ring_fetch(ring.object_id, "reader-a", 2, 4, 1024, 0)
+            .unwrap();
+        cli.queue_put_batch(queue.object_id, &[b"q3-post"], true)
+            .unwrap();
+        assert_eq!(
+            cli.queue_ack(queue.object_id, &[in_flight[0].delivery_id], true)
+                .unwrap(),
+            1
+        );
+        cli.dict_put(
+            dict.object_id,
+            &[
+                (b"k1".to_vec(), b"v1-mutated".to_vec()),
+                (b"k_new".to_vec(), b"post".to_vec()),
+            ],
+            true,
+        )
+        .unwrap();
+        cli.dict_delete(dict.object_id, &[b"k2"], true).unwrap();
+        assert_eq!(cli.counter_add(counter.object_id, 100, true).unwrap(), 142);
+        cli.lock_release(lock.object_id, &fenced_holder, lock_grant.fencing_token)
+            .unwrap();
+        cli.lock_acquire(
+            lock.object_id,
+            "other-holder",
+            LockMode::Exclusive,
+            30_000,
+            0,
+        )
+        .unwrap();
+        cli.lock_release(rlock.object_id, "rh", rlock_g1.fencing_token)
+            .unwrap();
+        cli.lock_release(rwlock.object_id, "sh1", rw_g1.fencing_token)
+            .unwrap();
+        cli.future_resolve(
+            fut_pending.object_id,
+            fut_pending.write_token,
+            false,
+            0,
+            b"late-resolution",
+        )
+        .unwrap();
+        let _ = cli
+            .future_subscribe(
+                fut_resolved.object_id,
+                fut_resolved.read_token,
+                "sub-post",
+                0,
+            )
+            .unwrap();
+        let _post_obj = cli
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "iso",
+                "post-only",
+            ))
+            .unwrap();
+        cli.delete_object(to_delete.object_id).unwrap();
+        cli.close_session(sid_plain).unwrap();
+        let _ = cli.open_session(60_000, "post-sess").unwrap();
+        let _ = cli.session_open_fenced(60_000, job, 2).unwrap();
+
+        // Encode frozen snapshot AFTER all post-capture mutations and verify byte-for-byte identity.
+        let frozen_bytes = frozen.encode().expect("encode frozen snapshot");
+        assert_eq!(
+            frozen_bytes, expected_bytes,
+            "frozen snapshot bytes must be byte-for-byte identical to pre-mutation encode_snapshot"
+        );
+
+        // Restore frozen snapshot into a fresh DataService and verify zero mutation leakage.
+        let restored_svc = Arc::new(DataService::in_memory());
+        let (r_idx, r_term) = restored_svc
+            .restore_snapshot(&frozen_bytes)
+            .expect("restore frozen snapshot");
+        assert_eq!(r_idx, 77);
+        assert_eq!(r_term, LeaderTerm(5));
+
+        let restored_srv = DataServer::bind(
+            ListenEndpoint::Tcp("127.0.0.1:0".into()),
+            Arc::clone(&restored_svc),
+        )
+        .expect("start restored server")
+        .spawn();
+        let mut rcli = DataClient::connect(restored_srv.bound_addr()).expect("connect restored");
+
+        // Ring: 4 items (r0..r3), no r4-post/r5-post.
+        let r_stats = rcli.ring_stats(ring.object_id).unwrap();
+        assert_eq!(r_stats.len, 4);
+        let r_items = rcli
+            .ring_fetch(ring.object_id, "verify", 0, 10, 4096, 0)
+            .unwrap();
+        let payloads: Vec<&[u8]> = r_items.items.iter().map(|i| i.payload.as_slice()).collect();
+        assert_eq!(payloads, vec![b"r0".as_slice(), b"r1", b"r2", b"r3"]);
+
+        // Queue: 3 items (q0..q2, with q0 folded back from in-flight), no q3-post.
+        let q_stats = rcli.queue_stats(queue.object_id).unwrap();
+        assert_eq!(q_stats.queued, 3);
+        assert_eq!(q_stats.total_acked, 0);
+
+        // Dict: k1=v1, k2=v2, no k_new, no k_del.
+        let got = rcli
+            .dict_get(
+                dict.object_id,
+                &[b"k1".as_slice(), b"k2", b"k_new", b"k_del"],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            got[0].as_ref().map(|x| x.value.as_slice()),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(
+            got[1].as_ref().map(|x| x.value.as_slice()),
+            Some(b"v2".as_slice())
+        );
+        assert!(got[2].is_none());
+        assert!(got[3].is_none());
+
+        // Ephemeral dict + doomed dict still exist; post-only counter does not.
+        let eph_got = rcli.dict_get(eph_dict.object_id, &[b"ek"], false).unwrap();
+        assert_eq!(
+            eph_got[0].as_ref().map(|x| x.value.as_slice()),
+            Some(b"ev".as_slice())
+        );
+        let doomed_got = rcli
+            .dict_get(to_delete.object_id, &[b"stay"], false)
+            .unwrap();
+        assert_eq!(
+            doomed_got[0].as_ref().map(|x| x.value.as_slice()),
+            Some(b"yes".as_slice())
+        );
+
+        // Counter: 42 (not 142).
+        assert_eq!(rcli.counter_get(counter.object_id, false).unwrap(), 42);
+
+        // Lock: still held by fenced_holder at original fencing token.
+        let chk = rcli
+            .lock_check(lock.object_id, &fenced_holder, lock_grant.fencing_token)
+            .unwrap();
+        assert_eq!(chk.fencing_token, lock_grant.fencing_token);
+
+        // Futures: fut_resolved is resolved with "done-val"; fut_pending is still unresolved.
+        let aw_res = rcli
+            .future_await(fut_resolved.object_id, fut_resolved.read_token, 0)
+            .unwrap();
+        assert!(aw_res.resolved);
+        assert_eq!(aw_res.payload, b"done-val");
+        let aw_pend = rcli
+            .future_await(fut_pending.object_id, fut_pending.read_token, 0)
+            .unwrap();
+        assert!(!aw_pend.resolved);
+
+        // Plain session is still active in restored service.
+        rcli.heartbeat_session(sid_plain, 60_000).unwrap();
+
+        drop(rcli);
+        drop(restored_srv);
+        drop(cli);
+        drop(server);
     }
 }

@@ -112,6 +112,7 @@ pub fn boot(elf: &[u8], args: &[&str]) -> ResolvedColdBoot {
         envp: Vec::new(),
         execfn: b"/vdso-clock".to_vec(),
         rootfs: None,
+        tty: false,
     }
 }
 

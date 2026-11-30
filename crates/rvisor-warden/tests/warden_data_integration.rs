@@ -720,6 +720,7 @@ fn lease_guardian_stops_running_sandbox_strictly_before_server_ttl() {
         argv: vec![b"/bin/lease_holder".to_vec()],
         envp: vec![],
         rootfs: None,
+        tty: false,
     };
 
     let mut sandbox = RunningSandbox::launch_with_platform(Arc::clone(&platform), boot)

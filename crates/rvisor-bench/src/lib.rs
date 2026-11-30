@@ -5,6 +5,7 @@
 pub mod create;
 pub mod cutover;
 pub mod drain;
+pub mod gpu;
 pub mod join;
 pub mod loadgen;
 pub mod null_worker;
@@ -19,6 +20,9 @@ pub use cutover::{
     run_single_exec_cutover, run_single_scm_cutover, verify_scm_rollback_on_green_crash,
 };
 pub use drain::{DrainConfig, DrainReport, DrainWorkerKind, run_drain_scoreboard};
+pub use gpu::{
+    GpuBenchConfig, GpuScoreboardReport, GpuWorkload, compare_gpu_reports, run_gpu_scoreboard,
+};
 pub use join::{JoinPhase, JoinReport, JoinTarget, PhaseStatus};
 pub use loadgen::{LoadgenConfig, LoadgenReport, LoadgenTier, run_loadgen};
 pub use null_worker::{NullWorkerConfig, NullWorkerState, OutboundFrame, run_null_worker};

@@ -17,6 +17,7 @@ pub const CAP_LAST_CAP: u32 = 40;
 /// Every valid capability bit.
 pub const CAP_FULL_SET: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 pub const CAP_SETPCAP: u32 = 8;
+pub const CAP_SYS_ADMIN: u32 = 21;
 
 define_atomic_row! {
     /// Cross-task readable capability sets of one task (40 bytes).
@@ -74,6 +75,12 @@ impl CapSets {
             bounding: self.bounding,
             ambient: self.ambient & permitted & inheritable,
         })
+    }
+
+    /// Returns `true` if `cap` is set in the effective capability mask.
+    #[inline]
+    pub const fn has_effective(self, cap: u32) -> bool {
+        cap <= CAP_LAST_CAP && (self.effective & (1u64 << cap)) != 0
     }
 
     /// Sets after `execve` by root: the file counts as fully privileged.
