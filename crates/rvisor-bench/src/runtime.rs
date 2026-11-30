@@ -404,10 +404,6 @@ struct epoll_event_k {
     uint64_t data;
 } EPOLL_PACKED;
 
-static uint64_t tcp_samples[TCP_MAX_ITERS];
-static uint8_t tcp_tx[TCP_CHUNK];
-static uint8_t tcp_rx[TCP_CHUNK];
-
 static int tcp_fail(const char *stage, int64_t ret) {
     char out[96];
     char *p = append_str(out, "tcp_error=");
@@ -456,58 +452,69 @@ static int64_t tcp_read_full(int64_t epfd, int64_t fd, uint8_t *buf, uint64_t le
    pattern as the network swath's `guest_tcp_3col` loopback guest. */
 static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
     if (iters == 0 || iters > TCP_MAX_ITERS) return 3;
-    int64_t lfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (lfd < 0) return tcp_fail("socket", lfd);
+    uint64_t samples_bytes = TCP_MAX_ITERS * sizeof(uint64_t);
+    uint64_t arena_len = samples_bytes + TCP_CHUNK + TCP_CHUNK;
+    int64_t arena = raw_syscall6(
+        SYS_MMAP, 0, (int64_t)arena_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+    );
+    if ((uint64_t)arena >= (uint64_t)-4095LL) return tcp_fail("mmap", arena);
+    uint64_t *tcp_samples = (uint64_t *)(uintptr_t)arena;
+    uint8_t *tcp_tx = (uint8_t *)(uintptr_t)arena + samples_bytes;
+    uint8_t *tcp_rx = tcp_tx + TCP_CHUNK;
+
+    int rc = 0;
+    int64_t lfd = -1, cfd = -1, epfd = -1, sfd = -1;
+    lfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (lfd < 0) { rc = tcp_fail("socket", lfd); goto out; }
     struct sockaddr_in_k addr;
     memset(&addr, 0, sizeof(addr));
     addr.family = AF_INET;
     addr.addr[0] = 127;
     addr.addr[3] = 1;
     int64_t r = raw_syscall3(SYS_BIND, lfd, (int64_t)&addr, sizeof(addr));
-    if (r < 0) return tcp_fail("bind", r);
+    if (r < 0) { rc = tcp_fail("bind", r); goto out; }
     unsigned int alen = sizeof(addr);
     r = raw_syscall3(SYS_GETSOCKNAME, lfd, (int64_t)&addr, (int64_t)&alen);
-    if (r < 0) return tcp_fail("getsockname", r);
+    if (r < 0) { rc = tcp_fail("getsockname", r); goto out; }
     r = raw_syscall2(SYS_LISTEN, lfd, 16);
-    if (r < 0) return tcp_fail("listen", r);
-    int64_t cfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (cfd < 0) return tcp_fail("socket", cfd);
+    if (r < 0) { rc = tcp_fail("listen", r); goto out; }
+    cfd = raw_syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (cfd < 0) { rc = tcp_fail("socket", cfd); goto out; }
     r = tcp_nodelay(cfd);
-    if (r < 0) return tcp_fail("setsockopt", r);
+    if (r < 0) { rc = tcp_fail("setsockopt", r); goto out; }
     r = raw_syscall3(SYS_CONNECT, cfd, (int64_t)&addr, sizeof(addr));
-    if (r < 0 && r != -EINPROGRESS) return tcp_fail("connect", r);
+    if (r < 0 && r != -EINPROGRESS) { rc = tcp_fail("connect", r); goto out; }
     int connected = r == 0;
-    int64_t epfd = raw_syscall1(SYS_EPOLL_CREATE1, 0);
-    if (epfd < 0) return tcp_fail("epoll_create1", epfd);
+    epfd = raw_syscall1(SYS_EPOLL_CREATE1, 0);
+    if (epfd < 0) { rc = tcp_fail("epoll_create1", epfd); goto out; }
     r = tcp_ctl(epfd, EPOLL_CTL_ADD, lfd, EPOLLIN, 1);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, cfd, connected ? EPOLLIN : EPOLLOUT, 2);
-    if (r < 0) return tcp_fail("epoll_ctl", r);
+    if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
 
     struct epoll_event_k ev[4];
-    int64_t sfd = -1;
     while (sfd < 0 || !connected) {
         if (sfd < 0) {
             sfd = raw_syscall4(SYS_ACCEPT4, lfd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (sfd < 0 && sfd != -EAGAIN) return tcp_fail("accept4", sfd);
+            if (sfd < 0 && sfd != -EAGAIN) { rc = tcp_fail("accept4", sfd); goto out; }
             if (sfd >= 0 && connected) break;
         }
         int64_t n = tcp_wait(epfd, ev);
-        if (n < 0) return tcp_fail("epoll_pwait", n);
+        if (n < 0) { rc = tcp_fail("epoll_pwait", n); goto out; }
         for (int64_t i = 0; i < n; i++) {
             if (ev[i].data != 2 || connected) continue;
             int err = -1;
             unsigned int elen = 4;
             r = raw_syscall6(SYS_GETSOCKOPT, cfd, SOL_SOCKET, SO_ERROR, (int64_t)&err, (int64_t)&elen, 0);
-            if (r < 0 || err != 0) return tcp_fail("connect", r < 0 ? r : -err);
+            if (r < 0 || err != 0) { rc = tcp_fail("connect", r < 0 ? r : -err); goto out; }
             r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLIN, 2);
-            if (r < 0) return tcp_fail("epoll_ctl", r);
+            if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
             connected = 1;
         }
     }
     r = tcp_nodelay(sfd);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_DEL, lfd, 0, 0);
     if (r == 0) r = tcp_ctl(epfd, EPOLL_CTL_ADD, sfd, EPOLLIN, 3);
-    if (r < 0) return tcp_fail("epoll_ctl", r);
+    if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
 
     uint8_t ping[64], srv[64], cli[64];
     memset(ping, 0xA5, sizeof(ping));
@@ -515,15 +522,15 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
         ping[0] = (uint8_t)i;
         uint64_t t0 = mono_ns();
         r = raw_syscall3(SYS_WRITE, cfd, (int64_t)ping, 64);
-        if (r != 64) return tcp_fail("write", r < 0 ? r : -5);
+        if (r != 64) { rc = tcp_fail("write", r < 0 ? r : -5); goto out; }
         r = tcp_read_full(epfd, sfd, srv, 64);
-        if (r < 0) return tcp_fail("read", r);
+        if (r < 0) { rc = tcp_fail("read", r); goto out; }
         r = raw_syscall3(SYS_WRITE, sfd, (int64_t)srv, 64);
-        if (r != 64) return tcp_fail("write", r < 0 ? r : -5);
+        if (r != 64) { rc = tcp_fail("write", r < 0 ? r : -5); goto out; }
         r = tcp_read_full(epfd, cfd, cli, 64);
-        if (r < 0) return tcp_fail("read", r);
+        if (r < 0) { rc = tcp_fail("read", r); goto out; }
         uint64_t dt = mono_ns() - t0;
-        if (cli[0] != ping[0] || cli[63] != 0xA5) return tcp_fail("echo", -5);
+        if (cli[0] != ping[0] || cli[63] != 0xA5) { rc = tcp_fail("echo", -5); goto out; }
         if (i >= warmup) tcp_samples[i - warmup] = dt;
     }
     for (uint64_t i = 1; i < iters; i++) {
@@ -538,19 +545,19 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
 
     for (uint64_t i = 0; i < TCP_CHUNK; i++) tcp_tx[i] = (uint8_t)(i * 131U + 17U);
     r = tcp_ctl(epfd, EPOLL_CTL_MOD, cfd, EPOLLOUT, 2);
-    if (r < 0) return tcp_fail("epoll_ctl", r);
+    if (r < 0) { rc = tcp_fail("epoll_ctl", r); goto out; }
     uint64_t sent = 0, recvd = 0;
     uint64_t t0 = mono_ns();
     while (recvd < bulk_bytes) {
         int64_t n = tcp_wait(epfd, ev);
-        if (n < 0) return tcp_fail("epoll_pwait", n);
+        if (n < 0) { rc = tcp_fail("epoll_pwait", n); goto out; }
         for (int64_t i = 0; i < n; i++) {
             if (ev[i].data == 3) {
                 while (recvd < bulk_bytes) {
                     r = raw_syscall3(SYS_READ, sfd, (int64_t)tcp_rx, TCP_CHUNK);
                     if (r == -EAGAIN) break;
                     if (r == -EINTR) continue;
-                    if (r <= 0) return tcp_fail("read", r == 0 ? -5 : r);
+                    if (r <= 0) { rc = tcp_fail("read", r == 0 ? -5 : r); goto out; }
                     recvd += (uint64_t)r;
                 }
             } else if (ev[i].data == 2 && sent < bulk_bytes) {
@@ -561,7 +568,7 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
                     r = raw_syscall3(SYS_WRITE, cfd, (int64_t)(tcp_tx + off), (int64_t)want);
                     if (r == -EAGAIN) break;
                     if (r == -EINTR) continue;
-                    if (r <= 0) return tcp_fail("write", r == 0 ? -5 : r);
+                    if (r <= 0) { rc = tcp_fail("write", r == 0 ? -5 : r); goto out; }
                     sent += (uint64_t)r;
                 }
                 if (sent >= bulk_bytes) tcp_ctl(epfd, EPOLL_CTL_DEL, cfd, 0, 0);
@@ -569,10 +576,6 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
         }
     }
     uint64_t bulk_ns = mono_ns() - t0;
-    raw_syscall1(SYS_CLOSE, sfd);
-    raw_syscall1(SYS_CLOSE, cfd);
-    raw_syscall1(SYS_CLOSE, lfd);
-    raw_syscall1(SYS_CLOSE, epfd);
 
     char out[192];
     char *p = append_str(out, "tcp_rtt_p50_ns=");
@@ -587,7 +590,14 @@ static int run_tcp(uint64_t warmup, uint64_t iters, uint64_t bulk_bytes) {
     p = append_u64(p, bulk_ns);
     *p++ = '\n';
     write_stdout(out, (uint64_t)(p - out));
-    return 0;
+
+out:
+    if (sfd >= 0) raw_syscall1(SYS_CLOSE, sfd);
+    if (cfd >= 0) raw_syscall1(SYS_CLOSE, cfd);
+    if (lfd >= 0) raw_syscall1(SYS_CLOSE, lfd);
+    if (epfd >= 0) raw_syscall1(SYS_CLOSE, epfd);
+    raw_syscall2(SYS_MUNMAP, arena, (int64_t)arena_len);
+    return rc;
 }
 
 static int run_main(int argc, char **argv) {
@@ -2464,5 +2474,104 @@ mod tests {
         let (rtt, bulk) = run("exit 1");
         assert!(reason(&rtt).starts_with("probe `tcp` mode failed: "));
         assert_eq!(reason(&rtt), reason(&bulk));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn freestanding_probe_elf_has_no_bss_and_valid_pt_load_segments() {
+        const PT_LOAD: u32 = 1;
+        const PF_W: u32 = 2;
+
+        let tmp = TempDirGuard::new("rvisor-probe-elf").expect("create temp dir");
+        let probe = prepare_probe_binary(&RuntimeBenchConfig::default(), tmp.path())
+            .expect("compile freestanding probe");
+        let ProbeArtifact::FullStatic { path, freestanding } = probe else {
+            panic!("expected FullStatic probe on Linux x86_64/aarch64");
+        };
+        assert!(
+            freestanding,
+            "expected freestanding probe on Linux x86_64/aarch64"
+        );
+
+        let elf = fs::read(&path).expect("read compiled probe ELF");
+        assert!(elf.len() >= 64, "ELF header truncated: {} bytes", elf.len());
+        assert_eq!(&elf[0..4], b"\x7fELF", "missing ELF magic");
+        assert_eq!(elf[4], 2, "expected ELFCLASS64");
+        assert_eq!(elf[5], 1, "expected little-endian ELFDATA2LSB");
+
+        let read_u16 = |off: usize| u16::from_le_bytes([elf[off], elf[off + 1]]);
+        let read_u32 =
+            |off: usize| u32::from_le_bytes([elf[off], elf[off + 1], elf[off + 2], elf[off + 3]]);
+        let read_u64 = |off: usize| {
+            u64::from_le_bytes([
+                elf[off],
+                elf[off + 1],
+                elf[off + 2],
+                elf[off + 3],
+                elf[off + 4],
+                elf[off + 5],
+                elf[off + 6],
+                elf[off + 7],
+            ])
+        };
+
+        let e_phoff = usize::try_from(read_u64(32)).expect("e_phoff fits usize");
+        let e_phentsize = usize::from(read_u16(54));
+        let e_phnum = usize::from(read_u16(56));
+        assert!(
+            e_phentsize >= 56,
+            "unexpected ELF64 e_phentsize: {e_phentsize}"
+        );
+        assert!(e_phnum > 0, "ELF has no program headers");
+        let table_end = e_phoff
+            .checked_add(e_phnum.checked_mul(e_phentsize).expect("phdr table size"))
+            .expect("phdr table end");
+        assert!(
+            table_end <= elf.len(),
+            "program header table extends past EOF ({table_end} > {})",
+            elf.len()
+        );
+
+        let mut pt_load_count = 0usize;
+        for idx in 0..e_phnum {
+            let off = e_phoff + idx * e_phentsize;
+            let p_type = read_u32(off);
+            if p_type != PT_LOAD {
+                continue;
+            }
+            pt_load_count += 1;
+            let p_flags = read_u32(off + 4);
+            let p_offset = read_u64(off + 8);
+            let p_vaddr = read_u64(off + 16);
+            let p_filesz = read_u64(off + 32);
+            let p_memsz = read_u64(off + 40);
+
+            assert_eq!(
+                p_memsz, p_filesz,
+                "PT_LOAD[{idx}] has .bss tail (p_memsz={p_memsz:#x} != p_filesz={p_filesz:#x}), which triggers gVisor mapSegment EFAULT on arm64"
+            );
+            assert_eq!(
+                p_vaddr % 4096,
+                p_offset % 4096,
+                "PT_LOAD[{idx}] has misaligned p_vaddr={p_vaddr:#x} vs p_offset={p_offset:#x}"
+            );
+            assert!(
+                p_offset
+                    .checked_add(p_filesz)
+                    .expect("p_offset + p_filesz overflow")
+                    <= elf.len() as u64,
+                "PT_LOAD[{idx}] extends past EOF (p_offset={p_offset:#x}, p_filesz={p_filesz:#x}, file_len={:#x})",
+                elf.len()
+            );
+            assert_eq!(
+                p_flags & PF_W,
+                0,
+                "PT_LOAD[{idx}] is writable (p_flags={p_flags:#x}); freestanding probe should have no writable segments"
+            );
+        }
+        assert!(pt_load_count >= 1, "expected at least one PT_LOAD segment");
     }
 }
