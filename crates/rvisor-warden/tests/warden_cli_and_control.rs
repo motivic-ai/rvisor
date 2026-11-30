@@ -936,6 +936,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         exit_journal: journal_path.clone(),
         pager_socket: None,
         platform: PlatformBackend::Auto,
+        nic_socket: None,
         gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
@@ -1047,6 +1048,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         exit_journal: journal_path.clone(),
         pager_socket: None,
         platform: PlatformBackend::Auto,
+        nic_socket: None,
         gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
@@ -1149,6 +1151,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             exit_journal: journal_path.clone(),
             pager_socket: None,
             platform: PlatformBackend::Auto,
+            nic_socket: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1237,6 +1240,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             exit_journal: journal_path.clone(),
             pager_socket: None,
             platform: PlatformBackend::Auto,
+            nic_socket: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1302,6 +1306,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             exit_journal: journal_path.clone(),
             pager_socket: None,
             platform: PlatformBackend::Auto,
+            nic_socket: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1493,6 +1498,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         exit_journal: journal_path.clone(),
         pager_socket: None,
         platform: PlatformBackend::Auto,
+        nic_socket: None,
         gpus: None,
     };
     let server_thread = thread::spawn(move || {

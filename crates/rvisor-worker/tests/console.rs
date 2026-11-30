@@ -117,7 +117,7 @@ fn pattern(from: usize, len: usize) -> Vec<u8> {
 fn guest(mode: &str, bulk: usize, done: mpsc::Sender<i32>) {
     let mut out = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
     match mode {
-        "echo" => {
+        "echo" | "resize_v3" | "resize_v2" => {
             out.write_all(b"hello$ ").unwrap();
             let mut buf = [0u8; 4096];
             let mut stdin = std::io::stdin().lock();
@@ -159,15 +159,18 @@ fn guest(mode: &str, bulk: usize, done: mpsc::Sender<i32>) {
     }
 }
 
-fn read_warden_msg(s: &mut UnixStream, buf: &mut Vec<u8>) -> Result<WardenControlMessage, bool> {
+fn read_warden_msg(
+    s: &mut UnixStream,
+    buf: &mut Vec<u8>,
+) -> Result<(FrameHeader, WardenControlMessage), bool> {
     loop {
         if buf.len() >= FrameHeader::WIRE_LEN {
             let hdr = FrameHeader::decode(&buf[..FrameHeader::WIRE_LEN]).unwrap();
             let total = FrameHeader::WIRE_LEN + hdr.payload_len as usize;
             if buf.len() >= total {
-                let (_, msg) = WardenControlMessage::decode_frame(&buf[..total]).unwrap();
+                let (hdr, msg) = WardenControlMessage::decode_frame(&buf[..total]).unwrap();
                 buf.drain(..total);
-                return Ok(msg);
+                return Ok((hdr, msg));
             }
         }
         let mut chunk = [0u8; 4096];
@@ -207,7 +210,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
     let start = loop {
         assert!(Instant::now() < deadline, "no StartColdBoot");
         match read_warden_msg(&mut conn, &mut buf) {
-            Ok(WardenControlMessage::StartColdBoot(s)) => break s,
+            Ok((_, WardenControlMessage::StartColdBoot(s))) => break s,
             Ok(_) | Err(false) => {}
             Err(true) => return,
         }
@@ -216,6 +219,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
     let (tx, rx) = mpsc::channel();
     let mode_owned = mode.to_owned();
     thread::spawn(move || guest(&mode_owned, bulk, tx));
+    let resize_log = journal.with_extension("resize");
     let exit = |conn: &mut UnixStream, reason: ExitReason, code: i32| {
         let rec = ExitRecord {
             record_version: RECORD_VERSION,
@@ -241,15 +245,57 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
             return;
         }
         match read_warden_msg(&mut conn, &mut buf) {
-            Ok(WardenControlMessage::Terminate(_)) => {
+            Ok((
+                hdr,
+                WardenControlMessage::Hello {
+                    max_protocol_version,
+                    ..
+                },
+            )) => {
+                let negotiated = match mode {
+                    "resize_v3" => max_protocol_version.min(PROTOCOL_VERSION),
+                    "resize_v2" => max_protocol_version.min(2),
+                    _ => continue,
+                };
+                let ack = WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: negotiated,
+                };
+                let _ = conn.write_all(
+                    &ack.encode_frame_with_version(negotiated, hdr.correlation_id)
+                        .unwrap(),
+                );
+            }
+            Ok((hdr, WardenControlMessage::ConsoleResize { rows, cols })) => {
+                assert!(
+                    mode != "resize_v2",
+                    "v2-negotiated warden must never receive ConsoleResize"
+                );
+                assert_eq!(hdr.version, rvisor_protocol::CONSOLE_PROTOCOL_VERSION);
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&resize_log)
+                    .unwrap();
+                writeln!(f, "{rows}x{cols}").unwrap();
+            }
+            Ok((_, WardenControlMessage::Terminate(_))) => {
                 exit(&mut conn, ExitReason::Killed, -9);
                 return;
             }
-            Ok(WardenControlMessage::QueryStatus) => {
+            Ok((_, WardenControlMessage::QueryStatus)) => {
                 let msg = WardenControlMessage::Status(rvisor_protocol::WardenStatus::Running);
                 let _ = conn.write_all(&msg.encode_frame(3).unwrap());
             }
-            Ok(_) | Err(false) => {}
+            Ok((hdr, _)) => {
+                if mode == "resize_v2" {
+                    assert!(
+                        hdr.version <= 2,
+                        "v2-negotiated warden received unexpected v{} frame",
+                        hdr.version
+                    );
+                }
+            }
+            Err(false) => {}
             Err(true) => {
                 buf.clear();
                 conn = accept_until(&listener, deadline);
@@ -1467,6 +1513,84 @@ fn a_busy_worker_is_not_reported_as_too_old() {
         assert!(Instant::now() < deadline, "worker never served again");
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn find_resize_log(tmp: &TempDir) -> Option<String> {
+    for entry in fs::read_dir(tmp.0.join("journal")).ok()?.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "resize")
+            && let Ok(text) = fs::read_to_string(entry.path())
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+#[test]
+fn console_resize_forwards_to_v3_warden_through_api() {
+    let (tmp, _cp, mut w) = setup("rvisor-console-resize-v3", "resize_v3", 0, &[]);
+    let stack = api_stack(&w);
+    let api = stack.api.local_addr();
+    let job = api_create(&stack, &mut w, &stack.k1);
+
+    let mut c = api_attach(api, job, "", &stack.k1, &[]).expect("101");
+    let mut seen = Seen::default();
+    c.until_output(&mut seen, b"hello$ ");
+
+    // Zero dimensions are ignored; valid resizes are forwarded in order.
+    c.send(CONSOLE_RESIZE, &[0, 0, 0, 0]);
+    c.send(CONSOLE_RESIZE, &[0, 0, 80, 0]);
+    c.send(CONSOLE_RESIZE, &[40, 0, 120, 0]);
+
+    let deadline = Instant::now() + WAIT;
+    while find_resize_log(&tmp).as_deref() != Some("40x120\n") {
+        assert!(
+            Instant::now() < deadline,
+            "v3 warden did not receive first ConsoleResize; log={:?}",
+            find_resize_log(&tmp)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    c.send(CONSOLE_RESIZE, &[55, 0, 200, 0]);
+    let deadline = Instant::now() + WAIT;
+    while find_resize_log(&tmp).as_deref() != Some("40x120\n55x200\n") {
+        assert!(
+            Instant::now() < deadline,
+            "v3 warden did not receive second ConsoleResize; log={:?}",
+            find_resize_log(&tmp)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    c.send(CONSOLE_STDIN_EOF, &[]);
+    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
+    w.wait_exit(job);
+}
+
+#[test]
+fn console_resize_not_sent_to_v2_warden() {
+    let (tmp, _cp, mut w) = setup("rvisor-console-resize-v2", "resize_v2", 0, &[]);
+    let job = JobId::new(1, 1);
+    w.spawn(job);
+
+    let mut c = w.attach(job, 0);
+    let mut seen = Seen::default();
+    c.until_output(&mut seen, b"hello$ ");
+
+    c.send(CONSOLE_RESIZE, &[40, 0, 120, 0]);
+    c.send(CONSOLE_STDIN, b"ok\n");
+    c.until_output(&mut seen, b"ok\n");
+
+    // Wait across several supervisor poll intervals to ensure no v3 frame is emitted.
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(find_resize_log(&tmp), None);
+
+    c.send(CONSOLE_STDIN_EOF, &[]);
+    assert_eq!(c.drain_all().exit, Some((ExitReason::Exited, 7)));
+    let rec = w.wait_exit(job);
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 7));
+    assert_eq!(find_resize_log(&tmp), None);
 }
 
 #[cfg(target_os = "linux")]

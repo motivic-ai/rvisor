@@ -228,6 +228,276 @@ pub struct ReplicationFlushReport {
     pub stats: ReplicationStats,
 }
 
+/// Configuration for repeatable planned region-evacuation closure-copy passes
+/// ([`evacuate_region_blobs_once`], [`evacuate_region_until_converged`], and
+/// [`ReplicatedRegionStore::evacuate_to_region`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EvacuationConfig {
+    /// Maximum number of closure-copy passes before returning `converged = false` (must be `>= 1`).
+    pub max_passes: usize,
+    /// Maximum edge depth allowed when traversing [`IndexEnvelope`] graphs (must be `>= 1`).
+    pub max_closure_depth: usize,
+    /// Maximum distinct blobs inspected in a single evacuation pass (must be `>= 1`).
+    pub max_closure_blobs: usize,
+}
+
+impl Default for EvacuationConfig {
+    fn default() -> Self {
+        Self {
+            max_passes: 8,
+            max_closure_depth: 64,
+            max_closure_blobs: 1_000_000,
+        }
+    }
+}
+
+impl EvacuationConfig {
+    /// Validate evacuation configuration invariants.
+    pub fn validate(&self) -> Result<(), BlobError> {
+        if self.max_passes == 0 {
+            return Err(BlobError::InvalidConfig(
+                "evacuation max_passes must be >= 1".into(),
+            ));
+        }
+        if self.max_closure_depth == 0 {
+            return Err(BlobError::InvalidConfig(
+                "evacuation max_closure_depth must be >= 1".into(),
+            ));
+        }
+        if self.max_closure_blobs == 0 {
+            return Err(BlobError::InvalidConfig(
+                "evacuation max_closure_blobs must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Metrics returned by a single region-evacuation closure pass ([`evacuate_region_blobs_once`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EvacuationPassReport {
+    /// Number of unique root [`BlobId`]s inspected during this pass.
+    pub roots_inspected: usize,
+    /// Total distinct blobs inspected across the full closure of `roots`.
+    pub blobs_inspected: usize,
+    /// Number of blobs copied from `source` to `dest` during this pass.
+    pub blobs_copied: usize,
+    /// Number of blobs skipped because they were already present in `dest`.
+    pub blobs_already_present: usize,
+    /// Total raw blob bytes written to `dest` during this pass.
+    pub bytes_copied: u64,
+}
+
+/// Aggregate metrics returned by a repeatable multi-pass region evacuation
+/// ([`evacuate_region_until_converged`], [`ReplicatedRegionStore::evacuate_to_region`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EvacuationReport {
+    /// Number of evacuation passes executed (`1..=cfg.max_passes`).
+    pub passes: usize,
+    /// Sum of unique roots inspected across all passes.
+    pub roots_inspected: usize,
+    /// Sum of distinct blobs inspected across all passes.
+    pub blobs_inspected: usize,
+    /// Total blobs copied from `source` to `dest` across all passes.
+    pub blobs_copied: usize,
+    /// Total blobs skipped as already present in `dest` across all passes.
+    pub blobs_already_present: usize,
+    /// Total raw blob bytes copied to `dest` across all passes.
+    pub bytes_copied: u64,
+    /// `true` if a pass observed zero missing blobs (`blobs_copied == 0`) within `max_passes`.
+    pub converged: bool,
+}
+
+/// Execute one dependency-ordered (post-order) closure-copy pass from `source` into `dest`
+/// for the given live `roots`.
+///
+/// Guarantees:
+/// - Every leaf [`BlobClass::Data`] blob and child [`BlobClass::Index`] blob is verified and
+///   written to `dest` **before** any parent [`IndexEnvelope`] that references it, so `dest`
+///   never contains a dangling index envelope even if evacuation is interrupted mid-pass.
+/// - Checks `dest.head(id)?` (failing closed on storage errors) before fetching/copying and
+///   skips blobs already present in `dest`.
+/// - Verifies cryptographic integrity (both raw and `RVFB` framed data blobs) before writing
+///   raw bytes unchanged to `dest`.
+/// - Fails closed on missing blobs in `source`, corrupt blobs or malformed [`IndexEnvelope`]s,
+///   cycles in the index graph, or exceeding `cfg.max_closure_depth` / `cfg.max_closure_blobs`.
+pub fn evacuate_region_blobs_once<S, D>(
+    source: &S,
+    dest: &D,
+    roots: &[BlobId],
+    cfg: &EvacuationConfig,
+) -> Result<EvacuationPassReport, BlobError>
+where
+    S: BlobStore + ?Sized,
+    D: BlobStore + ?Sized,
+{
+    cfg.validate()?;
+
+    let mut unique_roots = Vec::with_capacity(roots.len());
+    let mut seen_roots = HashSet::with_capacity(roots.len());
+    for &root in roots {
+        validate_blob_id(&root)?;
+        if seen_roots.insert(root) {
+            unique_roots.push(root);
+        }
+    }
+
+    let mut report = EvacuationPassReport {
+        roots_inspected: unique_roots.len(),
+        ..EvacuationPassReport::default()
+    };
+
+    let mut discovered: HashSet<BlobId> = HashSet::new();
+    let mut visiting: HashSet<BlobId> = HashSet::new();
+    let mut visited: HashSet<BlobId> = HashSet::new();
+    let mut pending_index_bytes: HashMap<BlobId, Vec<u8>> = HashMap::new();
+    let mut stack: Vec<(BlobId, usize, bool)> = Vec::new();
+
+    for root in unique_roots {
+        if visited.contains(&root) {
+            continue;
+        }
+        stack.push((root, 0, false));
+
+        while let Some((id, depth, expanded)) = stack.pop() {
+            if expanded {
+                visiting.remove(&id);
+                visited.insert(id);
+                let bytes = pending_index_bytes.remove(&id).ok_or_else(|| {
+                    BlobError::InvalidFormat(format!(
+                        "internal evacuation state missing index payload for {id:?}"
+                    ))
+                })?;
+                report.blobs_inspected += 1;
+                if dest.head(&id)?.is_some() {
+                    report.blobs_already_present += 1;
+                } else {
+                    dest.put(&id, &bytes)?;
+                    report.blobs_copied += 1;
+                    report.bytes_copied = report.bytes_copied.saturating_add(bytes.len() as u64);
+                }
+                continue;
+            }
+
+            if visited.contains(&id) {
+                continue;
+            }
+            if depth > cfg.max_closure_depth {
+                return Err(BlobError::InvalidFormat(format!(
+                    "evacuation closure depth {depth} exceeds max_closure_depth {}",
+                    cfg.max_closure_depth
+                )));
+            }
+            validate_blob_id(&id)?;
+            if visiting.contains(&id) {
+                return Err(BlobError::InvalidFormat(format!(
+                    "cycle detected in index blob graph at {id:?}"
+                )));
+            }
+            if discovered.insert(id) && discovered.len() > cfg.max_closure_blobs {
+                return Err(BlobError::InvalidFormat(format!(
+                    "evacuation closure blob count exceeds max_closure_blobs {}",
+                    cfg.max_closure_blobs
+                )));
+            }
+
+            match id.tag.class() {
+                BlobClass::Data => {
+                    visited.insert(id);
+                    report.blobs_inspected += 1;
+                    if dest.head(&id)?.is_some() {
+                        report.blobs_already_present += 1;
+                    } else {
+                        let bytes = source.get(&id)?;
+                        verify_blob_bytes(&id, &bytes)?;
+                        dest.put(&id, &bytes)?;
+                        report.blobs_copied += 1;
+                        report.bytes_copied =
+                            report.bytes_copied.saturating_add(bytes.len() as u64);
+                    }
+                }
+                BlobClass::Index => {
+                    let bytes = source.get(&id)?;
+                    let (_kind, refs) = IndexEnvelope::parse_refs(&bytes)?;
+
+                    visiting.insert(id);
+                    let mut deduped_refs = Vec::with_capacity(refs.len());
+                    for child in refs {
+                        validate_blob_id(&child)?;
+                        if visiting.contains(&child) {
+                            return Err(BlobError::InvalidFormat(format!(
+                                "cycle detected in index blob graph at {child:?}"
+                            )));
+                        }
+                        if !deduped_refs.contains(&child) {
+                            deduped_refs.push(child);
+                        }
+                    }
+
+                    verify_blob_bytes(&id, &bytes)?;
+
+                    let child_depth = depth.checked_add(1).ok_or_else(|| {
+                        BlobError::InvalidFormat("evacuation closure depth overflow".into())
+                    })?;
+
+                    pending_index_bytes.insert(id, bytes);
+                    stack.push((id, depth, true));
+                    for child in deduped_refs.into_iter().rev() {
+                        if !visited.contains(&child) {
+                            if child_depth > cfg.max_closure_depth {
+                                return Err(BlobError::InvalidFormat(format!(
+                                    "evacuation closure depth {child_depth} exceeds max_closure_depth {}",
+                                    cfg.max_closure_depth
+                                )));
+                            }
+                            stack.push((child, child_depth, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Repeatedly fetch the current live root set via `fetch_roots(pass_index)` (0-based) and
+/// run [`evacuate_region_blobs_once`] until a pass copies zero new blobs (`converged = true`)
+/// or `cfg.max_passes` passes have completed (`converged = false`).
+pub fn evacuate_region_until_converged<S, D, F>(
+    source: &S,
+    dest: &D,
+    mut fetch_roots: F,
+    cfg: &EvacuationConfig,
+) -> Result<EvacuationReport, BlobError>
+where
+    S: BlobStore + ?Sized,
+    D: BlobStore + ?Sized,
+    F: FnMut(usize) -> Result<Vec<BlobId>, BlobError>,
+{
+    cfg.validate()?;
+    let mut aggregate = EvacuationReport::default();
+
+    for pass_index in 0..cfg.max_passes {
+        let roots = fetch_roots(pass_index)?;
+        let pass = evacuate_region_blobs_once(source, dest, &roots, cfg)?;
+        aggregate.passes += 1;
+        aggregate.roots_inspected += pass.roots_inspected;
+        aggregate.blobs_inspected += pass.blobs_inspected;
+        aggregate.blobs_copied += pass.blobs_copied;
+        aggregate.blobs_already_present += pass.blobs_already_present;
+        aggregate.bytes_copied = aggregate.bytes_copied.saturating_add(pass.bytes_copied);
+
+        if pass.blobs_copied == 0 {
+            aggregate.converged = true;
+            return Ok(aggregate);
+        }
+    }
+
+    aggregate.converged = false;
+    Ok(aggregate)
+}
+
 #[derive(Default)]
 struct AtomicCounters {
     enqueued: AtomicU64,
@@ -687,6 +957,65 @@ impl ReplicatedRegionStore {
         }
 
         Ok(fetched_remote)
+    }
+
+    /// Run a repeatable planned region-evacuation closure-copy pass from `self`'s local store
+    /// into the configured peer store for `target_region`.
+    ///
+    /// Refuses evacuating to `self.local_region()`, to an empty or unconfigured `target_region`,
+    /// or to a `target_region` currently marked in blackout (checked before every pass).
+    pub fn evacuate_to_region<F>(
+        &self,
+        target_region: &str,
+        mut fetch_roots: F,
+        cfg: &EvacuationConfig,
+    ) -> Result<EvacuationReport, BlobError>
+    where
+        F: FnMut(usize) -> Result<Vec<BlobId>, BlobError>,
+    {
+        cfg.validate()?;
+        if target_region.is_empty() {
+            return Err(BlobError::InvalidConfig(
+                "evacuation target_region must not be empty".into(),
+            ));
+        }
+        if target_region == self.shared.local_region {
+            return Err(BlobError::InvalidConfig(format!(
+                "cannot evacuate region '{}' to itself",
+                self.shared.local_region
+            )));
+        }
+        if is_blackout(&self.shared, target_region) {
+            return Err(BlobError::InvalidConfig(format!(
+                "cannot evacuate to target region '{target_region}' while it is in blackout"
+            )));
+        }
+        let Some(target_store) = self.shared.peer_stores.get(target_region) else {
+            return Err(BlobError::InvalidConfig(format!(
+                "unknown target region '{target_region}' for evacuation from '{}'",
+                self.shared.local_region
+            )));
+        };
+
+        evacuate_region_until_converged(
+            self.shared.local_store.as_ref(),
+            target_store.as_ref(),
+            |pass_index| {
+                if is_blackout(&self.shared, target_region) {
+                    return Err(BlobError::InvalidConfig(format!(
+                        "target region '{target_region}' entered blackout during evacuation"
+                    )));
+                }
+                let roots = fetch_roots(pass_index)?;
+                if is_blackout(&self.shared, target_region) {
+                    return Err(BlobError::InvalidConfig(format!(
+                        "target region '{target_region}' entered blackout during evacuation"
+                    )));
+                }
+                Ok(roots)
+            },
+            cfg,
+        )
     }
 
     /// Return a point-in-time snapshot of replication and eager-fetch counters.

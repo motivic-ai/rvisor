@@ -1,0 +1,1072 @@
+#![forbid(unsafe_code)]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+//! Networked sandboxes through the real control path: an in-process `rvisor-worker`
+//! (`worker::run`, what the binary's `main` calls) with `--net` spawns the real
+//! `rvisor-warden` binary, registers each sandbox on its switch and hands the warden
+//! its NIC. Two sandboxes of one tenant find each other through the switch's DNS
+//! proxy and talk TCP over `eth0`; a clone from a manifest gets a NIC of its own.
+
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_protocol::{
+    AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
+    JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch, ReadyOutcome,
+    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, WardenControlMessage, WardenStartColdBoot, WorkerMessage,
+};
+use rvisor_worker::{NetConfig, WorkerConfig};
+use rvisor_worker_switch::{SharedMemNicPort, format_sandbox_internal_name};
+
+const PORT: &str = "9090";
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const GUEST_SRC: &str = r#"#![no_main]
+
+use std::ffi::{CStr, c_int, c_void};
+
+const AF_INET6: c_int = 10;
+const SOCK_STREAM: c_int = 1;
+const SOCK_DGRAM: c_int = 2;
+const POLLIN: i16 = 1;
+const ROUNDS: usize = 4;
+const MSG_LEN: usize = 64;
+const DNS: [u8; 16] = [0xfd, 0, 0x72, 0x76, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53];
+
+#[repr(C)]
+struct SockAddrIn6 {
+    family: u16,
+    port: u16,
+    flowinfo: u32,
+    addr: [u8; 16],
+    scope_id: u32,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+    fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+    fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
+    fn listen(fd: c_int, backlog: c_int) -> c_int;
+    fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
+    fn accept4(fd: c_int, addr: *mut c_void, len: *mut u32, flags: c_int) -> c_int;
+    fn sendto(fd: c_int, buf: *const c_void, n: usize, flags: c_int, addr: *const c_void, len: u32) -> isize;
+    fn recv(fd: c_int, buf: *mut c_void, n: usize, flags: c_int) -> isize;
+    fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
+    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn nanosleep(req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int;
+}
+
+/// Exit code `code`, reported with errno on stdout (shown with RVISOR_WORKER_NET_GUEST_STDOUT).
+fn fail(code: c_int) -> c_int {
+    fail_with(code, unsafe { *__errno_location() })
+}
+
+fn fail_with(code: c_int, errno: c_int) -> c_int {
+    let msg = format!("worker_net guest: exit {code} errno {errno}\n");
+    unsafe { write(1, msg.as_ptr().cast(), msg.len()) };
+    code
+}
+
+fn sleep_ms(ms: i64) {
+    unsafe { nanosleep(&[ms / 1000, (ms % 1000) * 1_000_000], std::ptr::null_mut()) };
+}
+
+fn sa6(addr: [u8; 16], port: u16) -> SockAddrIn6 {
+    SockAddrIn6 { family: AF_INET6 as u16, port: port.to_be(), flowinfo: 0, addr, scope_id: 0 }
+}
+
+fn write_all(fd: c_int, data: &[u8]) -> bool {
+    let mut off = 0;
+    while off < data.len() {
+        let n = unsafe { write(fd, data[off..].as_ptr().cast(), data.len() - off) };
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn read_exact(fd: c_int, buf: &mut [u8]) -> bool {
+    let mut off = 0;
+    while off < buf.len() {
+        let n = unsafe { read(fd, buf[off..].as_mut_ptr().cast(), buf.len() - off) };
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn pattern(round: usize) -> [u8; MSG_LEN] {
+    let mut m = [0u8; MSG_LEN];
+    for (i, b) in m.iter_mut().enumerate() {
+        *b = b'!' + ((round * 31 + i) % 90) as u8;
+    }
+    m
+}
+
+fn serve(port: u16) -> c_int {
+    let l = unsafe { socket(AF_INET6, SOCK_STREAM, 0) };
+    let addr = sa6([0; 16], port);
+    if l < 3 || unsafe { bind(l, (&raw const addr).cast(), 28) } != 0 || unsafe { listen(l, 4) } != 0 {
+        return fail(10);
+    }
+    let s = unsafe { accept4(l, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+    if s < 0 {
+        return fail(11);
+    }
+    let mut buf = [0u8; MSG_LEN];
+    for _ in 0..ROUNDS {
+        if !read_exact(s, &mut buf) {
+            return fail(12);
+        }
+        if !write_all(s, &buf) {
+            return fail(13);
+        }
+    }
+    unsafe {
+        close(s);
+        close(l);
+    }
+    0
+}
+
+fn query(name: &str) -> Vec<u8> {
+    let mut q = vec![0x52, 0x56, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 28, 0, 1]);
+    q
+}
+
+fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = *m.get(i)? as usize;
+        if len & 0xc0 == 0xc0 {
+            return Some(i + 2);
+        }
+        i += 1 + len;
+        if len == 0 {
+            return Some(i);
+        }
+    }
+}
+
+fn first_aaaa(m: &[u8]) -> Option<[u8; 16]> {
+    if m.len() < 12 || m[0..2] != [0x52, 0x56] || m[3] & 0x0f != 0 {
+        return None;
+    }
+    let answers = u16::from_be_bytes([m[6], m[7]]);
+    let mut i = skip_name(m, 12)? + 4;
+    for _ in 0..answers {
+        i = skip_name(m, i)?;
+        let ty = u16::from_be_bytes([*m.get(i)?, *m.get(i + 1)?]);
+        let len = u16::from_be_bytes([*m.get(i + 8)?, *m.get(i + 9)?]) as usize;
+        i += 10;
+        if ty == 28 && len == 16 {
+            return m.get(i..i + 16)?.try_into().ok();
+        }
+        i += len;
+    }
+    None
+}
+
+fn resolve(name: &str) -> Result<[u8; 16], c_int> {
+    let fd = unsafe { socket(AF_INET6, SOCK_DGRAM, 0) };
+    if fd < 3 {
+        return Err(20);
+    }
+    let q = query(name);
+    let dns = sa6(DNS, 53);
+    for _ in 0..5 {
+        if unsafe { sendto(fd, q.as_ptr().cast(), q.len(), 0, (&raw const dns).cast(), 28) } < 0 {
+            return Err(21);
+        }
+        let mut p = PollFd { fd, events: POLLIN, revents: 0 };
+        if unsafe { poll(&mut p, 1, 1000) } == 1 {
+            let mut buf = [0u8; 512];
+            let n = unsafe { recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            unsafe { close(fd) };
+            return if n > 0 { first_aaaa(&buf[..n as usize]).ok_or(22) } else { Err(23) };
+        }
+    }
+    Err(24)
+}
+
+fn dial(name: &str, port: u16) -> c_int {
+    let ip = match resolve(name) {
+        Ok(ip) => ip,
+        Err(code) => return fail(code),
+    };
+    let addr = sa6(ip, port);
+    let (mut fd, mut last) = (-1, 0);
+    for _ in 0..100 {
+        fd = unsafe { socket(AF_INET6, SOCK_STREAM, 0) };
+        if fd < 3 {
+            return fail(30);
+        }
+        if unsafe { connect(fd, (&raw const addr).cast(), 28) } == 0 {
+            break;
+        }
+        last = unsafe { *__errno_location() };
+        unsafe { close(fd) };
+        fd = -1;
+        sleep_ms(50);
+    }
+    if fd < 0 {
+        return fail_with(31, last);
+    }
+    for round in 0..ROUNDS {
+        let tx = pattern(round);
+        let mut rx = [0u8; MSG_LEN];
+        if !write_all(fd, &tx) {
+            return fail(32);
+        }
+        if !read_exact(fd, &mut rx) {
+            return fail(33);
+        }
+        if rx != tx {
+            return fail(34);
+        }
+    }
+    unsafe { close(fd) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
+    let args: Vec<&str> = (0..argc as usize)
+        .map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }.to_str().unwrap_or(""))
+        .collect();
+    let port = |p: &str| p.parse::<u16>().unwrap_or(0);
+    match args.get(1..) {
+        Some(["serve", p]) => serve(port(p)),
+        Some(["sleep-serve", ms, p]) => {
+            sleep_ms(ms.parse().unwrap_or(0));
+            serve(port(p))
+        }
+        Some(["dial", name, p]) => dial(name, port(p)),
+        Some(["exit"]) => 0,
+        _ => 2,
+    }
+}
+"#;
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn guest_elf() -> &'static [u8] {
+    static ELF: OnceLock<Vec<u8>> = OnceLock::new();
+    ELF.get_or_init(|| {
+        let tmp = TempDir::new("rvisor-worker-net-guest-build");
+        let (src, bin) = (tmp.0.join("guest.rs"), tmp.0.join("guest"));
+        fs::write(&src, GUEST_SRC).expect("write guest source");
+        let child = Command::new("rustc")
+            .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
+            .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
+            .args(["-C", "relocation-model=static", "-O", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rustc");
+        let mut guard = ChildGuard(Some(child));
+        let deadline = Instant::now() + COMPILE_TIMEOUT;
+        let child = guard.0.as_mut().unwrap();
+        while child.try_wait().expect("try_wait").is_none() {
+            assert!(Instant::now() < deadline, "rustc timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let out = guard.0.take().unwrap().wait_with_output().expect("rustc");
+        assert!(
+            out.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read(&bin).expect("read guest ELF")
+    })
+}
+
+fn put_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
+    let store = LocalDirStore::open(blob_dir).expect("open blob dir");
+    let (image, _) = store.put_data(guest_elf()).expect("store guest");
+    let mut argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    argv.insert(0, "net-guest".into());
+    let (spec, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image,
+            argv,
+            env: vec![],
+            tty: false,
+        })
+        .expect("store cold boot spec");
+    spec
+}
+
+/// Stand-in scheduler: answers the join, every lease renewal and every exit report.
+struct ControlPlane {
+    conn: TcpStream,
+    lease_term: LeaseTerm,
+    backlog: Vec<WorkerMessage>,
+    /// Spawned jobs not yet seen to exit or fail, terminated when the test ends.
+    live: Vec<JobId>,
+}
+
+impl ControlPlane {
+    fn accept(listener: &TcpListener) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("worker never connected: {e}"),
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut cp = Self {
+            conn,
+            lease_term: LeaseTerm(1),
+            backlog: Vec::new(),
+            live: Vec::new(),
+        };
+        let (corr, msg) = cp.read();
+        assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
+        cp.send(
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 2,
+                worker_id: 41,
+                lease_term: cp.lease_term,
+                lease_duration_ms: 120_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [0x41; 32],
+                telemetry_interval_ms: 60_000,
+            }),
+            corr,
+        );
+        cp
+    }
+
+    fn send(&mut self, msg: &WorkerMessage, corr: u64) {
+        let frame = msg.encode_frame_with_version(2, corr).unwrap();
+        self.conn.write_all(&frame).expect("write to worker");
+    }
+
+    fn read(&mut self) -> (u64, WorkerMessage) {
+        self.try_read().expect("read from worker")
+    }
+
+    fn try_read(&mut self) -> std::io::Result<(u64, WorkerMessage)> {
+        let bad = |e| std::io::Error::other(format!("{e:?}"));
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        self.conn.read_exact(&mut hdr)?;
+        let h = FrameHeader::decode(&hdr).map_err(bad)?;
+        let mut frame = hdr.to_vec();
+        frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+        self.conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])?;
+        let (h, msg) = WorkerMessage::decode_frame(&frame).map_err(bad)?;
+        let gone = match &msg {
+            WorkerMessage::ExitReport(rep) => Some(rep.record.job_id),
+            WorkerMessage::SpawnReadyEvent(ev)
+                if matches!(ev.outcome, ReadyOutcome::Failed { .. }) =>
+            {
+                Some(ev.job_id)
+            }
+            _ => None,
+        };
+        self.live.retain(|j| Some(*j) != gone);
+        Ok((h.correlation_id, msg))
+    }
+
+    /// Terminate every job still running and answer the worker until they have exited, so a
+    /// failed test leaves no warden behind (the worker keeps wardens alive across its exit).
+    fn stop_live(&mut self) {
+        for job_id in self.live.clone() {
+            self.terminate(job_id);
+        }
+        let _ = self.conn.set_read_timeout(Some(Duration::from_secs(1)));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !self.live.is_empty() && Instant::now() < deadline {
+            match self.try_read() {
+                Ok((corr, WorkerMessage::LeaseRenewRequest(req))) => {
+                    let resp = WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: req.worker_id,
+                        lease_term: self.lease_term,
+                        lease_duration_ms: 120_000,
+                        fence_margin_ms: 5_000,
+                        accepted: true,
+                    });
+                    let _ = self
+                        .conn
+                        .write_all(&resp.encode_frame_with_version(2, corr).unwrap());
+                }
+                Ok((_, WorkerMessage::ExitReport(rep))) => {
+                    let ack = WorkerMessage::ExitAck {
+                        job_id: rep.record.job_id,
+                        attempt: rep.record.attempt,
+                        epoch: rep.record.epoch,
+                    };
+                    let _ = self
+                        .conn
+                        .write_all(&ack.encode_frame_with_version(2, 0).unwrap());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn wait_for<T>(&mut self, mut pick: impl FnMut(&WorkerMessage) -> Option<T>) -> T {
+        if let Some((i, found)) = self
+            .backlog
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| pick(m).map(|t| (i, t)))
+        {
+            self.backlog.remove(i);
+            return found;
+        }
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "nothing the test waited for arrived in {WAIT_TIMEOUT:?}; unmatched: {:?}",
+                self.backlog
+            );
+            let (corr, msg) = self.read();
+            match &msg {
+                WorkerMessage::LeaseRenewRequest(req) => {
+                    let resp = WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: req.worker_id,
+                        lease_term: self.lease_term,
+                        lease_duration_ms: 120_000,
+                        fence_margin_ms: 5_000,
+                        accepted: true,
+                    });
+                    self.send(&resp, corr);
+                    continue;
+                }
+                WorkerMessage::ExitReport(rep) => {
+                    let ack = WorkerMessage::ExitAck {
+                        job_id: rep.record.job_id,
+                        attempt: rep.record.attempt,
+                        epoch: rep.record.epoch,
+                    };
+                    self.send(&ack, 0);
+                }
+                _ => {}
+            }
+            if let Some(found) = pick(&msg) {
+                return found;
+            }
+            self.backlog.push(msg);
+        }
+    }
+
+    fn spawn(&mut self, job_id: JobId, source: SpawnSource, mode: SpawnMode) {
+        let request_id = request_id(job_id);
+        let item = SpawnItem {
+            request_id,
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            source,
+            mode,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
+        };
+        let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: self.lease_term,
+            items: vec![item],
+        });
+        self.send(&batch, job_id.sequence);
+        self.live.push(job_id);
+        let admitted = self.wait_for(|m| match m {
+            WorkerMessage::SpawnAdmitReply(r) if r.request_id == request_id => Some(r.decision),
+            _ => None,
+        });
+        assert_eq!(admitted, AdmitDecision::Admitted, "{job_id:?}");
+    }
+
+    fn ready(&mut self, job_id: JobId) -> ReadyOutcome {
+        self.wait_for(|m| match m {
+            WorkerMessage::SpawnReadyEvent(ev) if ev.job_id == job_id => Some(ev.outcome.clone()),
+            _ => None,
+        })
+    }
+
+    fn exit_of(&mut self, job_id: JobId) -> ExitRecord {
+        self.wait_for(|m| match m {
+            WorkerMessage::ExitReport(rep) if rep.record.job_id == job_id => Some(rep.record),
+            _ => None,
+        })
+    }
+
+    fn fork(&mut self, job_id: JobId) -> BlobId {
+        let req = WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: self.lease_term,
+            job_id,
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        });
+        self.send(&req, 7);
+        let resp = self.wait_for(|m| match m {
+            WorkerMessage::SnapshotResponse(r) if r.job_id == job_id => Some(r.clone()),
+            _ => None,
+        });
+        assert_eq!(resp.status, SnapshotStatus::Committed, "{resp:?}");
+        resp.manifest
+    }
+
+    fn terminate(&mut self, job_id: JobId) {
+        let req = WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: self.lease_term,
+            job_id,
+            epoch: PlacementEpoch(1),
+            grace_ms: 0,
+        });
+        self.send(&req, 0);
+    }
+}
+
+fn request_id(job_id: JobId) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
+    id[8..10].copy_from_slice(&job_id.shard.to_le_bytes());
+    id
+}
+
+struct Worker {
+    tmp: TempDir,
+    cp: Option<ControlPlane>,
+    thread: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl Worker {
+    fn start(label: &str, net: Option<NetConfig>) -> Self {
+        Self::start_with_pool(label, net, 0)
+    }
+
+    fn start_with_pool(label: &str, net: Option<NetConfig>, warden_pool_size: usize) -> Self {
+        let tmp = TempDir::new(label);
+        let journal_dir = tmp.0.join("journal");
+        fs::create_dir_all(&journal_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = WorkerConfig {
+            control_plane: listener.local_addr().unwrap().to_string(),
+            listen: "127.0.0.1:0".into(),
+            blob_dir: tmp.0.join("blobs"),
+            journal_dir,
+            warden_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden"))),
+            identity: Some(label.into()),
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            addr_file: None,
+            region_id: 0,
+            az_id: 0,
+            vpc_id: 0,
+            imds_endpoint: None,
+            imds_poll_interval_ms: rvisor_worker::DEFAULT_IMDS_POLL_INTERVAL_MS,
+            warden_pool_size,
+            exposure_reserve_ms: None,
+            initial_drain_rate_bps: None,
+            pass_interval_ms: 0,
+            inherit_warden_stdout: std::env::var_os("RVISOR_WORKER_NET_GUEST_STDOUT").is_some(),
+            peer_key_file: None,
+            net,
+            spec_validator: None,
+            snapshot_committed_hook: None,
+        };
+        let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
+        let cp = ControlPlane::accept(&listener);
+        Self {
+            tmp,
+            cp: Some(cp),
+            thread: Some(thread),
+        }
+    }
+
+    fn cp(&mut self) -> &mut ControlPlane {
+        self.cp.as_mut().unwrap()
+    }
+
+    fn blob_dir(&self) -> PathBuf {
+        self.tmp.0.join("blobs")
+    }
+
+    /// `.nic` files of sandboxes (`s-*`); idle pooled wardens (`p-*`) keep theirs.
+    fn leftover_nic_sockets(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.tmp.0.join("journal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "nic"))
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("s-"))
+            .collect()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(mut cp) = self.cp.take() {
+            cp.stop_live();
+        }
+        if let Some(t) = self.thread.take() {
+            let res = t.join();
+            if !thread::panicking() {
+                res.expect("worker thread panicked").expect("worker exit");
+            }
+        }
+    }
+}
+
+/// The worker runs in this process, so its descriptors are this process's: tests that
+/// count them run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn open_fds() -> usize {
+    fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+fn wait_fds(expected: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = open_fds();
+        if n <= expected || Instant::now() >= deadline {
+            return n;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn net_config() -> NetConfig {
+    NetConfig {
+        tenant_id: 7,
+        egress_blocks: vec![
+            ("203.0.113.7".parse().unwrap(), 1024, 64),
+            ("203.0.113.7".parse().unwrap(), 1088, 64),
+            ("203.0.113.7".parse().unwrap(), 1152, 64),
+        ],
+    }
+}
+
+fn assert_exit_ok(rec: &ExitRecord, what: &str) {
+    assert!(
+        rec.reason == ExitReason::Exited && rec.exit_code == 0,
+        "{what}: guest failed: {rec:?} (exit codes: 1x serve, 2x resolve, 3x dial)"
+    );
+}
+
+#[test]
+fn two_sandboxes_resolve_and_talk_tcp_over_the_worker_switch() {
+    run_pair("rvisor-worker-net-pair", 0, 5);
+}
+
+#[test]
+fn pooled_wardens_get_their_nic_at_start() {
+    run_pair("rvisor-worker-net-pooled", 2, 11);
+}
+
+fn run_pair(label: &str, pool: usize, shard: u16) {
+    let _serial = serial();
+    let mut w = Worker::start_with_pool(label, Some(net_config()), pool);
+    let (server, client) = (JobId::new(shard, 1), JobId::new(shard, 2));
+    let server_spec = put_spec(&w.blob_dir(), &["serve", PORT]);
+    let name = format_sandbox_internal_name(server);
+    let client_spec = put_spec(&w.blob_dir(), &["dial", &name, PORT]);
+    let fds_before = open_fds();
+
+    let cp = w.cp();
+    cp.spawn(
+        server,
+        SpawnSource::ColdBoot { spec: server_spec },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(cp.ready(server), ReadyOutcome::Ready { .. }));
+    cp.spawn(
+        client,
+        SpawnSource::ColdBoot { spec: client_spec },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(cp.ready(client), ReadyOutcome::Ready { .. }));
+    let (c, s) = (cp.exit_of(client), cp.exit_of(server));
+    assert_exit_ok(
+        &c,
+        &format!("client (the server exited with {})", s.exit_code),
+    );
+    assert_exit_ok(&s, "server");
+    assert_eq!(w.leftover_nic_sockets(), Vec::<PathBuf>::new());
+    if pool > 0 {
+        return;
+    }
+    let fds_after = wait_fds(fds_before);
+    assert!(
+        fds_after <= fds_before,
+        "worker leaked descriptors: {fds_before} before the sandboxes, {fds_after} after"
+    );
+}
+
+#[test]
+fn a_clone_from_a_manifest_gets_its_own_nic() {
+    let _serial = serial();
+    let mut w = Worker::start("rvisor-worker-net-clone", Some(net_config()));
+    let (origin, clone, client) = (JobId::new(6, 1), JobId::new(6, 2), JobId::new(6, 3));
+    let origin_spec = put_spec(&w.blob_dir(), &["sleep-serve", "1500", PORT]);
+    let name = format_sandbox_internal_name(clone);
+    let client_spec = put_spec(&w.blob_dir(), &["dial", &name, PORT]);
+
+    let cp = w.cp();
+    cp.spawn(
+        origin,
+        SpawnSource::ColdBoot { spec: origin_spec },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(cp.ready(origin), ReadyOutcome::Ready { .. }));
+    let manifest = cp.fork(origin);
+    let from_manifest = SpawnSource::Manifest {
+        manifest,
+        spec: BlobId::ZERO,
+    };
+    cp.spawn(clone, from_manifest, SpawnMode::Clone);
+    assert!(matches!(cp.ready(clone), ReadyOutcome::Ready { .. }));
+    cp.spawn(
+        client,
+        SpawnSource::ColdBoot { spec: client_spec },
+        SpawnMode::Clone,
+    );
+    let (c, s) = (cp.exit_of(client), cp.exit_of(clone));
+    assert_exit_ok(
+        &c,
+        &format!("client (the clone exited with {})", s.exit_code),
+    );
+    assert_exit_ok(&s, "clone");
+    cp.terminate(origin);
+    cp.exit_of(origin);
+    assert_eq!(w.leftover_nic_sockets(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_full_egress_block_pool_fails_the_start_and_frees_nothing_it_did_not_take() {
+    let _serial = serial();
+    let mut w = Worker::start(
+        "rvisor-worker-net-pool",
+        Some(NetConfig {
+            tenant_id: 7,
+            egress_blocks: vec![("203.0.113.9".parse().unwrap(), 1024, 64)],
+        }),
+    );
+    let (first, second, third) = (JobId::new(8, 1), JobId::new(8, 2), JobId::new(8, 3));
+    let hold = put_spec(&w.blob_dir(), &["serve", PORT]);
+    let quick = put_spec(&w.blob_dir(), &["exit"]);
+
+    let cp = w.cp();
+    cp.spawn(
+        first,
+        SpawnSource::ColdBoot { spec: hold },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(cp.ready(first), ReadyOutcome::Ready { .. }));
+    cp.spawn(
+        second,
+        SpawnSource::ColdBoot { spec: quick },
+        SpawnMode::Clone,
+    );
+    let ReadyOutcome::Failed { message, .. } = cp.ready(second) else {
+        panic!("a start past the egress block pool must fail");
+    };
+    assert!(message.contains("egress port block"), "{message}");
+    cp.terminate(first);
+    cp.exit_of(first);
+    cp.spawn(
+        third,
+        SpawnSource::ColdBoot { spec: quick },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(cp.ready(third), ReadyOutcome::Ready { .. }));
+    assert_exit_ok(&cp.exit_of(third), "third");
+    assert_eq!(
+        w.leftover_nic_sockets(),
+        Vec::<PathBuf>::new(),
+        "the failed start must not leave its .nic file"
+    );
+}
+
+fn create_to_ready(w: &mut Worker, spec: BlobId, job_id: JobId) -> Duration {
+    let cp = w.cp();
+    let start = Instant::now();
+    cp.spawn(job_id, SpawnSource::ColdBoot { spec }, SpawnMode::Clone);
+    assert!(matches!(cp.ready(job_id), ReadyOutcome::Ready { .. }));
+    let took = start.elapsed();
+    assert_exit_ok(&cp.exit_of(job_id), "bench guest");
+    took
+}
+
+fn percentile_ms(sorted: &[Duration], pct: usize) -> f64 {
+    let i = (sorted.len() * pct / 100).min(sorted.len() - 1);
+    sorted[i].as_secs_f64() * 1e3
+}
+
+/// Per-job `nic_attach` -> `nic_attached` from an `RVISOR_STAGE_TRACE` file, in microseconds.
+fn attach_stage_us(trace: &Path, shard: u16) -> Vec<f64> {
+    let text = fs::read_to_string(trace).unwrap_or_default();
+    let mut start = std::collections::HashMap::new();
+    let mut took = Vec::new();
+    for line in text.lines() {
+        let mut f = line.split(' ');
+        let (Some(stage), Some(job), Some(ns)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        if !job.starts_with(&format!("{shard}:")) {
+            continue;
+        }
+        let ns: u64 = ns.parse().unwrap_or(0);
+        match stage {
+            "nic_attach" => {
+                start.insert(job.to_owned(), ns);
+            }
+            "nic_attached" => {
+                if let Some(s) = start.remove(job) {
+                    took.push(ns.saturating_sub(s) as f64 / 1e3);
+                }
+            }
+            _ => {}
+        }
+    }
+    took.sort_by(f64::total_cmp);
+    took
+}
+
+/// `RVISOR_STAGE_TRACE=<file> cargo test --release -p rvisor-warden --test worker_net -- --ignored --nocapture bench`
+/// (without `RVISOR_STAGE_TRACE` the attach-stage line is skipped).
+#[test]
+#[ignore = "benchmark: create to Ready with and without the NIC attach, interleaved"]
+fn bench_create_to_ready_with_and_without_nic() {
+    let _serial = serial();
+    const N: u64 = 100;
+    const TRIALS: u64 = 3;
+    let mut plain = Worker::start("rvisor-worker-net-bench-plain", None);
+    let mut net = Worker::start("rvisor-worker-net-bench-nic", Some(NetConfig::default()));
+    let plain_spec = put_spec(&plain.blob_dir(), &["exit"]);
+    let net_spec = put_spec(&net.blob_dir(), &["exit"]);
+    for trial in 0..TRIALS {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for i in 0..N {
+            let seq = trial * N + i + 1;
+            a.push(create_to_ready(&mut plain, plain_spec, JobId::new(9, seq)));
+            b.push(create_to_ready(&mut net, net_spec, JobId::new(10, seq)));
+        }
+        a.sort();
+        b.sort();
+        for (label, v) in [("no NIC", &a), ("NIC   ", &b)] {
+            println!(
+                "trial {trial} {label}: create->Ready p50 {:.2} ms p90 {:.2} ms p99 {:.2} ms (n={N})",
+                percentile_ms(v, 50),
+                percentile_ms(v, 90),
+                percentile_ms(v, 99),
+            );
+        }
+    }
+    if let Some(trace) = std::env::var_os("RVISOR_STAGE_TRACE") {
+        let us = attach_stage_us(Path::new(&trace), 10);
+        if !us.is_empty() {
+            let at = |pct: usize| us[(us.len() * pct / 100).min(us.len() - 1)];
+            println!(
+                "worker NIC attach stage (connect, send NIC, register): p50 {:.0} us p90 {:.0} us p99 {:.0} us (n={})",
+                at(50),
+                at(90),
+                at(99),
+                us.len()
+            );
+        }
+    }
+}
+
+const IMPOSTOR_ENV: &str = "RVISOR_WORKER_NET_IMPOSTOR_SOCKET";
+
+/// Not a test on its own: re-executed by `the_warden_takes_a_nic_only_from_its_parent` as a
+/// second process that offers the warden a NIC of its own and reports whether it was taken.
+#[test]
+fn nic_impostor_helper() {
+    let Some(path) = std::env::var_os(IMPOSTOR_ENV) else {
+        return;
+    };
+    let mut sock = UnixStream::connect(&path).expect("impostor connect");
+    let _port = SharedMemNicPort::send_to_peer_default(&sock).expect("impostor send NIC");
+    println!("IMPOSTOR_SENT");
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // A warden that drops the connection unread resets it; one that took the NIC keeps it open.
+    match sock.read(&mut [0u8; 8]) {
+        Ok(0) => println!("IMPOSTOR_REJECTED"),
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => println!("IMPOSTOR_REJECTED"),
+        other => println!("IMPOSTOR_TAKEN {other:?}"),
+    }
+}
+
+#[test]
+fn the_warden_takes_a_nic_only_from_its_parent() {
+    let _serial = serial();
+    let tmp = TempDir::new("rvisor-worker-net-impostor");
+    let blob_dir = tmp.0.join("blobs");
+    let spec = put_spec(&blob_dir, &["serve", PORT]);
+    let (control, nic) = (tmp.0.join("w.sock"), tmp.0.join("w.nic"));
+    let mut warden = ChildGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&control)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--exit-journal")
+            .arg(tmp.0.join("w.exit"))
+            .arg("--nic-socket")
+            .arg(&nic)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn rvisor-warden"),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut conn = loop {
+        match UnixStream::connect(&control) {
+            Ok(s) => break s,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "warden never bound: {e}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    conn.set_read_timeout(Some(WAIT_TIMEOUT)).unwrap();
+
+    let mut impostor = ChildGuard(Some(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "nic_impostor_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(IMPOSTOR_ENV, &nic)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn impostor"),
+    ));
+    let mut out = std::io::BufReader::new(impostor.0.as_mut().unwrap().stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("IMPOSTOR_SENT") {
+        line.clear();
+        assert!(
+            std::io::BufRead::read_line(&mut out, &mut line).unwrap() > 0,
+            "impostor ended before offering its NIC"
+        );
+    }
+
+    let worker_side = UnixStream::connect(&nic).expect("connect NIC socket");
+    let _port = SharedMemNicPort::send_to_peer_default(&worker_side).expect("send NIC");
+    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        job_id: JobId::new(12, 1),
+        worker_id: 41,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        spec_blob: spec,
+        lease_deadline_ms: 60_000,
+    });
+    conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+    loop {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        conn.read_exact(&mut hdr).expect("warden reply");
+        let h = FrameHeader::decode(&hdr).unwrap();
+        let mut frame = hdr.to_vec();
+        frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+        conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
+            .unwrap();
+        match WardenControlMessage::decode_frame(&frame).unwrap().1 {
+            WardenControlMessage::Ready => break,
+            WardenControlMessage::Error { message, .. } => panic!("start failed: {message}"),
+            _ => {}
+        }
+    }
+
+    let mut verdict = String::new();
+    while !verdict.contains("IMPOSTOR_") || verdict.contains("IMPOSTOR_SENT") {
+        verdict.clear();
+        assert!(std::io::BufRead::read_line(&mut out, &mut verdict).unwrap() > 0);
+    }
+    assert!(
+        verdict.contains("IMPOSTOR_REJECTED"),
+        "the warden took a NIC from a process that is not its parent: {verdict}"
+    );
+    drop(warden.0.take().map(|mut c| {
+        let _ = c.kill();
+        c.wait()
+    }));
+}

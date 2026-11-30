@@ -220,8 +220,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         .and_then(|spec| {
                             let layout = |c_name, size| {
                                 check_layout(
-                                    spec.name,
-                                    spec.struct_name,
+                                    spec.name(),
+                                    spec.struct_name(),
                                     spec.max_payload,
                                     c_name,
                                     size,
@@ -373,8 +373,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 }
                             };
                             check_layout(
-                                spec.name,
-                                spec.struct_name,
+                                spec.name(),
+                                spec.struct_name(),
                                 spec.max_payload,
                                 c_name,
                                 size,
@@ -382,7 +382,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                             if len != size {
                                 return Err(invalid(format!(
                                     "{}: parameter size {len} must be {size}",
-                                    spec.name
+                                    spec.name()
                                 )));
                             }
                             if kind == HandlerKind::UvmMmInitialize {
@@ -414,8 +414,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             .frontend_ioctl(c::NV_ESC_IOCTL_XFER_CMD)
             .ok_or_else(|| invalid("NV_ESC_IOCTL_XFER_CMD missing from ABI table".into()))?;
         check_layout(
-            spec.name,
-            spec.struct_name,
+            spec.name(),
+            spec.struct_name(),
             spec.max_payload,
             NvIoctlXfer::C_NAME,
             NvIoctlXfer::SIZE,
@@ -1049,11 +1049,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     ),
                     _ => return self.deny_control(addr, mem, &primary, p.cmd),
                 };
-                check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, sz)?;
+                check_layout(
+                    spec.name(),
+                    spec.struct_name(),
+                    spec.max_payload,
+                    c_name,
+                    sz,
+                )?;
                 if size != sz {
                     return Err(invalid(format!(
                         "{}: paramsSize {size} must be {sz}",
-                        spec.name
+                        spec.name()
                     )));
                 }
                 Some(off)

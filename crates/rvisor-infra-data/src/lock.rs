@@ -873,6 +873,12 @@ impl LockObject {
         g.engine.on_leader_change(new_term, now_ms)
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        128usize.saturating_add(g.engine.active_lease_count().saturating_mul(96))
+    }
+
     /// Encode a canonical deterministic binary snapshot directly from [`LeaseEngine::encode_snapshot`].
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
