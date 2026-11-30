@@ -14,3 +14,7 @@ rvisor-infra-log = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "registration_closure"
+harness = false

@@ -472,6 +472,23 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
     roots: Vec<BlobId>,
     root_family: Option<FamilyId>,
 ) -> Result<Traced, RegistryError> {
+    trace_roots_with_skip(store, families, verify, roots, root_family, |_| false)
+}
+
+/// Like [`trace_roots`], but skips fetching and descending into any `BlobClass::Index` node for
+/// which `should_skip(id)` returns `true`.
+pub(crate) fn trace_roots_with_skip<S, F>(
+    store: &S,
+    families: Option<(&FamilyRegistry, &FamilyArenaStore)>,
+    verify: bool,
+    roots: Vec<BlobId>,
+    root_family: Option<FamilyId>,
+    mut should_skip: F,
+) -> Result<Traced, RegistryError>
+where
+    S: BlobStore + ?Sized,
+    F: FnMut(BlobId) -> bool,
+{
     let family_ids = families
         .map(|(registry, _)| registry.family_ids())
         .unwrap_or_default();
@@ -494,6 +511,9 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
 
     while let Some((parent, id)) = queue.pop_front() {
         if id.tag.class() != BlobClass::Index {
+            continue;
+        }
+        if should_skip(id) {
             continue;
         }
 
