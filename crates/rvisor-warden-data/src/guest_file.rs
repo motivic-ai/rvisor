@@ -648,18 +648,18 @@ impl DataFile {
 
     /// Same as [`Self::detach_for_clone`], reusing the caller's [`RegisteredThread`].
     pub fn detach_for_clone_with_thread(&self, thread: &RegisteredThread) -> usize {
-        let conns: Vec<Arc<Conn>> = self
-            .shared
-            .conns
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-
         let mut detached = 0usize;
-        for conn in conns {
-            let had_stream = {
+        let to_notify: Vec<Arc<Conn>> = {
+            // Hold the `conns` write lock across the per-connection detach loop and
+            // `scope.clear_grants()` so no concurrent `on_open()` can insert a fresh host
+            // connection mid-detach and the wake thread cannot observe a late parent reply and
+            // re-grant an object_id or session_id before grants are cleared.
+            // Preserves the `conns` -> `conn.state` -> `scope` lock order; wait-queue
+            // notifications run after dropping `conns`.
+            let conns_guard = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
+            let conns: Vec<Arc<Conn>> = conns_guard.values().cloned().collect();
+
+            for conn in &conns {
                 let mut st = conn.state();
                 let had = if let Some(mut stream) = st.stream.take() {
                     let _ = self.registry.deregister(&mut stream);
@@ -682,17 +682,17 @@ impl DataFile {
                 }
                 st.filter = None;
                 st.ready |= DETACHED;
-                had
-            };
-            let _ = had_stream;
-            self.shared.notify(&conn, DETACHED, thread);
-        }
+            }
 
-        // Clear sandbox-wide scope grants AFTER all pre-clone sockets are closed and their
-        // filters dropped, so the wake thread cannot observe a late parent reply and re-grant
-        // an object_id or session_id.
-        if let Some(ref scope) = self.scope {
-            scope.clear_grants();
+            if let Some(ref scope) = self.scope {
+                scope.clear_grants();
+            }
+
+            conns
+        };
+
+        for conn in to_notify {
+            self.shared.notify(&conn, DETACHED, thread);
         }
 
         detached
