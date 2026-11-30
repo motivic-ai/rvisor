@@ -1009,6 +1009,8 @@ dependencies = [
 name = "rvisor-infra-autoscaler"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-scheduler",
