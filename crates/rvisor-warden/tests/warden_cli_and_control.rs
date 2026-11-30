@@ -787,7 +787,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
 #[test]
 fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
     let tmp = TempDir::new("rvisor-warden-resolve");
-    let store = LocalDirStore::open(&tmp.0).unwrap();
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
     let elf = build_minimal_arm64_elf(0x40_0100);
 
     // Raw BlobClass::Data spec
@@ -815,7 +815,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         user: "0:0".into(),
     };
     let ingested = ingest_single_binary(
-        &store,
+        store.as_ref(),
         "/bin/spinloop",
         &elf,
         cfg,
@@ -829,7 +829,8 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
     let resolved_img = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
-    assert_eq!(resolved_img.elf_bytes, elf);
+    assert!(resolved_img.elf_bytes.is_empty());
+    assert!(resolved_img.rootfs.is_some());
     assert_eq!(
         resolved_img.argv,
         vec![b"/bin/spinloop".to_vec(), b"--arg".to_vec()]

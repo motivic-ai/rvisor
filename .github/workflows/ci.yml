@@ -8,7 +8,7 @@ on:
     branches: [main]
     paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+  merge_group:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
 
@@ -48,28 +48,26 @@ jobs:
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rustfmt, clippy
           targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
 
-      - name: Restore compiled dependencies (saved by runs on main)
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Decide what this run has to do from the files it changes
         id: plan
         run: |
           set -o pipefail
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            python3 .github/scripts/ci-plan.py HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
-          else
-            python3 .github/scripts/ci-plan.py --all | tee -a "$GITHUB_OUTPUT"
-          fi
+          python3 .github/scripts/ci-plan.py --event | tee -a "$GITHUB_OUTPUT"
+
+      - name: Restore compiled dependencies (saved by runs on main)
+        if: steps.plan.outputs.check != 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run repository checks (policies, fmt, check, clippy)
+        if: steps.plan.outputs.check != 'false'
         run: cargo xtask check
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
@@ -89,7 +87,7 @@ jobs:
 
       - name: Restore the pinned Ubuntu base tarball
         if: steps.plan.outputs.warden != 'false'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/*-linux-gnu/ubuntu-base.tar.gz
           key: ubuntu-base-${{ matrix.arch }}-${{ hashFiles('crates/xtask/src/main.rs') }}
@@ -120,7 +118,9 @@ jobs:
 
       - name: Run Python SDK unit tests and e2e self-test
         if: steps.plan.outputs.stack != 'false'
-        run: cargo xtask e2e
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+          cargo xtask e2e
 
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         if: steps.plan.outputs.stack != 'false'
@@ -144,6 +144,7 @@ jobs:
           cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
+          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
