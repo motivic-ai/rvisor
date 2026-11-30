@@ -12,8 +12,13 @@ use crate::{ENVELOPE_MAGIC, ENVELOPE_VERSION, MIN_ENVELOPE_VERSION};
 /// Fixed binary header size of an [`IndexEnvelope`] (`magic + version + kind + ref_count + flags`).
 pub const ENVELOPE_HEADER_LEN: usize = 16;
 
-/// Current payload version for [`ColdBootSpec`].
+/// Payload version of a [`ColdBootSpec`] with no flag set.
 pub const COLD_BOOT_SPEC_VERSION: u16 = 1;
+
+/// Payload version of a [`ColdBootSpec`] with a trailing non-zero `flags: u32`.
+pub const COLD_BOOT_SPEC_VERSION_FLAGS: u16 = 2;
+
+const SPEC_FLAG_TTY: u32 = 1;
 
 /// Index-blob kind encoded in an [`IndexEnvelope`] header.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -209,11 +214,19 @@ fn parse_header_and_refs(bytes: &[u8]) -> Result<(u16, IndexKind, Vec<BlobId>, u
 /// The referenced `image` [`BlobId`] is placed in `refs[0]` of the enclosing [`IndexEnvelope`]
 /// so garbage collection and replication discover the image reference without parsing the
 /// payload.
+///
+/// Payload (little-endian): `version: u16`, `image_ref_index: u32`, `argv` and `env` as
+/// `count: u32` then `len: u32` + UTF-8 bytes per string. A spec with no flag set is version
+/// [`COLD_BOOT_SPEC_VERSION`] and ends there; a spec with a flag set is version
+/// [`COLD_BOOT_SPEC_VERSION_FLAGS`] and ends with `flags: u32` (bit 0: `tty`). Each spec has
+/// exactly one encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ColdBootSpec {
     pub image: BlobId,
     pub argv: Vec<String>,
     pub env: Vec<String>,
+    /// The guest's fds 0, 1 and 2 are a terminal.
+    pub tty: bool,
 }
 
 impl ColdBootSpec {
@@ -222,11 +235,20 @@ impl ColdBootSpec {
     pub fn to_envelope(&self) -> Result<IndexEnvelope, BlobError> {
         validate_ref_id(&self.image)?;
 
+        let flags = if self.tty { SPEC_FLAG_TTY } else { 0 };
+        let version = if flags == 0 {
+            COLD_BOOT_SPEC_VERSION
+        } else {
+            COLD_BOOT_SPEC_VERSION_FLAGS
+        };
         let mut payload = Vec::new();
-        payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION.to_le_bytes());
+        payload.extend_from_slice(&version.to_le_bytes());
         payload.extend_from_slice(&0u32.to_le_bytes()); // image_ref_index = 0
         encode_string_list(&mut payload, &self.argv)?;
         encode_string_list(&mut payload, &self.env)?;
+        if flags != 0 {
+            payload.extend_from_slice(&flags.to_le_bytes());
+        }
 
         Ok(IndexEnvelope::new(
             IndexKind::Spec,
@@ -254,7 +276,7 @@ impl ColdBootSpec {
         }
 
         let spec_version = u16::from_le_bytes([payload[0], payload[1]]);
-        if spec_version != COLD_BOOT_SPEC_VERSION {
+        if spec_version != COLD_BOOT_SPEC_VERSION && spec_version != COLD_BOOT_SPEC_VERSION_FLAGS {
             return Err(BlobError::UnsupportedVersion {
                 kind: "cold_boot_spec",
                 version: spec_version,
@@ -274,6 +296,17 @@ impl ColdBootSpec {
         let mut cursor = 6usize;
         let argv = decode_string_list(payload, &mut cursor, "argv")?;
         let env_vars = decode_string_list(payload, &mut cursor, "env")?;
+        let flags = if spec_version == COLD_BOOT_SPEC_VERSION_FLAGS {
+            let flags = read_u32(payload, &mut cursor)?;
+            if flags == 0 || flags & !SPEC_FLAG_TTY != 0 {
+                return Err(BlobError::InvalidFormat(format!(
+                    "cold_boot_spec version {spec_version} has flags {flags:#x}"
+                )));
+            }
+            flags
+        } else {
+            0
+        };
         if cursor != payload.len() {
             return Err(BlobError::InvalidFormat(format!(
                 "cold_boot_spec has {} trailing bytes",
@@ -285,6 +318,7 @@ impl ColdBootSpec {
             image,
             argv,
             env: env_vars,
+            tty: flags & SPEC_FLAG_TTY != 0,
         })
     }
 

@@ -1209,6 +1209,7 @@ mod tests {
             image: image_id,
             argv: vec!["/bin/sh".into()],
             env: vec!["PATH=/bin".into()],
+            tty: false,
         };
         let cold_bytes = cold_spec.encode().expect("encode cold boot spec");
         assert!(!is_image_build_spec_envelope(&cold_bytes));

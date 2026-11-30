@@ -742,6 +742,7 @@ fn rvisor_blob_local_dir_store_cold_boot_spec_roundtrip() {
         image: image_id,
         argv: vec!["brk_test".into(), "--gtest_filter=BrkTest.*".into()],
         env: vec!["TEST_TMPDIR=/tmp/x".into()],
+        tty: false,
     };
     let (spec_id, _) = store
         .put_cold_boot_spec(&spec)
@@ -1193,6 +1194,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
             image: image_blob,
             argv: vec!["brk_test".into()],
             env: Vec::new(),
+            tty: false,
         })
         .expect("put spec");
 
