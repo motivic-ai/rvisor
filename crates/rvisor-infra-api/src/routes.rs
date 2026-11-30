@@ -17,6 +17,7 @@ use rvisor_infra_log::{
     MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
 use rvisor_infra_svid::{AttachTicketClaims, AttachTicketIssuer, AttachTicketKind};
+use rvisor_protocol::constraints::{JobSchedulingConstraints, fields as constraint_fields};
 use rvisor_protocol::{
     AffinityHint, Attempt, BINARY_VERSION, BINARY_VERSION_TAG, BlobClass, BlobId, BlobTag,
     CreateFlags, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm, HostArch,
@@ -27,6 +28,7 @@ use rvisor_protocol::{
 
 use crate::backend::{BackendError, LogBackend};
 use crate::console;
+use crate::constraints::{apply_constraints_selective, parse_scheduling_constraints_json};
 use crate::cron::{self, CronTriggerStore};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::functions::{self, FunctionPoolStore};
@@ -531,6 +533,9 @@ struct ParsedCreate {
     deadline_unix_ms: Option<u64>,
     wait_ready: Option<bool>,
     wait_timeout_ms: Option<u64>,
+    scheduling_constraints: Option<JobSchedulingConstraints>,
+    explicit_vcpus: bool,
+    explicit_ram_mib: bool,
 }
 
 impl Default for ParsedCreate {
@@ -559,6 +564,9 @@ impl Default for ParsedCreate {
             deadline_unix_ms: None,
             wait_ready: None,
             wait_timeout_ms: None,
+            scheduling_constraints: None,
+            explicit_vcpus: false,
+            explicit_ram_mib: false,
         }
     }
 }
@@ -567,6 +575,7 @@ enum CreateParseError {
     InvalidRequest(String),
     InvalidJobKind(String),
     UnsupportedJobKind(String),
+    UnsupportedRuntime(String),
 }
 
 impl From<String> for CreateParseError {
@@ -894,6 +903,13 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
                 .ok_or_else(|| "`wait_timeout_ms` must be an unsigned integer".to_owned())?,
         );
     }
+    if let Some(constraints) = parse_scheduling_constraints_json(obj)? {
+        out.explicit_vcpus = get_non_null(obj, constraint_fields::VCPUS).is_some()
+            || get_non_null(obj, constraint_fields::VCPUS_LIMIT).is_some();
+        out.explicit_ram_mib = get_non_null(obj, constraint_fields::RAM_MIB).is_some()
+            || get_non_null(obj, constraint_fields::RAM_MIB_LIMIT).is_some();
+        out.scheduling_constraints = Some(constraints);
+    }
     Ok(())
 }
 
@@ -1049,6 +1065,15 @@ fn handle_create_sandbox(
                 &msg,
             );
         }
+        Err(CreateParseError::UnsupportedRuntime(msg)) => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "unsupported_runtime",
+                &msg,
+            );
+        }
     };
     // Rollout rule: every decoder of create records (log replicas, schedulers, API fronts) must run
     // a build that knows `Function`, `Workflow` and `Batch` before any such record is accepted, and
@@ -1184,6 +1209,16 @@ fn handle_create_sandbox(
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
     };
+    if let Some(ref constraints) = parsed.scheduling_constraints
+        && let Err(msg) = apply_constraints_selective(
+            constraints,
+            parsed.explicit_vcpus,
+            parsed.explicit_ram_mib,
+            &mut job_req,
+        )
+    {
+        return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+    }
     if let Some(t) = resumed {
         if let Err(msg) = t.resumable() {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
@@ -3623,13 +3658,16 @@ fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
     }
 }
 
-fn parse_job_runtime(s: &str) -> Result<JobRuntime, String> {
+fn parse_job_runtime(s: &str) -> Result<JobRuntime, CreateParseError> {
     match s.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
-        other => Err(format!(
-            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+        "rustvm" => Err(CreateParseError::UnsupportedRuntime(
+            "runtime `rustvm` is reserved and not yet implemented".to_owned(),
         )),
+        other => Err(CreateParseError::InvalidRequest(format!(
+            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+        ))),
     }
 }
 
@@ -3888,7 +3926,8 @@ mod tests {
                 }
                 Ok(_) => panic!("expected UnsupportedJobKind for {raw}"),
                 Err(CreateParseError::InvalidRequest(m))
-                | Err(CreateParseError::InvalidJobKind(m)) => {
+                | Err(CreateParseError::InvalidJobKind(m))
+                | Err(CreateParseError::UnsupportedRuntime(m)) => {
                     panic!("expected UnsupportedJobKind for {raw}, got {m}");
                 }
             }
@@ -3925,7 +3964,8 @@ mod tests {
                 Err(CreateParseError::InvalidJobKind(_)) => {}
                 Ok(_) => panic!("expected InvalidJobKind for {raw}"),
                 Err(CreateParseError::InvalidRequest(m))
-                | Err(CreateParseError::UnsupportedJobKind(m)) => {
+                | Err(CreateParseError::UnsupportedJobKind(m))
+                | Err(CreateParseError::UnsupportedRuntime(m)) => {
                     panic!("expected InvalidJobKind for {raw}, got {m}");
                 }
             }
