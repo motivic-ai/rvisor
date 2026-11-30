@@ -381,22 +381,28 @@ fn polled_port_full_batch_is_drained_without_waiting() {
     let (port_b, b) = InMemoryNicPort::pair(512);
     let ip_a = c.register(&sw, JobId::new(10, 1), Arc::new(port_a));
     let ip_b = c.register(&sw, JobId::new(10, 2), Arc::new(port_b));
-    for n in 0..200 {
+    const FRAMES: u32 = 200;
+    for n in 0..FRAMES {
         a.tx_send(ping(ip_a, ip_b, n)).expect("tx_send");
     }
-    // One frame per pass: waiting the 1 ms polled-port interval between passes would take
-    // at least 200 ms.
+    // One frame per pass. The loop exposes nothing that tells a pass which waited in epoll
+    // from one that did not, so the check is on time. The bug it guards waits the 1 ms
+    // polled-port interval (`POLLED_PORT_INTERVAL`) after every pass, so it can never take less
+    // than FRAMES ms, and a loaded host only makes it slower. The bound sits just below that
+    // floor, the loosest that still catches it: a correct loop took up to 108 ms on a host
+    // with a load average above 100.
+    let bound = Duration::from_millis(u64::from(FRAMES)) * 9 / 10;
     let t0 = Instant::now();
     let _run = Running::start(&sw);
     let mut got = Vec::new();
-    while got.len() < 200 && t0.elapsed() < RECV_TIMEOUT {
-        b.rx_recv_batch(&mut got, 200);
+    while got.len() < FRAMES as usize && t0.elapsed() < RECV_TIMEOUT {
+        b.rx_recv_batch(&mut got, FRAMES as usize);
         thread::yield_now();
     }
     let elapsed = t0.elapsed();
-    assert_eq!(got.len(), 200, "polled port not drained");
+    assert_eq!(got.len(), FRAMES as usize, "polled port not drained");
     assert!(
-        elapsed < Duration::from_millis(100),
+        elapsed < bound,
         "polled port drained one batch per interval: {elapsed:?}"
     );
 }
