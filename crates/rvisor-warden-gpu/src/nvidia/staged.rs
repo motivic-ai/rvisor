@@ -59,7 +59,7 @@ pub(super) fn abi_err(e: AbiError) -> PassthroughError {
 }
 
 /// `_IOWR('F', nr, size)`, the request gVisor's `frontendIoctlCmd` issues.
-fn nv_iowr(nr: u32, size: u32) -> u64 {
+pub(super) fn nv_iowr(nr: u32, size: u32) -> u64 {
     (3u64 << 30) | (u64::from(size) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
 }
 
@@ -813,6 +813,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let p = Nvos54Parameters::from_bytes(&primary).map_err(abi_err)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
+        // The control's client must be this guest's, as for every other RM call (the driver
+        // separates clients by uid or pid, and brokers may share a uid).
+        if self.require_client(p.h_client.0).is_err() {
+            return self.control_status(addr, mem, &primary, c::NV_ERR_INVALID_CLIENT);
+        }
         // As for NVOS64: a serialized blob the driver would size by `paramsSize`.
         if p.flags & c::NVOS54_FLAGS_FINN_SERIALIZED != 0 {
             self.record_denied(super::DeniedCall::Control(p.cmd));
