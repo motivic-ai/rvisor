@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
-    CreateBenchConfig, DrainConfig, DrainWorkerKind, JoinReport, JoinTarget, LoadgenConfig,
-    LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig, parse_byte_size,
-    run_create_scoreboard, run_drain_scoreboard, run_loadgen, run_null_worker,
-    run_runtime_scoreboard, run_snapshot_scoreboard,
+    CreateBenchConfig, CutoverBenchConfig, DrainConfig, DrainWorkerKind, JoinReport, JoinTarget,
+    LoadgenConfig, LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig,
+    parse_byte_size, run_create_scoreboard, run_cutover_benchmark, run_drain_scoreboard,
+    run_exec_blue_helper, run_exec_green_helper, run_loadgen, run_null_worker,
+    run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
 };
 
 fn print_usage() {
@@ -24,6 +25,7 @@ fn print_usage() {
          \x20 workloads [options]       Run real-workload rows (busybox, glibc, bash prompt) in the same 3 columns\n\
          \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
          \x20 snapshot [options]        Run the 3-column snapshot size-scaling and multi-clone PSS density scoreboard\n\
+         \x20 cutover [options]         Run the hermetic live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd)\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
          \x20 loadgen [options]         Run the control-plane load generator (package N5)"
     );
@@ -854,6 +856,84 @@ fn cmd_loadgen(args: &[String]) {
     }
 }
 
+fn print_cutover_usage() {
+    eprintln!(
+        "Usage: rvisor-bench cutover [options]\n\n\
+         Options:\n\
+         \x20 --fds <csv>               Comma-separated active FD counts (default: 1,16,64,256)\n\
+         \x20 --iters <n>               Measured iterations per FD count (default: 10)\n\
+         \x20 --warmup <n>              Unmeasured warm-up iterations per FD count (default: 1)\n\
+         \x20 --json                    Emit compact JSON report"
+    );
+}
+
+fn cmd_cutover(args: &[String]) {
+    let mut cfg = CutoverBenchConfig::default();
+    let mut json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_cutover_usage();
+                return;
+            }
+            "--fds" => {
+                let raw = next_arg(args, &mut i, "--fds");
+                let mut counts = Vec::new();
+                for tok in raw.split(',') {
+                    let tok = tok.trim();
+                    if tok.is_empty() {
+                        eprintln!("error: invalid --fds `{raw}`: empty element");
+                        process::exit(2);
+                    }
+                    let n = parse_usize(tok, "--fds");
+                    if n == 0 {
+                        eprintln!("error: invalid --fds `{raw}`: FD count must be >= 1");
+                        process::exit(2);
+                    }
+                    counts.push(n);
+                }
+                if counts.is_empty() {
+                    eprintln!("error: --fds requires at least one FD count");
+                    process::exit(2);
+                }
+                cfg.fd_counts = counts;
+            }
+            "--iters" => {
+                cfg.iters = parse_usize(next_arg(args, &mut i, "--iters"), "--iters");
+                if cfg.iters == 0 {
+                    eprintln!("error: --iters must be >= 1");
+                    process::exit(2);
+                }
+            }
+            "--warmup" => {
+                cfg.warmup = parse_usize(next_arg(args, &mut i, "--warmup"), "--warmup");
+            }
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown `cutover` option: {other}");
+                print_cutover_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = match run_cutover_benchmark(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench cutover error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_table());
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -877,6 +957,9 @@ fn main() {
             println!(
                 "snapshot     Three-column snapshot size-scaling and multi-clone PSS density (S7)"
             );
+            println!(
+                "cutover      Live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd)"
+            );
             println!("null-worker  Protocol null worker speaking rvisor-protocol (package N5)");
             println!("loadgen      Concurrent control-plane load generator (package N5)");
         }
@@ -886,6 +969,25 @@ fn main() {
         "workloads" => cmd_workloads(&args),
         "create" => cmd_create(&args),
         "snapshot" => cmd_snapshot(&args),
+        "cutover" => cmd_cutover(&args),
+        "_cutover-scm-green" => {
+            if let Err(e) = run_scm_green_helper(&args) {
+                eprintln!("_cutover-scm-green error: {e}");
+                process::exit(1);
+            }
+        }
+        "_cutover-exec-blue" => {
+            if let Err(e) = run_exec_blue_helper(&args) {
+                eprintln!("_cutover-exec-blue error: {e}");
+                process::exit(1);
+            }
+        }
+        "_cutover-exec-green" => {
+            if let Err(e) = run_exec_green_helper(&args) {
+                eprintln!("_cutover-exec-green error: {e}");
+                process::exit(1);
+            }
+        }
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
         "-h" | "--help" | "help" => print_usage(),
