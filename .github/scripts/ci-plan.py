@@ -44,6 +44,7 @@ RUNS = {
     "rvisor-infra-edge": {"rvisor-infra-api"},
     "rvisor-infra-scheduler": {"rvisor-warden", "rvisor-worker"},
     "rvisor-sdk": {"rvisor-infra-api"},
+    "rvisor-worker": {"rvisor-infra-api", "rvisor-infra-scheduler"},
     "rvisor-worker-data": {"rvisor-warden-data"},
 }
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
@@ -93,6 +94,8 @@ def revs(event, payload):
         return "HEAD^1", "HEAD"
     if event == "merge_group":
         return payload["merge_group"]["base_ref"], payload["merge_group"]["head_sha"]
+    if event == "push" and payload.get("ref", "").startswith("refs/heads/trunk-merge/"):
+        return "refs/heads/main", payload["after"]
     return None
 
 

@@ -3,7 +3,8 @@
 //!
 //! `cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench cpu_features`
 //! (`RVISOR_WARDEN_BIN` overrides the warden path, or lists several separated by `:` to compare
-//! builds in one run; `RVISOR_PLATFORM` picks the backend).
+//! builds in one run; relative paths are taken from the workspace root, not the directory cargo
+//! runs the bench in; `RVISOR_PLATFORM` picks the backend).
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn main() {
@@ -36,9 +37,16 @@ fn main() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root");
     let wardens: Vec<PathBuf> = match std::env::var("RVISOR_WARDEN_BIN") {
-        Ok(list) => list.split(':').map(PathBuf::from).collect(),
+        Ok(list) => list
+            .split(':')
+            .filter(|p| !p.is_empty())
+            .map(|p| root.join(p))
+            .collect(),
         Err(_) => {
             let target =
                 std::env::var_os("CARGO_TARGET_DIR").map_or(root.join("target"), PathBuf::from);

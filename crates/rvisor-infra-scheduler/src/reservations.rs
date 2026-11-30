@@ -11,9 +11,11 @@
 //! (or when the placement is explicitly refused, cancelled, failed, or exited).
 //! Out-of-order / stale telemetry batches never drop newer reservations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rvisor_protocol::{JobId, LeaseTerm, ShardId, WorkerId};
+
+use crate::table::{REGION_FLAG_HOST_ELIGIBLE, WorkerTable};
 
 /// A single unreflected in-flight placement reservation held by this shard.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -82,6 +84,7 @@ struct WorkerReservationState {
     last_lease_term: LeaseTerm,
     last_telemetry_seq: u64,
     totals: WorkerReservedTotals,
+    observed_shards: Vec<ShardId>,
 }
 
 impl Default for WorkerReservationState {
@@ -92,6 +95,7 @@ impl Default for WorkerReservationState {
             last_lease_term: LeaseTerm(0),
             last_telemetry_seq: 0,
             totals: WorkerReservedTotals::default(),
+            observed_shards: Vec::new(),
         }
     }
 }
@@ -206,6 +210,7 @@ impl ReservationTracker {
         {
             state.last_telemetry_seq = 0;
             state.last_lease_term = lease_term;
+            state.observed_shards.clear();
         }
     }
 
@@ -257,12 +262,19 @@ impl ReservationTracker {
         if batch.lease_term > state.last_lease_term {
             state.last_telemetry_seq = 0;
             state.last_lease_term = batch.lease_term;
+            state.observed_shards.clear();
         }
         if batch.telemetry_seq != 0 && batch.telemetry_seq <= state.last_telemetry_seq {
             return TelemetryReconcileOutcome::IgnoredStaleTelemetrySeq;
         }
         if batch.telemetry_seq > state.last_telemetry_seq {
             state.last_telemetry_seq = batch.telemetry_seq;
+        }
+
+        for wm in &batch.shard_watermarks {
+            if !state.observed_shards.contains(&wm.shard_id) {
+                state.observed_shards.push(wm.shard_id);
+            }
         }
 
         if let Some(max_wm) = batch
@@ -344,6 +356,35 @@ impl ReservationTracker {
     /// keeping any explicit live reservations consistent with caller policy.
     pub fn clear_worker(&mut self, worker_id: WorkerId) {
         self.per_worker.remove(&worker_id);
+    }
+
+    /// Count distinct [`ShardId`]s observed in `shard_watermarks` across currently eligible workers
+    /// in `table`, union `{self.shard_id}`, clamped to `1..=u16::MAX`.
+    ///
+    /// Workers that have been removed from `table` or are currently ineligible (draining, expired
+    /// lease, non-compliant) are excluded automatically.
+    pub fn telemetry_shard_count(&self, table: &WorkerTable) -> u16 {
+        let eligible = |idx: usize| table.region_flags[idx] & REGION_FLAG_HOST_ELIGIBLE != 0;
+        let mut seen: Option<HashSet<ShardId>> = None;
+        for (&wid, st) in &self.per_worker {
+            if st.observed_shards.is_empty() {
+                continue;
+            }
+            if !table.index_of(wid).is_some_and(eligible) {
+                continue;
+            }
+            for &sid in &st.observed_shards {
+                if sid != self.shard_id {
+                    let set = seen.get_or_insert_with(|| {
+                        let mut s = HashSet::new();
+                        s.insert(self.shard_id);
+                        s
+                    });
+                    set.insert(sid);
+                }
+            }
+        }
+        seen.map_or(1, |s| u16::try_from(s.len()).unwrap_or(u16::MAX).max(1))
     }
 
     /// Compute effective free capacity `(free_cpu, free_mem, active_jobs)` for `worker_id`

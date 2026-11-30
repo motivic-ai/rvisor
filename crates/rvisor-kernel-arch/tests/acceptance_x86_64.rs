@@ -22,11 +22,13 @@ use rvisor_kernel_arch::stack::{
 };
 use rvisor_kernel_arch::x86_64::{
     CANONICAL_USER_MAX, CpuFeatures, FP_SW_FRAME_OFFSET, FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2,
-    FPSTATE_TOTAL_SIZE, FXSAVE_FP_LAYOUT, FpState, FpxSwBytes, Regs, SigContext, UC_FP_XSTATE,
-    UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS, UContext, USER_CS, USER_DS, USER32_CS, USERTRAP_TABLE,
-    UserRegs, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE,
-    XstateHeader, arch_prctl, build_rt_sigframe, eflags, is_canonical_user_addr, parse_rt_sigframe,
-    parse_rt_sigframe_split, regset, syscall, xsave_fp_layout,
+    FPSTATE_TOTAL_SIZE, FXSAVE_FP_LAYOUT, FXSAVE_REGS_SIZE, FpState, FpxSwBytes, Regs, SigContext,
+    UC_FP_XSTATE, UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS, UContext, USER_CS, USER_DS, USER32_CS,
+    USERTRAP_TABLE, UserRegs, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XSAVE_XSTATE_BV_OFFSET,
+    XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE, XstateHeader, arch_prctl, build_rt_sigframe,
+    build_rt_sigframe_xsave, eflags, is_canonical_user_addr, parse_rt_sigframe,
+    parse_rt_sigframe_split, regset, rt_sigframe_max_size, sigframe_xstate_size, syscall,
+    xsave_fp_layout, xsave_image_from_sigframe,
 };
 use rvisor_kernel_arch::{ActiveArch, Arch, ArchKind, FpStateLayout, SignalFrameError};
 
@@ -568,6 +570,179 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
         read_u64_le(&built_tramp.bytes, 0),
         X86_64_LAYOUT.sigreturn_trampoline_addr
     );
+}
+
+/// An AVX-512 host's standard-format image (AMD Zen 4/5 offsets): AVX at 576, opmask at
+/// 832, ZMM_Hi256 at 896, Hi16_ZMM at 1408..2432; every byte from `fill`.
+fn avx512_image(fill: u8) -> Vec<u8> {
+    let mut image = vec![fill; 2432];
+    image[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE].fill(0);
+    image[XSAVE_XSTATE_BV_OFFSET..XSTATE_MIN_SIZE].fill(0);
+    image[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+        .copy_from_slice(&0xe7u64.to_le_bytes());
+    image[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    image[28..32].copy_from_slice(&0xffffu32.to_le_bytes()); // mxcsr_mask as parsing normalises it
+    image
+}
+
+#[test]
+fn x86_64_xsave_signal_frame_carries_the_whole_image_and_restores_as_linux() {
+    let regs = X86_64::init_user_regs(0x40_1000, X86_64_LAYOUT.default_stack_top - 0x100);
+    let action = KernelSigAction {
+        handler: 0x40_2000,
+        flags: SA_SIGINFO | SA_RESTORER,
+        restorer: 0x40_3000,
+        mask: SigSet::EMPTY,
+    };
+    let info = SigInfo {
+        signo: SIGUSR1,
+        ..SigInfo::default()
+    };
+    let no_alt = SignalStack {
+        sp: 0,
+        flags: SS_DISABLE,
+        _pad: 0,
+        size: 0,
+    };
+    let layout = xsave_fp_layout(2432, 0xe7);
+    assert_eq!(sigframe_xstate_size(layout), 2432);
+    assert_eq!(sigframe_xstate_size(FXSAVE_FP_LAYOUT), XSTATE_MIN_SIZE);
+    let image = avx512_image(0x5a);
+    let built = build_rt_sigframe_xsave(&regs, &image, 0xe7, &action, &info, SigSet::EMPTY, no_alt)
+        .expect("build_rt_sigframe_xsave");
+    assert_eq!(built.fpstate_addr % 64, 0);
+    assert!(built.fpstate_addr + 2432 + 4 <= regs.rsp - 128);
+    let uc = UContext::from_le_bytes(built.bytes[8..8 + UContext::SIZE].try_into().unwrap());
+    assert_ne!(uc.uc_flags & UC_FP_XSTATE, 0);
+    assert_eq!(uc.uc_mcontext.fpstate, built.fpstate_addr);
+    let off = (built.fpstate_addr - built.frame_sp) as usize;
+    let fp = &built.bytes[off..off + 2432 + 4];
+    let sw = FpxSwBytes::from_le_bytes(
+        fp[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        (sw.magic1, sw.extended_size, sw.xfeatures, sw.xstate_size),
+        (FP_XSTATE_MAGIC1, 2436, 0xe7, 2432)
+    );
+    assert_eq!(read_u32_le(fp, 2432), FP_XSTATE_MAGIC2);
+    assert_eq!(&fp[..FP_SW_FRAME_OFFSET], &image[..FP_SW_FRAME_OFFSET]);
+    assert_eq!(
+        &fp[FpState::FXSAVE_SIZE..2432],
+        &image[FpState::FXSAVE_SIZE..]
+    );
+
+    // rt_sigreturn: the image comes back whole.
+    let restored = parse_rt_sigframe_split(
+        &built.handler_regs,
+        &built.bytes[8..8 + UContext::SIZE],
+        Some(fp),
+    )
+    .expect("parse_rt_sigframe_split");
+    assert_eq!(restored.regs, regs);
+    let back = xsave_image_from_sigframe(Some(fp), &restored.fp, layout);
+    assert_eq!(&back[..FXSAVE_REGS_SIZE], &image[..FXSAVE_REGS_SIZE]);
+    assert_eq!(&back[XSTATE_MIN_SIZE..], &image[XSTATE_MIN_SIZE..]);
+    assert_eq!(read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET), 0xe7);
+
+    // A handler that clears a component's bit gets it initialised, as XRSTOR does.
+    let mut edited = fp.to_vec();
+    edited[XSAVE_XSTATE_BV_OFFSET] = 0xe3; // AVX cleared
+    let back = xsave_image_from_sigframe(Some(&edited), &restored.fp, layout);
+    assert_eq!(read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET), 0xe3);
+
+    // `_fpx_sw_bytes.xfeatures` limits what is restored.
+    let mut narrow = fp.to_vec();
+    narrow[FP_SW_FRAME_OFFSET + 8..FP_SW_FRAME_OFFSET + 16].copy_from_slice(&0x7u64.to_le_bytes());
+    let back = xsave_image_from_sigframe(Some(&narrow), &restored.fp, layout);
+    assert_eq!(read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET), 0x7);
+
+    // A frame from a host with more state (xstate_size above this host's): x87 and SSE only.
+    let small = xsave_fp_layout(832, 0x7);
+    let back = xsave_image_from_sigframe(Some(fp), &restored.fp, small);
+    assert_eq!(back.len(), 832);
+    assert_eq!(
+        read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET),
+        XFEATURE_MASK_FPSSE
+    );
+    assert!(back[XSTATE_MIN_SIZE..].iter().all(|&b| b == 0));
+    assert_eq!(&back[..FXSAVE_REGS_SIZE], &image[..FXSAVE_REGS_SIZE]);
+
+    // A frame from a host with less state restores what it has and initialises the rest.
+    let avx_only = {
+        let mut f = image[..832].to_vec();
+        f[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+            .copy_from_slice(&0x7u64.to_le_bytes());
+        let built = build_rt_sigframe_xsave(&regs, &f, 0x7, &action, &info, SigSet::EMPTY, no_alt)
+            .expect("AVX-only frame");
+        let off = (built.fpstate_addr - built.frame_sp) as usize;
+        built.bytes[off..off + 836].to_vec()
+    };
+    let back = xsave_image_from_sigframe(Some(&avx_only), &restored.fp, layout);
+    assert_eq!(back.len(), 2432);
+    assert_eq!(read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET), 0x7);
+    assert_eq!(&back[XSTATE_MIN_SIZE..832], &image[XSTATE_MIN_SIZE..832]);
+    assert!(back[832..].iter().all(|&b| b == 0));
+
+    // No FP_XSTATE_MAGIC1 (an FXSAVE-only frame) or no fpstate at all: x87 and SSE only.
+    let mut fx_only = fp[..FpState::FXSAVE_SIZE].to_vec();
+    fx_only[FP_SW_FRAME_OFFSET..].fill(0);
+    let back = xsave_image_from_sigframe(Some(&fx_only), &restored.fp, layout);
+    assert_eq!(
+        read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET),
+        XFEATURE_MASK_FPSSE
+    );
+    assert!(back[XSTATE_MIN_SIZE..].iter().all(|&b| b == 0));
+    let back = xsave_image_from_sigframe(None, &restored.fp, layout);
+    assert_eq!(
+        read_u64_le(&back, XSAVE_XSTATE_BV_OFFSET),
+        XFEATURE_MASK_FPSSE
+    );
+
+    // An image shorter than the header is not a frame.
+    assert_eq!(
+        build_rt_sigframe_xsave(
+            &regs,
+            &image[..512],
+            0x3,
+            &action,
+            &info,
+            SigSet::EMPTY,
+            no_alt
+        ),
+        Err(SignalFrameError::InvalidFpState)
+    );
+}
+
+#[test]
+fn x86_64_xsave_frame_fits_an_altstack_of_rt_sigframe_max_size_at_any_alignment() {
+    let regs = X86_64::init_user_regs(0x40_1000, X86_64_LAYOUT.default_stack_top - 0x100);
+    let action = KernelSigAction {
+        handler: 0x40_2000,
+        flags: SA_ONSTACK | SA_RESTORER,
+        restorer: 0x40_3000,
+        mask: SigSet::EMPTY,
+    };
+    let info = SigInfo {
+        signo: SIGUSR1,
+        ..SigInfo::default()
+    };
+    let image = avx512_image(0);
+    for skew in (0..128).step_by(8) {
+        let size = rt_sigframe_max_size(image.len());
+        let altstack = SignalStack {
+            sp: 0x0000_7efe_1000_0000 + skew,
+            flags: 0,
+            _pad: 0,
+            size,
+        };
+        let built =
+            build_rt_sigframe_xsave(&regs, &image, 0xe7, &action, &info, SigSet::EMPTY, altstack)
+                .unwrap_or_else(|e| panic!("skew {skew}: {e:?}"));
+        assert!(built.frame_sp >= altstack.sp, "skew {skew}");
+        assert!(built.fpstate_addr + image.len() as u64 + 4 <= altstack.sp + size);
+    }
 }
 
 #[test]
