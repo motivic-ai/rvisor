@@ -589,6 +589,7 @@ fn index_with_loop_entry(child: u32) -> ImageIndex {
         ],
         extents: Vec::new(),
         string_pool: b"abxloop".to_vec(),
+        xattrs: Default::default(),
     }
 }
 

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rvisor_blob::BlobId;
+use rvisor_protocol::JobId;
 
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
@@ -317,6 +318,31 @@ impl DataClient {
         self.req_buf.write_u64(ttl_ms);
         self.req_buf.write_str(label);
         self.call_unary(Opcode::OpenSession, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let sid = r.read_u64()?;
+        let exp = r.read_u64()?;
+        r.finish()?;
+        Ok((sid, exp))
+    }
+
+    /// Open a session fenced by `(job_id, placement_epoch)` (`Opcode::SessionOpenFenced`).
+    ///
+    /// Rejects with [`DataError::FencingTokenStale`] if `placement_epoch` is strictly less than
+    /// the highest epoch already recorded for `job_id`. If `placement_epoch` is strictly greater,
+    /// all active sessions for `job_id` at lower epochs are immediately revoked (releasing their
+    /// session-bound locks and deleting their ephemeral objects).
+    pub fn session_open_fenced(
+        &mut self,
+        ttl_ms: u64,
+        job_id: JobId,
+        placement_epoch: u64,
+    ) -> Result<(u64, u64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(ttl_ms);
+        self.req_buf.write_u32(u32::from(job_id.shard));
+        self.req_buf.write_u64(job_id.sequence);
+        self.req_buf.write_u64(placement_epoch);
+        self.call_unary(Opcode::SessionOpenFenced, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
         let sid = r.read_u64()?;
         let exp = r.read_u64()?;

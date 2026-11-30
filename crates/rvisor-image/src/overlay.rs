@@ -10,8 +10,8 @@ use rvisor_blob::{BlobClass, BlobError, BlobId, BlobSlice, BlobStore, ExtentPack
 
 use crate::error::ImageError;
 use crate::format::{
-    ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, InodeKind,
-    MODE_PERM_MASK, ROOT_INODE_ID,
+    ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, ImageXattr,
+    InodeKind, MODE_PERM_MASK, ROOT_INODE_ID, XATTR_SECURITY_CAPABILITY,
 };
 use crate::ingest::{IngestOptions, StoreRef};
 use crate::reader::{ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
@@ -837,6 +837,7 @@ struct OverlayNode<'a> {
     rdev_major: u32,
     rdev_minor: u32,
     body: OverlayBody<'a>,
+    xattrs: Vec<ImageXattr>,
 }
 
 impl<'a> OverlayNode<'a> {
@@ -856,6 +857,7 @@ impl<'a> OverlayNode<'a> {
             rdev_major: rdev.0,
             rdev_minor: rdev.1,
             body,
+            xattrs: Vec::new(),
         }
     }
 
@@ -870,7 +872,14 @@ impl<'a> OverlayNode<'a> {
     }
 }
 
+fn strip_security_capability(xattrs: &mut Vec<ImageXattr>) {
+    xattrs.retain(|x| x.name.as_slice() != XATTR_SECURITY_CAPABILITY);
+}
+
 fn apply_meta(node: &mut OverlayNode<'_>, meta: OverlayNodeMeta) {
+    if meta.uid != node.uid || meta.gid != node.gid {
+        strip_security_capability(&mut node.xattrs);
+    }
     node.mode = meta.mode & MODE_PERM_MASK;
     node.uid = meta.uid;
     node.gid = meta.gid;
@@ -939,6 +948,7 @@ impl<'a> OverlayTree<'a> {
                 }
             };
 
+            let xattrs = index.xattrs.get(&inode.id).cloned().unwrap_or_default();
             nodes.push(OverlayNode {
                 kind: inode.kind,
                 mode: inode.mode & MODE_PERM_MASK,
@@ -949,6 +959,7 @@ impl<'a> OverlayTree<'a> {
                 rdev_major: inode.rdev_major,
                 rdev_minor: inode.rdev_minor,
                 body,
+                xattrs,
             });
         }
 
@@ -1123,6 +1134,7 @@ impl<'a> OverlayTree<'a> {
             return Ok(());
         };
         let node = &mut self.nodes[idx];
+        strip_security_capability(&mut node.xattrs);
         if let Some(m) = meta {
             apply_meta(node, m);
         }
@@ -1171,6 +1183,11 @@ impl<'a> OverlayTree<'a> {
             )));
         };
         let node = &mut self.nodes[idx];
+        let owner_changed = patch.uid.is_some_and(|uid| uid != node.uid)
+            || patch.gid.is_some_and(|gid| gid != node.gid);
+        if owner_changed {
+            strip_security_capability(&mut node.xattrs);
+        }
         if let Some(mode) = patch.mode {
             node.mode = mode & MODE_PERM_MASK;
         }
@@ -1487,6 +1504,7 @@ impl<'a> OverlayTree<'a> {
         let mut extents: Vec<ImageExtent> = Vec::new();
         let mut string_pool: Vec<u8> = Vec::new();
         let mut string_intern: HashMap<&[u8], u32> = HashMap::new();
+        let mut xattrs: BTreeMap<ImageInodeId, Vec<ImageXattr>> = BTreeMap::new();
         let mut reused_base_extents = 0usize;
 
         for (ino_idx, &node_idx) in ordered_nodes.iter().enumerate() {
@@ -1560,6 +1578,9 @@ impl<'a> OverlayTree<'a> {
                 data_start,
                 data_len,
             });
+            if !node.xattrs.is_empty() {
+                xattrs.insert(id, node.xattrs.clone());
+            }
         }
 
         let index = ImageIndex {
@@ -1569,6 +1590,7 @@ impl<'a> OverlayTree<'a> {
             dirents,
             extents,
             string_pool,
+            xattrs,
         };
         let envelope = index.to_envelope()?;
         let (image_id, _) = store.put_index(&envelope)?;
@@ -2022,5 +2044,181 @@ mod tests {
         // Truncate to zero: patch set must become completely empty.
         resize_patches(&mut set, 26000, 0);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn apply_overlay_preserves_base_xattrs_and_strips_caps_on_modify_or_chown() {
+        let store = rvisor_blob::MemoryStore::new();
+        let (blob, _) = store.put_data(b"base-bin").unwrap();
+        let cap = vec![0x01, 0x00, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00];
+
+        let mut pool = Vec::new();
+        let mut intern = |s: &[u8]| {
+            let off = pool.len() as u32;
+            pool.extend_from_slice(s);
+            (off, s.len() as u32)
+        };
+        let (k_off, k_len) = intern(b"keep");
+        let (p_off, p_len) = intern(b"patched");
+        let (c_off, c_len) = intern(b"chowned");
+        let (r_off, r_len) = intern(b"replaced");
+        let (w_off, w_len) = intern(b"whited");
+
+        let mk_reg = |id: u32| ImageInode {
+            id: ImageInodeId(id),
+            kind: InodeKind::Regular,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            size: 8,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            nlink: 1,
+            rdev_major: 0,
+            rdev_minor: 0,
+            data_start: 0,
+            data_len: 1,
+        };
+
+        let mut base_xattrs = BTreeMap::new();
+        for id in 2..=6 {
+            base_xattrs.insert(
+                ImageInodeId(id),
+                vec![
+                    ImageXattr::new(XATTR_SECURITY_CAPABILITY, cap.clone()),
+                    ImageXattr::new(b"user.tag", b"base"),
+                ],
+            );
+        }
+
+        let base_index = ImageIndex {
+            config: ImageConfig::default(),
+            refs: vec![blob],
+            inodes: vec![
+                ImageInode {
+                    id: ROOT_INODE_ID,
+                    kind: InodeKind::Directory,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    nlink: 2,
+                    rdev_major: 0,
+                    rdev_minor: 0,
+                    data_start: 0,
+                    data_len: 5,
+                },
+                mk_reg(2),
+                mk_reg(3),
+                mk_reg(4),
+                mk_reg(5),
+                mk_reg(6),
+            ],
+            // Sorted by name: chowned, keep, patched, replaced, whited.
+            dirents: vec![
+                ImageDirent {
+                    name_offset: c_off,
+                    name_len: c_len,
+                    child: ImageInodeId(4),
+                    kind: InodeKind::Regular,
+                },
+                ImageDirent {
+                    name_offset: k_off,
+                    name_len: k_len,
+                    child: ImageInodeId(2),
+                    kind: InodeKind::Regular,
+                },
+                ImageDirent {
+                    name_offset: p_off,
+                    name_len: p_len,
+                    child: ImageInodeId(3),
+                    kind: InodeKind::Regular,
+                },
+                ImageDirent {
+                    name_offset: r_off,
+                    name_len: r_len,
+                    child: ImageInodeId(5),
+                    kind: InodeKind::Regular,
+                },
+                ImageDirent {
+                    name_offset: w_off,
+                    name_len: w_len,
+                    child: ImageInodeId(6),
+                    kind: InodeKind::Regular,
+                },
+            ],
+            extents: vec![ImageExtent {
+                file_offset: 0,
+                ref_index: 0,
+                blob_offset: 0,
+                len: 8,
+            }],
+            string_pool: pool,
+            xattrs: base_xattrs,
+        };
+        let (base_id, _) = store.put_index(&base_index.to_envelope().unwrap()).unwrap();
+        let base = ImageReader::load(&store, &base_id).unwrap();
+
+        let mut overlay = ImageOverlay::new();
+        overlay
+            .write_file("/unrelated", b"new-layer-file")
+            .unwrap()
+            .patch_file_extents("/patched", 8, vec![OverlayExtentPatch::bytes(0, b"XXXX")])
+            .unwrap()
+            .chown("/chowned", 1000, 1000)
+            .unwrap()
+            .write_file("/replaced", b"fresh")
+            .unwrap()
+            .whiteout("/whited")
+            .unwrap();
+
+        let res = apply_overlay_to_image(&store, Some(&base), &overlay, &IngestOptions::default())
+            .unwrap();
+
+        // Untouched `/keep` retains both `security.capability` and `user.tag`.
+        let keep_ino = res.reader.resolve_path("/keep").unwrap().unwrap();
+        assert_eq!(
+            res.reader
+                .get_xattr(keep_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            Some(cap.as_slice())
+        );
+        assert_eq!(
+            res.reader.get_xattr(keep_ino, b"user.tag").unwrap(),
+            Some(b"base".as_slice())
+        );
+
+        // Patched `/patched` strips `security.capability` but preserves `user.tag`.
+        let patched_ino = res.reader.resolve_path("/patched").unwrap().unwrap();
+        assert_eq!(
+            res.reader
+                .get_xattr(patched_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            res.reader.get_xattr(patched_ino, b"user.tag").unwrap(),
+            Some(b"base".as_slice())
+        );
+
+        // Chowned `/chowned` strips `security.capability` but preserves `user.tag`.
+        let chowned_ino = res.reader.resolve_path("/chowned").unwrap().unwrap();
+        assert_eq!(
+            res.reader
+                .get_xattr(chowned_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            res.reader.get_xattr(chowned_ino, b"user.tag").unwrap(),
+            Some(b"base".as_slice())
+        );
+
+        // Replaced `/replaced` has no xattrs; whited-out `/whited` is gone.
+        let replaced_ino = res.reader.resolve_path("/replaced").unwrap().unwrap();
+        assert!(res.reader.xattrs(replaced_ino).unwrap().is_empty());
+        assert_eq!(res.reader.resolve_path("/whited").unwrap(), None);
     }
 }

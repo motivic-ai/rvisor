@@ -97,6 +97,7 @@ pub const fn rpc_status(code: StatusCode) -> RpcStatus {
         StatusCode::NotLeader => RpcStatus::NotLeader,
         StatusCode::InternalError => RpcStatus::Internal,
         StatusCode::Draining => RpcStatus::Draining,
+        StatusCode::FencingTokenStale => RpcStatus::FailedPrecondition,
     }
 }
 
@@ -130,6 +131,7 @@ pub fn from_rpc_error(err: RpcError) -> DataError {
         RpcStatus::NotLeader => Some(StatusCode::NotLeader),
         RpcStatus::Internal => Some(StatusCode::InternalError),
         RpcStatus::Draining => Some(StatusCode::Draining),
+        RpcStatus::FailedPrecondition => Some(StatusCode::FencingTokenStale),
         _ => None,
     };
     match data {
