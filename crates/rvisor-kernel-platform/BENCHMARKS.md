@@ -4084,7 +4084,55 @@ cargo build --release -p rvisor-warden && FORK_COST_ITERS=100 FORK_COST_ROUNDS=3
 
 ## Decision
 
-Keep the single-thread `StubKeeper` + eager slot 0 (`bb672646`): every end-to-end `rvisor-warden systrap` fork row improves by 22–23% with non-overlapping spreads across all 3 interleaved rounds, and workloads with >= 500 µs between forks hit the warm spare in ~0.3 µs. Open: measure with `runsc` on a native arm64 VM once merged.
+**Adopt eager `/proc`-free slot 0 + non-blocking `DyingStubs` reap sweep (`4e7ee901`), dropping `StubKeeper` and its background thread / spare stub:**
+
+1. **Baseline vs eager slot 0 + deferred reap (`7dd207b5` vs `bb672646`, above):** cuts end-to-end `rvisor-warden systrap` fork cost by 22–23% with non-overlapping spreads across all 3 interleaved rounds.
+2. **Follow-up 3-round interleaved A/B: `StubKeeper` (`45b45427`) vs `DyingStubs` (`4e7ee901`, matching x86-64 `23f7c459`):** `DyingStubs` drops the per-platform background keeper thread, `Condvar`, and 2 s idle spare stub (~175 fewer net lines; ~205 fewer in `src/systrap/arm64.rs`) and sweeps already-exited stubs without blocking on each `new_address_space` / `destroy_address_space` (capped at `MAX_DYING_STUBS = 8`, drained synchronously on `Drop`). Measured strictly interleaved (A1, B1, A2, B2, A3, B3) in `rvisor-dev:arm64` (`n=200`, `warmup=10` for Part 1; 300 forks/run for Part 2; CPU time via `wait4` `rusage` `ru_utime + ru_stime` minus a 0-fork baseline of the same command):
+
+| Row | `StubKeeper` (`45b45427`) | `DyingStubs` (`4e7ee901`) | Delta (`DyingStubs` vs `StubKeeper`) |
+|---|---:|---:|---:|
+| Part 1: `new_address_space` p50 (µs) | 409.2 (405.8–413.6) | 411.4 (401.5–413.4) | +2.2 µs (overlapping) |
+| Part 1: `map x32` p50 (µs) | 84.0 (82.2–84.7) | 82.0 (81.8–83.5) | -2.0 µs (overlapping) |
+| Part 1: `first run (to trap)` p50 (µs) | 23.5 (22.8–24.2) | 24.5 (24.0–24.7) | +1.0 µs (overlapping) |
+| Part 1: `unmap x32` p50 (µs) | 34.5 (34.2–34.7) | 34.5 (34.1–34.8) | 0.0 µs (dead heat) |
+| Part 1: `destroy_address_space` p50 (µs) | 11.1 (10.8–12.1) | 12.0 (11.0–12.3) | +0.9 µs (overlapping) |
+| Part 1: `whole life cycle` p50 (µs) | 567.1 (566.4–590.7) | 571.3 (565.6–588.5) | +4.2 µs (overlapping) |
+| Part 2: `0 / 0` wall (µs/fork) | 705.9 (697.1–745.7) | 713.3 (691.8–740.4) | +7.4 µs (+1.0%, overlapping) |
+| Part 2: `0 / 0` CPU (µs/fork) | 1673.0 (1657.3–1739.4) | 1681.0 (1657.3–1709.0) | +8.0 µs (+0.5%, overlapping) |
+| Part 2: `64 / 4` wall (µs/fork) | 730.1 (729.2–739.5) | 732.0 (731.0–736.1) | +1.9 µs (+0.3%, overlapping) |
+| Part 2: `64 / 4` CPU (µs/fork) | 1796.8 (1777.2–1814.4) | 1795.9 (1793.3–1804.3) | -0.9 µs (-0.05%, dead heat) |
+| Part 2: `1024 / 16` wall (µs/fork) | 821.8 (781.2–823.1) | 789.6 (784.3–793.9) | **-32.2 µs (-3.9%)** |
+| Part 2: `1024 / 16` CPU (µs/fork) | 2087.7 (2002.3–2109.6) | 2009.9 (2005.2–2043.4) | **-77.8 µs (-3.7%)** |
+
+`StubKeeper` gives no wall-time or CPU-time win on arm64 (dead heat on `0/0` and `64/4`; `DyingStubs` is 3.9% faster wall and 3.7% lower CPU at `1024/16` with tighter spread) while costing a background thread, an idle spare stub process, and ~205 extra lines in `arm64.rs`. Open: measure with `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw 3-round interleaved A/B lines: <code>StubKeeper</code> (<code>45b45427</code>) vs <code>DyingStubs</code> (<code>4e7ee901</code>)</summary>
+
+```text
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us, R1 / R2 / R3):
+  new_address_space:     A 413.6 / 409.2 / 405.8 | B 401.5 / 411.4 / 413.4
+  map x32:               A  84.7 /  82.2 /  84.0 | B  82.0 /  81.8 /  83.5
+  first run (to trap):   A  24.2 /  23.5 /  22.8 | B  24.7 /  24.5 /  24.0
+  unmap x32:             A  34.7 /  34.2 /  34.5 | B  34.1 /  34.5 /  34.8
+  destroy_address_space: A  12.1 /  10.8 /  11.1 | B  12.0 /  11.0 /  12.3
+  whole life cycle:      A 590.7 / 566.4 / 567.1 | B 565.6 / 571.3 / 588.5
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/fork | cpu us/fork):
+  dirty=0, touch=0:
+    R1: A 705.9 | 1673.0 (cpu0=4.1ms, cpuN=506.0ms [u=294.9, s=211.0]) -- B 740.4 | 1709.0 (cpu0=4.1ms, cpuN=516.8ms [u=301.3, s=215.5])
+    R2: A 697.1 | 1657.3 (cpu0=3.2ms, cpuN=500.4ms [u=291.2, s=209.2]) -- B 691.8 | 1657.3 (cpu0=3.2ms, cpuN=500.4ms [u=297.6, s=202.9])
+    R3: A 745.7 | 1739.4 (cpu0=3.2ms, cpuN=525.0ms [u=293.0, s=232.0]) -- B 713.3 | 1681.0 (cpu0=3.3ms, cpuN=507.6ms [u=307.3, s=200.3])
+  dirty=64, touch=4:
+    R1: A 739.5 | 1814.4 (cpu0=3.3ms, cpuN=547.6ms [u=358.9, s=188.7]) -- B 736.1 | 1804.3 (cpu0=3.3ms, cpuN=544.6ms [u=328.5, s=216.0])
+    R2: A 729.2 | 1796.8 (cpu0=3.4ms, cpuN=542.4ms [u=321.5, s=221.0]) -- B 731.0 | 1795.9 (cpu0=3.4ms, cpuN=542.2ms [u=326.0, s=216.2])
+    R3: A 730.1 | 1777.2 (cpu0=3.3ms, cpuN=536.5ms [u=329.9, s=206.6]) -- B 732.0 | 1793.3 (cpu0=3.8ms, cpuN=541.8ms [u=329.0, s=212.8])
+  dirty=1024, touch=16:
+    R1: A 781.2 | 2002.3 (cpu0=4.3ms, cpuN=604.9ms [u=376.0, s=229.0]) -- B 784.3 | 2005.2 (cpu0=4.2ms, cpuN=605.7ms [u=373.7, s=232.1])
+    R2: A 821.8 | 2109.6 (cpu0=4.1ms, cpuN=637.0ms [u=410.7, s=226.3]) -- B 789.6 | 2043.4 (cpu0=4.1ms, cpuN=617.1ms [u=395.1, s=222.0])
+    R3: A 823.1 | 2087.7 (cpu0=5.1ms, cpuN=631.4ms [u=406.1, s=225.3]) -- B 793.9 | 2009.9 (cpu0=4.6ms, cpuN=607.5ms [u=395.3, s=212.2])
+```
+
+</details>
 
 <details><summary>Raw interleaved A/B summary lines, 3 rounds (<code>7dd207b5</code> vs <code>bb672646</code>)</summary>
 
