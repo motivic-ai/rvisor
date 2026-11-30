@@ -36,7 +36,7 @@ No network-crate test is `#[ignore]`d. Proof for everything in this section: `ca
 
 ## 2. In flight
 
-Zero open network PRs remain as of 2026-11-30 against `origin/main` `104ba17e` (all 24 Phase 2 PRs — `#334`, `#486`, `#534`, `#701`, `#887`, `#892`, `#898`, `#919`, `#922`, `#938`, `#954`, `#967`, `#977`, `#979`, `#986`, `#1057`, `#1097`, `#1099`, `#1100`, `#1101`, `#1103`, `#1136`, `#1138`, `#1166`, `#1175`, `#1201`, plus devex `#1174` — are merged on `main`). Only this Phase 2 completion & roadmap/handbook/benchmarks refresh PR (`net-phase2-complete-docs`) is in flight.
+Zero open network PRs remain as of 2026-11-30 against `origin/main` `104ba17e` (all 26 Phase 2 network PRs — `#334`, `#486`, `#534`, `#701`, `#887`, `#892`, `#898`, `#919`, `#922`, `#938`, `#954`, `#967`, `#977`, `#979`, `#986`, `#1057`, `#1097`, `#1099`, `#1100`, `#1101`, `#1103`, `#1136`, `#1138`, `#1166`, `#1175`, `#1201`, plus devex `#1174` — are merged on `main`). Only this Phase 2 completion & roadmap/handbook/benchmarks refresh PR (`net-phase2-complete-docs`) is in flight.
 
 ---
 
@@ -153,7 +153,7 @@ All 9 Phase 2 steps are complete and merged on `main`:
 
 15. **TCP slow-start overshoot default — keep `TcpConfig::default()` (`max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 0`) with opt-in RFC 9406 HyStart++ (PR `#1138`):**
     - **Choice:** Keep `TcpConfig::default()` (`max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 0`) as default while exposing `TcpConfig::hystart_min_rtt_thresh_us` for opt-in RFC 9406 HyStart++ on deep-WAN links.
-    - **Settled by:** `crates/rvisor-kernel-net/BENCHMARKS.md` (`t2_tcp_bench -- burst` and 20-pair `guest_tcp_3col`, `#1138`): `0/0` drops and `0/0` retransmits across all 20 interleaved rounds on both `t2_tcp_bench` (`1 ms` RTT, 2 Gbps) and 160 `guest_tcp_3col` Layer 2 runs; lowering `max_sndbuf` to `1 MiB` cuts 10 Gbps / 10 ms high-BDP goodput by `58%` (`1.697 -> 0.710 Gbps`), while aggressive 250–500 us HyStart++ causes premature slow-start exit on explicit-`SO_SNDBUF` bursts (`2 -> 13` fast recoveries).
+    - **Settled by:** `crates/rvisor-kernel-net/BENCHMARKS.md` (`t2_tcp_bench -- slowstart` and 20-pair `guest_tcp_3col`, `#1138`): `0/0` drops and `0/0` retransmits across all 20 interleaved rounds on both `t2_tcp_bench` (`1 ms` RTT, 2 Gbps) and 160 `guest_tcp_3col` Layer 2 runs; lowering `max_sndbuf` to `1 MiB` cuts 10 Gbps / 10 ms high-BDP goodput by `58%` (`1.697 -> 0.710 Gbps`), while aggressive 250–500 us HyStart++ causes premature slow-start exit on explicit-`SO_SNDBUF` bursts (`2 -> 13` fast recoveries).
     - **What would reopen it:** Real WAN multi-hop measurements showing slow-start overshoot losses on autotuned flows where RFC 9406 HyStart++ prevents tail-latency stalls.
 
 16. **`rvisor-warden` Layer 2 TX notification & active-shard fast path (PR `#1101`):**
