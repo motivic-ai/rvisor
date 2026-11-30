@@ -36,6 +36,7 @@ use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
+    is_not_checkpointable_error,
 };
 use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
 use crate::hooks::{
@@ -135,6 +136,23 @@ pub struct JoinTrace {
     pub total_us: u64,
 }
 
+/// Summary of executing spot reclaim drain across all live sandboxes on a worker.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReclaimDrainReport {
+    /// Total number of live sandboxes present when reclaim drain began.
+    pub total_jobs: usize,
+    /// Sandboxes checkpointed cleanly (`Move`/`Stop`) during reclaim drain.
+    pub checkpointed: usize,
+    /// Sandboxes terminated immediately because they were non-checkpointable or
+    /// had [`PreemptionOutcome::Terminate`].
+    pub terminated: usize,
+    /// Initially checkpointable sandboxes that fell back to `Terminate` after a
+    /// `NotCheckpointable` refusal or snapshot execution failure.
+    pub fallback_terminated: usize,
+    /// Sandboxes neither checkpointed nor terminated (invariant: always `0`).
+    pub unaccounted_jobs: usize,
+}
+
 #[derive(Clone, Debug)]
 enum RequestOutcome {
     Starting,
@@ -169,6 +187,8 @@ struct ActiveSandboxEntry {
     /// Whether this sandbox's current runtime/GPU configuration is eligible for
     /// checkpointing on spot reclaim (`false` for bare jobs, MIG slices, or `/dev/dxg`).
     is_checkpointable: bool,
+    /// Whether this sandbox has one or more attached GPUs (`gpu_count > 0` or adopted GPU broker).
+    has_gpu: bool,
 }
 
 type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);
@@ -756,12 +776,385 @@ impl WorkerShared {
             .is_some_and(|e| e.is_checkpointable)
     }
 
+    /// Return whether `job_id` has attached GPUs.
+    pub fn job_has_gpu(&self, job_id: JobId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sandboxes
+            .get(&job_id)
+            .is_some_and(|e| e.has_gpu)
+    }
+
+    /// Update whether `job_id` has attached GPUs (e.g., on GPU broker adoption).
+    pub fn set_job_has_gpu(&self, job_id: JobId, has_gpu: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.sandboxes.get_mut(&job_id) {
+            entry.has_gpu = has_gpu;
+        }
+    }
+
+    /// Return the current tracked [`PreemptionOutcome`] for `job_id`, if registered.
+    pub fn job_preemption_outcome(&self, job_id: JobId) -> Option<PreemptionOutcome> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exposure
+            .job_preemption_outcome(job_id)
+    }
+
     /// Update whether `job_id` is checkpointable (e.g. `false` for MIG slices,
     /// `/dev/dxg`, or dynamic runtime disqualification).
+    ///
+    /// When `checkpointable` is `false`, also downgrades the job's
+    /// [`PreemptionOutcome`] in [`ExposureTracker`] to
+    /// [`PreemptionOutcome::Terminate`], immediately zeroing its exposure
+    /// contribution and excluding it from pass snapshots.
     pub fn set_job_checkpointable(&self, job_id: JobId, checkpointable: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.sandboxes.get_mut(&job_id) {
             entry.is_checkpointable = checkpointable;
+        }
+        if !checkpointable {
+            state
+                .exposure
+                .set_job_preemption_outcome(job_id, PreemptionOutcome::Terminate);
+        }
+    }
+
+    /// Construct a standalone [`WorkerShared`] with a pluggable [`SnapshotBackend`]
+    /// (useful for deterministic reclaim/snapshot integration tests without a live
+    /// control-plane socket).
+    pub fn new_standalone(
+        worker_id: WorkerId,
+        blob_dir: PathBuf,
+        journal_dir: PathBuf,
+        exposure_config: ExposureConfig,
+        snapshot_backend: Arc<dyn SnapshotBackend>,
+    ) -> io::Result<Arc<Self>> {
+        fs::create_dir_all(&blob_dir)?;
+        let journal = JournalStore::open(journal_dir)?;
+        let state = WorkerState {
+            worker_id,
+            lease_term: LeaseTerm(1),
+            lease_granted_at: Instant::now(),
+            lease_duration_ms: 60_000,
+            fence_margin_ms: 5_000,
+            self_fenced: false,
+            pending_lease_renews: VecDeque::new(),
+            last_renew_sent_at: None,
+            locality: WorkerLocality::default(),
+            total_cpu_millis: 16_000,
+            total_memory_mib: 65_536,
+            used_cpu_millis: 0,
+            used_memory_mib: 0,
+            draining: false,
+            shutdown: false,
+            drain_deadline: None,
+            reclaim_notice_received: false,
+            reclaim_deadline: None,
+            rebalance_notice_received: false,
+            highest_leader_term: LeaderTerm(1),
+            tombstones: HashMap::new(),
+            terminate_tombstones: HashSet::new(),
+            terminate_tombstone_order: VecDeque::new(),
+            sandboxes: HashMap::new(),
+            request_index: HashMap::new(),
+            exited_sandboxes: HashMap::new(),
+            exited_sandbox_order: VecDeque::new(),
+            exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
+            exit_outbox: HashMap::new(),
+            rewritten_exit_min_corr: HashMap::new(),
+            outbox_revision: 0,
+            watermarks: WatermarkTracker::new(),
+            exposure: ExposureTracker::new(exposure_config),
+        };
+        Ok(Arc::new(Self {
+            blob_dir,
+            warden_bin: PathBuf::from("/nonexistent/warden"),
+            inherit_warden_stdout: false,
+            consoles: None,
+            peer_key: None,
+            journal,
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            telemetry_interval_ms: 1_000,
+            pool: WardenPool::disabled(),
+            net: None,
+            snapshot_backend,
+            spec_validator: None,
+            snapshot_committed_hook: None,
+            job_lifecycle_hooks: Vec::new(),
+            gpu_broker: None,
+            hooks: WorkerHooks::default_for_gpu_count(0),
+            state: Mutex::new(state),
+            outbox_cv: Condvar::new(),
+            outbox_ack_cv: Condvar::new(),
+            telemetry_mu: Mutex::new(TelemetryWake::default()),
+            telemetry_cv: Condvar::new(),
+            lease_mu: Mutex::new(LeaseWake::default()),
+            lease_cv: Condvar::new(),
+            warden_renew_mu: Mutex::new(WardenRenewQueue::default()),
+            warden_renew_cv: Condvar::new(),
+            shutdown_mu: Mutex::new(false),
+            shutdown_cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            in_flight_snapshots: AtomicUsize::new(0),
+            next_corr_id: AtomicU64::new(1),
+            next_snapshot_id: AtomicU64::new(1),
+        }))
+    }
+
+    /// Register a live sandbox in `self` (for standalone/reclaim harnesses).
+    pub fn register_live_sandbox(
+        &self,
+        record: ActiveSandboxRecord,
+        control: Arc<SandboxControl>,
+        outcome: PreemptionOutcome,
+        initial_dirty_bytes: u64,
+        has_gpu: bool,
+        is_checkpointable: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let job_id = record.job_id;
+        let effective_outcome = if is_checkpointable {
+            outcome
+        } else {
+            PreemptionOutcome::Terminate
+        };
+        state.exposure.register_job(
+            job_id,
+            initial_dirty_bytes,
+            effective_outcome,
+            Instant::now(),
+        );
+        state.sandboxes.insert(
+            job_id,
+            ActiveSandboxEntry {
+                record,
+                control,
+                console: None,
+                tenant_id: 0,
+                is_checkpointable,
+                has_gpu,
+            },
+        );
+    }
+
+    /// Execute spot reclaim drain across all live sandboxes without stalling.
+    ///
+    /// - Non-checkpointable sandboxes or sandboxes with [`PreemptionOutcome::Terminate`]
+    ///   are terminated immediately (`control.request_terminate(grace_ms)`).
+    /// - Checkpointable sandboxes (`Move` / `Stop`) are checkpointed in
+    ///   smallest-residue-first order using [`SnapshotParts::FULL_GPU`] when
+    ///   `has_gpu` is `true` and [`SnapshotParts::FS_AND_MEMORY`] otherwise.
+    /// - If the warden refuses a checkpoint with a `NotCheckpointable` error
+    ///   (e.g., guest opened UVM / graphics / video after startup), the job is
+    ///   immediately downgraded via [`Self::set_job_checkpointable`] (`false`,
+    ///   which switches `ExposureTracker` to [`PreemptionOutcome::Terminate`])
+    ///   and terminated immediately without stalling the drain loop.
+    /// - Any other checkpoint failure during reclaim also falls back to
+    ///   `Terminate` so `report.unaccounted_jobs` is always `0`.
+    pub fn drain_for_reclaim(&self, grace_period: Duration) -> ReclaimDrainReport {
+        struct DrainItem {
+            worker_id: WorkerId,
+            job_id: JobId,
+            epoch: PlacementEpoch,
+            dirty_bytes: u64,
+            has_gpu: bool,
+            is_checkpointable: bool,
+            outcome: PreemptionOutcome,
+            control: Arc<SandboxControl>,
+        }
+
+        let grace_ms = u32::try_from(grace_period.as_millis()).unwrap_or(u32::MAX);
+        let items: Vec<DrainItem> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.draining = true;
+            state.reclaim_notice_received = true;
+
+            let mut terminate_now = Vec::new();
+            let mut checkpoint_candidates = Vec::new();
+            let mut seen = HashSet::new();
+
+            // Order checkpointable jobs smallest-residue-first via ExposureTracker.
+            for jid in state.exposure.jobs_ordered_for_drain() {
+                if let Some(entry) = state.sandboxes.get(&jid)
+                    && entry.control.is_alive()
+                {
+                    seen.insert(jid);
+                    let outcome = state
+                        .exposure
+                        .job_preemption_outcome(jid)
+                        .unwrap_or(PreemptionOutcome::Move);
+                    let item = DrainItem {
+                        worker_id: state.worker_id,
+                        job_id: jid,
+                        epoch: entry.record.epoch,
+                        dirty_bytes: state.exposure.job_exposure_bytes(jid),
+                        has_gpu: entry.has_gpu,
+                        is_checkpointable: entry.is_checkpointable,
+                        outcome,
+                        control: Arc::clone(&entry.control),
+                    };
+                    if !item.is_checkpointable
+                        || matches!(item.outcome, PreemptionOutcome::Terminate)
+                    {
+                        terminate_now.push(item);
+                    } else {
+                        checkpoint_candidates.push(item);
+                    }
+                }
+            }
+
+            // Include any remaining live sandboxes (e.g., Terminate-outcome jobs
+            // excluded from `jobs_ordered_for_drain`).
+            let mut remaining: Vec<DrainItem> = state
+                .sandboxes
+                .iter()
+                .filter(|(jid, entry)| !seen.contains(jid) && entry.control.is_alive())
+                .map(|(&jid, entry)| {
+                    let outcome = state
+                        .exposure
+                        .job_preemption_outcome(jid)
+                        .unwrap_or(PreemptionOutcome::Terminate);
+                    DrainItem {
+                        worker_id: state.worker_id,
+                        job_id: jid,
+                        epoch: entry.record.epoch,
+                        dirty_bytes: state.exposure.job_exposure_bytes(jid),
+                        has_gpu: entry.has_gpu,
+                        is_checkpointable: entry.is_checkpointable,
+                        outcome,
+                        control: Arc::clone(&entry.control),
+                    }
+                })
+                .collect();
+            remaining.sort_by_key(|item| item.job_id);
+            terminate_now.extend(remaining);
+            terminate_now.extend(checkpoint_candidates);
+            terminate_now
+        };
+
+        let mut report = ReclaimDrainReport {
+            total_jobs: items.len(),
+            ..ReclaimDrainReport::default()
+        };
+
+        for item in items {
+            if !item.is_checkpointable || matches!(item.outcome, PreemptionOutcome::Terminate) {
+                let _ = item.control.request_terminate(grace_ms);
+                report.terminated += 1;
+                continue;
+            }
+
+            let mode = match item.outcome {
+                PreemptionOutcome::Stop => SnapshotMode::Stop,
+                PreemptionOutcome::Move | PreemptionOutcome::Terminate => SnapshotMode::Move,
+            };
+            let parts = if item.has_gpu {
+                SnapshotParts::FULL_GPU
+            } else {
+                SnapshotParts::FS_AND_MEMORY
+            };
+
+            match self.snapshot_backend.execute_snapshot(SnapshotTask {
+                worker_id: item.worker_id,
+                job_id: item.job_id,
+                epoch: item.epoch,
+                mode,
+                parts,
+                dirty_bytes: item.dirty_bytes,
+                blob_dir: &self.blob_dir,
+                warden: &item.control,
+            }) {
+                Ok(exec) if !exec.manifest.is_zero() && exec.captured_parts.validate().is_ok() => {
+                    let committed = {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = Instant::now();
+                        if !state.shutdown
+                            && !state.self_fenced
+                            && !state.lease_expired(now)
+                            && state.sandboxes.get(&item.job_id).is_some_and(|e| {
+                                e.record.epoch == item.epoch && e.control.is_alive()
+                            })
+                        {
+                            state.exposure.record_snapshot_committed(
+                                item.job_id,
+                                mode,
+                                exec.uploaded_bytes,
+                                exec.elapsed,
+                                now,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if committed {
+                        let event = SnapshotCommitEvent {
+                            job_id: item.job_id,
+                            snapshot_id: self.next_snapshot_id(),
+                            epoch: item.epoch,
+                            mode,
+                            manifest_blob_id: exec.manifest,
+                            captured_parts: exec.captured_parts,
+                            duration_ms: u64::try_from(exec.elapsed.as_millis())
+                                .unwrap_or(u64::MAX),
+                        };
+                        invoke_snapshot_committed_hook(self, event);
+                    }
+                    let _ = item.control.stop_after_snapshot();
+                    report.checkpointed += 1;
+                }
+                Ok(_) => {
+                    let _ = item.control.request_terminate(grace_ms);
+                    report.fallback_terminated += 1;
+                }
+                Err(msg) => {
+                    if is_not_checkpointable_error(&msg) {
+                        self.set_job_checkpointable(item.job_id, false);
+                    }
+                    let _ = item.control.request_terminate(grace_ms);
+                    report.fallback_terminated += 1;
+                }
+            }
+        }
+
+        report.unaccounted_jobs = report
+            .total_jobs
+            .saturating_sub(report.checkpointed + report.terminated + report.fallback_terminated);
+        report
+    }
+
+    /// Synchronously evaluate and execute a [`SnapshotRequest`] as if received from
+    /// the control plane (sharing the exact validation, GPU parts pairing, and
+    /// `NotCheckpointable` handling of `handle_snapshot_request`).
+    pub fn handle_snapshot_request_sync(&self, req: SnapshotRequest) -> SnapshotResponse {
+        match lookup_snapshot_request(self, req, Peer::ControlPlane) {
+            Ok(SnapshotLookup::Immediate(status, message)) => SnapshotResponse {
+                job_id: req.job_id,
+                epoch: req.epoch,
+                status,
+                captured_parts: SnapshotParts::NONE,
+                manifest: BlobId::ZERO,
+                dirty_bytes: 0,
+                message,
+            },
+            Ok(SnapshotLookup::Execute {
+                worker_id,
+                req,
+                dirty_bytes,
+                control,
+            }) => execute_snapshot_fenced(self, worker_id, req, dirty_bytes, &control),
+            Err(err) => SnapshotResponse {
+                job_id: req.job_id,
+                epoch: req.epoch,
+                status: SnapshotStatus::Failed,
+                captured_parts: SnapshotParts::NONE,
+                manifest: BlobId::ZERO,
+                dirty_bytes: 0,
+                message: format!("journal persist failed: {err}"),
+            },
         }
     }
 
@@ -1341,6 +1734,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         console: None,
                         tenant_id: 0,
                         is_checkpointable,
+                        has_gpu: false,
                     },
                 );
                 reattached_wardens.push(reattached);
@@ -2698,6 +3092,7 @@ fn admit_fresh_item(
             console: console.clone(),
             tenant_id: item.tenant_id,
             is_checkpointable: !bare,
+            has_gpu: gpu_count > 0,
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -3284,6 +3679,110 @@ fn try_acquire_snapshot_slot_below(
     None
 }
 
+enum SnapshotLookup {
+    Immediate(SnapshotStatus, String),
+    Execute {
+        worker_id: WorkerId,
+        req: SnapshotRequest,
+        dirty_bytes: u64,
+        control: Arc<SandboxControl>,
+    },
+}
+
+fn lookup_snapshot_request(
+    shared: &WorkerShared,
+    mut req: SnapshotRequest,
+    peer: Peer,
+) -> io::Result<SnapshotLookup> {
+    let not_found =
+        || SnapshotLookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into());
+    if peer == Peer::Remote && shared.peer_key.is_none() {
+        return Ok(not_found());
+    }
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if peer != Peer::ControlPlane && req.lease_term != state.lease_term {
+        Ok(not_found())
+    } else if state.shutdown
+        || state.self_fenced
+        || req.lease_term != state.lease_term
+        || state.lease_expired(now)
+        || req.leader_term < state.highest_leader_term
+    {
+        Ok(SnapshotLookup::Immediate(
+            SnapshotStatus::StaleTerm,
+            if state.shutdown {
+                "worker shutting down".into()
+            } else {
+                "stale lease or leader term".into()
+            },
+        ))
+    } else {
+        if peer == Peer::ControlPlane && req.leader_term > state.highest_leader_term {
+            let prev = state.highest_leader_term;
+            state.highest_leader_term = req.leader_term;
+            if let Err(err) = shared.persist_locked(&state) {
+                state.highest_leader_term = prev;
+                return Err(err);
+            }
+        }
+
+        if let Some(entry) = state.sandboxes.get(&req.job_id) {
+            if entry.record.epoch != req.epoch {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::StaleTerm,
+                    "stale placement epoch".into(),
+                ))
+            } else if entry.record.runtime == JobRuntime::Bare {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::Failed,
+                    "a bare job has no snapshot".into(),
+                ))
+            } else if matches!(req.mode, SnapshotMode::Move | SnapshotMode::Stop)
+                && !entry.is_checkpointable
+            {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::Failed,
+                    "NotCheckpointable: sandbox is not checkpointable".into(),
+                ))
+            } else if !entry.control.is_alive() {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::AlreadyExited,
+                    "sandbox is already exiting".into(),
+                ))
+            } else {
+                if entry.has_gpu
+                    && matches!(req.mode, SnapshotMode::Move | SnapshotMode::Stop)
+                    && !req.parts.contains(SnapshotParts::GPU)
+                {
+                    req.parts = req.parts.union(SnapshotParts::FULL_GPU);
+                }
+                let dirty_bytes = state.exposure.job_exposure_bytes(req.job_id);
+                Ok(SnapshotLookup::Execute {
+                    worker_id: state.worker_id,
+                    req,
+                    dirty_bytes,
+                    control: Arc::clone(&entry.control),
+                })
+            }
+        } else if let Some(&exited_epoch) = state.exited_sandboxes.get(&req.job_id) {
+            if exited_epoch == req.epoch {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::AlreadyExited,
+                    "sandbox already exited".into(),
+                ))
+            } else {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::StaleTerm,
+                    "stale placement epoch".into(),
+                ))
+            }
+        } else {
+            Ok(not_found())
+        }
+    }
+}
+
 /// A snapshot from an inbound peer is authorized by `inbound_peer_authorized` before dispatch
 /// (HMAC-SHA256 when `--peer-key-file` is set, loopback-only otherwise; issue #419).
 /// An inbound peer never raises the leader term, and a wrong lease term reads as an unknown job.
@@ -3294,82 +3793,10 @@ fn handle_snapshot_request(
     req: SnapshotRequest,
     peer: Peer,
 ) -> io::Result<()> {
-    enum Lookup {
-        Immediate(SnapshotStatus, String),
-        Execute {
-            worker_id: WorkerId,
-            dirty_bytes: u64,
-            control: Arc<SandboxControl>,
-        },
-    }
-
-    let not_found = || Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into());
-    let lookup = if peer == Peer::Remote && shared.peer_key.is_none() {
-        not_found()
-    } else {
-        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if peer != Peer::ControlPlane && req.lease_term != state.lease_term {
-            not_found()
-        } else if state.shutdown
-            || state.self_fenced
-            || req.lease_term != state.lease_term
-            || state.lease_expired(now)
-            || req.leader_term < state.highest_leader_term
-        {
-            Lookup::Immediate(
-                SnapshotStatus::StaleTerm,
-                if state.shutdown {
-                    "worker shutting down".into()
-                } else {
-                    "stale lease or leader term".into()
-                },
-            )
-        } else {
-            if peer == Peer::ControlPlane && req.leader_term > state.highest_leader_term {
-                let prev = state.highest_leader_term;
-                state.highest_leader_term = req.leader_term;
-                if let Err(err) = shared.persist_locked(&state) {
-                    state.highest_leader_term = prev;
-                    return Err(err);
-                }
-            }
-
-            if let Some(entry) = state.sandboxes.get(&req.job_id) {
-                if entry.record.epoch != req.epoch {
-                    Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
-                } else if entry.record.runtime == JobRuntime::Bare {
-                    Lookup::Immediate(SnapshotStatus::Failed, "a bare job has no snapshot".into())
-                } else if !entry.control.is_alive() {
-                    Lookup::Immediate(
-                        SnapshotStatus::AlreadyExited,
-                        "sandbox is already exiting".into(),
-                    )
-                } else {
-                    let dirty_bytes = state.exposure.job_exposure_bytes(req.job_id);
-                    Lookup::Execute {
-                        worker_id: state.worker_id,
-                        dirty_bytes,
-                        control: Arc::clone(&entry.control),
-                    }
-                }
-            } else if let Some(&exited_epoch) = state.exited_sandboxes.get(&req.job_id) {
-                if exited_epoch == req.epoch {
-                    Lookup::Immediate(
-                        SnapshotStatus::AlreadyExited,
-                        "sandbox already exited".into(),
-                    )
-                } else {
-                    Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
-                }
-            } else {
-                not_found()
-            }
-        }
-    };
+    let lookup = lookup_snapshot_request(shared, req, peer)?;
 
     match lookup {
-        Lookup::Immediate(status, message) => {
+        SnapshotLookup::Immediate(status, message) => {
             let resp = SnapshotResponse {
                 job_id: req.job_id,
                 epoch: req.epoch,
@@ -3381,8 +3808,9 @@ fn handle_snapshot_request(
             };
             let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
         }
-        Lookup::Execute {
+        SnapshotLookup::Execute {
             worker_id,
+            req,
             dirty_bytes,
             control,
         } => {
@@ -3621,15 +4049,20 @@ fn execute_snapshot_fenced(
                 },
             }
         }
-        Err(err) => SnapshotResponse {
-            job_id: req.job_id,
-            epoch: req.epoch,
-            status: SnapshotStatus::Failed,
-            captured_parts: SnapshotParts::NONE,
-            manifest: BlobId::ZERO,
-            dirty_bytes: 0,
-            message: err,
-        },
+        Err(err) => {
+            if is_not_checkpointable_error(&err) {
+                shared.set_job_checkpointable(req.job_id, false);
+            }
+            SnapshotResponse {
+                job_id: req.job_id,
+                epoch: req.epoch,
+                status: SnapshotStatus::Failed,
+                captured_parts: SnapshotParts::NONE,
+                manifest: BlobId::ZERO,
+                dirty_bytes: 0,
+                message: err,
+            }
+        }
     }
 }
 
@@ -3921,7 +4354,17 @@ fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
 }
 
 fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
-    let targets: Vec<(WorkerId, JobId, PlacementEpoch, u64, Arc<SandboxControl>)> = {
+    struct PassTarget {
+        worker_id: WorkerId,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        dirty_bytes: u64,
+        has_gpu: bool,
+        is_checkpointable: bool,
+        control: Arc<SandboxControl>,
+    }
+
+    let targets: Vec<PassTarget> = {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if state.shutdown || state.self_fenced || state.lease_expired(now) {
@@ -3934,14 +4377,16 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
             .filter_map(|jid| {
                 let entry = state.sandboxes.get(&jid)?;
                 let dirty = state.exposure.job_exposure_bytes(jid);
-                (dirty > 0 && entry.control.is_alive()).then(|| {
-                    (
-                        state.worker_id,
-                        jid,
-                        entry.record.epoch,
-                        dirty,
-                        Arc::clone(&entry.control),
-                    )
+                (entry.is_checkpointable && dirty > 0 && entry.control.is_alive()).then(|| {
+                    PassTarget {
+                        worker_id: state.worker_id,
+                        job_id: jid,
+                        epoch: entry.record.epoch,
+                        dirty_bytes: dirty,
+                        has_gpu: entry.has_gpu,
+                        is_checkpointable: entry.is_checkpointable,
+                        control: Arc::clone(&entry.control),
+                    }
                 })
             })
             .collect()
@@ -3950,7 +4395,7 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
     // Passes leave one slot free for explicit requests and run per job, so one
     // slow warden never delays the others; the scope joins them before the next round.
     thread::scope(|scope| {
-        for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
+        for target in targets {
             {
                 let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
@@ -3961,7 +4406,7 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            if !control.is_alive() {
+            if !target.control.is_alive() {
                 continue;
             }
             let Some(slot) = try_acquire_snapshot_slot_below(shared, MAX_CONCURRENT_SNAPSHOTS - 1)
@@ -3969,10 +4414,22 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
                 break;
             };
             let spawned = thread::Builder::new()
-                .name(format!("pass-{}-{}", job_id.shard, job_id.sequence))
+                .name(format!(
+                    "pass-{}-{}",
+                    target.job_id.shard, target.job_id.sequence
+                ))
                 .spawn_scoped(scope, move || {
                     let _slot = slot;
-                    run_pass(shared, worker_id, job_id, epoch, dirty_bytes, &control);
+                    run_pass(
+                        shared,
+                        target.worker_id,
+                        target.job_id,
+                        target.epoch,
+                        target.dirty_bytes,
+                        target.has_gpu,
+                        target.is_checkpointable,
+                        &target.control,
+                    );
                 });
             if spawned.is_err() {
                 break;
@@ -3981,61 +4438,78 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pass(
     shared: &WorkerShared,
     worker_id: WorkerId,
     job_id: JobId,
     epoch: PlacementEpoch,
     dirty_bytes: u64,
+    has_gpu: bool,
+    is_checkpointable: bool,
     control: &SandboxControl,
 ) {
-    if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
+    if !is_checkpointable {
+        return;
+    }
+    let parts = if has_gpu {
+        SnapshotParts::FULL_GPU
+    } else {
+        SnapshotParts::FS_AND_MEMORY
+    };
+    match shared.snapshot_backend.execute_snapshot(SnapshotTask {
         worker_id,
         job_id,
         epoch,
         mode: SnapshotMode::Pass,
-        parts: SnapshotParts::FS_AND_MEMORY,
+        parts,
         dirty_bytes,
         blob_dir: &shared.blob_dir,
         warden: control,
     }) {
-        if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
-            return;
-        }
-        let committed = {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if !state.shutdown
-                && !state.self_fenced
-                && !state.lease_expired(now)
-                && state
-                    .sandboxes
-                    .get(&job_id)
-                    .is_some_and(|entry| entry.record.epoch == epoch && entry.control.is_alive())
-            {
-                state.exposure.record_snapshot_committed(
-                    job_id,
-                    SnapshotMode::Pass,
-                    exec.uploaded_bytes,
-                    exec.elapsed,
-                    now,
-                );
-                true
-            } else {
-                false
+        Ok(exec) => {
+            if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
+                return;
             }
-        };
-        if committed {
-            let event = SnapshotCommitEvent {
-                job_id,
-                snapshot_id: shared.next_snapshot_id(),
-                epoch,
-                mode: SnapshotMode::Pass,
-                manifest_blob_id: exec.manifest,
-                captured_parts: exec.captured_parts,
-                duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
+            let committed = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if !state.shutdown
+                    && !state.self_fenced
+                    && !state.lease_expired(now)
+                    && state.sandboxes.get(&job_id).is_some_and(|entry| {
+                        entry.record.epoch == epoch && entry.control.is_alive()
+                    })
+                {
+                    state.exposure.record_snapshot_committed(
+                        job_id,
+                        SnapshotMode::Pass,
+                        exec.uploaded_bytes,
+                        exec.elapsed,
+                        now,
+                    );
+                    true
+                } else {
+                    false
+                }
             };
-            invoke_snapshot_committed_hook(shared, event);
+            if committed {
+                let event = SnapshotCommitEvent {
+                    job_id,
+                    snapshot_id: shared.next_snapshot_id(),
+                    epoch,
+                    mode: SnapshotMode::Pass,
+                    manifest_blob_id: exec.manifest,
+                    captured_parts: exec.captured_parts,
+                    duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
+                };
+                invoke_snapshot_committed_hook(shared, event);
+            }
+        }
+        Err(msg) => {
+            if is_not_checkpointable_error(&msg) {
+                shared.set_job_checkpointable(job_id, false);
+            }
         }
     }
 }
@@ -4457,6 +4931,7 @@ mod tests {
                 console: None,
                 tenant_id: 0,
                 is_checkpointable: true,
+                has_gpu: false,
             },
         );
         let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
@@ -4533,6 +5008,7 @@ mod tests {
                 console: None,
                 tenant_id: 0,
                 is_checkpointable: true,
+                has_gpu: false,
             },
         );
         let initial_dirty = 64 * 1024 * 1024;
@@ -4643,6 +5119,7 @@ mod tests {
                 console: None,
                 tenant_id: 0,
                 is_checkpointable: true,
+                has_gpu: false,
             },
         );
         let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -4735,6 +5212,7 @@ mod tests {
                     console: None,
                     tenant_id: 0,
                     is_checkpointable: true,
+                    has_gpu: false,
                 },
             );
             st.exposure
@@ -4923,6 +5401,7 @@ mod tests {
                     console: None,
                     tenant_id: 0,
                     is_checkpointable: true,
+                    has_gpu: false,
                 },
             );
             st.exposure.register_job(
@@ -5063,6 +5542,7 @@ mod tests {
             control: Arc::new(SandboxControl::new()),
             console: None,
             is_checkpointable: true,
+            has_gpu: false,
         }
     }
 

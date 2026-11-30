@@ -39,6 +39,13 @@ pub const DEFAULT_PASS_TRIGGER_PCT: u8 = 75;
 /// Tightened pass-trigger threshold when an early rebalance notice is active.
 pub const REBALANCE_PASS_TRIGGER_PCT: u8 = 50;
 
+/// Return `true` when an error message from `rvisor-warden` or a snapshot
+/// backend indicates a `NotCheckpointable` refusal (such as pre-lock UVM,
+/// MIG, graphics/video, IMEX, or `/dev/dxg` disqualification).
+pub fn is_not_checkpointable_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("notcheckpointable")
+}
+
 /// Configuration parameters for [`ExposureTracker`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ExposureConfig {
@@ -200,6 +207,28 @@ impl ExposureTracker {
         self.jobs
             .get(&job_id)
             .map_or(0, JobExposureEntry::exposure_bytes)
+    }
+
+    /// Return the tracked [`PreemptionOutcome`] for `job_id`, if registered.
+    pub fn job_preemption_outcome(&self, job_id: JobId) -> Option<PreemptionOutcome> {
+        self.jobs.get(&job_id).map(|e| e.preemption_outcome)
+    }
+
+    /// Update the [`PreemptionOutcome`] for `job_id`.
+    ///
+    /// Downgrading a job to [`PreemptionOutcome::Terminate`] immediately zeroes
+    /// its exposure contribution and excludes it from [`Self::jobs_needing_pass`]
+    /// and [`Self::jobs_ordered_for_drain`]. Returns `true` if `job_id` was tracked.
+    pub fn set_job_preemption_outcome(
+        &mut self,
+        job_id: JobId,
+        outcome: PreemptionOutcome,
+    ) -> bool {
+        let Some(entry) = self.jobs.get_mut(&job_id) else {
+            return false;
+        };
+        entry.preemption_outcome = outcome;
+        true
     }
 
     /// Check whether admitting a job with `initial_exposure_bytes` and `outcome`
