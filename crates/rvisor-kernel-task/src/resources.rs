@@ -135,6 +135,15 @@ impl TaskTables {
         Ok(guard.read(&self.tg_resources).limits[idx])
     }
 
+    /// Read all `RLIM_NLIMITS` resource limits for thread group `tg`.
+    pub fn all_rlimits(&self, tg: Handle<ThreadGroup>) -> Result<[RLimit; RLIM_NLIMITS], Errno> {
+        let guard = self
+            .tg_signal_lock
+            .read(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        Ok(guard.read(&self.tg_resources).limits)
+    }
+
     /// Replace `resource`'s limit for `tg`, returning the previous value.
     ///
     /// The sandbox runs with a fixed root identity (`CAP_SYS_RESOURCE`), so raising

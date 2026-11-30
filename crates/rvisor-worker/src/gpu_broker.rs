@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::JobId;
 use rvisor_warden_gpu::abi::{DriverAbi, DriverSupportStatus, DriverVersion};
 use rvisor_warden_gpu::inventory::{DeviceNode, NvidiaGpu, NvidiaHost, host_gpu_inventory};
+use rvisor_warden_gpu::nvidia::GpuUuid;
 use rvisor_warden_gpu::scrub::GpuSlotKey;
 
 #[cfg(target_os = "linux")]
@@ -225,10 +226,14 @@ pub struct GpuBrokerConfig {
     pub broker_gid: u32,
     /// Maximum time to wait for the broker's `READY` line after `spawn()`.
     pub ready_timeout: Duration,
+    /// Optional absolute host directory containing host-matching NVIDIA userspace
+    /// libraries and tools passed to `rvisor-warden --nvidia-driver-layer <dir>`.
+    pub nvidia_driver_layer: Option<PathBuf>,
 }
 
 impl GpuBrokerConfig {
-    /// Create a configuration with `sysfs_root = "/"` and [`DEFAULT_BROKER_READY_TIMEOUT`].
+    /// Create a configuration with `sysfs_root = "/"`, [`DEFAULT_BROKER_READY_TIMEOUT`],
+    /// and `nvidia_driver_layer = None`.
     pub fn new(
         cgroup_parent: impl Into<PathBuf>,
         state_dir: impl Into<PathBuf>,
@@ -244,6 +249,7 @@ impl GpuBrokerConfig {
             broker_uid,
             broker_gid,
             ready_timeout: DEFAULT_BROKER_READY_TIMEOUT,
+            nvidia_driver_layer: None,
         }
     }
 }
@@ -255,10 +261,12 @@ pub struct WardenGpuFlags {
     pub broker_socket: PathBuf,
     /// `--nvidia-driver <abi_profile_version>` (e.g. `580.196.11`), `None` for `/dev/dxg`.
     pub nvidia_driver: Option<String>,
-    /// Repeatable `--nvidia-gpu minor=...,id=...,uuid=...,pci=...[,pci-id=...][,vram=...][,model=...]`
+    /// Repeatable `--nvidia-gpu minor=...,id=...,uuid=...,pci=...[,pci-id=...][,vram=...][,model=...][,guest-uuid=...][,guest-pci=...][,mig=...]`
     pub nvidia_gpus: Vec<String>,
     /// Optional `--nvidia-dev-dir <dir>` when non-default.
     pub nvidia_dev_dir: Option<PathBuf>,
+    /// Optional `--nvidia-driver-layer <dir>` for staging host-matching NVIDIA userspace libraries.
+    pub nvidia_driver_layer: Option<PathBuf>,
     /// Optional repeatable `--dxg-adapter <high:low>`.
     pub dxg_adapters: Vec<String>,
 }
@@ -283,6 +291,10 @@ impl WardenGpuFlags {
         {
             args.push("--nvidia-dev-dir".to_owned());
             args.push(dev_dir.to_string_lossy().into_owned());
+        }
+        if let Some(ref driver_layer) = self.nvidia_driver_layer {
+            args.push("--nvidia-driver-layer".to_owned());
+            args.push(driver_layer.to_string_lossy().into_owned());
         }
         for adapter in &self.dxg_adapters {
             args.push("--dxg-adapter".to_owned());
@@ -310,6 +322,13 @@ pub struct GpuBrokerHandle {
     pub socket_path: PathBuf,
     pub device_rules: Vec<DeviceRule>,
     pub warden_flags: WardenGpuFlags,
+    /// Whether the assigned GPU configuration is eligible for GPU checkpointing
+    /// (`false` if any assigned slot is a MIG slice or `/dev/dxg`, `true` for
+    /// compute-only whole NVIDIA GPUs).
+    pub is_checkpointable: bool,
+    /// Initial live tracked VRAM exposure bytes at broker launch (`0` until live
+    /// guest allocations are reported via `WorkerShared::update_job_gpu_bytes`).
+    pub initial_gpu_bytes: u64,
 }
 
 /// Result of cleaning up one orphaned broker record during worker restart reconciliation.
@@ -319,6 +338,61 @@ pub struct OrphanCleanupOutcome {
     pub cgroup_path: PathBuf,
     pub socket_path: PathBuf,
     pub error: Option<String>,
+}
+
+/// One live `gpuio` broker adopted by the green (standby) worker during live upgrade.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdoptedGpuBroker {
+    pub job_id: JobId,
+    pub pid: u32,
+    pub cgroup_path: PathBuf,
+    pub socket_path: PathBuf,
+}
+
+/// Summary of GPU broker adoption and orphan cleanup performed by a standby
+/// (green) worker during live self-upgrade handover.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BrokerAdoptionReport {
+    /// Handed-over brokers verified alive and adopted with cgroup, socket, and
+    /// persisted record left intact.
+    pub adopted: Vec<AdoptedGpuBroker>,
+    /// Handed-over brokers whose process had already exited before adoption;
+    /// cleaned up (`adopt -> kill -> remove cgroup -> remove socket -> remove record`)
+    /// so their GPU slot(s) can be marked `Dirty` and scrubbed.
+    pub dead_cleaned: Vec<OrphanCleanupOutcome>,
+    /// Persisted brokers NOT in `handed_over_jobs`; torn down as orphans.
+    pub orphans_cleaned: Vec<OrphanCleanupOutcome>,
+}
+
+/// Verify whether the broker described by `rec` is currently alive and reachable.
+///
+/// Requires `rec.pid > 0` and `rec.socket_path.exists()`. On Linux, also reads
+/// `/proc/<pid>/stat` and returns `false` if the process is gone or in zombie
+/// (`Z`) / dead (`X`/`x`) state.
+pub fn is_broker_alive(rec: &PersistedGpuBrokerRecord) -> bool {
+    if rec.pid == 0 || !rec.socket_path.exists() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{}/stat", rec.pid);
+        let Ok(stat) = fs::read_to_string(&stat_path) else {
+            return false;
+        };
+        // In `/proc/<pid>/stat`, field 2 `(comm)` can contain spaces or `)`,
+        // so locate the last `')'` and inspect the immediately following state char.
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let Some(state) = stat[rparen + 1..].trim_start().chars().next() else {
+            return false;
+        };
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 /// Errors returned by [`GpuBrokerManager`].
@@ -485,7 +559,14 @@ fn validate_pci_bus_location(bus: &str) -> bool {
         && u8::from_str_radix(func, 16).is_ok()
 }
 
-fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, GpuBrokerError> {
+/// Format one `--nvidia-gpu` flag value matching `rvisor-warden` / `SandboxGpus` syntax:
+/// `minor=<n>,id=<id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=...][,vram=...][,model=...][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>]`.
+pub fn format_nvidia_gpu_spec(
+    gpu: &NvidiaGpu,
+    slot: &GpuSlotKey,
+    guest_uuid: Option<GpuUuid>,
+    guest_pci: Option<&str>,
+) -> Result<String, GpuBrokerError> {
     if gpu.device.minor >= 255 {
         return Err(GpuBrokerError::MissingGpuMetadata {
             minor: gpu.device.minor,
@@ -496,6 +577,14 @@ fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, 
         return Err(GpuBrokerError::MissingGpuMetadata {
             minor: gpu.device.minor,
             field: "pci",
+        });
+    }
+    if let Some(gp) = guest_pci
+        && (gp.is_empty() || !validate_pci_bus_location(gp))
+    {
+        return Err(GpuBrokerError::MissingGpuMetadata {
+            minor: gpu.device.minor,
+            field: "guest-pci",
         });
     }
     let rm_gpu_id = gpu.rm_gpu_id.unwrap_or(gpu.device.minor);
@@ -516,7 +605,20 @@ fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, 
         let sanitized = gpu.model.replace(',', " ");
         spec.push_str(&format!(",model={sanitized}"));
     }
+    if let Some(gu) = guest_uuid {
+        spec.push_str(&format!(",guest-uuid={gu}"));
+    }
+    if let Some(gp) = guest_pci {
+        spec.push_str(&format!(",guest-pci={gp}"));
+    }
+    if let (Some(gi), Some(ci)) = (slot.mig_gi_id, slot.mig_ci_id) {
+        spec.push_str(&format!(",mig={gi}:{ci}"));
+    }
     Ok(spec)
+}
+
+fn format_nvidia_gpu_flag(gpu: &NvidiaGpu, slot: &GpuSlotKey) -> Result<String, GpuBrokerError> {
+    format_nvidia_gpu_spec(gpu, slot, None, None)
 }
 
 fn device_rules_for_nodes(nodes: &[DeviceNode]) -> Vec<DeviceRule> {
@@ -609,6 +711,29 @@ impl GpuBrokerManager {
         &self.config
     }
 
+    /// Alias for [`Self::prepare_and_spawn`] matching the supervisor lifecycle naming.
+    pub fn spawn_for_job(
+        &self,
+        job_id: JobId,
+        slots: &[GpuSlotKey],
+    ) -> Result<GpuBrokerHandle, GpuBrokerError> {
+        self.prepare_and_spawn(job_id, slots)
+    }
+
+    /// Cleanly stop/clean up any previous confined broker for `job_id` (waiting for
+    /// child exit and cgroup teardown) and spawn a fresh confined broker for `slots`.
+    ///
+    /// Used when a warden launch fails before `Ready` so a retry always attaches to a
+    /// freshly initialized broker.
+    pub fn restart_for_job(
+        &self,
+        job_id: JobId,
+        slots: &[GpuSlotKey],
+    ) -> Result<GpuBrokerHandle, GpuBrokerError> {
+        let _ = self.cleanup_job(job_id)?;
+        self.prepare_and_spawn(job_id, slots)
+    }
+
     /// Resolve host GPU inventory, create a per-job device cgroup, spawn an unprivileged
     /// `gpuio` broker inside it, wait for `READY`, persist its state, and return the handle
     /// plus exact `#489` [`WardenGpuFlags`].
@@ -628,55 +753,62 @@ impl GpuBrokerManager {
             host_gpu_inventory(&self.config.sysfs_root).map_err(GpuBrokerError::InventoryRead)?;
 
         let socket_path = self.socket_path(job_id);
-        let (device_nodes, warden_flags) = if let Some(ref mut nv) = inventory.nvidia {
-            check_nvidia_gpu_errors(nv, slots)?;
-            // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
-            let _ = nv.populate_driver_details();
+        let (device_nodes, warden_flags, is_checkpointable) =
+            if let Some(ref mut nv) = inventory.nvidia {
+                check_nvidia_gpu_errors(nv, slots)?;
+                // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
+                let _ = nv.populate_driver_details();
 
-            let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
-            let nodes = nv
-                .broker_nodes(slots)
-                .map_err(GpuBrokerError::BrokerNodes)?;
+                let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
+                let nodes = nv
+                    .broker_nodes(slots)
+                    .map_err(GpuBrokerError::BrokerNodes)?;
 
-            let mut seen_minors = HashSet::new();
-            let mut nvidia_gpus = Vec::new();
-            for slot in slots {
-                if !seen_minors.insert(slot.host_minor) {
-                    continue;
+                let mut seen_minors = HashSet::new();
+                let mut nvidia_gpus = Vec::new();
+                for slot in slots {
+                    if !seen_minors.insert(slot.host_minor) {
+                        continue;
+                    }
+                    let gpu = nv
+                        .gpus
+                        .iter()
+                        .find(|g| g.device.minor == slot.host_minor)
+                        .ok_or_else(|| {
+                            GpuBrokerError::BrokerNodes(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("no GPU with minor {}", slot.host_minor),
+                            ))
+                        })?;
+                    nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
                 }
-                let gpu = nv
-                    .gpus
-                    .iter()
-                    .find(|g| g.device.minor == slot.host_minor)
-                    .ok_or_else(|| {
-                        GpuBrokerError::BrokerNodes(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("no GPU with minor {}", slot.host_minor),
-                        ))
-                    })?;
-                nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
-            }
 
-            let flags = WardenGpuFlags {
-                broker_socket: socket_path.clone(),
-                nvidia_driver: Some(driver_profile),
-                nvidia_gpus,
-                nvidia_dev_dir: None,
-                dxg_adapters: Vec::new(),
+                let is_checkpointable = slots
+                    .iter()
+                    .all(|s| s.mig_gi_id.is_none() && s.mig_ci_id.is_none());
+
+                let flags = WardenGpuFlags {
+                    broker_socket: socket_path.clone(),
+                    nvidia_driver: Some(driver_profile),
+                    nvidia_gpus,
+                    nvidia_dev_dir: None,
+                    nvidia_driver_layer: self.config.nvidia_driver_layer.clone(),
+                    dxg_adapters: Vec::new(),
+                };
+                (nodes, flags, is_checkpointable)
+            } else if let Some(dxg_node) = inventory.dxg {
+                let flags = WardenGpuFlags {
+                    broker_socket: socket_path.clone(),
+                    nvidia_driver: None,
+                    nvidia_gpus: Vec::new(),
+                    nvidia_dev_dir: None,
+                    nvidia_driver_layer: None,
+                    dxg_adapters: Vec::new(),
+                };
+                (vec![dxg_node], flags, false)
+            } else {
+                return Err(GpuBrokerError::NoGpuBackend);
             };
-            (nodes, flags)
-        } else if let Some(dxg_node) = inventory.dxg {
-            let flags = WardenGpuFlags {
-                broker_socket: socket_path.clone(),
-                nvidia_driver: None,
-                nvidia_gpus: Vec::new(),
-                nvidia_dev_dir: None,
-                dxg_adapters: Vec::new(),
-            };
-            (vec![dxg_node], flags)
-        } else {
-            return Err(GpuBrokerError::NoGpuBackend);
-        };
 
         let rules = device_rules_for_nodes(&device_nodes);
         let cgroup_name = cgroup_name_for_job(job_id);
@@ -769,6 +901,8 @@ impl GpuBrokerManager {
             socket_path,
             device_rules: rules,
             warden_flags,
+            is_checkpointable,
+            initial_gpu_bytes: 0,
         })
     }
 
@@ -842,6 +976,88 @@ impl GpuBrokerManager {
         }
     }
 
+    /// Detach tracked [`Child`] handles for `handed_over_jobs` without killing
+    /// the broker processes, removing their device cgroups, removing their
+    /// sockets, or deleting their persisted records.
+    ///
+    /// Called by the outgoing (blue) worker after live-upgrade handover commits
+    /// (`HandedOff`) so the running `gpuio` brokers stay alive inside their
+    /// device cgroups while ownership passes to the standby (green) worker.
+    ///
+    /// Returns the number of tracked active children detached.
+    pub fn release_handover_ownership(&self, handed_over_jobs: &HashSet<JobId>) -> usize {
+        let mut guard = self
+            .active_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut detached = 0usize;
+        for job_id in handed_over_jobs {
+            if let Some(child) = guard.remove(job_id) {
+                // Dropping `std::process::Child` in Rust detaches the handle without
+                // signalling or terminating the running broker process.
+                drop(child);
+                detached += 1;
+            }
+        }
+        detached
+    }
+
+    /// Adopt live handed-over GPU brokers on the standby (green) worker and
+    /// clean up any dead handed-over brokers or unreferenced orphans.
+    ///
+    /// Uses [`is_broker_alive`] for liveness verification.
+    pub fn adopt_handover_brokers(
+        &self,
+        handed_over_jobs: &HashSet<JobId>,
+    ) -> BrokerAdoptionReport {
+        self.adopt_handover_brokers_with_probe(handed_over_jobs, is_broker_alive)
+    }
+
+    /// Variant of [`Self::adopt_handover_brokers`] accepting a custom liveness probe.
+    pub fn adopt_handover_brokers_with_probe<F>(
+        &self,
+        handed_over_jobs: &HashSet<JobId>,
+        is_alive: F,
+    ) -> BrokerAdoptionReport
+    where
+        F: Fn(&PersistedGpuBrokerRecord) -> bool,
+    {
+        let records = match self.list_persisted_records() {
+            Ok(records) => records,
+            Err(err) => {
+                eprintln!(
+                    "rvisor-worker: failed to scan persisted gpuio brokers in {} during handover adoption: {err}",
+                    self.config.state_dir.display()
+                );
+                return BrokerAdoptionReport::default();
+            }
+        };
+
+        let mut report = BrokerAdoptionReport::default();
+        for rec in records {
+            if handed_over_jobs.contains(&rec.job_id) {
+                if is_alive(&rec) {
+                    report.adopted.push(AdoptedGpuBroker {
+                        job_id: rec.job_id,
+                        pid: rec.pid,
+                        cgroup_path: rec.cgroup_path,
+                        socket_path: rec.socket_path,
+                    });
+                } else {
+                    report.dead_cleaned.push(self.cleanup_persisted_record(rec));
+                }
+            } else {
+                report
+                    .orphans_cleaned
+                    .push(self.cleanup_persisted_record(rec));
+            }
+        }
+        report.adopted.sort_by_key(|a| a.job_id);
+        report.dead_cleaned.sort_by_key(|o| o.job_id);
+        report.orphans_cleaned.sort_by_key(|o| o.job_id);
+        report
+    }
+
     /// Scan persisted broker records under `state_dir` after a worker restart and tear down
     /// every broker whose `JobId` is NOT in `reattached_jobs`.
     pub fn reconcile_orphaned_brokers(
@@ -864,56 +1080,60 @@ impl GpuBrokerManager {
             if reattached_jobs.contains(&rec.job_id) {
                 continue;
             }
-            let child = self
-                .active_children
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&rec.job_id);
-            let mut errors = Vec::new();
-            let cg = self.cgroup_factory.adopt(rec.cgroup_path.clone());
-            if let Err(err) = cg.kill()
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("cgroup.kill: {err}"));
-            }
-            if let Some(mut c) = child {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            if let Err(err) = cg.remove()
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("cgroup.remove: {err}"));
-            }
-            if let Err(err) = fs::remove_file(&rec.socket_path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("remove socket: {err}"));
-            }
-            if let Err(err) = self.remove_record_file(rec.job_id)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("remove record: {err}"));
-            }
-            let error = if errors.is_empty() {
-                None
-            } else {
-                let msg = errors.join("; ");
-                eprintln!(
-                    "rvisor-worker: orphan gpuio broker cleanup error for {:?}: {msg}",
-                    rec.job_id
-                );
-                Some(msg)
-            };
-            outcomes.push(OrphanCleanupOutcome {
-                job_id: rec.job_id,
-                cgroup_path: rec.cgroup_path,
-                socket_path: rec.socket_path,
-                error,
-            });
+            outcomes.push(self.cleanup_persisted_record(rec));
         }
         outcomes.sort_by_key(|o| o.job_id);
         outcomes
+    }
+
+    fn cleanup_persisted_record(&self, rec: PersistedGpuBrokerRecord) -> OrphanCleanupOutcome {
+        let child = self
+            .active_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rec.job_id);
+        let mut errors = Vec::new();
+        let cg = self.cgroup_factory.adopt(rec.cgroup_path.clone());
+        if let Err(err) = cg.kill()
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("cgroup.kill: {err}"));
+        }
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Err(err) = cg.remove()
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("cgroup.remove: {err}"));
+        }
+        if let Err(err) = fs::remove_file(&rec.socket_path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("remove socket: {err}"));
+        }
+        if let Err(err) = self.remove_record_file(rec.job_id)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(format!("remove record: {err}"));
+        }
+        let error = if errors.is_empty() {
+            None
+        } else {
+            let msg = errors.join("; ");
+            eprintln!(
+                "rvisor-worker: orphan gpuio broker cleanup error for {:?}: {msg}",
+                rec.job_id
+            );
+            Some(msg)
+        };
+        OrphanCleanupOutcome {
+            job_id: rec.job_id,
+            cgroup_path: rec.cgroup_path,
+            socket_path: rec.socket_path,
+            error,
+        }
     }
 
     /// Read all currently persisted broker records under `state_dir`.
@@ -1157,5 +1377,102 @@ fn wait_for_broker_ready(child: &mut Child, timeout: Duration) -> Result<(), Gpu
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_warden_gpu::inventory::parse_gpu_uuid;
+    use rvisor_warden_gpu::sandbox::{GpuFlags, SandboxDevices};
+
+    fn sample_gpu(minor: u32, uuid: GpuUuid) -> NvidiaGpu {
+        NvidiaGpu {
+            bus_location: "0000:01:00.0".into(),
+            model: "NVIDIA H100 80GB HBM3".into(),
+            uuid: Some(uuid),
+            pci_vendor_id: Some(0x10de),
+            pci_device_id: Some(0x2330),
+            pci_subsystem_vendor_id: None,
+            pci_subsystem_device_id: None,
+            vram_bytes: Some(80 * 1024 * 1024 * 1024),
+            rm_gpu_id: Some(0x100),
+            excluded: false,
+            device: DeviceNode {
+                path: PathBuf::from(format!("/dev/nvidia{minor}")),
+                major: 195,
+                minor,
+                present: true,
+            },
+            caps: Vec::new(),
+            mig_slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn warden_gpu_flags_format_mig_guest_identity_and_driver_layer() {
+        let host_uuid = parse_gpu_uuid("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let guest_uuid = parse_gpu_uuid("GPU-a1a2a3a4-a5a6-a7a8-a9aa-abacadaeafb0").unwrap();
+        let gpu = sample_gpu(0, host_uuid);
+        let mig_slot = GpuSlotKey::mig_slice(0, host_uuid, 2, 1);
+
+        let spec = format_nvidia_gpu_spec(&gpu, &mig_slot, Some(guest_uuid), Some("0000:00:04.0"))
+            .expect("format mig spec");
+        assert!(spec.contains("pci=0000:01:00.0"), "{spec}");
+        assert!(
+            spec.contains("guest-uuid=GPU-a1a2a3a4-a5a6-a7a8-a9aa-abacadaeafb0"),
+            "{spec}"
+        );
+        assert!(spec.contains("guest-pci=0000:00:04.0"), "{spec}");
+        assert!(spec.contains("mig=2:1"), "{spec}");
+
+        let flags = WardenGpuFlags {
+            broker_socket: PathBuf::from("/run/rvisor/gpuio.sock"),
+            nvidia_driver: Some("580.196.11".into()),
+            nvidia_gpus: vec![spec],
+            nvidia_dev_dir: None,
+            nvidia_driver_layer: Some(PathBuf::from("/var/lib/rvisor/nvidia-580")),
+            dxg_adapters: Vec::new(),
+        };
+        let args = flags.to_args();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--nvidia-driver-layer" && w[1] == "/var/lib/rvisor/nvidia-580"),
+            "missing --nvidia-driver-layer in {args:?}"
+        );
+
+        let mut parsed = GpuFlags::default();
+        for pair in args.as_chunks::<2>().0 {
+            parsed.set(&pair[0], pair[1].clone()).unwrap();
+        }
+        let resolved = parsed.resolve().unwrap().unwrap();
+        assert_eq!(
+            resolved.driver_layer(),
+            Some(Path::new("/var/lib/rvisor/nvidia-580"))
+        );
+        let SandboxDevices::Nvidia { gpus, .. } = resolved.devices else {
+            panic!("expected NVIDIA devices");
+        };
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].guest_uuid, Some(guest_uuid));
+        let gp = gpus[0].guest_pci.expect("guest_pci");
+        assert_eq!((gp.domain, gp.bus, gp.slot, gp.function), (0, 0, 4, 0));
+        let mig = gpus[0].mig_slice.as_ref().expect("mig_slice");
+        assert_eq!((mig.gi_id, mig.ci_id), (2, 1));
+    }
+
+    #[test]
+    fn format_nvidia_gpu_spec_rejects_malformed_guest_pci() {
+        let host_uuid = parse_gpu_uuid("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+        let gpu = sample_gpu(0, host_uuid);
+        let slot = GpuSlotKey::whole_gpu(0, host_uuid);
+        let err = format_nvidia_gpu_spec(&gpu, &slot, None, Some("not-a-pci")).unwrap_err();
+        assert!(matches!(
+            err,
+            GpuBrokerError::MissingGpuMetadata {
+                field: "guest-pci",
+                ..
+            }
+        ));
     }
 }

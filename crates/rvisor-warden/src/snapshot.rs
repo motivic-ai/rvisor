@@ -6,6 +6,7 @@
 //! `rvisor_blob::FamilyArenaStore`, and `rvisor_worker_pager::PagerClientBlobStore`
 //! over shared-memory `rvisor-ring` IPC.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -13,10 +14,15 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use rvisor_blob::{BlobId, BlobStore};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
 use rvisor_kernel_core::Platform;
+use rvisor_kernel_core::kind::{AddressSpace, FsContext};
+use rvisor_kernel_fs::FdTable;
 use rvisor_kernel_mm::MmManager;
-use rvisor_kernel_sys::VcpuRegistry;
-use rvisor_kernel_table::QuiescenceDomain;
-use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_sys::{Kernel, VcpuRegistry};
+use rvisor_kernel_table::{Handle, QuiescenceDomain};
+use rvisor_kernel_task::{
+    ClockOffsets, StopTheWorldCoordinator, TaskResourceIds, TaskTables,
+    ThreadGroupLifecycleSnapshot,
+};
 use rvisor_protocol::JobId;
 use rvisor_warden_data::{DataSessionSnapshot, LeaseGuardian, RestoredDataSession};
 use rvisor_warden_snapshot::{
@@ -27,7 +33,10 @@ use rvisor_warden_snapshot::{
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
-use crate::fs_mount::{FsSnapshotGuard, WardenDataFile};
+use crate::fs_mount::{
+    CONSOLE_FDS_KIND, CONSOLE_FDS_MOUNT_PATH, FsSnapshotGuard, PROC_META_KIND,
+    PROC_META_MOUNT_PATH, RVFS_FS_KIND, RVFS_MOUNT_PATH, RVPT_TABLE_NAME, WardenDataFile,
+};
 use crate::vdso::GuestVdso;
 
 /// Outcome of applying M3 clone hygiene to a sandbox's `/run/rvisor/data` state.
@@ -129,6 +138,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) tasks: Arc<TaskTables>,
     pub(crate) quiescence: Arc<QuiescenceDomain>,
     pub(crate) mm: Weak<MmManager<P>>,
+    pub(crate) kernel: Weak<Kernel>,
     pub(crate) as_raw_id: u64,
     pub(crate) vcpus: Arc<VcpuRegistry>,
     pub(crate) stw: StopTheWorldCoordinator,
@@ -160,13 +170,15 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         if options.guest_cpu.is_none() {
             options.guest_cpu = self.guest_cpu;
         }
+        options.allow_multitask_capture = true;
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1 (STW): acquire read gate, upgrade Weak<MmManager>, pause guest,
-        // verify live task count and resolve its current AddressSpace *under STW*
-        // (preventing races with concurrent exit or `execve` AS swap), write-protect
-        // & freeze extents, capture live task regs/FP/restart state, resume guest
-        // immediately, then drop `mm` and `gate` before hashing/uploading.
+        // resolve all live AddressSpaces *under STW* (preventing races with concurrent
+        // exit, clone/fork, or `execve` AS swaps), write-protect & freeze extents,
+        // capture `RVPT0001` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
+        // `/run/rvisor` guestfs state, resume guest immediately, then drop `mm` and
+        // `gate` before hashing/uploading.
         let (frozen, _commit) = 'phase1: {
             if self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
@@ -179,7 +191,9 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 return Err(WardenError::SandboxExited);
             };
             let commit = self.commit_gate.read().unwrap_or_else(|e| e.into_inner());
-            check_live_tasks(self.tasks.alive_tasks().len())?;
+            if self.tasks.alive_tasks().is_empty() {
+                return Err(WardenError::SandboxExited);
+            }
             let input = CaptureInput {
                 tasks: &self.tasks,
                 stw: &self.stw,
@@ -195,6 +209,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let caller_supplied_guestfs = options.guestfs_state.is_some();
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;
+            let mut as_handle_to_raw_id: HashMap<Handle<AddressSpace>, u32> = HashMap::new();
             let capture_parts = options.parts;
             let res = SnapshotEngine::prepare_snapshot_stopped_with(
                 &input,
@@ -204,57 +219,202 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 || {
                     self.fs_guard.check_for_parts(capture_parts)?;
                     let alive = self.tasks.alive_tasks();
-                    if let Err(err) = check_live_tasks(alive.len()) {
-                        stw_err = Some(err);
+                    if alive.is_empty() {
+                        stw_err = Some(WardenError::SandboxExited);
                         return Err(SnapshotError::InvalidArgument(
-                            "sandbox live task count changed before STW".into(),
+                            "sandbox exited before STW".into(),
                         ));
                     }
                     let thread = self.quiescence.register();
-                    let Some(handles) = self.tasks.task_handles(&thread, alive[0]) else {
-                        stw_err = Some(WardenError::SandboxExited);
-                        return Err(SnapshotError::InvalidArgument(
-                            "sandbox task exited before STW".into(),
-                        ));
-                    };
-                    if !handles.address_space.is_valid() {
+                    let init_tg = self.tasks.init_thread_group();
+                    let mut spaces: Vec<(u64, Handle<AddressSpace>)> = Vec::new();
+                    let base_raw = (self.as_raw_id & u64::from(u32::MAX)).max(1) as u32;
+                    let mut next_raw = base_raw.saturating_add(1);
+
+                    // Put the init thread group's address space first under `base_raw` so
+                    // single-space delta lineage stays stable across snapshots.
+                    for &task_h in &alive {
+                        let Some(meta) = self.tasks.task_meta(&thread, task_h) else {
+                            continue;
+                        };
+                        if meta.thread_group != init_tg {
+                            continue;
+                        }
+                        if let Some(handles) = self.tasks.task_handles(&thread, task_h)
+                            && handles.address_space.is_valid()
+                            && let std::collections::hash_map::Entry::Vacant(e) =
+                                as_handle_to_raw_id.entry(handles.address_space)
+                        {
+                            e.insert(base_raw);
+                            spaces.push((u64::from(base_raw), handles.address_space));
+                            break;
+                        }
+                    }
+
+                    for &task_h in &alive {
+                        let Some(handles) = self.tasks.task_handles(&thread, task_h) else {
+                            continue;
+                        };
+                        if !handles.address_space.is_valid() {
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            as_handle_to_raw_id.entry(handles.address_space)
+                        {
+                            let raw_id = if spaces.is_empty() {
+                                base_raw
+                            } else {
+                                let id = next_raw;
+                                next_raw = next_raw.saturating_add(1);
+                                id
+                            };
+                            e.insert(raw_id);
+                            spaces.push((u64::from(raw_id), handles.address_space));
+                        }
+                    }
+
+                    if spaces.is_empty() {
                         stw_err = Some(WardenError::SandboxExited);
                         return Err(SnapshotError::InvalidArgument(
                             "sandbox address space released before STW".into(),
                         ));
                     }
-                    Ok(vec![(self.as_raw_id, handles.address_space)])
+                    Ok(spaces)
                 },
             );
             let (mut frozen, stopped) = match res {
                 Ok(pair) => pair,
                 Err(err) => return Err(stw_err.unwrap_or(WardenError::Snapshot(err))),
             };
-            if !caller_supplied_guestfs {
-                match self.fs_guard.capture_guestfs_state(&self.tasks) {
-                    Ok(guestfs_state) => frozen.set_guestfs_state(guestfs_state),
-                    Err(err) => {
-                        let _ = stopped.resume();
-                        return Err(WardenError::Snapshot(err));
-                    }
+
+            // Capture `RVPT0001` (multi-thread/multi-process task tree) and `RVFS0001`
+            // (mutable TmpFs + FsContexts + FdTables + pipes/eventfd/epoll + console FDs +
+            // `/proc/<tgid>` metadata) while the world is still stopped under STW.
+            let stw_capture_res: Result<(), SnapshotError> = (|| {
+                let thread = self.quiescence.register();
+                let kernel_opt = self.kernel.upgrade();
+
+                let mut fs_ctx_to_id: HashMap<Handle<FsContext>, u32> = HashMap::new();
+                let mut fs_contexts: Vec<(u32, Handle<FsContext>)> = Vec::new();
+                let mut next_ctx_id: u32 = 1;
+
+                let mut fd_ptr_to_id: HashMap<usize, u32> = HashMap::new();
+                let mut fd_tables_owned: Vec<(u32, Arc<FdTable>)> = Vec::new();
+                let mut next_ft_id: u32 = 1;
+
+                let task_tree = self
+                    .tasks
+                    .capture_task_tree_snapshot_stopped(&thread, |task_h, handles| {
+                        let address_space_id = as_handle_to_raw_id
+                            .get(&handles.address_space)
+                            .copied()
+                            .unwrap_or(0);
+                        let fs_context_id = if handles.fs_context.is_valid() {
+                            *fs_ctx_to_id.entry(handles.fs_context).or_insert_with(|| {
+                                let id = next_ctx_id;
+                                next_ctx_id += 1;
+                                fs_contexts.push((id, handles.fs_context));
+                                id
+                            })
+                        } else {
+                            0
+                        };
+                        let fd_table_id = kernel_opt
+                            .as_ref()
+                            .and_then(|k| k.task_fd_table(task_h))
+                            .map_or(0, |ft| {
+                                let ptr = Arc::as_ptr(&ft) as usize;
+                                *fd_ptr_to_id.entry(ptr).or_insert_with(|| {
+                                    let id = next_ft_id;
+                                    next_ft_id += 1;
+                                    fd_tables_owned.push((id, ft));
+                                    id
+                                })
+                            });
+                        TaskResourceIds {
+                            address_space_id,
+                            fs_context_id,
+                            fd_table_id,
+                        }
+                    })
+                    .map_err(|err| {
+                        SnapshotError::InvalidArgument(format!(
+                            "live snapshot RVPT0001 capture failed: {err}"
+                        ))
+                    })?;
+
+                let live_tgids: Vec<u32> = task_tree
+                    .thread_groups
+                    .iter()
+                    .filter(|tg| matches!(tg.lifecycle, ThreadGroupLifecycleSnapshot::Alive))
+                    .map(|tg| tg.tgid)
+                    .collect();
+
+                let fd_table_refs: Vec<(u32, &FdTable)> = fd_tables_owned
+                    .iter()
+                    .map(|(id, ft)| (*id, ft.as_ref()))
+                    .collect();
+
+                if capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::FILESYSTEM)
+                    && let Some(vfs_blobs) = self.fs_guard.capture_vfs_and_proc_state(
+                        &fs_contexts,
+                        &fd_table_refs,
+                        &live_tgids,
+                        capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
+                    )?
+                {
+                    frozen.push_fs_root_blob(
+                        RVFS_MOUNT_PATH,
+                        RVFS_FS_KIND,
+                        0,
+                        vfs_blobs.rvfs_bytes,
+                    );
+                    frozen.push_fs_root_blob(
+                        CONSOLE_FDS_MOUNT_PATH,
+                        CONSOLE_FDS_KIND,
+                        0,
+                        vfs_blobs.console_fds_bytes,
+                    );
+                    frozen.push_fs_root_blob(
+                        PROC_META_MOUNT_PATH,
+                        PROC_META_KIND,
+                        0,
+                        vfs_blobs.proc_meta_bytes,
+                    );
                 }
+
+                frozen.push_raw_table_blob(RVPT_TABLE_NAME, 0, 1, 0, task_tree.encode());
+
+                if !caller_supplied_guestfs {
+                    let guestfs_state = self.fs_guard.capture_guestfs_state(&self.tasks)?;
+                    frozen.set_guestfs_state(guestfs_state);
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = stw_capture_res {
+                let _ = stopped.resume();
+                return Err(WardenError::Snapshot(err));
             }
+
             let Some(end) = end else {
                 let _ = stopped.resume();
-                check_live_tasks(frozen.live_tasks_count())?;
                 break 'phase1 (frozen, commit);
             };
             // Ending modes: the world stays stopped through the commit, and the guest is
             // killed before it resumes, so it never runs past the captured point.
-            check_live_tasks(frozen.live_tasks_count())?;
             let committed = frozen.commit_to_store(store)?;
             *lineage_guard = committed.lineage.clone();
             if end(&committed) {
                 let thread = self.quiescence.register();
-                let tg = self.tasks.init_thread_group();
-                let _ = self
-                    .tasks
-                    .queue_group_signal(tg, SIGKILL, SigInfo::default(), &thread);
+                if let Some(k) = self.kernel.upgrade() {
+                    k.kill_all(&thread);
+                } else {
+                    let tg = self.tasks.init_thread_group();
+                    let _ = self
+                        .tasks
+                        .queue_group_signal(tg, SIGKILL, SigInfo::default(), &thread);
+                }
             }
             drop(stopped);
             return Ok(committed);
@@ -265,14 +425,6 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         let committed = frozen.commit_to_store(store)?;
         *lineage_guard = committed.lineage.clone();
         Ok(committed)
-    }
-}
-
-fn check_live_tasks(count: usize) -> Result<(), WardenError> {
-    match count {
-        0 => Err(WardenError::SandboxExited),
-        1 => Ok(()),
-        _ => Err(multi_task_unsupported()),
     }
 }
 
@@ -326,15 +478,6 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
     fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
         self.guest_cpu
     }
-}
-
-/// Capture freezes one address space and restore resumes one task, so a
-/// sandbox with several tasks would be described wrongly (multi-process
-/// snapshot is M3 work).
-pub(crate) fn multi_task_unsupported() -> WardenError {
-    WardenError::Snapshot(SnapshotError::InvalidArgument(
-        "live snapshot of a sandbox with more than one task is not supported yet".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -516,6 +659,7 @@ mod tests {
                 tasks,
                 quiescence: Arc::clone(&q),
                 mm: Arc::downgrade(&mm),
+                kernel: Weak::new(),
                 as_raw_id: 1,
                 vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
                 stw: StopTheWorldCoordinator::new(),
@@ -595,6 +739,7 @@ mod tests {
                 tasks,
                 quiescence: Arc::clone(&q),
                 mm: Arc::downgrade(&mm),
+                kernel: Weak::new(),
                 as_raw_id: 1,
                 vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
                 stw: StopTheWorldCoordinator::new(),

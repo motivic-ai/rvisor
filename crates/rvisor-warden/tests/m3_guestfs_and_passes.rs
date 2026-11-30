@@ -1307,12 +1307,24 @@ mod linux_x86_64 {
         a.cmp_rax_imm32(0);
         a.jl(lbl_fail);
 
-        a.mov_imm64(0, SYS_CLOSE);
+        // Step 4C: modified TmpFs is now captured via `RVFS0001`, so hold an
+        // advisory file lock (`flock(fd, LOCK_EX | LOCK_NB)`) to exercise the
+        // permanent `FsSnapshotGuard` refusal path (advisory locks are not
+        // captured in `RVFS0001`).
+        const SYS_FLOCK: u64 = 73;
+        const LOCK_EX_NB: u64 = 6; // LOCK_EX (2) | LOCK_NB (4)
+        a.mov_imm64(0, SYS_FLOCK);
         a.mov_rr(7, 12);
+        a.mov_imm64(6, LOCK_EX_NB);
         a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
 
         a.emit_write_rodata(b"TMPFS_MUTATED\n");
         a.emit_nanosleep_ms(5_000);
+        a.mov_imm64(0, SYS_CLOSE);
+        a.mov_rr(7, 12);
+        a.syscall();
         a.emit_exit(0);
 
         a.bind(lbl_fail);

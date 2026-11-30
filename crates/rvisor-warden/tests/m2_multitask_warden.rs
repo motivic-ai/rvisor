@@ -16,10 +16,9 @@ use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_kernel_abi::signal::SIGKILL;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{HostArch, JobId};
-use rvisor_warden::error::WardenError;
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
-use rvisor_warden_snapshot::{CaptureOptions, SnapshotError};
+use rvisor_warden_snapshot::CaptureOptions;
 
 const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
     HostArch::X86_64
@@ -158,10 +157,10 @@ fn warden_runs_threads_and_forked_processes_leak_free() {
 }
 
 /// A live snapshot of a multi-task guest (two threads blocked in `futex`, a
-/// spinning child process, a parent in `wait4`) is refused before stop-the-world
-/// instead of describing only init's address space (multi-process snapshot is
-/// M3 work). The guest keeps running and dies cleanly. Stop-the-world parking
-/// of every task is covered by `live_*_stw_parks_every_task` in kernel-sys.
+/// spinning child process, a parent in `wait4`) succeeds via `RVPT0001`
+/// (Step 4C lifted the M2 single-task refusal) without hanging. The guest
+/// keeps running and dies cleanly. Stop-the-world parking of every task is
+/// covered by `live_*_stw_parks_every_task` in kernel-sys.
 #[test]
 fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
     let dir = TempDir::new();
@@ -176,20 +175,23 @@ fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
     let store: Arc<dyn BlobStore> =
         Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open LocalDirStore"));
     let started = Instant::now();
-    let res = sb.snapshot_live(
-        &store,
-        CaptureOptions::durable_full(JobId::new(9, 1), HOST_ARCH),
-    );
+    // Step 4C: live snapshots now capture multi-task sandboxes via `RVPT0001`
+    // in `manifest.table_entries` rather than refusing >1 live task.
+    let committed = sb
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(9, 1), HOST_ARCH),
+        )
+        .expect("Step 4C captures multi-task sandbox via RVPT0001");
     assert!(started.elapsed() < Duration::from_secs(20));
-    match res {
-        Err(WardenError::Snapshot(SnapshotError::InvalidArgument(msg))) => {
-            assert!(msg.contains("more than one task"), "{msg}")
-        }
-        other => panic!(
-            "expected the multi-task refusal, got {:?}",
-            other.map(|_| ())
-        ),
-    }
+    assert!(
+        committed
+            .manifest
+            .table_entries
+            .iter()
+            .any(|t| t.table_name == "task_tables_rvpt0001"),
+        "expected RVPT0001 table entry in manifest"
+    );
 
     sb.send_sigkill().expect("SIGKILL");
     let done = sb

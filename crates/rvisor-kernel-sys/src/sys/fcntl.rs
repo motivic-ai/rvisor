@@ -51,6 +51,18 @@ fn encode_status_flags_for_arch(arch: ArchKind, flags: OpenFlags) -> u32 {
     out
 }
 
+fn decode_setfl_flags_for_arch(arch: ArchKind, raw: u32) -> OpenFlags {
+    let mut out = raw & (O_APPEND | O_NONBLOCK);
+    let arch_direct = match arch {
+        ArchKind::Arm64 => rvisor_kernel_abi::arm64::O_DIRECT,
+        ArchKind::X86_64 => rvisor_kernel_abi::x86_64::O_DIRECT,
+    };
+    if (raw & arch_direct) != 0 {
+        out |= rvisor_kernel_fs::O_DIRECT;
+    }
+    OpenFlags::from_bits(out)
+}
+
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let (vfs, fd_table) = match require_vfs(ctx) {
         Ok(v) => v,
@@ -101,6 +113,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             }
         }
         F_SETFL => {
+            let decoded = decode_setfl_flags_for_arch(ctx.arch(), arg as u32);
             let pinned = match fd_table.get_and_pin(ctx.thread, vfs.file_table(), fd) {
                 Ok(p) => p,
                 Err(err) => return err.into(),
@@ -109,11 +122,9 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 let pin = ctx.thread.pin();
                 match vfs.file_table().status_flags(&pin, pinned.handle()) {
                     Some(cur) if cur.contains(OpenFlags::PATH) => Err(Errno::EBADF),
-                    Some(_) => vfs.file_table().set_status_flags(
-                        &pin,
-                        pinned.handle(),
-                        OpenFlags::from_bits(arg as u32),
-                    ),
+                    Some(_) => vfs
+                        .file_table()
+                        .set_status_flags(&pin, pinned.handle(), decoded),
                     None => Err(Errno::EBADF),
                 }
             };

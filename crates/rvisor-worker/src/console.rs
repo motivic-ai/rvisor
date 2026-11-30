@@ -139,6 +139,10 @@ impl Console {
         self.lock().eof = true;
         self.drained.notify_all();
     }
+
+    fn clear_eof(&self) {
+        self.lock().eof = false;
+    }
 }
 
 enum Cmd {
@@ -456,6 +460,14 @@ impl EventLoop {
                 } => {
                     let id = self.chan_for(&console);
                     let registry = self.poll.registry();
+                    if let Some(chan) = self.chans.get_mut(&id) {
+                        if let Some(mut old_stdout) = chan.stdout.take() {
+                            let _ = registry.deregister(&mut old_stdout);
+                        }
+                        if let Some(mut old_stdin) = chan.stdin.take() {
+                            let _ = registry.deregister(&mut old_stdin);
+                        }
+                    }
                     if registry
                         .register(&mut stdout, stdout_token(id), Interest::READABLE)
                         .is_err()
@@ -467,6 +479,7 @@ impl EventLoop {
                         self.gc(id);
                         continue;
                     }
+                    console.clear_eof();
                     let chan = self.chans.get_mut(&id).expect("chan");
                     chan.stdout = Some(stdout);
                     chan.stdin = Some(stdin);

@@ -4,12 +4,12 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::{FdTable, FileKind, OpenFlags, PollEvents, SeekFrom, Vfs};
 use rvisor_kernel_table::RegisteredThread;
 
-use crate::sys::_fs::{file_info, offset_from_arg, tri};
+use crate::sys::_fs::{clamp_write_rlimit_fsize, file_info, offset_from_arg, tri};
 use crate::sys::_sock::{
     MAX_RW_COUNT, fd_from_arg, is_fd_nonblock, queue_sigpipe, require_vfs, retry_fd_blocking,
     wait_for_fd_readiness,
 };
-use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
+use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "splice";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(76);
@@ -80,10 +80,14 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         tri!(vfs.lseek(ctx.thread, fd_table, fd_in, SeekFrom::Current(0)));
         let mut raw = [0u8; 8];
         tri!(ctx.copy_in(off_in_ptr, &mut raw));
-        Some(tri!(offset_from_arg(u64::from_le_bytes(raw))))
-    } else if !in_is_pipe {
-        vfs.lseek(ctx.thread, fd_table, fd_in, SeekFrom::Current(0))
-            .ok()
+        let pos = tri!(offset_from_arg(u64::from_le_bytes(raw)));
+        if pos
+            .checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Errno::EINVAL.into();
+        }
+        Some(pos)
     } else {
         None
     };
@@ -92,7 +96,14 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         tri!(vfs.lseek(ctx.thread, fd_table, fd_out, SeekFrom::Current(0)));
         let mut raw = [0u8; 8];
         tri!(ctx.copy_in(off_out_ptr, &mut raw));
-        Some(tri!(offset_from_arg(u64::from_le_bytes(raw))))
+        let pos = tri!(offset_from_arg(u64::from_le_bytes(raw)));
+        if pos
+            .checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Errno::EINVAL.into();
+        }
+        Some(pos)
     } else {
         None
     };
@@ -104,25 +115,20 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     // Ensure `fd_out` has writable space before draining `fd_in`, and bound pipe outputs to
     // available free space so partial writes / interrupted waits never lose drained bytes.
     let out_space = if out_is_pipe {
-        loop {
-            match vfs.pipe_store().writable_bytes(out_info.meta.backend_id) {
-                Ok(space) if space > 0 => break space,
-                Ok(_) => {
-                    let nonblock = splice_nonblock
-                        || is_fd_nonblock(vfs, ctx.thread, fd_table, fd_out).unwrap_or(true);
-                    if nonblock {
-                        return Errno::EAGAIN.into();
-                    }
-                    if let Err(outcome) = wait_for_fd_readiness(ctx, fd_out, PollEvents::OUT) {
-                        return outcome;
-                    }
-                }
-                Err(Errno::EPIPE) => {
-                    queue_sigpipe(ctx);
-                    return Errno::EPIPE.into();
-                }
-                Err(err) => return err.into(),
+        let nonblock =
+            splice_nonblock || is_fd_nonblock(vfs, ctx.thread, fd_table, fd_out).unwrap_or(true);
+        match vfs
+            .pipe_store()
+            .wait_writable(out_info.meta.backend_id, 1, nonblock, ctx.owner, ctx.thread)
+        {
+            Ok(space) => space,
+            Err(Errno::EPIPE) => {
+                queue_sigpipe(ctx);
+                return Errno::EPIPE.into();
             }
+            Err(Errno::EINTR) => return RestartKind::Sys.into(),
+            Err(Errno::ERESTARTNOINTR) => return RestartKind::StopTheWorld.into(),
+            Err(err) => return err.into(),
         }
     } else {
         if in_pos.is_none() && out_pos.is_none() {
@@ -144,7 +150,12 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         SPLICE_CHUNK
     };
 
-    let want = len.min(SPLICE_CHUNK).min(out_space);
+    let mut want = len.min(SPLICE_CHUNK).min(out_space);
+    if !out_is_pipe {
+        want = tri!(clamp_write_rlimit_fsize(
+            ctx, vfs, fd_table, fd_out, out_pos, want
+        ));
+    }
     let mut buf = vec![0u8; want];
 
     let read_n = if let Some(pos) = in_pos {
@@ -223,11 +234,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
 
     if let Some(pos) = in_pos {
         let next = pos + written as u64;
-        if off_in_ptr != 0 {
-            tri!(ctx.copy_out(off_in_ptr, &next.to_le_bytes()));
-        } else {
-            let _ = vfs.lseek(ctx.thread, fd_table, fd_in, SeekFrom::Start(next));
-        }
+        tri!(ctx.copy_out(off_in_ptr, &next.to_le_bytes()));
     }
     if let Some(pos) = out_pos {
         let next = pos + written as u64;
