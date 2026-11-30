@@ -1396,3 +1396,156 @@ fn lock_discipline_rejects_held_kernel_lock_before_handover_io() {
         green_res.lock_checks_passed
     );
 }
+
+// ============================================================================
+// Test (f): Blue Waker Restoration on Pre-Commit Rollback
+// ============================================================================
+
+#[test]
+fn rollback_restores_and_pokes_blue_tx_and_timer_wakers() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut fx = LiveNetFixture::new(800);
+
+    let tx_wakes = Arc::new(AtomicUsize::new(0));
+    let timer_wakes = Arc::new(AtomicUsize::new(0));
+    let tx_wakes_cb = Arc::clone(&tx_wakes);
+    let timer_wakes_cb = Arc::clone(&timer_wakes);
+    fx.blue_state.net.set_tx_waker(Some(Arc::new(move || {
+        tx_wakes_cb.fetch_add(1, Ordering::SeqCst);
+    })));
+    fx.blue_state.net.set_timer_waker(Some(Arc::new(move || {
+        timer_wakes_cb.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    // Queue an outbound TCP segment on Blue without pumping so both `has_pending_tx()` and
+    // `next_timer_deadline_us().is_some()` are true entering handover.
+    let pending_wire = fx
+        .blue_state
+        .tls
+        .encrypt_app_data(fx.blue_tls_id, b"pending-across-rollback")
+        .expect("blue encrypt");
+    let (sent, _) = fx
+        .blue_state
+        .net
+        .stack()
+        .tcp_send(fx.blue_tcp, &pending_wire, next_now_us())
+        .expect("blue tcp_send");
+    assert_eq!(sent, pending_wire.len());
+    assert!(fx.blue_state.net.stack().has_pending_tx());
+    assert!(fx.blue_state.net.next_timer_deadline_us().is_some());
+
+    // Reset counters immediately before handover; `blue::prepare` clears both wakers and
+    // `thaw_on_rollback` must restore AND poke them since TX frames and timers are pending.
+    tx_wakes.store(0, Ordering::SeqCst);
+    timer_wakes.store(0, Ordering::SeqCst);
+
+    let (mut blue_tx, mut green_tx) = UnixSocketHandoverTransport::pair().expect("transport pair");
+    let blue_cfg = fx.make_blue_config(100);
+    let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
+    let mut blue_fence = LeaseFence::new(PlacementEpoch(9));
+    let mut green_fence = LeaseFence::new(PlacementEpoch(9));
+
+    let green_handle = thread::spawn(move || {
+        handover_net_green(
+            &mut green_tx,
+            &mut green_fence,
+            &CrashInjector::at(CrashPoint::GreenAfterUpgradeBeforeReady),
+            green_cfg,
+        )
+    });
+    let blue_res = handover_net_blue(
+        &mut fx.blue_state,
+        &mut blue_tx,
+        &mut blue_fence,
+        &CrashInjector::none(),
+        blue_cfg,
+    );
+    let green_res = green_handle.join().expect("green join");
+
+    assert!(blue_res.outcome.guest_owned_by_blue && !fx.blue_state.retired);
+    assert!(!fx.blue_state.quiesced);
+    assert!(!green_res.outcome.resumed && green_res.aborted);
+
+    // 1. Both wakers were poked during `thaw_on_rollback` for the already-pending TX & timer.
+    assert!(
+        tx_wakes.load(Ordering::SeqCst) >= 1,
+        "expected tx_waker to be poked on rollback when TX frames are pending"
+    );
+    assert!(
+        timer_wakes.load(Ordering::SeqCst) >= 1,
+        "expected timer_waker to be poked on rollback when TCP timers are armed"
+    );
+
+    // 2. Drain the pending segment so the peer receives it and the stack becomes quiescent.
+    let blue_nic = fx.blue_state.nic.as_mut().expect("blue NIC retained");
+    pump_until_quiescent(
+        &fx.switch,
+        fx.blue_state.net.stack(),
+        blue_nic,
+        &fx.peer_stack,
+        &mut fx.peer_nic,
+    );
+    let mut peer_buf = vec![0u8; pending_wire.len() + 64];
+    let (n, _) = fx
+        .peer_stack
+        .tcp_recv(fx.peer_tcp, &mut peer_buf, false, next_now_us())
+        .expect("peer recv pending");
+    assert_eq!(n, pending_wire.len());
+    fx.peer_tls.push_rx_ciphertext(&peer_buf[..n]);
+    assert_eq!(
+        fx.peer_tls.try_decrypt_next().expect("peer decrypt"),
+        Some(DecryptedRecord::ApplicationData(
+            b"pending-across-rollback".to_vec()
+        ))
+    );
+
+    // 3. Prove the restored wakers remain installed on `NetSubsystem` and actually fire on
+    //    subsequent live dataplane activity after rollback (no stalled `WardenShmNicPump`).
+    //    Flush any residual delayed-ACK timer so `park_timers()` parks at `None` (`u64::MAX`).
+    let _ = fx
+        .blue_state
+        .net
+        .stack()
+        .poll_timers(next_now_us() + 100_000);
+    let blue_nic = fx.blue_state.nic.as_mut().expect("blue NIC retained");
+    pump_until_quiescent(
+        &fx.switch,
+        fx.blue_state.net.stack(),
+        blue_nic,
+        &fx.peer_stack,
+        &mut fx.peer_nic,
+    );
+    tx_wakes.store(0, Ordering::SeqCst);
+    timer_wakes.store(0, Ordering::SeqCst);
+    assert_eq!(
+        fx.blue_state.net.park_timers(),
+        None,
+        "expected no armed TCP timers once quiescent"
+    );
+
+    let after_wire = fx
+        .blue_state
+        .tls
+        .encrypt_app_data(fx.blue_tls_id, b"post-rollback-waker-check")
+        .expect("blue encrypt after rollback");
+    let (sent2, _) = fx
+        .blue_state
+        .net
+        .stack()
+        .tcp_send(fx.blue_tcp, &after_wire, next_now_us())
+        .expect("blue tcp_send after rollback");
+    assert_eq!(sent2, after_wire.len());
+
+    // `process_nic_rx(&[])` invokes `NetSubsystem::maybe_wake_tx()` without expiring
+    // synthetic-clock timers, firing both the restored `tx_waker` and `timer_waker`.
+    fx.blue_state.net.process_nic_rx(&[]);
+    assert!(
+        tx_wakes.load(Ordering::SeqCst) >= 1,
+        "expected restored tx_waker to fire on post-rollback TX activity"
+    );
+    assert!(
+        timer_wakes.load(Ordering::SeqCst) >= 1,
+        "expected restored timer_waker to fire on post-rollback timer arming"
+    );
+}

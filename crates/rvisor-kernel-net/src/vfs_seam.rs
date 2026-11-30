@@ -556,9 +556,25 @@ impl NetSubsystem {
         *self.tx_waker.write().unwrap() = waker;
     }
 
+    /// Replace the TX waker callback, returning the previously installed waker if any.
+    pub fn swap_tx_waker(
+        &self,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        core::mem::replace(&mut *self.tx_waker.write().unwrap(), waker)
+    }
+
     /// Install or clear the callback that wakes a parked timer thread (see [`Self::park_timers`]).
     pub fn set_timer_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.timer_waker.write().unwrap() = waker;
+    }
+
+    /// Replace the timer waker callback, returning the previously installed waker if any.
+    pub fn swap_timer_waker(
+        &self,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        core::mem::replace(&mut *self.timer_waker.write().unwrap(), waker)
     }
 
     /// Earliest armed TCP timer, in [`Self::now_us`] time, or `None` when none is armed.

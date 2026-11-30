@@ -112,6 +112,29 @@ fn wipe_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// RAII byte buffer that zeroizes its contents on [`Drop`], guaranteeing raw
+/// serialized TLS secrets are wiped on every normal and early-error path.
+#[cfg(unix)]
+struct ZeroizeVec(Vec<u8>);
+
+#[cfg(unix)]
+impl ZeroizeVec {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ZeroizeVec {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
+
 #[cfg(unix)]
 fn check_no_held_locks(context: &str, counter: &mut usize) -> Result<(), HandoverError> {
     let held = held_lock_count();
@@ -387,6 +410,9 @@ pub fn handover_net_blue(
         state: &'a mut BlueNetHandoverState,
         config: BlueNetHandoverConfig,
         prepared: bool,
+        wakers_saved: bool,
+        saved_tx_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        saved_timer_waker: Option<Arc<dyn Fn() + Send + Sync>>,
         lock_checks_passed: usize,
     }
 
@@ -395,10 +421,11 @@ pub fn handover_net_blue(
             check_no_held_locks("blue::prepare::entry", &mut self.lock_checks_passed)?;
 
             // 1. Quiesce Blue's network dataplane so no NIC rings or TLS records mutate
-            //    during the handover window.
+            //    during the handover window, saving Blue's wakers for rollback restoration.
             self.state.quiesced = true;
-            self.state.net.set_tx_waker(None);
-            self.state.net.set_timer_waker(None);
+            self.saved_tx_waker = self.state.net.swap_tx_waker(None);
+            self.saved_timer_waker = self.state.net.swap_timer_waker(None);
+            self.wakers_saved = true;
 
             let mut fds: Vec<OwnedFd> = Vec::new();
             let mut extents: Vec<ExtentPayloadDescriptor> = Vec::new();
@@ -470,14 +497,13 @@ pub fn handover_net_blue(
             });
 
             // 4. Serialize `TlsConnTable` transient snapshot into an anonymous payload FD,
-            //    wiping temporary encoded bytes immediately after writing.
+            //    wrapping encoded bytes in `ZeroizeVec` so they are wiped on every path.
             let tls_snap = self.state.tls.snapshot_full(SnapshotKind::Transient);
-            let mut tls_bytes = tls_snap.encode();
-            let tls_fd_res = create_payload_fd(&tls_bytes);
+            let tls_bytes = ZeroizeVec(tls_snap.encode());
             let tls_len = tls_bytes.len() as u64;
-            wipe_bytes(&mut tls_bytes);
+            let tls_fd = create_payload_fd(tls_bytes.as_slice())?;
+            drop(tls_bytes);
             drop(tls_snap);
-            let tls_fd = tls_fd_res?;
             let tls_fd_idx = fds.len() as u32;
             fds.push(tls_fd);
             extents.push(ExtentPayloadDescriptor {
@@ -529,7 +555,26 @@ pub fn handover_net_blue(
                 self.lock_checks_passed += 1;
             }
             // Blue's `WardenShmNicHandle`, `NetSubsystem`, and `TlsConnTable` were never
-            // detached or mutated; simply unquiesce so Blue resumes seamlessly.
+            // detached or mutated; restore Blue's saved wakers and unquiesce so a live
+            // `WardenShmNicPump` and timer thread resume without stalling.
+            if self.wakers_saved {
+                self.wakers_saved = false;
+                let tx_waker = self.saved_tx_waker.take();
+                let timer_waker = self.saved_timer_waker.take();
+                self.state.net.set_tx_waker(tx_waker.clone());
+                self.state.net.set_timer_waker(timer_waker.clone());
+                if let Some(w) = tx_waker
+                    && self.state.net.stack().has_pending_tx()
+                {
+                    w();
+                }
+                if let Some(w) = timer_waker
+                    && self.state.net.next_timer_deadline_us().is_some()
+                {
+                    self.state.net.unpark_timers();
+                    w();
+                }
+            }
             self.state.quiesced = false;
         }
 
@@ -540,6 +585,10 @@ pub fn handover_net_blue(
                 "lock discipline violation at blue::exit_after_commit"
             );
             self.lock_checks_passed += 1;
+            // Drop saved wakers without reinstalling them now that Blue is retiring.
+            self.wakers_saved = false;
+            self.saved_tx_waker = None;
+            self.saved_timer_waker = None;
             // Retire Blue's NIC handle WITHOUT setting `STATE_CLOSED` on the shared rings so
             // Green's committed `StandbyWardenShmNic` takes over seamlessly.
             if let Some(nic) = self.state.nic.take() {
@@ -555,6 +604,9 @@ pub fn handover_net_blue(
         state,
         config,
         prepared: false,
+        wakers_saved: false,
+        saved_tx_waker: None,
+        saved_timer_waker: None,
         lock_checks_passed: 0,
     };
     let outcome = run_blue_handover(transport, lease_fence, injector, &mut cb);
@@ -728,8 +780,9 @@ pub fn handover_net_green(
             };
 
             // 2. Read & decode `NetStackSnapshot` and `TlsTableSnapshotFull` payload FDs.
+            //    Wrap raw TLS bytes in `ZeroizeVec` so any early `?` error wipes them on drop.
             let mut net_bytes_opt: Option<Vec<u8>> = None;
-            let mut tls_bytes_opt: Option<Vec<u8>> = None;
+            let mut tls_bytes_opt: Option<ZeroizeVec> = None;
             for desc in &envelope.extents {
                 let fd = fd_slots
                     .get_mut(desc.fd_index as usize)
@@ -749,7 +802,7 @@ pub fn handover_net_green(
                 let bytes = read_payload_fd(&fd, &desc.label, expected_len)?;
                 match desc.label.as_str() {
                     EXTENT_LABEL_NET_STACK => net_bytes_opt = Some(bytes),
-                    EXTENT_LABEL_TLS_TABLE => tls_bytes_opt = Some(bytes),
+                    EXTENT_LABEL_TLS_TABLE => tls_bytes_opt = Some(ZeroizeVec(bytes)),
                     _ => {}
                 }
             }
@@ -774,13 +827,13 @@ pub fn handover_net_green(
             restored_stack.set_rx_consumer_idx(inline_meta.rx_consumer_idx);
             let net = NetSubsystem::new(Arc::new(restored_stack));
 
-            let mut tls_bytes = tls_bytes_opt.ok_or_else(|| {
+            let tls_bytes = tls_bytes_opt.ok_or_else(|| {
                 HandoverError::InvalidEnvelope(format!(
                     "missing required `{EXTENT_LABEL_TLS_TABLE}` extent payload"
                 ))
             })?;
-            let tls_decode_res = TlsTableSnapshotFull::decode(&tls_bytes);
-            wipe_bytes(&mut tls_bytes);
+            let tls_decode_res = TlsTableSnapshotFull::decode(tls_bytes.as_slice());
+            drop(tls_bytes);
             let tls_snap = tls_decode_res.map_err(|e| {
                 HandoverError::Protocol(format!("decode TlsTableSnapshotFull failed: {e}"))
             })?;
