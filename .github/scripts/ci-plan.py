@@ -93,6 +93,8 @@ def revs(event, payload):
         return "HEAD^1", "HEAD"
     if event == "merge_group":
         return payload["merge_group"]["base_ref"], payload["merge_group"]["head_sha"]
+    if event == "push" and payload.get("ref", "").startswith("refs/heads/trunk-merge/"):
+        return "refs/heads/main", payload["after"]
     return None
 
 
