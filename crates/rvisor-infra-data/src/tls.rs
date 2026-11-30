@@ -14,8 +14,17 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::ServerName;
+use rvisor_infra_log::raft::RaftPeerMtlsConfig;
+use rvisor_infra_svid::{
+    LeafSvid, MtlsTcpAcceptor, MtlsTcpConnector, PeerPolicy, RotatingSvidStore, SvidId, SvidRole,
+    SvidRoleKind, TrustBundleStore, build_mtls_client_config, build_mtls_server_config,
+};
 
 use crate::error::DataError;
+
+/// Default SPIFFE `SvidRole::Log` shard segment used by `rvisor-infra-data` Raft nodes
+/// (`spiffe://<trust_domain>/region/<region>/log/data/<node>`).
+pub const DEFAULT_DATA_SVID_SHARD: &str = "data";
 
 /// Default TLS SNI server name used when connecting to internal `rvisor-infra-data` peers.
 ///
@@ -39,6 +48,190 @@ pub fn default_tls_server_name() -> ServerName<'static> {
 pub fn parse_tls_server_name(host: &str) -> Result<ServerName<'static>, DataError> {
     ServerName::try_from(host.to_owned())
         .map_err(|e| DataError::InvalidArgument(format!("invalid TLS server name '{host}': {e}")))
+}
+
+/// Configuration builder for wiring `rvisor-infra-data` Raft peer transport onto
+/// `rvisor-infra-log::raft`'s mTLS 1.3 hooks ([`RaftPeerMtlsConfig`]).
+///
+/// Enforces:
+/// - TLS 1.3 mutual authentication via [`rvisor_infra_svid::build_mtls_server_config`] and
+///   [`rvisor_infra_svid::build_mtls_client_config`] using
+///   `PeerPolicy::roles_in_region(&self.trust_domain, &self.region, [SvidRoleKind::Log])`.
+/// - Strict post-handshake SPIFFE verification requiring the peer to belong to
+///   `trust_domain`, `region`, `SvidRole::Log`, and exact `expected_shard` (default `"data"`),
+///   preventing non-data `rvisor-infra-log` shards from joining a `rvisor-infra-data` Raft group.
+/// - Zero-downtime Loop 2 leaf SVID rotation via [`Self::rotate_leaf`] backed by
+///   [`RotatingSvidStore`].
+#[derive(Clone, Debug)]
+pub struct DataRaftPeerMtlsConfig {
+    /// Expected SPIFFE trust domain for all Raft peers.
+    pub trust_domain: String,
+    /// Expected region segment in each peer's `SvidRole::Log` SPIFFE ID.
+    pub region: String,
+    /// Expected shard segment in each peer's `SvidRole::Log` SPIFFE ID (default: `"data"`).
+    pub expected_shard: String,
+    /// Rotating leaf X.509-SVID store for this node's TLS identity.
+    pub resolver: Arc<RotatingSvidStore>,
+    /// Live trust bundle store shared with `SvidServerCertVerifier` / `SvidClientCertVerifier`.
+    pub trust_bundle: TrustBundleStore,
+    /// TLS SNI server name sent on outbound Raft peer connections.
+    pub server_name: String,
+    /// Timeout applied to outbound TCP connect and inbound/outbound TLS 1.3 handshakes.
+    pub handshake_timeout: Duration,
+}
+
+impl DataRaftPeerMtlsConfig {
+    /// Constructs a new [`DataRaftPeerMtlsConfig`] with default shard (`"data"`),
+    /// default TLS SNI ([`DEFAULT_TLS_SERVER_NAME`]), and default handshake timeout
+    /// ([`DEFAULT_TLS_HANDSHAKE_TIMEOUT`]).
+    pub fn new(
+        trust_domain: impl Into<String>,
+        region: impl Into<String>,
+        resolver: Arc<RotatingSvidStore>,
+        trust_bundle: TrustBundleStore,
+    ) -> Self {
+        Self {
+            trust_domain: trust_domain.into(),
+            region: region.into(),
+            expected_shard: DEFAULT_DATA_SVID_SHARD.to_owned(),
+            resolver,
+            trust_bundle,
+            server_name: DEFAULT_TLS_SERVER_NAME.to_owned(),
+            handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+        }
+    }
+
+    /// Overrides the expected `SvidRole::Log` shard identifier.
+    pub fn with_expected_shard(mut self, shard: impl Into<String>) -> Self {
+        self.expected_shard = shard.into();
+        self
+    }
+
+    /// Overrides the TLS SNI server name sent on outbound Raft peer connections.
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = server_name.into();
+        self
+    }
+
+    /// Overrides the TCP connect and TLS 1.3 handshake timeout.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Atomically swaps this node's active leaf X.509-SVID without restarting listeners
+    /// or dropping existing Raft peer streams.
+    pub fn rotate_leaf(&self, next_leaf: &LeafSvid) -> Result<(), DataError> {
+        self.resolver
+            .update(next_leaf)
+            .map_err(|e| DataError::InvalidArgument(format!("failed to rotate leaf SVID: {e}")))
+    }
+
+    /// Validates configuration and builds a [`RaftPeerMtlsConfig`] ready to pass to
+    /// `BoundRaftNode::bind_*_with_mtls` and `RaftConfig::with_peer_mtls`.
+    pub fn build(&self) -> Result<RaftPeerMtlsConfig, DataError> {
+        if self.trust_domain.trim().is_empty() {
+            return Err(DataError::InvalidArgument(
+                "DataRaftPeerMtlsConfig trust_domain must not be empty".into(),
+            ));
+        }
+        if self.region.trim().is_empty() {
+            return Err(DataError::InvalidArgument(
+                "DataRaftPeerMtlsConfig region must not be empty".into(),
+            ));
+        }
+        if self.expected_shard.trim().is_empty() {
+            return Err(DataError::InvalidArgument(
+                "DataRaftPeerMtlsConfig expected_shard must not be empty".into(),
+            ));
+        }
+        if self.handshake_timeout.is_zero() {
+            return Err(DataError::InvalidArgument(
+                "DataRaftPeerMtlsConfig handshake_timeout must be non-zero".into(),
+            ));
+        }
+        let _ = parse_tls_server_name(&self.server_name)?;
+
+        let server_policy =
+            PeerPolicy::roles_in_region(&self.trust_domain, &self.region, [SvidRoleKind::Log]);
+        let client_policy =
+            PeerPolicy::roles_in_region(&self.trust_domain, &self.region, [SvidRoleKind::Log]);
+
+        let server_cfg = build_mtls_server_config(
+            Arc::clone(&self.resolver),
+            self.trust_bundle.clone(),
+            server_policy,
+        )
+        .map_err(|e| {
+            DataError::InvalidArgument(format!("failed to build Raft peer mTLS server config: {e}"))
+        })?;
+        let client_cfg = build_mtls_client_config(
+            Arc::clone(&self.resolver),
+            self.trust_bundle.clone(),
+            client_policy,
+        )
+        .map_err(|e| {
+            DataError::InvalidArgument(format!("failed to build Raft peer mTLS client config: {e}"))
+        })?;
+
+        let acceptor =
+            MtlsTcpAcceptor::new(server_cfg).with_handshake_timeout(self.handshake_timeout);
+        let connector = MtlsTcpConnector::new(client_cfg)
+            .with_connect_timeout(self.handshake_timeout)
+            .with_handshake_timeout(self.handshake_timeout);
+
+        let expected_td = self.trust_domain.clone();
+        let expected_region = self.region.clone();
+        let expected_shard = self.expected_shard.clone();
+
+        Ok(
+            RaftPeerMtlsConfig::new(acceptor, connector, self.server_name.clone())
+                .with_peer_verifier(move |peer_svid: &SvidId| {
+                    verify_data_raft_peer(
+                        peer_svid,
+                        &expected_td,
+                        &expected_region,
+                        &expected_shard,
+                    )
+                }),
+        )
+    }
+}
+
+fn verify_data_raft_peer(
+    peer_svid: &SvidId,
+    expected_td: &str,
+    expected_region: &str,
+    expected_shard: &str,
+) -> Result<(), String> {
+    if peer_svid.trust_domain != expected_td {
+        return Err(format!(
+            "unexpected trust domain '{}', expected '{expected_td}'",
+            peer_svid.trust_domain
+        ));
+    }
+    match peer_svid.role() {
+        Ok(SvidRole::Log { region, shard, .. }) => {
+            if region != expected_region {
+                return Err(format!(
+                    "unexpected region '{region}', expected '{expected_region}'"
+                ));
+            }
+            if shard != expected_shard {
+                return Err(format!(
+                    "unexpected log shard '{shard}', expected '{expected_shard}'"
+                ));
+            }
+            Ok(())
+        }
+        Ok(other) => Err(format!(
+            "unexpected SPIFFE role '{other:?}' for data Raft peer"
+        )),
+        Err(e) => Err(format!(
+            "invalid SPIFFE role path '{}' for data Raft peer: {e}",
+            peer_svid.to_spiffe_uri()
+        )),
+    }
 }
 
 /// Stream capability hook for [`BufferedConn::has_pending_write`].
@@ -423,5 +616,113 @@ mod tests {
             matches!(res, Err(DataError::Timeout(_))),
             "expected DataError::Timeout on stalled TLS peer, got {res:?}"
         );
+    }
+
+    fn make_test_data_raft_mtls() -> (rvisor_infra_svid::TwoLoopAuthority, DataRaftPeerMtlsConfig) {
+        let now = rvisor_infra_svid::now_unix_secs();
+        let authority = rvisor_infra_svid::TwoLoopAuthority::new(
+            "rvisor.test",
+            now,
+            rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+            rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .expect("authority");
+        let role = SvidRole::log("us-west", DEFAULT_DATA_SVID_SHARD, "node-1");
+        let svid_id = SvidId::from_role("rvisor.test", &role).expect("svid_id");
+        let leaf = authority
+            .issue_leaf(&svid_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+            .expect("leaf");
+        let resolver = Arc::new(RotatingSvidStore::new(&leaf).expect("store"));
+        let cfg = DataRaftPeerMtlsConfig::new(
+            "rvisor.test",
+            "us-west",
+            resolver,
+            authority.trust_bundle_store(),
+        );
+        (authority, cfg)
+    }
+
+    #[test]
+    fn data_raft_peer_mtls_config_validation_and_rotate_leaf() {
+        let (authority, base) = make_test_data_raft_mtls();
+
+        // Empty trust_domain
+        let mut bad_td = base.clone();
+        bad_td.trust_domain = "   ".into();
+        assert!(matches!(bad_td.build(), Err(DataError::InvalidArgument(_))));
+
+        // Empty region
+        let mut bad_region = base.clone();
+        bad_region.region = String::new();
+        assert!(matches!(
+            bad_region.build(),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        // Empty expected_shard
+        let bad_shard = base.clone().with_expected_shard("");
+        assert!(matches!(
+            bad_shard.build(),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        // Zero handshake_timeout
+        let bad_timeout = base.clone().with_handshake_timeout(Duration::ZERO);
+        assert!(matches!(
+            bad_timeout.build(),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        // Invalid SNI server_name
+        let bad_sni = base.clone().with_server_name("not a valid sni host!");
+        assert!(matches!(
+            bad_sni.build(),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        // Valid build + custom server name + custom timeout
+        let custom = base
+            .clone()
+            .with_expected_shard("data")
+            .with_server_name("data-raft.us-west.internal")
+            .with_handshake_timeout(Duration::from_secs(3));
+        let built = custom.build().expect("valid DataRaftPeerMtlsConfig::build");
+        assert_eq!(built.server_name(), "data-raft.us-west.internal");
+
+        // rotate_leaf swaps the active leaf SVID cleanly
+        let now = rvisor_infra_svid::now_unix_secs();
+        let next_id = SvidId::from_role(
+            "rvisor.test",
+            &SvidRole::log("us-west", DEFAULT_DATA_SVID_SHARD, "node-1"),
+        )
+        .expect("next svid_id");
+        let next_leaf = authority
+            .issue_leaf(&next_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+            .expect("next leaf");
+        custom
+            .rotate_leaf(&next_leaf)
+            .expect("rotate_leaf should succeed");
+    }
+
+    #[test]
+    fn verify_data_raft_peer_checks_trust_domain_region_role_and_shard() {
+        let ok = SvidId::from_role("rvisor.test", &SvidRole::log("us-west", "data", "n1")).unwrap();
+        assert!(verify_data_raft_peer(&ok, "rvisor.test", "us-west", "data").is_ok());
+
+        let wrong_td =
+            SvidId::from_role("other.test", &SvidRole::log("us-west", "data", "n1")).unwrap();
+        assert!(verify_data_raft_peer(&wrong_td, "rvisor.test", "us-west", "data").is_err());
+
+        let wrong_region =
+            SvidId::from_role("rvisor.test", &SvidRole::log("eu-west", "data", "n1")).unwrap();
+        assert!(verify_data_raft_peer(&wrong_region, "rvisor.test", "us-west", "data").is_err());
+
+        let wrong_shard =
+            SvidId::from_role("rvisor.test", &SvidRole::log("us-west", "0", "n1")).unwrap();
+        assert!(verify_data_raft_peer(&wrong_shard, "rvisor.test", "us-west", "data").is_err());
+
+        let wrong_role =
+            SvidId::from_role("rvisor.test", &SvidRole::worker("us-west", "w1")).unwrap();
+        assert!(verify_data_raft_peer(&wrong_role, "rvisor.test", "us-west", "data").is_err());
     }
 }
