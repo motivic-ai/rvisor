@@ -288,6 +288,7 @@ class SandboxInfo:
     image_digest: str | None = None
     exit: SandboxExit | None = None
     batch_start_deadline_unix_ms: int | None = None
+    region: str | None = None
 
     @property
     def id(self) -> str:
@@ -307,6 +308,22 @@ class SandboxInfo:
             "stopped",
             "failed",
         )
+
+    @property
+    def is_region_blackout(self) -> bool:
+        return self.state.lower() == "region_blackout"
+
+    @property
+    def is_missing(self) -> bool:
+        return self.state.lower() == "missing"
+
+    @property
+    def is_unavailable(self) -> bool:
+        return self.is_region_blackout or self.is_missing
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.is_exited or self.is_missing
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
@@ -349,6 +366,7 @@ class SandboxInfo:
             image_digest=_opt_str(data, "image_digest"),
             exit=exit_info,
             batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
+            region=_opt_str(data, "region"),
         )
 
     @classmethod
@@ -384,6 +402,8 @@ class SandboxInfo:
             out["spec_digest"] = self.spec_digest
         if self.image_digest is not None:
             out["image_digest"] = self.image_digest
+        if self.region is not None:
+            out["region"] = self.region
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
         return out
@@ -545,6 +565,8 @@ class FrontendSandboxesSummary:
     running: int
     exited: int
     shard_count: int = 1
+    region_blackout: int = 0
+    missing: int = 0
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesSummary:
@@ -556,6 +578,8 @@ class FrontendSandboxesSummary:
             running=_opt_int(data, "running") or 0,
             exited=_opt_int(data, "exited") or 0,
             shard_count=1 if sc is None else sc,
+            region_blackout=_opt_int(data, "region_blackout") or 0,
+            missing=_opt_int(data, "missing") or 0,
         )
 
 

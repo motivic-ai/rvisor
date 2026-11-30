@@ -231,7 +231,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "health" => cmd_health(&mut global, rest),
         "create" => cmd_create(&mut global, rest),
         "ls" | "list" => cmd_ls(&mut global, rest),
-        "get" => cmd_get(&mut global, rest),
+        "get" | "inspect" => cmd_get(&mut global, rest),
         "wait" => cmd_wait(&mut global, rest),
         "terminate" => cmd_terminate(&mut global, rest),
         "exec" => cmd_exec(&mut global, rest),
@@ -419,7 +419,7 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         println!("(no sandboxes)");
     } else {
         println!(
-            "{:<14} {:<12} {:<10} {:<10} {:<10}",
+            "{:<14} {:<16} {:<10} {:<10} {:<10}",
             "JOB_ID", "STATE", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
@@ -432,7 +432,7 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
             println!(
-                "{:<14} {:<12} {:<10} {:<10} {:<10}",
+                "{:<14} {:<16} {:<10} {:<10} {:<10}",
                 sb.id_string(),
                 sb.state,
                 worker,
@@ -498,6 +498,9 @@ fn cmd_wait(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 let raw = next_value(args, &mut i, "--poll-ms")?;
                 opts.poll_interval = Duration::from_millis(parse_u64(&raw, "--poll-ms")?);
             }
+            "--wait-through-blackout" => {
+                opts.wait_through_blackout = true;
+            }
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
             }
@@ -518,6 +521,20 @@ fn cmd_wait(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let client = global.build_client()?;
     let info = client.wait_for_exit(id, opts).map_err(CliExit::from_sdk)?;
     print_sandbox(&info, global.json);
+    if info.is_region_blackout() {
+        eprintln!(
+            "warning: sandbox {} is unavailable (state=region_blackout); pass --wait-through-blackout to keep waiting",
+            info.id_string()
+        );
+        return Ok(EXIT_ERROR);
+    }
+    if info.is_missing() {
+        eprintln!(
+            "warning: sandbox {} is unavailable (state=missing)",
+            info.id_string()
+        );
+        return Ok(EXIT_ERROR);
+    }
     Ok(EXIT_OK)
 }
 
@@ -1084,21 +1101,36 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
     if global.json {
         println!("{}", resp.to_json_value().to_json_string());
     } else {
-        println!(
-            "surface={} total={} running={} pending={} placed={} exited={} shards={}",
-            resp.surface,
-            resp.summary.total,
-            resp.summary.running,
-            resp.summary.pending,
-            resp.summary.placed,
-            resp.summary.exited,
-            resp.summary.shard_count
-        );
+        if resp.summary.region_blackout > 0 || resp.summary.missing > 0 {
+            println!(
+                "surface={} total={} running={} pending={} placed={} exited={} region_blackout={} missing={} shards={}",
+                resp.surface,
+                resp.summary.total,
+                resp.summary.running,
+                resp.summary.pending,
+                resp.summary.placed,
+                resp.summary.exited,
+                resp.summary.region_blackout,
+                resp.summary.missing,
+                resp.summary.shard_count
+            );
+        } else {
+            println!(
+                "surface={} total={} running={} pending={} placed={} exited={} shards={}",
+                resp.surface,
+                resp.summary.total,
+                resp.summary.running,
+                resp.summary.pending,
+                resp.summary.placed,
+                resp.summary.exited,
+                resp.summary.shard_count
+            );
+        }
         if resp.sandboxes.is_empty() {
             println!("(no sandboxes)");
         } else {
             println!(
-                "{:<14} {:<10} {:<10} {:<10} {:<10}",
+                "{:<14} {:<16} {:<10} {:<10} {:<10}",
                 "JOB_ID", "STATE", "TENANT", "WORKER", "TIER"
             );
             for item in &resp.sandboxes {
@@ -1111,7 +1143,7 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
                     .map_or_else(|| "-".to_owned(), |w| w.to_string());
                 let tier = item.info.tier.map_or("-", job_tier_str);
                 println!(
-                    "{:<14} {:<10} {:<10} {:<10} {:<10}",
+                    "{:<14} {:<16} {:<10} {:<10} {:<10}",
                     item.info.id_string(),
                     item.info.state,
                     tenant,
@@ -2514,6 +2546,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     if let Some(ref img) = info.image {
         println!("image: {img}");
     }
+    if let Some(ref region) = info.region {
+        println!("region: {region}");
+    }
     if let Some(ref exit) = info.exit {
         println!(
             "exit: reason={} exit_code={} exit_count={} exited_at_unix_ms={}",
@@ -2630,11 +2665,11 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --json                                  Emit JSON output"
         ),
         "ls" | "list" => println!("Usage: rvisor ls [--url URL] [--api-key KEY] [--json]"),
-        "get" => {
+        "get" | "inspect" => {
             println!("Usage: rvisor get <shard:sequence> [--url URL] [--api-key KEY] [--json]")
         }
         "wait" => println!(
-            "Usage: rvisor wait <shard:sequence> [--timeout SECS | --timeout-ms MS] [--poll-ms MS] [--json]"
+            "Usage: rvisor wait <shard:sequence> [--timeout SECS | --timeout-ms MS] [--poll-ms MS] [--wait-through-blackout] [--json]"
         ),
         "terminate" => println!(
             "Usage: rvisor terminate <shard:sequence> [--grace-ms MS] [--url URL] [--json]"
