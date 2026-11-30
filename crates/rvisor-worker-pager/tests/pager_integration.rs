@@ -6,7 +6,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -18,10 +18,10 @@ use rvisor_blob::{
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{MemfdRegion, RingPair};
 use rvisor_worker_pager::{
-    ExternalRangeStoreFetcher, PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
-    PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList,
-    WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config, file_charge,
-    run_pager_main,
+    ExternalRangeStoreFetcher, PagerBlobStore, PagerCacheBlobStore, PagerClient, PagerConfig,
+    PagerDaemon, PagerError, PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend,
+    WorkingSetList, WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config,
+    file_charge, run_pager_main,
 };
 
 // ---------------------------------------------------------------------------
@@ -804,6 +804,12 @@ fn a_job_keeping_every_descriptor_cannot_pass_its_bound() {
     cache.evict_to_budget();
     assert!(cache.resolve(job, blobs[2], 0, HALF_MIB).is_err());
     assert_eq!(cache.job_charged_bytes(job), bound);
+
+    // A sandbox's blob store sees the bound as its own error kind, not as a generic I/O error.
+    let err = PagerCacheBlobStore::new(Arc::clone(cache), job)
+        .get_range(&blobs[2], 0, 4096)
+        .unwrap_err();
+    assert!(matches!(err, BlobError::Io(e) if e.kind() == std::io::ErrorKind::QuotaExceeded));
 }
 
 #[test]
@@ -979,6 +985,154 @@ fn tiny_blobs_cost_a_fetch_unit_each() {
         fs::read_dir(cache_dir.join("manifests")).unwrap().count(),
         5
     );
+}
+
+#[test]
+fn flock_facts_the_pager_relies_on() {
+    let tmp = TempDir::new("flock-facts");
+    let path = tmp.path().join("f");
+    fs::write(&path, b"x").unwrap();
+    let open = || File::open(&path).unwrap();
+
+    // A read-only descriptor takes the exclusive lock. The lock belongs to the open file
+    // description, which a duplicate (what `SCM_RIGHTS` delivers) shares and a fresh open does not.
+    let a = open();
+    a.try_lock().unwrap();
+    let dup = a.try_clone().unwrap();
+    drop(a);
+    let b = open();
+    assert!(b.try_lock_shared().is_err());
+    drop(dup);
+    b.try_lock_shared().unwrap();
+
+    // A waiting exclusive lock holds back no new shared one, and is granted the moment no shared
+    // lock is left; from then on every shared lock waits.
+    let (tx, rx) = mpsc::channel();
+    let waiter = open();
+    let thread = thread::spawn(move || {
+        waiter.lock().unwrap();
+        tx.send(()).unwrap();
+        waiter
+    });
+    thread::sleep(Duration::from_millis(100));
+    let c = open();
+    c.try_lock_shared().unwrap();
+    drop((b, c));
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let waiter = thread.join().unwrap();
+    assert!(open().try_lock_shared().is_err());
+    drop(waiter);
+
+    // A failed non-blocking upgrade drops the holder's own shared lock.
+    let d = open();
+    let e = open();
+    d.try_lock_shared().unwrap();
+    e.try_lock_shared().unwrap();
+    assert!(d.try_lock().is_err());
+    drop(e);
+    open().try_lock().unwrap();
+}
+
+#[test]
+fn a_job_locking_its_descriptor_stalls_no_other_job() {
+    let tmp = TempDir::new("flock-ex");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blob = half_mib_blobs(store.as_ref(), 1, 0x60)[0];
+    let daemon = PagerDaemon::new(
+        quota_cfg(&tmp.path().join("cache"), 256 * 1024, 8 << 20),
+        store,
+    )
+    .unwrap();
+    let connect = |job| {
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+        daemon.attach_session(job, s_ep).unwrap();
+        PagerClient::connect_endpoint(job, c_ep).unwrap()
+    };
+    let (attacker, victim) = (JobId::new(7, 1), JobId::new(7, 2));
+    let mut a = connect(attacker);
+    let mut v = connect(victim);
+
+    // Its only holder, the attacker upgrades its read-only descriptor to the exclusive lock.
+    let held = a.resolve_blob(blob, 0, 4096).unwrap().file;
+    held.try_lock().unwrap();
+
+    // A warm resolve of the same file (unit 0) and a cold one (unit 1).
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        for off in [0, 256 * 1024] {
+            let _ = tx.send(v.resolve_blob(blob, off, 4096).map(|r| r.file));
+        }
+        v
+    });
+    let got: Vec<_> = (0..2)
+        .map(|_| rx.recv_timeout(Duration::from_secs(10)))
+        .collect();
+    if got.iter().any(Result::is_err) {
+        drop(held);
+        panic!("another job's resolve waits on the attacker's lock");
+    }
+    let files: Vec<File> = got.into_iter().map(|r| r.unwrap().unwrap()).collect();
+    let mut v = worker.join().unwrap();
+
+    // Handed out unlocked, the victim's descriptors still keep the file once the attacker lets go
+    // and nothing is pinned, until the victim's registration ends.
+    drop(held);
+    a.unpin_blob(blob).unwrap();
+    v.unpin_blob(blob).unwrap();
+    daemon.cache().evict_to_budget();
+    assert!(daemon.cache().contains_blob(&blob));
+    for f in &files {
+        assert!(f.metadata().unwrap().nlink() > 0);
+    }
+    drop((files, v));
+    daemon.unregister_sandbox(victim);
+    daemon.cache().evict_to_budget();
+    assert!(!daemon.cache().contains_blob(&blob));
+}
+
+#[test]
+fn failed_resolves_and_prefetches_leave_no_daemon_state() {
+    let tmp = TempDir::new("failed-resolve");
+    let cache_dir = tmp.path().join("cache");
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+    let blobs = half_mib_blobs(store.as_ref(), 3, 0x70);
+    let data = deterministic_bytes(HALF_MIB as usize, 0x7F);
+    let (wide, manifest) = LeafManifest::compute(BlobClass::Data, &data, 1 << 20).unwrap();
+    store.put(&wide, &data).unwrap();
+    store.put_leaf_manifest_sidecar(&wide, &manifest).unwrap();
+    let daemon = PagerDaemon::new(
+        quota_cfg(&cache_dir, 8 << 20, 8 << 20),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let cache = daemon.cache();
+    let job = JobId::new(7, 3);
+    let state = || {
+        let manifests = fs::read_dir(cache_dir.join("manifests")).unwrap().count();
+        let s = cache.stats();
+        (s.metadata_entries, manifests, s.cached_blobs)
+    };
+    let before = state();
+
+    assert!(matches!(
+        cache.resolve(job, blobs[0], HALF_MIB, 1),
+        Err(PagerError::OutOfBounds { .. })
+    ));
+    assert!(cache.prefetch_range(blobs[1], 0, HALF_MIB + 1).is_err());
+    assert!(matches!(
+        cache.resolve(job, wide, 0, 4096),
+        Err(PagerError::InvalidConfig(_))
+    ));
+    store.set_corrupt_byte(Some((blobs[2], 0)));
+    assert!(matches!(
+        cache.resolve(job, blobs[2], 0, 4096),
+        Err(PagerError::VerificationFailed(_))
+    ));
+
+    assert_eq!(state(), before);
 }
 
 // ---------------------------------------------------------------------------

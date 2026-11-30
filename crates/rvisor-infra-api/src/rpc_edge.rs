@@ -1337,6 +1337,7 @@ mod tests {
             worker_rpc_timeout: Duration::from_secs(1),
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,
+            enable_batch_tier: false,
             stop: Arc::new(AtomicBool::new(false)),
         }
     }

@@ -91,6 +91,35 @@ fn make_resume(req_id: RequestId, sid: JobId, deadline_unix_ms: u64) -> JobCreat
 }
 
 #[test]
+fn in_memory_log_refuses_batch_deadline_mismatches_without_spending_a_sequence() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(7, term);
+    let batch = |seed: u8, deadline: u64| JobCreateRequest {
+        flags: CreateFlags::new(
+            CreateMode::Create,
+            JobTier::Batch,
+            PreemptionOutcome::Move,
+            true,
+        ),
+        batch_start_deadline_unix_ms: deadline,
+        ..make_create([seed; 16], 10_000)
+    };
+    let spot_with_deadline = JobCreateRequest {
+        batch_start_deadline_unix_ms: 123,
+        ..make_create([2; 16], 10_000)
+    };
+    for bad in [batch(1, 0), spot_with_deadline] {
+        assert!(matches!(
+            log.append_create(term, bad, 1_000),
+            Err(LogError::Wire(WireError::InvalidField(_)))
+        ));
+    }
+    let ok = log.append_create(term, batch(3, 5_000), 1_000).unwrap();
+    assert_eq!(ok.job_id, JobId::new(7, 1));
+    assert!(log.encode_snapshot().is_ok());
+}
+
+#[test]
 fn sequence_counter_is_independent_of_log_index() {
     let term = LeaderTerm(1);
     let mut log = ShardLog::in_memory(7, term);
