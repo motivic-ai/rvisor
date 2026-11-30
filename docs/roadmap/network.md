@@ -1,6 +1,6 @@
 # Network Swath Roadmap
 
-Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all `#![forbid(unsafe_code)]` in crate roots, tests and benches). Updated on 2026-11-30 against `origin/main` at `a5f2e658` for Phase 2 (folding in the 2026-11-30 multi-region, SVID, direct-attach, and live worker/warden upgrade architecture); pull request numbers are the source for anything this file summarises, and `docs/swaths/network.md` is the handbook other swaths read.
+Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all `#![forbid(unsafe_code)]` in crate roots, tests and benches). Updated on 2026-11-30 against `origin/main` at `7aed3376` (recording hardware runs `#969` and `#970`, and all Phase 2 merges through `#986`); pull request numbers are the source for anything this file summarises, and `docs/swaths/network.md` is the handbook other swaths read.
 
 Every number below was measured on one shared x86-64 host (AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Ubuntu 24.04 under WSL2, Linux 6.18, nested KVM) unless a line says otherwise. The host is loaded by other swaths' builds, so absolute latencies move between runs; each `BENCHMARKS.md` section carries its own command, commit, raw output and spread.
 
@@ -10,7 +10,7 @@ Every number below was measured on one shared x86-64 host (AMD Ryzen 9 9950X3D, 
 
 No network-crate test is `#[ignore]`d. Proof for everything in this section: `cargo test -p rvisor-kernel-net -p rvisor-worker-switch -p rvisor-infra-edge` and `cargo xtask check`.
 
-**What a guest can do today.** A static guest under the real `rvisor-warden` binary (`#265`, merged) or the in-process harness (`rvisor-kernel-sys` + `NetSubsystem`) opens TCP/UDP/ICMP/`AF_UNIX`/netlink sockets, reads `/proc/net`, talks over `lo`, and reaches a peer through NAT -> shared-memory NIC (`--nic-socket`) -> `Switch` -> `RVTN` tunnel -> `EdgeUdpNode` (`cargo test -p rvisor-infra-edge --test live_guest_4layer_e2e`; `cargo test -p rvisor-warden --test live_net_guest`). An unprivileged host-socket uplink (`HostSocketUplink`, PR `#411`, merged) carries guest IPv4 TCP and UDP to real internet hosts without root (`cargo run -p rvisor-worker-switch --example egress_fetch`). **What it cannot do yet on `main`:** a sandbox started by the real `rvisor-worker` has no `eth0` or `--egress-uplink host` until PR `#486` and its follow-up land; and the edge's stateless L3 TUN uplink (`EdgeTunNode`, PR `#701`) is in CI after merging `main`.
+**What a guest can do today.** A static or dynamic guest under the real `rvisor-worker --net` + `rvisor-warden` stack (`#265`, `#486`, `#534`, `#986`, merged) or the in-process harness opens TCP/UDP/ICMP/`AF_UNIX`/netlink sockets, reads `/proc/net` and `/etc/resolv.conf` (`100.64.0.53` / `fd00:7276:2::53`), talks over `lo`, reaches peers via internal DNS and `eth0` -> `Switch` -> `RVTN` tunnel -> `EdgeUdpNode` / `EdgeTunNode` (`#701`, merged), and survives M8 `RVHO` live warden handover (`#922`, merged). An unprivileged host-socket uplink (`HostSocketUplink`, `#411` + hardened `#898`, `7.3–9.0 Gbit/s` download, `0` retransmits) carries guest IPv4 TCP/UDP to real internet hosts without root; `rvisor-worker --egress-uplink host` + real `SpawnItem.tenant_id` isolation are open in `#977`. Edge SVID mTLS 1.3 (`#954`), direct-attach `AttachProxy` (`#938`), unplanned `RegionState::Blackout` cutover (`#919`), `rvisor-warden` 3-col rows (`#334`), 2-host `guest_tcp_3col` (`#887`), and gVisor `tier3` conformance Wave 1 (`#979`, `+423` subtests) are all on `main`.
 
 - **Stack (`rvisor-kernel-net`; PRs `#41`, `#64`, `#102`, `#171`, `#265`, `#303`, `#357`, `#471`, `#501`, `#507`, `#548`, `#566`, `#610`, `#722`).** Own columnar TCP/IPv4/IPv6/UDP/ICMP stack (decision 1): 420 B per connection, 4 KiB copy-on-write extent buffers, 16 flow shards by default, egress port-block NAT, split-SNI/Host guardrail, transient and durable snapshots, clone reset, `rvisor-kernel-table` schema descriptors and `V1 -> V2 -> V3` / `V3 -> V2` rollback upgrades (`#722`), `tx_queue` drop-tail bound at 4096 frames counted in `eth0` `tx_drop` + `ENETUNREACH` without NIC (`#265`), 71 ported gVisor TCP conformance tests. `AF_UNIX` (stream, datagram, seqpacket, `SCM_RIGHTS`, cycle collector, endpoint-leak fix `#566`), route netlink, 27 socket options generated one file per option, `/proc/net` and `/proc/sys/net`. Socket, fd, epoll and poll syscalls are in `rvisor-kernel-sys` (PR `#183`), and `rvisor-warden` attaches `NetSubsystem`, `/proc/net`, and `--nic-socket` (`#265`).
   - **Loss recovery, autotuning & GSO:** SACK recovery resends only lost holes (`#303`); RACK-TLP (RFC 8985) runs on every ACK (`#357`); timestamps are monotonic per connection (`#471`); loopback delivery drains past 64 frames (`#507`); burst-drop recovery at a bounded queue completes without RTOs + Linux PAWS (`#548`); TCP send-buffer autotuning with `SO_SNDBUF`/`SO_RCVBUF` locking (`#501`); delayed-ACK MSS-segment counting eliminates the 7.8x GSO download stall (`#610`). Benchmarks: `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`crates/rvisor-kernel-net/BENCHMARKS.md`).
@@ -22,22 +22,22 @@ No network-crate test is `#[ignore]`d. Proof for everything in this section: `ca
   - **Two-host `m7i.xlarge` tunnel GSO/GRO run (issue `#550`, PR `#549`, `crates/rvisor-infra-edge/BENCHMARKS.md` §14):** **4.38 [4.06-4.41] Gbit/s** vs `base` 2.38 [1.68-2.79] Gbit/s (**90.5%** of native UDP 4.84 Gbit/s), datagram loss **0.00% [0.00-0.81%]** vs 6.03% (7 of 9 trials 0.00%), switch CPU 3.28 -> 1.92 s/GB and edge CPU 3.27 -> 1.72 s/GB.
   - **Two-host `c7i.xlarge` real-NIC `guest_tcp_3col` run (issue `#930`, `crates/rvisor-infra-edge/BENCHMARKS.md` §15, `9e836b29`):** rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256, MSS 1448) **467.34 us** `[381.26–554.77]` 64 B echo RTT p50 (vs native Linux jumbo MSS 8949 **438.83 us** `[377.47–613.13]`) and **933.9 Mbps** `[892.6–1,401.1]` 2 MiB echo goodput, **0** retransmits, **0** SHM drops, **0** UDP drops across 3 trials.
   - **Three-host `c7i.large` real-NIC Raft `port_block_failover` run (issue `#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16, `9e836b29`):** `election_ms=200.35`, **271.60 ops/s** steady-state (`3.70 ms` p50 / `4.08 ms` p99 commit on `gp3` EBS), hard `SIGKILL` failover **158.80 ms** (`4.09 ms` p50 / `4.58 ms` p99 post-failover), `double_alloc_count=0`, `idempotent_ok=true`.
+  - **Two-host native arm64 `c7g.xlarge` `multihost_tunnel` run (issue `#969`, `crates/rvisor-infra-edge/BENCHMARKS.md` §17, `37be950f`):** default `UDP_SEGMENT` + `UDP_GRO` (`spin`) hits **3.50 [3.12–4.17] Gbit/s** (2.36× baseline `1.48 Gbit/s`) and **117.73 [116.25–118.33] us** 64 B RTT p50 (+19.56 us over native UDP `98.17 us`), cutting edge CPU `5.28 -> 2.28 s/GB`; production `Switch::run` delivers **3.28 [3.13–3.29] Gbit/s** and **124.33 [123.38–124.53] us** p50 RTT at `1.91 s/GB` switch CPU.
+  - **Two-host `c7i.xlarge` real-NIC `service_router_bench` remote TLS 1.3 signer run (issue `#970`, `crates/rvisor-infra-edge/BENCHMARKS.md` §18, `37be950f`):** `RemoteSigner` (`workers=4`, 0.30 ms inter-VM hop) sustains **3,545.7 [3,511.2–3,547.5] new TLS 1.3 + H2 conns/s** per router thread (81.5% of local key `4,353.2 conns/s`) at **4.44 [4.34–4.51] ms** p50 (+0.90 ms vs `3.54 ms` local key) and **7.18 ms** p99 with **0** signer errors across all 1,200 handshakes (settles Open Decision 4).
   - **Native arm64 Neoverse-V1 micro-benchmarks (issue `#373`, PR `#398`):** `t2_tcp_bench`, `tls_split`, `nic_ring_bench`, `tunnel_mac_bench`, `l2_wakeup_bench`, `m6_e2e_bench` recorded under "Native arm64 Run" in the three crates' `BENCHMARKS.md`.
 
 ---
 
 ## 2. In flight
 
-One row per open pull request or active local branch, read at 2026-11-30 09:15Z (`#265`, `#707`, `#722` merged on `main`). States move by the hour; GitHub is the source.
+One row per open pull request or active local branch, read at 2026-11-30 15:12Z (`#334`, `#486`, `#534`, `#701`, `#887`, `#898`, `#919`, `#922`, `#938`, `#954`, `#967`, `#979`, `#986` all merged on `main`). States move by the hour; GitHub is the source.
 
 | What | Branch | PR | State | Next |
 |---|---|---|---|---|
-| `rvisor-warden` binary rows (loopback + switch L2) in `guest_tcp_3col` | `net-warden-3col` | `#334` `[network]`, draft | Rebasing onto `main` after `#265` | Verify, re-review, queue `/trunk merge` |
-| Worker owns `Switch`, registers sandboxes, hands wardens their NIC, unregisters on exit | `net-worker-nic` | `#486` `[network][control][kernel]`, draft | Rebasing onto `main` after `#265` + `#396`; kernel & network reviews passed | Verify, re-review post-rebase, queue `/trunk merge`. Part of `#12`, `#356`, `#494` |
-| Deadline-driven `warden-net-timers` thread (zero idle network wakeups) | `net-warden-timers` | `#534` `[network][kernel]`, draft | Approved by kernel & network reviewer; rebasing onto `main` after `#265` | Verify, queue `/trunk merge` |
-| Stateless L3 TUN uplink at the edge (`EdgeTunNode` via safe `tappers`) and M6 Demo 3 live-move E2E (`unshare -Urn`) | `net-edge-tun-uplink` | `#701` `[network]` | Reviewed (`signoff-701`), merged `main` (`#726` xsave fix) | Verify, queue `/trunk merge` on green CI |
-| Worker registers each sandbox under control-pushed `SpawnItem.tenant_id` with cross-tenant isolation test | `net-worker-tenant` | local; stacked on `#486` | Passing locally | Open after `#486` |
-| 2-host real-hop mode in `guest_tcp_3col` (env-supplied peer switch/edge) | `net-guest-3col-multihost` | local WIP | 1,194-line WIP in `benches/guest_tcp_3col.rs` | Resume after open-PR backlog is drained |
+| `rvisor-kernel-net` TCP clock-base snapshot rebasing, RFC 5961 §7 challenge-ACK limit, loopback serialization (Step 9) | `net-step9-tcp-hardening` | `#892` `[network]` | Approved, mergeable on `main`, locally green; blocked on fleet CI Step 14 outage `#1054` | Re-run CI once `#1054` lands, queue `/trunk merge` |
+| Worker `SpawnItem::tenant_id` isolation & `--egress-uplink host` (Step 1) | `net-worker-tenant` | `#977` `[network][control]` | Network review approved, mergeable on `main`; blocked on `#1054` + control lead review | Ping control lead once CI green; land to unblock Step 2 M6 Demo 1 |
+| Hermetic M6 Demo 1 (`apt-get` HTTP + TLS 1.3 HTTPS under stock Ubuntu 24.04) | `net-step2-m6-demo1` | local; stacked on `#977` | Passing locally (`5.91s`) | Rebase onto `main` after `#977`, add 3-col measurement, open PR |
+| Record `#969` (arm64 `multihost_tunnel`) & `#970` (remote TLS signer) + roadmap refresh | `net-record-hw-969-970` | opening | Docs-only | Review and queue `/trunk merge` |
 
 ---
 
@@ -159,18 +159,21 @@ Phase 1 delivered the crate-level dataplane (`T1`–`T10`, `L4`, `L10`), `rvisor
     - **Choice:** Keep `rvisor-infra-edge` strictly `#![forbid(unsafe_code)]` by using `tappers = "0.4"` (pulls only `libc` + `once_cell` on Linux, 0 proc-macros) for `TUNSETIFF` / L3 packet I/O, tested unprivileged in CI via `unshare -Urn`.
     - **What would reopen it:** Multi-queue `IFF_MULTI_QUEUE` / `AF_XDP` kernel bottlenecks on 25+ Gbit/s production edge hosts.
 
+13. **Edge TLS 1.3 private-key custody — remote signing via `TlsKeySource::RemoteSigner` (`AsyncRemoteSignerPool`, Issue `#970`):**
+    - **Choice:** Keep tenant TLS private keys off edge nodes and sign ServerKeyVerify/CertificateVerify remotely via `rvisor-infra-api` with default `workers=4` per `ServiceRouter` thread.
+    - **Settled by:** Two-host `c7i.xlarge` real-NIC run (`#970`, `crates/rvisor-infra-edge/BENCHMARKS.md` §18): **`3,545.7 [3,511.2–3,547.5]` new TLS 1.3 + H2 conns/s** per thread (`81.5%` of local key `4,353.2`), **`+0.90 ms` p50** (`3.54 -> 4.44 ms`), **`+2.27 ms` p99** (`4.91 -> 7.18 ms`), **`0` signer errors** across `1,200` handshakes.
+    - **What would reopen it:** Cross-region WAN RTT between edge POPs and signer exceeding SLA (>20 ms), requiring per-region signer replicas or HSM-backed edge caches.
+
 ### Open
 
 1. **Cross-worker `RVTN` tunnel MAC at 10–25 Gbps (`ring::hmac` vs AES-128-GCM / `RVTN` v3):**
-   - With `UDP_SEGMENT`/`UDP_GRO` (`#549`/`#550`), HMAC-SHA256 is ~30% of edge reactor CPU at 4.4 Gbit/s, so `RVTN` v3 was not needed at 5 Gbit/s. Still open at 10–25 Gbit/s (where `ring::hmac` is `6.3–7.3 Gbps`/core vs AES-128-GCM `~22 Gbps`/core) and on native arm64 pairs (`#229`).
+   - At 5 Gbit/s with `UDP_SEGMENT`/`UDP_GRO` (`#549`/`#550` x86-64; `#969` arm64 `c7g.xlarge`), `ring::hmac` delivers `4.38 Gbit/s` (x86-64, `0.00%` loss) and `3.50 Gbit/s` (`3.28 Gbit/s` under `Switch::run`, 1 Graviton3 reactor saturating at `2.28 s/GB`). Still open at 10–25 Gbit/s (multi-reactor `SO_REUSEPORT` vs AES-128-GCM `~22 Gbps`/core).
 2. **`WardenShmNicPump` wakeup strategy (`rx_spin = 0` vs short adaptive spin on quiet bare metal):**
    - Interim answer stands (`rx_spin = 0`; on WSL2 and arm64 `#373`, spin cost `2–7.4x` trickle CPU). Settle on a quiet KVM host (`#229`).
 3. **Sandbox-to-sandbox IPv4 reachability (M6 Decision 1, open for owner):**
    - IPv6-only + DNS names (current) vs per-tenant private IPv4 allocation for IPv4-only peer programs.
-4. **Remote TLS 1.3 signer latency & CPS over a real network hop:**
-   - Harness is merged (`#650`); settle with a 2-host `service_router_bench` run (`#229`).
-5. **Real-hardware arm64 & quiet KVM end-to-end 3-column numbers:**
-   - Settle with `#229` rented runs of `guest_tcp_3col` (once `#334` and `net-guest-3col-multihost` land) + `multihost_tunnel` on arm64.
+4. **Quiet KVM 3-column end-to-end numbers & 2-host real-NIC `EdgeTunNode` M6 Demo 3:**
+   - Settle with `#229` rented runs of 1 quiet KVM VM (`l2_wakeup_bench` + `guest_tcp_3col`) and 2-host `EdgeTunNode` M6 Demo 3 (`#701` now on `main`).
 
 ---
 
@@ -205,17 +208,17 @@ An open issue means somebody still owes something (`AGENTS.md`).
 
 ### Waiting on other swaths
 
-- **control — issue `#799`:** Phase 2 alignment on `rvisor-infra-svid` SPIFFE URIs & internal mTLS, signed direct-attach ticket format (`control_stream.rs`), `rvisor-worker` live `SCM_RIGHTS` upgrade <-> `StandbySwitch` (`#707`), and `JobId` `region_id` bits + confirmed Region `Blackout` eviction signal.
-- **control — issue `#12`:** review PR `#486` (`rvisor-worker --net`) once `#265` merges; `export_sandbox_state` / `import_sandbox_state` across switch restarts/moves; `egress_block_used` in exit records.
+- **control — issue `#799`:** Items 1 (`#954` SVID mTLS), 2 (`#938` `AttachProxy`), and 4 (`#919` `RegionState::Blackout`) are merged on `main`; Item 3 (`StandbySwitch` `#707` wired into `rvisor-worker` live upgrade `U5` `#959`) is unblocked and next.
+- **control — issue `#12`:** `#486` merged; review PR `#977` (`SpawnItem::tenant_id` isolation & `--egress-uplink host`); `export_sandbox_state` / `import_sandbox_state` across switch restarts/moves; `egress_block_used` in exit records.
 - **control — issue `#216`:** service create routes / `@app.server` pool record (once ready, coordinate autoscaler polling of `ServiceRouter::signals()`).
-- **kernel — issue `#494`:** review warden commit of PR `#486` once `#265` finishes Trunk queue (PR `#265` closes `#249`).
-- **kernel — issue `#800`:** M8 network integration into `RVHO` handover (`#671`) and `/etc/resolv.conf` copy-up seam in `rvisor-warden` on `--nic-socket` attach.
-- **devex — issue `#192`:** `cargo xtask bench net` fills rvisor warden rows once `#265` + `#334` land. Follow-up `[to:devex]` asks once `#265`/`#486` land: `--net` / `--egress-uplink host` on `rvisor local up --worker real`, and gVisor socket suites in `rvisor-conformance` (Step 8).
+- **kernel — issue `#980`:** 6 `rvisor-kernel-sys` blockers behind remaining gVisor `tier3` (`net-sockets`) crashes/timeouts (~2,400 `not_run` subtests); kernel lead invited a network PR for items 2–5.
+- **kernel — issue `#1001`:** `SYS_msync` (`ENOSYS` during stock Ubuntu 24.04 `apt-get install`, M6 Demo 1); kernel lead acknowledged. (`#800` closed via `#922` + `#986`.)
+- **devex — issues `#1002`, `#1054`:** pass `--net` and `--egress-uplink host` from `rvisor local up --worker real` (`#1002`, part of `#356`); post-`#1032` Step 14 CI regression (`#1054`). (`#903` landed `rvisor-conformance` `net-sockets` preset.)
 - **project owner:** sandbox-to-sandbox IPv4 (Open Decision 3); dedicated production `service_domain` separate from API domain outside local stack.
 
 ### Hardware (Phase 2 Step 3, under `#229`)
 
 1. ~~3 small x86-64 VMs: `portblock_failover` (`#666`) with cross-process Raft leader kill~~ — **done** (`#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16).
-2. 2 x86-64 VMs (root): ~~2-host `guest_tcp_3col` (`#887`)~~ — **done** (`#930`, `crates/rvisor-infra-edge/BENCHMARKS.md` §15); remaining: `EdgeTunNode` (`#701`) real-NIC M6 Demo 3 and 2-host `service_router_bench` remote signer (`#650`), plus a 3-column `runsc` + `KvmPlatform` run.
+2. 2 x86-64 VMs (root): ~~2-host `guest_tcp_3col` (`#887`)~~ — **done** (`#930`, §15); ~~2-host `service_router_bench` remote signer (`#650`)~~ — **done** (`#970`, §18); remaining: `EdgeTunNode` (`#701`) real-NIC M6 Demo 3 and 3-column `runsc` + `KvmPlatform` run.
 3. 1 quiet x86-64 KVM VM: `l2_wakeup_bench` and `guest_tcp_3col` away from shared-host noise.
-4. 2 arm64 VMs: `multihost_tunnel` (`#549`) and 10–25 Gbit/s MAC comparison.
+4. ~~2 arm64 VMs: `multihost_tunnel` (`#549`)~~ — **done** (`#969`, `crates/rvisor-infra-edge/BENCHMARKS.md` §17); 10–25 Gbit/s MAC comparison remains open.

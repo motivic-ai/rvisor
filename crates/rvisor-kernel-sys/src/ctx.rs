@@ -5,7 +5,7 @@
 //! the build-time generated `SYSCALL_TABLE_*` arrays store plain non-generic
 //! function pointers (`fn(&mut SyscallCtx<'_>, &SyscallArgs) -> SyscallOutcome`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
@@ -13,10 +13,10 @@ use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, FpStateLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform, SpaceId};
-use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
+use rvisor_kernel_fs::{EpollEvent, FdTable, ProcMemory, Vfs};
 use rvisor_kernel_mm::{
     DeviceMapping, FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager,
-    ResolvedGuestWord, prot_from_abi,
+    ResolvedGuestWord, VmaInfo, prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -250,6 +250,24 @@ pub trait GuestMm: Send + Sync {
     /// The ELF loader's view of this memory manager (for `execve`).
     fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
         None
+    }
+
+    /// Current mappings of `as_handle` in address order (`/proc/<pid>/maps`).
+    fn list_vmas(&self, _as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
+        Err(MmError::Unsupported)
+    }
+}
+
+/// [`ProcMemory`] over a [`GuestMm`], for [`Vfs::set_proc_memory`]. Weak, so the
+/// VFS does not keep guest memory alive after the sandbox drops its manager.
+pub struct GuestMmProcView(pub Weak<dyn GuestMm>);
+
+impl ProcMemory for GuestMmProcView {
+    fn vmas(&self, space: Handle<AddressSpace>) -> Vec<VmaInfo> {
+        self.0
+            .upgrade()
+            .and_then(|mm| mm.list_vmas(space).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -500,6 +518,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
         Some(self)
+    }
+
+    #[inline]
+    fn list_vmas(&self, as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
+        MmManager::list_vmas(self, as_handle)
     }
 }
 
